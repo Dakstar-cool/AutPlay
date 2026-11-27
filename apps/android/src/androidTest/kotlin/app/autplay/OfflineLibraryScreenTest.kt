@@ -354,22 +354,32 @@ class OfflineLibraryScreenTest {
         composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.positionMs in 15_000L..25_000L }
         composeRule.onNodeWithTag("player-open-queue").performTouchInput { click() }
         composeRule.onNodeWithTag("queue-editor").assertIsDisplayed()
-        androidx.test.espresso.Espresso.pressBack()
-        composeRule.onNodeWithTag("player-more").performTouchInput { click() }
-        composeRule.onNodeWithTag("player-recommendations").assertIsDisplayed()
-        saveUiScreenshot("now-playing-menu")
-        androidx.test.espresso.Espresso.pressBack()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        composeRule.onNodeWithTag("player-add-to-playlist").performTouchInput { click() }
+        composeRule.onNodeWithText(strings.getString(R.string.playlist_select_target)).assertIsDisplayed()
+        saveUiScreenshot("now-playing-playlists")
+        val playlistName = "Hero Play"
+        composeRule.onNodeWithText(strings.getString(R.string.playlist_create)).performClick()
+        val nameField = hasSetTextAction() and hasText(strings.getString(R.string.playlist_name))
+        composeRule.onNode(nameField).performTextInput(playlistName)
+        val confirm = hasText(strings.getString(R.string.playlist_create_and_add)) and isEnabled()
+        composeRule.onNode(confirm).performClick()
+        composeRule.onNodeWithTag("now-playing-panel").assertIsDisplayed()
+        val dao = AutPlayRuntime.database(context).playlistDao()
+        composeRule.waitUntil(10_000) {
+            runBlocking { dao.activePlaylists(20).first().any { it.name == playlistName } }
+        }
+        val saved = runBlocking {
+            val playlist = dao.activePlaylists(20).first().single { it.name == playlistName }
+            dao.activeEntries(playlist.localPlaylistId, 2).first().single().localUserTrackRefId
+        }
+        org.junit.Assert.assertEquals(trackId.value, saved)
         composeRule.onNodeWithTag("player-sleep-timer").performClick()
         composeRule.onNodeWithTag("sleep-timer-confirm").performClick()
         composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.sleepTimerDeadlineElapsedRealtimeMs != null }
         composeRule.onNodeWithTag("player-sleep-timer").performClick()
         composeRule.onNodeWithText(strings.getString(R.string.player_sleep_timer_cancel)).performClick()
         composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.sleepTimerDeadlineElapsedRealtimeMs == null }
-        composeRule.onNodeWithTag("player-more").performClick()
-        composeRule.onNodeWithTag("player-recommendations").performClick()
-        composeRule.onNodeWithTag("taste-exclude-session").performClick()
-        composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.sessionExcludedFromTaste }
-        androidx.test.espresso.Espresso.pressBack()
         composeRule.onNodeWithContentDescription(strings.getString(R.string.action_play)).performTouchInput { click() }
         composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.isPlaying }
         org.junit.Assert.assertEquals(trackId.value, PlaybackRuntimeState.state.value.localUserTrackRefId)
@@ -768,6 +778,54 @@ class OfflineLibraryScreenTest {
 
     @Test
     @SdkSuppress(minSdkVersion = 29)
+    fun artistHeroPlaysRankedDiscographyAndNamesTheQueueOnHome() = runBlocking {
+        val artist = "Ice Nine Kills"
+        val binding = app.autplay.application.sync.ClientEventBinding(UserId(LocalId.random().value),
+            DeviceId(LocalId.random().value), ServerProfileId(PROFILE))
+        val names = listOf("Second track", "First track")
+        val tracks = names.map { importPlayableSample(it, binding, artist).value }
+        val db = AutPlayRuntime.database(context)
+        val pages = seedCollectionPages(context, db, PROFILE, tracks, names, listOf(artist))
+        val artistId = pages.artistIds.single()
+        // The second song has more personal listens, but the first has the higher catalogue rank.
+        val rank = """{"artist_mbid":"${LocalId.random().value}","counts":{"${pages.recordings[0]}":100,"${pages.recordings[1]}":10}}"""
+        db.catalogProjectionDao().putCatalogPage(app.autplay.data.local.entity.CatalogPage(PROFILE,
+            "ranking-v2:${binding.userId.value}:$artistId", rank, System.currentTimeMillis()))
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        composeRule.onNodeWithTag("library-sections").performScrollToNode(hasTestTag("library-tab-Albums"))
+        composeRule.onNodeWithTag("library-tab-Albums").performClick()
+        val tile = hasTestTag("library-album:${pages.album}")
+        composeRule.waitUntil(15_000) { composeRule.onAllNodes(tile).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNode(tile).performClick()
+        val artistLink = hasTestTag("collection-open-artist")
+        composeRule.waitUntil(15_000) { composeRule.onAllNodes(artistLink).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNode(artistLink).performClick()
+        val play = hasTestTag("collection-listen") and isEnabled()
+        composeRule.waitUntil(15_000) { composeRule.onAllNodesWithTag("artist-header").fetchSemanticsNodes().isNotEmpty() &&
+            composeRule.onAllNodes(play).fetchSemanticsNodes().isNotEmpty() }
+        val like = hasTestTag("collection-like")
+        composeRule.onNode(like).performClick()
+        composeRule.waitUntil(10_000) { composeRule.onAllNodes(like and isSelected()).fetchSemanticsNodes().isNotEmpty() }
+        saveUiScreenshot("artist-hero")
+        composeRule.onNode(play).performClick()
+        composeRule.waitUntil(15_000) { PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == tracks[0] } }
+        val snapshot = requireNotNull(db.queueDao().activeSnapshotOnce())
+        org.junit.Assert.assertEquals(tracks, db.queueDao().entries(snapshot.queueSnapshotId, 10).map { it.localUserTrackRefId })
+        waitForNavigation(strings.getString(R.string.nav_home)).performClick()
+        val heading = hasText(artist) and hasAnyAncestor(hasTestTag("home-playback-hero"))
+        composeRule.onNode(heading).assertIsDisplayed()
+        composeRule.onNodeWithText(strings.getString(R.string.artist_popular_playing)).assertIsDisplayed()
+        saveUiScreenshot("artist-home")
+        composeRule.onNode(heading).performClick()
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("artist-header").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNode(like and isSelected()).assertIsDisplayed()
+        Unit
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
     fun albumArtistAndPlaylistUseExactTracksAndCollectionQueues() = runBlocking {
         val binding = app.autplay.application.sync.ClientEventBinding(UserId(LocalId.random().value),
             DeviceId(LocalId.random().value), ServerProfileId(PROFILE))
@@ -1088,8 +1146,8 @@ class OfflineLibraryScreenTest {
         shown("queue-editor")
         back()
         shown("player-sleep-timer")
-        shown("player-more").performClick()
-        shown("player-recommendations")
+        shown("player-add-to-playlist").performClick()
+        composeRule.onNodeWithText(strings.getString(R.string.playlist_select_target)).assertIsDisplayed()
         back()
         composeRule.waitUntil(10_000) {
             val color = panel.captureToImage().toPixelMap()[2, 2]

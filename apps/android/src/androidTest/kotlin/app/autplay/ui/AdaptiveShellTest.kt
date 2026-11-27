@@ -1,6 +1,7 @@
 package app.autplay.ui
 
 import androidx.compose.material3.Text
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.requiredWidth
@@ -117,13 +118,19 @@ class AdaptiveShellTest {
         composeRule.setContent {
             DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(widthDp.dp, 640.dp))) {
                 AutPlayTheme {
-                    val navigation = rememberAutPlayNavigationState(UiDestination.NowPlaying)
+                    val navigation = rememberAutPlayNavigationState(UiDestination.Home)
                     AutPlayAdaptiveShell(
                         selectedDestination = navigation.current,
                         onDestinationSelected = navigation::navigate,
                         canNavigateBack = navigation.canNavigateBack,
                         onNavigateBack = { navigation.navigateBack() },
-                    ) { destination, _, _ -> Text("route:${destination.route}") }
+                    ) { destination, _, _ ->
+                        if (destination == UiDestination.Home) {
+                            Text("open-player", Modifier.clickable { navigation.navigate(UiDestination.NowPlaying) })
+                        } else {
+                            Text("route:${destination.route}")
+                        }
+                    }
                 }
             }
         }
@@ -149,7 +156,10 @@ class AdaptiveShellTest {
         back.performClick()
         composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
         back.performClick()
+        composeRule.onNodeWithText("open-player").performClick()
         composeRule.onNodeWithText("route:now-playing").assertIsDisplayed()
+        together.assertDoesNotExist()
+        settings.assertDoesNotExist()
     }
 
     @Test

@@ -129,8 +129,7 @@ class CatalogDeviceAcceptanceTest {
         action(R.string.playlist_create_and_add)
     }
     private fun fromPlayer() {
-        tapTag("player-more")
-        action(R.string.playlist_add_selected)
+        tapTag("player-add-to-playlist")
     }
 
     @Test fun createAndReorderOnPhone(): Unit = runBlocking {
@@ -304,7 +303,7 @@ class CatalogDeviceAcceptanceTest {
             activity.onActivity { host -> host.setContent { AutPlayTheme {
                 app.autplay.ui.ArtistHeader("AutPlay verification", artworkTrackId = localId, trackCount = 1)
             } } }
-            node(hasTestTag("artist-avatar")).assertIsDisplayed()
+            node(hasTestTag("artist-header")).assertIsDisplayed()
             if (InstrumentationRegistry.getArguments().getString("captureArtist") == "true") {
                 val header = compose.onNodeWithTag("artist-header")
                 node(hasTestTag("artist-banner-art")).assertExists()

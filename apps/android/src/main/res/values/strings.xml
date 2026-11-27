@@ -31,6 +31,8 @@
     <string name="local_audio_picker_hint">In the file chooser, use its menu to open Downloads or another folder.</string>
     <string name="library_play_track">Play %1$s</string>
 
+    <string name="artist_popular_playing">Playing popular tracks by</string>
+    <string name="home_return_my_wave">Return to My Wave</string>
     <string name="home_my_wave">My Wave</string>
     <string name="home_hero_open_player">Open the full player</string>
     <string name="home_context_energy">High energy</string>

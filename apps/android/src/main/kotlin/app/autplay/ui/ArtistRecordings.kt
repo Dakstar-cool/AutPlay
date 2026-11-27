@@ -1,5 +1,21 @@
 package app.autplay.ui
 
+import android.content.Context
+import android.net.ConnectivityManager
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
+import app.autplay.AutPlayRuntime
+import app.autplay.application.artist.ArtistLocalTarget
+import app.autplay.application.importing.LEGACY_PROFILE_ID
+import app.autplay.application.sync.ClientEventBinding
+import app.autplay.networkAvailability
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.flowOf
 import app.autplay.application.artist.ArtistAppearance
 import app.autplay.application.server.InternetMetadataDiscoveryCard
 import kotlinx.serialization.json.JsonArray
@@ -42,6 +58,42 @@ internal fun artistRecordings(state: CoreProductDetailUiState): List<ArtistRecor
     }
     return rows.values.sortedWith(compareByDescending<ArtistRecording> { it.count }
         .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title.orEmpty() }.thenBy { it.key })
+}
+
+@Composable
+internal fun rememberArtistPlaybackTracks(context: Context, binding: ClientEventBinding?, state: CoreProductDetailUiState,
+    rankingLoading: Boolean): List<String> {
+    val network = remember(context) { context.getSystemService(ConnectivityManager::class.java) }
+    val online by remember(network) { networkAvailability(network) }.collectAsState(initial = network.activeNetwork != null)
+    if (online && rankingLoading && state.publicCounts.isEmpty() && state.ranking.isEmpty()) return emptyList()
+    val profile = binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID
+    val rows = remember(state.artistAppearances, state.libraryRecordings, state.publicRecordings, state.publicCounts, state.ranking, state.artistMbid) {
+        artistRecordings(state)
+    }
+    return key(profile, state.target?.stableId, rows, state.publicCounts, state.ranking, online) {
+        remember {
+            val refs = rows.mapNotNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }.distinct().chunked(400)
+            val knownMbids = (state.publicCounts.keys + rows.filterNot { it.key.startsWith("library:") }.map { it.key }).chunked(400)
+            val dao = AutPlayRuntime.database(context).searchDao()
+            val sources = List(maxOf(refs.size, knownMbids.size)) { i ->
+                dao.artistPlaybackRefs(profile, refs.getOrElse(i) { emptyList() }, knownMbids.getOrElse(i) { emptyList() }, binding != null && online)
+            }
+            if (sources.isEmpty()) flowOf(emptyList()) else combine(sources) { pages ->
+                val available = pages.flatMap { it }
+                val ids = available.mapTo(hashSetOf()) { it.trackId }
+                val byMbid = available.filter { it.mbid != null }.associateBy { it.mbid }
+                val candidates = rows.mapNotNull { row ->
+                    val ref = (row.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId?.takeIf(ids::contains)
+                        ?: byMbid[row.key]?.trackId ?: return@mapNotNull null
+                    ref to (state.publicCounts[row.key] ?: state.ranking[row.displayKey])
+                }
+                val ranked = state.publicCounts.mapNotNull { (mbid, count) -> byMbid[mbid]?.trackId?.let { it to count } }
+                val mbids = available.associate { it.trackId to it.mbid }
+                (candidates + ranked).sortedByDescending { it.second }
+                    .distinctBy { mbids[it.first] ?: it.first }.map { it.first }
+            }.flowOn(Dispatchers.Default)
+        }.collectAsState(initial = emptyList()).value
+    }
 }
 
 internal fun InternetMetadataDiscoveryCard.performerLinks(): List<Pair<String, String>> =

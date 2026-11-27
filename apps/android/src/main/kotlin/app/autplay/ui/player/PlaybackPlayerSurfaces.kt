@@ -36,8 +36,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -243,13 +241,6 @@ public fun NowPlayingScreen(
     onCancelSleepTimer: () -> Unit = {},
     queueState: QueueEditorUiState = QueueEditorUiState(),
     queueActions: QueueEditorUiActions = QueueEditorUiActions(),
-    listenExcludedFromTaste: Boolean = false,
-    sessionExcludedFromTaste: Boolean = false,
-    listenTasteActionAvailable: Boolean = false,
-    sessionTasteActionAvailable: Boolean = false,
-    tasteExclusionError: String? = null,
-    onSetCurrentListenTasteExcluded: (Boolean) -> Unit = {},
-    onSetSessionTasteExcluded: (Boolean) -> Unit = {},
     onDownload: () -> Unit = {},
     downloadState: String? = null,
     swipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
@@ -322,7 +313,8 @@ public fun NowPlayingScreen(
     }
     val collapseTargetTop = LocalPlayerCollapseTargetTop.current
     var sheet by rememberSaveable { mutableStateOf<PlayerSheet?>(null) }
-    sheet?.let { selectedSheet ->
+    val queueOpen = sheet == PlayerSheet.Queue
+    if (queueOpen || sheet == PlayerSheet.Timer) {
         ModalBottomSheet(
             onDismissRequest = { sheet = null },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -330,8 +322,8 @@ public fun NowPlayingScreen(
             contentColor = MaterialTheme.colorScheme.onSurface,
             tonalElevation = 0.dp,
         ) {
-            when (selectedSheet) {
-                PlayerSheet.Queue -> Column(Modifier.fillMaxWidth().padding(20.dp)) {
+            if (queueOpen) {
+                Column(Modifier.fillMaxWidth().padding(20.dp)) {
                     if (onOpenHistory != null) androidx.compose.material3.TextButton(onClick = { sheet = null; onOpenHistory() }) {
                         Text(stringResource(R.string.nav_history))
                     }
@@ -340,7 +332,8 @@ public fun NowPlayingScreen(
                     ) { Text(stringResource(R.string.catalog_current_track_artists)) }
                     QueueEditorPanel(queueState, queueActions)
                 }
-                PlayerSheet.Timer -> SleepTimerSheet(
+            } else {
+                SleepTimerSheet(
                     remainingMinutes = sleepTimerRemainingMinutes,
                     stopAfterCurrentTrackActive = stopAfterCurrentTrackActive,
                     onSelectMinutes = { minutes ->
@@ -355,15 +348,6 @@ public fun NowPlayingScreen(
                         onCancelSleepTimer()
                         sheet = null
                     },
-                )
-                PlayerSheet.Recommendations -> TasteExclusionControls(
-                    listenExcluded = listenExcludedFromTaste,
-                    sessionExcluded = sessionExcludedFromTaste,
-                    listenActionAvailable = listenTasteActionAvailable,
-                    sessionActionAvailable = sessionTasteActionAvailable,
-                    errorCode = tasteExclusionError,
-                    onSetListenExcluded = onSetCurrentListenTasteExcluded,
-                    onSetSessionExcluded = onSetSessionTasteExcluded,
                 )
             }
         }
@@ -406,7 +390,11 @@ public fun NowPlayingScreen(
                     IconButton(onClick = { sheet = PlayerSheet.Queue }, modifier = Modifier.testTag("player-open-queue")) {
                         AutPlayPlatformIcon(AutPlayIcon.Playlist, stringResource(R.string.queue_editor_title))
                     }
-                    PlayerMoreMenu(onAddToPlaylist) { sheet = it }
+                    if (onAddToPlaylist != null) {
+                        IconButton(onClick = onAddToPlaylist, modifier = Modifier.testTag("player-add-to-playlist")) {
+                            Icon(painterResource(R.drawable.ic_autplay_add), stringResource(R.string.playlist_add_selected))
+                        }
+                    }
                 }
                 PlayerBody(
                     modifier = Modifier.weight(1f),
@@ -468,31 +456,10 @@ public fun NowPlayingScreen(
     }
 }
 
-private enum class PlayerSheet { Queue, Timer, Recommendations }
-
-@Composable
-private fun PlayerMoreMenu(onAddToPlaylist: (() -> Unit)?, onSelect: (PlayerSheet) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { expanded = true }, modifier = Modifier.testTag("player-more")) {
-            Icon(painterResource(R.drawable.ic_autplay_more_vertical), stringResource(R.string.player_more_options))
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            if (onAddToPlaylist != null) DropdownMenuItem(
-                text = { Text(stringResource(R.string.playlist_add_selected)) },
-                onClick = { expanded = false; onAddToPlaylist() },
-            )
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.player_taste_exclusion_title)) },
-                leadingIcon = { Icon(painterResource(R.drawable.ic_autplay_settings), null) },
-                onClick = {
-                    expanded = false
-                    onSelect(PlayerSheet.Recommendations)
-                },
-                modifier = Modifier.testTag("player-recommendations"),
-            )
-        }
-    }
+private enum class PlayerSheet {
+    Queue, Timer,
+    // Older releases saved this enum value in the activity state.
+    Recommendations,
 }
 
 @Composable
@@ -680,75 +647,6 @@ private fun PlayerModeButton(
                     style = MaterialTheme.typography.labelSmall, color = tint)
             }
         }
-    }
-}
-
-@Composable
-private fun TasteExclusionControls(
-    listenExcluded: Boolean,
-    sessionExcluded: Boolean,
-    listenActionAvailable: Boolean,
-    sessionActionAvailable: Boolean,
-    errorCode: String?,
-    onSetListenExcluded: (Boolean) -> Unit,
-    onSetSessionExcluded: (Boolean) -> Unit,
-) {
-    Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(stringResource(R.string.player_taste_exclusion_title), style = MaterialTheme.typography.headlineSmall)
-        TasteExclusionRow(
-            label = stringResource(R.string.player_exclude_listen_short),
-            checked = listenExcluded,
-            enabled = listenActionAvailable,
-            testTag = "taste-exclude-listen",
-            onCheckedChange = onSetListenExcluded,
-        )
-        TasteExclusionRow(
-            label = stringResource(R.string.player_exclude_session_short),
-            checked = sessionExcluded,
-            enabled = sessionActionAvailable,
-            testTag = "taste-exclude-session",
-            onCheckedChange = onSetSessionExcluded,
-        )
-        if (!listenActionAvailable) {
-            Text(
-                stringResource(R.string.player_taste_listen_unavailable),
-                style = MaterialTheme.typography.bodySmall,
-                color = AutPlayTokens.colors.mutedText,
-            )
-        }
-        if (errorCode != null) {
-            Text(
-                stringResource(R.string.player_taste_exclusion_error),
-                modifier = Modifier.testTag("taste-exclusion-error"),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-    }
-}
-
-@Composable
-private fun TasteExclusionRow(
-    label: String,
-    checked: Boolean,
-    enabled: Boolean,
-    testTag: String,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            enabled = enabled,
-            modifier = Modifier.testTag(testTag),
-        )
     }
 }
 

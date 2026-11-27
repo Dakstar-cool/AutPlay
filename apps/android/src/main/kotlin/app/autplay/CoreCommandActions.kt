@@ -8,6 +8,7 @@ import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.CoreTrackDetail
 import app.autplay.application.library.CoreLibraryEntrySummary
 import app.autplay.application.library.LibraryVerticalSliceRepository
+import app.autplay.application.playback.ArtistPlayback
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.recommendation.PersonalWaveQueue
@@ -50,6 +51,7 @@ internal data class CoreCommandActions(
     val startMyWave: (HomeWheelMix?) -> Unit,
     val startSearchTrack: (String) -> Unit,
     val startVaultSearchTrack: (String, Set<String>) -> Unit,
+    val startArtistTracks: (ArtistPlayback, List<String>) -> Unit,
     val startReleaseEntry: (CoreReleaseDetail, String) -> Unit,
     val startPlaylistEntry: (String) -> Unit,
     val updateLibraryMembership: (String) -> Unit,
@@ -345,6 +347,11 @@ internal fun buildCoreCommandActions(
                 } finally {
                     actionGate.complete(actionKey)
                 }
+            }
+        },
+        startArtistTracks = { artist, tracks ->
+            tracks.firstOrNull()?.let { first ->
+                playCollection("LIBRARY", artist.source(), tracks.map { it to it }, first)
             }
         },
         startReleaseEntry = { detail, entryId ->

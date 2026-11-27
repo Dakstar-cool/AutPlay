@@ -297,11 +297,11 @@ internal data class ArtistPopularity(
 
 @Composable
 internal fun rememberArtistRanking(context: android.content.Context, binding: app.autplay.application.sync.ClientEventBinding?,
-    artist: String?, summary: app.autplay.application.artist.ArtistSummary? = null): ArtistPopularity {
+    artist: String?, summary: app.autplay.application.artist.ArtistSummary? = null, name: String? = summary?.name): ArtistPopularity {
     val recent = remember(binding) { android.util.LruCache<String, Pair<Long, ArtistPopularity>>(8) }
     val saved = remember(recent, artist) { artist?.let(recent::get) }
     var counts by remember(recent, artist) { mutableStateOf(saved?.second ?: ArtistPopularity(loading = binding != null && artist != null)) }
-    LaunchedEffect(binding, artist, summary?.name, summary?.countryCode, summary?.disambiguation) {
+    LaunchedEffect(binding, artist, name, summary?.countryCode, summary?.disambiguation) {
         if (binding == null || artist == null) return@LaunchedEffect
         if (saved?.second?.artistMbid != null && android.os.SystemClock.elapsedRealtime() - saved.first < 60_000L) return@LaunchedEffect
         if (runCatching { java.util.UUID.fromString(artist) }.isFailure) {
@@ -341,7 +341,7 @@ internal fun rememberArtistRanking(context: android.content.Context, binding: ap
                     return@LaunchedEffect
                 }
             }
-            val document = AutPlayRuntime.serverFeatures(context, binding).artistRanking(artist, summary?.name,
+            val document = AutPlayRuntime.serverFeatures(context, binding).artistRanking(artist, name,
                 summary?.countryCode, summary?.disambiguation)
             if (document["ranking_available"]?.toString() == "false") {
                 val identity = withContext(Dispatchers.Default) { decode(document) }

@@ -28,6 +28,7 @@ class ActiveQueueContextRepository(
             snapshotId = it.queueSnapshotId,
             currentEntryId = it.currentEntryId,
             queueType = it.queueType,
+            sourceContextId = it.sourceContextId,
         )
     } ?: ActiveQueueContext.Absent
 

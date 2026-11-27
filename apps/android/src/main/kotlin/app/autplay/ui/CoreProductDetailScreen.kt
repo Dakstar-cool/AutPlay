@@ -92,6 +92,8 @@ public data class CoreProductDetailUiState(
     public val artistAppearances: List<ArtistAppearance> = emptyList(),
     public val subjectArtistCredits: List<ArtistCredit> = emptyList(),
     public val collectionLiked: Boolean? = null,
+    public val artistPlaybackTracks: List<String> = emptyList(),
+    public val playArtistTracks: (artistId: String, name: String, trackIds: List<String>) -> Unit = { _, _, _ -> },
     public val setCollectionLiked: (Boolean) -> Unit = {},
     public val albumArtwork: Map<String, String?> = emptyMap(),
     public val serverOverview: app.autplay.ArtistOverview? = null,
@@ -231,13 +233,13 @@ public fun CoreProductDetailScreen(
                     OutlinedButton(onClick = { showCatalogueActions = false }) { Text(stringResource(R.string.catalog_edition_tracks)) }
                 }
                 if (!release && !target.label.isNullOrBlank()) {
+                    val controls = @Composable { ArtistPlaybackControls(state, target.stableId, target.label) }
                     val overview = state.serverOverview
                     if (overview != null || state.overviewLoading) {
                         ArtistHeader(target.label, artistMbid = target.stableId, releaseId = overview?.latest?.items?.firstOrNull()?.releaseId
-                            ?: overview?.releases?.items?.firstOrNull()?.releaseId)
-                    } else CatalogArtistHeader(target.label, target.stableId)
-                }
-                CollectionLike(state)
+                            ?: overview?.releases?.items?.firstOrNull()?.releaseId, controls = controls)
+                    } else CatalogArtistHeader(target.label, target.stableId, controls)
+                } else CollectionLike(state)
                 InternetMetadataDiscoverySection(target.stableId,
                     if (release) LibrarySearchKind.Album else LibrarySearchKind.Artist, 1,
                     onPlaylistTrack = { addTrackToPlaylistId = it },
@@ -482,11 +484,10 @@ public fun CoreProductDetailScreen(
                         artistMbid = state.artistMbid,
                         artistCredits = detail.summary.portraitArtistIds,
                         artistTracks = tracks.mapNotNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId },
-                        releaseId = album?.mbid, trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings })
-                    Button(onClick = { first?.let(onPlayTrack) }, enabled = first != null,
-                        modifier = Modifier.testTag("collection-listen")) { Text(stringResource(R.string.detail_collection_listen)) }
+                        releaseId = album?.mbid, trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings }) {
+                        ArtistPlaybackControls(state, detail.summary.key.artistId.value, detail.summary.name)
+                    }
                 }
-                item { CollectionLike(state) }
                 if (personal.isNotEmpty()) {
                     item { DetailSectionHeading(stringResource(R.string.detail_artist_popular)) }
                     items(personal.take(heardLimit), key = { "personal:${it.displayKey}" }) { trackRow(it, section = "personal") }

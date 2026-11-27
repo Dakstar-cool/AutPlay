@@ -66,8 +66,6 @@ internal fun buildNowPlayingRouteActions(
     playbackOwner: PlaybackSessionOwner,
     currentTrackRefId: () -> String?,
     currentQueueEntryId: () -> String?,
-    currentQueueSnapshotId: () -> String?,
-    currentListeningEventId: () -> String?,
     scope: CoroutineScope,
     sliceRepository: LibraryVerticalSliceRepository,
     binding: () -> ClientEventBinding?,
@@ -115,25 +113,6 @@ internal fun buildNowPlayingRouteActions(
         }
     },
     clearPreference = { recordPlaybackPreference(currentTrackRefId, scope, sliceRepository, binding, "NEUTRAL", reportError) },
-    setCurrentListenTasteExcluded = { excluded ->
-        val entryId = currentQueueEntryId() ?: return@NowPlayingRouteActions
-        val eventId = currentListeningEventId() ?: return@NowPlayingRouteActions
-        scope.launch {
-            runCatching {
-                playbackOwner.dispatch(
-                    PlaybackCommand.SetCurrentListenTasteExcluded(LocalId(entryId), LocalId(eventId), excluded),
-                )
-            }.onFailure { reportError("TASTE_EXCLUSION_UNAVAILABLE") }
-        }
-    },
-    setSessionTasteExcluded = { excluded ->
-        val snapshotId = currentQueueSnapshotId() ?: return@NowPlayingRouteActions
-        scope.launch {
-            runCatching {
-                playbackOwner.dispatch(PlaybackCommand.SetSessionTasteExcluded(LocalId(snapshotId), excluded))
-            }.onFailure { reportError("TASTE_EXCLUSION_UNAVAILABLE") }
-        }
-    },
     scheduleSleepTimer = { durationMs ->
         scope.launch {
             runCatching { playbackOwner.dispatch(PlaybackCommand.ScheduleSleepTimer(durationMs)) }

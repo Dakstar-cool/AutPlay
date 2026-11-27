@@ -10,5 +10,6 @@ sealed interface ActiveQueueContext {
         val snapshotId: String,
         val currentEntryId: String?,
         val queueType: String,
+        val sourceContextId: String? = null,
     ) : ActiveQueueContext
 }

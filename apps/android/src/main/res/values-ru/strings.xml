@@ -31,6 +31,8 @@
     <string name="local_audio_picker_hint">В окне выбора файла откройте меню и выберите «Скачанные» или другую папку.</string>
     <string name="library_play_track">Воспроизвести %1$s</string>
 
+    <string name="artist_popular_playing">Играют популярные треки</string>
+    <string name="home_return_my_wave">Вернуться к моей волне</string>
     <string name="home_my_wave">Моя волна</string>
     <string name="home_hero_open_player">Открыть полный плеер</string>
     <string name="home_context_energy">Энергичное</string>

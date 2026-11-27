@@ -18,7 +18,6 @@ import app.autplay.ui.core.ListAnchor
 import app.autplay.ui.player.NowPlayingRouteActions
 import app.autplay.ui.player.NowPlayingRouteRenderer
 import app.autplay.ui.player.PlayerServerConnection
-import app.autplay.ui.player.NowPlayingTasteUiState
 import app.autplay.ui.player.PlaybackMiniPlayer
 import app.autplay.ui.player.PlaybackPreferenceUiState
 import app.autplay.ui.queue.QueueEditorPanel
@@ -50,7 +49,6 @@ internal data class MainAdaptiveShellState(
     val queueState: QueueEditorUiState,
     val nowPlayingFeedbackEnabled: Boolean,
     val nowPlayingPreference: PlaybackPreferenceUiState,
-    val nowPlayingTaste: NowPlayingTasteUiState,
     val sleepTimerRemainingMinutes: Int?,
     val stopAfterCurrentTrackActive: Boolean,
     val nowPlayingActions: NowPlayingRouteActions,
@@ -194,7 +192,6 @@ internal fun MainAdaptiveShell(
                 },
                 feedbackEnabled = state.nowPlayingFeedbackEnabled,
                 preference = state.nowPlayingPreference,
-                taste = state.nowPlayingTaste,
                 sleepTimerRemainingMinutes = state.sleepTimerRemainingMinutes,
                 stopAfterCurrentTrackActive = state.stopAfterCurrentTrackActive,
                 queueState = state.queueState,

@@ -459,9 +459,8 @@ class PlaybackPlayerSurfacesTest {
     }
 
     @Test
-    fun tasteExclusionControlsExposeIndependentDurableIntents() {
-        var listenExcluded: Boolean? = null
-        var sessionExcluded: Boolean? = null
+    fun playerHeaderAddsCurrentTrackWithOneTap() {
+        var addRequests = 0
         composeRule.setContent {
             AutPlayTheme {
                 NowPlayingScreen(
@@ -476,25 +475,16 @@ class PlaybackPlayerSurfacesTest {
                     onDislike = {},
                     feedbackEnabled = true,
                     onObservingChanged = {},
-                    listenExcludedFromTaste = false,
-                    sessionExcludedFromTaste = true,
-                    listenTasteActionAvailable = true,
-                    sessionTasteActionAvailable = true,
-                    onSetCurrentListenTasteExcluded = { listenExcluded = it },
-                    onSetSessionTasteExcluded = { sessionExcluded = it },
+                    onAddToPlaylist = { addRequests++ },
                 )
             }
         }
 
-        composeRule.onNodeWithTag("taste-exclude-listen").assertDoesNotExist()
-        composeRule.onNodeWithTag("player-more").performClick()
-        composeRule.onNodeWithTag("player-recommendations").performClick()
-        composeRule.onNodeWithTag("taste-exclude-listen").performScrollTo().performClick()
-        composeRule.onNodeWithTag("taste-exclude-session").performScrollTo().performClick()
-        composeRule.runOnIdle {
-            assertEquals(true, listenExcluded)
-            assertEquals(false, sessionExcluded)
-        }
+        composeRule.onNodeWithTag("player-more").assertDoesNotExist()
+        composeRule.onNodeWithTag("player-recommendations").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription(context.getString(R.string.playlist_add_selected))
+            .assertIsDisplayed().performClick()
+        composeRule.runOnIdle { assertEquals(1, addRequests) }
     }
 
     @Test
@@ -602,7 +592,7 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithTag("player-download-track").assertIsDisplayed()
         composeRule.onNodeWithTag("player-sleep-timer").assertIsDisplayed()
         app.autplay.saveUiScreenshot("player-connected")
-        composeRule.onNodeWithTag("player-recommendations").assertDoesNotExist()
+        composeRule.onNodeWithTag("player-add-to-playlist").assertDoesNotExist()
         composeRule.onNodeWithTag("player-open-queue").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("queue-editor").assertIsDisplayed()
         composeRule.onNodeWithText(context.getString(R.string.queue_editor_empty)).assertIsDisplayed()

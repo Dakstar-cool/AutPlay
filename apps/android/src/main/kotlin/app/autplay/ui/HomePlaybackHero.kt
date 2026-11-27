@@ -67,6 +67,7 @@ public data class HomePlaybackHeroUiState(
     public val liked: Boolean,
     public val playPauseEnabled: Boolean = true,
     public val playbackKey: String? = trackId,
+    public val queueArtist: String? = null,
 )
 
 public fun buildHomePlaybackHeroUiState(
@@ -85,6 +86,7 @@ public fun buildHomePlaybackHeroUiState(
             liked = currentTrackLiked,
             playPauseEnabled = playerState.controls is PlaybackControlGate.Allowed,
             playbackKey = playerState.mediaId,
+            queueArtist = app.autplay.application.playback.ArtistPlayback.from(playerState.context, playerState.mediaId)?.name,
         )
     }
     val fallback = homeState.continueListening?.let {
@@ -139,10 +141,14 @@ public fun HomePlaybackHero(
             .waveGlow(coverTint, secondaryTint, colors.background)
             .padding(start = 24.dp, end = 24.dp, top = topChromePadding + 6.dp, bottom = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
         Spacer(Modifier.height(6.dp))
-        WaveHeadline(artist, if (onOpenArtist == null) Modifier else Modifier
+        if (state.queueArtist != null) {
+            Text(stringResource(R.string.artist_popular_playing), style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center)
+        }
+        WaveHeadline(state.queueArtist ?: artist, if (onOpenArtist == null) Modifier else Modifier
             .testTag("hero-open-artist").clickable(onClickLabel = stringResource(R.string.detail_open_artist),
                 onClick = onOpenArtist))
         Spacer(Modifier.height(8.dp))
@@ -192,7 +198,7 @@ internal fun HomeWaveStartHero(
         modifier.fillMaxWidth().waveGlow(Color(0xFFD26539), Color(0xFFB85083), colors.background)
             .padding(horizontal = 24.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
         Spacer(Modifier.height(32.dp))
         WaveHeadline(stringResource(R.string.home_my_wave))

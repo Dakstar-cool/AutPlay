@@ -170,7 +170,6 @@ import app.autplay.ui.UiDestination
 import app.autplay.ui.WelcomeOnboardingScreen
 import app.autplay.ui.player.PlaybackPreferenceUiState
 import app.autplay.ui.player.playerServerConnection
-import app.autplay.ui.player.NowPlayingTasteUiState
 import app.autplay.ui.history.HistoryUiActions
 import app.autplay.ui.history.HistoryUiState
 import app.autplay.ui.downloads.DownloadsUiActions
@@ -1757,16 +1756,17 @@ private fun OfflineLibraryScreen(
     val artistId = coreProductState.selectedDetail?.takeIf {
         it.kind in setOf(DetailKind.Artist, DetailKind.ArtistTracks, DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums)
     }?.stableId
+    val catalogArtist = coreProductState.selectedDetail?.takeIf { it.kind == DetailKind.CatalogArtistTracks }?.stableId
     val artistRanking = rememberArtistRanking(context, binding,
-        presentedArtistDetail?.summary?.key?.artistId?.value ?: artistId, presentedArtistDetail?.summary)
+        presentedArtistDetail?.summary?.key?.artistId?.value ?: artistId ?: catalogArtist, presentedArtistDetail?.summary,
+        presentedArtistDetail?.summary?.name ?: coreProductState.selectedDetail?.label)
     // Curated catalogue alias for the band whose legacy imports use several spellings.
-    val publicArtistId = artistRanking.artistMbid ?: app.autplay.application.artist.ARTIST_25_17_MBID.takeIf {
+    val publicArtistId = artistRanking.artistMbid?.takeIf { catalogArtist == null || it == catalogArtist } ?: app.autplay.application.artist.ARTIST_25_17_MBID.takeIf {
         presentedArtistDetail?.summary?.let { artist -> artist.name == "25/17" &&
             artist.preferenceByName && artist.disambiguation.isNullOrBlank() &&
                 artist.countryCode in setOf(null, "RU") && artist.artistType in setOf(null, "GROUP", "UNKNOWN") } == true
     }
     val artistSection = coreProductState.selectedDetail?.kind
-    val catalogArtist = coreProductState.selectedDetail?.takeIf { it.kind == DetailKind.CatalogArtistTracks }?.stableId
     val overviewState = rememberArtistOverview(context, binding, catalogArtist ?: publicArtistId)
     val overview = overviewState.page
     val catalogArtistName = coreProductState.selectedDetail?.label
@@ -1801,13 +1801,13 @@ private fun OfflineLibraryScreen(
     }
     val onArtistOverview = artistSection == DetailKind.Artist
     val publicEditions = overview?.releases?.takeIf { onArtistOverview && !it.truncated }
-    val publicRecordings = overview?.tracks?.takeIf { onArtistOverview && !it.truncated }
+    val publicRecordings = overview?.tracks?.takeIf { (onArtistOverview || catalogArtist != null) && !it.truncated }
     var expandArtistCatalog by remember(binding, artistId) { mutableStateOf(false) }
     val previewOnly = onArtistOverview && !expandArtistCatalog
     val editionPages = rememberArtistCatalogPages(context, binding, publicArtistId.takeIf {
         artistSection == DetailKind.ArtistAlbums || (onArtistOverview && publicEditions == null && !overviewState.loading)
     }, editions = true, firstPageOnly = previewOnly)
-    val recordingPages = rememberArtistCatalogPages(context, binding, publicArtistId.takeIf {
+    val recordingPages = rememberArtistCatalogPages(context, binding, catalogArtist?.takeIf { publicRecordings == null && !overviewState.loading } ?: publicArtistId.takeIf {
         artistSection == DetailKind.ArtistTracks || artistSection == DetailKind.ArtistCollaborations ||
             (onArtistOverview && publicRecordings == null && !overviewState.loading)
     }, editions = false, firstPageOnly = previewOnly)
@@ -1844,6 +1844,9 @@ private fun OfflineLibraryScreen(
         albumTracklist = tracklist,
         navigationDepth = detailHistory.size,
         collectionLiked = collectionLiked,
+        playArtistTracks = { id, name, tracks ->
+            coreCommandActions.startArtistTracks(app.autplay.application.playback.ArtistPlayback(id, name, catalogArtist != null), tracks)
+        },
         setCollectionLiked = { liked -> collectionPreference?.let { (kind, target) -> scope.launch {
             try { preferences.record(app.autplay.data.local.CollectionPreferenceEvent(owner = preferenceOwner,
                 kind = kind, target = target, liked = liked,
@@ -1873,7 +1876,7 @@ private fun OfflineLibraryScreen(
         expandArtistCatalog = { expandArtistCatalog = true },
         retryAlbums = editionPages.retry,
         publicRecordings = publicRecordings?.items ?: recordingPages.items,
-        publicCounts = artistRanking.publicCounts,
+        publicCounts = artistRanking.publicCounts.takeIf { catalogArtist == null || artistRanking.artistMbid == catalogArtist }.orEmpty(),
         libraryRecordings = artistRanking.libraryRecordings,
         recordingsIncomplete = recordingPages.incomplete,
         recordingsLoading = coreDetailState.artistContentLoading || artistRanking.loading || recordingPages.loading || (onArtistOverview && overviewState.loading),
@@ -1883,7 +1886,11 @@ private fun OfflineLibraryScreen(
             libraryReleases.associate { it.stableId to it.artworkTrackId }
         },
         subjectArtistCredits = presentedSubjectArtistCredits,
-    )
+    ).let { detail ->
+        if (selectedCollection?.kind == DetailKind.Artist || catalogArtist != null) {
+            detail.copy(artistPlaybackTracks = app.autplay.ui.rememberArtistPlaybackTracks(context, binding, detail, artistRanking.loading))
+        } else detail
+    }
     val playingTrackId = if (playerState.mediaId != null) playerState.localTrackRefId
         else homeScreenState.continueListening?.trackId ?: homeScreenState.recentlyPlayed.firstOrNull()?.id
     val playingArtists = if (playingTrackId != null) {
@@ -1896,6 +1903,7 @@ private fun OfflineLibraryScreen(
     val searchPersonal = remember(context, activeProfileId, preferenceOwner, coreProductRepository, artistCatalogPort) {
         PersonalLibrarySearch(AutPlayRuntime.database(context), coreProductRepository, artistCatalogPort, activeProfileId, preferenceOwner)::find
     }
+    val queueArtist = app.autplay.application.playback.ArtistPlayback.from(playerState.context, playerState.mediaId)
     val coreRouteActions = CoreProductRouteActions(
         seekHome = { target ->
             playerAdapter.beginSeek(target)
@@ -1906,7 +1914,10 @@ private fun OfflineLibraryScreen(
         },
         searchPersonal = searchPersonal,
         playReleaseEntry = { id -> presentedReleaseDetail?.let { coreCommandActions.startReleaseEntry(it, id) } },
-        openHeroArtist = when (playingArtists.size) {
+        openHeroArtist = if (queueArtist != null) ({
+            openCoreDetail(DetailTarget(if (queueArtist.fromCatalog) DetailKind.CatalogArtistTracks else DetailKind.Artist,
+                queueArtist.artistId, queueArtist.name))
+        }) else when (playingArtists.size) {
             0 -> null
             1 -> { { openCoreDetail(DetailTarget(DetailKind.Artist, playingArtists.single().key.artistId.value)) } }
             else -> { { artistPickerOpen = true } }
@@ -1984,8 +1995,6 @@ private fun OfflineLibraryScreen(
         playbackOwner = playbackOwner,
         currentTrackRefId = { playbackState.localUserTrackRefId },
         currentQueueEntryId = { playbackState.queueEntryId },
-        currentQueueSnapshotId = { playbackState.queueSnapshotId },
-        currentListeningEventId = { playbackState.listeningEventId },
         scope = scope,
         sliceRepository = sliceRepository,
         binding = { binding },
@@ -2383,13 +2392,6 @@ private fun OfflineLibraryScreen(
                 "DISLIKED" -> PlaybackPreferenceUiState.Disliked
                 else -> PlaybackPreferenceUiState.Neutral
             },
-            nowPlayingTaste = NowPlayingTasteUiState(
-                listenExcluded = playbackState.listenExcludedFromTaste,
-                sessionExcluded = playbackState.sessionExcludedFromTaste,
-                listenActionAvailable = playbackState.listeningEventId != null,
-                sessionActionAvailable = playbackState.queueSnapshotId != null,
-                errorCode = playbackState.tasteExclusionError,
-            ),
             sleepTimerRemainingMinutes = sleepTimerRemainingMinutes,
             stopAfterCurrentTrackActive = playbackState.stopAfterQueueEntryId == playbackState.queueEntryId,
             nowPlayingActions = nowPlayingRouteActions,

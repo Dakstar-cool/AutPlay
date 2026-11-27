@@ -105,13 +105,15 @@ public fun AutPlayAdaptiveShell(
         modifier = modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            AutPlayTopBar(
-                destination = selectedDestination,
-                canNavigateBack = canNavigateBack,
-                onNavigateBack = onNavigateBack,
-                onListenTogether = { onDestinationSelected(UiDestination.WaveRooms) },
-                onSettingsClick = onSettingsClick,
-            )
+            if (selectedDestination != UiDestination.NowPlaying) {
+                AutPlayTopBar(
+                    destination = selectedDestination,
+                    canNavigateBack = canNavigateBack,
+                    onNavigateBack = onNavigateBack,
+                    onListenTogether = { onDestinationSelected(UiDestination.WaveRooms) },
+                    onSettingsClick = onSettingsClick,
+                )
+            }
         },
     ) { topBarPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(topBarPadding).consumeWindowInsets(topBarPadding)) {
@@ -324,7 +326,7 @@ private fun AutPlayTopBar(
 ) {
     CenterAlignedTopAppBar(
         title = {
-            if (destination != UiDestination.Home && destination != UiDestination.NowPlaying) {
+            if (destination != UiDestination.Home) {
                 Text(
                     stringResource(topBarTitle(destination)),
                     style = MaterialTheme.typography.titleLarge,
@@ -339,7 +341,7 @@ private fun AutPlayTopBar(
                     UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
                     modifier = Modifier.testTag("home-listen-together"),
                 )
-                if (canNavigateBack && destination != UiDestination.Home && destination != UiDestination.NowPlaying) {
+                if (canNavigateBack && destination != UiDestination.Home) {
                     AutPlayIconButton(AutPlayIcon.Back, R.string.action_back, onNavigateBack)
                 }
             }

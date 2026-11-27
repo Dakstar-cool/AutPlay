@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.Flow
 data class ArtistAppearanceRow(@Embedded val link: CatalogArtistCreditLinkEntity, val plays: Int, val guest: Boolean)
 
 data class TrackListenCount(val trackId: String, val plays: Int)
+data class ArtistPlaybackRef(val trackId: String, val mbid: String?)
 data class HeardCatalogueTrack(val mbid: String?, val trackId: String, val recordingId: String?,
     val title: String?, val artist: String?, val lastPlayedMs: Long)
 
@@ -1347,6 +1348,23 @@ interface RecommendationPackDao {
 
 @Dao
 interface SearchDao {
+    @Query("""SELECT u.local_user_track_ref_id AS trackId, json_extract(m.payload_json, '$.fields.mb_recording_id') AS mbid
+        FROM user_track_ref u LEFT JOIN track_metadata_projection m ON m.server_profile_id=u.server_profile_id
+            AND m.local_user_track_ref_id=u.local_user_track_ref_id
+        WHERE u.server_profile_id=:profile AND u.deleted_at_ms IS NULL
+            AND (u.local_user_track_ref_id IN (:refs) OR json_extract(m.payload_json, '$.fields.mb_recording_id') IN (:mbids))
+            AND ((:vault AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL AND u.resolution_status='RESOLVED')
+                OR EXISTS (SELECT 1 FROM user_track_ref sibling JOIN local_audio_state a
+                    ON a.local_user_track_ref_id=sibling.local_user_track_ref_id
+                    WHERE sibling.server_profile_id=:profile AND sibling.deleted_at_ms IS NULL
+                    AND (sibling.local_user_track_ref_id=u.local_user_track_ref_id OR sibling.server_recording_id=u.server_recording_id
+                        OR (sibling.local_recording_id=u.local_recording_id AND (sibling.server_recording_id IS NULL OR u.server_recording_id IS NULL)))
+                    AND a.status='AVAILABLE' AND (a.persisted_uri_permission=1 OR a.content_uri LIKE 'content://media/%'))
+                OR EXISTS (SELECT 1 FROM download_intent d WHERE d.local_user_track_ref_id=u.local_user_track_ref_id
+                    AND COALESCE(d.server_profile_id,'legacy-unscoped')=:profile AND d.state='COMPLETED' AND d.media3_download_id IS NOT NULL))
+        ORDER BY u.local_user_track_ref_id""")
+    fun artistPlaybackRefs(profile: String, refs: List<String>, mbids: List<String>, vault: Boolean): Flow<List<ArtistPlaybackRef>>
+
     @Query("""
         SELECT u.local_user_track_ref_id FROM user_track_ref u
         WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL

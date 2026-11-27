@@ -289,7 +289,7 @@ public fun HomeProductScreen(
     LaunchedEffect(session, playerState.isPlaying) {
         if (session == null || playerState.isPlaying) playedSession = session
     }
-    val showArtwork = heroState.hasActivePlayback && (playerState.isPlaying || playedSession == session)
+    val showArtwork = heroState.hasActivePlayback && (heroState.queueArtist != null || playerState.isPlaying || playedSession == session)
     val listState = rememberLazyListState()
     val showFirstTrack = state.localMode && state.localLibraryEmpty && heroState.trackId == null && !heroState.hasActivePlayback
     Box(Modifier.fillMaxWidth().padding(contentPadding)) {
@@ -353,7 +353,7 @@ public fun HomeProductScreen(
             item(key = "home:start-wave") {
                 OutlinedButton(onClick = onStartMyWave, enabled = myWaveAllowed,
                     modifier = Modifier.fillMaxWidth().testTag("home-my-wave")) {
-                    Text(stringResource(R.string.home_my_wave))
+                    Text(stringResource(if (heroState.queueArtist == null) R.string.home_my_wave else R.string.home_return_my_wave))
                 }
             }
         }
