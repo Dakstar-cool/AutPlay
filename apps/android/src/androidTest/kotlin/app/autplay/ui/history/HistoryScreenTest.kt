@@ -1,6 +1,9 @@
 package app.autplay.ui.history
 
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.unit.height
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -61,6 +64,33 @@ class HistoryScreenTest {
         }
         compose.onNodeWithText(context.getString(R.string.history_open_library)).performClick()
         compose.runOnIdle { check(opened) }
+    }
+
+    @Test fun centersExactListenAfterLoadingEvenWhenEveryEntryHasTheSameTrack() {
+        checkCentered("event-27")
+    }
+
+    @Test fun centersActiveListenBeforeItHasBeenSaved() {
+        checkCentered("still-playing")
+    }
+
+    @Test fun centersLastEvent() {
+        checkCentered("event-49")
+    }
+
+    private fun checkCentered(id: String) {
+        val loading = mutableStateOf(true)
+        val items = (0..49).map { item("event-$it") }
+        compose.setContent {
+            AutPlayTheme {
+                HistoryScreen(HistoryUiState(items = if (loading.value) emptyList() else items, loading = loading.value,
+                    current = CurrentHistoryListen(id, "track", "Repeated", "Artist")), HistoryUiActions(), PaddingValues())
+            }
+        }
+        compose.runOnIdle { loading.value = false }
+        val list = compose.onNodeWithTag("history-list").getUnclippedBoundsInRoot()
+        val row = compose.onNodeWithTag("history-$id").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals((list.top + list.height / 2).value, (row.top + row.height / 2).value, 2f)
     }
 
     private fun item(id: String) = HistoryItem(id, "track", "Repeated", "Artist", 1, 1_000, 2_000, .5, false)

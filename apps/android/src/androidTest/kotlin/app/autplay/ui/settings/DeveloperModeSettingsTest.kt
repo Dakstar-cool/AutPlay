@@ -34,6 +34,7 @@ class DeveloperModeSettingsTest {
                         settings,
                         { settings = it(settings) },
                         {}, {}, {}, {}, {},
+                        checkConnection = {},
                         onRefreshDeveloperMode = { refreshes++ },
                         page = app.autplay.ui.UiDestination.SettingsDiagnostics, onNavigate = {},
                     )

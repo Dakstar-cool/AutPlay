@@ -39,12 +39,15 @@ class MusicRoute(_PrivateAutomationRoute):
             try:
                 return await handler(request)
             except MusicError as error:
+                headers = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
+                if error.retry_after_seconds is not None:
+                    headers["Retry-After"] = str(error.retry_after_seconds)
                 raise ApiError(
                     error.code,
                     error.message,
                     error.status_code,
                     retryable=error.retryable,
-                    headers={"Cache-Control": "private, no-store", "Vary": "Authorization"},
+                    headers=headers,
                 ) from error
 
         return run

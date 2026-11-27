@@ -5,12 +5,13 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 import pytest
+
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.artist_overview import artist_overview_view, build_artist_overview
 from autplay.application.catalog_downloads import CatalogDownloads
@@ -46,24 +47,20 @@ def test_catalogue_card_is_namespaced_evidence_and_never_a_selected_source(
         assert view["can_browse_tracks"] is False
 
 
-def test_official_release_priority_uses_only_requested_recordings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_official_release_priority_uses_only_requested_recordings() -> None:
     artist = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
     first, other = uuid4(), uuid4()
     document = json.dumps({"recordings": [{"id": str(first)}, {"id": str(uuid4())}]}).encode()
-    reader = Mock(side_effect=[MetadataProviderError("metadata_provider_busy"), document, None])
-    pause = Mock()
-    monkeypatch.setattr("autplay.application.music_discovery.time.sleep", pause)
+    reader = Mock(side_effect=[document, MetadataProviderError("metadata_provider_busy"), None])
     service = MusicDiscoveryService(Mock(), read_public=reader)
     assert service.official_recordings(artist, [first, other]) == {str(first)}
-    pause.assert_called_once()
     principal, url = reader.call_args.args
     params = parse_qs(urlsplit(url).query)
     assert principal == artist and params["limit"] == ["2"]
     assert params["query"] == [
         "status:official AND (" + " OR ".join(f'rid:"{r}"' for r in sorted([first, other])) + ")"
     ]
+    assert service.official_recordings(artist, [first]) == set()
     assert service.official_recordings(artist, [first]) == set()
 
 
@@ -102,6 +99,33 @@ def test_disambiguation_only_versions_survive_lookup_and_conflicting_titles_need
     session = replace(card, disambiguation="Stabal Session")
     assert session.download_search_query == "Artist Song (Stabal Session)"
     assert replace(session, recording_title="Song (Another Session)").download_search_query is None
+
+
+def test_discography_uses_the_next_matching_audio_if_the_first_source_disappears() -> None:
+    sources = Mock()
+    acq = str(uuid4())
+    sources.status.return_value = {
+        "acquisition_id": acq,
+        "state": "FAILED",
+        "error_code": "provider_source_unavailable",
+    }
+    sources.select.return_value = {"acquisition_id": str(uuid4()), "state": "READY"}
+    service = CatalogDownloads(Mock(), Mock(), Mock(), sources)
+    actor = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    recording, operation, search = uuid4(), uuid4(), uuid4()
+    item: dict[str, Any] = {
+        "state": "queued",
+        "acquisition": acq,
+        "candidate": "unavailable",
+        "search": str(search),
+        "alternate_candidates": ["second"],
+    }
+    state = {"recordings": {str(recording): item}, "poll": 0}
+    service._download(actor, operation, state)
+    assert item["state"] == "available" and "acquisition" not in item
+    service._download(actor, operation, state)
+    sources.select.assert_called_once_with(actor, search, "second", recording_mbid=recording)
+    assert item["state"] == "vault"
 
 
 def test_discography_prefers_the_official_standard_recording_and_keeps_distinct_editions() -> None:
@@ -290,6 +314,105 @@ def test_ranking_failure_preserves_artist_identity_and_skips_unrelated_recording
     service.read_public = lambda *_: None
     unavailable = service.artist_ranking(owner, artist)
     assert unavailable["artist_mbid"] == str(artist) and unavailable["ranking_available"] is False
+
+
+def test_artist_name_fallback_requires_one_exact_match_and_a_complete_result() -> None:
+    group, other, local = uuid4(), uuid4(), uuid4()
+    principal = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    cache = Mock(spec_set=CatalogPageCache)
+    cache.artist_recordings.return_value = (None, {})
+    cache.read.side_effect = lambda key, read: (
+        read() if key.startswith("musicbrainz:query-v1:") else {}
+    )
+    rows = [
+        {"id": str(other), "name": "ICE NINE KILLERS", "country": "AU"},
+        {"id": str(group), "name": "Ice Nine Kills", "country": "US"},
+    ]
+    doc = {"count": 2, "artists": rows}
+
+    def read(actor: Principal, url: str) -> bytes:
+        assert parse_qs(urlsplit(url).query)["query"] == ['artist:"Ice Nine Kills"']
+        return json.dumps(doc).encode()
+
+    service = MusicDiscoveryService(lambda _: nullcontext(Provider()), cache, read)
+
+    def resolve() -> dict[str, object]:
+        return service.artist_ranking(principal, local, "Ice Nine Kills")
+
+    assert resolve()["artist_mbid"] == str(group)
+    rows[0]["name"] = "ICE NINE KILLS"
+    assert "artist_mbid" not in resolve()
+    assert service.artist_ranking(principal, local, "Ice Nine Kills", "US")["artist_mbid"] == str(
+        group
+    )
+    doc["count"] = 51
+    assert "artist_mbid" not in resolve()
+
+
+def test_late_indexed_album_newer_than_last_release_enters_an_existing_overview() -> None:
+    artist, old, new = uuid4(), uuid4(), uuid4()
+
+    def release(identity: UUID, title: str, day: str) -> MusicDiscoveryCard:
+        return MusicDiscoveryCard(
+            MusicDiscoveryEntity.RELEASE, identity, title, release_id=identity, release_date=day
+        )
+
+    class DelayedIndex(Provider):
+        def artist_releases(
+            self, artist_id: object, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            return MusicDiscoveryPage(
+                (release(old, "Play Dead", "2026-06-26"),), limit, offset, 1, 1
+            )
+
+        def recent_artist_releases(
+            self, artist_id: UUID, start: date, end: date, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            assert start <= date(2026, 11, 9) <= end
+            return MusicDiscoveryPage(
+                (release(new, "A Very Vicious Christmas", "2026-11-09"),), limit, offset, 1, 1
+            )
+
+    provider = DelayedIndex()
+    saved = build_artist_overview(provider, artist, None, date(2026, 11, 25))
+    page = build_artist_overview(provider, artist, saved, date(2026, 11, 27))
+    assert [row["release_id"] for row in cast(list[dict[str, object]], page["latest"])] == [
+        str(new),
+        str(old),
+    ]
+
+
+def test_recent_release_index_failure_resumes_from_edition_browse() -> None:
+    artist = uuid4()
+
+    class FallbackProvider(Provider):
+        def recent_artist_releases(
+            self, artist_id: UUID, start: date, end: date, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            raise MetadataProviderError("metadata_provider_unavailable", retryable=True)
+
+    provider = Mock(spec_set=FallbackProvider)
+    edition = MusicDiscoveryCard(
+        MusicDiscoveryEntity.RELEASE,
+        uuid4(),
+        "New single",
+        release_id=uuid4(),
+        release_date="2026-11-09",
+    )
+    provider.artist_tracks.return_value = MusicDiscoveryPage((), 25, 0, 0, 0)
+    provider.artist_releases.side_effect = [
+        MusicDiscoveryPage((), 25, 0, 0, 0),
+        MusicDiscoveryPage((edition,), 50, 0, 1, 1),
+    ]
+    provider.recent_artist_releases.side_effect = MetadataProviderError(
+        "metadata_provider_unavailable", retryable=True
+    )
+    base = build_artist_overview(provider, artist, None, date(2026, 11, 25))
+    pending = build_artist_overview(provider, artist, base, date(2026, 11, 27))
+    assert pending["browse_latest"] and pending["delta_offset"] == 0
+    final = build_artist_overview(provider, artist, pending, date(2026, 11, 27))
+    assert final["latest"] == [edition.view()] and final["delta_offset"] is None
+    provider.recent_artist_releases.assert_called_once()
 
 
 def test_artist_snapshot_updates_latest_without_rereading_tracks_or_replacing_editions() -> None:

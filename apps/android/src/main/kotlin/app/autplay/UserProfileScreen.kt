@@ -18,9 +18,16 @@ import app.autplay.ui.social.SocialPanel
 import app.autplay.ui.social.SocialPublicIdPanel
 import app.autplay.ui.statistics.OwnerProfileStatisticsCard
 
+@androidx.annotation.StringRes
+internal fun settingsAccountSummary(profile: ProfilePairingUiState, linked: Boolean): Int = when {
+    profileRequiresConnectionAttention(profile) -> R.string.settings_account_attention
+    linked -> R.string.settings_account_linked
+    else -> R.string.settings_account_local_summary
+}
+
 internal fun profileRequiresConnectionAttention(profile: ProfilePairingUiState): Boolean {
-    val connected = profile.pairing is PairingState.Connected
-    return profile.pairing !in listOf(PairingState.NotConnected, PairingState.Cancelled) && !connected ||
+    return profile.pairing is PairingState.AwaitingTrust || profile.pairing is PairingState.AwaitingConfirmation ||
+        profile.pairing is PairingState.Blocked ||
         publicRegistrationBlocksOrdinaryFirstBind(profile.publicAccountRegistration) ||
         profile.publicAccountRegistration is PublicAccountRegistrationState.Blocked ||
         profile.localDataChoiceRequired || profile.localDataReview != null ||

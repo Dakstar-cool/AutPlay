@@ -50,7 +50,8 @@ private fun deviceBatch(db: AutPlayDatabase, profile: String, refs: Set<String>)
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? = null, tracks: List<String?>? = null) {
+internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? = null, tracks: List<String?>? = null,
+    libraryArtist: app.autplay.application.artist.ArtistSummary? = null, artistMbid: String? = null) {
     val context = LocalContext.current
     val settings by remember(context) { applicationNonSecretSettingsStore(context).settings }.collectAsStateWithLifecycle(initialValue = null)
     val profile = settings?.activeServerProfileId?.value
@@ -77,7 +78,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         if (kind == "artist") Text(stringResource(R.string.music_need_server), style = MaterialTheme.typography.bodySmall)
         return
     }
-    val scope = if (kind == "artist") "studio-discography" else kind
+    val scope = if (kind == "artist") "full-discography" else kind
     key(profile, user, scope, id) {
         val target = "$profile:$user:$scope:$id:false"
         val store = remember { CollectionDownloadStore(context) }
@@ -92,7 +93,11 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                 manager.getWorkInfosForUniqueWorkFlow("catalog-download:$operation:true")
             }.collectAsStateWithLifecycle(initialValue = null).value
         }
-        val work = workList?.firstOrNull { !it.state.isFinished } ?: workList?.firstOrNull()
+        val work = workList?.firstOrNull { it.state == WorkInfo.State.RUNNING }
+            ?: workList?.firstOrNull { !it.state.isFinished }
+            ?: workList?.firstOrNull { it.state == WorkInfo.State.FAILED && it.outputData.getString("error") != null }
+            ?: workList?.firstOrNull { it.state == WorkInfo.State.FAILED }
+            ?: workList?.firstOrNull()
         val requested = remember(tracks) { tracks?.filterNotNull()?.toSet() }
         val missing = tracks?.count { it == null } ?: 0
         val refs = requested ?: result?.refs.orEmpty()
@@ -142,15 +147,18 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             busy -> stringResource(R.string.music_downloading)
             else -> title
         }
-        val enabled = !busy && !complete && tracks?.isEmpty() != true && (refs.isEmpty() || device != null)
+        val enabled = !busy && (!complete || kind == "artist") && tracks?.isEmpty() != true && (refs.isEmpty() || device != null)
         val description = listOfNotNull(label, itemTitle, caption).joinToString(" · ")
         Row(modifier = Modifier.testTag("download-$kind-$id").semantics { contentDescription = description }
             .clickable(enabled = enabled, role = Role.Button) {
-                // A preview created by an older client can already hold a complete catalogue scan.
-                val op = operation?.takeIf { tracks == null && result == null && work == null } ?: UUID.randomUUID().toString()
+                val previousError = work?.outputData?.getString("error")
+                val resume = tracks == null && result == null &&
+                    previousError !in setOf("catalog_download_missing", "music_operation_conflict")
+                val op = operation?.takeIf { resume } ?: UUID.randomUUID().toString()
                 starting = op
                 store.begin(target, op, requested.orEmpty(), missing)
-                CatalogDownloadWorker.enqueue(context, profile, user, op, kind, if (tracks == null) id else op, false, true)
+                CatalogDownloadWorker.enqueue(context, profile, user, op, kind, if (tracks == null) artistMbid ?: id else op, false, true,
+                    resolveArtist = libraryArtist?.takeIf { artistMbid == null })
             }, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                 when {

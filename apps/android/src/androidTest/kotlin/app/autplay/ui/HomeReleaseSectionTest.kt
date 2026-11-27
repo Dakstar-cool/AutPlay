@@ -59,7 +59,7 @@ class HomeReleaseSectionTest {
                             state = HomeScreenUiState(true, false, false, items, emptyList(),
                                 localLibraryEmpty = items.isEmpty() && recentCount == 0,
                                 recentlyAdded = (1..recentCount).map { HomeTrackUiItem("track-$it", "Track $it", "Artist") }),
-                            contentPadding = PaddingValues(), onOpenListenTogether = {},
+                            contentPadding = PaddingValues(),
                             onRecommendationVisible = {}, onLike = {}, onDislike = {},
                             onOpenRelease = { opened += it },
                         )

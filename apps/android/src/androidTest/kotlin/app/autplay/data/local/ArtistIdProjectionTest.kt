@@ -57,6 +57,31 @@ class ArtistIdProjectionTest {
         } finally { db.close() }
     }
 
+    @Test fun uncreditedManualAdditionJoinsTheExistingArtistPage() = runBlocking {
+        val db = AutPlayDatabase.open(ApplicationProvider.getApplicationContext(), "manual-artist-${System.nanoTime()}.db")
+        try {
+            val catalog = db.catalogProjectionDao()
+            val port = RoomArtistCatalogPort(db)
+            val profile = ServerProfileId(PROFILE_ONE)
+            val band = "Ice Nine Kills"
+            catalog.upsertRecordings(listOf(recording("r1", RECORDING_ONE, "Play Dead"),
+                recording("r2", RECORDING_TWO, "Manual addition")))
+            db.libraryDao().upsertTrackRefs(listOf(track("t1", "r1", RECORDING_ONE, PROFILE_ONE).copy(rawArtist = band)))
+            catalog.upsertArtists(listOf(artist("a", PROFILE_ONE, ARTIST_ONE, band, null)
+                .copy(identityStatus = "ACTIVE", artistType = "UNKNOWN")))
+            catalog.upsertArtistCredits(listOf(credit("c", PROFILE_ONE, CREDIT_ONE, band)))
+            catalog.upsertArtistCreditNames(listOf(name("n", PROFILE_ONE, CREDIT_ONE, ARTIST_ONE, band)))
+            catalog.upsertArtistCreditLinks(listOf(link("l", PROFILE_ONE, "RELEASE", RELEASE_ONE, CREDIT_ONE, SCOPE_ONE)))
+            catalog.upsertArtistCreditLinkOwners(listOf(owner("o", PROFILE_ONE, "RELEASE", RELEASE_ONE, SCOPE_ONE, RECORDING_ONE)))
+            val before = port.search(profile, band).first().single()
+            assertEquals(ARTIST_ONE, before.key.artistId.value)
+            db.libraryDao().upsertTrackRefs(listOf(track("t2", "r2", RECORDING_TWO, PROFILE_ONE)
+                .copy(rawArtist = "ICE NINE KILLS", rawTitle = "Manual addition")))
+            assertEquals(before.key, port.search(profile, band).first().single().key)
+            assertTrue(port.allAppearances(before.key).any { it.localTarget == ArtistLocalTarget.Track("t2") })
+        } finally { db.close() }
+    }
+
     @Test
     fun typedPortKeepsSameNamesDistinctAndBuildsOnlyOwnerVisibleLocalTargets() = runBlocking {
         val db = AutPlayDatabase.open(ApplicationProvider.getApplicationContext(), "artist-port-${System.nanoTime()}.db")

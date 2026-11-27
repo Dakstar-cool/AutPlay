@@ -101,7 +101,7 @@ fun ServerFeaturesScreen(
     state.busyAction?.let { Text(stringResource(R.string.action_in_progress)) }
     state.stableMessage?.let { Text(stringResource(R.string.action_failed_friendly)) }
 
-    Section(stringResource(R.string.server_connection_section)) {
+    if (LocalDeveloperMode.current) Section(stringResource(R.string.server_connection_section)) {
         state.health?.let { health ->
             Text(
                 stringResource(

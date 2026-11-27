@@ -1,9 +1,9 @@
 """Private catalogue reads over one explicitly owned provider context per operation."""
 
 import base64
+import hashlib
 import json
 import re
-import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
@@ -18,11 +18,11 @@ from autplay.adapters.discogs_tracklist import (
     linked_discogs,
 )
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
-from autplay.adapters.public_track_metadata import is_cover_url
+from autplay.adapters.public_track_metadata import _lucene, is_cover_url
 from autplay.application.artist_overview import artist_overview_view, build_artist_overview
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
-from autplay.domain.catalog_artwork import image_url
+from autplay.domain.catalog_artwork import discogs_thumbnail, image_url
 from autplay.domain.music_discovery import (
     MAX_BROWSE_OFFSET,
     MAX_DISCOVERY_OFFSET,
@@ -96,6 +96,7 @@ class MusicDiscoveryService:
                 "Image temporarily unavailable.",
                 503,
                 retryable=exc.retryable,
+                retry_after_seconds=exc.retry_after_seconds,
             ) from exc
         if not isinstance(saved, str):
             raise MusicError("catalog_cover_missing", "Image unavailable.", 404)
@@ -123,6 +124,16 @@ class MusicDiscoveryService:
             )
 
         return self._cached_image(f"coverartarchive:front-500:{release}", refresh)
+
+    def discogs_release_cover(self, principal: Principal, release: int) -> bytes:
+        def refresh() -> dict[str, object]:
+            doc = self._public_document(principal, f"https://api.discogs.com/releases/{release}")
+            if doc.get("id") != release:
+                return {}
+            image = discogs_thumbnail(doc.get("thumb"))
+            return self._image(principal, image) if image else {}
+
+        return self._cached_image(f"discogs:release-thumb:{release}", refresh)
 
     def artist_portrait(self, principal: Principal, artist: UUID) -> bytes:
         def refresh() -> dict[str, object]:
@@ -164,12 +175,67 @@ class MusicDiscoveryService:
 
         return self._cached_image(f"musicbrainz:artist-portrait:{artist}", refresh)
 
-    def artist_ranking(self, principal: Principal, artist: UUID) -> dict[str, object]:
+    def artist_by_name(
+        self, principal: Principal, name: str, country: str | None, note: str | None
+    ) -> str | None:
+        if self.read_public is None:
+            return None
+        params = urlencode({"query": f'artist:"{_lucene(name)}"', "limit": 50, "fmt": "json"})
+
+        def key(value: str) -> str:
+            return " ".join(value.casefold().split())
+
+        def lookup() -> dict[str, object]:
+            return self._public_document(principal, "https://musicbrainz.org/ws/2/artist?" + params)
+
+        try:
+            digest = hashlib.sha256(params.encode()).hexdigest()
+            doc = (
+                self.page_cache.read(f"musicbrainz:query-v1:artist-name:{digest}", lookup)
+                if self.page_cache
+                else lookup()
+            )
+            rows = doc.get("artists")
+            if not isinstance(rows, list) or doc.get("count") != len(rows) or len(rows) > 50:
+                return None
+            matches = {
+                str(UUID(row["id"]))
+                for row in rows
+                if isinstance(row, dict)
+                and isinstance(row.get("name"), str)
+                and key(row["name"]) == key(name)
+                and (not country or (row.get("country") or "").upper() == country.upper())
+                and (not note or key(row.get("disambiguation") or "") == key(note))
+            }
+        except MetadataProviderError as exc:
+            raise MusicError(
+                "music_discovery_unavailable",
+                "Artist lookup is unavailable.",
+                503,
+                retryable=exc.retryable,
+                retry_after_seconds=exc.retry_after_seconds,
+            ) from exc
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise MusicError(
+                "music_discovery_unavailable", "Artist lookup is unavailable.", 503
+            ) from exc
+        return matches.pop() if len(matches) == 1 else None
+
+    def artist_ranking(
+        self,
+        principal: Principal,
+        artist: UUID,
+        name: str | None = None,
+        country: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, object]:
         empty: dict[str, object] = {"source": "ListenBrainz", "counts": {}}
         cache, reader = self.page_cache, self.read_public
         if cache is None:
             return empty
         mbid, recordings = cache.artist_recordings(principal.user_id, artist)
+        if not mbid and name:
+            mbid = self.artist_by_name(principal, name, country, note)
         if not mbid:
             return empty
 
@@ -232,6 +298,8 @@ class MusicDiscoveryService:
             limit,
             offset,
             lambda provider: provider.search(query, kind, limit=limit, offset=offset),
+            key=f"query-v1:{kind.value}:{hashlib.sha256(query.encode()).hexdigest()}",
+            maximum_offset=MAX_DISCOVERY_OFFSET,
         )
 
     def artist_overview(
@@ -251,10 +319,11 @@ class MusicDiscoveryService:
                     updated = build_artist_overview(provider, artist, previous, now.date())
                 updated.pop("retry_at", None)
                 return updated
-            except MetadataProviderError:
-                if previous is None:
+            except MetadataProviderError as error:
+                if previous is None or not error.retryable:
                     raise
-                return {**previous, "retry_at": (now + timedelta(minutes=5)).isoformat()}
+                wait = timedelta(seconds=max(5, error.retry_after_seconds))
+                return {**previous, "retry_at": (now + wait).isoformat()}
 
         def pending(doc: dict[str, object]) -> bool:
             if isinstance(retry_at := doc.get("retry_at"), str):
@@ -282,7 +351,9 @@ class MusicDiscoveryService:
                 due = pending(data)
             else:
                 data, observed = saved
-                due = pending(data) or datetime.now(UTC) - observed >= timedelta(hours=12)
+                due = pending(data) or (
+                    "retry_at" not in data and datetime.now(UTC) - observed >= timedelta(hours=12)
+                )
             if due and cache is not None:
                 schedule(update_saved)
             return {
@@ -293,7 +364,8 @@ class MusicDiscoveryService:
                     if cache is not None
                     else None
                 ),
-                "refreshing": due and cache is not None,
+                "refreshing": cache is not None
+                and (due or data.get("delta_offset") is not None or "retry_at" in data),
             }
         except MetadataProviderError as exc:
             raise MusicError(
@@ -301,6 +373,7 @@ class MusicDiscoveryService:
                 "Artist overview is unavailable.",
                 503,
                 retryable=exc.retryable,
+                retry_after_seconds=exc.retry_after_seconds,
             ) from exc
 
     def artist_releases(
@@ -346,15 +419,8 @@ class MusicDiscoveryService:
         url = "https://musicbrainz.org/ws/2/recording?" + params
         try:
             page = self._public_document(principal, url)
-        except MetadataProviderError as exc:
-            if exc.code != "metadata_provider_busy":
-                return set()
-            # Browsing a cold page just used the same rate-limited gate.
-            time.sleep(min(2, exc.retry_after_seconds))
-            try:
-                page = self._public_document(principal, url)
-            except MetadataProviderError:
-                return set()
+        except MetadataProviderError:
+            return set()
         rows = page.get("recordings")
         if not isinstance(rows, list) or len(rows) > len(ids):
             return set()
@@ -398,6 +464,7 @@ class MusicDiscoveryService:
                 "The catalogue is temporarily unavailable.",
                 503,
                 retryable=exc.retryable,
+                retry_after_seconds=exc.retry_after_seconds,
             ) from exc
         rows = public["items"]
         if not isinstance(rows, list):
@@ -438,7 +505,7 @@ class MusicDiscoveryService:
 
         if self.page_cache is None:
             return edition()
-        return self.page_cache.read(f"musicbrainz:album-edition:{release_id}", edition)
+        return self.page_cache.read(f"musicbrainz:album-edition-v2:{release_id}", edition)
 
     def _album_mb_rows(self, principal: Principal, mbid: UUID) -> list[dict[str, Any]]:
         edition = self._mb_edition(principal, mbid)
@@ -551,6 +618,7 @@ class MusicDiscoveryService:
                 "Tracklist temporarily unavailable.",
                 503,
                 retryable=exc.retryable,
+                retry_after_seconds=exc.retry_after_seconds,
             ) from exc
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise MusicError(
@@ -564,9 +632,10 @@ class MusicDiscoveryService:
         offset: int,
         action: Callable[[MusicDiscoveryProvider], MusicDiscoveryPage],
         key: str | None = None,
+        maximum_offset: int = MAX_BROWSE_OFFSET,
     ) -> dict[str, object]:
         try:
-            discovery_page_bounds(limit, offset, MAX_BROWSE_OFFSET if key else MAX_DISCOVERY_OFFSET)
+            discovery_page_bounds(limit, offset, maximum_offset)
         except MusicDiscoveryValidationError as error:
             raise MusicError(str(error), "Check the catalogue page.", 422) from error
 
@@ -589,5 +658,9 @@ class MusicDiscoveryService:
                 else "music_discovery_unavailable"
             )
             raise MusicError(
-                code, "Catalogue search is temporarily unavailable.", 503, retryable=error.retryable
+                code,
+                "Catalogue search is temporarily unavailable.",
+                503,
+                retryable=error.retryable,
+                retry_after_seconds=error.retry_after_seconds,
             ) from error

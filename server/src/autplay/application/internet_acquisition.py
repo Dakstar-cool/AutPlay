@@ -26,6 +26,7 @@ class InternetAcquisitionTarget:
     ref_id: UUID
     recording_id: UUID
     candidate_id: str
+    released_performance: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +72,12 @@ class ProviderFileReceipt:
 
 class ProviderExecutor(Protocol):
     def execute(
-        self, claim: AcquisitionClaim, fence: ActivationFence, candidate_id: str
+        self,
+        claim: AcquisitionClaim,
+        fence: ActivationFence,
+        candidate_id: str,
+        *,
+        released_performance: bool = False,
     ) -> ProviderFileReceipt:
         """Return only after verified bytes, exact tree exit and durable acknowledgement."""
         ...
@@ -142,7 +148,9 @@ class ControlledInternetAcquisitionHandler:
             context.defer_for_resource(claim.request.operation_id)
         if admitted is None:
             raise RetryableJobError("resource_service_unavailable")
-        result = self._executor.execute(claim, admitted, target.candidate_id)
+        result = self._executor.execute(
+            claim, admitted, target.candidate_id, released_performance=target.released_performance
+        )
         context.raise_if_cancelled()
         self._repository.handoff(
             claim,

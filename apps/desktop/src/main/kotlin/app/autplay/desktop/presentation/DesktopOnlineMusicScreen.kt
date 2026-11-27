@@ -1,5 +1,6 @@
 package app.autplay.desktop.presentation
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -211,6 +212,94 @@ private fun ColumnScope.OnlineMusicResults(service: DesktopOnlineMusic, lease: A
         target = value; vault = null; discovery = null; offset = 0; cursor = null; previous = emptyList(); error = false
         refresh++
     }
+    fun downloadDiscography(artist: AccountUuid) {
+        service.catalogDownloads.submit(lease, CatalogTarget("artist", artist, false), start = true, restart = true)
+        download = "artist" to artist
+    }
+    val currentArtist = target?.takeIf { it.kind == "artist" }?.entity
+    var localArtist by remember(currentArtist) { mutableStateOf(target?.localArtist) }
+    if (currentArtist != null) TextButton(onClick = { downloadDiscography(currentArtist) }) {
+        Text(if (ru) "Загрузить всю дискографию в Vault" else "Download full discography to Vault")
+    }
+    if (currentArtist != null && target?.releases == false) {
+        val name = target!!.query
+        var uniqueName by remember(lease, currentArtist, name) { mutableStateOf(false) }
+        LaunchedEffect(lease, currentArtist, name) {
+            var backoff = 15_000L
+            while (true) {
+                try {
+                    uniqueName = service.uniqueArtistName(lease, currentArtist, name)
+                    delay(app.autplay.application.server.CATALOG_PAGE_FRESH_MS)
+                    backoff = 15_000L
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) {
+                    if (!retryableMusicRequest(failure)) break
+                    delay(maxOf(backoff, (failure as? app.autplay.desktop.sync.DesktopSyncException)?.retryAfterMs ?: 0L))
+                    backoff = (2 * backoff).coerceAtMost(300_000L)
+                }
+            }
+        }
+        var after by remember(currentArtist) { mutableStateOf<AccountUuid?>(null) }
+        var owned by remember(currentArtist) { mutableStateOf(emptyList<app.autplay.application.desktop.account.AccountTrackProjection>()) }
+        var next by remember(currentArtist, after) { mutableStateOf<AccountUuid?>(null) }
+        val sync by service.syncState.collectAsState()
+        LaunchedEffect(lease, currentArtist, localArtist, uniqueName, name, after, sync.busy) {
+            if (sync.busy) return@LaunchedEffect
+            while (true) {
+                try {
+                    val page = service.libraryArtistTracks(lease, localArtist, uniqueName, name, after)
+                    owned = page.tracks
+                    next = page.next
+                }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { owned = emptyList() }
+                kotlinx.coroutines.delay(30_000)
+            }
+        }
+        if (owned.isNotEmpty() || after != null || next != null) {
+            Text(if (ru) "В моей библиотеке" else "In my library", style = MaterialTheme.typography.titleMedium)
+            Column(Modifier.heightIn(max = 168.dp).verticalScroll(rememberScrollState())) {
+                owned.forEach { row ->
+                    TextButton(onClick = { scope.launch {
+                        try { service.playLibraryTrack(lease, row.trackRefId) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { error = true }
+                    } }) { Text(row.title) }
+                }
+                if (after != null) TextButton(onClick = { after = null }) { Text(if (ru) "В начало" else "First page") }
+                if (next != null) TextButton(onClick = { after = next }) { Text(if (ru) "Далее" else "Next") }
+            }
+        }
+    }
+    var latest by remember(currentArtist) { mutableStateOf<InternetMetadataDiscoveryCard?>(null) }
+    LaunchedEffect(currentArtist, savedOnly) {
+        val id = currentArtist ?: return@LaunchedEffect
+        if (savedOnly) return@LaunchedEffect
+        var backoff = 15_000L
+        while (true) {
+            try {
+                val next = service.latestRelease(lease, id) { release, local ->
+                    latest = release
+                    localArtist = target?.localArtist ?: local
+                }
+                kotlinx.coroutines.delay(next)
+                backoff = 15_000L
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (!retryableMusicRequest(error)) break
+                kotlinx.coroutines.delay(maxOf(backoff, (error as? app.autplay.desktop.sync.DesktopSyncException)?.retryAfterMs ?: 0L))
+                backoff = (2 * backoff).coerceAtMost(300_000L)
+            }
+        }
+    }
+    if (currentArtist != null && offset == 0) latest?.let { release ->
+        ListItem(headlineContent = { Text(release.title) }, supportingContent = {
+            Text(listOfNotNull(if (ru) "Новый релиз" else "Latest release", release.releaseDate).joinToString(" · "))
+        }, leadingContent = { ReleaseCover(service, lease, release.entityId) }, modifier = Modifier.clickable {
+            target?.let { stack = stack + it }
+            open(MusicBrowse(release.title, "album", AccountUuid(release.entityId), albumArtist = release.artist))
+        })
+    }
     val album = target?.takeIf { it.entity != null && it.kind == "album" && !savedOnly }
     var showActions by remember(album, lease) { mutableStateOf(false) }
     if (album != null) {
@@ -230,22 +319,32 @@ private fun ColumnScope.OnlineMusicResults(service: DesktopOnlineMusic, lease: A
             return
         }
     }
-    LaunchedEffect(target, cursor, offset, refresh) {
+    var artistRefresh by remember(target) { mutableIntStateOf(0) }
+    LaunchedEffect(target, savedOnly) {
+        if (currentArtist != null && !savedOnly) while (true) {
+            kotlinx.coroutines.delay(app.autplay.application.server.CATALOG_PAGE_FRESH_MS)
+            artistRefresh++
+        }
+    }
+    val rankAll = target == initial && initial != null
+    LaunchedEffect(target, cursor, if (rankAll) 0 else offset, refresh, artistRefresh) {
         val value = target ?: return@LaunchedEffect
-        if (rankedCards != null) return@LaunchedEffect
-        busy = true; error = false; vault = null; discovery = null
+        busy = true; error = false
         try {
             if (source == MusicSource.Vault) vault = service.vault(lease, value.query, cursor)
             else {
-                val (page, offline) = service.discover(lease, value, offset, cache, savedOnly)
+                val (page, offline) = service.discover(lease, value, if (rankAll) 0 else offset, cache, savedOnly) {
+                    discovery = it; cached = true
+                }
                 discovery = page
                 cached = offline
-                if (target == initial && initial != null && rankedCards == null) {
+                if (rankAll) {
+                    incomplete = false
                     val rows = page.items.toMutableList()
                     var last = page
                     while (last.nextOffset != null) {
                         val next = checkNotNull(last.nextOffset)
-                        if (next <= last.offset || next > 1000) { incomplete = true; break }
+                        if (next <= last.offset || next > 1_000_000) { incomplete = true; break }
                         val following = try { service.discover(lease, value, next, cache, savedOnly).first }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { incomplete = true; break }
@@ -349,7 +448,9 @@ private fun ColumnScope.OnlineMusicResults(service: DesktopOnlineMusic, lease: A
                         if (cards.knownActionsAllowed && card.trackLookup != null) TextButton(onClick = {
                             playlistTrack = MusicCatalogueContextRequest.fromCard(card)?.let(PlaylistTrackTarget::Catalogue)
                         }) { Text(if (ru) "В плейлист" else "Add to playlist") }
-                        if (targetDownload != null) TextButton(onClick = { download = targetDownload }) {
+                        if (targetDownload != null) TextButton(onClick = {
+                            if (targetDownload.first == "artist") downloadDiscography(targetDownload.second) else download = targetDownload
+                        }) {
                             Text(if (ru) "Загрузить" else "Download")
                         }
                     }
@@ -477,7 +578,7 @@ private fun ArtistDiscography(service: DesktopOnlineMusic, lease: AccountLease, 
     var albums by remember { mutableStateOf(false) }
     LaunchedEffect(lease, artist, attempt) {
         loading = true; error = false
-        try { catalogue = service.artistCatalogue(lease, artist, cache) }
+        try { catalogue = service.artistCatalogue(lease, artist, cache, name) }
         catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { error = true }
         finally { loading = false }
     }
@@ -497,7 +598,7 @@ private fun ArtistDiscography(service: DesktopOnlineMusic, lease: AccountLease, 
                             FilterChip(selected = albums, onClick = { albums = true }, label = { Text(if (ru) "Альбомы" else "Albums") })
                         }
                         key(albums) { OnlineMusicResults(service, lease, MusicSource.Artists, ru, cache,
-                            MusicBrowse(name, "artist", resolved.mbid, albums), resolved.counts) }
+                            MusicBrowse(name, "artist", resolved.mbid, albums, localArtist = artist), resolved.counts) }
                     }
                 }
                 TextButton(onClick = close) { Text(if (ru) "Закрыть" else "Close") }
@@ -508,13 +609,30 @@ private fun ArtistDiscography(service: DesktopOnlineMusic, lease: AccountLease, 
 
 @Composable
 private fun ReleaseCover(service: DesktopOnlineMusic, lease: AccountLease, id: String) {
-    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, service, lease, id) {
-        value = try { service.cover(lease, AccountUuid(id)) }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { null }
+    val artwork = rememberReleaseCover(service, lease, "musicbrainz", id)
+    ReleaseThumbnail(id, artwork)
+}
+
+@Composable
+internal fun rememberReleaseCover(service: DesktopOnlineMusic, lease: AccountLease, source: String, id: String): androidx.compose.ui.graphics.ImageBitmap? =
+    key(service, lease, source, id) {
+        val route = remember(source, id) {
+            when (source) {
+                "discogs" -> app.autplay.desktop.sync.DomainRoute.DiscogsCover(id)
+                "musicbrainz" -> app.autplay.desktop.sync.DomainRoute.ReleaseCover(AccountUuid(id))
+                else -> null
+            }
+        }
+        produceState(route?.let { service.visibleCover(lease, it) }) {
+            if (route != null) try { service.cover(lease, route) { value = it } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { if (!retryableMusicRequest(error)) value = null }
+        }.value
     }
-    val artwork = bitmap
-    val bounds = Modifier.size(48.dp).clip(MaterialTheme.shapes.small)
+
+@Composable
+internal fun ReleaseThumbnail(id: String, artwork: androidx.compose.ui.graphics.ImageBitmap?, modifier: Modifier = Modifier) {
+    val bounds = modifier.size(48.dp).clip(MaterialTheme.shapes.small)
     if (artwork == null) app.autplay.ui.AutPlayArtworkPlaceholder(id, bounds)
     else androidx.compose.foundation.Image(artwork, null, bounds, contentScale = androidx.compose.ui.layout.ContentScale.Crop)
 }
@@ -522,8 +640,7 @@ private fun ReleaseCover(service: DesktopOnlineMusic, lease: AccountLease, id: S
 @Composable
 private fun CatalogDownloadDialog(service: DesktopOnlineMusic, lease: AccountLease, kind: String,
     id: AccountUuid, ru: Boolean, close: () -> Unit) {
-    var alternatives by remember { mutableStateOf(false) }
-    val target = remember(kind, id, alternatives) { CatalogTarget(kind, id, alternatives) }
+    val target = remember(kind, id) { CatalogTarget(kind, id, false) }
     val downloads = service.catalogDownloads
     val states by downloads.states.collectAsState()
     val progress = states[lease to target]
@@ -537,10 +654,6 @@ private fun CatalogDownloadDialog(service: DesktopOnlineMusic, lease: AccountLea
     AlertDialog(onDismissRequest = close, title = { Text(if (ru) "Загрузка в Vault" else "Download to Vault") },
         text = {
             Column {
-                if (kind == "artist") Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(alternatives, onCheckedChange = { alternatives = it }, enabled = !busy)
-                    Text(if (ru) "Включая альтернативные версии" else "Include alternate versions")
-                }
                 state?.let { job ->
                     val counts = job.counts
                     Text(if (ru) "В Vault: ${counts["vault"]} · В очереди: ${counts["queued"]} · Доступно: ${counts["available"]}"
@@ -561,7 +674,11 @@ private fun CatalogDownloadDialog(service: DesktopOnlineMusic, lease: AccountLea
             }
         }, confirmButton = {
             val start = state?.phase == "preview"
-            TextButton(enabled = !busy, onClick = {
+            if (kind == "artist") {
+                if (error && !busy) TextButton(onClick = { downloads.submit(lease, target, start = true) }) {
+                    Text(if (ru) "Повторить" else "Retry")
+                }
+            } else TextButton(enabled = !busy, onClick = {
                 downloads.submit(lease, target, start, restart = state?.phase == "complete")
             }) {
                 Text(if (start) (if (ru) "Начать" else "Start") else (if (ru) "Проверить" else "Check"))

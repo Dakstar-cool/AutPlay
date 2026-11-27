@@ -202,6 +202,10 @@ class ServerFeatureRepository(
     private val apiBaseUrl = "$serverRoot/api/v1"
     private val sessionCredentials = RefreshingSessionCredentials(apiBaseUrl, credentials, client, m5Rotation = m5Rotation, beforeRequest = beforeRequest)
 
+    suspend fun checkAccountConnection() {
+        page("/library/entries", 1)
+    }
+
     suspend fun health(): ServerHealth = withContext(Dispatchers.IO) {
         ServerHealth(
             apiReady = executePublic("$serverRoot/health/ready") in 200..299,
@@ -229,6 +233,12 @@ class ServerFeatureRepository(
     suspend fun catalogCover(id: String): ByteArray {
         catalogueUuid(id)
         return checkNotNull(authorizedRaw(Request.Builder().url("$apiBaseUrl/music/discovery/releases/$id/cover").get().build(),
+            expectBody = true, binary = true).bytes)
+    }
+
+    suspend fun discogsCover(id: String): ByteArray {
+        require(id.matches(Regex("[1-9][0-9]{0,15}")))
+        return checkNotNull(authorizedRaw(Request.Builder().url("$apiBaseUrl/music/discovery/discogs/releases/$id/cover").get().build(),
             expectBody = true, binary = true).bytes)
     }
 
@@ -370,14 +380,17 @@ class ServerFeatureRepository(
     override suspend fun discoveryReleaseTracks(id: String, limit: Int, offset: Int): InternetMetadataDiscoveryPage =
         discoveryTracks("releases", id, limit, offset)
 
-    suspend fun albumTracklist(mbid: String?, discogsId: String?, title: String?, artist: String?, year: String?): AlbumTracklist {
+    suspend fun albumTracklist(mbid: String?, discogsId: String?, title: String?, artist: String?, year: String?): AlbumTracklist =
+        decodeAlbumTracklist(albumTracklistDocument(mbid, discogsId, title, artist, year))
+
+    suspend fun albumTracklistDocument(mbid: String?, discogsId: String?, title: String?, artist: String?, year: String?): JsonObject {
         val url = "$apiBaseUrl/music/discovery/album-tracklist".toHttpUrl().newBuilder()
         mbid?.let { url.addQueryParameter("mbid", it) }
         discogsId?.let { url.addQueryParameter("discogs_id", it) }
         title?.let { url.addQueryParameter("title", it.take(500)) }
         artist?.let { url.addQueryParameter("artist", it.take(500)) }
         year?.let { url.addQueryParameter("year", it) }
-        return decodeAlbumTracklist(authorized(Request.Builder().url(url.build()).get().build()).jsonObject)
+        return authorized(Request.Builder().url(url.build()).get().build()).jsonObject
     }
 
     private suspend fun discoveryTracks(collection: String, id: String, limit: Int, offset: Int, resource: String = "tracks"): InternetMetadataDiscoveryPage {
@@ -428,9 +441,13 @@ class ServerFeatureRepository(
         return authorized(Request.Builder().url(url.build()).get().build()).jsonObject
     }
 
-    suspend fun artistRanking(artistId: String): JsonObject {
+    suspend fun artistRanking(artistId: String, name: String? = null, country: String? = null, note: String? = null): JsonObject {
         catalogueUuid(artistId)
-        val result = authorized(Request.Builder().url("$apiBaseUrl/music/discovery/library-artists/$artistId/ranking").get().build()).jsonObject
+        val url = "$apiBaseUrl/music/discovery/library-artists/$artistId/ranking".toHttpUrl().newBuilder()
+        name?.let { url.addQueryParameter("name", it) }
+        country?.let { url.addQueryParameter("country", it) }
+        note?.let { url.addQueryParameter("note", it) }
+        val result = authorized(Request.Builder().url(url.build()).get().build()).jsonObject
         check(result.requiredString("source", 30) == "ListenBrainz")
         return result
     }
@@ -1034,7 +1051,8 @@ class ServerFeatureRepository(
                     result = executeOnce(request, access, expectBody, binary)
                 }
                 if (result.status == 401 || result.status == 403) throw SessionRequiredException()
-                if (result.status !in 200..299) throw ServerFeatureHttpException.from(result.status, result.body)
+                if (result.status !in 200..299) throw ServerFeatureHttpException.from(result.status, result.body,
+                    result.headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }?.value)
                 result
             } finally {
                 access.close()

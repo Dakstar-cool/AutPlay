@@ -72,9 +72,13 @@ def build_artist_overview(
         return data
 
     if not pending:
-        data["delta_start"] = (
-            date.fromisoformat(str(data["checked_day"])) - RELEASE_OVERLAP
-        ).isoformat()
+        start = date.fromisoformat(str(data["checked_day"])) - RELEASE_OVERLAP
+        latest = data["latest"]
+        assert isinstance(latest, list)
+        if latest and (day := _release_day(latest[0])):
+            # A newly indexed edition can predate our last successful provider query.
+            start = min(start, day)
+        data["delta_start"] = start.isoformat()
         data["delta_end"] = today.isoformat()
         data["delta_offset"] = 0
     if not isinstance(provider, DatedArtistReleases):
@@ -82,9 +86,20 @@ def build_artist_overview(
     start, end = (date.fromisoformat(str(data[key])) for key in ("delta_start", "delta_end"))
     offset = data["delta_offset"]
     assert isinstance(offset, int)
-    delta: MusicDiscoveryPage = provider.recent_artist_releases(
-        artist, start, end, limit=50, offset=offset
-    )
+    delta: MusicDiscoveryPage
+    if data.get("browse_latest"):
+        delta = provider.artist_releases(artist, limit=50, offset=offset)
+    else:
+        try:
+            delta = provider.recent_artist_releases(artist, start, end, limit=50, offset=offset)
+        except MetadataProviderError as error:
+            if not error.retryable:
+                raise
+            # The search index and edition browse are independent provider endpoints.
+            # Checkpoint the switch so a failed browse can resume at its own offset.
+            data["browse_latest"] = True
+            data["delta_offset"] = 0
+            return data
     page = delta.view()
     if page["truncated"]:
         raise MetadataProviderError("metadata_response_invalid", retryable=True)
@@ -94,6 +109,7 @@ def build_artist_overview(
     data["delta_offset"] = page["next_offset"]
     if page["next_offset"] is None:
         data["checked_day"] = end.isoformat()
+        data.pop("browse_latest", None)
     return data
 
 

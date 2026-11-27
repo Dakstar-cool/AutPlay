@@ -22,7 +22,7 @@ from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.track_metadata import TrackMetadataService
 from autplay.domain.discovery import DiscoveryError
 from autplay.domain.jobs import JobKey, RetryableJobError, TerminalJobError
-from autplay.domain.music_search import SEARCH_POLICY
+from autplay.domain.music_search import ACQUISITION_POLICIES, RELEASED_PERFORMANCE_POLICY
 from autplay.domain.resource_admission import AcquisitionClaim, ResourceAdmissionError
 from autplay.domain.track_metadata import sanitize_source_metadata, source_metadata_document
 from autplay.domain.vault import Sha256Digest, VaultLimits, VerifiedStagedFile
@@ -167,6 +167,8 @@ class PostgresInternetAcquisitionRepository:
                 source.user_track_ref_id,
                 upload.target_recording_id,
                 source.candidate_id,
+                released_performance=source.selected_snapshot.get("policy")
+                == RELEASED_PERFORMANCE_POLICY,
             ),
             staging.execution_id,
             upload.upload_session_id,
@@ -183,7 +185,7 @@ class PostgresInternetAcquisitionRepository:
             if existing is not None:
                 return existing
             self._authorize(session, source)
-            if source.selected_snapshot.get("policy") != SEARCH_POLICY:
+            if source.selected_snapshot.get("policy") not in ACQUISITION_POLICIES:
                 raise TerminalJobError("provider_track_policy_rejected")
             if source.state not in {"QUEUED", "DOWNLOADING"}:
                 raise TerminalJobError("music_acquisition_unavailable")
@@ -253,6 +255,8 @@ class PostgresInternetAcquisitionRepository:
                 source.user_track_ref_id,
                 recording,
                 source.candidate_id,
+                released_performance=source.selected_snapshot.get("policy")
+                == RELEASED_PERFORMANCE_POLICY,
             )
             self._target(session, source, target)
             source.state, source.error_code, source.updated_at = (

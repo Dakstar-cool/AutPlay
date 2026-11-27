@@ -134,6 +134,15 @@ interface CatalogProjectionDao {
     @Query("SELECT observedAtMs FROM catalog_page WHERE profile=:profile AND pageKey=:key")
     fun catalogPageTimestamp(profile: String, key: String): kotlinx.coroutines.flow.Flow<Long?>
 
+    @Query("""SELECT (SELECT count(*) || ':' || coalesce(max(updated_at_ms),0) FROM user_track_ref
+        WHERE server_profile_id=:profile AND deleted_at_ms IS NULL) || ':' ||
+        (SELECT count(*) || ':' || coalesce(max(updated_at_ms),0) FROM track_metadata_projection
+        WHERE server_profile_id=:profile)""")
+    fun observeAlbumLibraryRevision(profile: String): kotlinx.coroutines.flow.Flow<String>
+
+    @Query("DELETE FROM catalog_page WHERE profile=:profile AND pageKey=:key")
+    suspend fun deleteCatalogPage(profile: String, key: String)
+
     @Upsert suspend fun putCatalogPage(row: CatalogPage)
     @Query("SELECT * FROM catalog_page WHERE profile=:profile AND pageKey=:key")
     suspend fun catalogPage(profile: String, key: String): CatalogPage?

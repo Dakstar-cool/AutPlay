@@ -21,6 +21,7 @@ import app.autplay.ui.AutPlayTheme
 import app.autplay.ui.CatalogDownloadAction
 import app.autplay.download.CollectionDownloadStore
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -37,17 +38,24 @@ class CatalogDownloadProgressTest {
     @get:Rule val compose = createComposeRule()
 
     @Test fun oneTapDiscographyShowsProgressAndFilledIconAtItsOriginalPosition() = verifyDiscography(partial = false)
+    @Test fun localArtistStartsTheResolvedDiscographyWithOneTap() = verifyDiscography(partial = false, resolveName = true)
     @Test fun unavailableRecordingsLeaveAnInlineRetry() = verifyDiscography(partial = true)
+    @Test fun interruptedDiscographyResumesTheSameOperationAfterAFullWorkerBatch() =
+        verifyDiscography(partial = false, interruptAfterBatch = true)
 
-    private fun verifyDiscography(partial: Boolean): Unit = runBlocking {
+    private fun verifyDiscography(partial: Boolean, interruptAfterBatch: Boolean = false, resolveName: Boolean = false): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = applicationNonSecretSettingsStore(context)
         val previous = store.settings.first()
         val profile = ServerProfileId(UUID.randomUUID().toString())
         val user = UserId(UUID.randomUUID().toString())
         val artist = UUID.randomUUID().toString()
-        val storeKey = "${profile.value}:${user.value}:studio-discography:$artist:false"
+        val mbid = UUID.randomUUID().toString()
+        val submitted = AtomicBoolean()
+        val storeKey = "${profile.value}:${user.value}:full-discography:$artist:false"
         val stage = AtomicInteger()
+        val discoveryPages = AtomicInteger()
+        val interrupted = AtomicBoolean()
         val credentials = AndroidKeystoreCredentialStore(context)
         val manager = WorkManager.getInstance(context)
         val batch = CollectionDownloadStore(context)
@@ -55,7 +63,23 @@ class CatalogDownloadProgressTest {
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (resolveName && request.requestUrl?.encodedPath?.endsWith("/ranking") == true) {
+                        return MockResponse().setBody("""{"source":"ListenBrainz","artist_mbid":"$mbid","counts":{}}""")
+                    }
+                    if (resolveName && request.method == "GET" && request.path?.contains("/downloads/") == true && !submitted.get()) {
+                        return MockResponse().setResponseCode(404).setBody("""{"error":{"code":"catalog_download_missing"}}""")
+                    }
+                    if (resolveName && request.path?.endsWith("/preview") == true) {
+                        submitted.set(request.body.readUtf8().contains(mbid))
+                    }
                     if (request.path?.contains("/music/discovery/downloads/") != true) return MockResponse().setResponseCode(404)
+                    if (interruptAfterBatch && request.path?.endsWith("/advance") == true && stage.get() == -1) {
+                        val page = discoveryPages.incrementAndGet()
+                        if (page <= 45) return MockResponse().setBody(
+                            """{"phase":"discovery","total":$page,"counts":{"pending":$page}}""")
+                        if (interrupted.compareAndSet(false, true)) return MockResponse().setResponseCode(503)
+                            .setBody("""{"error":{"code":"music_discovery_unavailable","retryable":false}}""")
+                    }
                     val (phase, saved, missing) = when {
                         request.path?.endsWith("/preview") == true -> Triple("discovery", 0, 0)
                         request.path?.endsWith("/advance") == true && stage.compareAndSet(-1, 0) -> Triple("preview", 0, 0)
@@ -79,12 +103,26 @@ class CatalogDownloadProgressTest {
                 store.update(account)
                 stage.set(-1)
                 compose.setContent { AutPlayTheme {
-                    if (visible.value) CatalogDownloadAction("artist", artist, "Apashe")
+                    if (visible.value) CatalogDownloadAction("artist", artist, "Ice Nine Kills",
+                        libraryArtist = if (resolveName) app.autplay.application.artist.ArtistSummary(
+                            app.autplay.application.artist.ArtistKey(profile, app.autplay.application.artist.ArtistId(artist)),
+                            "Ice Nine Kills", null, "UNKNOWN", null, null, null) else null)
                 } }
                 val tag = "download-artist-$artist"
                 compose.waitUntil(10_000) { compose.onAllNodes(androidx.compose.ui.test.hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty() }
                 compose.onNodeWithTag(tag).performClick()
+                if (interruptAfterBatch) {
+                    compose.waitUntil(60_000) {
+                        compose.onAllNodes(hasText(context.getString(R.string.download_retry_inline))).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    val original = requireNotNull(batch.operation(storeKey))
+                    val jobs = manager.getWorkInfosForUniqueWorkFlow("catalog-download:$original:true").first()
+                    assertEquals(setOf(WorkInfo.State.SUCCEEDED, WorkInfo.State.FAILED), jobs.map { it.state }.toSet())
+                    compose.onNodeWithTag(tag).performClick()
+                    assertEquals(original, batch.operation(storeKey))
+                }
                 waitText(context.getString(R.string.download_catalog_processed, 1, 4))
+                if (resolveName) assertEquals(true, submitted.get())
                 val name = "catalog-download:${requireNotNull(batch.operation(storeKey))}:true"
                 compose.runOnIdle { visible.value = false }
                 compose.waitForIdle()

@@ -15,7 +15,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.fillMaxSize
+import app.autplay.ui.CenteredPlaybackList
 import androidx.compose.ui.unit.dp
 import app.autplay.R
 import app.autplay.ui.AutPlayTokens
@@ -50,58 +52,32 @@ internal fun QueueEditorPanel(
     actions: QueueEditorUiActions,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        modifier = modifier.fillMaxWidth().testTag("queue-editor"),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
+    Column(modifier = modifier.fillMaxWidth().testTag("queue-editor"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(stringResource(R.string.queue_editor_title), style = MaterialTheme.typography.titleLarge)
-            OutlinedButton(
-                onClick = actions.clearUpcoming,
-                enabled = state.editable && state.entries.any(QueueEditorUiEntry::isUpcoming),
-            ) {
-                Text(stringResource(R.string.queue_clear_upcoming))
+            if (state.editable && state.entries.any(QueueEditorUiEntry::isUpcoming)) {
+                OutlinedButton(onClick = actions.clearUpcoming) { Text(stringResource(R.string.queue_clear_upcoming)) }
             }
         }
         when {
-            state.unavailable -> Text(
-                stringResource(R.string.queue_editor_unavailable),
-                color = MaterialTheme.colorScheme.error,
-            )
-            state.entries.isEmpty() -> Text(
-                stringResource(R.string.queue_editor_empty),
-                color = AutPlayTokens.colors.mutedText,
-            )
-            else -> state.entries.take(MAX_VISIBLE_ENTRIES).forEachIndexed { index, entry ->
-                QueueEntryRow(
-                    entry = entry,
-                    canMoveUp = entry.isUpcoming && index > 0 && state.entries[index - 1].isUpcoming,
-                    canMoveDown = entry.isUpcoming && state.entries.getOrNull(index + 1)?.isUpcoming == true,
-                    editable = state.editable,
-                    actions = actions,
-                )
+            state.unavailable -> Text(stringResource(R.string.queue_editor_unavailable), color = MaterialTheme.colorScheme.error)
+            state.entries.isEmpty() -> Text(stringResource(R.string.queue_editor_empty), color = AutPlayTokens.colors.mutedText)
+            else -> {
+                val current = state.entries.indexOfFirst { it.isCurrent }
+                CenteredPlaybackList(current, state.entries.getOrNull(current)?.queueEntryId,
+                    Modifier.fillMaxSize().testTag("queue-list"), 10.dp) {
+                    itemsIndexed(state.entries, key = { _, entry -> entry.queueEntryId }) { index, entry ->
+                        QueueEntryRow(entry,
+                            canMoveUp = entry.isUpcoming && state.entries.getOrNull(index - 1)?.isUpcoming == true,
+                            canMoveDown = entry.isUpcoming && state.entries.getOrNull(index + 1)?.isUpcoming == true,
+                            editable = state.editable, actions = actions)
+                    }
+                    if (current >= 0) item("queue:locked") {
+                        Text(stringResource(R.string.queue_current_locked), color = AutPlayTokens.colors.mutedText,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             }
-        }
-        if (state.entries.size > MAX_VISIBLE_ENTRIES) {
-            Text(
-                pluralStringResource(
-                    R.plurals.queue_editor_more,
-                    state.entries.size - MAX_VISIBLE_ENTRIES,
-                    state.entries.size - MAX_VISIBLE_ENTRIES,
-                ),
-                color = AutPlayTokens.colors.mutedText,
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        if (state.entries.any(QueueEditorUiEntry::isCurrent)) {
-            Text(
-                stringResource(R.string.queue_current_locked),
-                color = AutPlayTokens.colors.mutedText,
-                style = MaterialTheme.typography.bodySmall,
-            )
         }
     }
 }
@@ -151,5 +127,3 @@ private fun QueueEntryRow(
         }
     }
 }
-
-private const val MAX_VISIBLE_ENTRIES = 100

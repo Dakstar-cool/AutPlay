@@ -246,7 +246,6 @@ public data class LibraryScreenUiState(
 public fun HomeProductScreen(
     state: HomeScreenUiState,
     contentPadding: PaddingValues,
-    onOpenListenTogether: () -> Unit,
     onRecommendationVisible: (String) -> Unit,
     onLike: (String) -> Unit,
     onDislike: (String) -> Unit,
@@ -255,6 +254,7 @@ public fun HomeProductScreen(
     onPlayRecommendation: (String) -> Unit = {},
     recommendationPlaybackAllowed: Boolean = true,
     onOpenOffline: () -> Unit = {},
+    onOpenHistory: (() -> Unit)? = null,
     onOpenProblems: () -> Unit = {},
     playerState: PlaybackPresentationState = PlaybackPresentationState(),
     currentTrackRefId: String? = null,
@@ -325,7 +325,6 @@ public fun HomeProductScreen(
                         onPlayTrack = onPlayTrack,
                         onTogglePlayPause = onTogglePlayPause,
                         onLike = onLikeHeroTrack,
-                        onOpenListenTogether = onOpenListenTogether,
                         modifier = heroModifier,
                         playerState = playerState,
                         onSeek = onSeek,
@@ -343,7 +342,6 @@ public fun HomeProductScreen(
                         onOpenArtist = onOpenHeroArtist,
                         onResume = if (heroState.hasActivePlayback) onTogglePlayPause else onContinueListening,
                         onLike = onLikeHeroTrack,
-                        onOpenListenTogether = onOpenListenTogether,
                         modifier = heroModifier,
                         playerState = playerState,
                         onSeek = onSeek,
@@ -381,8 +379,17 @@ public fun HomeProductScreen(
         item(key = "home:new-releases") {
             HomeReleaseSection(releases = state.releases, onOpenRelease = onOpenRelease)
         }
-        val recentItems = state.recentlyPlayed.ifEmpty { state.recentlyAdded }
+        val recentItems = state.recentlyPlayed.ifEmpty { state.recentlyAdded }.distinctBy { it.id }.take(3)
         if (recentItems.isNotEmpty()) {
+            item("home:recent-heading") {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(stringResource(if (state.recentlyPlayed.isEmpty()) R.string.home_recent_additions else R.string.home_recent_tracks),
+                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    if (state.recentlyPlayed.isNotEmpty() && onOpenHistory != null)
+                        androidx.compose.material3.TextButton(onClick = onOpenHistory) { Text(stringResource(R.string.home_full_history)) }
+                }
+            }
             items(recentItems, key = { "home-recent:${it.id}" }) { track ->
                 AutPlayTrackRow(track.title, track.artist, track.id, { onPlayTrack(track.id) }, Modifier.testTag("home-recent"))
             }
@@ -401,6 +408,9 @@ public fun HomeProductScreen(
                 AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.home_loading))
             }
         }
+        if (state.recommendations.isNotEmpty()) {
+            item("home:recommendations-heading") { Text(stringResource(R.string.home_recommendations), style = MaterialTheme.typography.titleMedium) }
+        }
         items(state.recommendations, key = HomeRecommendationUiItem::id) { item ->
             AutPlayTrackRow(
                 title = item.title,
@@ -416,7 +426,13 @@ public fun HomeProductScreen(
             }
         }
         if (state.offlineReady.isNotEmpty()) {
-            items(state.offlineReady, key = { "home-offline:${it.id}" }) { track ->
+            val shown = recentItems.mapTo(mutableSetOf()) { it.id }
+            state.recommendations.mapNotNullTo(shown) { it.artworkTrackId }
+            val downloads = state.offlineReady.filter { it.id !in shown }
+            if (downloads.isNotEmpty()) {
+                item("home:downloads-heading") { Text(stringResource(R.string.home_downloaded_tracks), style = MaterialTheme.typography.titleMedium) }
+            }
+            items(downloads, key = { "home-offline:${it.id}" }) { track ->
                 AutPlayTrackRow(track.title, track.artist, track.id, { onPlayTrack(track.id) })
             }
             item(key = "home:offline-open") {

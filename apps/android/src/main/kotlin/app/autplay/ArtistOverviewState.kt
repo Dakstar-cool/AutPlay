@@ -75,7 +75,7 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
             if (cached != null) {
                 publish(cached.first, cached.second)
                 val age = System.currentTimeMillis() - cached.first
-                if (!cached.second.refreshing && age in 0 until 3_600_000L) return@LaunchedEffect
+                if (!cached.second.refreshing && age in 0 until 3_600_000L) delay(3_600_000L - age)
                 if (cached.second.refreshing && age in 0 until retryDelay) delay(retryDelay - age)
             }
             if (unsupportedAt?.let { System.currentTimeMillis() - it in 0 until 3_600_000L } == true) {
@@ -85,17 +85,36 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
             val server = AutPlayRuntime.serverFeatures(context, binding)
             while (true) {
                 val previous = state.page
-                val (page, document) = withContext(Dispatchers.Default) {
-                    val json = server.artistOverview(artist, previous?.baselineId)
+                val updated = withContext(Dispatchers.Default) {
+                    val json = try {
+                        server.artistOverview(artist, previous?.baselineId)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (error: Exception) {
+                        if (error !is java.io.IOException && (error !is ServerFeatureHttpException ||
+                            error.status !in setOf(429, 502, 503, 504))) throw error
+                        if (error is ServerFeatureHttpException) retryDelay = maxOf(retryDelay, error.retryAfterMs ?: 0L)
+                        return@withContext null
+                    }
                     val decoded = decodeArtistOverview(artist, json, previous)
                     val complete = JsonObject(json + mapOf("tracks" to decoded.tracks.rawPayload, "releases" to decoded.releases.rawPayload))
                     decoded to complete.toString()
                 }
+                if (updated == null) {
+                    state = ArtistOverviewState(state.page, false)
+                    delay(retryDelay)
+                    retryDelay = (retryDelay * 2).coerceAtMost(300_000L)
+                    continue
+                }
+                val (page, document) = updated
                 val now = System.currentTimeMillis()
                 publish(now, page)
                 dao.putCatalogPage(CatalogPage(profile, key, document, now))
                 dao.trimCatalogPages(profile)
-                if (!page.refreshing) break
+                if (!page.refreshing) {
+                    delay(3_600_000L)
+                    retryDelay = 15_000L
+                    continue
+                }
                 delay(retryDelay)
                 retryDelay = (retryDelay * 2).coerceAtMost(300_000L)
             }

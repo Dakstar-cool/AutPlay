@@ -22,6 +22,7 @@ import httpx2
 from autplay.domain.catalog_artwork import (
     ArtMatch,
     catalogue_api_url,
+    discogs_thumbnail,
     image_url,
     label,
     match_artwork,
@@ -90,7 +91,7 @@ def is_cover_url(url: str) -> bool:
         or port not in {None, 443}
     ):
         return False
-    if image_url(url, "artist"):
+    if image_url(url, "artist") or discogs_thumbnail(url):
         return True
     if host == "coverartarchive.org":
         return bool(
@@ -123,7 +124,12 @@ def validate_public_url(url: str, *, artwork: bool = False) -> None:
             allowed
             or host == "archive.org"
             or host.endswith(".archive.org")
-            or bool(image_url(url, "cover") or image_url(url, "artist") or native_image_host(url))
+            or bool(
+                image_url(url, "cover")
+                or image_url(url, "artist")
+                or native_image_host(url)
+                or discogs_thumbnail(url)
+            )
         )
     if (
         not allowed
@@ -182,6 +188,9 @@ class PublicMetadataHttp:
                     raise MetadataProviderError(
                         "metadata_provider_unavailable",
                         retryable=response.status_code in {429, 503} or response.status_code >= 500,
+                        retry_after_seconds=retry_after_seconds(
+                            response.headers.get("Retry-After")
+                        ),
                     )
                 data = bytearray()
                 for chunk in response.iter_bytes(65536):

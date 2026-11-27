@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -84,7 +85,9 @@ class HomeRecommendationScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForHome()
         val releaseTile = hasTestTag("home-release:$RELEASE") and hasText("Relevant release")
-        scrollHomeTo(releaseTile)
+        composeRule.onNodeWithTag("home-product-list").performScrollToKey("home:new-releases")
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("home-release-strip").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("home-release-strip").performScrollToKey(RELEASE)
         composeRule.onNode(releaseTile).assertIsDisplayed()
         scrollHomeTo(hasTestTag("home-recommendation"))
         composeRule.onAllNodesWithTag("home-recommendation")[0].performScrollTo().assertIsDisplayed()

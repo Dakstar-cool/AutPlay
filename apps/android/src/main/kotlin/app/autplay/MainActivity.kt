@@ -228,6 +228,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import java.util.concurrent.ConcurrentHashMap
 
 internal const val BOOTSTRAP_LABEL = "AutPlay"
@@ -708,7 +709,7 @@ internal fun AutPlayBootstrap(
                 }.getOrNull()
             }
             var onboardingCompletionRoute by rememberSaveable { mutableStateOf<String?>(null) }
-            AutPlayTheme(appearanceFrom(settings)) {
+            AutPlayTheme(appearanceFrom(settings), artworkSettings = settings) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     if (settings.accountSignedOut) {
                         app.autplay.ui.profilepairing.AccountSignInScreen(
@@ -1756,7 +1757,8 @@ private fun OfflineLibraryScreen(
     val artistId = coreProductState.selectedDetail?.takeIf {
         it.kind in setOf(DetailKind.Artist, DetailKind.ArtistTracks, DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums)
     }?.stableId
-    val artistRanking = rememberArtistRanking(context, binding, artistId)
+    val artistRanking = rememberArtistRanking(context, binding,
+        presentedArtistDetail?.summary?.key?.artistId?.value ?: artistId, presentedArtistDetail?.summary)
     // Curated catalogue alias for the band whose legacy imports use several spellings.
     val publicArtistId = artistRanking.artistMbid ?: app.autplay.application.artist.ARTIST_25_17_MBID.takeIf {
         presentedArtistDetail?.summary?.let { artist -> artist.name == "25/17" &&
@@ -1767,6 +1769,36 @@ private fun OfflineLibraryScreen(
     val catalogArtist = coreProductState.selectedDetail?.takeIf { it.kind == DetailKind.CatalogArtistTracks }?.stableId
     val overviewState = rememberArtistOverview(context, binding, catalogArtist ?: publicArtistId)
     val overview = overviewState.page
+    val catalogArtistName = coreProductState.selectedDetail?.label
+    LaunchedEffect(binding, catalogArtist, catalogArtistName, overview?.libraryArtistId) {
+        val owner = binding ?: return@LaunchedEffect
+        val mbid = catalogArtist ?: return@LaunchedEffect
+        val profile = owner.serverProfileId
+        val localId = overview?.libraryArtistId
+        if (localId != null) {
+            val key = app.autplay.application.artist.ArtistKey(profile, app.autplay.application.artist.ArtistId(localId))
+            val local = artistCatalogPort.detail(key, 1, 1)
+            if (local != null) {
+                coreProductState.selectDetail(DetailTarget(DetailKind.Artist, local.summary.key.artistId.value))
+                return@LaunchedEffect
+            }
+        }
+        val name = catalogArtistName?.takeIf(String::isNotBlank) ?: return@LaunchedEffect
+        val search = app.autplay.application.artist.musicSearchKey(name)
+        artistCatalogPort.search(profile, name).map { rows ->
+            rows.singleOrNull { app.autplay.application.artist.musicSearchKey(it.name) == search }
+        }.distinctUntilChangedBy { it?.key }.collectLatest { local ->
+            if (local == null) return@collectLatest
+            val result = try {
+                AutPlayRuntime.serverFeatures(context, owner).artistRanking(local.key.artistId.value,
+                    local.name, local.countryCode, local.disambiguation)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+              catch (_: Exception) { return@collectLatest }
+            if ((result["artist_mbid"] as? kotlinx.serialization.json.JsonPrimitive)?.content == mbid) {
+                coreProductState.selectDetail(DetailTarget(DetailKind.Artist, local.key.artistId.value))
+            }
+        }
+    }
     val onArtistOverview = artistSection == DetailKind.Artist
     val publicEditions = overview?.releases?.takeIf { onArtistOverview && !it.truncated }
     val publicRecordings = overview?.tracks?.takeIf { onArtistOverview && !it.truncated }
@@ -1879,7 +1911,6 @@ private fun OfflineLibraryScreen(
             1 -> { { openCoreDetail(DetailTarget(DetailKind.Artist, playingArtists.single().key.artistId.value)) } }
             else -> { { artistPickerOpen = true } }
         },
-        openListenTogether = { navigation.navigate(UiDestination.WaveRooms) },
         recommendationVisible = coreCommandActions.recordRecommendationVisibility,
         playRecommendation = coreCommandActions.startRecommendation,
         likeRecommendation = { coreCommandActions.recordHomeFeedback(it, "LIKED") },
@@ -1907,6 +1938,7 @@ private fun OfflineLibraryScreen(
         startMyWave = { coreCommandActions.startMyWave(null) },
         myWaveAllowed = myWaveAllowed(),
         openOffline = ::openOfflineLibrary,
+        openHistory = { navigation.navigate(UiDestination.History) },
         openProblems = ::openHomeProblems,
         changeQuery = searchCommandActions.changeQuery,
         changeSearchKind = searchCommandActions.changeKind,
@@ -2157,10 +2189,7 @@ private fun OfflineLibraryScreen(
         acceptInvitation = { socialRuntime?.acceptRoomInvitation(it) },
         cancelInvitation = { socialRuntime?.cancelRoomInvitation(it) },
     )
-    val serverAvailable = binding != null && !settings.accountSignedOut && !syncStatus.serverUnavailable &&
-        (settings.m5Binding == null || pairingRuntimeState.pairing is PairingState.Connected)
     val legacySecondaryState = LegacySecondaryRouteState(
-        serverAvailable = serverAvailable,
         destination = destination,
         view = view,
         playlists = playlists,
@@ -2374,7 +2403,13 @@ private fun OfflineLibraryScreen(
                 it.localUserTrackRefId == playbackState.localUserTrackRefId
             },
             preparingDownloads = preparingDownloads.keys.toSet(),
-            historyState = historyState,
+            historyState = historyState.copy(current = queueProjection?.takeIf {
+                destination == UiDestination.History && it.snapshotId.value == playbackState.queueSnapshotId
+            }
+                ?.entries?.firstOrNull { it.isCurrent && it.queueEntryId.value == playbackState.queueEntryId }
+                ?.takeIf { playbackState.isPrepared || playbackState.listeningEventId != null }
+                ?.let { row -> app.autplay.ui.history.CurrentHistoryListen(
+                    playbackState.listeningEventId ?: "queue:${row.queueEntryId.value}", row.trackRefId.value, row.title, row.artist) }),
             historyActions = historyActions,
             downloadsPendingIntentId = pendingDownloadIntentId,
             canDownloadSelected = binding != null && libraryEntries.any {
@@ -2768,8 +2803,12 @@ internal fun SettingsFrontendScreen(
     trainingConsent: TrainingConsentUi = TrainingConsentUi(),
     page: UiDestination = UiDestination.Settings,
     onChooseAudio: () -> Unit = {},
+    checkConnection: (suspend () -> Unit)? = null,
+    lastSyncAtMs: Long? = null,
 ) {
     SettingsProductScreen(
+        checkConnection = checkConnection,
+        lastSyncAtMs = lastSyncAtMs,
         page = page,
         profileName = profileName,
         accountSummary = accountSummary,

@@ -102,6 +102,7 @@ def command(root: Path, execution_id: UUID) -> dict[str, object]:
         ("max_chunk_bytes", 0),
         ("io_block_bytes", True),
         ("extra", "ignored"),
+        ("released_performance", "true"),
     ],
 )
 def test_invalid_command_is_rejected_before_storage(

@@ -30,7 +30,7 @@ internal fun CollectionCoverTile(
         color = AutPlayTokens.colors.raisedSurface, border = BorderStroke(1.dp, AutPlayTokens.colors.border.copy(alpha = .45f))) {
         Column {
             AutPlayArtwork(title, Modifier.fillMaxWidth().aspectRatio(1f).clearAndSetSemantics {}, trackId = artworkTrackId,
-                painter = rememberCatalogCover(catalogCoverId))
+                catalogCoverId = catalogCoverId)
             Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (!subtitle.isNullOrBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall,

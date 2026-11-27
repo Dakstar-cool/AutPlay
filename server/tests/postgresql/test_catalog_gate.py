@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from threading import Barrier, Event
 from time import monotonic, sleep
@@ -238,6 +239,36 @@ def test_actual_child_reply_outside_transaction_and_confirm_retry(
         assert not coordinator.pending()
     finally:
         release.set()
+        assert coordinator.shutdown() == ()
+
+
+def test_consecutive_catalogue_reads_share_the_gate_without_losing_the_second_page(
+    metadata_work: MetadataFixture,
+) -> None:
+    item = metadata_work
+    replies = iter(("reply", "error", "reply", "reply"))
+    coordinator = CatalogProcessCoordinator(
+        PostgresCatalogExecutionRepository(item.sessions),
+        tree_factory=process_tree_factory(),
+        launch=lambda: _launch(next(replies))(),
+    )
+    try:
+        http = coordinator.http(item.principal)
+        for entity in ("recording", "release", "recording"):
+            assert (
+                len(http.json(f"https://musicbrainz.org/ws/2/{entity}?fmt=json")["value"]) == 150000
+            )
+        with item.sessions() as session:
+            rows = session.scalars(
+                select(CatalogExecutionRow).order_by(CatalogExecutionRow.created_at)
+            ).all()
+            assert len(rows) == 4 and all(row.closed_at is not None for row in rows)
+            for first, second in pairwise(rows):
+                assert first.closed_at is not None
+                assert second.created_at - first.closed_at >= timedelta(milliseconds=1100)
+            assert rows[1].closed_at is not None
+            assert rows[2].created_at - rows[1].closed_at >= timedelta(seconds=2)
+    finally:
         assert coordinator.shutdown() == ()
 
 

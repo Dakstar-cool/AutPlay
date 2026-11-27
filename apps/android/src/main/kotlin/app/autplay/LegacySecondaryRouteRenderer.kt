@@ -55,7 +55,6 @@ internal data class LegacySecondaryRouteState(
     val importState: LegacyImportRouteState,
     val downloads: List<DownloadIntentPresentation>,
     val isProfileBound: Boolean,
-    val serverAvailable: Boolean,
     val syncStatus: SyncStatus,
     val waveCoordinator: WaveCoordinator?,
     val serverUiState: ServerFeaturesUiState,
@@ -96,6 +95,7 @@ internal data class LegacySecondaryRouteActions(
     val exportSettings: () -> Unit,
     val importSettings: () -> Unit,
     val refreshDeveloperMode: () -> Unit,
+    val checkAccountConnection: suspend () -> Unit,
     val social: SocialActions,
     val navigate: (UiDestination) -> Unit,
 )
@@ -198,12 +198,8 @@ internal fun LegacySecondaryRouteRenderer(
                 page = state.destination,
                 profileName = state.profilePairing.accountLabel ?: state.profilePairing.portableAccount?.status?.publicId
                     ?: state.settings.pendingPublicId,
-                accountSummary = stringResource(when {
-                    profileRequiresConnectionAttention(state.profilePairing) -> R.string.settings_account_attention
-                    !state.isProfileBound -> R.string.settings_account_local_summary
-                    !state.serverAvailable -> R.string.settings_account_offline
-                    else -> R.string.profile_connection_connected
-                }),
+                accountSummary = stringResource(settingsAccountSummary(state.profilePairing,
+                    linked = state.isProfileBound && !state.settings.accountSignedOut)),
                 onChooseAudio = actions.importActions.chooseAudio,
                 settings = state.settings,
                 onUpdate = actions.updateSettings,
@@ -217,6 +213,8 @@ internal fun LegacySecondaryRouteRenderer(
                 onStatisticsVisibilityChange = actions.social.setProfileStatisticsVisibility,
                 trainingConsent = state.trainingConsent,
                 onRefreshDeveloperMode = actions.refreshDeveloperMode,
+                checkConnection = actions.checkAccountConnection.takeIf { state.isProfileBound && !state.settings.accountSignedOut },
+                lastSyncAtMs = state.syncStatus.lastSuccessAtMs,
                 onNavigate = actions.navigate,
             )
             else -> Text(stringResource(R.string.state_unavailable_body))

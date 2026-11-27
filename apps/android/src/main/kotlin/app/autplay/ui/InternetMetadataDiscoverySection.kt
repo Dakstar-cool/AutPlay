@@ -46,7 +46,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
     onOpenCatalog: ((DetailTarget) -> Unit)? = null,
     artistVisits: LruCache<CatalogArtistVisitKey, CatalogArtistVisit>? = null,
     artistOverview: app.autplay.ArtistOverview? = null, overviewLoading: Boolean = false,
-    onPlayHeardTrack: ((String) -> Unit)? = null, selectArtistForDownload: Boolean = false, initialTitle: String? = null) {
+    onPlayHeardTrack: ((String) -> Unit)? = null, initialTitle: String? = null) {
     val context = LocalContext.current
     val settings by remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
     val profile = if (session != null) session.binding?.serverProfileId else settings?.activeServerProfileId
@@ -304,7 +304,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     val kind = card.browseTarget?.entity
                     if (session == null && (kind == InternetMetadataDiscoveryEntity.ARTIST || kind == InternetMetadataDiscoveryEntity.RELEASE)) {
-                        val photo = if (visible && !selectArtistForDownload) rememberCatalogCover(card.entityId, portrait = kind == InternetMetadataDiscoveryEntity.ARTIST) else null
+                        val photo = if (visible) rememberCatalogCover(card.entityId, portrait = kind == InternetMetadataDiscoveryEntity.ARTIST) else null
                         AutPlayArtwork(card.title, size = 72.dp, painter = photo)
                     }
                     Text(card.title, style = MaterialTheme.typography.titleMedium)
@@ -325,10 +325,6 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                     }
                     card.recordingTitle?.takeIf { it != card.title }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                     card.browseTarget?.let { browse ->
-                        if (selectArtistForDownload && browse.entity == InternetMetadataDiscoveryEntity.ARTIST) {
-                            CatalogDownloadAction("artist", browse.entityId, card.title)
-                            return@let
-                        }
                         TextButton(modifier = Modifier.testTag("catalogue-browse-${card.id}"), enabled = !loading, onClick = {
                             if (onOpenCatalog != null) {
                                 onOpenCatalog(DetailTarget(if (browse.entity == InternetMetadataDiscoveryEntity.ARTIST)
@@ -400,6 +396,7 @@ internal fun CatalogueErrorText(code: String?) {
         "music_catalogue_context_expired" -> R.string.music_catalogue_expired
         "music_discovery_entity_not_found", "music_catalogue_context_not_found", "music_catalogue_entity_not_found", "catalog_download_missing" -> R.string.music_catalogue_unavailable_selection
         "music_operation_conflict" -> R.string.music_catalogue_conflict
+        "catalog_artist_unresolved" -> R.string.catalog_download_unresolved
         "UNAVAILABLE" -> R.string.music_catalogue_unavailable
         else -> R.string.music_internet_error
     }

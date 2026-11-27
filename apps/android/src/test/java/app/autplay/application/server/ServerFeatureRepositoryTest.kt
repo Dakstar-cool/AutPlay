@@ -138,6 +138,19 @@ class ServerFeatureRepositoryTest {
     }
 
     @Test
+    fun accountCheckUsesAuthenticatedMobileRouteEvenWithAnEmptyLibrary() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setBody("""{"items":[]}"""))
+        server.start()
+        try {
+            repository(server, MutableStore("access".toByteArray())).checkAccountConnection()
+            val request = server.takeRequest()
+            assertEquals("/api/v1/library/entries?limit=1", request.path)
+            assertEquals("Bearer access", request.getHeader("Authorization"))
+        } finally { server.shutdown() }
+    }
+
+    @Test
     fun separateApiAndStreamOriginsAreCheckedIndependently() = runBlocking {
         val api = MockWebServer()
         val stream = MockWebServer()

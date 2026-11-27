@@ -418,13 +418,20 @@ def validated_ffmpeg() -> str:
 
 
 def main() -> int:
-    if len(sys.argv) != 2 or re.fullmatch(r"[A-Za-z0-9_-]{11}", sys.argv[1]) is None:
+    released_performance = sys.argv[2:] == ["--released-performance"]
+    if (len(sys.argv) != 2 and not released_performance) or re.fullmatch(
+        r"[A-Za-z0-9_-]{11}", sys.argv[1]
+    ) is None:
         return 2
     ytdlp = importlib.import_module("yt_dlp")
     try:
         with ytdlp.YoutubeDL(options(require_token_provider=True)) as ydl:
             try:
-                catalog_seconds = current_song_duration(sys.argv[1])
+                catalog_seconds = (
+                    current_song_duration(sys.argv[1], released_performance=True)
+                    if released_performance
+                    else current_song_duration(sys.argv[1])
+                )
             except Exception as error:
                 raise ProviderMediaError("provider_download_failed") from error
             if catalog_seconds is None:
@@ -443,7 +450,11 @@ def main() -> int:
                 or isinstance(seconds, bool)
                 or abs(seconds - catalog_seconds) > max(3, 0.02 * catalog_seconds)
                 or track_review_reasons(
-                    seconds, info.get("title"), info.get("track"), info.get("album")
+                    seconds,
+                    info.get("title"),
+                    info.get("track"),
+                    info.get("album"),
+                    released_performance=released_performance,
                 )
             ):
                 raise ProviderMediaError("provider_track_policy_rejected")

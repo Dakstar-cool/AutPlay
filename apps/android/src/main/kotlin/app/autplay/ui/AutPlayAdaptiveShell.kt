@@ -12,7 +12,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.background
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -98,56 +101,60 @@ public fun AutPlayAdaptiveShell(
         }
         onDestinationSelected(target)
     }
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val widthClass = remember(maxWidth) { widthClassFor(maxWidth) }
-        val routeContent: @Composable (PaddingValues) -> Unit = { padding ->
-            stateHolder.SaveableStateProvider(if (selectedDestination == UiDestination.Library) libraryKey else selectedDestination.route) {
-                content(selectedDestination, padding, widthClass)
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            AutPlayTopBar(
+                destination = selectedDestination,
+                canNavigateBack = canNavigateBack,
+                onNavigateBack = onNavigateBack,
+                onListenTogether = { onDestinationSelected(UiDestination.WaveRooms) },
+                onSettingsClick = onSettingsClick,
+            )
+        },
+    ) { topBarPadding ->
+        BoxWithConstraints(Modifier.fillMaxSize().padding(topBarPadding).consumeWindowInsets(topBarPadding)) {
+            val widthClass = remember(maxWidth) { widthClassFor(maxWidth) }
+            val routeContent: @Composable (PaddingValues) -> Unit = { padding ->
+                stateHolder.SaveableStateProvider(if (selectedDestination == UiDestination.Library) libraryKey else selectedDestination.route) {
+                    content(selectedDestination, padding, widthClass)
+                }
             }
-        }
-        if (selectedDestination == UiDestination.NowPlaying) {
-            CompositionLocalProvider(LocalPlayerCollapse provides {
-                if (canNavigateBack) onNavigateBack() else onDestinationSelected(UiDestination.Home)
-            }) {
-                PlayerCollapseShell(
-                    returnDestination = playerReturnDestination,
-                    widthClass = widthClass,
-                    unreadSyncConflicts = unreadSyncConflicts,
-                    nowPlayingBar = nowPlayingBar,
-                    snackbarHost = snackbarHost,
-                    routeContent = routeContent,
+            if (selectedDestination == UiDestination.NowPlaying) {
+                CompositionLocalProvider(LocalPlayerCollapse provides {
+                    if (canNavigateBack) onNavigateBack() else onDestinationSelected(UiDestination.Home)
+                }) {
+                    PlayerCollapseShell(
+                        returnDestination = playerReturnDestination,
+                        widthClass = widthClass,
+                        unreadSyncConflicts = unreadSyncConflicts,
+                        nowPlayingBar = nowPlayingBar,
+                        snackbarHost = snackbarHost,
+                        routeContent = routeContent,
+                    )
+                }
+            } else if (widthClass == UiWidthClass.Compact) {
+                CompactShell(
+                    selectedDestination,
+                    selectTab,
+                    unreadSyncConflicts,
+                    nowPlayingBar,
+                    snackbarHost,
+                    routeContent,
+                )
+            } else {
+                RailShell(
+                    widthClass,
+                    selectedDestination,
+                    selectTab,
+                    unreadSyncConflicts,
+                    nowPlayingBar,
+                    detailPane,
+                    snackbarHost,
+                    routeContent,
                 )
             }
-        } else if (widthClass == UiWidthClass.Compact) {
-            CompactShell(
-                selectedDestination,
-                selectTab,
-                unreadSyncConflicts,
-                canNavigateBack,
-                onNavigateBack,
-                onSettingsClick,
-                onNowPlayingClick,
-                nowPlayingAvailable,
-                nowPlayingBar,
-                snackbarHost,
-                routeContent,
-            )
-        } else {
-            RailShell(
-                widthClass,
-                selectedDestination,
-                selectTab,
-                unreadSyncConflicts,
-                canNavigateBack,
-                onNavigateBack,
-                onSettingsClick,
-                onNowPlayingClick,
-                nowPlayingAvailable,
-                nowPlayingBar,
-                detailPane,
-                snackbarHost,
-                routeContent,
-            )
         }
     }
 }
@@ -212,27 +219,12 @@ private fun CompactShell(
     selectedDestination: UiDestination,
     onDestinationSelected: (UiDestination) -> Unit,
     unreadSyncConflicts: Int,
-    canNavigateBack: Boolean,
-    onNavigateBack: () -> Unit,
-    onSettingsClick: () -> Unit,
-    onNowPlayingClick: () -> Unit,
-    nowPlayingAvailable: Boolean,
     nowPlayingBar: @Composable () -> Unit,
     snackbarHost: @Composable () -> Unit,
     content: @Composable (PaddingValues) -> Unit,
 ) {
     Scaffold(
         snackbarHost = snackbarHost,
-        topBar = {
-            AutPlayTopBar(
-                selectedDestination,
-                canNavigateBack,
-                onNavigateBack,
-                onSettingsClick,
-                onNowPlayingClick,
-                nowPlayingAvailable,
-            )
-        },
         bottomBar = {
             Column {
                 if (selectedDestination != UiDestination.Home) nowPlayingBar()
@@ -268,11 +260,6 @@ private fun RailShell(
     selectedDestination: UiDestination,
     onDestinationSelected: (UiDestination) -> Unit,
     unreadSyncConflicts: Int,
-    canNavigateBack: Boolean,
-    onNavigateBack: () -> Unit,
-    onSettingsClick: () -> Unit,
-    onNowPlayingClick: () -> Unit,
-    nowPlayingAvailable: Boolean,
     nowPlayingBar: @Composable () -> Unit,
     detailPane: @Composable (UiWidthClass) -> Unit,
     snackbarHost: @Composable () -> Unit,
@@ -301,16 +288,6 @@ private fun RailShell(
         Scaffold(
             modifier = Modifier.weight(1f),
             snackbarHost = snackbarHost,
-            topBar = {
-                AutPlayTopBar(
-                    selectedDestination,
-                    canNavigateBack,
-                    onNavigateBack,
-                    onSettingsClick,
-                    onNowPlayingClick,
-                    nowPlayingAvailable,
-                )
-            },
             bottomBar = {
                 Column {
                     if (selectedDestination != UiDestination.Home) nowPlayingBar()
@@ -342,14 +319,12 @@ private fun AutPlayTopBar(
     destination: UiDestination,
     canNavigateBack: Boolean,
     onNavigateBack: () -> Unit,
+    onListenTogether: () -> Unit,
     onSettingsClick: () -> Unit,
-    onNowPlayingClick: () -> Unit,
-    nowPlayingAvailable: Boolean,
-    immersive: Boolean = false,
 ) {
     CenterAlignedTopAppBar(
         title = {
-            if (!immersive && destination != UiDestination.Home) {
+            if (destination != UiDestination.Home && destination != UiDestination.NowPlaying) {
                 Text(
                     stringResource(topBarTitle(destination)),
                     style = MaterialTheme.typography.titleLarge,
@@ -359,20 +334,21 @@ private fun AutPlayTopBar(
             }
         },
         navigationIcon = {
-            if (canNavigateBack && destination != UiDestination.Home) {
-                AutPlayIconButton(AutPlayIcon.Back, R.string.action_back, onNavigateBack)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AutPlayIconButton(
+                    UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
+                    modifier = Modifier.testTag("home-listen-together"),
+                )
+                if (canNavigateBack && destination != UiDestination.Home && destination != UiDestination.NowPlaying) {
+                    AutPlayIconButton(AutPlayIcon.Back, R.string.action_back, onNavigateBack)
+                }
             }
         },
         actions = {
-            if (destination != UiDestination.NowPlaying) {
-                AutPlayIconButton(AutPlayIcon.Profile, R.string.action_open_profile_settings, onSettingsClick)
-            }
+            AutPlayIconButton(UiDestination.Settings.icon, R.string.action_open_profile_settings, onSettingsClick)
         },
         colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = when {
-                immersive -> Color.Transparent
-                else -> MaterialTheme.colorScheme.background.copy(alpha = 0.96f)
-            },
+            containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.96f),
         ),
     )
 }
@@ -425,7 +401,7 @@ private fun RailNavigationItem(
         selected = destination == selectedDestination,
         onClick = { onDestinationSelected(destination) },
         icon = { DestinationIcon(destination, unreadSyncConflicts) },
-        label = if (destination in UiDestination.compactNavigation) null else { { Text(label, maxLines = 1) } },
+        label = if (destination in UiDestination.compactNavigation || destination == UiDestination.WaveRooms) null else { { Text(label, maxLines = 1) } },
     )
 }
 

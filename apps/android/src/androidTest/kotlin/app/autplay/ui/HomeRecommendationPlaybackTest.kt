@@ -39,7 +39,6 @@ class HomeRecommendationPlaybackTest {
                         listOf(HomeRecommendationUiItem("presentation:item", "Recommended track", "Artist", "For you", presented.value)),
                     ),
                     contentPadding = PaddingValues(),
-                    onOpenListenTogether = {},
                     onRecommendationVisible = { visible.add(it) },
                     onLike = { feedback.add("like:$it") }, onDislike = { feedback.add("dislike:$it") },
                     onPlayTrack = { organicPlays++ },

@@ -10,13 +10,18 @@ import app.autplay.application.desktop.DesktopWaveTrack
 import app.autplay.application.desktop.DesktopWaveRecommendation
 import app.autplay.application.desktop.DesktopPlaylist
 import app.autplay.application.desktop.account.*
+import app.autplay.application.server.AlbumTracklist
+import app.autplay.application.server.albumTracklistKey
+import app.autplay.application.server.CATALOG_PAGE_FRESH_MS
+import app.autplay.application.server.readAlbumTracklist
+import app.autplay.application.server.SavedCatalogDocument
 import app.autplay.application.server.MusicCatalogueContextRequest
 import app.autplay.application.server.MusicCatalogueContextCodec
 import app.autplay.application.server.InternetMetadataDiscoveryCodec
+import app.autplay.application.server.InternetMetadataDiscoveryCard
 import app.autplay.application.server.InternetMetadataDiscoveryPage
 import app.autplay.desktop.sync.*
-import androidx.compose.ui.graphics.toComposeImageBitmap
-import kotlinx.coroutines.sync.withPermit
+import androidx.compose.ui.graphics.ImageBitmap
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -33,7 +38,7 @@ internal data class VaultPage(val items: List<VaultHit>, val next: String?)
 internal data class WaveCalendar(val id: AccountUuid = AccountUuid.random(), val start: LocalDateTime = LocalDateTime.now())
 internal data class ArtistCatalogue(val mbid: AccountUuid, val counts: Map<String, Long>)
 internal data class MusicBrowse(val query: String, val kind: String, val entity: AccountUuid? = null,
-    val releases: Boolean = false, val albumArtist: String? = null)
+    val releases: Boolean = false, val albumArtist: String? = null, val localArtist: AccountUuid? = null)
 internal sealed interface PlaylistTrackTarget {
     data class Local(val id: AccountUuid) : PlaylistTrackTarget
     data class Vault(val hit: VaultHit) : PlaylistTrackTarget
@@ -45,6 +50,7 @@ internal data class CatalogJob(val id: AccountUuid, val phase: String, val count
 internal class DesktopOnlineMusic(
     private val services: DesktopAccountServices,
     private val packs: DesktopRecommendationPacks,
+    catalogRoot: Path,
     private val work: CoroutineScope,
     private val current: () -> AccountLease?,
     private val renew: suspend (AccountLease) -> AccountLease,
@@ -52,11 +58,35 @@ internal class DesktopOnlineMusic(
     private val startWave: suspend (AccountLease, List<DesktopWaveTrack>, Int, suspend () -> List<DesktopWaveTrack>) -> Unit,
     private val download: suspend (AccountLease, AccountUuid) -> Unit,
 ) {
+    private val files = DesktopCatalogFiles(catalogRoot)
     private fun requireOwner(lease: AccountLease) = check(current() == lease) { "ACCOUNT_SCOPE_CHANGED" }
 
     suspend fun albumTracklist(lease: AccountLease, title: String?, artist: String?, mbid: AccountUuid?,
-        discogsId: String?, year: String?) = app.autplay.application.server.decodeAlbumTracklist(
-        request(lease, DomainRoute.AlbumTracklist(title, artist, mbid, discogsId, year)))
+        discogsId: String?, year: String?, force: Boolean, show: (AlbumTracklist) -> Unit) {
+        val route = DomainRoute.AlbumTracklist(title, artist, mbid, discogsId, year)
+        val key = "tracks-" + albumTracklistKey(mbid?.value, discogsId, title, artist, year)
+        requireOwner(lease)
+        val revision = libraryRevision(lease)
+        val saved = files.read(lease, key, route.responseCap + 1024)?.let { entry ->
+            runCatching {
+                val envelope = DomainJson.document(entry.bytes, route.responseCap + 1024)
+                val page = envelope["page"] as? JsonObject ?: envelope
+                SavedCatalogDocument(page, entry.savedAt) to envelope["revision"]?.jsonPrimitive?.contentOrNull
+            }.getOrNull()
+        }
+        readAlbumTracklist(saved?.first, force || saved?.second != revision, System.currentTimeMillis(), { requireOwner(lease); show(it) },
+            { request(lease, route) }, { document ->
+                val envelope = buildJsonObject { put("revision", revision); put("page", document) }
+                files.write(lease, key, envelope.toString().encodeToByteArray())
+            })
+    }
+
+    suspend fun libraryRevision(lease: AccountLease): String? = try {
+        services.store.syncPages?.readSyncState(lease)?.let { "${it.journalEpoch.value}:${it.serverSequence}:${it.pendingEventCount}" }
+    } catch (failure: AccountStoreException) {
+        if (failure.failure != AccountFailure.ACCOUNT_UNSUPPORTED_OPERATION) throw failure
+        null
+    }
 
     private class CalendarUnsupported : Exception()
 
@@ -97,30 +127,18 @@ internal class DesktopOnlineMusic(
             response["next_cursor"]?.jsonPrimitive?.contentOrNull?.also { require(it.length in 1..2048 && it != cursor) })
     }
 
-    private val coverSlots = kotlinx.coroutines.sync.Semaphore(2)
-    suspend fun cover(lease: AccountLease, id: AccountUuid): androidx.compose.ui.graphics.ImageBitmap? = coverSlots.withPermit {
-        requireOwner(lease)
+    private val artwork = DesktopCatalogArtwork(files, ::requireOwner) { lease, route ->
         val witness = services.session.capture(lease)
-        services.session.request(lease, DomainRoute.ReleaseCover(id), byteArrayOf()).use { reply ->
-            services.transport.requireSuccess(reply, setOf(200))
-            val bitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                javax.imageio.stream.MemoryCacheImageInputStream(reply.bytes.inputStream()).use { input ->
-                    val reader = javax.imageio.ImageIO.getImageReaders(input).asSequence().firstOrNull() ?: return@use null
-                    try {
-                        reader.input = input
-                        if (reader.getWidth(0) !in 1..2048 || reader.getHeight(0) !in 1..2048) return@use null
-                        val options = reader.defaultReadParam
-                        val sample = (maxOf(reader.getWidth(0), reader.getHeight(0)) / 128).coerceAtLeast(1)
-                        options.setSourceSubsampling(sample, sample, 0, 0)
-                        reader.read(0, options).toComposeImageBitmap()
-                    } finally { reader.dispose() }
-                }
-            }
+        services.session.request(lease, route, byteArrayOf()).use { reply ->
+            services.transport.requireSuccess(reply, setOf(200, 404))
             services.session.revalidate(witness)
-            requireOwner(lease)
-            bitmap
+            if (reply.status == 404) null else reply.bytes.copyOf()
         }
     }
+
+    fun visibleCover(lease: AccountLease, route: DomainRoute.Cover) = artwork.visibleCover(lease, route)
+    suspend fun cover(lease: AccountLease, route: DomainRoute.Cover, show: (ImageBitmap) -> Unit) =
+        artwork.cover(lease, route, show)
 
     private fun catalogDir(root: Path, lease: AccountLease) = root.resolve("catalog-pages").resolve(lease.storeId.value).resolve(lease.scopeId.value)
 
@@ -156,7 +174,7 @@ internal class DesktopOnlineMusic(
         return rows
     }
 
-    suspend fun discover(lease: AccountLease, target: MusicBrowse, offset: Int, cache: Path?, savedOnly: Boolean): Pair<InternetMetadataDiscoveryPage, Boolean> {
+    suspend fun discover(lease: AccountLease, target: MusicBrowse, offset: Int, cache: Path?, savedOnly: Boolean, showSaved: ((InternetMetadataDiscoveryPage) -> Unit)? = null): Pair<InternetMetadataDiscoveryPage, Boolean> {
         val route = target.entity?.let { DomainRoute.Discography(target.kind == "artist", it, target.releases, offset) }
             ?: DomainRoute.Discover(target.kind, target.query.trim(), offset)
         // Only public MusicBrainz discography pages reached by an explicit selection are retained.
@@ -169,9 +187,19 @@ internal class DesktopOnlineMusic(
             return InternetMetadataDiscoveryCodec.decode(saved.getValue("document").jsonObject) to true
         }
         if (savedOnly) return savedPage()
+        val previous = if (file == null) null else try {
+            val observed = withContext(Dispatchers.IO) { Files.getLastModifiedTime(file, NOFOLLOW_LINKS).toMillis() }
+            savedPage().first to observed
+        } catch (_: java.io.IOException) { null }
+          catch (_: IllegalArgumentException) { null }
+        if (previous != null) {
+            showSaved?.invoke(previous.first)
+            if (System.currentTimeMillis() - previous.second in 0 until CATALOG_PAGE_FRESH_MS)
+                return previous.first to false
+        }
         val result = try { request(lease, route) } catch (failure: Exception) {
-            if (!retryableMusicRequest(failure) || file == null || !Files.isRegularFile(file, NOFOLLOW_LINKS)) throw failure
-            return savedPage()
+            if (!retryableMusicRequest(failure) || previous == null) throw failure
+            return previous.first to true
         }
         val page = InternetMetadataDiscoveryCodec.decode(result)
         if (directory != null && file != null && page.knownActionsAllowed) kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -191,6 +219,77 @@ internal class DesktopOnlineMusic(
         }
         requireOwner(lease)
         return page to false
+    }
+
+    val syncState get() = services.sync.state
+
+    data class ArtistLibraryPage(val tracks: List<AccountTrackProjection>, val next: AccountUuid?)
+
+    suspend fun libraryArtistTracks(lease: AccountLease, localArtist: AccountUuid?, uniqueName: Boolean,
+        name: String, after: AccountUuid?): ArtistLibraryPage {
+        requireOwner(lease)
+        val rows = services.store.readArtistTracks(lease, name, localArtist, after, 25)
+        val tracks = mutableListOf<AccountTrackProjection>()
+        for (row in rows.distinctBy { it.trackRefId }) {
+            val members = credits(lease, row.trackRefId)
+            if (members.any { it.artistId == localArtist }) {
+                tracks += row
+                continue
+            }
+            if (members.isNotEmpty() && (localArtist != null || members.none { it.creditedName.trim().equals(name.trim(), true) })) continue
+            if (uniqueName) tracks += row
+        }
+        requireOwner(lease)
+        return ArtistLibraryPage(tracks, rows.lastOrNull()?.trackRefId?.takeIf { rows.size == 25 })
+    }
+
+    suspend fun uniqueArtistName(lease: AccountLease, artist: AccountUuid, name: String): Boolean {
+        if (name.isBlank() || name.length > 500) return false
+        val key = "artist-name-" + albumTracklistKey(null, null, name, null, null)
+        val saved = files.read(lease, key, 64)
+        val previous = saved?.bytes?.decodeToString()
+        if (saved != null && System.currentTimeMillis() - saved.savedAt in 0 until CATALOG_PAGE_FRESH_MS)
+            return previous == artist.value
+        val match = try {
+            val response = request(lease, DomainRoute.ArtistIdentity(name))
+            response.getValue("artist_mbid").jsonPrimitive.contentOrNull?.let { AccountUuid(it).value }
+        } catch (failure: Exception) {
+            if (!retryableMusicRequest(failure) || previous == null) throw failure
+            return previous == artist.value
+        }
+        files.write(lease, key, (match ?: "ambiguous").encodeToByteArray())
+        return match == artist.value
+    }
+
+    suspend fun playLibraryTrack(lease: AccountLease, track: AccountUuid) {
+        requireOwner(lease)
+        play(lease, listOf(track), "SEARCH", 0)
+    }
+
+    suspend fun latestRelease(lease: AccountLease, artist: AccountUuid, show: (InternetMetadataDiscoveryCard?, AccountUuid?) -> Unit): Long {
+        val route = DomainRoute.ArtistOverview(artist)
+        val name = "latest-${artist.value}"
+        fun display(row: JsonObject): Boolean {
+            require(row["artist_mbid"]?.jsonPrimitive?.content == artist.value)
+            val latest = InternetMetadataDiscoveryCodec.decode(row.getValue("latest").jsonObject)
+            requireOwner(lease)
+            show(latest.items.firstOrNull(), row["library_artist_id"]?.jsonPrimitive?.contentOrNull?.let(::AccountUuid))
+            return row.getValue("refreshing").jsonPrimitive.boolean
+        }
+        requireOwner(lease)
+        files.read(lease, name, route.responseCap)?.let { saved ->
+            val row = runCatching { DomainJson.document(saved.bytes, route.responseCap) }.getOrNull()
+            if (row != null) {
+                val ttl = if (display(row)) 15_000L else CATALOG_PAGE_FRESH_MS
+                val age = System.currentTimeMillis() - saved.savedAt
+                if (age in 0 until ttl) return ttl - age
+            }
+        }
+        val row = request(lease, route)
+        val refreshing = display(row)
+        val snapshot = JsonObject(row.filterKeys { it in setOf("artist_mbid", "library_artist_id", "latest", "refreshing") })
+        files.write(lease, name, snapshot.toString().encodeToByteArray())
+        return if (refreshing) 15_000L else CATALOG_PAGE_FRESH_MS
     }
 
     val catalogDownloads = DesktopCatalogDownloads(work, current, ::downloadPreview, ::downloadAction,
@@ -316,7 +415,7 @@ internal class DesktopOnlineMusic(
             ?.members.orEmpty().sortedBy { it.position }.distinctBy { it.artistId }
     }
 
-    suspend fun artistCatalogue(lease: AccountLease, artist: AccountUuid, cache: Path?): ArtistCatalogue? {
+    suspend fun artistCatalogue(lease: AccountLease, artist: AccountUuid, cache: Path?, name: String? = null): ArtistCatalogue? {
         requireOwner(lease)
         val file = cache?.let { catalogDir(it, lease).resolve("ranking-${artist.value}.json") }
         val saved = withContext(Dispatchers.IO) {
@@ -332,9 +431,9 @@ internal class DesktopOnlineMusic(
         val previous = saved?.get("document") as? JsonObject
         val now = System.currentTimeMillis()
         requireOwner(lease)
-        if (previous != null && now - (saved["saved_ms"]?.jsonPrimitive?.longOrNull ?: 0L) in 0 until 3_600_000L)
+        if (previous != null && previous["artist_mbid"] != null && now - (saved["saved_ms"]?.jsonPrimitive?.longOrNull ?: 0L) in 0 until 3_600_000L)
             return ranking(previous)
-        val live = try { request(lease, DomainRoute.ArtistRanking(artist)) } catch (failure: Exception) {
+        val live = try { request(lease, DomainRoute.ArtistRanking(artist, name)) } catch (failure: Exception) {
             if (!retryableMusicRequest(failure) || previous == null) throw failure
             requireOwner(lease)
             return ranking(previous)

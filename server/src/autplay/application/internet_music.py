@@ -46,7 +46,7 @@ from autplay.application.job_worker import JobExecutionContext, JobLeaseLost, Jo
 from autplay.application.music_library import MusicError, MusicLibraryService
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.vault_uploads import VaultNotFoundError, VaultPrincipal
-from autplay.domain.acquisition_policy import MAX_TRACK_SECONDS
+from autplay.domain.acquisition_policy import MAX_TRACK_SECONDS, track_review_reasons
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.jobs import (
     JobCancellationRequested,
@@ -55,7 +55,11 @@ from autplay.domain.jobs import (
     RetryableJobError,
     TerminalJobError,
 )
-from autplay.domain.music_search import SEARCH_POLICY
+from autplay.domain.music_search import (
+    ACQUISITION_POLICIES,
+    RELEASED_PERFORMANCE_POLICY,
+    SEARCH_POLICY,
+)
 from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.ports.jobs import EnqueueJob
 
@@ -85,6 +89,7 @@ class InternetMusicService:
         query = " ".join(query.split())
         if not 1 <= len(query) <= 200:
             raise MusicError("music_query_invalid", "Enter a music query.", 422)
+        performance = None
         with self.sessions() as session:
             row = session.get(InternetSearchRow, operation_id)
             if row is not None:
@@ -95,9 +100,14 @@ class InternetMusicService:
                 )
                 return self._search_view(row)
             if catalogue_context_id is not None:
-                PostgresCatalogueContextRepository(session).load(
+                receipt = PostgresCatalogueContextRepository(session).load(
                     principal.user_id, catalogue_context_id, admission=True
                 )
+                card = receipt.card
+                if card.release_mbid and "live_performance_label" in track_review_reasons(
+                    1, card.title, card.recording_title, card.album, card.disambiguation
+                ):
+                    performance = card
             count = session.scalar(
                 select(func.count())
                 .select_from(InternetSearchRow)
@@ -114,7 +124,20 @@ class InternetMusicService:
                     retryable=True,
                 )
         try:
-            candidates = [dict(item, policy=SEARCH_POLICY) for item in self.provider.search(query)]
+            if performance is None:
+                candidates = [
+                    dict(item, policy=SEARCH_POLICY) for item in self.provider.search(query)
+                ]
+            else:
+                candidates = [
+                    dict(item, policy=RELEASED_PERFORMANCE_POLICY)
+                    for item in self.provider.search_released_performance(query)
+                    if performance.corroborates(
+                        title=item["title"],
+                        artist=item["artist"],
+                        measured_duration_ms=item["duration_ms"],
+                    )
+                ]
         except Exception as error:
             raise MusicError(
                 "music_search_unavailable",
@@ -186,7 +209,7 @@ class InternetMusicService:
                 )
             )
             if existing is not None:
-                if existing.selected_snapshot.get("policy") != SEARCH_POLICY:
+                if existing.selected_snapshot.get("policy") not in ACQUISITION_POLICIES:
                     raise MusicError(
                         "music_search_expired", "Search again for a studio track.", 409
                     )
@@ -203,7 +226,7 @@ class InternetMusicService:
                 raise MusicError(
                     "music_candidate_not_found", "Select a result from this search.", 404
                 )
-            if candidate.get("policy") != SEARCH_POLICY:
+            if candidate.get("policy") not in ACQUISITION_POLICIES:
                 raise MusicError("music_search_expired", "Search again for a studio track.", 409)
             # After handoff the provider job can be complete while Vault still owns the bytes.
             pending_ingest = exists(
@@ -228,7 +251,10 @@ class InternetMusicService:
                     InternetAcquisitionRow.user_id == principal.user_id,
                     ((InternetAcquisitionRow.state == "READY") & exact_source)
                     | (
-                        (InternetAcquisitionRow.selected_snapshot["policy"].astext == SEARCH_POLICY)
+                        (
+                            InternetAcquisitionRow.selected_snapshot["policy"].astext
+                            == candidate["policy"]
+                        )
                         & InternetAcquisitionRow.state.not_in(("READY", "FAILED"))
                         & (
                             JobRow.state.in_(_PENDING_JOBS)
@@ -257,9 +283,9 @@ class InternetMusicService:
                     continue
                 # Older completed selections can be identified by a fresh studio result
                 # once the original audio is still playable and its duration agrees.
-                if previous.selected_snapshot.get(
+                if previous.selected_snapshot.get("policy") != candidate[
                     "policy"
-                ) != SEARCH_POLICY and not self._playable_source(
+                ] and not self._playable_source(
                     session,
                     principal.user_id,
                     previous.user_track_ref_id,
@@ -499,7 +525,7 @@ class InternetMusicService:
             "candidates": [
                 {key: value for key, value in item.items() if key != "policy"}
                 for item in row.candidates
-                if item.get("policy") == SEARCH_POLICY
+                if item.get("policy") in ACQUISITION_POLICIES
             ],
         }
 
@@ -525,7 +551,7 @@ class InternetMusicHandler:
             row = self._locked(session, identity, context)
             if row.state == "READY":
                 return
-            if row.selected_snapshot.get("policy") != SEARCH_POLICY:
+            if row.selected_snapshot.get("policy") not in ACQUISITION_POLICIES:
                 row.state, row.error_code = "FAILED", "provider_track_policy_rejected"
                 session.commit()
                 raise TerminalJobError("provider_track_policy_rejected")
@@ -560,6 +586,9 @@ class InternetMusicHandler:
                 )
                 row.user_track_ref_id = ref.user_track_ref_id
             ref_id, candidate_id, upload_id = row.user_track_ref_id, row.candidate_id, row.upload_id
+            released_performance = (
+                row.selected_snapshot.get("policy") == RELEASED_PERFORMANCE_POLICY
+            )
             row.state = "DOWNLOADING" if upload_id is None else "PROCESSING"
             row.error_code = None
         recording_id = self._guarded(
@@ -569,7 +598,12 @@ class InternetMusicHandler:
             remote = self.service.vault.status(principal, upload_id) if upload_id else None
             if remote is None or remote.state == "OPEN":
                 with tempfile.TemporaryDirectory(prefix="autplay-music-") as scratch:
-                    path = self.service.provider.download(candidate_id, Path(scratch))
+                    download = (
+                        self.service.provider.download_released_performance
+                        if released_performance
+                        else self.service.provider.download
+                    )
+                    path = download(candidate_id, Path(scratch))
                     context.raise_if_cancelled()
                     with path.open("rb") as audio:
                         digest = hashlib.file_digest(audio, "sha256").hexdigest()

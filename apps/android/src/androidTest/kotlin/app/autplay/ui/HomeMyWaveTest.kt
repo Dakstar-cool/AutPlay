@@ -40,7 +40,7 @@ class HomeMyWaveTest {
             AutPlayTheme {
                 HomeProductScreen(
                     state = HomeScreenUiState(true, false, false, emptyList(), emptyList(), localLibraryEmpty = true),
-                    contentPadding = PaddingValues(), onOpenListenTogether = {},
+                    contentPadding = PaddingValues(),
                     onRecommendationVisible = {}, onLike = {}, onDislike = {},
                     onAddLocal = { imports++ }, onStartMyWave = { starts++ },
                 )
@@ -60,7 +60,7 @@ class HomeMyWaveTest {
         compose.setContent {
             AutPlayTheme {
                 HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
-                    PaddingValues(), {}, {}, {}, {}, playerState = state.value,
+                    PaddingValues(), {}, {}, {}, playerState = state.value,
                     onSeek = { targetMs = it; commits++ })
             }
         }
@@ -76,17 +76,16 @@ class HomeMyWaveTest {
         slider.assertDoesNotExist()
     }
 
-    @Test fun randomActionCanBeRepeatedAndDoesNotOpenListenTogether() {
+    @Test fun randomActionCanBeRepeated() {
         var starts = 0
-        var together = 0
-        render(true, { starts++ }, { together++ })
+        render(true) { starts++ }
         compose.onNodeWithTag("home-my-wave").assertIsDisplayed().assertIsEnabled().performClick().performClick()
-        compose.runOnIdle { assertEquals(2, starts); assertEquals(0, together) }
+        compose.runOnIdle { assertEquals(2, starts) }
     }
 
     @Test fun groupAuthorityDisablesPersonalRandomPlayback() {
         var starts = 0
-        render(false, { starts++ }, {})
+        render(false) { starts++ }
         compose.onNodeWithTag("home-product-list").performScrollToNode(hasTestTag("home-my-wave"))
         compose.onNodeWithTag("home-my-wave").assertIsNotEnabled().performClick()
         compose.onNodeWithTag("home-product-list").performScrollToNode(
@@ -107,7 +106,7 @@ class HomeMyWaveTest {
                 HomeProductScreen(
                     state = HomeScreenUiState(true, false, false, emptyList(), emptyList(), continueListening = saved),
                     contentPadding = PaddingValues(), playerState = player.value,
-                    onOpenListenTogether = {}, onRecommendationVisible = {}, onLike = {}, onDislike = {},
+                    onRecommendationVisible = {}, onLike = {}, onDislike = {},
                     onStartMyWave = { waveStarts++ }, onContinueListening = { resumes++ },
                     onTogglePlayPause = { toggles++ },
                 )
@@ -161,13 +160,12 @@ class HomeMyWaveTest {
         compose.runOnIdle { assertEquals(1, played.size) }
     }
 
-    private fun render(allowed: Boolean, start: () -> Unit, together: () -> Unit) {
+    private fun render(allowed: Boolean, start: () -> Unit) {
         compose.setContent {
             AutPlayTheme {
                 HomeProductScreen(
                     state = HomeScreenUiState(true, false, false, emptyList(), emptyList()),
                     contentPadding = PaddingValues(),
-                    onOpenListenTogether = together,
                     onRecommendationVisible = {}, onLike = {}, onDislike = {},
                     onStartMyWave = start, myWaveAllowed = allowed,
                 )

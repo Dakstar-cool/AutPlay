@@ -29,9 +29,22 @@ class InternetMusicProviderError(RuntimeError):
 
 class InternetMusicProvider:
     def search(self, query: str) -> list[dict[str, Any]]:
+        return self._search(query, released_performance=False)
+
+    def search_released_performance(self, query: str) -> list[dict[str, Any]]:
+        return self._search(query, released_performance=True)
+
+    def _search(self, query: str, *, released_performance: bool) -> list[dict[str, Any]]:
         launcher, environment = provider_child_launch()
         result = subprocess.run(
-            [launcher[0], "-I", "-m", "autplay.adapters.youtube_music_catalog", query],
+            [
+                launcher[0],
+                "-I",
+                "-m",
+                "autplay.adapters.youtube_music_catalog",
+                query,
+                *(["--released-performance"] if released_performance else []),
+            ],
             capture_output=True,
             timeout=35,
             check=True,
@@ -43,11 +56,21 @@ class InternetMusicProvider:
         return candidates
 
     def download(self, candidate_id: str, directory: Path) -> Path:
+        return self._download(candidate_id, directory, released_performance=False)
+
+    def download_released_performance(self, candidate_id: str, directory: Path) -> Path:
+        return self._download(candidate_id, directory, released_performance=True)
+
+    def _download(self, candidate_id: str, directory: Path, *, released_performance: bool) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate_id):
             raise ValueError("music_candidate_invalid")
         try:
             po_token_url(required=True)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if released_performance:
+                return download_youtube(
+                    candidate_id, directory, 2 * 1024**3, released_performance=True
+                )
             return download_youtube(candidate_id, directory, 2 * 1024**3)
         except (ProviderChildError, ProviderMediaError) as error:
             raise InternetMusicProviderError(error.code) from error

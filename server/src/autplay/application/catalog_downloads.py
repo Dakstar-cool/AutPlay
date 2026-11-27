@@ -2,7 +2,7 @@
 
 import re
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid5
 
@@ -17,14 +17,22 @@ from autplay.adapters.postgresql.models.catalogue_context import (
 )
 from autplay.adapters.postgresql.models.internet_music import InternetAcquisitionRow
 from autplay.adapters.postgresql.vault_runtime import PostgresVaultRuntime
-from autplay.application.catalogue_context import CatalogueContextService, catalogue_track_ref
+from autplay.application.catalogue_context import (
+    CatalogueContextService,
+    catalogue_track_ref,
+    check_catalogue_selection_rate,
+)
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.music_library import MusicError
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.vault_uploads import VaultNotFoundError
 from autplay.domain.auth import Principal
-from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
+from autplay.domain.catalogue_context import (
+    CatalogueContextEntity,
+    CatalogueTrackCard,
+    parse_catalogue_card,
+)
 from autplay.domain.music_discovery import song_version, source_title
 from autplay.domain.track_metadata import version_markers
 
@@ -42,6 +50,7 @@ _PERFORMANCE = re.compile(
     re.I,
 )
 _VERSION_NOTE = re.compile(r"[\[(]([^\])]+)[\])]|[ \t]+[-\u2013\u2014][ \t]+(.+)$")
+_DOWNLOAD_IDLE_TIMEOUT = timedelta(hours=1)
 
 
 def _studio_recording(card: dict[str, Any]) -> bool:
@@ -78,21 +87,7 @@ class CatalogDownloads:
             _acquire_sync_owner_publish_lock(session, actor.user_id)
             row = session.get(CatalogDownloadRow, operation)
             if row is None:
-                active = session.scalar(
-                    select(func.count())
-                    .select_from(CatalogDownloadRow)
-                    .where(
-                        CatalogDownloadRow.user_id == actor.user_id,
-                        CatalogDownloadRow.document["phase"].astext.not_in(["complete", "preview"]),
-                    )
-                )
-                if active is not None and active >= 20:
-                    raise MusicError(
-                        "music_catalogue_busy",
-                        "Finish an active download first.",
-                        429,
-                        retryable=True,
-                    )
+                self._check_capacity(session, actor, datetime.now(UTC))
                 state = {
                     "scope": scope,
                     "phase": "discovery",
@@ -100,7 +95,7 @@ class CatalogDownloads:
                     "recordings": {},
                     "editions": {},
                     "pending_editions": [],
-                    "step": "studio_recordings" if kind == "artist" else kind,
+                    "step": "all_recordings" if kind == "artist" else kind,
                     "poll": 0,
                 }
                 row = CatalogDownloadRow(
@@ -110,6 +105,22 @@ class CatalogDownloads:
             if row.user_id != actor.user_id or row.document["scope"] != scope:
                 raise MusicError("music_operation_conflict", "The operation conflicts.", 409)
             return self._view(row)
+
+    @staticmethod
+    def _check_capacity(session: Session, actor: Principal, now: datetime) -> None:
+        active = session.scalar(
+            select(func.count())
+            .select_from(CatalogDownloadRow)
+            .where(
+                CatalogDownloadRow.user_id == actor.user_id,
+                CatalogDownloadRow.document["phase"].astext.not_in(["complete", "preview"]),
+                CatalogDownloadRow.updated_at > now - _DOWNLOAD_IDLE_TIMEOUT,
+            )
+        )
+        if active is not None and active >= 20:
+            raise MusicError(
+                "music_catalogue_busy", "Finish an active download first.", 429, retryable=True
+            )
 
     def command(self, actor: Principal, operation: UUID, action: str) -> dict[str, Any]:
         with self.sessions.begin() as session:
@@ -126,12 +137,25 @@ class CatalogDownloads:
             phase = state["phase"]
             if action == "start":
                 if phase == "preview":
+                    _acquire_sync_owner_publish_lock(session, actor.user_id)
+                    self._check_capacity(session, actor, datetime.now(UTC))
                     state["phase"] = "downloading"
                 elif phase not in {"downloading", "complete"}:
                     raise MusicError(
                         "catalog_preview_incomplete", "Wait for the complete preview.", 409
                     )
             elif action == "advance":
+                now = datetime.now(UTC)
+                if (
+                    phase in {"discovery", "inspect", "downloading"}
+                    and row.updated_at <= now - _DOWNLOAD_IDLE_TIMEOUT
+                ):
+                    # Re-admit this checkpoint in a short transaction. The following
+                    # advance can call the provider without holding the owner's lock.
+                    _acquire_sync_owner_publish_lock(session, actor.user_id)
+                    self._check_capacity(session, actor, now)
+                    row.updated_at = now
+                    return self._view(row)
                 if phase == "discovery":
                     self._discover(actor, state)
                 elif phase == "inspect":
@@ -214,7 +238,13 @@ class CatalogDownloads:
             }
 
     @staticmethod
-    def _add(state: dict[str, Any], card: dict[str, Any], *, official: bool = False) -> None:
+    def _add(
+        state: dict[str, Any],
+        card: dict[str, Any],
+        *,
+        official: bool = False,
+        album: str | None = None,
+    ) -> None:
         mbid = card.get("recording_id")
         if mbid:
             versioned = source_title(
@@ -231,6 +261,36 @@ class CatalogDownloads:
                     "state": "pending",
                 },
             )
+            if (
+                album
+                and not item.get("edition")
+                and card.get("release_id")
+                and card.get("entity_id")
+                and card.get("artist")
+                and card.get("duration_ms")
+                and card.get("download_search_query")
+            ):
+                item["edition"] = CatalogueTrackCard(
+                    CatalogueContextEntity.RELEASE_TRACK,
+                    UUID(card["entity_id"]),
+                    UUID(mbid),
+                    card["title"],
+                    card["artist"],
+                    UUID(card["release_id"]),
+                    album,
+                    release_date=card.get("release_date"),
+                    duration_ms=card["duration_ms"],
+                    disc_number=card.get("disc_number"),
+                    track_number=card.get("track_number"),
+                    recording_title=card.get("recording_title"),
+                    disambiguation=card.get("disambiguation"),
+                ).document()
+                item.update(
+                    artist=card["artist"],
+                    duration_ms=card["duration_ms"],
+                    source_title=versioned,
+                    query=card["download_search_query"],
+                )
             if state["scope"]["kind"] == "artist":
                 variant = song_version(versioned or card["title"])[1] or version_markers(
                     card.get("disambiguation") or ""
@@ -261,7 +321,25 @@ class CatalogDownloads:
             )
             state["phase"] = "inspect"
             return
-        if step == "studio_recordings":
+        if step == "all_recordings":
+            page = self.discovery.artist_tracks(actor, target, limit=50, offset=offset)
+            for card in _items(page):
+                self._add(state, card)
+            if page["next_offset"] is None:
+                state["step"] = "all_releases"
+        elif step == "all_releases":
+            page = self.discovery.artist_releases(actor, target, limit=50, offset=offset)
+            for card in _items(page):
+                state["editions"][card["entity_id"]] = card.get("release_date") or "9999"
+            if page["next_offset"] is None:
+                state["pending_editions"] = sorted(
+                    state["editions"], key=lambda key: (state["editions"][key], key)
+                )
+                if state["pending_editions"]:
+                    state["step"] = "edition_tracks"
+                else:
+                    state["phase"] = "inspect"
+        elif step == "studio_recordings":
             page = self.discovery.artist_tracks(actor, target, limit=50, offset=offset)
             cards = [
                 card
@@ -298,15 +376,39 @@ class CatalogDownloads:
             if page["next_offset"] is None:
                 state["step"] = "editions"
         else:
-            if step == "editions" and not state["pending_editions"]:
+            bulk_editions = step in {"editions", "edition_tracks"}
+            if bulk_editions and not state["pending_editions"]:
                 state["phase"] = "inspect"
                 return
-            release = UUID(state["pending_editions"][0]) if step == "editions" else target
-            page = self.discovery.release_tracks(actor, release, limit=50, offset=offset)
+            release = UUID(state["pending_editions"][0]) if bulk_editions else target
+            try:
+                page = self.discovery.release_tracks(actor, release, limit=50, offset=offset)
+            except MusicError as error:
+                if not bulk_editions or error.code != "music_discovery_entity_not_found":
+                    raise
+                # An edition can disappear between the artist browse and its track lookup.
+                state["pending_editions"].pop(0)
+                state["offset"] = 0
+                return
             for card in _items(page):
-                self._add(state, card)
+                recording = card.get("recording_id")
+                if (
+                    step == "edition_tracks"
+                    and recording not in state["recordings"]
+                    and not any(
+                        member["mbid"] == scope["id"] for member in card.get("artist_members", [])
+                    )
+                ):
+                    continue
+                album_title = page.get("edition_title")
+                self._add(
+                    state,
+                    card,
+                    official=bulk_editions,
+                    album=album_title if isinstance(album_title, str) else None,
+                )
             if page["next_offset"] is None:
-                if step == "editions":
+                if bulk_editions:
                     state["pending_editions"].pop(0)
                 else:
                     state["phase"] = "inspect"
@@ -328,9 +430,13 @@ class CatalogDownloads:
             return
         mbid, item = min(pending, key=lambda entry: (entry[1].get("priority", 1), entry[0]))
         cache = self.discovery.page_cache
-        if cache and mbid in cache.available_recordings(actor.user_id, [mbid]):
-            item["state"] = "vault"
-            return
+        if cache:
+            batch = {key for key, _ in pending[:49]} | {mbid}
+            available = cache.available_recordings(actor.user_id, list(batch))
+            for key in available:
+                state["recordings"][key]["state"] = "vault"
+            if mbid in available:
+                return
         expected = item.get("source_title", item["title"])
         if (
             not expected
@@ -344,17 +450,26 @@ class CatalogDownloads:
         attempt = item.get("attempt", 0)
         search_id = uuid5(operation, f"search:{mbid}:{attempt}")
         context_id = uuid5(operation, f"context:{mbid}:{attempt}")
-        card = CatalogueTrackCard(
-            CatalogueContextEntity.RECORDING,
-            UUID(mbid),
-            UUID(mbid),
-            expected,
-            item["artist"],
-            duration_ms=item["duration_ms"],
-            recording_title=item["title"] if item["title"] != expected else None,
-        )
+        edition = item.get("edition")
+        if edition:
+            card = parse_catalogue_card(edition)
+        else:
+            card = CatalogueTrackCard(
+                CatalogueContextEntity.RECORDING,
+                UUID(mbid),
+                UUID(mbid),
+                expected,
+                item["artist"],
+                duration_ms=item["duration_ms"],
+                recording_title=item["title"] if item["title"] != expected else None,
+            )
         with self.sessions.begin() as session:
             if session.get(InternetCatalogueContextRow, context_id) is None:
+                if state["scope"]["kind"] != "recording":
+                    _acquire_sync_owner_publish_lock(session, actor.user_id)
+                    check_catalogue_selection_rate(
+                        session, actor.user_id, datetime.now(UTC), bulk=True
+                    )
                 PostgresCatalogueContextRepository(session).create(
                     actor.user_id, context_id, card, datetime.now(UTC)
                 )
@@ -368,20 +483,24 @@ class CatalogDownloads:
                 raise
             item.update(state="failed", reason=exc.code)
             return
-        candidate = next(
-            (
-                c
-                for c in result["candidates"]
-                if card.corroborates(
-                    title=c["title"], artist=c["artist"], measured_duration_ms=c["duration_ms"]
-                )
-            ),
-            None,
-        )
-        if candidate is None:
+        matches = [
+            c
+            for c in result["candidates"]
+            if c["candidate_id"] not in item.get("failed_candidates", ())
+            and card.corroborates(
+                title=c["title"], artist=c["artist"], measured_duration_ms=c["duration_ms"]
+            )
+        ]
+        if not matches:
             item.update(state="missing", reason="source_not_found")
             return
-        item.update(state="available", search=str(search_id), candidate=candidate["candidate_id"])
+        candidate = matches[0]
+        item.update(
+            state="available",
+            search=str(search_id),
+            candidate=candidate["candidate_id"],
+            alternate_candidates=[c["candidate_id"] for c in matches[1:]],
+        )
         with self.sessions() as session:
             prior = session.scalars(
                 select(InternetAcquisitionRow)
@@ -445,6 +564,20 @@ class CatalogDownloads:
             item = queued[state["poll"] % len(queued)]
             state["poll"] += 1
             status = self.sources.status(actor, UUID(item["acquisition"]))
+        if (
+            status["state"] == "FAILED"
+            and status.get("error_code")
+            in {
+                "provider_source_unavailable",
+                "provider_format_unsupported",
+                "provider_download_too_large",
+            }
+            and item.get("alternate_candidates")
+        ):
+            item.setdefault("failed_candidates", []).append(item["candidate"])
+            item.update(state="available", candidate=item["alternate_candidates"].pop(0))
+            item.pop("acquisition", None)
+            return
         item.update(
             acquisition=status["acquisition_id"],
             reason=status.get("error_code"),

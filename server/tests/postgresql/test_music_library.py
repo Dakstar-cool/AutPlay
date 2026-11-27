@@ -8,6 +8,10 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session, sessionmaker
+
 from autplay.adapters.internet_music import InternetMusicProvider
 from autplay.adapters.postgresql.models import (
     AudioVariantRow,
@@ -25,9 +29,6 @@ from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError as ApiError
 from autplay.application.music_library import MusicLibraryService
 from autplay.domain.auth import AccountRole, Principal
-from sqlalchemy import create_engine, func, select, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session, sessionmaker
 
 
 def owner(sessions: sessionmaker[Session]) -> Principal:
@@ -124,9 +125,11 @@ def test_prepare_preserves_ref_and_library_and_replays(database_url: str) -> Non
 def test_verified_musicbrainz_disc_position_keeps_joint_and_release_credits_separate(
     database_url: str,
 ) -> None:
+    from sqlalchemy import text
+
+    from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
     from autplay.adapters.postgresql.confirmed_edition import project_edition
     from autplay.application.sync import _edition_tracks
-    from sqlalchemy import text
 
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, expire_on_commit=False)
@@ -161,6 +164,7 @@ def test_verified_musicbrainz_disc_position_keeps_joint_and_release_credits_sepa
         for name, join in (("SVRGN", " & "), ("RAGETRAIN", ""))
     ]
     release = str(uuid4())
+    album_artist = str(uuid4())
     snapshot = {
         "fields": {
             "mb_recording_id": str(uuid4()),
@@ -174,7 +178,9 @@ def test_verified_musicbrainz_disc_position_keeps_joint_and_release_credits_sepa
         },
         "release_track": str(uuid4()),
         "recording_members": musicians,
-        "release_members": musicians[:1],
+        "release_members": [
+            {**musicians[0], "mbid": album_artist, "name": "Curator", "credited_name": "Curator"}
+        ],
         "track_members": musicians,
         "type": "Single",
     }
@@ -188,6 +194,15 @@ def test_verified_musicbrainz_disc_position_keeps_joint_and_release_credits_sepa
         assert row.payload["release_date"] == "2026-05" and row.payload["sequence_no"] == 2
         assert row.payload["track_artist"] == "SVRGN & RAGETRAIN"
         assert session.scalar(text("SELECT count(*) FROM catalog.release_track")) == 1
+    pages = CatalogPageCache(sessions)
+    identity = pages.library_artist_id(principal.user_id, UUID(album_artist))
+    assert identity and pages.artist_recordings(principal.user_id, UUID(identity)) == (
+        album_artist,
+        {},
+    )
+    other = uuid4()
+    assert pages.library_artist_id(other, UUID(album_artist)) is None
+    assert pages.artist_recordings(other, UUID(identity)) == (None, {})
     engine.dispose()
 
 

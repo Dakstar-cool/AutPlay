@@ -6,6 +6,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AlbumTracklistTest {
+    @Test fun reopenedAlbumUsesSavedTracksAndRefreshFailureKeepsThemVisible() = kotlinx.coroutines.runBlocking {
+        val page = Json.parseToJsonElement("""{"source":"discogs","id":"123","tracks":[{"title":"Song"}]}""").jsonObject
+        var disk: SavedCatalogDocument? = null
+        val titles = mutableListOf<String>()
+        val show: (AlbumTracklist) -> Unit = { titles += it.tracks.single().title }
+        readAlbumTracklist(null, false, 0L, show, { page }, { disk = SavedCatalogDocument(it, 0L) })
+        readAlbumTracklist(disk, false, 1L, show, { error("fresh album requested network") }, { error("unexpected write") })
+        val offline = runCatching {
+            readAlbumTracklist(disk, false, CATALOG_PAGE_FRESH_MS, show, { throw java.io.IOException() }, { error("unexpected write") })
+        }
+        assertTrue(offline.exceptionOrNull() is java.io.IOException)
+        assertEquals(listOf("Song", "Song", "Song"), titles)
+        val updated = Json.parseToJsonElement("""{"source":"discogs","id":"123","tracks":[{"title":"Song","in_vault":true}]}""").jsonObject
+        readAlbumTracklist(disk, true, 2L, { }, { updated }, { disk = SavedCatalogDocument(it, 2L) })
+        assertEquals(true, decodeAlbumTracklist(requireNotNull(disk).document).tracks.single().inVault)
+        assertEquals(albumTracklistKey("edition", null, "Old", null, null), albumTracklistKey("edition", null, "New", null, null))
+    }
+
     @Test fun preservesPrintedPositionsRepeatedSongsAndUnknownAvailability() {
         val rows = decodeAlbumTracklist(Json.parseToJsonElement("""
             {"source":"discogs","id":"123","tracks":[

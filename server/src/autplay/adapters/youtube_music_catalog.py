@@ -23,9 +23,11 @@ def _catalog() -> YTMusic:
     return YTMusic(proxies={"https": proxy, "http": proxy} if proxy else None)
 
 
-def song_candidates(query: str) -> list[dict[str, Any]]:
+def song_candidates(query: str, *, released_performance: bool = False) -> list[dict[str, Any]]:
     query = strip_source_site(query)
-    if not query.strip() or track_review_reasons(1, query):
+    if not query.strip() or track_review_reasons(
+        1, query, released_performance=released_performance
+    ):
         return []
     rows = _catalog().search(query, filter="songs", limit=_PROVIDER_SCAN_LIMIT)
     candidates: list[dict[str, Any]] = []
@@ -49,7 +51,9 @@ def song_candidates(query: str) -> list[dict[str, Any]]:
             or not isinstance(album.get("name"), str)
             or not album["name"].strip()
             or type(seconds) is not int
-            or track_review_reasons(seconds, title, album["name"])
+            or track_review_reasons(
+                seconds, title, album["name"], released_performance=released_performance
+            )
         ):
             continue
         artist = ", ".join(
@@ -79,7 +83,7 @@ def song_candidates(query: str) -> list[dict[str, Any]]:
     ]
 
 
-def current_song_duration(candidate_id: str) -> int | None:
+def current_song_duration(candidate_id: str, *, released_performance: bool = False) -> int | None:
     """A player response for this exact ID must still classify it as an audio track."""
     song = _catalog().get_song(candidate_id)
     status = song.get("playabilityStatus", {}).get("status")
@@ -95,11 +99,21 @@ def current_song_duration(candidate_id: str) -> int | None:
         or not re.fullmatch(r"[0-9]{1,6}", raw)
         or not isinstance(details.get("title"), str)
         or not details["title"].strip()
-        or track_review_reasons(int(raw), details["title"])
+        or track_review_reasons(
+            int(raw), details["title"], released_performance=released_performance
+        )
     ):
         return None
     return int(raw)
 
 
 if __name__ == "__main__":
-    print(json.dumps(song_candidates(sys.argv[1]), ensure_ascii=True, allow_nan=False))
+    print(
+        json.dumps(
+            song_candidates(
+                sys.argv[1], released_performance=sys.argv[2:] == ["--released-performance"]
+            ),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+    )

@@ -5,6 +5,8 @@ from enum import StrEnum
 from .library import LibraryCommandError
 
 SEARCH_POLICY = "studio-track-v1"
+RELEASED_PERFORMANCE_POLICY = "catalogue-performance-v1"
+ACQUISITION_POLICIES = frozenset({SEARCH_POLICY, RELEASED_PERFORMANCE_POLICY})
 
 
 class MusicSearchKind(StrEnum):

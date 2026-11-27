@@ -10,6 +10,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UserProfilePresentationTest {
+    @Test fun savedBindingIsShownWhileTheLivePairingSessionIsBeingRestored() {
+        val idle = ProfilePairingUiState(PairingState.NotConnected)
+        org.junit.Assert.assertEquals(R.string.settings_account_linked, settingsAccountSummary(idle, linked = true))
+        org.junit.Assert.assertEquals(R.string.settings_account_local_summary, settingsAccountSummary(idle, linked = false))
+        val attention = idle.copy(localDataChoiceRequired = true)
+        org.junit.Assert.assertEquals(R.string.settings_account_attention, settingsAccountSummary(attention, linked = true))
+    }
+
     @Test fun failedInvitationKeepsItsRecoveryVisibleAfterImporting() {
         val initial = ProfilePairingUiState(PairingState.NotConnected, publicAccountRegistration = PublicAccountRegistrationState.Importing)
         assertTrue(profileRequiresConnectionAttention(initial))

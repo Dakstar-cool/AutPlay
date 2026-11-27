@@ -4,6 +4,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import app.autplay.application.desktop.account.AccountLease
 import app.autplay.application.desktop.account.AccountUuid
 import app.autplay.application.server.AlbumEditionChoice
@@ -16,16 +20,38 @@ internal fun DesktopAlbumTracklist(service: DesktopOnlineMusic, lease: AccountLe
     key(service, lease, title, artist, mbid, year) {
         var choice by remember { mutableStateOf<AlbumEditionChoice?>(null) }
         var retry by remember { mutableIntStateOf(0) }
-        var result by remember(choice, retry) { mutableStateOf<AlbumTracklist?>(null) }
+        var result by remember(choice) { mutableStateOf<AlbumTracklist?>(null) }
         var failed by remember(choice, retry) { mutableStateOf(false) }
         var page by remember(choice, retry) { mutableIntStateOf(0) }
-        LaunchedEffect(choice, retry) {
-            try {
-                result = service.albumTracklist(lease, title, artist,
-                    choice?.takeIf { it.source == "musicbrainz" }?.let { AccountUuid(it.id) } ?: mbid,
-                    choice?.takeIf { it.source == "discogs" }?.id, year)
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { failed = true }
+        val sync by service.syncState.collectAsState()
+        var revision by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(sync.busy) {
+            if (!sync.busy) try { revision = service.libraryRevision(lease) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* The tracklist request handles owner and connection errors. */ }
+        }
+        LaunchedEffect(choice, retry, revision) {
+            var force = retry != 0
+            var backoff = 15_000L
+            while (true) {
+                try {
+                    service.albumTracklist(lease, title, artist,
+                        choice?.takeIf { it.source == "musicbrainz" }?.let { AccountUuid(it.id) } ?: mbid,
+                        choice?.takeIf { it.source == "discogs" }?.id, year, force) {
+                        result = it
+                        failed = false
+                    }
+                    kotlinx.coroutines.delay(if (result?.tracks.isNullOrEmpty()) 60_000L else app.autplay.application.server.CATALOG_PAGE_FRESH_MS)
+                    backoff = 15_000L
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) {
+                    if (!retryableMusicRequest(error)) { result = null; failed = true; break }
+                    failed = result == null
+                    kotlinx.coroutines.delay(maxOf(backoff, (error as? app.autplay.desktop.sync.DesktopSyncException)?.retryAfterMs ?: 0L))
+                    backoff = (backoff * 2).coerceAtMost(300_000L)
+                }
+                force = true
+            }
         }
         val data = result
         Column {
@@ -48,6 +74,8 @@ internal fun DesktopAlbumTracklist(service: DesktopOnlineMusic, lease: AccountLe
                         uri.openUri("https://www.discogs.com/release/" + data.edition?.id)
                     }) { Text("Data provided by Discogs ↗") }
                     val multiDisc = data.tracks.any { (it.disc ?: 1) > 1 }
+                    val edition = requireNotNull(data.edition)
+                    val artwork = rememberReleaseCover(service, lease, edition.source, edition.id)
                     data.tracks.drop(page * 25).take(25).forEachIndexed { index, row ->
                         val number = row.position.ifBlank { (page * 25 + index + 1).toString() }
                         val position = if (multiDisc && row.disc != null) "${row.disc}.$number" else number
@@ -56,7 +84,15 @@ internal fun DesktopAlbumTracklist(service: DesktopOnlineMusic, lease: AccountLe
                             false -> if (ru) "Нет в доступном Vault" else "Not in your available Vault"
                             null -> if (ru) "Наличие в Vault не подтверждено" else "Vault availability unconfirmed"
                         }
-                        ListItem(headlineContent = { Text("$position  ${row.title}") },
+                        val disc = row.disc ?: 1
+                        if (multiDisc && (index == 0 || (data.tracks[page * 25 + index - 1].disc ?: 1) != disc))
+                            Text(if (ru) "Диск $disc" else "Disc $disc", Modifier.semantics { heading() },
+                                style = MaterialTheme.typography.titleSmall)
+                        ListItem(headlineContent = { Text(row.title) }, leadingContent = {
+                            ReleaseThumbnail(title.orEmpty(), artwork, Modifier.semantics {
+                                contentDescription = if (ru) "Позиция трека $position" else "Track position $position"
+                            })
+                        },
                             supportingContent = { Text(listOfNotNull(row.artist, status).joinToString(" · ")) })
                     }
                     Row {

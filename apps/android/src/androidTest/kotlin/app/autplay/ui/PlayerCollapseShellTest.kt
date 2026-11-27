@@ -11,12 +11,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -55,6 +58,7 @@ class PlayerCollapseShellTest {
                 density = LocalDensity.current.density
                 AutPlayTheme {
                     AutPlayAdaptiveShell(
+                        modifier = Modifier.testTag("adaptive-shell"),
                         selectedDestination = selected,
                         onDestinationSelected = { selected = it },
                         playerReturnDestination = UiDestination.Library,
@@ -82,7 +86,9 @@ class PlayerCollapseShellTest {
         }
         compose.waitForIdle()
         val stationaryBounds = compose.onNodeWithTag("now-playing-panel").getUnclippedBoundsInRoot()
-        assertEquals(widthDp.toFloat(), stationaryBounds.right.value - stationaryBounds.left.value, 1f)
+        val shellBounds = compose.onNodeWithTag("adaptive-shell").getUnclippedBoundsInRoot()
+        assertEquals(shellBounds.left, stationaryBounds.left)
+        assertEquals(shellBounds.right, stationaryBounds.right)
         compose.runOnIdle { assertEquals(expectedWidthClass, currentWidthClass) }
         val stationaryTop = stationaryBounds.top.value * density
         val expectedMiniTop = miniTopPx
@@ -108,7 +114,7 @@ class PlayerCollapseShellTest {
     }
 
     private fun saveScreenshot(name: String) {
-        val screenshot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+        val screenshot = compose.onNodeWithTag("adaptive-shell").captureToImage().asAndroidBitmap()
         java.io.File(context.cacheDir, name).outputStream().use {
             check(screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
         }

@@ -429,6 +429,8 @@ class M3VisualEvidenceActivity : ComponentActivity() {
                                 selectedDestination = fixtureDestination,
                                 onDestinationSelected = { destination ->
                                     activeScreen = when (destination) {
+                                        UiDestination.WaveRooms -> "wave"
+                                        UiDestination.Settings -> "settings"
                                         UiDestination.Home -> "home"
                                         UiDestination.Search -> "search"
                                         UiDestination.Library -> "library"
@@ -502,7 +504,6 @@ class M3VisualEvidenceActivity : ComponentActivity() {
                                         ) else emptyList(),
                                     ),
                                     contentPadding = padding,
-                                    onOpenListenTogether = { activeScreen = "wave" },
                                     onRecommendationVisible = {},
                                     onLike = {},
                                     onDislike = {},

@@ -31,6 +31,24 @@ from autplay.ports.track_metadata import MetadataProviderError
 type CatalogueHttpFactory = Callable[[Principal], AbstractContextManager[MusicDiscoveryHttp]]
 
 
+def check_catalogue_selection_rate(
+    session: Session, owner: UUID, now: datetime, *, bulk: bool = False
+) -> None:
+    count = session.scalar(
+        select(func.count())
+        .select_from(InternetCatalogueContextRow)
+        .where(
+            InternetCatalogueContextRow.user_id == owner,
+            InternetCatalogueContextRow.observed_at > now - timedelta(minutes=1),
+        )
+    )
+    # Leave three of the fifteen selections per minute for interactive catalogue use.
+    if count is not None and count >= (12 if bulk else 15):
+        raise MusicError(
+            "music_catalogue_busy", "Please wait before selecting again.", 429, retryable=True
+        )
+
+
 class CatalogueContextService:
     def __init__(self, sessions: sessionmaker[Session], http_factory: CatalogueHttpFactory) -> None:
         self.sessions, self.http_factory = sessions, http_factory
@@ -69,21 +87,7 @@ class CatalogueContextService:
             ) from error
         with self.sessions() as session:
             now = self._now(session)
-            count = session.scalar(
-                select(func.count())
-                .select_from(InternetCatalogueContextRow)
-                .where(
-                    InternetCatalogueContextRow.user_id == principal.user_id,
-                    InternetCatalogueContextRow.observed_at > now - timedelta(minutes=1),
-                )
-            )
-            if count is not None and count >= 15:
-                raise MusicError(
-                    "music_catalogue_busy",
-                    "Please wait before selecting again.",
-                    429,
-                    retryable=True,
-                )
+            check_catalogue_selection_rate(session, principal.user_id, now)
         try:
             with self.http_factory(principal) as http:
                 card = MusicBrainzCatalogueContextProvider(http).hydrate(

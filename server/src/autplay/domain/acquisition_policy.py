@@ -24,14 +24,16 @@ _NON_TRACK = re.compile(
 )
 
 
-def track_review_reasons(seconds: float, *labels: object) -> tuple[str, ...]:
+def track_review_reasons(
+    seconds: float, *labels: object, released_performance: bool = False
+) -> tuple[str, ...]:
     reasons = []
     if not 0 < seconds <= MAX_TRACK_SECONDS:
         reasons.append("duration_outside_track_limit")
     texts = [
         unicodedata.normalize("NFKC", s).casefold().strip() for s in labels if isinstance(s, str)
     ]
-    if any(_LIVE.search(s) for s in texts):
+    if not released_performance and any(_LIVE.search(s) for s in texts):
         reasons.append("live_performance_label")
     if any(_NON_TRACK.search(s) for s in texts):
         reasons.append("non_track_label")

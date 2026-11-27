@@ -568,6 +568,10 @@ internal fun buildLegacySecondaryRouteActions(
     accountDeletionActions: AccountDeletionActions = AccountDeletionActions(),
     refreshOwnerStatistics: () -> Unit = {},
 ): LegacySecondaryRouteActions = LegacySecondaryRouteActions(
+    checkAccountConnection = {
+        val owner = checkNotNull(binding())
+        AutPlayRuntime.serverFeatures(context, owner).checkAccountConnection()
+    },
     manualPlaylists = manualPlaylists,
     refreshOwnerStatistics = refreshOwnerStatistics,
     openPlaylist = openPlaylist,

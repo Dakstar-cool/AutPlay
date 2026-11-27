@@ -88,6 +88,21 @@ def recording_labels_match(artist: str, title: str, primary: str, catalog_title:
     )
 
 
+def discogs_thumbnail(value: object) -> str | None:
+    """Only accept signed 150px release thumbnails on the official image host."""
+    if not isinstance(value, str) or len(value) > 1024:
+        return None
+    return (
+        value
+        if re.fullmatch(
+            r"https://i\.discogs\.com/[A-Za-z0-9_-]{32,}/rs:fit/g:sm/q:[0-9]{1,2}/h:150/w:150/"
+            r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\.(?:jpe?g|png)",
+            value,
+        )
+        else None
+    )
+
+
 def image_url(value: object, kind: str) -> str | None:
     if not isinstance(value, str) or len(value) > 400:
         return None

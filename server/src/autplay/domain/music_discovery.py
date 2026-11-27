@@ -277,6 +277,8 @@ class MusicDiscoveryPage:
             "acquisition_allowed": False,
             "capabilities": {"direct_acquisition": False, "track_source_search": True},
             "items": [item.view() for item in self.items],
+            **({"edition_title": self.edition_title} if self.edition_title else {}),
+            **({"edition_artist": self.edition_artist} if self.edition_artist else {}),
             "limit": self.limit,
             "offset": self.offset,
             "total_count": self.total_count,

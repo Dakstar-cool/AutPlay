@@ -4,12 +4,13 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
+
 from autplay.adapters.discogs_tracklist import annotate_discogs_positions
 from autplay.adapters.filesystem.catalog_child import execute
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.domain.auth import AccountRole, Principal
-from autplay.domain.catalog_artwork import catalogue_api_url
+from autplay.domain.catalog_artwork import catalogue_api_url, discogs_thumbnail
 from autplay.ports.track_metadata import MetadataProviderError
 
 
@@ -218,3 +219,24 @@ def test_primary_edition_checks_owner_tags_when_recording_identifier_is_missing(
     cache.visible_album_positions.assert_called_once_with(owner.user_id, "Album", "Artist", None)
     cache.visible_album_positions.return_value = [dict(row, mb_recording=str(uuid4()))]
     assert svc.album_tracklist(owner, mbid, None, "", "", None)["tracks"][0]["in_vault"] is None
+
+
+def test_exact_discogs_cover_uses_only_the_editions_thumbnail() -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    thumb = "https://i.discogs.com/" + "a" * 43 + "/rs:fit/g:sm/q:40/h:150/w:150/abc/def.jpeg"
+    cover = bytes.fromhex("ffd8ff") + b"cover"
+    cache = Mock(spec=CatalogPageCache)
+    cache.read.side_effect = lambda key, refresh: refresh()
+    read = Mock(side_effect=[json.dumps({"id": 123, "thumb": thumb}).encode(), cover])
+    service = MusicDiscoveryService(Mock(), cache, read)
+    assert service.discogs_release_cover(owner, 123) == cover
+    assert [call.args[1] for call in read.call_args_list] == [
+        "https://api.discogs.com/releases/123",
+        thumb,
+    ]
+    for invalid in [
+        thumb.replace("i.discogs.com", "example.com"),
+        thumb + "?x=1",
+        thumb.replace("w:150", "w:1200"),
+    ]:
+        assert discogs_thumbnail(invalid) is None

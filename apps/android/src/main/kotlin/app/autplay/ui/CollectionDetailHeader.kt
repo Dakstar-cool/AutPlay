@@ -6,10 +6,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -48,12 +51,19 @@ internal fun CollectionDetailHeader(
 }
 
 @Composable
-internal fun CollectionTrackRow(number: String, title: String, artist: String?, durationMs: Long?, onPlay: (() -> Unit)?, tag: String, onAdd: (() -> Unit)? = null, status: String? = null) {
+internal fun CollectionTrackRow(number: String, title: String, artist: String?, durationMs: Long?, onPlay: (() -> Unit)?, tag: String,
+    onAdd: (() -> Unit)? = null, status: String? = null, albumTitle: String? = null, artwork: Painter? = null) {
     Surface(onClick = { onPlay?.invoke() }, enabled = onPlay != null, modifier = Modifier.fillMaxWidth().testTag(tag),
         color = AutPlayTokens.colors.raisedSurface, shape = MaterialTheme.shapes.medium) {
         Row(Modifier.heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(number, style = MaterialTheme.typography.labelLarge, color = AutPlayTokens.colors.mutedText)
+            if (albumTitle == null) {
+                Text(number, style = MaterialTheme.typography.labelLarge, color = AutPlayTokens.colors.mutedText)
+            } else {
+                val position = stringResource(R.string.album_printed_position, number)
+                AutPlayArtwork(albumTitle, Modifier.clearAndSetSemantics { contentDescription = position },
+                    size = 44.dp, painter = artwork)
+            }
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (!artist.isNullOrBlank()) Text(artist, style = MaterialTheme.typography.bodyMedium,

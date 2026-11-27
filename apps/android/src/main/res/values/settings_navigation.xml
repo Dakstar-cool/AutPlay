@@ -11,7 +11,7 @@
     <string name="settings_appearance_summary">%1$s · %2$s</string>
     <string name="settings_data_summary">Listening stats and recommendations</string>
     <string name="settings_transfer_scope">This transfers app preferences. Save your account recovery file separately in Account and devices.</string>
-    <string name="settings_diagnostics_summary">Technical details and developer access</string>
+    <string name="settings_diagnostics_summary">Account connection and last sync</string>
     <string name="admission_account_conflict">The administrator approved a different account. Your account on this phone has been preserved. Cancel this request, then connect your account with its password or sign out before using the server account.</string>
     <string name="account_sign_out">Sign out</string>
     <string name="account_sign_in">Sign in</string>
@@ -24,5 +24,15 @@
     <string name="settings_profile_summary">Listening stats and friends</string>
     <string name="settings_music_downloads">Music and downloads</string>
     <string name="settings_account_attention">Action required</string>
-    <string name="settings_account_offline">Server unavailable</string>
+    <string name="settings_account_linked">Device linked to account</string>
+    <string name="settings_account_connection">Account connection</string>
+    <string name="settings_account_reachable">Server responded and library access is confirmed</string>
+    <string name="settings_account_sign_in_again">Sign in to your account again</string>
+    <string name="settings_account_check_failed">Could not verify the connection</string>
+    <string name="settings_account_check_network">Could not complete the request. Check your connection and, if enabled, your VPN.</string>
+    <string name="settings_account_service_unavailable">Service temporarily unavailable (HTTP 503). Try again later.</string>
+    <string name="home_recent_tracks">Recently played</string>
+    <string name="home_recent_additions">Recently added</string>
+    <string name="home_full_history">Full history</string>
+    <string name="home_downloaded_tracks">Downloaded to this device</string>
 </resources>

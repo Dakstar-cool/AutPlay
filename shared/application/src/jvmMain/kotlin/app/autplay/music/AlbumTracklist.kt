@@ -1,6 +1,7 @@
 package app.autplay.application.server
 
 import kotlinx.serialization.json.*
+import java.security.MessageDigest
 import java.util.UUID
 
 data class AlbumEditionChoice(val source: String, val id: String, val label: String)
@@ -36,4 +37,39 @@ fun decodeAlbumTracklist(root: JsonObject): AlbumTracklist {
             requireNotNull(row.text("title")), row.text("artist"), row["duration_ms"]?.jsonPrimitive?.longOrNull,
             row.text("recording"), row["in_vault"]?.jsonPrimitive?.booleanOrNull)
     })
+}
+
+/** Cache only within the current account. Provider IDs survive changes to the display label. */
+fun albumTracklistKey(mbid: String?, discogsId: String?, title: String?, artist: String?, year: String?): String {
+    val parts = when {
+        discogsId != null -> listOf("discogs", discogsId)
+        mbid != null -> listOf("musicbrainz", mbid)
+        else -> listOf("lookup", title, artist, year)
+    }
+    val encoded = JsonArray(parts.map { it?.let(::JsonPrimitive) ?: JsonNull }).toString()
+    return MessageDigest.getInstance("SHA-256").digest(encoded.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+}
+
+const val CATALOG_PAGE_FRESH_MS = 3_600_000L
+data class SavedCatalogDocument(val document: JsonObject, val savedAt: Long)
+
+suspend fun readAlbumTracklist(
+    saved: SavedCatalogDocument?, force: Boolean, now: Long,
+    show: (AlbumTracklist) -> Unit,
+    fetch: suspend () -> JsonObject,
+    store: suspend (JsonObject) -> Unit,
+) {
+    val cached = saved?.let { runCatching { decodeAlbumTracklist(it.document) }.getOrNull() }
+    if (cached != null) {
+        show(cached)
+        val lifetime = if (cached.tracks.isEmpty()) 60_000L else CATALOG_PAGE_FRESH_MS
+        if (!force && now - saved.savedAt in 0 until lifetime) return
+    }
+    val document = fetch()
+    val page = decodeAlbumTracklist(document)
+    try {
+        store(document)
+    } finally {
+        show(page)
+    }
 }

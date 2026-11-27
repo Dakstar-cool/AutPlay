@@ -58,7 +58,13 @@ class MusicError(RuntimeError):
     """Safe application failure translated by the HTTP boundary."""
 
     def __init__(
-        self, code: str, message: str, status_code: int, *, retryable: bool = False
+        self,
+        code: str,
+        message: str,
+        status_code: int,
+        *,
+        retryable: bool = False,
+        retry_after_seconds: int | None = None,
     ) -> None:
         self.code, self.message, self.status_code, self.retryable = (
             code,
@@ -66,6 +72,7 @@ class MusicError(RuntimeError):
             status_code,
             retryable,
         )
+        self.retry_after_seconds = retry_after_seconds if retryable else None
         super().__init__(code)
 
 

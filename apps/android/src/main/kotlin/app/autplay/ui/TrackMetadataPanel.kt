@@ -31,16 +31,23 @@ internal fun rememberTrackArtwork(trackId: String?): Painter? = rememberArtworkP
 internal fun rememberArtworkPainter(bitmap: android.graphics.Bitmap?): Painter? =
     remember(bitmap) { bitmap?.let { BitmapPainter(it.asImageBitmap()) } }
 
+private val trackCoverSources = android.util.LruCache<String, app.autplay.data.local.dao.CoverSource>(512)
+
 @Composable
 internal fun rememberTrackArtworkBitmap(trackId: String?): android.graphics.Bitmap? {
     if (trackId == null) return null
     val context = LocalContext.current
-    val settings by remember(context) { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
-    val activeSettings = settings ?: return null
+    val activeSettings = artworkSettings() ?: return null
     val profile = activeSettings.activeServerProfileId?.value ?: "legacy-unscoped"
     val database = remember(context) { AutPlayRuntime.database(context) }
-    val source by key(database, profile, trackId) {
-        remember { database.trackMetadataDao().coverSource(profile, trackId) }.collectAsState(initial = null)
+    val cacheKey = "$profile:${activeSettings.activeUserId?.value}:$trackId"
+    val source by key(database, cacheKey) {
+        androidx.compose.runtime.produceState(initialValue = trackCoverSources.get(cacheKey)) {
+            database.trackMetadataDao().coverSource(profile, trackId).collect { photo ->
+                if (photo == null) trackCoverSources.remove(cacheKey) else trackCoverSources.put(cacheKey, photo)
+                value = photo
+            }
+        }
     }
     val photo = source ?: return null
     val sha = photo.sha ?: return rememberCatalogBitmap(photo.releaseMbid)

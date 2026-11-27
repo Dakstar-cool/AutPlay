@@ -4,6 +4,9 @@ from contextlib import nullcontext
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI, Request
+from starlette.testclient import TestClient
+
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.music_discovery import (
@@ -15,8 +18,6 @@ from autplay.domain.music_discovery import (
 from autplay.entrypoints.music_discovery_http import create_music_discovery_router
 from autplay.ports.track_metadata import MetadataProviderError
 from autplay.runtime.http import ApiError, install_error_handlers
-from fastapi import FastAPI, Request
-from starlette.testclient import TestClient
 
 _OWNER = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
 
@@ -169,4 +170,16 @@ def test_catalogue_failures_have_private_stable_errors_without_raw_provider_deta
             headers={"Authorization": "Bearer owner"},
         )
     assert response.status_code == status and response.json()["error"]["code"] == public_code
+    assert response.headers.get("Retry-After") == ("60" if status == 503 else None)
     assert "no-store" in response.headers["cache-control"]
+
+
+def test_exact_name_lookup_requires_an_account_even_for_a_cached_result() -> None:
+    with TestClient(app(Provider())) as client:
+        route = "/api/v1/music/discovery/artist-identity"
+        assert client.get(route, params={"name": "Ice Nine Kills"}).status_code == 401
+        response = client.get(
+            route, params={"name": "Ice Nine Kills"}, headers={"Authorization": "Bearer owner"}
+        )
+        assert response.status_code == 200
+        assert response.json() == {"artist_mbid": None}

@@ -51,7 +51,15 @@ internal class DesktopCatalogDownloads(
     fun submit(lease: AccountLease, target: CatalogTarget, start: Boolean = false, restart: Boolean = false) {
         val key = lease to target
         synchronized(workers) {
-            if (workers[key]?.isActive == true || current() != lease) return
+            if (current() != lease) return
+            val active = workers[key]
+            if (active?.isActive == true) {
+                if (start) active.invokeOnCompletion { cause ->
+                    if (cause == null && states.value[key]?.job?.phase == "preview")
+                        submit(lease, target, start = true)
+                }
+                return
+            }
             fun publish(progress: CatalogProgress) { states.update { it + (key to progress) } }
             publish(CatalogProgress(states.value[key]?.job, running = true))
             val worker = scope.launch(start = CoroutineStart.LAZY) {
@@ -85,7 +93,7 @@ internal class DesktopCatalogDownloads(
                             state = snapshot
                             last = snapshot
                             requireOwner(lease)
-                            val done = snapshot.phase in setOf("preview", "complete")
+                            val done = snapshot.phase == "complete" || (snapshot.phase == "preview" && !approved)
                             if (done) {
                                 if (approved && snapshot.phase == "complete") sync(lease)
                                 requireOwner(lease)
@@ -110,7 +118,8 @@ internal class DesktopCatalogDownloads(
                             if (!retryableMusicRequest(failure)) throw failure
                             last = null
                             publish(CatalogProgress(state, running = true, error = true))
-                            delay(backoff); backoff = (backoff * 2).coerceAtMost(900_000)
+                            delay(maxOf(backoff, (failure as? app.autplay.desktop.sync.DesktopSyncException)?.retryAfterMs ?: 0L))
+                            backoff = (backoff * 2).coerceAtMost(900_000)
                         }
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }

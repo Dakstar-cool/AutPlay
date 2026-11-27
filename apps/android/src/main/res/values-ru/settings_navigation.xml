@@ -11,7 +11,7 @@
     <string name="settings_appearance_summary">%1$s · %2$s</string>
     <string name="settings_data_summary">Статистика и рекомендации</string>
     <string name="settings_transfer_scope">Здесь переносятся параметры приложения. Файл восстановления аккаунта сохраните отдельно в разделе «Аккаунт и устройства».</string>
-    <string name="settings_diagnostics_summary">Технические сведения и доступ разработчика</string>
+    <string name="settings_diagnostics_summary">Подключение к аккаунту и последняя синхронизация</string>
     <string name="admission_account_conflict">Администратор одобрил другой аккаунт. Ваш аккаунт на телефоне сохранён. Отмените заявку, затем подключите свой аккаунт с паролем или выйдите из него, чтобы использовать аккаунт сервера.</string>
     <string name="account_sign_out">Выйти из аккаунта</string>
     <string name="account_sign_in">Войти в аккаунт</string>
@@ -24,5 +24,15 @@
     <string name="settings_profile_summary">Статистика и друзья</string>
     <string name="settings_music_downloads">Музыка и загрузки</string>
     <string name="settings_account_attention">Требуется ваше внимание</string>
-    <string name="settings_account_offline">Сервер недоступен</string>
+    <string name="settings_account_linked">Устройство привязано к аккаунту</string>
+    <string name="settings_account_connection">Подключение к аккаунту</string>
+    <string name="settings_account_reachable">Сервер ответил, доступ к медиатеке подтверждён</string>
+    <string name="settings_account_sign_in_again">Требуется повторный вход в аккаунт</string>
+    <string name="settings_account_check_failed">Не удалось проверить подключение</string>
+    <string name="settings_account_check_network">Не удалось завершить запрос. Проверьте подключение и настройки VPN, если он включён.</string>
+    <string name="settings_account_service_unavailable">Сервис временно недоступен (HTTP 503). Попробуйте позже.</string>
+    <string name="home_recent_tracks">Недавно слушали</string>
+    <string name="home_recent_additions">Недавно добавлены</string>
+    <string name="home_full_history">Вся история</string>
+    <string name="home_downloaded_tracks">Скачано на устройство</string>
 </resources>

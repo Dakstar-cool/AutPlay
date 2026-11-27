@@ -18,6 +18,7 @@ import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
 import app.autplay.application.server.InternetMetadataDiscoveryCodec
 import kotlinx.serialization.json.*
+import kotlinx.coroutines.flow.first
 import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -25,6 +26,75 @@ import org.junit.Test
 
 class CatalogArtistScreenTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun reopenedIceNineKillsAlbumShowsStoredTracksWithNoServerConnection() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val profile = ServerProfileId(UUID.randomUUID().toString())
+        val owner = app.autplay.domain.UserId(UUID.randomUUID().toString())
+        val binding = app.autplay.application.sync.ClientEventBinding(owner,
+            app.autplay.domain.DeviceId(UUID.randomUUID().toString()), profile)
+        val dao = app.autplay.AutPlayRuntime.database(context).catalogProjectionDao()
+        val release = UUID.randomUUID().toString()
+        val key = "${owner.value}:tracklist:" + app.autplay.application.server.albumTracklistKey(release, null, null, null, null)
+        val mounted = mutableStateOf(true)
+        kotlinx.coroutines.runBlocking {
+            val revision = dao.observeAlbumLibraryRevision(profile.value).first()
+            val page = buildJsonObject {
+                put("revision", revision)
+                putJsonObject("page") {
+                    put("source", "musicbrainz"); put("id", release)
+                    putJsonArray("tracks") { addJsonObject { put("title", "Carol of the Bells") } }
+                }
+            }
+            dao.putCatalogPage(app.autplay.data.local.entity.CatalogPage(profile.value, key, page.toString(), System.currentTimeMillis()))
+        }
+        try {
+            compose.setContent {
+                if (mounted.value) {
+                    val state = rememberAlbumTracklist(context, binding, release, release, "A Very Vicious Christmas", "Ice Nine Kills", null)
+                    state?.result?.tracks?.forEach { androidx.compose.material3.Text(it.title) }
+                }
+            }
+            repeat(2) { visit ->
+                if (visit > 0) compose.runOnIdle { mounted.value = true }
+                compose.waitUntil(8_000) { compose.onAllNodesWithText("Carol of the Bells").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithText("Carol of the Bells").assertIsDisplayed()
+                compose.runOnIdle { mounted.value = false }
+                compose.waitForIdle()
+            }
+        } finally { kotlinx.coroutines.runBlocking { dao.deleteCatalogPage(profile.value, key) } }
+    }
+
+    @Test fun albumCoverSurvivesLeavingCompositionWithoutReadingTheFileAgain() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val id = UUID.randomUUID().toString()
+        val file = java.io.File(context.cacheDir, "catalog-art/$id")
+        file.parentFile!!.mkdirs()
+        val image = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+        file.outputStream().use { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        val visible = mutableStateOf(true)
+        val result = java.util.concurrent.atomic.AtomicReference<android.graphics.Bitmap?>()
+        val settings = app.autplay.data.settings.NonSecretSettings(
+            activeServerProfileId = ServerProfileId(UUID.randomUUID().toString()),
+            activeUserId = app.autplay.domain.UserId(UUID.randomUUID().toString()),
+            deviceId = app.autplay.domain.DeviceId(UUID.randomUUID().toString()))
+        try {
+            compose.setContent { AutPlayTheme(artworkSettings = settings) {
+                if (visible.value) {
+                    val bitmap = rememberCatalogBitmap(id)
+                    SideEffect { result.set(bitmap) }
+                }
+            } }
+            compose.waitUntil(8_000) { result.get() != null }
+            val first = result.get()
+            compose.runOnIdle { visible.value = false }
+            compose.waitForIdle()
+            org.junit.Assert.assertTrue(file.delete())
+            result.set(null)
+            compose.runOnIdle { visible.value = true }
+            compose.runOnIdle { org.junit.Assert.assertSame(first, result.get()) }
+        } finally { file.delete() }
+    }
 
     @Test fun keygenChurchLightAt320dp() = verify("KEYGEN CHURCH", AutPlayThemeMode.Light)
     @Test fun jointArtistDarkAt320dp() = verify("SVRGN", AutPlayThemeMode.Dark)

@@ -20,6 +20,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
+import app.autplay.ui.queue.QueueEditorUiEntry
+import app.autplay.ui.queue.QueueEditorUiState
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.swipeLeft
@@ -603,6 +606,32 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithTag("player-open-queue").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("queue-editor").assertIsDisplayed()
         composeRule.onNodeWithText(context.getString(R.string.queue_editor_empty)).assertIsDisplayed()
+    }
+
+    @Test fun queueOpensAtExactEntryBeyondFirstHundredAndKeepsUserScroll() {
+        val currentIndex = androidx.compose.runtime.mutableIntStateOf(142)
+        var openedHistory = false
+        composeRule.setContent {
+            val current = currentIndex.intValue
+            AutPlayTheme {
+                NowPlayingScreen(state = ordinaryState(), onTogglePlayPause = {}, onToggleShuffle = {}, onCycleRepeat = {},
+                    onSeekBegin = {}, onSeekUpdate = {}, onSeekCommit = {}, onLike = {}, onDislike = {},
+                    feedbackEnabled = true, onObservingChanged = {}, onOpenHistory = { openedHistory = true },
+                    queueState = QueueEditorUiState(entries = (0..180).map {
+                        QueueEditorUiEntry("entry-$it", "Same title", "Artist", it == current, it > current)
+                    }))
+            }
+        }
+        composeRule.onNodeWithTag("player-open-queue").performClick()
+        val listNode = composeRule.onNodeWithTag("queue-list")
+        val list = listNode.getUnclippedBoundsInRoot()
+        val row = composeRule.onNodeWithTag("queue-entry-entry-142").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals((list.top + list.height / 2).value, (row.top + row.height / 2).value, 2f)
+        listNode.performScrollToIndex(5)
+        composeRule.runOnIdle { currentIndex.intValue++ }
+        composeRule.onNodeWithTag("queue-entry-entry-5").assertIsDisplayed()
+        composeRule.onNodeWithText(context.getString(R.string.nav_history)).performClick()
+        composeRule.runOnIdle { org.junit.Assert.assertTrue(openedHistory) }
     }
 
     @Test fun heartsFlankPlayAndConnectionSwitchesOnlyTheMiddleUtility() {

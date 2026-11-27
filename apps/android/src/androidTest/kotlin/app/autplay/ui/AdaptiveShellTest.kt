@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.dp
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.ui.player.NowPlayingScreen
@@ -13,6 +14,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.DeviceConfigurationOverride
+import androidx.compose.ui.test.ForcedSize
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assert
@@ -104,6 +108,51 @@ class AdaptiveShellTest {
     }
 
     @Test
+    fun phoneHeaderOpensRoomsAndReturnsToThePreviousScreen() = verifyHeaderNavigation(320)
+
+    @Test
+    fun tabletHeaderOpensRoomsAndReturnsToThePreviousScreen() = verifyHeaderNavigation(900)
+
+    private fun verifyHeaderNavigation(widthDp: Int) {
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(widthDp.dp, 640.dp))) {
+                AutPlayTheme {
+                    val navigation = rememberAutPlayNavigationState(UiDestination.NowPlaying)
+                    AutPlayAdaptiveShell(
+                        selectedDestination = navigation.current,
+                        onDestinationSelected = navigation::navigate,
+                        canNavigateBack = navigation.canNavigateBack,
+                        onNavigateBack = { navigation.navigateBack() },
+                    ) { destination, _, _ -> Text("route:${destination.route}") }
+                }
+            }
+        }
+
+        val together = composeRule.onNodeWithTag("home-listen-together")
+        val settings = composeRule.onNodeWithContentDescription(context.getString(R.string.action_open_profile_settings))
+        val back = composeRule.onNodeWithContentDescription(context.getString(R.string.action_back))
+        val rooms = together.assertIsDisplayed().fetchSemanticsNode()
+        assertEquals(listOf(context.getString(R.string.nav_wave_rooms)), rooms.config[SemanticsProperties.ContentDescription])
+        assertTrue(SemanticsProperties.Text !in rooms.config)
+        val position = rooms.boundsInRoot
+        assertEquals(position.width, position.height, 1f)
+        val menu = settings.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(position.right < menu.left)
+        assertEquals(position.center.y, menu.center.y, 1f)
+
+        together.performClick()
+        composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
+        assertEquals(position, together.fetchSemanticsNode().boundsInRoot)
+        settings.performClick()
+        composeRule.onNodeWithText("route:settings").assertIsDisplayed()
+        assertEquals(position, together.fetchSemanticsNode().boundsInRoot)
+        back.performClick()
+        composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
+        back.performClick()
+        composeRule.onNodeWithText("route:now-playing").assertIsDisplayed()
+    }
+
+    @Test
     fun directNowPlayingCanCollapseToHomeWithoutABackStack() {
         val playback = PlaybackPresentationState(mediaId = "fixture", title = "Track", artist = "Artist", isPlaying = true)
         composeRule.setContent {
@@ -189,7 +238,6 @@ class AdaptiveShellTest {
                             recommendationError = true,
                         ),
                         contentPadding = PaddingValues(),
-                        onOpenListenTogether = {},
                         onRecommendationVisible = {},
                         onLike = {},
                         onDislike = {},
@@ -236,7 +284,7 @@ class AdaptiveShellTest {
                     HomeProductScreen(
                         state = HomeScreenUiState(true, false, false, emptyList(), emptyList(),
                             recentlyPlayed = (1..30).map { HomeTrackUiItem("$it", "Recent $it", "Artist") }),
-                        contentPadding = padding, onOpenListenTogether = {}, onRecommendationVisible = {},
+                        contentPadding = padding, onRecommendationVisible = {},
                         onLike = {}, onDislike = {}, playerState = player,
                     )
                 }
@@ -292,7 +340,6 @@ class AdaptiveShellTest {
                         recommendationError = true,
                     ),
                     contentPadding = PaddingValues(),
-                    onOpenListenTogether = {},
                     onRecommendationVisible = {},
                     onLike = {},
                     onDislike = {},
@@ -569,7 +616,6 @@ class AdaptiveShellTest {
         composeRule.setContent {
             var selectedDetail by remember { mutableStateOf<DetailTarget?>(null) }
             val actions = CoreProductRouteActions(
-                openListenTogether = {},
                 recommendationVisible = {},
                 likeRecommendation = {},
                 dislikeRecommendation = {},

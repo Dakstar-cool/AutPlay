@@ -7,6 +7,12 @@ open SQLite write transactions at startup. The worker may use its own reviewed i
 tag, so activating it does not replace images of the running API, stream or other
 workers. Preserve the image ID and source-snapshot identity in deployment evidence.
 
+## Catalogue connections and temporary outages
+
+The Android and desktop clients contact the AutPlay API. Requests to MusicBrainz and the Cover Art Archive originate from the server. To route that traffic through a VPN, route the API and metadata worker through the VPN on their host, or set `AUTPLAY_METADATA_PROXY` on those services to a proxy reachable from their network. A proxy URL with credentials can be supplied using `AUTPLAY_METADATA_PROXY_FILE`. Media acquisition has a separate `AUTPLAY_MUSIC_PROXY` setting. A VPN on the handset changes the handset's route to the API.
+
+For a cold catalogue request, compare one request to the same public MusicBrainz URL from the API network directly and through the configured proxy. Record the HTTP status, elapsed time and `Retry-After`, keeping credentials out of logs. DNS, connection and TLS failures point to different stages of the route. An HTTP 503 can come from the upstream or an intermediary. Honour the wait before retrying. During a temporary provider failure the server can return a previous successful catalogue page, and clients can reopen a previously stored album. [HTTP 503 and Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.4)
+
 ## Album tracklist lookup
 
 The API serves the full edition at `GET /api/v1/music/discovery/album-tracklist` when internet music is enabled. It checks MusicBrainz first and follows an exact Discogs release link when the primary tracklist is unavailable. The album screen also accepts a Discogs release URL or numeric ID. These two Discogs paths work without a token.

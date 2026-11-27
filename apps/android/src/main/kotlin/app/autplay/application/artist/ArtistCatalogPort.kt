@@ -178,11 +178,10 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
                 }
                 // A canonical row with sparse evidence can match two mutually exclusive namesakes.
                 val joined = matchingGroups.singleOrNull().orEmpty()
-                // A release artist with the same display name alone does not identify a raw track performer.
-                val takeTags = if (compatible != null) {
-                    (joined.isNotEmpty() || compatible.serverArtistId == ARTIST_25_17_MBID) &&
-                        joined.size == provisional.size && groups.size <= 1
-                } else identified.isEmpty() && groups.size <= 1
+                // Group unresolved display credits only when there is one compatible destination.
+                // The tracks retain their original identifiers and recording credits.
+                val takeTags = identified.size <= 1 && groups.size <= 1 &&
+                    (compatible == null || joined.size == provisional.size)
                 if (compatible != null) result += ArtistGroup(compatible.toSummary(profile),
                     listOf(compatible.serverArtistId) + joined.map { it.second.serverArtistId },
                     if (takeTags) extras.map { it.second } else emptyList(), personal)

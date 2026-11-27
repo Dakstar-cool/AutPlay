@@ -76,6 +76,7 @@ private val LocalAutPlayDimensions = staticCompositionLocalOf { AutPlayDimension
 @Composable
 public fun AutPlayTheme(
     appearance: AutPlayAppearance = AutPlayAppearance(),
+    artworkSettings: app.autplay.data.settings.NonSecretSettings? = null,
     content: @Composable () -> Unit,
 ) {
     val dark = when (appearance.mode) {
@@ -89,6 +90,7 @@ public fun AutPlayTheme(
         useDarkNavigationBarIcons = !dark,
     )
     androidx.compose.runtime.CompositionLocalProvider(
+        LocalArtworkSettings provides artworkSettings,
         LocalAutPlaySemanticColors provides semantic,
         LocalAutPlayDimensions provides AutPlayDimensions(),
     ) {

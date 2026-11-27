@@ -353,6 +353,8 @@ interface DesktopAccountStore {
     suspend fun createTrack(lease: AccountLease, change: AccountCreateTrack): AccountMutationReceipt
     /** Compatibility view; use syncPages.readProjectionPage for nullable remote fields and certainty. */
     suspend fun readTracks(lease: AccountLease, after: AccountUuid?, limit: Int = 100): List<AccountTrackProjection>
+    suspend fun readArtistTracks(lease: AccountLease, artist: String, artistId: AccountUuid?, after: AccountUuid?, limit: Int): List<AccountTrackProjection> =
+        throw AccountStoreException(AccountFailure.ACCOUNT_UNSUPPORTED_OPERATION)
     suspend fun readDelivery(lease: AccountLease, after: AccountUuid?, limit: Int = 100): List<AccountDeliveryStatus>
     /**
      * Synchronously retain the returned ticket before awaiting. Scheduling only: a contiguous prefix

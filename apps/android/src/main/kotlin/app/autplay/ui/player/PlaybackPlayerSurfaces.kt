@@ -259,6 +259,7 @@ public fun NowPlayingScreen(
     requestPhoneAudio: (() -> Unit)? = null,
     serverConnection: PlayerServerConnection = PlayerServerConnection.Offline,
     onChooseArtists: (() -> Unit)? = null,
+    onOpenHistory: (() -> Unit)? = null,
     transferId: String? = null,
 ) {
     DisposableEffect(Unit) {
@@ -330,7 +331,10 @@ public fun NowPlayingScreen(
             tonalElevation = 0.dp,
         ) {
             when (selectedSheet) {
-                PlayerSheet.Queue -> Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp)) {
+                PlayerSheet.Queue -> Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                    if (onOpenHistory != null) androidx.compose.material3.TextButton(onClick = { sheet = null; onOpenHistory() }) {
+                        Text(stringResource(R.string.nav_history))
+                    }
                     if (artists.size > 1) androidx.compose.material3.TextButton(
                         onClick = openArtists, modifier = Modifier.testTag("queue-open-artists"),
                     ) { Text(stringResource(R.string.catalog_current_track_artists)) }

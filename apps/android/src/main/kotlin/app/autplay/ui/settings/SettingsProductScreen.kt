@@ -16,7 +16,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +56,8 @@ internal fun SettingsProductScreen(
     profileName: String? = null,
     accountSummary: String = stringResource(R.string.settings_account_local_summary),
     onChooseAudio: () -> Unit = {},
+    checkConnection: (suspend () -> Unit)? = null,
+    lastSyncAtMs: Long? = null,
 ) {
     when (page) {
         UiDestination.Settings -> Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -238,23 +241,72 @@ internal fun SettingsProductScreen(
                 onNavigate(UiDestination.SettingsDiagnostics)
             }
         }
-        UiDestination.SettingsDiagnostics -> SettingsPageSurface {
-            Text(stringResource(R.string.settings_developer_mode), style = MaterialTheme.typography.titleSmall)
-            Text(stringResource(R.string.settings_developer_description), color = AutPlayTokens.colors.mutedText)
-            OutlinedButton(onClick = onRefreshDeveloperMode, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.settings_developer_refresh))
+        UiDestination.SettingsDiagnostics -> Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            SettingsPageSurface {
+                key(settings.activeServerProfileId, settings.activeUserId, checkConnection != null) {
+                    AccountConnectionCheck(checkConnection, lastSyncAtMs) { onNavigate(UiDestination.SettingsAccount) }
+                }
             }
-            if (settings.developerMode) {
-                Text(stringResource(R.string.settings_developer_enabled), color = MaterialTheme.colorScheme.primary)
-                Text("${app.autplay.BuildConfig.APPLICATION_ID} · ${app.autplay.BuildConfig.VERSION_CODE}")
-            } else {
-                Text(stringResource(R.string.settings_developer_disabled), color = AutPlayTokens.colors.mutedText)
-            }
-            OutlinedButton(onClick = { onNavigate(UiDestination.ServerFeatures) }, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.nav_server_features))
+            if (checkConnection != null || settings.developerMode) SettingsPageSurface {
+                Text(stringResource(R.string.settings_developer_mode), style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(R.string.settings_developer_description), color = AutPlayTokens.colors.mutedText)
+                OutlinedButton(onClick = onRefreshDeveloperMode, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.settings_developer_refresh))
+                }
+                if (settings.developerMode) {
+                    Text(stringResource(R.string.settings_developer_enabled), color = MaterialTheme.colorScheme.primary)
+                    Text("${app.autplay.BuildConfig.APPLICATION_ID} · ${app.autplay.BuildConfig.VERSION_CODE}")
+                    OutlinedButton(onClick = { onNavigate(UiDestination.ServerFeatures) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.nav_server_features))
+                    }
+                } else {
+                    Text(stringResource(R.string.settings_developer_disabled), color = AutPlayTokens.colors.mutedText)
+                }
             }
         }
         else -> Unit
+    }
+}
+
+@Composable
+private fun AccountConnectionCheck(check: (suspend () -> Unit)?, lastSyncAtMs: Long?, openAccount: () -> Unit) {
+    var checking by remember { mutableStateOf(false) }
+    var status by remember { mutableIntStateOf(R.string.server_connection_not_checked) }
+    val scope = rememberCoroutineScope()
+    Text(stringResource(R.string.settings_account_connection), style = MaterialTheme.typography.titleMedium)
+    if (check == null) {
+        Text(stringResource(R.string.settings_account_local_summary), color = AutPlayTokens.colors.mutedText)
+        OutlinedButton(onClick = openAccount) { Text(stringResource(R.string.settings_account_devices)) }
+    } else {
+        Text(stringResource(if (checking) R.string.profile_connection_checking else status),
+            color = AutPlayTokens.colors.mutedText, modifier = Modifier.testTag("diagnostics-account-result"))
+        Text(lastSyncAtMs?.let { stringResource(R.string.sync_last_success,
+            java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it))) }
+            ?: stringResource(R.string.sync_not_run_yet), color = AutPlayTokens.colors.mutedText)
+        OutlinedButton(enabled = !checking, onClick = {
+            if (!checking) {
+                checking = true
+                scope.launch {
+                    try {
+                        check()
+                        status = R.string.settings_account_reachable
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: app.autplay.data.security.SessionRequiredException) {
+                        status = R.string.settings_account_sign_in_again
+                    } catch (error: app.autplay.application.server.ServerFeatureHttpException) {
+                        status = if (error.status == 503) R.string.settings_account_service_unavailable
+                            else R.string.settings_account_check_failed
+                    } catch (_: java.io.IOException) {
+                        status = R.string.settings_account_check_network
+                    } catch (_: Exception) {
+                        status = R.string.settings_account_check_failed
+                    } finally {
+                        checking = false
+                    }
+                }
+            }
+        }) { Text(stringResource(R.string.server_check_connection)) }
     }
 }
 

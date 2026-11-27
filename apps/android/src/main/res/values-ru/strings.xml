@@ -625,7 +625,6 @@
     <string name="discovery_automation_confirm_auto_import">Включить автоимпорт</string>
     <string name="discovery_automation_pending_resolution">Результат предыдущей команды неизвестен. Повторите то же действие или обновите состояние сервера перед новой командой.</string>
     <string name="discovery_automation_unsupported_mode">Неподдерживаемый режим сервера: %1$s</string>
-    <string name="home_listen_together_short">Вместе</string>
     <string name="variation_skips_title">Пропуски версий за время сбора для Sona</string>
     <string name="variation_skips_empty">За этот период нет прослушанных рекомендаций этих типов</string>
     <string name="variation_skips_note" formatted="false">Пропуски / прослушивания. Пропуск засчитывается, если проиграно меньше 30 секунд или не больше 20% трека.</string>

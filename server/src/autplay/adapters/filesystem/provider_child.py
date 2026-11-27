@@ -99,12 +99,18 @@ class ProviderCommand:
     root: Path
     candidate_id: str
     limits: VaultLimits
+    released_performance: bool = False
 
     @classmethod
     def parse(
         cls, document: dict[str, object], *, provider: Literal["YOUTUBE", "JAMENDO"] = "YOUTUBE"
     ) -> ProviderCommand:
-        if set(document) != {
+        released_performance = document.get("released_performance", False)
+        if "released_performance" in document and (
+            provider != "YOUTUBE" or released_performance is not True
+        ):
+            raise ChildProtocolError()
+        if set(document) - {"released_performance"} != {
             "version",
             "provider",
             "execution_id",
@@ -155,7 +161,9 @@ class ProviderCommand:
             if type(value) is not int or not 1 <= value <= maximum:
                 raise ChildProtocolError()
             bounds[name] = value
-        return cls(execution_id, root, candidate, VaultLimits(**bounds))
+        return cls(
+            execution_id, root, candidate, VaultLimits(**bounds), released_performance is True
+        )
 
 
 def youtube_arguments(candidate: str) -> list[str]:
@@ -172,7 +180,9 @@ def youtube_arguments(candidate: str) -> list[str]:
     ]
 
 
-def download_youtube(candidate: str, workspace: Path, maximum: int) -> Path:
+def download_youtube(
+    candidate: str, workspace: Path, maximum: int, *, released_performance: bool = False
+) -> Path:
     """Only this bounded writer creates media files; the helper streams to stdout."""
     _, environment = provider_child_launch()
     proxy = environment.get("AUTPLAY_MUSIC_PROXY")
@@ -181,7 +191,7 @@ def download_youtube(candidate: str, workspace: Path, maximum: int) -> Path:
     for name in ("TMP", "TEMP", "TMPDIR"):
         environment[name] = str(workspace)
     process = subprocess.Popen(
-        youtube_arguments(candidate),
+        youtube_arguments(candidate) + (["--released-performance"] if released_performance else []),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -241,16 +251,24 @@ def download_youtube(candidate: str, workspace: Path, maximum: int) -> Path:
 
 
 def execute_command(
-    command: ProviderCommand, *, download: ProviderDownload = download_youtube
+    command: ProviderCommand, *, download: ProviderDownload | None = None
 ) -> ProviderCommandResult:
     storage = FilesystemProviderStorage(command.root)
     workspace = storage.create_workspace(command.execution_id)
-    source = download(command.candidate_id, workspace, command.limits.max_object_bytes)
+    if download is None:
+        source = download_youtube(
+            command.candidate_id,
+            workspace,
+            command.limits.max_object_bytes,
+            released_performance=command.released_performance,
+        )
+    else:
+        source = download(command.candidate_id, workspace, command.limits.max_object_bytes)
     verified = storage.copy_verified_source(command.execution_id, source, limits=command.limits)
     return ProviderCommandResult(verified, read_source_metadata(workspace, command.candidate_id))
 
 
-def main(*, download: ProviderDownload = download_youtube) -> int:
+def main(*, download: ProviderDownload | None = None) -> int:
     source, destination = cast(BinaryIO, sys.stdin.buffer), cast(BinaryIO, sys.stdout.buffer)
     finished = threading.Event()
 

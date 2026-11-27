@@ -10,6 +10,10 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import sessionmaker
+
 from autplay.adapters.internet_music import InternetMusicProvider
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
 from autplay.adapters.postgresql.models import (
@@ -33,9 +37,6 @@ from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import sessionmaker
 
 from .conftest import DatabaseHarness
 from .test_account_deletion import PairingHarness
@@ -71,6 +72,41 @@ def context(admission: AdmissionHarness, actor: Principal, *, expired: bool = Fa
     with admission.sessions.begin() as session:
         PostgresCatalogueContextRepository(session).create(actor.user_id, identity, card(), now)
     return identity
+
+
+def test_live_edition_admits_only_the_matching_recording(admission: AdmissionHarness) -> None:
+    from dataclasses import replace
+
+    principal = admission.actor()
+    receipt = uuid4()
+    selection = replace(
+        card(), title="Song (Live at Wembley)", recording_title="Song (Live at Wembley)"
+    )
+    with admission.sessions.begin() as session:
+        PostgresCatalogueContextRepository(session).create(
+            principal.user_id, receipt, selection, datetime.now(UTC)
+        )
+    provider = Mock(spec_set=InternetMusicProvider)
+    candidate = {
+        "candidate_id": "candidate00",
+        "provider": "YouTube",
+        "artist": "Artist",
+        "rank": 1,
+        "duration_ms": 180000,
+        "title": selection.title,
+    }
+    provider.search_released_performance.return_value = [
+        candidate,
+        {**candidate, "candidate_id": "candidate01", "title": "Song"},
+    ]
+    service = InternetMusicService(admission.sessions, object(), provider)
+    result = service.search(principal, "Artist Song (Live at Wembley)", uuid4(), receipt)
+    assert [row["candidate_id"] for row in result["candidates"]] == ["candidate00"]
+    operation = service.select(principal, UUID(result["search_id"]), "candidate00")
+    with admission.sessions() as session:
+        record = session.get_one(InternetAcquisitionRow, UUID(operation["acquisition_id"]))
+        assert record.selected_snapshot["policy"] == "catalogue-performance-v1"
+    provider.search.assert_not_called()
 
 
 def test_private_catalogue_handle_without_audio_is_idempotent(admission: AdmissionHarness) -> None:
@@ -241,7 +277,95 @@ def test_saved_catalogue_target_changes_with_owner_audio_and_stays_private(
         )
 
 
-def test_artist_download_pages_studio_recordings_before_idempotent_start(
+def test_idle_catalogue_downloads_release_capacity_and_resume_at_the_saved_offset(
+    admission: AdmissionHarness,
+) -> None:
+    from autplay.adapters.postgresql.models import CatalogDownloadRow
+    from autplay.application.catalog_downloads import CatalogDownloads
+    from autplay.application.music_discovery import MusicDiscoveryService
+
+    actor, artist = admission.actor(), uuid4()
+    discovery = Mock(spec=MusicDiscoveryService)
+    downloads = CatalogDownloads(admission.sessions, discovery, Mock(), Mock())
+    operations = [uuid4() for _ in range(20)]
+    for operation in operations:
+        downloads.preview(actor, operation, "artist", artist, False)
+    fresh = uuid4()
+    with pytest.raises(MusicError, match="music_catalogue_busy"):
+        downloads.preview(actor, fresh, "artist", artist, False)
+
+    idle = operations[0]
+    with admission.sessions.begin() as session:
+        row = session.get_one(CatalogDownloadRow, idle)
+        row.document = {**row.document, "offset": 50}
+        row.updated_at = datetime.now(UTC) - timedelta(days=1)
+    downloads.preview(actor, fresh, "artist", artist, False)
+    with pytest.raises(MusicError, match="music_catalogue_busy"):
+        downloads.command(actor, idle, "advance")
+    with admission.sessions.begin() as session:
+        row = session.get_one(CatalogDownloadRow, fresh)
+        row.document = {**row.document, "phase": "preview"}
+    assert downloads.command(actor, idle, "advance")["phase"] == "discovery"
+    discovery.artist_tracks.assert_not_called()
+    with pytest.raises(MusicError, match="music_catalogue_busy"):
+        downloads.command(actor, fresh, "start")
+    discovery.artist_tracks.return_value = {"items": [], "next_offset": None}
+    discovery.artist_releases.return_value = {"items": [], "next_offset": None}
+    assert downloads.command(actor, idle, "advance")["phase"] == "discovery"
+    assert downloads.command(actor, idle, "advance")["phase"] == "inspect"
+    discovery.artist_tracks.assert_called_once_with(actor, artist, limit=50, offset=50)
+    assert downloads.command(actor, idle, "advance")["phase"] == "preview"
+    assert downloads.command(actor, fresh, "start")["phase"] == "downloading"
+
+
+def test_discography_leaves_capacity_for_an_interactive_track_selection(
+    admission: AdmissionHarness,
+) -> None:
+    from autplay.application.catalog_downloads import CatalogDownloads
+
+    actor, artist, operation, recording = admission.actor(), uuid4(), uuid4(), uuid4()
+    http = Mock()
+    http.json.return_value = {
+        "id": str(recording),
+        "title": "Song",
+        "artist-credit": [{"name": "Artist"}],
+    }
+    contexts = CatalogueContextService(admission.sessions, lambda _: nullcontext(http))
+    discovery = Mock()
+    discovery.page_cache = None
+    discovery.official_recordings.return_value = set()
+    discovery.artist_tracks.return_value = {
+        "items": [
+            {
+                "recording_id": str(uuid4()),
+                "title": "Song",
+                "artist": "Artist",
+                "duration_ms": 150000,
+                "download_search_query": "Artist Song",
+            }
+            for _ in range(13)
+        ],
+        "next_offset": None,
+    }
+    sources = InternetMusicService(admission.sessions, object(), EmptyProvider())
+    downloads = CatalogDownloads(admission.sessions, discovery, contexts, sources)
+    downloads.preview(actor, operation, "artist", artist, False)
+    discovery.artist_releases.return_value = {"items": [], "next_offset": None}
+    assert downloads.command(actor, operation, "advance")["phase"] == "discovery"
+    assert downloads.command(actor, operation, "advance")["phase"] == "inspect"
+    for _ in range(12):
+        downloads.command(actor, operation, "advance")
+    with pytest.raises(MusicError, match="music_catalogue_busy"):
+        downloads.command(actor, operation, "advance")
+    assert downloads.command(actor, operation, "status")["counts"]["pending"] == 1
+    selected = contexts.create(actor, CatalogueContextEntity.RECORDING, recording)
+    result = sources.search(
+        actor, "Artist Song", uuid4(), UUID(str(selected["catalogue_context_id"]))
+    )
+    assert result["candidates"] == []
+
+
+def test_artist_download_pages_all_recordings_and_editions_before_idempotent_start(
     admission: AdmissionHarness,
 ) -> None:
     from autplay.application.catalog_downloads import CatalogDownloads
@@ -250,6 +374,7 @@ def test_artist_download_pages_studio_recordings_before_idempotent_start(
     actor = admission.actor()
     other = admission.actor()
     artist, shared, guest, edition = (uuid4() for _ in range(4))
+    edition_track, bonus, unrelated, withdrawn = uuid4(), uuid4(), uuid4(), uuid4()
     missing = [uuid4() for _ in range(15)]
     release_calls = []
 
@@ -294,17 +419,47 @@ def test_artist_download_pages_studio_recordings_before_idempotent_start(
             self, owner: Principal, identity: UUID, *, limit: int, offset: int
         ) -> dict[str, object]:
             release_calls.append(identity)
+            if identity == withdrawn:
+                raise MusicError("music_discovery_entity_not_found", "Withdrawn edition", 404)
             if offset == 0:
-                return page(
-                    [track(shared, "Track 0", 150000)] + [track(i, "Missing") for i in missing], 16
-                )
-            return page([track(shared, "Track 0", 150000)])
+                return {
+                    **page(
+                        [
+                            {
+                                **track(shared, "Track 0", 150000),
+                                "release_id": str(edition),
+                                "entity_id": str(edition_track),
+                                "disc_number": 1,
+                                "track_number": 3,
+                            },
+                            *[track(i, "Missing") for i in missing],
+                        ],
+                        16,
+                    ),
+                    "edition_title": "Album",
+                }
+            return page(
+                [
+                    track(shared, "Track 0", 150000),
+                    {**track(bonus, "Bonus"), "artist_members": [{"mbid": str(artist)}]},
+                    {
+                        **track(unrelated, "Other performer"),
+                        "artist_members": [{"mbid": str(uuid4())}],
+                    },
+                ]
+            )
 
     def service() -> CatalogDownloads:
         fixture = Discography()
         discovery = Mock(spec_set=MusicDiscoveryService(lambda _: pytest.fail("Unexpected HTTP")))
         discovery.page_cache = None
         discovery.artist_tracks.side_effect = fixture.artist_tracks
+        discovery.artist_releases.return_value = page(
+            [
+                {"entity_id": str(withdrawn), "release_date": "1999"},
+                {"entity_id": str(edition), "release_date": "2001"},
+            ]
+        )
         discovery.official_recordings.return_value = {str(shared)}
         discovery.release_tracks.side_effect = fixture.release_tracks
         return CatalogDownloads(
@@ -320,16 +475,25 @@ def test_artist_download_pages_studio_recordings_before_idempotent_start(
         service().command(actor, operation, "start")
     with pytest.raises(MusicError, match="catalog_download_missing"):
         service().command(other, operation, "status")
-    for _ in range(30):
+    for _ in range(40):
         state = service().command(actor, operation, "advance")
         if state["phase"] == "preview":
             break
     assert (
-        state["total"] == 17
+        state["total"] == 22
         and state["counts"]["available"] == 2
-        and state["counts"]["missing"] == 15
+        and state["counts"]["missing"] == 20
     )
-    assert release_calls == []
+    assert release_calls == [withdrawn, edition, edition]
+    with admission.sessions() as session:
+        edition_card = session.scalars(
+            select(InternetCatalogueContextRow.card).where(
+                InternetCatalogueContextRow.card["recording_mbid"].astext == str(shared)
+            )
+        ).one()
+        assert edition_card["entity_id"] == str(edition_track)
+        assert edition_card["release_mbid"] == str(edition) and edition_card["album"] == "Album"
+        assert edition_card["disc_number"] == 1 and edition_card["track_number"] == 3
     with admission.sessions() as session:
         assert session.scalar(select(func.count()).select_from(InternetAcquisitionRow)) == 0
     for _ in range(2):

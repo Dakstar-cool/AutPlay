@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable
 from threading import BoundedSemaphore
+from time import monotonic, sleep
 from uuid import uuid4
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -15,6 +16,7 @@ from autplay.adapters.filesystem.vault_process import (
     RetainedVaultProcess,
 )
 from autplay.adapters.postgresql.catalog_execution import (
+    CatalogGateCooldown,
     CatalogStatus,
     PostgresCatalogExecutionRepository,
 )
@@ -108,11 +110,33 @@ class CatalogProcessCoordinator(_IngestCoordinator[CatalogExecutionTicket]):
             return payload
 
         try:
-            ticket = self._catalog_repository.plan(principal, self._owner_run_id)
-            result = self._execute(ticket, request)
-            # Even data already received cannot cross a subsequently revoked session.
-            self._catalog_repository.require_current(ticket)
-            return result
+            # Both local spacing and a short upstream Retry-After can fall between
+            # pages. Every retry goes through normal admission with a fresh ticket.
+            wait_until = monotonic() + 6
+            attempts = 0
+            retried_provider = False
+            while True:
+                ticket = self._catalog_repository.plan(principal, self._owner_run_id)
+                try:
+                    result = self._execute(ticket, request)
+                except (ResourceAdmissionError, MetadataProviderError) as error:
+                    if error.code != "metadata_provider_busy":
+                        raise
+                    if isinstance(error, MetadataProviderError):
+                        if not error.retryable or retried_provider:
+                            raise
+                        retried_provider = True
+                        delay = max(1.1, float(error.retry_after_seconds))
+                    else:
+                        delay = error.seconds if isinstance(error, CatalogGateCooldown) else 1.1
+                    if attempts >= 3 or monotonic() + delay > wait_until:
+                        raise
+                    sleep(delay)
+                    attempts += 1
+                else:
+                    # Even data already received cannot cross a subsequently revoked session.
+                    self._catalog_repository.require_current(ticket)
+                    return result
         except ResourceAdmissionError as error:
             raise MetadataProviderError(
                 "metadata_provider_busy"

@@ -16,7 +16,6 @@ import app.autplay.ui.playlist.ManualPlaylistActions
 import app.autplay.ui.playlist.ManualPlaylistUi
 
 internal data class CoreProductRouteActions(
-    val openListenTogether: () -> Unit,
     val recommendationVisible: (String) -> Unit,
     val playRecommendation: (String) -> Unit = {},
     val likeRecommendation: (String) -> Unit,
@@ -62,6 +61,7 @@ internal data class CoreProductRouteActions(
     val playReleaseEntry: ((String) -> Unit)? = null,
     val seekHome: (Long) -> Unit = {},
     val observeHomeTimeline: (Boolean) -> Unit = {},
+    val openHistory: (() -> Unit)? = null,
 )
 
 @Composable
@@ -90,7 +90,6 @@ internal fun CoreProductRouteRenderer(
         UiDestination.Home -> HomeProductScreen(
             state = homeState,
             contentPadding = contentPadding,
-            onOpenListenTogether = actions.openListenTogether,
             onRecommendationVisible = actions.recommendationVisible,
             onPlayRecommendation = actions.playRecommendation,
             recommendationPlaybackAllowed = actions.myWaveAllowed,
@@ -107,6 +106,7 @@ internal fun CoreProductRouteRenderer(
             onAddLocal = actions.addLocal,
             importingLocalTrack = libraryState.importingLocalTrack,
             onOpenOffline = actions.openOffline,
+            onOpenHistory = actions.openHistory,
             onOpenProblems = actions.openProblems,
             playerState = playerState,
             currentTrackRefId = currentTrackRefId,

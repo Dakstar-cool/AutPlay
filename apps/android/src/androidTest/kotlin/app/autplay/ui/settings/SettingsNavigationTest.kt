@@ -17,6 +17,38 @@ import org.junit.Test
 class SettingsNavigationTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun diagnosticsChecksAccountAccessAndOffersAccountSetupInLocalMode() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val bound = mutableStateOf(false)
+        var page: UiDestination? = null
+        var probes = 0
+        compose.setContent {
+            AutPlayTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    SettingsProductScreen(NonSecretSettings(), {}, {}, {}, {}, {}, {},
+                        onNavigate = { page = it }, page = UiDestination.SettingsDiagnostics,
+                        checkConnection = if (bound.value) ({
+                            probes++
+                            if (probes == 2) throw java.io.IOException("offline")
+                            if (probes == 3) throw app.autplay.application.server.ServerFeatureHttpException.from(503, null)
+                        }) else null)
+                }
+            }
+        }
+        fun label(res: Int) = compose.onNodeWithText(context.getString(res))
+        label(app.autplay.R.string.settings_account_devices).performClick()
+        label(app.autplay.R.string.settings_developer_refresh).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(UiDestination.SettingsAccount, page); bound.value = true }
+        label(app.autplay.R.string.server_check_connection).performClick()
+        label(app.autplay.R.string.settings_account_reachable).assertIsDisplayed()
+        label(app.autplay.R.string.server_check_connection).performClick()
+        label(app.autplay.R.string.settings_account_check_network).assertIsDisplayed()
+        label(app.autplay.R.string.server_check_connection).performClick()
+        label(app.autplay.R.string.settings_account_service_unavailable).assertIsDisplayed()
+        label(app.autplay.R.string.nav_server_features).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(3, probes) }
+    }
+
     @Test fun profileAndSixSectionsNavigateAndLocalAudioActionIsDirect() {
         val page = mutableStateOf<UiDestination>(UiDestination.Settings)
         var audioRequests = 0

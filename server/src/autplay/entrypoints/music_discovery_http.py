@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict
 
 from autplay.application.catalog_downloads import CatalogDownloads
@@ -85,6 +85,15 @@ def create_music_discovery_router(
             data, media_type="image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
         )
 
+    @router.get("/discogs/releases/{release_id}/cover")
+    def discogs_cover(
+        request: Request, release_id: Annotated[int, Path(ge=1, lt=10**16)]
+    ) -> Response:
+        data = available().discogs_release_cover(principal(request), release_id)
+        return Response(
+            data, media_type="image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+        )
+
     @router.get("/artists/{artist_id}/portrait")
     def artist_portrait(request: Request, artist_id: UUID) -> Response:
         data = available().artist_portrait(principal(request), artist_id)
@@ -92,9 +101,21 @@ def create_music_discovery_router(
             data, media_type="image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
         )
 
+    @router.get("/artist-identity")
+    def artist_identity(
+        request: Request, name: Annotated[str, Query(min_length=1, max_length=500)]
+    ) -> dict[str, str | None]:
+        return {"artist_mbid": available().artist_by_name(principal(request), name, None, None)}
+
     @router.get("/library-artists/{artist_id}/ranking")
-    def artist_ranking(artist_id: UUID, request: Request) -> dict[str, object]:
-        return available().artist_ranking(principal(request), artist_id)
+    def artist_ranking(
+        artist_id: UUID,
+        request: Request,
+        name: Annotated[str | None, Query(max_length=500)] = None,
+        country: Annotated[str | None, Query(max_length=2)] = None,
+        note: Annotated[str | None, Query(max_length=500)] = None,
+    ) -> dict[str, object]:
+        return available().artist_ranking(principal(request), artist_id, name, country, note)
 
     @router.get("/search")
     def search(

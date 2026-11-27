@@ -9,6 +9,8 @@
     <string name="album_catalog_actions">Действия в каталоге</string>
     <string name="album_vault_absent">Нет в доступном Vault</string>
     <string name="album_vault_unknown">Наличие в Vault не подтверждено</string>
+    <string name="album_printed_position">Позиция трека %1$s</string>
+    <string name="album_disc_heading">Диск %1$d</string>
     <string name="music_download_track">Скачать трек</string>
     <string name="music_saved_offline">Доступен без интернета</string>
     <string name="music_downloading">Скачивается…</string>
@@ -54,7 +56,6 @@
     <string name="catalog_download_artist">Загрузить дискографию в Vault</string>
     <string name="catalog_download_release">Загрузить альбом</string>
     <string name="catalog_download_track">Загрузить трек</string>
-    <string name="catalog_download_library_scope">Выберите исполнителя в каталоге для загрузки дискографии.</string>
     <string name="catalog_download_vault_complete">Загрузка в Vault завершена</string>
     <string name="catalogue_on_phone">На телефоне</string>
     <string name="download_wait_network">Ожидание подключения к сети</string>
@@ -70,4 +71,5 @@
     <string name="download_catalog_found">Поиск в каталоге · найдено треков: %1$d</string>
     <string name="download_catalog_checked">Проверено треков: %1$d из %2$d</string>
     <string name="download_catalog_processed">Обработано треков: %1$d из %2$d</string>
+    <string name="catalog_download_unresolved">Не удалось определить исполнителя в каталоге. Его сохранённые треки доступны на этой странице.</string>
 </resources>

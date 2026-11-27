@@ -23,11 +23,11 @@ public sealed class UiDestination(
     public data object Downloads : UiDestination("downloads", R.string.nav_downloads, AutPlayIcon.Download)
     public data object ImportReview : UiDestination("import-review", R.string.nav_import_review, AutPlayIcon.Import)
     public data object NowPlaying : UiDestination("now-playing", R.string.nav_now_playing, AutPlayIcon.Play)
-    public data object WaveRooms : UiDestination("wave-rooms", R.string.nav_wave_rooms, AutPlayIcon.Wave)
+    public data object WaveRooms : UiDestination("wave-rooms", R.string.nav_wave_rooms, AutPlayIcon.ListeningRoom)
     public data object SyncStatus : UiDestination("sync-status", R.string.nav_sync_status, AutPlayIcon.Sync)
     public data object ServerFeatures : UiDestination("server-features", R.string.nav_server_features, AutPlayIcon.Server)
     public data object Profile : UiDestination("profile", R.string.nav_profile, AutPlayIcon.Profile)
-    public data object Settings : UiDestination("settings", R.string.nav_profile_settings, AutPlayIcon.Profile)
+    public data object Settings : UiDestination("settings", R.string.nav_profile_settings, AutPlayIcon.Menu)
     public data object PrivacyAndData : UiDestination("privacy-data", R.string.nav_privacy_data, AutPlayIcon.Privacy)
     public data object SettingsAccount : UiDestination("settings-account", R.string.settings_account_devices, AutPlayIcon.Devices)
     public data object SettingsPlayback : UiDestination("settings-playback", R.string.settings_sound_playback, AutPlayIcon.Settings)
@@ -48,7 +48,7 @@ public sealed class UiDestination(
         public val compactNavigation: List<UiDestination>
             get() = listOf(Home, Search, Library)
 
-        /** Product destinations in rail order; the avatar opens profile and settings. */
+        /** Product destinations in rail order; the top bar opens profile and settings. */
         public val railNavigation: List<UiDestination>
             get() = listOf(
                 Home,
@@ -101,9 +101,11 @@ public enum class AutPlayIcon {
     Import,
     Play,
     Wave,
+    ListeningRoom,
     Sync,
     Server,
     Profile,
+    Menu,
     Devices,
     Info,
     Settings,

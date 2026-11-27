@@ -24,6 +24,12 @@ from .models.metadata_execution import MetadataProviderGateRow
 type CatalogStatus = IngestExecutionStatus[CatalogExecutionTicket]
 
 
+class CatalogGateCooldown(ResourceAdmissionError):
+    def __init__(self, remaining: timedelta) -> None:
+        super().__init__("metadata_provider_busy")
+        self.seconds = remaining.total_seconds()
+
+
 def _now(session: Session) -> datetime:
     value = session.scalar(select(func.clock_timestamp()))
     if not isinstance(value, datetime):
@@ -137,8 +143,10 @@ class PostgresCatalogExecutionRepository:
                 .with_for_update(skip_locked=True)
             )
             now = _now(session)
-            if gate is None or gate.request_id is not None or gate.next_request_at > now:
+            if gate is None or gate.request_id is not None:
                 raise ResourceAdmissionError("metadata_provider_busy")
+            if gate.next_request_at > now:
+                raise CatalogGateCooldown(gate.next_request_at - now)
             row = CatalogExecutionRow(
                 execution_id=ticket.execution_id,
                 owner_run_id=ticket.owner_run_id,

@@ -1,6 +1,7 @@
 package app.autplay.work
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.work.*
 import app.autplay.application.download.DownloadIntentRepository
 import app.autplay.application.server.ServerFeatureRepository
@@ -31,14 +32,28 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
         val kind = inputData.getString("kind") ?: return Result.failure()
         val id = inputData.getString("id") ?: return Result.failure()
         val start = inputData.getBoolean("start", false)
+        var advances = 0
         return try {
             val binding = ClientEventBinding(user, device, profile)
             if (kind == "playlist" || kind == "library_release") return downloadLibrary(binding, operation)
             val server = AutPlayRuntime.serverFeatures(applicationContext, binding)
             if (kind == "library_artist") return Result.failure()
-            var state = server.catalogDownloadPreview(operation, kind, id, inputData.getBoolean("alternatives", false))
+            val name = inputData.getString("artist_name")
+            var state = if (name == null) {
+                server.catalogDownloadPreview(operation, kind, id, inputData.getBoolean("alternatives", false))
+            } else try {
+                // A retry resumes the artist chosen when the durable operation was created.
+                server.catalogDownload(operation, "status")
+            } catch (failure: ServerFeatureHttpException) {
+                if (failure.errorCode != "catalog_download_missing") throw failure
+                val ranking = server.artistRanking(id, name, inputData.getString("country"), inputData.getString("note"))
+                val artist = ranking["artist_mbid"]?.jsonPrimitive?.contentOrNull
+                    ?: return Result.failure(workDataOf("error" to "catalog_artist_unresolved"))
+                server.catalogDownloadPreview(operation, "artist", artist, false)
+            }
             var lastProgress: CatalogDownloadProgress? = null
-            repeat(45) {
+            val startedAt = SystemClock.elapsedRealtime()
+            while (advances < 45 && SystemClock.elapsedRealtime() - startedAt < 360_000L) {
                 val progress = CatalogDownloadProgress.from(state)
                 if (progress != null && progress != lastProgress) {
                     setProgress(progress.asData())
@@ -49,7 +64,7 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                         if (!start) return Result.success()
                         checkBinding(binding)
                         state = server.catalogDownload(operation, "start")
-                        return@repeat
+                        continue
                     }
                     "complete" -> {
                         if (start) {
@@ -72,13 +87,32 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                     it.activeServerProfileId != profile || it.activeUserId != user
                 }) return Result.failure()
                 state = server.catalogDownload(operation, "advance")
+                advances++
             }
-            Result.retry()
+            continueOperation(operation, start)
         } catch (cancelled: CancellationException) { throw cancelled
         } catch (error: ServerFeatureHttpException) {
-            if (error.status == 429 || error.status >= 500 || error.retryable == true) Result.retry()
-            else Result.failure(workDataOf("error" to error.errorCode))
-        } catch (_: java.io.IOException) { Result.retry() }
+            val retryable = error.retryable ?: (error.status == 429 || error.status >= 500)
+            when {
+                !retryable -> Result.failure(workDataOf("error" to error.errorCode))
+                advances > 0 -> continueOperation(operation, start, if (error.status == 429) 60 else 30)
+                runAttemptCount < 8 -> Result.retry()
+                else -> Result.failure(workDataOf("error" to (error.errorCode ?: "UNAVAILABLE")))
+            }
+        } catch (_: java.io.IOException) {
+            if (runAttemptCount < 8) Result.retry() else Result.failure(workDataOf("error" to "UNAVAILABLE"))
+        }
+    }
+
+    private suspend fun continueOperation(operation: String, start: Boolean, delaySeconds: Long = 0): Result {
+        val manager = WorkManager.getInstance(applicationContext)
+        val name = "catalog-download:$operation:$start"
+        // A stopped worker can replay after its successor was already committed.
+        if (manager.getWorkInfosForUniqueWorkFlow(name).first().none { it.state == WorkInfo.State.BLOCKED }) {
+            manager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE,
+                request(inputData).setInitialDelay(Duration.ofSeconds(delaySeconds)).build()).await()
+        }
+        return Result.success()
     }
 
     private suspend fun checkBinding(binding: ClientEventBinding) {
@@ -145,13 +179,16 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
     }
 
     companion object {
+        private fun request(data: Data) = OneTimeWorkRequestBuilder<CatalogDownloadWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setInputData(data)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, Duration.ofSeconds(30))
+
         fun enqueue(context: Context, profile: String, user: String, operation: String, kind: String, id: String,
-                    alternatives: Boolean, start: Boolean) {
-            val work = OneTimeWorkRequestBuilder<CatalogDownloadWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setInputData(workDataOf("profile" to profile, "user" to user, "operation" to operation,
-                    "kind" to kind, "id" to id, "alternatives" to alternatives, "start" to start))
-                .setBackoffCriteria(BackoffPolicy.LINEAR, Duration.ofSeconds(30)).build()
+                    alternatives: Boolean, start: Boolean, resolveArtist: app.autplay.application.artist.ArtistSummary? = null) {
+            val work = request(workDataOf("profile" to profile, "user" to user, "operation" to operation,
+                "kind" to kind, "id" to id, "alternatives" to alternatives, "start" to start,
+                "artist_name" to resolveArtist?.name, "country" to resolveArtist?.countryCode, "note" to resolveArtist?.disambiguation)).build()
             WorkManager.getInstance(context).enqueueUniqueWork("catalog-download:$operation:$start", ExistingWorkPolicy.KEEP, work)
         }
     }

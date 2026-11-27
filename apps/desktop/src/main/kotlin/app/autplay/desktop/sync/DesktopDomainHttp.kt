@@ -67,7 +67,14 @@ internal sealed class DomainRoute(val method: String, val path: String, val requ
         0, 1_048_576, mapOf("limit" to "30", "offset" to offset.toString())) {
         init { require((artist || !releases) && offset in 0..1_000_000) }
     }
-    class ReleaseCover(id: AccountUuid) : DomainRoute("GET", "/music/discovery/releases/${id.value}/cover", 0, 1_048_576)
+    class ArtistIdentity(name: String) : DomainRoute("GET", "/music/discovery/artist-identity", 0, 1024,
+        mapOf("name" to name)) { init { require(name.isNotBlank() && name.length <= 500) } }
+    class ArtistOverview(id: AccountUuid) : DomainRoute("GET", "/music/discovery/artists/${id.value}/overview", 0, 2_097_152)
+    sealed class Cover(path: String) : DomainRoute("GET", path, 0, 1_048_576)
+    class ReleaseCover(id: AccountUuid) : Cover("/music/discovery/releases/${id.value}/cover")
+    class DiscogsCover(id: String) : Cover("/music/discovery/discogs/releases/$id/cover") {
+        init { require(id.matches(Regex("[1-9][0-9]{0,15}"))) }
+    }
     class AlbumTracklist(title: String?, artist: String?, mbid: AccountUuid?, discogsId: String?, year: String?) :
         DomainRoute("GET", "/music/discovery/album-tracklist", 0, 2_097_152, buildMap {
             title?.let { put("title", it.take(500)) }
@@ -78,7 +85,7 @@ internal sealed class DomainRoute(val method: String, val path: String, val requ
         })
     class CatalogueContext : DomainRoute("POST", "/music/discovery/contexts", 2048, 131_072)
     class CatalogueTrack(id: AccountUuid) : DomainRoute("POST", "/music/discovery/contexts/${id.value}/track-reference", 0, 65_536)
-    class ArtistRanking(id: AccountUuid) : DomainRoute("GET", "/music/discovery/library-artists/${id.value}/ranking", 0, 1_048_576)
+    class ArtistRanking(id: AccountUuid, name: String? = null) : DomainRoute("GET", "/music/discovery/library-artists/${id.value}/ranking", 0, 1_048_576, name?.let { mapOf("name" to it.take(500)) }.orEmpty())
     class DownloadPreview : DomainRoute("POST", "/music/discovery/downloads/preview", 2048, 262_144)
     class CatalogDownload(id: AccountUuid, action: String) : DomainRoute(if (action == "status") "GET" else "POST",
         "/music/discovery/downloads/${id.value}" + if (action == "status") "" else "/$action", 2048, 262_144) {
@@ -168,7 +175,7 @@ public class DesktopDomainHttp : AutoCloseable {
                     wire.requestMethod = route.method; wire.connectTimeout = remaining(); wire.readTimeout = remaining()
                     wire.sslSocketFactory = DomainTls.factory(trust.apiTrust, requireNotNull(destination.host))
                     // JSSE's HTTPS endpoint identification also runs for explicitly confirmed SPKI.
-                    wire.setRequestProperty("Accept", if (route is DomainRoute.ReleaseCover) "image/jpeg, image/png" else "application/json"); wire.setRequestProperty("Accept-Encoding", "identity")
+                    wire.setRequestProperty("Accept", if (route is DomainRoute.Cover) "image/jpeg, image/png" else "application/json"); wire.setRequestProperty("Accept-Encoding", "identity")
                     wire.setRequestProperty("Cache-Control", "no-store"); wire.setRequestProperty("Pragma", "no-cache")
                     current(); beforeSend()
                     wire.setRequestProperty("Authorization", "Bearer " + access.toString(Charsets.US_ASCII))
@@ -184,7 +191,7 @@ public class DesktopDomainHttp : AutoCloseable {
                     fun header(name: String): String? = headers.entries.filter { it.key.equals(name, true) }
                         .flatMap { it.value }.also { check(it.size <= 1 && it.all { value -> value.length <= 2048 && value.none { c -> c.code < 32 || c.code == 127 } }) }.singleOrNull()
                     val contentType = header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
-                    if (route is DomainRoute.ReleaseCover && status == 200) check(contentType in setOf("image/jpeg", "image/png"))
+                    if (route is DomainRoute.Cover && status == 200) check(contentType in setOf("image/jpeg", "image/png"))
                     else check(contentType == "application/json")
                     check(header("Content-Encoding").let { it == null || it.equals("identity", true) })
                     if (route is DomainRoute.Binding || route is DomainRoute.ImportReviewContext) {

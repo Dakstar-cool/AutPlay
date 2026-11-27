@@ -197,6 +197,10 @@ public fun CoreProductDetailScreen(
             state.expandArtistCatalog()
         }
     }
+    val edition = state.albumTracklist?.result?.edition
+    val albumCover = rememberArtworkPainter(rememberCatalogBitmap(
+        edition?.id ?: state.release?.releaseMbid, discogs = edition?.source == "discogs"
+    )) ?: rememberTrackArtwork(state.release?.artworkTrackId)
     LazyColumn(
         state = listState,
         modifier = Modifier.padding(
@@ -218,7 +222,7 @@ public fun CoreProductDetailScreen(
                     CollectionLike(state)
                     OutlinedButton(onClick = { showCatalogueActions = true }) { Text(stringResource(R.string.album_catalog_actions)) }
                 }
-                albumTracklistItems(state.albumTracklist, emptyMap(), {}, {})
+                albumTracklistItems(state.albumTracklist, emptyMap(), state.target.label.orEmpty(), albumCover, {}, {})
             }
             state.target?.kind == DetailKind.CatalogRelease || state.target?.kind == DetailKind.CatalogArtistTracks -> item {
                 val target = requireNotNull(state.target)
@@ -410,7 +414,7 @@ public fun CoreProductDetailScreen(
                 }
                 val online = state.albumTracklist
                 val linked = localEditionRows(online?.result, detail.tracks)
-                if (online != null) albumTracklistItems(online, linked, ::play) { addTrackToPlaylistId = it }
+                if (online != null) albumTracklistItems(online, linked, detail.title, albumCover, ::play) { addTrackToPlaylistId = it }
                 val represented = linked.values.mapTo(mutableSetOf()) { it.localReleaseTrackId }
                 val remaining = detail.tracks.filterNot { it.localReleaseTrackId in represented }
                 if (online?.result?.edition != null && remaining.isNotEmpty()) item { DetailSectionHeading(stringResource(R.string.album_local_tracks)) }
@@ -418,6 +422,7 @@ public fun CoreProductDetailScreen(
                     CollectionTrackRow(track.numberText ?: (track.sequenceNo ?: index + 1).toString(), track.title,
                         track.artistName, track.durationMs, track.localUserTrackRefId?.let { { play(track) } },
                         "album-track-${track.localReleaseTrackId}",
+                        albumTitle = detail.title, artwork = rememberTrackArtwork(track.localUserTrackRefId) ?: albumCover,
                         onAdd = track.localUserTrackRefId?.let { { addTrackToPlaylistId = it } })
                 }
                 if (artist == null || detail.artistName.isNullOrBlank()) artistCreditItems(state.subjectArtistCredits, onOpenDetail)
@@ -437,6 +442,7 @@ public fun CoreProductDetailScreen(
                         detail = if (section != "personal" && (row.local?.listenCount ?: 0) > 0)
                             stringResource(R.string.artist_track_heard) else null,
                         modifier = modifier.testTag("$section-track-${row.displayKey}"),
+                        showPlayIcon = section != "artist" || collaborations,
                         artistLinks = if (performers.size > 1 || row.catalogPerformers.size > 1) { {
                             val links = if (performers.size > 1) performers.map {
                                 it.name to DetailTarget(DetailKind.Artist, it.key.artistId.value)
@@ -489,15 +495,8 @@ public fun CoreProductDetailScreen(
                     }
                 }
                 item {
-                    if (state.artistMbid != null) CatalogDownloadAction("artist", state.artistMbid, detail.summary.name)
-                    else {
-                        var choose by rememberSaveable(detail.summary.key.artistId.value) { mutableStateOf(false) }
-                        OutlinedButton(onClick = { choose = !choose }) { Text(stringResource(R.string.catalog_download_artist)) }
-                        if (choose) {
-                            Text(stringResource(R.string.catalog_download_library_scope))
-                            InternetMetadataDiscoverySection(detail.summary.name, LibrarySearchKind.Artist, 1, selectArtistForDownload = true)
-                        }
-                    }
+                    CatalogDownloadAction("artist", detail.summary.key.artistId.value, detail.summary.name,
+                        libraryArtist = detail.summary, artistMbid = state.artistMbid)
                 }
                 val today = java.time.LocalDate.now().toString()
                 albums.firstOrNull { it.date != null && it.date <= today }?.takeUnless {

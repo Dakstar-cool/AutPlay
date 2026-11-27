@@ -168,7 +168,7 @@ private fun GuestRoomHero() {
     ) {
         Box(contentAlignment = Alignment.Center) {
             AutPlayPlatformIcon(
-                icon = AutPlayIcon.Wave,
+                icon = AutPlayIcon.ListeningRoom,
                 contentDescription = null,
                 modifier = Modifier.size(34.dp),
                 tint = MaterialTheme.colorScheme.onPrimaryContainer,

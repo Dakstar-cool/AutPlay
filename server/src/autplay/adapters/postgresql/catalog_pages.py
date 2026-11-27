@@ -1,11 +1,15 @@
 """Durable public metadata pages, with a single provider read per cache key."""
 
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from threading import Lock
+from time import monotonic
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -17,10 +21,29 @@ from autplay.adapters.postgresql.shared_catalog import (
 )
 from autplay.ports.track_metadata import MetadataProviderError
 
+# An owner can reach a catalogue artist through a recording or an album containing it.
+_VISIBLE_ARTIST = """
+    SELECT n.artist_id FROM catalog.artist_credit_name n
+    JOIN catalog.recording rec ON rec.artist_credit_id=n.artist_credit_id
+    JOIN library.user_track_ref u ON u.recording_id=rec.recording_id
+    WHERE u.user_id=:owner AND u.deleted_at IS NULL AND rec.deleted_at IS NULL
+    UNION ALL
+    SELECT n.artist_id FROM catalog.artist_credit_name n
+    JOIN catalog.release rel ON rel.artist_credit_id=n.artist_credit_id
+    JOIN catalog.medium m USING(release_id)
+    JOIN catalog.release_track t USING(medium_id)
+    JOIN catalog.recording rec ON rec.recording_id=t.recording_id
+    JOIN library.user_track_ref u ON u.recording_id=rec.recording_id
+    WHERE u.user_id=:owner AND u.deleted_at IS NULL AND rec.deleted_at IS NULL
+      AND rel.deleted_at IS NULL AND m.deleted_at IS NULL AND t.deleted_at IS NULL
+"""
+
 
 class CatalogPageCache:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self.sessions = sessions
+        self._backoff: OrderedDict[str, tuple[float, str]] = OrderedDict()
+        self._guard = Lock()
 
     def visible_album_positions(
         self, owner: UUID, album: str, artist: str, year: int | None
@@ -135,18 +158,13 @@ class CatalogPageCache:
     def library_artist_id(self, owner: UUID, mbid: UUID) -> str | None:
         with self.sessions() as session:
             artist = session.scalar(
-                text("""
+                text(f"""
                     SELECT x.artist_id FROM identity.external_reference x
                     JOIN identity.source_provider p USING (provider_id)
                     WHERE p.provider_key = 'musicbrainz' AND p.deleted_at IS NULL
                         AND x.deleted_at IS NULL AND x.market_scope = 'GLOBAL'
                         AND x.external_entity_type = 'ARTIST' AND x.external_id = :mbid
-                        AND EXISTS (
-                            SELECT 1 FROM catalog.artist_credit_name n
-                            JOIN catalog.recording r ON r.artist_credit_id = n.artist_credit_id
-                            JOIN library.user_track_ref u ON u.recording_id = r.recording_id
-                            WHERE n.artist_id = x.artist_id AND r.deleted_at IS NULL
-                                AND u.deleted_at IS NULL AND u.user_id = :owner)
+                        AND x.artist_id IN ({_VISIBLE_ARTIST})
                 """),
                 {"mbid": str(mbid), "owner": owner},
             )
@@ -178,6 +196,22 @@ class CatalogPageCache:
                 {"owner": owner, "artist": artist},
             ).all()
             artists = {row[0] for row in rows}
+            if not artists:
+                # An imported edition can have confirmed album credits before any of
+                # the owner's recordings have their performer credit confirmed.
+                artists = set(
+                    session.scalars(
+                        text(f"""
+                    SELECT x.external_id FROM identity.external_reference x
+                    JOIN identity.source_provider p USING(provider_id)
+                    WHERE x.artist_id=:artist AND x.artist_id IN ({_VISIBLE_ARTIST})
+                      AND x.external_entity_type='ARTIST' AND x.market_scope='GLOBAL'
+                      AND p.provider_key='musicbrainz' AND p.deleted_at IS NULL
+                      AND x.deleted_at IS NULL
+                """),
+                        {"owner": owner, "artist": artist},
+                    )
+                )
             if len(artists) != 1:
                 return None, {}
             return artists.pop(), {row[1]: str(row[2]) for row in rows if row[1]}
@@ -231,13 +265,50 @@ class CatalogPageCache:
                 and not (pending and pending(page.document))
             ):
                 return page.document
+            with self._guard:
+                deadline, code = self._backoff.get(key, (0.0, ""))
+            remaining = deadline - monotonic()
+            if remaining > 0:
+                if page is not None:
+                    return page.document
+                raise MetadataProviderError(
+                    code, retry_after_seconds=max(1, int(remaining + 0.999))
+                )
             try:
                 document = refresh(page.document if page is not None else None)
             except MetadataProviderError as exc:
-                if page is not None and exc.retryable:
-                    return page.document
+                if exc.retryable:
+                    with self._guard:
+                        self._backoff[key] = (monotonic() + exc.retry_after_seconds, exc.code)
+                        self._backoff.move_to_end(key)
+                        if len(self._backoff) > 512:
+                            self._backoff.popitem(last=False)
+                    if page is not None:
+                        return page.document
                 raise
-            session.merge(
-                CatalogBrowsePageRow(page_key=key, document=document, observed_at=datetime.now(UTC))
+            is_query = key.startswith("musicbrainz:query-v1:")
+            if is_query:
+                # Another query can evict this key while its provider request is running.
+                session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtextextended('catalog-query-budget',0))")
+                )
+            observed = datetime.now(UTC)
+            result = insert(CatalogBrowsePageRow).values(
+                page_key=key, document=document, observed_at=observed
             )
+            session.execute(
+                result.on_conflict_do_update(
+                    index_elements=[CatalogBrowsePageRow.page_key],
+                    set_={"document": result.excluded.document, "observed_at": observed},
+                )
+            )
+            if is_query:
+                session.execute(
+                    text("""
+                        DELETE FROM catalog.browse_page WHERE page_key IN
+                        (SELECT page_key FROM catalog.browse_page
+                         WHERE page_key LIKE 'musicbrainz:query-v1:%'
+                         ORDER BY observed_at DESC, page_key OFFSET 256)
+                    """)
+                )
             return document

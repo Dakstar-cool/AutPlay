@@ -18,6 +18,9 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from process_tree_support import provider_ticket, wait_tree_exit
+from test_provider_child import command
+
 from autplay.adapters.child_process import provider_child_launch
 from autplay.adapters.filesystem import provider_media
 from autplay.adapters.filesystem.provider_media import (
@@ -50,8 +53,6 @@ from autplay.adapters.windows_process_tree import WindowsJobTree
 from autplay.domain.resource_execution import ExecutionState, ExecutionStatus
 from autplay.ports.vault import ProcessResult
 from autplay.runtime.resource_io_deadline import ResourceIoDeadline
-from process_tree_support import provider_ticket, wait_tree_exit
-from test_provider_child import command
 
 
 def test_native_youtube_music_fields_preserve_precision_and_thumbnail_semantics() -> None:
@@ -155,7 +156,7 @@ def test_native_sidecar_uses_same_full_extraction_as_selected_audio(
     configured_options = options(require_token_provider=True)
     monkeypatch.setattr(provider_media, "options", lambda **kwargs: configured_options)
     monkeypatch.setattr(ytdlp, "YoutubeDL", Extractor)
-    monkeypatch.setattr(provider_media, "current_song_duration", lambda _: 181)
+    monkeypatch.setattr(provider_media, "current_song_duration", lambda _, **kwargs: 181)
     monkeypatch.setattr(
         provider_media,
         "stream_format",
@@ -167,6 +168,11 @@ def test_native_sidecar_uses_same_full_extraction_as_selected_audio(
     assert calls == ["https://www.youtube.com/watch?v=abcdefghijk"]
     assert (tmp_path / "audio.marker").read_text() == "opaque-selected-audio"
     assert "Studio Song" in (tmp_path / SOURCE_METADATA_FILE).read_text()
+    (tmp_path / SOURCE_METADATA_FILE).unlink()
+    info["album"] = "Live at Wembley"
+    monkeypatch.setattr(sys, "argv", ["provider_media", "abcdefghijk", "--released-performance"])
+    assert provider_media.main() == 0
+    monkeypatch.setattr(sys, "argv", ["provider_media", "abcdefghijk"])
     monkeypatch.setattr(provider_media, "stream_format", lambda *_: pytest.fail("blocked bytes"))
     info["album"] = "Live at Wembley"
     assert (

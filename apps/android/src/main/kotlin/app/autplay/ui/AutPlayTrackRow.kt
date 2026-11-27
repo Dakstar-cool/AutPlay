@@ -49,6 +49,7 @@ internal fun AutPlayTrackRow(
     selected: Boolean = false,
     detail: String? = null,
     emphasizeDetail: Boolean = false,
+    showPlayIcon: Boolean = true,
     artistLinks: (@Composable () -> Unit)? = null,
     actions: (@Composable () -> Unit)? = null,
 ) {
@@ -84,7 +85,7 @@ internal fun AutPlayTrackRow(
             }
             if (actions != null) {
                 Row(verticalAlignment = Alignment.CenterVertically) { actions() }
-            } else if (onPlay != null) {
+            } else if (onPlay != null && showPlayIcon) {
                 AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.padding(horizontal = 12.dp).size(20.dp),
                     tint = AutPlayTokens.colors.mutedText)
             }

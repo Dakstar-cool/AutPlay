@@ -174,7 +174,7 @@ class MusicBrainzDiscoveryProvider:
             {
                 "artist": str(artist_id),
                 "status": "official",
-                "inc": "artist-credits+release-groups",
+                "inc": "artist-credits release-groups",
                 "limit": limit,
                 "offset": offset,
                 "fmt": "json",
@@ -338,6 +338,9 @@ class MusicBrainzDiscoveryProvider:
                                 _title(row.get("title") or recording.get("title")),
                                 artist=_credit(row.get("artist-credit"))
                                 or _credit(recording.get("artist-credit")),
+                                artist_members=_credit_members(
+                                    row.get("artist-credit") or recording.get("artist-credit")
+                                ),
                                 release_id=release_id,
                                 recording_id=UUID(recording["id"]),
                                 release_date=_partial_date(document.get("date")),

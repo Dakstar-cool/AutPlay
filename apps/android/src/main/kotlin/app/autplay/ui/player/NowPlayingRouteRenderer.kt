@@ -71,6 +71,7 @@ internal fun NowPlayingRouteRenderer(
     onNext: () -> Unit = actions.next,
     serverConnection: PlayerServerConnection = PlayerServerConnection.Offline,
     transferId: String? = null,
+    onOpenHistory: (() -> Unit)? = null,
 ) {
     val network = LocalContext.current.getSystemService(android.net.ConnectivityManager::class.java)
     val online by remember(network) { app.autplay.networkAvailability(network) }
@@ -128,6 +129,7 @@ internal fun NowPlayingRouteRenderer(
         onObservingChanged = actions.observingChanged,
         queueState = queueState,
         queueActions = actions.queue,
+        onOpenHistory = onOpenHistory,
         onDownload = actions.download,
         downloadState = downloadState,
         transferId = transferId,

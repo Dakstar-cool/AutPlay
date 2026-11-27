@@ -109,7 +109,6 @@ public fun HomePlaybackHero(
     onPlayTrack: (String) -> Unit,
     onTogglePlayPause: () -> Unit,
     onLike: (String) -> Unit,
-    onOpenListenTogether: () -> Unit,
     modifier: Modifier = Modifier,
     topChromePadding: Dp = 0.dp,
     swipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
@@ -121,7 +120,6 @@ public fun HomePlaybackHero(
 ) {
     val title = state.title ?: stringResource(R.string.player_nothing_playing)
     val artist = state.artist ?: stringResource(R.string.player_unknown_artist)
-    val togetherLabel = stringResource(R.string.nav_wave_rooms)
     val hasPlaybackTarget = state.hasActivePlayback || state.trackId != null
     val motion = rememberHomeCarouselMotion(state.playbackKey)
     val playbackAllowed = hasPlaybackTarget && (!state.hasActivePlayback || state.playPauseEnabled)
@@ -143,7 +141,6 @@ public fun HomePlaybackHero(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        HomeHeroHeader(togetherLabel, onOpenListenTogether)
         Spacer(Modifier.height(6.dp))
         WaveHeadline(artist, if (onOpenArtist == null) Modifier else Modifier
             .testTag("hero-open-artist").clickable(onClickLabel = stringResource(R.string.detail_open_artist),
@@ -184,7 +181,6 @@ internal fun HomeWaveStartHero(
     onStart: () -> Unit,
     onResume: () -> Unit,
     onLike: (String) -> Unit,
-    onOpenListenTogether: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenArtist: (() -> Unit)? = null,
     playerState: PlaybackPresentationState = PlaybackPresentationState(),
@@ -198,7 +194,6 @@ internal fun HomeWaveStartHero(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        HomeHeroHeader(stringResource(R.string.nav_wave_rooms), onOpenListenTogether)
         Spacer(Modifier.height(32.dp))
         WaveHeadline(stringResource(R.string.home_my_wave))
         Surface(
@@ -307,30 +302,6 @@ private fun Modifier.waveGlow(accent: Color, secondary: Color, base: Color): Mod
         drawRect(halo)
         drawRect(warm)
         drawRect(edge)
-    }
-}
-
-@Composable
-private fun HomeHeroHeader(togetherLabel: String, onOpen: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-        Surface(
-            onClick = onOpen,
-            modifier = Modifier.testTag("home-listen-together").heightIn(min = 48.dp)
-                .semantics { contentDescription = togetherLabel; role = Role.Button },
-            shape = CircleShape,
-            color = colors.surfaceContainerHigh,
-            contentColor = colors.onSurface,
-        ) {
-            Row(
-                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AutPlayPlatformIcon(AutPlayIcon.Wave, null, Modifier.size(18.dp), colors.primary)
-                Text(stringResource(R.string.home_listen_together_short), style = MaterialTheme.typography.labelLarge)
-            }
-        }
     }
 }
 

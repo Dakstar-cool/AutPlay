@@ -2,6 +2,7 @@ package app.autplay.ui
 
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -61,7 +62,6 @@ class HomePlaybackHeroTest {
                         onPlayTrack = {},
                         onTogglePlayPause = { toggles += 1 },
                         onLike = { likedTrack = it },
-                        onOpenListenTogether = {},
                     )
                 }
             }
@@ -107,7 +107,6 @@ class HomePlaybackHeroTest {
                     onPlayTrack = { requestedTrack = it },
                     onTogglePlayPause = {},
                     onLike = {},
-                    onOpenListenTogether = {},
                 )
             }
         }
@@ -141,7 +140,6 @@ class HomePlaybackHeroTest {
                     onPlayTrack = {},
                     onTogglePlayPause = { toggles += 1 },
                     onLike = {},
-                    onOpenListenTogether = {},
                 )
             }
         }
@@ -173,7 +171,6 @@ class HomePlaybackHeroTest {
                     onPlayTrack = {},
                     onTogglePlayPause = {},
                     onLike = {},
-                    onOpenListenTogether = {},
                 )
             }
         }
@@ -201,7 +198,6 @@ class HomePlaybackHeroTest {
                     onPlayTrack = {},
                     onTogglePlayPause = {},
                     onLike = {},
-                    onOpenListenTogether = {},
                 )
             }
         }
@@ -226,32 +222,37 @@ class HomePlaybackHeroTest {
                 LocalResources provides localizedContext.resources,
                 LocalDensity provides density,
             ) {
-                Box(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                Box(Modifier.width(320.dp)) {
                     AutPlayTheme {
-                        HomePlaybackHero(
-                            state = HomePlaybackHeroUiState(
-                                trackId = "track",
-                                title = "Quiet Signals",
-                                artist = "Mara Lin",
-                                isPlaying = false,
-                                hasActivePlayback = true,
-                                liked = false,
-                            ),
-                            localMode = false,
-                            onOpenPlayer = {},
-                            onPlayTrack = {},
-                            onTogglePlayPause = { toggles += 1 },
-                            onLike = {},
-                            onOpenListenTogether = {},
-                        )
+                        AutPlayAdaptiveShell(UiDestination.Home, {}) { _, padding, _ ->
+                            Box(Modifier.padding(padding).verticalScroll(rememberScrollState())) {
+                                HomePlaybackHero(
+                                    state = HomePlaybackHeroUiState(
+                                        trackId = "track",
+                                        title = "Quiet Signals",
+                                        artist = "Mara Lin",
+                                        isPlaying = false,
+                                        hasActivePlayback = true,
+                                        liked = false,
+                                    ),
+                                    localMode = false,
+                                    onOpenPlayer = {},
+                                    onPlayTrack = {},
+                                    onTogglePlayPause = { toggles += 1 },
+                                    onLike = {},
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
 
         composeRule.onNodeWithTag("home-hero-heading").assertDoesNotExist()
-        composeRule.onNodeWithTag("home-listen-together")
+        composeRule.onNodeWithTag("home-listen-together").assertIsDisplayed()
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+        composeRule.onNodeWithContentDescription(localizedContext.getString(R.string.action_open_profile_settings))
+            .assertIsDisplayed()
         composeRule.onNodeWithContentDescription(localizedContext.getString(R.string.action_play))
             .performScrollTo().assertIsDisplayed().performClick()
         composeRule.runOnIdle { assertEquals(1, toggles) }

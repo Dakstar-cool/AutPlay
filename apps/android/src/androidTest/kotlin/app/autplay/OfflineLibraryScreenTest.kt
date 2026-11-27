@@ -10,6 +10,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.graphics.Color
@@ -410,6 +411,43 @@ class OfflineLibraryScreenTest {
     }
 
     @androidx.annotation.RequiresApi(29)
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun heroQueueAndHistoryFocusTheLiveListenBeforeItIsFinalized() {
+        startLocalWave("Live history test")
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.listeningEventId != null }
+        val playing = PlaybackRuntimeState.state.value
+        composeRule.onNodeWithContentDescription(strings.getString(R.string.home_hero_open_player)).performClick()
+        // The service keeps publishing position while the player and modal are on screen.
+        // Advance UI frames explicitly so the test can inspect the layout during playback.
+        composeRule.mainClock.autoAdvance = false
+        fun assertCentered(listTag: String, rowTag: String) {
+            composeRule.waitUntil(10_000) {
+                composeRule.mainClock.advanceTimeBy(64)
+                val entry = composeRule.onNodeWithTag(rowTag)
+                if (!entry.isDisplayed()) return@waitUntil false
+                val list = composeRule.onNodeWithTag(listTag).getUnclippedBoundsInRoot()
+                val row = entry.getUnclippedBoundsInRoot()
+                kotlin.math.abs((list.top + list.bottom - row.top - row.bottom).value / 2) <= 2f
+            }
+            composeRule.onNodeWithTag(rowTag).assertIsDisplayed()
+        }
+        try {
+            composeRule.waitUntil(10_000) {
+                composeRule.mainClock.advanceTimeBy(64)
+                composeRule.onAllNodesWithTag("player-open-queue").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("player-open-queue").performClick()
+            composeRule.mainClock.advanceTimeBy(750)
+            assertCentered("queue-list", "queue-entry-${playing.queueEntryId}")
+            composeRule.onNodeWithText(strings.getString(R.string.nav_history)).performClick()
+            assertCentered("history-list", "history-${playing.listeningEventId}")
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
+    }
+
     private fun startLocalWave(title: String): LocalId {
         val trackId = importPlayableSample(title)
         scenario = ActivityScenario.launch(MainActivity::class.java)

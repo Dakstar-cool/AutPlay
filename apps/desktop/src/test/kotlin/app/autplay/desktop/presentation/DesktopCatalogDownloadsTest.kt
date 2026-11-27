@@ -9,6 +9,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DesktopCatalogDownloadsTest {
+    @Test fun oneArtistClickStartsAfterDiscoveryReachesPreview() = runBlocking {
+        val lease = AccountLease(AccountUuid.random(), AccountUuid.random(), AccountUuid.random(), AccountUuid.random(),
+            1, AccountUuid.random(), 1, AccountUuid.random(), 1, 1)
+        val target = CatalogTarget("artist", AccountUuid.random(), false)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val prefs = Preferences.userRoot().node("app/autplay/tests/" + AccountUuid.random().value)
+        val calls = mutableListOf<String>()
+        var phase = "discovery"
+        val downloads = DesktopCatalogDownloads(scope, { lease },
+            { _, id, _, _, _ -> CatalogJob(id, phase, emptyMap()) },
+            { _, id, verb ->
+                calls += verb
+                phase = when (phase) { "discovery" -> "preview"; "preview" -> "downloading"; else -> "complete" }
+                CatalogJob(id, phase, emptyMap())
+            }, {}, prefs)
+        try {
+            downloads.submit(lease, target, start = true)
+            withTimeout(5_000) { downloads.states.first { it[lease to target]?.job?.phase == "complete" } }
+            assertEquals(listOf("advance", "start", "advance"), calls)
+        } finally { scope.cancel(); prefs.removeNode(); prefs.flush() }
+    }
+
     @Test fun restoresOnlyApprovedWorkForItsOwnerAndReusesOperation() = runBlocking {
         val lease = AccountLease(AccountUuid.random(), AccountUuid.random(), AccountUuid.random(), AccountUuid.random(),
             1, AccountUuid.random(), 1, AccountUuid.random(), 1, 1)

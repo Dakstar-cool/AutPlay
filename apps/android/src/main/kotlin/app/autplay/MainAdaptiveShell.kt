@@ -198,12 +198,13 @@ internal fun MainAdaptiveShell(
                 sleepTimerRemainingMinutes = state.sleepTimerRemainingMinutes,
                 stopAfterCurrentTrackActive = state.stopAfterCurrentTrackActive,
                 queueState = state.queueState,
+                onOpenHistory = { actions.navigate(UiDestination.History) },
                 actions = state.nowPlayingActions,
                 modifier = Modifier.padding(contentPadding),
             )
             UiDestination.History -> HistoryScreen(
                 state = state.historyState,
-                actions = state.historyActions,
+                actions = state.historyActions.copy(openPlayer = { actions.navigate(UiDestination.NowPlaying) }),
                 contentPadding = contentPadding,
             )
             UiDestination.Downloads -> DownloadsScreen(

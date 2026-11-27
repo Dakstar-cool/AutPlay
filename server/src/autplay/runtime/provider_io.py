@@ -78,13 +78,22 @@ class ProviderIoExecutor:
         self._tree_factory, self._launch = tree_factory, launch
 
     def execute(
-        self, claim: AcquisitionClaim, fence: ActivationFence, candidate_id: str
+        self,
+        claim: AcquisitionClaim,
+        fence: ActivationFence,
+        candidate_id: str,
+        *,
+        released_performance: bool = False,
     ) -> ProviderFileReceipt:
         """Job handlers are synchronous; OS/control owners outlive this private loop."""
-        return asyncio.run(self._execute(claim, fence, candidate_id))
+        return asyncio.run(self._execute(claim, fence, candidate_id, released_performance))
 
     async def _execute(
-        self, claim: AcquisitionClaim, fence: ActivationFence, candidate_id: str
+        self,
+        claim: AcquisitionClaim,
+        fence: ActivationFence,
+        candidate_id: str,
+        released_performance: bool,
     ) -> ProviderFileReceipt:
         identity, verified = await execute_provider(
             self._coordinator,
@@ -92,17 +101,20 @@ class ProviderIoExecutor:
             fence,
             tree_factory=self._tree_factory,
             launch=self._launch,
-            command=lambda io: self._download(io, candidate_id),
+            command=lambda io: self._download(io, candidate_id, released_performance),
         )
         return ProviderFileReceipt(identity, verified.verified, verified.source_metadata)
 
-    def _download(self, io: VaultIoSession, candidate_id: str) -> ProviderCommandResult:
+    def _download(
+        self, io: VaultIoSession, candidate_id: str, released_performance: bool = False
+    ) -> ProviderCommandResult:
         maximum = min(self._limits.max_object_bytes, 2 * 1024**3)
         io.child.go(
             {
                 "version": 1,
                 "provider": "YOUTUBE",
                 "candidate_id": candidate_id,
+                **({"released_performance": True} if released_performance else {}),
                 "execution_id": io.child.ticket.execution_id.hex,
                 "root": str(self._root),
                 "max_object_bytes": maximum,

@@ -497,7 +497,15 @@ internal class DesktopAccountSqliteStore(
         }
     }
 
-    override suspend fun readTracks(lease: AccountLease, after: AccountUuid?, limit: Int): List<AccountTrackProjection> = serial.submit {
+    override suspend fun readTracks(lease: AccountLease, after: AccountUuid?, limit: Int) =
+        libraryTracks(lease, after, limit, null, null)
+
+    override suspend fun readArtistTracks(lease: AccountLease, artist: String, artistId: AccountUuid?, after: AccountUuid?, limit: Int): List<AccountTrackProjection> {
+        require(artist.isNotBlank() && artist.length <= 500)
+        return libraryTracks(lease, after, limit, artist, artistId)
+    }
+
+    private suspend fun libraryTracks(lease: AccountLease, after: AccountUuid?, limit: Int, artist: String?, artistId: AccountUuid?): List<AccountTrackProjection> = serial.submit {
         usable()
         if (limit !in 1..DesktopAccountLimits.PAGE) fail(AccountFailure.ACCOUNT_INPUT_INVALID)
         admitted(lease) {
@@ -510,8 +518,15 @@ internal class DesktopAccountSqliteStore(
                 AND (ts.state IS NULL OR ts.state='COMPLETE') AND (ls.state IS NULL OR ls.state='COMPLETE')
                 AND (ts.snapshot_confirmed IS NULL OR ts.snapshot_confirmed=1 OR ts.pending=1)
                 AND (ls.snapshot_confirmed IS NULL OR ls.snapshot_confirmed=1 OR ls.pending=1)
+                AND (? IS NULL OR trim(t.artist)=? COLLATE NOCASE OR (? IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM j_track_detail d
+                    JOIN j_catalog_subject_credit s ON s.scope_id=d.scope_id AND s.subject_id=d.recording_id
+                        AND s.subject_type='RECORDING_ARTIST_CREDIT' AND s.deleted_at IS NULL
+                    JOIN j_catalog_credit c ON c.scope_id=s.scope_id AND c.credit_id=s.credit_id AND c.deleted_at IS NULL
+                    JOIN j_catalog_credit_member m ON m.scope_id=c.scope_id AND m.credit_id=c.credit_id AND m.version=c.version
+                    WHERE d.scope_id=t.scope_id AND d.track_ref_id=t.track_ref_id AND m.artist_id=?)))
                 ORDER BY t.track_ref_id LIMIT ?""",
-                lease.scopeId, after, after, limit) {
+                lease.scopeId, after, after, artist, artist?.trim(), artistId, artistId, limit) {
                 AccountTrackProjection(AccountUuid(it.getText(0)), AccountUuid(it.getText(1)), it.getText(2), it.getText(3),
                     nullableText(it, 4)?.let(::AccountUuid), nullableLong(it, 5))
             }

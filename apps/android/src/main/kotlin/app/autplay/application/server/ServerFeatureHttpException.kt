@@ -10,16 +10,18 @@ class ServerFeatureHttpException private constructor(
     val status: Int,
     val errorCode: String?,
     val retryable: Boolean?,
+    val retryAfterMs: Long?,
 ) : IllegalStateException("SERVER_HTTP_$status") {
     companion object {
-        internal fun from(status: Int, body: String?): ServerFeatureHttpException {
+        internal fun from(status: Int, body: String?, retryAfter: String? = null): ServerFeatureHttpException {
             val error = body?.takeIf { it.length <= 8_192 }?.let { value ->
                 runCatching { (Json.parseToJsonElement(value) as? JsonObject)?.get("error") as? JsonObject }.getOrNull()
             }
             val code = (error?.get("code") as? JsonPrimitive)?.takeIf { it.isString }?.content
                 ?.takeIf { it.matches(Regex("[a-z][a-z0-9_]{0,99}")) }
             val retry = (error?.get("retryable") as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
-            return ServerFeatureHttpException(status, code, retry)
+            val wait = retryAfter?.trim()?.toLongOrNull()?.takeIf { it in 0..86_400 }?.times(1_000L)
+            return ServerFeatureHttpException(status, code, retry, wait)
         }
     }
 }

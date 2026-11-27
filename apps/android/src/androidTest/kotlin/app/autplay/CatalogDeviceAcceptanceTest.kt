@@ -248,7 +248,7 @@ class CatalogDeviceAcceptanceTest {
         }
     }
 
-    private fun catalogue(edition: Boolean, selectArtistForDownload: Boolean = false): ActivityScenario<ComponentActivity> {
+    private fun catalogue(edition: Boolean): ActivityScenario<ComponentActivity> {
         val activity = ActivityScenario.launch(ComponentActivity::class.java)
         activity.onActivity { host ->
             host.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -259,7 +259,6 @@ class CatalogDeviceAcceptanceTest {
                         var selected by remember { mutableStateOf<String?>(null) }
                         Column(Modifier.verticalScroll(rememberScrollState())) {
                             InternetMetadataDiscoverySection("QA Quartet", LibrarySearchKind.Artist, 1,
-                                selectArtistForDownload = selectArtistForDownload,
                                 onPlaylistTrack = { selected = it },
                                 initialTarget = if (edition) InternetMetadataBrowseTarget(
                                     InternetMetadataDiscoveryEntity.RELEASE, value("release")) else null)
@@ -357,9 +356,11 @@ class CatalogDeviceAcceptanceTest {
 
     @Test fun verifyDefaultArtistDownloadScope(): Unit = runBlocking {
         setup(true)
-        catalogue(false, selectArtistForDownload = true).use {
-            val artist = hasTestTag("catalogue-card-musicbrainz:artist:${value("artist")}")
-            node(hasTestTag("download-artist-${value("artist")}") and hasAnyAncestor(artist)).performClick()
+        ActivityScenario.launch(ComponentActivity::class.java).use { activity ->
+            activity.onActivity { host -> host.setContent {
+                AutPlayTheme { app.autplay.ui.CatalogDownloadAction("artist", value("artist"), "QA Quartet") }
+            } }
+            tapTag("download-artist-${value("artist")}")
             compose.onAllNodes(isToggleable()).assertCountEquals(0)
             node(hasText(strings.getString(R.string.download_partial, 1, 2))).assertExists()
         }

@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 from autplay.adapters import internet_music
 from autplay.adapters import youtube_music_catalog as catalog
 from autplay.adapters.filesystem.provider_child import ProviderChildError
@@ -47,6 +48,25 @@ def test_search_requires_an_available_catalog_audio_track(monkeypatch: pytest.Mo
         )
     ]
     assert catalog.song_candidates("Oasis live at Wembley") == []
+    # A confirmed edition may contain a released live recording or a studio track.
+    live = song | {"title": "Song (Live at Wembley)"}
+    monkeypatch.setattr(
+        catalog,
+        "_catalog",
+        lambda: SimpleNamespace(
+            search=lambda *args, **kwargs: [
+                live,
+                live | {"videoId": "123456789ac", "videoType": "MUSIC_VIDEO_TYPE_OMV"},
+                live | {"videoId": "123456789ad", "title": "Full concert (Live at Wembley)"},
+            ]
+        ),
+    )
+    assert [
+        row["title"]
+        for row in catalog.song_candidates(
+            "Oasis Song (Live at Wembley)", released_performance=True
+        )
+    ] == ["Song (Live at Wembley)"]
 
 
 def test_studio_preference_precedes_result_limit_and_respects_requested_edits(

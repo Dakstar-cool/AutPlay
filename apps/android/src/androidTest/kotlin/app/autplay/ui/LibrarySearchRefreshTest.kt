@@ -310,7 +310,7 @@ class LibrarySearchRefreshTest {
     }
 
     private fun actions(play: (String) -> Unit, select: (String) -> Unit) = CoreProductRouteActions(
-        openListenTogether = {}, recommendationVisible = {}, likeRecommendation = {}, dislikeRecommendation = {},
+        recommendationVisible = {}, likeRecommendation = {}, dislikeRecommendation = {},
         retryHome = {}, resumeHomeQueue = {}, openOffline = {}, openProblems = {},
         changeQuery = {}, submitSearch = {}, playSearchResult = {}, changeVaultScope = {}, changeSearchAnchor = {},
         addLocal = {}, selectTrack = select, removeOrRestore = {}, likeTrack = {}, changeLibrarySection = {},
