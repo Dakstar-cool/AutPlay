@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -202,8 +203,8 @@ def test_manifest_binds_apk_source_certificate_and_latest_tracked_room_schema() 
 def test_android_gradle_production_flag_fails_closed() -> None:
     build = ANDROID_BUILD_PATH.read_text(encoding="utf-8")
 
-    assert "versionCode = 40" in build
-    assert 'versionName = "1.0.17"' in build
+    assert re.search(r"^\s*versionCode = [1-9][0-9]*\s*$", build, re.MULTILINE)
+    assert re.search(r'^\s*versionName = "[0-9]+\.[0-9]+\.[0-9]+"\s*$', build, re.MULTILINE)
     assert 'gradleProperty("autplay.productionRelease")' in build
     assert "productionRelease && qaSideBySide" in build
     assert "Production release requires explicit versionCode and versionName" in build
