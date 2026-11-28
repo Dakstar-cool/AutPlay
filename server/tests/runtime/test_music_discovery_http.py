@@ -6,9 +6,6 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI, Request
-from starlette.testclient import TestClient
-
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.domain.auth import AccountRole, Principal
@@ -21,6 +18,8 @@ from autplay.domain.music_discovery import (
 from autplay.entrypoints.music_discovery_http import create_music_discovery_router
 from autplay.ports.track_metadata import MetadataProviderError
 from autplay.runtime.http import ApiError, install_error_handlers
+from fastapi import FastAPI, Request
+from starlette.testclient import TestClient
 
 _OWNER = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
 

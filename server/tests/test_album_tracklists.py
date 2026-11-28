@@ -4,7 +4,6 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
-
 from autplay.adapters.discogs_tracklist import annotate_discogs_positions
 from autplay.adapters.filesystem.catalog_child import execute
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache

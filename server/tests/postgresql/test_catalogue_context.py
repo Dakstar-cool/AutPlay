@@ -11,10 +11,6 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import sessionmaker
-
 from autplay.adapters.internet_music import InternetMusicProvider
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
@@ -43,6 +39,9 @@ from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
 from autplay.ports.track_metadata import MetadataProviderError
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import sessionmaker
 
 from .conftest import DatabaseHarness
 from .test_account_deletion import PairingHarness

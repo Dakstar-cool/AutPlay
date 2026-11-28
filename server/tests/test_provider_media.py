@@ -18,9 +18,6 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from process_tree_support import provider_ticket, wait_tree_exit
-from test_provider_child import command
-
 from autplay.adapters.child_process import provider_child_launch
 from autplay.adapters.filesystem import provider_media
 from autplay.adapters.filesystem.provider_media import (
@@ -53,6 +50,8 @@ from autplay.adapters.windows_process_tree import WindowsJobTree
 from autplay.domain.resource_execution import ExecutionState, ExecutionStatus
 from autplay.ports.vault import ProcessResult
 from autplay.runtime.resource_io_deadline import ResourceIoDeadline
+from process_tree_support import provider_ticket, wait_tree_exit
+from test_provider_child import command
 
 
 def test_native_youtube_music_fields_preserve_precision_and_thumbnail_semantics() -> None:

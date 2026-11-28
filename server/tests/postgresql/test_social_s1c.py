@@ -6,10 +6,6 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec
-from sqlalchemy import create_engine, delete, func, select, text
-from sqlalchemy.orm import Session, sessionmaker
-
 from autplay.adapters.postgresql.models import (
     DeviceRow,
     FriendRequestRow,
@@ -27,6 +23,9 @@ from autplay.application.social import SocialError, SocialService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.profile_pairing import public_key_thumbprint, public_spki
 from autplay.domain.wave import WaveForbidden
+from cryptography.hazmat.primitives.asymmetric import ec
+from sqlalchemy import create_engine, delete, func, select, text
+from sqlalchemy.orm import Session, sessionmaker
 
 
 def _principal(session: Session, name: str, now: datetime) -> Principal:

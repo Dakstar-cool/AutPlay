@@ -3,9 +3,8 @@
 from base64 import urlsafe_b64decode
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec
-
 from autplay.adapters.ntfy_wave_push import NtfyWavePush, _encrypt
+from cryptography.hazmat.primitives.asymmetric import ec
 
 PUBLIC_KEY = (
     "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"

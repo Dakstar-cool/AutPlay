@@ -6,9 +6,6 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, func, select
-from sqlalchemy.orm import sessionmaker
-
 from autplay.adapters.postgresql.catalog_images import (
     deezer_portrait_key,
     edition_artwork_key,
@@ -33,6 +30,8 @@ from autplay.domain.music_discovery import (
     MusicDiscoveryPage,
 )
 from autplay.ports.track_metadata import MetadataProviderError
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import sessionmaker
 
 
 def test_catalog_serves_stale_during_provider_backoff_and_bounds_search_history(

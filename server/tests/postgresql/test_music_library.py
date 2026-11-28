@@ -8,10 +8,6 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, func, select, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session, sessionmaker
-
 from autplay.adapters.internet_music import InternetMusicProvider
 from autplay.adapters.postgresql.models import (
     AudioVariantRow,
@@ -29,6 +25,9 @@ from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError as ApiError
 from autplay.application.music_library import MusicLibraryService
 from autplay.domain.auth import AccountRole, Principal
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session, sessionmaker
 
 
 def owner(sessions: sessionmaker[Session]) -> Principal:
@@ -125,11 +124,10 @@ def test_prepare_preserves_ref_and_library_and_replays(database_url: str) -> Non
 def test_verified_musicbrainz_disc_position_keeps_joint_and_release_credits_separate(
     database_url: str,
 ) -> None:
-    from sqlalchemy import text
-
     from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
     from autplay.adapters.postgresql.confirmed_edition import project_edition
     from autplay.application.sync import _edition_tracks
+    from sqlalchemy import text
 
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, expire_on_commit=False)

@@ -11,7 +11,6 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 import pytest
-
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.artist_overview import artist_overview_view, build_artist_overview
 from autplay.application.catalog_downloads import CatalogDownloads
