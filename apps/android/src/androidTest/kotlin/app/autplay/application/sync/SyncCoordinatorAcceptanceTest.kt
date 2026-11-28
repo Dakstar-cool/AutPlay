@@ -590,9 +590,12 @@ class SyncCoordinatorAcceptanceTest {
         )
         assertEquals(true, SyncCoordinator(db, FakeTransport(pull = PullPage("paged-owner-done", false, listOf(pageOne)))).run(binding))
         val artists = port.browse(profile, 10)
-        assertEquals(listOf(artistId), artists.filter { it.identityStatus == "ACTIVE" }.map { it.key.artistId.value })
-        // A release credit alone does not identify the performer of an uncredited recording.
-        assertEquals(listOf("Paged"), artists.filter { it.identityStatus == null }.map { it.name })
+        val paged = artists.single { it.name == "Paged" }
+        assertEquals("ACTIVE", paged.identityStatus)
+        assertEquals(artistId, paged.key.artistId.value)
+        assertTrue(port.appearances(paged.key, 10).any {
+            it.subjectType == "RECORDING" && it.subjectId?.value == ownerOne && it.creditId == null
+        })
         assertEquals(creditId, port.subjectCredits(profile, "RELEASE", ServerId(releaseId), 10).single().creditId.value)
     }
 

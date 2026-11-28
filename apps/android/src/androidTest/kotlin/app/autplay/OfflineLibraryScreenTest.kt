@@ -420,7 +420,6 @@ class OfflineLibraryScreenTest {
         return trackId
     }
 
-    @androidx.annotation.RequiresApi(29)
     @Test
     @SdkSuppress(minSdkVersion = 29)
     fun heroQueueAndHistoryFocusTheLiveListenBeforeItIsFinalized() {
