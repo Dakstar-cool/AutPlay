@@ -35,12 +35,15 @@ internal class PersonalLibrarySearch(
         fun matches(value: String?) = value != null && titleQuery in musicSearchKey(value)
         fun matchesCredit(credit: String?) = credit != null && artistQuery in artistSearchKey(credit)
         val results = when (section) {
-            LibrarySection.Tracks -> library.libraryEntries(profile).map { rows ->
+            LibrarySection.Tracks -> {
+                val tracks = if (filter == LibraryFilter.Removed) library.removedLibraryEntries(profile) else library.libraryEntries(profile)
+                tracks.map { rows ->
                 state.copy(tracks = rows.filter { (filter != LibraryFilter.Loved || it.loved) &&
                     (filter != LibraryFilter.OnDevice || it.onDevice) &&
                     (trackQuery.matches(it.title) || matchesCredit(it.artistName)) }.map {
-                    CoreTrackUiItem(it.localUserTrackRefId, it.title.orEmpty(), it.artistName, loved = it.loved)
-                })
+                        CoreTrackUiItem(it.localUserTrackRefId, it.title.orEmpty(), it.artistName, loved = it.loved)
+                    })
+                }
             }
             LibrarySection.Artists -> artists.search(artistScope(profile), query, personal = true).map { rows ->
                 state.copy(artists = rows.map { artist -> CoreArtistUiItem(artist.key.artistId.value, artist.name, artist.disambiguation, artist.portraitTrackIds, artist.portraitArtistIds) })
@@ -66,14 +69,15 @@ internal class PersonalLibrarySearch(
 }
 
 internal fun LibraryScreenUiState.withSavedCollections(saved: List<app.autplay.data.local.CollectionPreferenceEvent>): LibraryScreenUiState {
+    val artistsById = artists.associateBy { it.id }
     val artistsSaved = saved.filter { it.kind == "artist" }.mapNotNull { item ->
         val name = item.label ?: return@mapNotNull null
-        item.route?.let { CoreArtistUiItem(it, name, null) }
+        item.route?.let { artistsById[it] ?: CoreArtistUiItem(it, name, null) }
     }
     val albumsSaved = saved.filter { it.kind == "album" }.mapNotNull { item ->
         val title = item.label ?: return@mapNotNull null
         item.route?.let { CoreCollectionUiItem(it, title, null) }
     }
-    return copy(artists = (artists + artistsSaved).distinctBy { it.id },
+    return copy(likedArtists = artistsSaved.distinctBy { it.id },
         albums = (albums + albumsSaved).distinctBy { it.id })
 }

@@ -89,9 +89,6 @@
     <string name="library_artists_loading">Loading artists from the owned catalog…</string>
     <string name="library_artists_empty">No artists with confirmed identity are available in this library yet.</string>
     <string name="library_artists_error">Artists are temporarily unavailable. Tracks and other local sections remain available.</string>
-    <string name="detail_artist_type">Artist type</string>
-    <string name="detail_artist_country">Country</string>
-    <string name="detail_artist_identity_status">Identity status</string>
     <string name="detail_artist_credits">Credits</string>
     <string name="detail_artist_appearances">Recordings and releases</string>
     <string name="detail_artist_credit_unresolved">Artist identity for this credit has not been confirmed.</string>
@@ -149,7 +146,7 @@
     <string name="player_timeline_unknown">Timeline unavailable</string>
     <string name="player_timeline_live">Live or unknown duration</string>
     <string name="player_timeline_locked_wave">The room host controls playback position.</string>
-    <string name="player_timeline_recovering">Restoring synchronized playback. Direct controls stay locked.</string>
+    <string name="player_timeline_recovering">Restoring playback controls…</string>
     <string name="player_seek_description">Playback position</string>
     <string name="player_shuffle">Shuffle</string>
     <string name="player_repeat_off">Repeat off</string>
@@ -622,8 +619,6 @@
     <string name="artist_track_heard">Previously played</string>
     <string name="detail_finish_edit">Done</string>
     <string name="detail_open_artist">Open artist</string>
-    <string name="detail_artist_info">About the artist</string>
-    <string name="detail_hide_artist_info">Hide artist details</string>
     <string name="personal_library_search">Search my music</string>
     <string name="personal_search_clear">Clear</string>
     <string name="device_this_phone">%1$s · this phone</string>

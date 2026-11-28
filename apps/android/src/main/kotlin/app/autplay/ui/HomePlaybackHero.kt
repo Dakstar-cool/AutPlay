@@ -2,14 +2,11 @@ package app.autplay.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -18,19 +15,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.semantics.ProgressBarRangeInfo
-import androidx.compose.ui.semantics.progressBarRangeInfo
-import androidx.compose.ui.semantics.setProgress
-import app.autplay.playback.presentation.canSeek
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.widthIn
@@ -55,8 +39,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.autplay.R
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.ui.player.MarqueeTrackTitle
+import app.autplay.ui.player.PlaybackTimeline
+import app.autplay.ui.player.PlaybackTrackMetadata
 
 public data class HomePlaybackHeroUiState(
     public val trackId: String?,
@@ -119,9 +107,9 @@ public fun HomePlaybackHero(
     onOpenArtist: (() -> Unit)? = null,
     playerState: PlaybackPresentationState = PlaybackPresentationState(),
     onSeek: (Long) -> Unit = {},
+    artists: List<ArtistSummary> = emptyList(),
 ) {
     val title = state.title ?: stringResource(R.string.player_nothing_playing)
-    val artist = state.artist ?: stringResource(R.string.player_unknown_artist)
     val hasPlaybackTarget = state.hasActivePlayback || state.trackId != null
     val motion = rememberHomeCarouselMotion(state.playbackKey)
     val playbackAllowed = hasPlaybackTarget && (!state.hasActivePlayback || state.playPauseEnabled)
@@ -139,41 +127,48 @@ public fun HomePlaybackHero(
     Column(
         modifier = modifier.fillMaxWidth().testTag("home-playback-hero")
             .waveGlow(coverTint, secondaryTint, colors.background)
-            .padding(start = 24.dp, end = 24.dp, top = topChromePadding + 6.dp, bottom = 18.dp),
+            .padding(start = 24.dp, end = 24.dp, top = topChromePadding + 12.dp, bottom = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(22.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Spacer(Modifier.height(6.dp))
         if (state.queueArtist != null) {
             Text(stringResource(R.string.artist_popular_playing), style = MaterialTheme.typography.titleMedium,
                 textAlign = TextAlign.Center)
         }
-        WaveHeadline(state.queueArtist ?: artist, if (onOpenArtist == null) Modifier else Modifier
-            .testTag("hero-open-artist").clickable(onClickLabel = stringResource(R.string.detail_open_artist),
-                onClick = onOpenArtist))
-        Spacer(Modifier.height(8.dp))
         HomeArtworkCarousel(
             title = title, targets = swipeTargets, motion = motion,
             enabled = playbackAllowed && state.trackId != null, canOpen = hasPlaybackTarget,
             onOpen = openTarget, onPrevious = onPrevious, onNext = onNext,
             compactCover = true, artworkPainter = rememberArtworkPainter(bitmap),
         )
+        PlaybackTrackMetadata(
+            title = title,
+            artist = state.artist ?: state.queueArtist.takeIf { artists.isEmpty() },
+            artists = artists,
+            testTagPrefix = "hero",
+            onOpenArtists = onOpenArtist,
+            onOpenTitle = openTarget.takeIf { hasPlaybackTarget },
+            titleTestTag = "home-track-title",
+        )
+        if (playerState.mediaId != null) PlaybackTimeline(playerState, onSeekCommit = onSeek)
         Row(
             Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            Spacer(Modifier.weight(1f))
             HeroIconButton(
                 icon = if (state.isPlaying) AutPlayIcon.Pause else AutPlayIcon.Play,
                 label = playLabel, enabled = canTogglePlayback,
                 onClick = { if (state.hasActivePlayback) onTogglePlayPause() else state.trackId?.let(onPlayTrack) },
             )
-            HomeTrackTitle(title, playerState, onSeek, Modifier.weight(1f), openTarget.takeIf { hasPlaybackTarget })
-            HeroIconButton(
-                icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
-                label = stringResource(if (state.liked) R.string.action_liked else R.string.action_like),
-                enabled = state.trackId != null && !motion.busy, selected = state.liked,
-                onClick = { state.trackId?.let(onLike) },
-            )
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                HeroIconButton(
+                    icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
+                    label = stringResource(if (state.liked) R.string.action_liked else R.string.action_like),
+                    enabled = state.trackId != null && !motion.busy, selected = state.liked,
+                    onClick = { state.trackId?.let(onLike) },
+                )
+            }
         }
     }
 }
@@ -219,67 +214,25 @@ internal fun HomeWaveStartHero(
                     enabled = if (state.hasActivePlayback) state.playPauseEnabled else enabled,
                     onClick = onResume,
                 )
-                HomeTrackTitle(listOfNotNull(state.artist?.takeIf { it.isNotBlank() }, state.title
-                    ?: stringResource(R.string.player_nothing_playing)).joinToString(" — "), playerState, onSeek,
-                    Modifier.weight(1f).testTag("hero-resume-artist"), onOpenArtist,
-                    stringResource(R.string.detail_open_artist))
+                val resumeArtistLabel = stringResource(R.string.detail_open_artist)
+                MarqueeTrackTitle(
+                    listOfNotNull(state.artist?.takeIf { it.isNotBlank() },
+                        state.title ?: stringResource(R.string.player_nothing_playing)).joinToString(" — "),
+                    Modifier.weight(1f).testTag("home-track-title").then(
+                        if (onOpenArtist == null) Modifier else Modifier.testTag("hero-resume-artist")
+                            .clickable(onClickLabel = resumeArtistLabel, onClick = onOpenArtist),
+                    ),
+                )
                 if (state.trackId != null) HeroIconButton(
                     icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                     label = stringResource(if (state.liked) R.string.action_liked else R.string.action_like),
                     enabled = true, selected = state.liked, onClick = { onLike(state.trackId) },
                 )
             }
+            if (playerState.mediaId != null) PlaybackTimeline(playerState, onSeekCommit = onSeek)
         }
         if (!enabled && !emptyLibrary) Text(stringResource(R.string.home_my_wave_locked),
             textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
-    }
-}
-
-@Composable
-private fun HomeTrackTitle(
-    title: String, player: PlaybackPresentationState, onSeek: (Long) -> Unit, modifier: Modifier,
-    onClick: (() -> Unit)?, clickLabel: String? = null,
-) {
-    val duration = player.durationMs?.takeIf { it > 0 && !player.isLive && player.mediaId != null }
-    val canSeek = duration != null && player.canSeek
-    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
-    var preview by remember(player.mediaId, duration, canSeek) { mutableStateOf<Long?>(null) }
-    val seek by rememberUpdatedState(onSeek)
-    val position = (preview ?: player.seekPreviewPositionMs ?: player.positionMs).coerceIn(0L, duration ?: 0L)
-    val progress = if (duration == null) Modifier else {
-        val description = stringResource(R.string.player_progress_description, formatDuration(position), formatDuration(duration))
-        Modifier.semantics {
-            progressBarRangeInfo = ProgressBarRangeInfo(position.toFloat(), 0f..duration.toFloat())
-            stateDescription = description
-            if (canSeek) setProgress { value -> seek(value.toLong().coerceIn(0, duration)); true }
-        }.then(if (!canSeek) Modifier else Modifier.pointerInput(player.mediaId, duration, rtl) {
-            detectHorizontalDragGestures(
-                onDragEnd = { preview?.let(seek); preview = null },
-                onDragCancel = { preview = null },
-            ) { change, _ ->
-                val fraction = (change.position.x / size.width).coerceIn(0f, 1f)
-                preview = (duration * (if (rtl) 1f - fraction else fraction)).toLong()
-                change.consume()
-            }
-        })
-    }
-    TrackProgressTitle(title, duration?.let { position.toFloat() / it } ?: 0f,
-        modifier.testTag("home-track-title").then(progress)
-            .then(if (onClick == null) Modifier else Modifier.clickable(onClickLabel = clickLabel, onClick = onClick)))
-}
-
-@Composable
-internal fun TrackProgressTitle(title: String, fraction: Float, modifier: Modifier = Modifier) {
-    val base = MaterialTheme.colorScheme.surfaceContainerHigh
-    val fill = Color.White.copy(alpha = if (base.luminance() > .5f) .55f else .16f)
-    Box(modifier.heightIn(min = 52.dp).clip(CircleShape).background(base)
-        .drawBehind {
-            val width = size.width * fraction.coerceIn(0f, 1f)
-            val left = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - width else 0f
-            drawRect(fill, Offset(left, 0f), Size(width, size.height))
-        }.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-        Text(title, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 

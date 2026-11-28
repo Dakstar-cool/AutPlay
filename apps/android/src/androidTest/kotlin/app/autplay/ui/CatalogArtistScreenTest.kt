@@ -9,6 +9,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
 import app.autplay.application.artist.*
@@ -101,6 +103,38 @@ class CatalogArtistScreenTest {
     @Test fun keygenChurchDarkAt320dp() = verify("KEYGEN CHURCH", AutPlayThemeMode.Dark)
     @Test fun jointArtistLightAt320dp() = verify("RAGETRAIN", AutPlayThemeMode.Light)
 
+    @Test fun albumCardsKeepTheirSizeWithLongTitlesAndMissingYears() {
+        val artist = UUID.randomUUID().toString()
+        val profile = ServerProfileId(UUID.randomUUID().toString())
+        val summary = ArtistSummary(ArtistKey(profile, ArtistId(artist)), "Artist", null, null, null, null, null)
+        val shortId = UUID.randomUUID().toString()
+        val longId = UUID.randomUUID().toString()
+        val albums = listOf(
+            ArtistAppearance(null, "RELEASE", ServerId(shortId), "Тепло",
+                ArtistLocalTarget.Release(shortId), releaseDate = "2021"),
+            ArtistAppearance(null, "RELEASE", ServerId(longId), "Психи попадают в топ",
+                ArtistLocalTarget.Release(longId)),
+        )
+        compose.setContent {
+            AutPlayTheme {
+                Box(Modifier.width(320.dp)) {
+                    CoreProductDetailScreen(CoreProductDetailUiState(
+                        DetailTarget(DetailKind.Artist, artist),
+                        artist = ArtistDetail(summary, emptyList()),
+                        artistAppearances = albums,
+                    ))
+                }
+            }
+        }
+        val details = compose.onNodeWithTag("collection-details")
+        details.performScrollToNode(hasTestTag("artist-album-$shortId"))
+        val short = compose.onNodeWithTag("artist-album-$shortId").getUnclippedBoundsInRoot()
+        val long = compose.onNodeWithTag("artist-album-$longId").getUnclippedBoundsInRoot()
+        assertEquals(short.width, long.width)
+        assertEquals(short.height, long.height)
+        assertEquals(short.top, long.top)
+    }
+
     @Test fun popularTrackCreditsFitOneLineAndOpenTheTappedArtist() {
         val profile = ServerProfileId(UUID.randomUUID().toString())
         fun performer(name: String) = ArtistSummary(ArtistKey(profile, ArtistId(UUID.randomUUID().toString())),
@@ -163,6 +197,8 @@ class CatalogArtistScreenTest {
         val details = compose.onNodeWithTag("collection-details")
         details.performScrollToNode(hasTestTag("artist-track-preview"))
         val preview = compose.onNodeWithTag("artist-track-preview")
+        val guestSection = InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.catalog_guest_tracks)
+        compose.onNodeWithText(guestSection).assertDoesNotExist()
         expected.take(12).chunked(3).forEachIndexed { col, keys ->
             preview.performScrollToIndex(col)
             val positions = keys.map { id ->

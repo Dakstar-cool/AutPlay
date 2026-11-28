@@ -140,7 +140,6 @@ public fun CoreProductDetailScreen(
             androidx.compose.material3.TextButton(onClick = { selectedCard = null }) { Text(stringResource(android.R.string.cancel)) }
         })
     }
-    var showArtistInfo by rememberSaveable(state.target?.stableId) { mutableStateOf(false) }
     var editing by rememberSaveable(state.target?.stableId) { mutableStateOf(false) }
     androidx.activity.compose.BackHandler(enabled = editing) { editing = false }
     val playlistText = localizedPlaylistText()
@@ -504,7 +503,7 @@ public fun CoreProductDetailScreen(
                     (state.moreArtistAlbums && state.serverOverview?.latestComplete != true) || state.albumsLoading || state.albumsIncomplete
                 }?.let { latest ->
                     item { DetailSectionHeading(stringResource(R.string.catalog_latest_release)) }
-                    item { ArtistAlbumCover(latest, state.albumArtwork, Modifier.width(180.dp), onOpenDetail, "latest") }
+                    item { ArtistAlbumCover(latest, state.albumArtwork, Modifier.width(ArtistAlbumPreviewWidth), onOpenDetail, "latest") }
                 }
                 if (state.recordingsLoading && tracks.isEmpty()) {
                     item { AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.detail_loading)) }
@@ -521,47 +520,19 @@ public fun CoreProductDetailScreen(
                         }
                     }
                 }
-                if (guests.isNotEmpty() || (state.moreArtistRecordings && !state.recordingsLoading)) {
-                    item { CollectionListHeading(stringResource(R.string.catalog_guest_tracks)) { openList(DetailKind.ArtistCollaborations) } }
-                    items(guests.take(3), key = { "guest:${it.displayKey}" }) { trackRow(it, section = "guest") }
-                }
                 if (albums.isNotEmpty() || state.albumsIncomplete || state.moreArtistAlbums) {
                     item { CollectionListHeading(stringResource(R.string.library_section_albums)) { openList(DetailKind.ArtistAlbums) } }
                     item {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(albums.take(4), key = { it.key }) { ArtistAlbumCover(it, state.albumArtwork, Modifier.width(148.dp), onOpenDetail) }
+                            items(albums.take(4), key = { it.key }) {
+                                ArtistAlbumCover(it, state.albumArtwork, Modifier.width(ArtistAlbumPreviewWidth), onOpenDetail)
+                            }
                         }
                     }
                 }
                 if (state.albumsIncomplete) item {
                     CatalogueErrorText("music_catalogue_unavailable")
                     OutlinedButton(onClick = state.retryAlbums) { Text(stringResource(R.string.music_retry)) }
-                }
-                val hasArtistInfo = detail.credits.isNotEmpty() || listOf(detail.summary.artistType,
-                    detail.summary.countryCode, detail.summary.identityStatus).any { it != null }
-                if (hasArtistInfo && appearances.isNotEmpty()) item {
-                    androidx.compose.material3.TextButton(onClick = { showArtistInfo = !showArtistInfo }) {
-                        Text(stringResource(if (showArtistInfo) R.string.detail_hide_artist_info else R.string.detail_artist_info))
-                    }
-                }
-                if (showArtistInfo || appearances.isEmpty()) {
-                    detail.summary.artistType?.let { value ->
-                        item { DetailValue(stringResource(R.string.detail_artist_type), humanize(value)) }
-                    }
-                    detail.summary.countryCode?.let { value ->
-                        item { DetailValue(stringResource(R.string.detail_artist_country), value) }
-                    }
-                    detail.summary.identityStatus?.let { value ->
-                        item { DetailValue(stringResource(R.string.detail_artist_identity_status), humanize(value)) }
-                    }
-                    if (detail.credits.isNotEmpty()) {
-                        item {
-                            DetailSectionHeading(stringResource(R.string.detail_artist_credits))
-                        }
-                        items(detail.credits, key = { "artist-credit:${it.id.value}" }) { credit ->
-                            ArtistCreditCard(credit, onOpenDetail)
-                        }
-                    }
                 }
                 val other = appearances.filter { it.subjectType != "RECORDING" && it.subjectType != "RELEASE" }
                 if (other.isNotEmpty()) {
@@ -732,12 +703,14 @@ internal fun ArtistLocalTarget.toDetailTarget(): DetailTarget = when (this) {
     is ArtistLocalTarget.Release -> DetailTarget(DetailKind.Release, localReleaseId)
 }
 
+private val ArtistAlbumPreviewWidth = 148.dp
+
 @Composable
 private fun ArtistAlbumCover(album: ArtistAlbumTile, artwork: Map<String, String?>, modifier: Modifier,
     open: (DetailTarget) -> Unit, section: String = "artist") {
     CollectionCoverTile(album.title ?: stringResource(R.string.detail_artist_release),
         artwork[album.localId] ?: album.artworkTrackId, releaseYear(album.date), modifier.testTag("$section-album-${album.key}"),
-        enabled = album.target != null, catalogCoverId = album.mbid) { album.target?.let(open) }
+        enabled = album.target != null, catalogCoverId = album.mbid, uniformTextHeight = true) { album.target?.let(open) }
 }
 
 @Composable
@@ -760,9 +733,6 @@ internal fun formatDuration(durationMs: Long): String {
     val totalSeconds = durationMs.coerceAtLeast(0) / 1_000
     return "%d:%02d".format(totalSeconds / 60, totalSeconds % 60)
 }
-
-private fun humanize(value: String): String = value.replace('_', ' ').lowercase()
-    .replaceFirstChar(Char::uppercase)
 
 @Composable
 private fun availabilityLabel(availability: CoreTrackAvailability): String = stringResource(

@@ -495,7 +495,7 @@ def test_artist_portrait_uses_linked_profile_and_rejects_ambiguous_links() -> No
     owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
     artist = uuid4()
     cache = Mock(spec_set=CatalogPageCache)
-    cache.read.side_effect = lambda key, load: load()
+    cache.read_artwork.side_effect = lambda key, load: load()
     relations = [{"url": {"resource": "https://www.deezer.com/artist/42"}}]
     cdn = "https://cdn-images.dzcdn.net/images/artist/" + "a" * 32 + "/500x500-000000-80-0-0.jpg"
     jpeg = bytes.fromhex("ffd8ffe0")

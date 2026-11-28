@@ -24,6 +24,7 @@ internal fun CollectionCoverTile(
     caption: String? = null,
     enabled: Boolean = true,
     catalogCoverId: String? = null,
+    uniformTextHeight: Boolean = false,
     onClick: () -> Unit,
 ) {
     Surface(onClick = onClick, enabled = enabled, modifier = modifier, shape = MaterialTheme.shapes.large,
@@ -32,9 +33,13 @@ internal fun CollectionCoverTile(
             AutPlayArtwork(title, Modifier.fillMaxWidth().aspectRatio(1f).clearAndSetSemantics {}, trackId = artworkTrackId,
                 catalogCoverId = catalogCoverId)
             Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (!subtitle.isNullOrBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall,
-                    color = AutPlayTokens.colors.mutedText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(title, style = MaterialTheme.typography.titleMedium, minLines = if (uniformTextHeight) 2 else 1,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (uniformTextHeight || !subtitle.isNullOrBlank()) {
+                    Text(subtitle.orEmpty(), style = MaterialTheme.typography.bodySmall,
+                        color = AutPlayTokens.colors.mutedText, maxLines = if (uniformTextHeight) 1 else 2,
+                        overflow = TextOverflow.Ellipsis)
+                }
                 if (caption != null) Text(caption, style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }

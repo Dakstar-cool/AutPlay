@@ -232,20 +232,28 @@ class ServerFeatureRepository(
 
     suspend fun catalogCover(id: String): ByteArray {
         catalogueUuid(id)
-        return checkNotNull(authorizedRaw(Request.Builder().url("$apiBaseUrl/music/discovery/releases/$id/cover").get().build(),
-            expectBody = true, binary = true).bytes)
+        return catalogueArtwork("releases/$id/cover")
     }
 
     suspend fun discogsCover(id: String): ByteArray {
         require(id.matches(Regex("[1-9][0-9]{0,15}")))
-        return checkNotNull(authorizedRaw(Request.Builder().url("$apiBaseUrl/music/discovery/discogs/releases/$id/cover").get().build(),
-            expectBody = true, binary = true).bytes)
+        return catalogueArtwork("discogs/releases/$id/cover")
     }
 
     suspend fun catalogArtistPortrait(id: String): ByteArray {
         catalogueUuid(id)
-        return checkNotNull(authorizedRaw(Request.Builder().url("$apiBaseUrl/music/discovery/artists/$id/portrait").get().build(),
-            expectBody = true, binary = true).bytes)
+        return catalogueArtwork("artists/$id/portrait")
+    }
+
+    private suspend fun catalogueArtwork(path: String): ByteArray {
+        val request = Request.Builder().url("$apiBaseUrl/music/discovery/$path?deferred=true").get().build()
+        val result = authorizedRaw(request, expectBody = true, binary = true)
+        if (result.status == 202) {
+            val seconds = result.headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+                ?.value?.toLongOrNull()?.coerceIn(1, 6) ?: 2
+            throw CatalogArtworkPending(seconds * 1_000L)
+        }
+        return checkNotNull(result.bytes)
     }
 
     suspend fun metadataArtwork(refId: String, sha: String): ByteArray {

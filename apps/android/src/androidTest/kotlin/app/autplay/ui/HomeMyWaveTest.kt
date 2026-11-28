@@ -9,7 +9,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -52,28 +52,37 @@ class HomeMyWaveTest {
         compose.runOnIdle { assertEquals(1, imports); assertEquals(0, starts) }
     }
 
-    @Test fun titleShowsPausedProgressAndSeeksWithoutOpeningThePlayer() {
+    @Test fun pausedTimelineSeeksWithoutOpeningThePlayer() {
         val state = mutableStateOf(PlaybackPresentationState(mediaId = "paused-entry", positionMs = 12_000,
             durationMs = 80_000, isSeekable = true, seekEnabled = true, controls = PlaybackControlGate.Allowed))
         var targetMs = 0L
         var commits = 0
+        var playerOpens = 0
         compose.setContent {
             AutPlayTheme {
                 HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
                     PaddingValues(), {}, {}, {}, playerState = state.value,
-                    onSeek = { targetMs = it; commits++ })
+                    onSeek = { targetMs = it; commits++ }, onOpenPlayer = { playerOpens++ })
             }
         }
         val slider = compose.onNode(androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
-        slider.performScrollTo().assertIsDisplayed().performTouchInput { swipeRight() }
-        compose.runOnIdle { org.junit.Assert.assertTrue(targetMs > 60_000); assertEquals(1, commits) }
+        slider.performScrollTo().assertIsDisplayed().performTouchInput {
+            swipe(start = percentOffset(.15f, .5f), end = percentOffset(.9f, .5f))
+        }
+        compose.runOnIdle {
+            org.junit.Assert.assertTrue("Expected a seek near the end, got $targetMs", targetMs > 60_000)
+            assertEquals(1, commits)
+            assertEquals(0, playerOpens)
+        }
         slider.performSemanticsAction(SemanticsActions.SetProgress) { it(43_000f) }
         compose.runOnIdle {
             assertEquals(43_000L, targetMs)
             assertEquals(2, commits)
             state.value = state.value.copy(seekEnabled = false)
         }
-        slider.assertDoesNotExist()
+        slider.assertIsDisplayed().assertIsNotEnabled()
+            .performSemanticsAction(SemanticsActions.SetProgress) { it(50_000f) }
+        compose.runOnIdle { assertEquals(2, commits) }
     }
 
     @Test fun randomActionCanBeRepeated() {

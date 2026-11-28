@@ -30,6 +30,11 @@ import app.autplay.application.guestroom.GUEST_DOCUMENT_MIME_TYPE
 import app.autplay.application.guestroom.GuestRoomDocumentCodec
 import app.autplay.application.library.CoreLibraryEntrySummary
 import app.autplay.application.wave.WaveCoordinator
+import app.autplay.application.social.FriendshipStatus
+import app.autplay.application.social.RoomInvitationStatus
+import app.autplay.application.social.SocialRuntimeState
+import app.autplay.ui.social.SocialActions
+import app.autplay.ui.social.socialErrorText
 import app.autplay.application.wave.WaveUiState
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.domain.wave.WaveRuntimeState
@@ -53,6 +58,7 @@ internal data class WaveRoomActions(
     val refresh: () -> Unit = {},
     val leave: () -> Unit = {},
     val close: () -> Unit = {},
+    val disconnect: () -> Unit = {},
     val openProfile: () -> Unit = {},
 )
 
@@ -68,6 +74,8 @@ internal fun WaveFrontendScreen(
     settings: NonSecretSettings,
     libraryEntries: List<CoreLibraryEntrySummary> = emptyList(),
     onOpenProfile: () -> Unit = {},
+    social: SocialRuntimeState? = null,
+    socialActions: SocialActions = SocialActions(),
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -96,6 +104,9 @@ internal fun WaveFrontendScreen(
         libraryEntries = libraryEntries,
         selectedTrackRefId = localTrackRefId,
         guestInvitesAvailable = settings.serverBaseUrl != null && settings.m5Binding != null,
+        social = social,
+        socialActions = socialActions,
+        notificationControl = { WaveInviteNotificationControl(settings.activeServerProfileId?.value) },
         actions = WaveRoomActions(
             create = { ids -> launchAction("WAVE_CREATE_UNAVAILABLE") { checkNotNull(coordinator).create(ids) } },
             join = { code -> launchAction("WAVE_JOIN_UNAVAILABLE") { checkNotNull(coordinator).joinByCode(code) } },
@@ -137,7 +148,8 @@ internal fun WaveFrontendScreen(
                 }
             },
             next = { launchAction("WAVE_SKIP_UNAVAILABLE") { checkNotNull(coordinator).prepareNextQueued(); message = R.string.wave_room_next_prepared } },
-            refresh = { state.roomId?.let { id -> launchAction("WAVE_REFRESH_UNAVAILABLE") { checkNotNull(coordinator).recover(id) } } },
+            refresh = { state.roomId?.let { id -> launchAction("WAVE_REFRESH_UNAVAILABLE") { checkNotNull(coordinator).join(id) } } },
+            disconnect = { launchAction("WAVE_LEAVE_UNAVAILABLE") { checkNotNull(coordinator).disconnectLocally() } },
             leave = { launchAction("WAVE_LEAVE_UNAVAILABLE") { checkNotNull(coordinator).leave() } },
             close = { launchAction("WAVE_CLOSE_UNAVAILABLE") { checkNotNull(coordinator).closeRoom() } },
             openProfile = onOpenProfile,
@@ -163,14 +175,19 @@ internal fun WaveRoomScreen(
     guestInvitesAvailable: Boolean = false,
     actions: WaveRoomActions = WaveRoomActions(),
     hostTransfer: @Composable () -> Unit = {},
+    social: SocialRuntimeState? = null,
+    socialActions: SocialActions = SocialActions(),
+    notificationControl: @Composable () -> Unit = {},
 ) {
     var inviteIds by remember { mutableStateOf("") }
+    var showAccountCodes by remember(state.roomId) { mutableStateOf(false) }
+    var showFriends by remember(state.roomId) { mutableStateOf(false) }
+    var confirmDisconnect by remember(state.roomId) { mutableStateOf(false) }
     var roomCode by remember { mutableStateOf("") }
     var chooseTrack by remember(state.roomId) { mutableStateOf(false) }
     var confirmClose by remember(state.roomId) { mutableStateOf(false) }
     val ids = parseWaveInviteIds(inviteIds)
     Column(Modifier.fillMaxWidth().testTag("wave-room-screen"), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(stringResource(R.string.wave_intro), style = MaterialTheme.typography.bodyLarge)
         if (!available) {
             WaveRoomCard {
                 Text(stringResource(R.string.wave_requires_server))
@@ -180,10 +197,24 @@ internal fun WaveRoomScreen(
             }
         } else if (state.roomId == null) {
             if (state.state == WaveRuntimeState.CLOSED) Text(stringResource(R.string.wave_state_closed))
+            val invitations = social?.snapshot?.receivedInvitations.orEmpty()
+                .filter { it.status == RoomInvitationStatus.PENDING }
+            if (invitations.isNotEmpty()) WaveRoomCard {
+                Text(stringResource(R.string.wave_pending_invites), style = MaterialTheme.typography.titleLarge)
+                invitations.forEach { invite ->
+                    Button(onClick = { socialActions.acceptInvitation(invite.invitationId) },
+                        enabled = !pending && social?.loading != true,
+                        modifier = Modifier.fillMaxWidth().testTag("wave-accept-${invite.invitationId}")) {
+                        Text(stringResource(R.string.social_join))
+                    }
+                }
+            }
             WaveRoomCard {
-                Text(stringResource(R.string.wave_create_room), style = MaterialTheme.typography.titleLarge)
-                Text(stringResource(R.string.wave_room_access_help))
-                OutlinedTextField(
+                Text(stringResource(R.string.wave_intro), style = MaterialTheme.typography.bodyLarge)
+                TextButton(onClick = { showAccountCodes = !showAccountCodes }) {
+                    Text(stringResource(if (showAccountCodes) R.string.wave_hide_account_codes else R.string.wave_show_account_codes))
+                }
+                if (showAccountCodes) OutlinedTextField(
                     value = inviteIds, onValueChange = { inviteIds = it.take(300) },
                     label = { Text(stringResource(R.string.wave_invite_codes)) },
                     supportingText = { Text(stringResource(R.string.wave_room_invite_help)) },
@@ -196,7 +227,6 @@ internal fun WaveRoomScreen(
                 ) { Text(stringResource(R.string.wave_create_room)) }
             }
             WaveRoomCard {
-                Text(stringResource(R.string.wave_join_room), style = MaterialTheme.typography.titleLarge)
                 OutlinedTextField(
                     value = roomCode, onValueChange = { roomCode = normalizeWaveRoomCode(it) },
                     label = { Text(stringResource(R.string.wave_room_code_label)) }, singleLine = true,
@@ -208,12 +238,25 @@ internal fun WaveRoomScreen(
         } else {
             WaveRoomCard {
                 Text(if (state.message == "WAVE_PAUSED") stringResource(R.string.wave_room_paused) else waveRoomStateText(state.state), style = MaterialTheme.typography.titleLarge)
-                Text(stringResource(if (state.isHost) R.string.wave_you_control else R.string.wave_host_controls))
+                if (state.state != WaveRuntimeState.REJOINING) {
+                    Text(stringResource(if (state.isHost) R.string.wave_you_control else R.string.wave_host_controls))
+                }
                 state.roomCode?.let { code ->
                     Text(stringResource(R.string.wave_room_code, code), modifier = Modifier.testTag("wave-room-code"))
                     OutlinedButton(onClick = actions.shareCode, enabled = !pending, modifier = Modifier.fillMaxWidth()) {
                         Text(stringResource(R.string.wave_share_code))
                     }
+                }
+                if (state.isHost && social != null) {
+                    OutlinedButton(onClick = { showFriends = true }, enabled = !pending,
+                        modifier = Modifier.fillMaxWidth().testTag("wave-invite-friends")) {
+                        Text(stringResource(R.string.wave_invite_friends))
+                    }
+                }
+                if (state.isHost && social?.snapshot?.sentInvitations?.any {
+                        it.roomId == state.roomId && it.status == RoomInvitationStatus.PENDING
+                    } == true) {
+                    Text(stringResource(R.string.wave_invite_sent))
                 }
                 if (state.isHost && guestInvitesAvailable) {
                     OutlinedButton(onClick = actions.inviteGuest, enabled = !pending, modifier = Modifier.fillMaxWidth().testTag("wave-invite-guest")) {
@@ -224,6 +267,9 @@ internal fun WaveRoomScreen(
                     Text(stringResource(R.string.wave_connection_problem_body))
                     OutlinedButton(onClick = actions.refresh, enabled = !pending, modifier = Modifier.testTag("wave-refresh")) {
                         Text(stringResource(R.string.wave_room_retry))
+                    }
+                    TextButton(onClick = { confirmDisconnect = true }, enabled = !pending) {
+                        Text(stringResource(R.string.wave_disconnect_this_device))
                     }
                 }
             }
@@ -254,14 +300,50 @@ internal fun WaveRoomScreen(
                 hostTransfer()
                 OutlinedButton(onClick = { confirmClose = true }, enabled = !pending,
                     modifier = Modifier.fillMaxWidth().testTag("wave-close")) { Text(stringResource(R.string.wave_close_room)) }
-            } else {
+            } else if (state.state != WaveRuntimeState.REJOINING) {
                 OutlinedButton(onClick = actions.leave, enabled = !pending,
                     modifier = Modifier.fillMaxWidth().testTag("wave-leave")) { Text(stringResource(R.string.wave_leave_room)) }
             }
         }
+        if (available) notificationControl()
+        if (!showFriends) social?.errorCode?.let { Text(socialErrorText(it), color = MaterialTheme.colorScheme.error) }
         if (pending) Text(stringResource(R.string.wave_room_working), modifier = Modifier.testTag("wave-pending"))
         message?.let { Text(stringResource(it), modifier = Modifier.testTag("wave-action-message")) }
     }
+    if (showFriends && social != null) {
+        val friends = social.snapshot.friends.filter { it.status == FriendshipStatus.FRIEND }
+        AutPlayDialog(
+            onDismissRequest = { showFriends = false },
+            title = { Text(stringResource(R.string.wave_invite_friends)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (friends.isEmpty()) Text(stringResource(
+                        if (social.loading) R.string.wave_room_working else R.string.wave_invite_no_friends,
+                    ))
+                    friends.forEach { friend ->
+                        TextButton(onClick = { socialActions.inviteFriend(friend.accountId); showFriends = false },
+                            enabled = !social.loading,
+                            modifier = Modifier.fillMaxWidth().testTag("wave-invite-friend-" + friend.accountId)) {
+                            Text(stringResource(R.string.wave_invite_friend,
+                                friend.displayNameHint ?: stringResource(R.string.wave_friend_fallback)))
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showFriends = false }) { Text(stringResource(R.string.action_cancel)) } },
+        )
+    }
+    if (confirmDisconnect) AutPlayDialog(
+        onDismissRequest = { confirmDisconnect = false },
+        title = { Text(stringResource(R.string.wave_disconnect_this_device)) },
+        text = { Text(stringResource(R.string.wave_disconnect_this_device_body)) },
+        confirmButton = {
+            TextButton(onClick = { confirmDisconnect = false; actions.disconnect() }) {
+                Text(stringResource(R.string.wave_disconnect_this_device))
+            }
+        },
+        dismissButton = { TextButton(onClick = { confirmDisconnect = false }) { Text(stringResource(R.string.action_cancel)) } },
+    )
     if (confirmClose) AutPlayDialog(
         onDismissRequest = { confirmClose = false },
         title = { Text(stringResource(R.string.wave_close_room)) },
@@ -330,3 +412,38 @@ internal fun parseWaveInviteIds(value: String): List<String>? {
 
 internal fun normalizeWaveRoomCode(value: String): String = value.trim().uppercase(Locale.ROOT).filter { it in 'A'..'Z' || it in '0'..'9' }.take(10)
 internal fun isValidWaveRoomCode(value: String): Boolean = value.matches(Regex("[0-9A-HJKMNP-TV-Z]{10}"))
+
+@Composable
+internal fun rememberRoomPlaybackToggle(
+    waveCoordinator: WaveCoordinator?,
+    personalWaveRoomState: WaveUiState,
+    playerState: app.autplay.playback.presentation.PlaybackPresentationState,
+    playbackActions: app.autplay.playback.presentation.PlaybackInteractionRouter,
+    openRoom: () -> Unit,
+): (() -> Unit)? {
+    val scope = rememberCoroutineScope()
+    val waveQueue = (playerState.context as? app.autplay.application.playback.ActiveQueueContext.Loaded)?.takeIf { it.queueType == "WAVE" }
+    var roomPlaybackPending by remember(waveCoordinator, personalWaveRoomState.roomId) { mutableStateOf(false) }
+    return waveCoordinator?.let { coordinator ->
+        val room = personalWaveRoomState
+        if (roomPlaybackPending || waveQueue?.sourceContextId == null || waveQueue.sourceContextId != room.roomId ||
+            !room.isHost || room.queue.isEmpty() ||
+            room.state in setOf(app.autplay.domain.wave.WaveRuntimeState.DEGRADED,
+                app.autplay.domain.wave.WaveRuntimeState.REJOINING, app.autplay.domain.wave.WaveRuntimeState.CLOSED)) null
+        else ({
+            roomPlaybackPending = true
+            scope.launch {
+                try {
+                    val current = coordinator.uiState.value
+                    if (current.roomId != room.roomId || !current.isHost) return@launch
+                    val outcome = if (current.state == app.autplay.domain.wave.WaveRuntimeState.PLAYING ||
+                        current.state == app.autplay.domain.wave.WaveRuntimeState.SCHEDULED) playbackActions.pauseWavePlayback()
+                        else playbackActions.startWavePlayback()
+                    if (outcome !in setOf(WavePlaybackCommandOutcome.Started, WavePlaybackCommandOutcome.Paused)) {
+                        openRoom()
+                    }
+                } finally { roomPlaybackPending = false }
+            }
+        })
+    }
+}

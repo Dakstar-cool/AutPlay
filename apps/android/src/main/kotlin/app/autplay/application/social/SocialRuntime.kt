@@ -38,6 +38,10 @@ class SocialRuntime(
         return launchSnapshot { port.snapshot(profileId) }
     }
 
+    fun refreshSnapshot() {
+        if (!mutableState.value.loading) launchSnapshot { port.snapshot(profileId) }
+    }
+
     /** The server's existing name wins over any local candidate; a confirmed name is never renamed. */
     fun loadPublicId() {
         if (mutableState.value.publicIdLoading) return

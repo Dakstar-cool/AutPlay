@@ -226,7 +226,7 @@ def test_exact_discogs_cover_uses_only_the_editions_thumbnail() -> None:
     thumb = "https://i.discogs.com/" + "a" * 43 + "/rs:fit/g:sm/q:40/h:150/w:150/abc/def.jpeg"
     cover = bytes.fromhex("ffd8ff") + b"cover"
     cache = Mock(spec=CatalogPageCache)
-    cache.read.side_effect = lambda key, refresh: refresh()
+    cache.read_artwork.side_effect = lambda key, refresh: refresh()
     read = Mock(side_effect=[json.dumps({"id": 123, "thumb": thumb}).encode(), cover])
     service = MusicDiscoveryService(Mock(), cache, read)
     assert service.discogs_release_cover(owner, 123) == cover

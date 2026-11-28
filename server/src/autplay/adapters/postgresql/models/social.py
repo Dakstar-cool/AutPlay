@@ -282,6 +282,49 @@ class FriendRoomInvitationRow(Base):
     )
 
 
+class WavePushSubscriptionRow(Base):
+    __tablename__ = "wave_push_subscription"
+    device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    topic: Mapped[str] = mapped_column(Text(), unique=True)
+    public_key: Mapped[bytes] = mapped_column(BYTEA())
+    auth_secret: Mapped[bytes] = mapped_column(BYTEA())
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["user_id", "device_id"],
+            ["account.device.user_id", "account.device.device_id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "octet_length(public_key) = 65", name="wave_push_subscription_public_key_check"
+        ),
+        CheckConstraint(
+            "octet_length(auth_secret) = 16", name="wave_push_subscription_auth_secret_check"
+        ),
+        Index("wave_push_subscription_user_idx", "user_id"),
+        {"schema": "social"},
+    )
+
+
+class WavePushDeliveryRow(Base):
+    __tablename__ = "wave_push_delivery"
+    invitation_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    next_attempt_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    attempts: Mapped[int] = mapped_column(SmallInteger(), server_default=text("0"))
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["invitation_id"], ["social.friend_room_invitation.invitation_id"], ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["device_id"], ["social.wave_push_subscription.device_id"], ondelete="CASCADE"
+        ),
+        Index("wave_push_delivery_ready_idx", "next_attempt_at"),
+        Index("wave_push_delivery_device_idx", "device_id"),
+        {"schema": "social"},
+    )
+
+
 class SocialOperationReceiptRow(Base):
     __tablename__ = "operation_receipt"
     operation_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))

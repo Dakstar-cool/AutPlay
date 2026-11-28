@@ -25,3 +25,5 @@ class ServerFeatureHttpException private constructor(
         }
     }
 }
+
+internal class CatalogArtworkPending(val retryAfterMillis: Long) : IllegalStateException("CATALOG_ARTWORK_PENDING")

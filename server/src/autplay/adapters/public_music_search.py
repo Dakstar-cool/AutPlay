@@ -1,6 +1,8 @@
 """Bounded MusicBrainz entity parsing over a mandatory trusted HTTP dependency."""
 
 import re
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from datetime import date
 from typing import Any
 from urllib.parse import urlencode
@@ -8,6 +10,7 @@ from uuid import UUID
 
 from autplay.adapters.public_track_metadata import _credit_members
 from autplay.domain.artist_credits import recording_credit
+from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
 from autplay.domain.music_discovery import (
     MAX_BROWSE_OFFSET,
     MAX_RELEASE_TRACKS,
@@ -121,9 +124,45 @@ def _deduplicate(items: list[MusicDiscoveryCard]) -> tuple[MusicDiscoveryCard, .
 
 
 class MusicBrainzDiscoveryProvider:
-    def __init__(self, http: MusicDiscoveryHttp) -> None:
+    def __init__(
+        self,
+        http: MusicDiscoveryHttp,
+        remember_tracks: Callable[[Sequence[CatalogueTrackCard]], None] | None = None,
+    ) -> None:
         # No default client: production must inject the shared cluster-gated transport.
         self.http = http
+        self.remember_tracks = remember_tracks
+
+    def _remember_tracks(
+        self, cards: Sequence[MusicDiscoveryCard], album: str | None = None
+    ) -> None:
+        if self.remember_tracks is None or len({card.entity_id for card in cards}) != len(cards):
+            return
+        contexts: list[CatalogueTrackCard] = []
+        for card in cards:
+            if card.recording_id is None:
+                continue
+            with suppress(ValueError):
+                contexts.append(
+                    CatalogueTrackCard(
+                        CatalogueContextEntity(card.entity_type.value),
+                        card.entity_id,
+                        card.recording_id,
+                        card.title,
+                        card.artist,
+                        card.release_id,
+                        album,
+                        card.release_date,
+                        card.duration_ms,
+                        card.disc_number,
+                        card.track_number,
+                        card.title
+                        if card.entity_type == MusicDiscoveryEntity.RECORDING
+                        else card.recording_title,
+                        card.disambiguation,
+                    )
+                )
+        self.remember_tracks(contexts)
 
     def search(
         self, query: str, kind: MusicDiscoveryKind, *, limit: int, offset: int
@@ -153,12 +192,14 @@ class MusicBrainzDiscoveryProvider:
                         disambiguation=_text(row.get("disambiguation")),
                     )
                 else:
+                    group = row.get("release-group") or {}
                     card = MusicDiscoveryCard(
                         MusicDiscoveryEntity.RELEASE,
                         identity,
                         _title(row.get("title")),
                         artist=_credit(row.get("artist-credit")),
                         release_id=identity,
+                        release_group_id=UUID(group["id"]) if group.get("id") else None,
                         release_date=_partial_date(row.get("date")),
                         country=_text(row.get("country")),
                         disambiguation=_text(row.get("disambiguation")),
@@ -290,7 +331,7 @@ class MusicBrainzDiscoveryProvider:
                         release_date=_partial_date(row.get("first-release-date")),
                     )
                 )
-            return MusicDiscoveryPage(
+            page = MusicDiscoveryPage(
                 _deduplicate(items),
                 limit,
                 offset,
@@ -298,6 +339,8 @@ class MusicBrainzDiscoveryProvider:
                 len(rows),
                 max_offset=MAX_BROWSE_OFFSET,
             )
+            self._remember_tracks(items)
+            return page
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise MetadataProviderError("metadata_response_invalid", retryable=False) from error
 
@@ -359,7 +402,7 @@ class MusicBrainzDiscoveryProvider:
                     )
             ordered.sort(key=lambda item: (item[0], item[1]))
             page = [item[2] for item in ordered[offset : offset + limit]]
-            return MusicDiscoveryPage(
+            result = MusicDiscoveryPage(
                 _deduplicate(page),
                 limit,
                 offset,
@@ -370,5 +413,8 @@ class MusicBrainzDiscoveryProvider:
                 edition_title=_text(document.get("title")),
                 edition_artist=_credit(document.get("artist-credit")),
             )
+            assert result.edition_items is not None
+            self._remember_tracks(result.edition_items, result.edition_title)
+            return result
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise MetadataProviderError("metadata_response_invalid", retryable=False) from error

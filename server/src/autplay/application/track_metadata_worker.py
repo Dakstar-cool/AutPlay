@@ -10,6 +10,11 @@ from uuid import UUID
 
 from sqlalchemy import exists, select
 
+from autplay.adapters.postgresql.catalog_images import (
+    edition_artwork_key,
+    group_artwork_key,
+    stored_image,
+)
 from autplay.adapters.postgresql.models import InternetAcquisitionRow
 from autplay.adapters.postgresql.models.catalog import RecordingRow
 from autplay.adapters.public_track_metadata import MusicBrainzMetadataProvider
@@ -530,14 +535,22 @@ class TrackMetadataHandler:
         artwork_error: MetadataProviderError | None = None
         if selection or not artwork_exists:
             try:
-                cover = self.provider.cover(str(chosen.fields["mb_release_id"]))
+                release = UUID(str(chosen.fields["mb_release_id"]))
+                with self.service.sessions() as session:
+                    cover = stored_image(session, edition_artwork_key(release))
+                if cover is None:
+                    cover = self.provider.cover(str(release))
                 if (
                     cover is None
                     and not selection
                     and chosen.fields.get("mb_release_group_id")
                     and isinstance(self.provider, MusicBrainzMetadataProvider)
                 ):
-                    cover = self.provider.group_cover(str(chosen.fields["mb_release_group_id"]))
+                    group_id = UUID(str(chosen.fields["mb_release_group_id"]))
+                    with self.service.sessions() as session:
+                        cover = stored_image(session, group_artwork_key(group_id))
+                    if cover is None:
+                        cover = self.provider.group_cover(str(group_id))
                     group_artwork = cover is not None
                 if cover is not None:
                     context.raise_if_cancelled()

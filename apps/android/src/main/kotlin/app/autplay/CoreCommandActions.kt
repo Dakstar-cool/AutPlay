@@ -54,7 +54,7 @@ internal data class CoreCommandActions(
     val startArtistTracks: (ArtistPlayback, List<String>) -> Unit,
     val startReleaseEntry: (CoreReleaseDetail, String) -> Unit,
     val startPlaylistEntry: (String) -> Unit,
-    val updateLibraryMembership: (String) -> Unit,
+    val updateLibraryMembership: (String, Boolean) -> Unit,
     val likeTrack: (String) -> Unit,
     val downloadTrack: (String) -> Unit,
 )
@@ -364,7 +364,7 @@ internal fun buildCoreCommandActions(
                 playCollection("PLAYLIST", detail.localPlaylistId, rows, entryId)
             }
         },
-        updateLibraryMembership = membership@{ trackRefId ->
+        updateLibraryMembership = membership@{ trackRefId, restoreRemoved ->
             val fromDetail = selectedDetail() == DetailTarget(DetailKind.Track, trackRefId)
             val actionKey = "library:$trackRefId"
             if (!actionGate.begin(actionKey)) return@membership
@@ -375,6 +375,9 @@ internal fun buildCoreCommandActions(
                         val entry = coreProductRepository.libraryEntryForTrack(trackRefId, owner?.serverProfileId?.value)
                         val now = System.currentTimeMillis()
                         when {
+                            restoreRemoved -> if (entry?.removedAtMs != null) sliceRepository.restoreLibrary(
+                                owner, LocalId(entry.localLibraryEntryId), LocalId.random(), now,
+                            ) else Unit
                             entry != null && entry.removedAtMs == null -> sliceRepository.removeLibrary(
                                 owner, LocalId(entry.localLibraryEntryId), LocalId.random(), now,
                             )

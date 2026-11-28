@@ -1,6 +1,7 @@
 """Real PostgreSQL owner receipts, search replay and delayed lookup boundaries."""
 
 import hashlib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 from autplay.adapters.internet_music import InternetMusicProvider
+from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
 from autplay.adapters.postgresql.models import (
     AudioVariantRow,
@@ -25,6 +27,7 @@ from autplay.adapters.postgresql.models import (
     UserTrackRefRow,
 )
 from autplay.adapters.postgresql.models.catalogue_context import (
+    CatalogBrowsePageRow,
     InternetCatalogueContextRow,
     InternetSearchContextRow,
 )
@@ -32,11 +35,14 @@ from autplay.adapters.postgresql.models.internet_music import (
     InternetAcquisitionRow,
     InternetSearchRow,
 )
+from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
 from autplay.application.catalogue_context import CatalogueContextService
 from autplay.application.internet_music import InternetMusicService
+from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
+from autplay.ports.track_metadata import MetadataProviderError
 
 from .conftest import DatabaseHarness
 from .test_account_deletion import PairingHarness
@@ -566,6 +572,71 @@ def test_receipt_uses_principal_bound_server_hydration_and_current_authority(
         )
 
 
+def test_browsed_edition_track_reuses_exact_tags_for_private_selection(
+    admission: AdmissionHarness,
+) -> None:
+    actor, other = admission.actor(), admission.actor()
+    release, track, recording = uuid4(), uuid4(), uuid4()
+    cache = CatalogPageCache(admission.sessions)
+    http = Mock()
+    http.json.return_value = {
+        "id": str(release),
+        "title": "Edition",
+        "date": "2001",
+        "media": [
+            {
+                "position": 1,
+                "tracks": [
+                    {
+                        "id": str(track),
+                        "title": "Album title",
+                        "position": 2,
+                        "length": 180000,
+                        "recording": {
+                            "id": str(recording),
+                            "title": "Recording title",
+                            "artist-credit": [{"name": "Performer"}],
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    discovery = MusicDiscoveryService(
+        lambda _: nullcontext(MusicBrainzDiscoveryProvider(http, cache.remember_tracks)), cache
+    )
+    browsed = discovery.release_tracks(actor, release)
+    with admission.sessions() as session:
+        assert session.scalar(select(func.count()).select_from(InternetCatalogueContextRow)) == 0
+        assert session.scalar(select(func.count()).select_from(UserTrackRefRow)) == 0
+        assert session.scalar(select(func.count()).select_from(AudioVariantRow)) == 0
+
+    factory = Mock(return_value=nullcontext(http))
+    service = CatalogueContextService(admission.sessions, factory, cache)
+    kind = CatalogueContextEntity.RELEASE_TRACK
+    selected = service.create(actor, kind, track, release)
+    assert selected["acquisition_allowed"] is False
+    tags = selected["lookup_metadata"]
+    assert isinstance(tags, dict) and tags["recording_mbid"] == str(recording)
+    assert tags["album"] == "Edition" and tags["disc_number"] == 1 and tags["track_number"] == 2
+    assert tags["title"] == "Album title" and tags["recording_title"] == "Recording title"
+    factory.assert_not_called()
+    with pytest.raises(MusicError, match="music_catalogue_context_not_found"):
+        service.track_reference(other, UUID(str(selected["catalogue_context_id"])))
+    with admission.sessions.begin() as session:
+        for row in session.scalars(select(CatalogBrowsePageRow)):
+            row.observed_at = datetime.now(UTC) - timedelta(days=2)
+    http.json.side_effect = MetadataProviderError("metadata_provider_busy")
+    tasks: list[Callable[[], None]] = []
+    assert discovery.release_tracks(other, release, schedule=tasks.append) == browsed
+    assert len(tasks) == 1
+    http.json.assert_called_once()
+    assert service.create(other, kind, track, release)["lookup_metadata"] == tags
+    factory.assert_called_once_with(other)
+    with pytest.raises(MusicError, match="music_catalogue_busy"):
+        service.create(other, kind, track, uuid4())
+
+
 class EmptyProvider(InternetMusicProvider):
     def __init__(self, barrier: Barrier | None = None) -> None:
         self.calls = 0
@@ -885,7 +956,7 @@ def test_migration_preserves_old_snapshot_and_refuses_receipt_loss(
             (search_id, owner, b"r" * 32),
         )
         head_before = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert head_before == ("0081_artist_onboarding",)
+        assert head_before == ("0082_wave_invitation_push",)
         purge_before = conn.execute(
             "SELECT pg_get_functiondef('account.purge_account(uuid,uuid)'::regprocedure)"
         ).fetchone()

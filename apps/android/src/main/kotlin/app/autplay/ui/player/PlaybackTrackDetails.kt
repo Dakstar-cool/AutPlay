@@ -1,0 +1,206 @@
+package app.autplay.ui.player
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.MarqueeSpacing
+import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
+import app.autplay.R
+import app.autplay.application.artist.ArtistSummary
+import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.playback.presentation.canSeek
+import app.autplay.ui.ArtistAvatar
+import app.autplay.ui.AutPlayTokens
+import app.autplay.ui.formatDuration
+import app.autplay.ui.rememberLibraryPortrait
+import app.autplay.ui.rememberSystemAnimationsEnabled
+
+@Composable
+internal fun PlaybackTrackMetadata(
+    title: String,
+    artist: String?,
+    artists: List<ArtistSummary>,
+    testTagPrefix: String,
+    onOpenArtists: (() -> Unit)?,
+    onOpenTitle: (() -> Unit)? = null,
+    titleTestTag: String = "$testTagPrefix-track-title",
+) {
+    val name = artist?.takeIf { it.isNotBlank() } ?: if (artists.isNotEmpty()) {
+        artists.joinToString(", ") { it.name }
+    } else stringResource(R.string.player_unknown_artist)
+    val openArtistLabel = stringResource(R.string.detail_open_artist)
+    val avatarAction = if (onOpenArtists == null) Modifier else Modifier
+        .clickable(role = Role.Button, onClickLabel = openArtistLabel, onClick = onOpenArtists)
+        .semantics { contentDescription = name }
+    val nameAction = if (onOpenArtists == null) Modifier else Modifier
+        .clickable(onClickLabel = openArtistLabel, onClick = onOpenArtists)
+    val titleAction = if (onOpenTitle == null) Modifier else Modifier.clickable(onClick = onOpenTitle)
+    val first = artists.firstOrNull()
+    val second = artists.getOrNull(1)
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(if (second == null) 48.dp else 72.dp).height(48.dp)
+            .testTag("$testTagPrefix-artist-avatar").then(avatarAction)) {
+            if (second != null) {
+                ArtistCreditAvatar(second, Modifier.align(Alignment.CenterEnd)
+                    .testTag("$testTagPrefix-secondary-avatar").clearAndSetSemantics {})
+            }
+            val topAvatar = Modifier.align(Alignment.CenterStart).zIndex(1f)
+                .then(if (second == null) Modifier else Modifier.border(2.dp, MaterialTheme.colorScheme.surface, CircleShape))
+                .testTag("$testTagPrefix-primary-avatar").clearAndSetSemantics {}
+            if (first == null) ArtistAvatar(name, null, topAvatar)
+            else ArtistCreditAvatar(first, topAvatar)
+        }
+        Column(Modifier.weight(1f)) {
+            MarqueeTrackTitle(title, Modifier.testTag(titleTestTag).then(titleAction))
+            Text(
+                name,
+                Modifier.testTag("$testTagPrefix-open-artist").then(nameAction),
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (onOpenArtists == null) AutPlayTokens.colors.mutedText else MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ArtistCreditAvatar(artist: ArtistSummary, modifier: Modifier = Modifier) {
+    val portrait = rememberLibraryPortrait(artist.name, artist.portraitTrackIds, artist.portraitArtistIds)
+    ArtistAvatar(artist.name, portrait, modifier)
+}
+
+@Composable
+internal fun MarqueeTrackTitle(
+    title: String,
+    modifier: Modifier = Modifier,
+    animations: Boolean = rememberSystemAnimationsEnabled(),
+) {
+    val velocity = if (LocalLayoutDirection.current == LayoutDirection.Rtl) (-32).dp else 32.dp
+    key(title) {
+        Text(
+            title,
+            modifier = if (animations) modifier.basicMarquee(
+                iterations = Int.MAX_VALUE,
+                repeatDelayMillis = 500,
+                spacing = MarqueeSpacing(24.dp),
+                velocity = velocity,
+            ) else modifier,
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            softWrap = false,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+internal fun PlaybackTimeline(
+    state: PlaybackPresentationState,
+    onSeekBegin: (Long) -> Unit = {},
+    onSeekUpdate: (Long) -> Unit = {},
+    onSeekCommit: (Long) -> Unit,
+) {
+    val duration = state.durationMs?.takeIf { it > 0 && !state.isLive }
+    if (duration == null) {
+        Text(
+            stringResource(if (state.isLive) R.string.player_timeline_live else R.string.player_timeline_unknown),
+            color = AutPlayTokens.colors.mutedText,
+        )
+        return
+    }
+    val canSeek = state.canSeek
+    var preview by remember(state.mediaId, duration, canSeek) { mutableStateOf<Long?>(null) }
+    val displayed = (preview ?: state.seekPreviewPositionMs ?: state.positionMs).coerceIn(0, duration)
+    val accessibilityState = stringResource(
+        R.string.player_progress_description,
+        formatDuration(displayed),
+        formatDuration(duration),
+    )
+    val accessibilityLabel = stringResource(R.string.player_seek_description)
+    val colors = MaterialTheme.colorScheme
+    val played = if (canSeek) colors.primary else colors.onSurface.copy(alpha = .38f)
+    val remaining = colors.outline.copy(alpha = .55f)
+    Column(Modifier.fillMaxWidth()) {
+        Slider(
+            value = displayed.toFloat(),
+            onValueChange = { value ->
+                if (canSeek) {
+                    val target = value.toLong().coerceIn(0, duration)
+                    val wasDragging = preview != null
+                    preview = target
+                    if (wasDragging) onSeekUpdate(target) else onSeekBegin(target)
+                }
+            },
+            onValueChangeFinished = {
+                if (canSeek) preview?.let(onSeekCommit)
+                preview = null
+            },
+            valueRange = 0f..duration.toFloat(),
+            enabled = canSeek,
+            thumb = { Box(Modifier.size(12.dp).background(played, CircleShape).testTag("player-seek-thumb")) },
+            track = { slider ->
+                Canvas(Modifier.fillMaxWidth().height(4.dp).testTag("player-seek-track")) {
+                    val rtl = layoutDirection == LayoutDirection.Rtl
+                    val start = if (rtl) size.width else 0f
+                    val end = size.width - start
+                    val current = start + (end - start) * (slider.value / duration).coerceIn(0f, 1f)
+                    val origin = Offset(start, center.y)
+                    val stroke = 2.dp.toPx()
+                    drawLine(remaining, origin, Offset(end, center.y), stroke, StrokeCap.Round)
+                    if (current != start) drawLine(played, origin, Offset(current, center.y), stroke, StrokeCap.Round)
+                }
+            },
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = accessibilityLabel
+                stateDescription = accessibilityState
+            },
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(formatDuration(displayed), style = MaterialTheme.typography.labelMedium, color = colors.onSurface)
+            Text(formatDuration(duration), style = MaterialTheme.typography.labelMedium, color = AutPlayTokens.colors.mutedText)
+        }
+    }
+}

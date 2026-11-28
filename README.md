@@ -5,7 +5,7 @@
 
 Добавьте свои аудиофайлы и слушайте их офлайн. Включите **«Мою волну»**, чтобы заново открыть музыку из коллекции. С личным сервером **Sona** можно переносить плейлисты, искать издания альбомов и слушать вместе на Android.
 
-**[Скачать для Android][apk]** · **[Скачать для Mac][dmg]** · [Установка][guide] · [Что нового в 1.0.17][notes]
+**[Скачать для Android][apk]** · **[Скачать для Mac][dmg]** · [Установка][guide] · [Что нового в 1.0.20][notes]
 
 ## Интерфейс
 
@@ -81,10 +81,10 @@
 
 [Настройка окружения](docs/operations/FULL_PROJECT_SETUP.md) · [Архитектура](docs/design/AutPlay%20System%20Architecture%20v1.md) · [Развёртывание Sona](docs/operations/DEPLOYMENT.md) · [Резервные копии](docs/operations/BACKUP_RESTORE.md) · [CI и выпуск](docs/operations/CI_RELEASE.md) · [Сообщить об ошибке](https://github.com/Dakstar-cool/AutPlay/issues)
 
-[apk]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.17/autplay-1.0.17-production.apk
-[dmg]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.17/autplay-1.0.17-macos-arm64.dmg
+[apk]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.20/autplay-1.0.20-production.apk
+[dmg]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.20/autplay-1.0.20-macos-arm64.dmg
 [guide]: docs/operations/GET_STARTED_1.0.17.md
-[notes]: docs/release/RELEASE_NOTES_1.0.17.md
+[notes]: docs/release/RELEASE_NOTES_1.0.20.md
 [import]: docs/operations/EXTERNAL_MUSIC_IMPORT.md
 [accounts]: docs/operations/GET_STARTED_1.0.17.md#account
 [rooms]: docs/development/WAVE_ROOMS.md

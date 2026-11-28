@@ -67,6 +67,7 @@ import app.autplay.R
 import app.autplay.application.artist.TrackTitleQuery
 import app.autplay.application.search.LibrarySearchKind
 import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.ui.core.LibraryFilter
 import app.autplay.ui.core.LibrarySection
 import app.autplay.ui.core.LibrarySort
@@ -234,6 +235,7 @@ public data class LibraryScreenUiState(
     public val albums: List<CoreCollectionUiItem> = emptyList(),
     public val artists: List<CoreArtistUiItem> = emptyList(),
     public val artistBrowseState: ArtistBrowseUiState = ArtistBrowseUiState.Unavailable,
+    public val likedArtists: List<CoreArtistUiItem> = emptyList(),
     public val playlists: List<CoreCollectionUiItem> = emptyList(),
     public val reviewCount: Int = 0,
     public val importingLocalTrack: Boolean = false,
@@ -277,6 +279,7 @@ public fun HomeProductScreen(
     onContinueListening: () -> Unit = {
         (state.continueListening?.trackId ?: state.recentlyPlayed.firstOrNull()?.id)?.let(onPlayTrack)
     },
+    heroArtists: List<ArtistSummary> = emptyList(),
 ) {
     val heroState = buildHomePlaybackHeroUiState(
         homeState = state,
@@ -331,6 +334,7 @@ public fun HomeProductScreen(
                         swipeTargets = swipeTargets,
                         onPrevious = onPreviousTrack,
                         onNext = onNextTrack,
+                        artists = heroArtists,
                     )
                 } else {
                     HomeWaveStartHero(
@@ -676,17 +680,23 @@ public fun LibraryProductScreen(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     val search = query.trim()
-    val displayState = state.copy(section = state.section.browseSection(), filter = state.filter.browseFilter())
+    var likedArtistsOnly by rememberSaveable { mutableStateOf(false) }
+    fun visibleArtists(source: LibraryScreenUiState): LibraryScreenUiState =
+        if (likedArtistsOnly && source.section == LibrarySection.Artists) {
+            source.copy(artists = source.likedArtists, artistBrowseState = ArtistBrowseUiState.Ready)
+        } else source
+    val displayState = visibleArtists(state.copy(section = state.section.browseSection(), filter = state.filter.browseFilter()))
     var addTrackToPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
     val listContextKey = "library:${displayState.section}:${displayState.sort}:${displayState.filter}"
+    val activeListContext = if (displayState.section == LibrarySection.Artists && likedArtistsOnly) "$listContextKey:liked" else listContextKey
     val listKeys = libraryListKeys(displayState)
-    val gridState = remember(listContextKey) { LazyGridState() }
-    RestoreContentAnchor(listContextKey, listAnchor, listKeys, onListAnchorChange, gridState::scrollToItem) {
+    val gridState = remember(activeListContext) { LazyGridState() }
+    RestoreContentAnchor(activeListContext, listAnchor, listKeys, onListAnchorChange, gridState::scrollToItem) {
         val first = gridState.firstVisibleItemIndex
         gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
             item.index >= first && LIBRARY_CONTENT_PREFIXES.any { (item.key as? String)?.startsWith(it) == true }
         }?.let { item ->
-            ListAnchor(listContextKey, item.key as String, if (item.index == first) gridState.firstVisibleItemScrollOffset else 0)
+            ListAnchor(activeListContext, item.key as String, if (item.index == first) gridState.firstVisibleItemScrollOffset else 0)
         }
     }
     Column(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding() + 4.dp)) {
@@ -699,7 +709,12 @@ public fun LibraryProductScreen(
                 androidx.compose.material3.TextButton(onClick = { query = "" }) { Text(stringResource(R.string.personal_search_clear)) }
             } },
         )
-        LibraryBrowseControls(displayState, onSectionChange, onFilterChange, onSortChange, onOpenDownloads, onAddLocal)
+        LibraryBrowseControls(displayState, onSectionChange, onFilterChange, onSortChange, onOpenDownloads, onAddLocal,
+            likedArtistsOnly, onArtistFilterChange = { likedArtistsOnly = it })
+        if (displayState.section == LibrarySection.Tracks && displayState.filter == LibraryFilter.Removed) {
+            AutPlayChip(stringResource(R.string.library_removed_tracks), true, { onFilterChange(LibraryFilter.All) },
+                Modifier.padding(horizontal = AutPlayTokens.dimensions.screenPadding))
+        }
         if (search.isNotEmpty()) {
             val matches = searchPersonal?.let { find ->
                 androidx.compose.runtime.key(find, displayState.section, displayState.filter, search) {
@@ -707,7 +722,8 @@ public fun LibraryProductScreen(
                         .collectAsState(initial = null).value
                 }
             }
-            PersonalLibraryMatches(search, matches ?: displayState, contentPadding, onSelect, onOpenCollection)
+            PersonalLibraryMatches(search, matches?.let(::visibleArtists) ?: displayState, contentPadding,
+                onSelect, onOpenCollection, onRemoveOrRestore)
             return@Column
         }
         if (displayState.section == LibrarySection.Playlists) ImportPlaylistAction()
@@ -755,13 +771,15 @@ public fun LibraryProductScreen(
                                 stringResource(when (displayState.filter) {
                                     LibraryFilter.Loved -> R.string.library_favorites_empty
                                     LibraryFilter.OnDevice -> R.string.library_on_device_empty
+                                    LibraryFilter.Removed -> R.string.library_removed_empty
                                     else -> R.string.library_empty_body
                                 }),
                             )
                         }
                     }
                     gridItems(state.tracks, key = { "$LIBRARY_TRACK_PREFIX${it.id}" }) { track ->
-                        LibraryTrackCard(
+                        if (displayState.filter == LibraryFilter.Removed) RemovedLibraryTrack(track, onRemoveOrRestore)
+                        else LibraryTrackCard(
                             track, onSelect, onRemoveOrRestore, onLike,
                             onPlayNext, onAddToQueue, onDownload, onRepairAccess,
                             onAddToPlaylist = { addTrackToPlaylistId = it },
@@ -769,7 +787,7 @@ public fun LibraryProductScreen(
                         )
                     }
                 }
-                LibrarySection.Artists -> when (state.artistBrowseState) {
+                LibrarySection.Artists -> when (displayState.artistBrowseState) {
                     ArtistBrowseUiState.Unavailable -> fullWidthItem(key = "library:artists-unavailable") {
                         AutPlayStateSurface(
                             AutPlayStateKind.Empty,
@@ -789,15 +807,15 @@ public fun LibraryProductScreen(
                         )
                     }
                     ArtistBrowseUiState.Ready -> {
-                        if (state.artists.isEmpty()) {
+                        if (displayState.artists.isEmpty()) {
                             fullWidthItem(key = "library:artists-empty") {
                                 AutPlayStateSurface(
                                     AutPlayStateKind.Empty,
-                                    stringResource(R.string.library_artists_empty),
+                                    stringResource(if (likedArtistsOnly) R.string.library_liked_artists_empty else R.string.library_artists_empty),
                                 )
                             }
                         }
-                        gridItems(state.artists, key = { "$LIBRARY_ARTIST_PREFIX${it.id}" }) { artist ->
+                        gridItems(displayState.artists, key = { "$LIBRARY_ARTIST_PREFIX${it.id}" }) { artist ->
                             ArtistCard(artist) { onOpenCollection(LibrarySection.Artists, artist.id) }
                         }
                     }
@@ -833,7 +851,7 @@ public fun LibraryProductScreen(
 
 @Composable
 private fun PersonalLibraryMatches(query: String, state: LibraryScreenUiState, padding: PaddingValues,
-    play: (String) -> Unit, open: (LibrarySection, String) -> Unit) {
+    play: (String) -> Unit, open: (LibrarySection, String) -> Unit, restore: (String) -> Unit) {
     fun matches(value: String?) = value?.contains(query, ignoreCase = true) == true
     val trackQuery = remember(query) { TrackTitleQuery(query) }
     val tracks = state.tracks.filter { state.section == LibrarySection.Tracks && (trackQuery.matches(it.title) || matches(it.artist)) }
@@ -843,7 +861,8 @@ private fun PersonalLibraryMatches(query: String, state: LibraryScreenUiState, p
     LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = padding.calculateBottomPadding())) {
         if (tracks.isNotEmpty()) {
             items(tracks, key = { "track:${it.id}" }) { track ->
-                AutPlayTrackRow(track.title, track.artist, track.id, { play(track.id) })
+                if (state.filter == LibraryFilter.Removed) RemovedLibraryTrack(track, restore)
+                else AutPlayTrackRow(track.title, track.artist, track.id, { play(track.id) })
             }
         }
         if (artists.isNotEmpty()) {
@@ -1001,6 +1020,21 @@ private fun RestoreContentAnchor(
     }
     LaunchedEffect(contextKey, orderedKeys, restored) {
         if (restored) snapshotFlow(visibleAnchor).collect { anchor -> if (anchor != null) report(anchor) }
+    }
+}
+
+@Composable
+private fun RemovedLibraryTrack(track: CoreTrackUiItem, restore: (String) -> Unit) {
+    AutPlayCard(modifier = Modifier.testTag("removed-track-" + track.id)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(track.title)
+                track.artist?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
+            androidx.compose.material3.TextButton(onClick = { restore(track.id) }) {
+                Text(stringResource(R.string.action_restore))
+            }
+        }
     }
 }
 

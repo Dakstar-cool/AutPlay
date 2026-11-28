@@ -727,7 +727,7 @@ class AdaptiveShellTest {
     }
 
     @Test
-    fun artistDetailLinksCanonicalMemberAndOwnerVisibleRelease() {
+    fun artistDetailShowsOwnerVisibleReleaseWithoutTechnicalInfo() {
         var opened: DetailTarget? = null
         val profile = ServerProfileId(PROFILE)
         val artist = ArtistDetail(
@@ -770,16 +770,6 @@ class AdaptiveShellTest {
         }
 
         val list = composeRule.onNodeWithTag("collection-details")
-        composeRule.onNodeWithText("Canonical member").assertDoesNotExist()
-        composeRule.onNodeWithText(context.getString(R.string.detail_artist_info)).performClick()
-        list.performScrollToNode(hasText("Canonical member"))
-        composeRule.onNodeWithText("Canonical member").performClick()
-        composeRule.runOnIdle {
-            assertEquals(DetailTarget(DetailKind.Artist, ARTIST_TWO), opened)
-        }
-        list.performScrollToNode(hasText(context.getString(R.string.detail_artist_credit_unresolved)))
-        composeRule.onNodeWithText(context.getString(R.string.detail_artist_credit_unresolved))
-            .performScrollTo().assertIsDisplayed().assertHasNoClickAction()
         list.performScrollToNode(hasText("Owned release"))
         composeRule.onNodeWithText("Owned release").performClick()
         composeRule.runOnIdle {
@@ -788,6 +778,9 @@ class AdaptiveShellTest {
         list.performScrollToNode(hasText("Unknown relation"))
         composeRule.onNodeWithText("Unknown relation").performScrollTo()
             .assertIsDisplayed().assertHasNoClickAction()
+        composeRule.onNodeWithText("About the artist").assertDoesNotExist()
+        composeRule.onNodeWithText("Об исполнителе").assertDoesNotExist()
+        composeRule.onNodeWithText("Legacy unresolved").assertDoesNotExist()
     }
 
     private companion object {

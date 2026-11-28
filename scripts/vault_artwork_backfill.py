@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from autplay.adapters.media.tools import SubprocessExecutableRunner
 from autplay.adapters.media.track_metadata import FfmpegMetadataReader
+from autplay.adapters.postgresql.catalog_images import retain_public_artwork
 from autplay.adapters.postgresql.models import UserTrackRefRow
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.application.catalog_artwork import attach_images, store_image
@@ -507,6 +508,35 @@ def refresh_catalog_handles(engine):
     print("catalog handles refreshed", visited, flush=True)
 
 
+def index_saved_catalog_artwork(engine):
+    """Publish verified stored images to the catalog in restart-safe batches."""
+    from sqlalchemy import or_, select
+
+    inventory = text("SELECT ref FROM (" + _INVENTORY + ") vault")
+    doc = TrackMetadataRow.document
+    release_cover = doc["artwork_source"]["source"].astext.in_(("MUSICBRAINZ", "PUBLIC_CATALOG"))
+    deezer_portrait = doc["catalog_artist_image_v1"]["provider"].astext == "DEEZER"
+
+    cursor = None
+    visited = 0
+    while True:
+        with Session(engine) as session, session.begin():
+            query = select(TrackMetadataRow).where(
+                or_(TrackMetadataRow.artwork_sha256.is_not(None) & release_cover, deezer_portrait),
+                TrackMetadataRow.user_track_ref_id.in_(inventory),
+            )
+            if cursor is not None:
+                query = query.where(TrackMetadataRow.user_track_ref_id > cursor)
+            batch = session.scalars(query.order_by(TrackMetadataRow.user_track_ref_id).limit(100)).all()
+            if not batch:
+                break
+            for row in batch:
+                retain_public_artwork(session, row)
+            cursor = batch[-1].user_track_ref_id
+            visited += len(batch)
+    print("saved Vault artwork references checked", visited, flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--database-url-file", type=Path, required=True)
@@ -518,12 +548,15 @@ if __name__ == "__main__":
     parser.add_argument("--cached-searches", action="store_true", help="Reevaluate cached catalog results without searching again")
     parser.add_argument("--offline", action="store_true", help="Use only previously downloaded images and catalog results")
     parser.add_argument("--catalog-handles-only", action="store_true", help="Publish available images for existing account catalog references")
+    parser.add_argument("--index-saved-artwork-only", action="store_true", help="Expose verified saved images to catalogue pages without network requests")
     parser.add_argument("--missing-metadata", action="store_true", help="Only index recordings without a metadata row")
     args = parser.parse_args()
     engine = create_engine(args.database_url_file.read_text().strip(), pool_size=4)
-    if not args.catalog_handles_only:
+    if not args.catalog_handles_only and not args.index_saved_artwork_only:
         available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         workers = min(64, max(1, args.workers or available * 6))
         Collector(args.cache, engine, workers, cached_searches=args.cached_searches, offline=args.offline, yandex=args.yandex, publisher=args.publisher, archive=args.archive_candidates).run(missing_metadata=args.missing_metadata)
-    if not args.missing_metadata:
+    if not args.missing_metadata and not args.index_saved_artwork_only:
         refresh_catalog_handles(engine)
+    if args.index_saved_artwork_only or (not args.missing_metadata and not args.catalog_handles_only):
+        index_saved_catalog_artwork(engine)

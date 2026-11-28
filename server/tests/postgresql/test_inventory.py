@@ -162,6 +162,8 @@ S1C_TABLES = frozenset(
         ("social", "presence_settings"),
         ("social", "presence_heartbeat"),
         ("social", "friend_room_invitation"),
+        ("social", "wave_push_subscription"),
+        ("social", "wave_push_delivery"),
         ("social", "operation_receipt"),
         ("social", "rate_window"),
     }
@@ -173,12 +175,21 @@ S1C_INDEXES = frozenset(
         "ix_social_user_block_active",
         "ix_social_presence_fresh",
         "ix_social_room_invitation_target",
+        "wave_push_subscription_user_idx",
+        "wave_push_delivery_ready_idx",
+        "wave_push_delivery_device_idx",
         "uq_social_pending_room_target",
         "ix_social_operation_receipt_expiry",
         "ix_social_rate_window_expiry",
     }
 )
-S1C_TRIGGERS = frozenset({"trg_social_account_retire"})
+S1C_TRIGGERS = frozenset(
+    {
+        "trg_social_account_retire",
+        "trg_social_retire_device_push",
+        "trg_social_retire_account_push",
+    }
+)
 S2_TABLES = frozenset({("social", "profile_statistics_settings")})
 S1D_TABLES = frozenset(
     {

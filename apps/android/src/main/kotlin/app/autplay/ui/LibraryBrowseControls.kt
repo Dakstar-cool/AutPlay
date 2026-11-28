@@ -31,6 +31,8 @@ internal fun LibraryBrowseControls(
     onSortChange: (LibrarySort) -> Unit,
     onDownloads: () -> Unit,
     onAdd: () -> Unit,
+    likedArtistsOnly: Boolean,
+    onArtistFilterChange: (Boolean) -> Unit,
 ) {
     val sections = listOf(LibrarySection.Tracks, LibrarySection.Artists, LibrarySection.Albums, LibrarySection.Playlists)
     LazyRow(
@@ -46,6 +48,7 @@ internal fun LibraryBrowseControls(
     }
     val favorites = state.section == LibrarySection.Tracks && state.filter == LibraryFilter.Loved
     val onDevice = state.section == LibrarySection.Tracks && state.filter == LibraryFilter.OnDevice
+    val removed = state.section == LibrarySection.Tracks && state.filter == LibraryFilter.Removed
     Row(Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding, vertical = 8.dp)
         .horizontalScroll(rememberScrollState()),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -70,6 +73,14 @@ internal fun LibraryBrowseControls(
                     Icon(painterResource(R.drawable.ic_autplay_sort), stringResource(R.string.library_sort_label))
                 }
                 DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(if (removed) R.string.library_show_current_tracks else R.string.library_removed_tracks)) },
+                        modifier = Modifier.testTag("library-removed"),
+                        onClick = {
+                            expanded = false
+                            onFilterChange(if (removed) LibraryFilter.All else LibraryFilter.Removed)
+                        },
+                    )
                     LibrarySort.entries.forEach { sort ->
                         DropdownMenuItem(
                             text = { Text(librarySortLabel(sort)) },
@@ -88,6 +99,15 @@ internal fun LibraryBrowseControls(
             modifier = Modifier.size(48.dp).testTag("library-add")) {
             Icon(painterResource(R.drawable.ic_autplay_add),
                 stringResource(if (state.importingLocalTrack) R.string.library_adding_local else R.string.library_add_local))
+        }
+    }
+    if (state.section == LibrarySection.Artists) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding)
+            .horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            AutPlayChip(stringResource(R.string.library_artists_added), !likedArtistsOnly, { onArtistFilterChange(false) },
+                Modifier.testTag("library-artists-added").semantics { selected = !likedArtistsOnly })
+            AutPlayChip(stringResource(R.string.library_artists_liked), likedArtistsOnly, { onArtistFilterChange(true) },
+                Modifier.testTag("library-artists-liked").semantics { selected = likedArtistsOnly })
         }
     }
 }

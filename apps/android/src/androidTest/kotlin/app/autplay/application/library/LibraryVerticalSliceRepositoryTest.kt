@@ -78,10 +78,19 @@ class LibraryVerticalSliceRepositoryTest {
             AddLocalTrackCommand(null, ids.track, ids.entry, ids.change, "Title", "Artist", 1),
         )
         val repository = LibraryVerticalSliceRepository(database)
+        val browse = CoreProductRepository(database)
         repository.removeLibrary(null, ids.entry, id(14), 2)
         assertEquals(2L, database.libraryDao().entry(ids.entry.value)?.removedAtMs)
+        assertTrue(browse.libraryEntries(null).first().isEmpty())
+        val removed = browse.removedLibraryEntries(null).first().single()
+        assertEquals(ids.track.value, removed.localUserTrackRefId)
+        assertEquals("Title", removed.title)
+        assertTrue(removed.removed)
+        assertTrue(browse.removedLibraryEntries("foreign-profile").first().isEmpty())
         repository.restoreLibrary(null, ids.entry, id(15), 3)
         assertNull(database.libraryDao().entry(ids.entry.value)?.removedAtMs)
+        assertEquals(ids.track.value, browse.libraryEntries(null).first().single().localUserTrackRefId)
+        assertTrue(browse.removedLibraryEntries(null).first().isEmpty())
         assertEquals(3, database.journalDao().outboxCount())
     }
 

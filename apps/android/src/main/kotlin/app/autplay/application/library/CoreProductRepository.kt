@@ -27,9 +27,15 @@ class CoreProductRepository(
     private val database: AutPlayDatabase,
 ) {
     private val metadataAlbums = AlbumGroupRepository(database)
-    fun libraryEntries(profileId: String?, limit: Int = Int.MAX_VALUE): Flow<List<CoreLibraryEntrySummary>> {
+    fun libraryEntries(profileId: String?, limit: Int = Int.MAX_VALUE): Flow<List<CoreLibraryEntrySummary>> =
+        browseEntries(profileId, limit, removed = false)
+
+    fun removedLibraryEntries(profileId: String?): Flow<List<CoreLibraryEntrySummary>> =
+        browseEntries(profileId, Int.MAX_VALUE, removed = true)
+
+    private fun browseEntries(profileId: String?, limit: Int, removed: Boolean): Flow<List<CoreLibraryEntrySummary>> {
         require(limit > 0)
-        return database.libraryDao().browseLibrary(effectiveProfile(profileId), if (limit == Int.MAX_VALUE) -1 else limit)
+        return database.libraryDao().browseLibrary(effectiveProfile(profileId), if (limit == Int.MAX_VALUE) -1 else limit, removed)
             .mapLatest { rows -> withContext(Dispatchers.Default) { rows.map { row ->
                 val names = trackNames(row.nameInput, row.artistName, row.title, row.hasTitle, row.hasArtist, row.cleanSourceTitle, row.cleanSourceArtist)
                 row.copy(title = names.title, artistName = names.artist)

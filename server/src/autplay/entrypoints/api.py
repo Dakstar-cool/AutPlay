@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import logging
 import sys
 from collections.abc import AsyncIterator, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import uvicorn
@@ -42,6 +45,7 @@ from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.playlist_shares import PlaylistShares
 from autplay.application.profile_pairing import ProfilePairingService
 from autplay.application.public_access import PublicAccessService
+from autplay.application.social import SocialService
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.track_metadata import TrackMetadataService
 from autplay.application.training_consent import TrainingConsentService
@@ -276,6 +280,10 @@ def create_app(
         except ResourceAdmissionError as error:
             catalog_unavailable = ReadinessResult(False, "music_catalog", error.code)
         if catalog is not None:
+            from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
+
+            catalog_sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+            page_cache = CatalogPageCache(catalog_sessions)
 
             def catalogue_http_factory(principal: Principal) -> nullcontext[MusicDiscoveryHttp]:
                 assert catalog is not None
@@ -284,23 +292,34 @@ def create_app(
             @contextmanager
             def provider_factory(principal: Principal) -> Iterator[MusicBrainzDiscoveryProvider]:
                 with catalogue_http_factory(principal) as http:
-                    yield MusicBrainzDiscoveryProvider(http)
-
-            from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
+                    yield MusicBrainzDiscoveryProvider(http, page_cache.remember_tracks)
 
             music_discovery = music_discovery or MusicDiscoveryService(
                 provider_factory,
-                CatalogPageCache(sessionmaker(engine, class_=Session, expire_on_commit=False)),
+                page_cache,
                 read_public=catalog.work.get,
                 discogs_search=bool(resolved_settings.discogs_token.get_secret_value()),
             )
             catalogue_context = catalogue_context or CatalogueContextService(
-                sessionmaker(engine, class_=Session, expire_on_commit=False), catalogue_http_factory
+                catalog_sessions, catalogue_http_factory, page_cache
             )
+
+    async def serve_wave_push(stopped: asyncio.Event) -> None:
+        while not stopped.is_set():
+            try:
+                dispatched = await asyncio.to_thread(social.dispatch_wave_push, datetime.now(UTC))
+            except Exception:
+                logging.getLogger(__name__).warning("Wave push dispatch failed")
+                dispatched = False
+            if not dispatched:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(stopped.wait(), timeout=2)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         deletion_evidence.reset()
+        stop_wave_push = asyncio.Event()
+        wave_push_task = None
         try:
             deletion_evidence.restore_guard()
             binding_database.start()
@@ -310,8 +329,13 @@ def create_app(
                 resource_runtime.start()
             elif resource_io is not None:
                 resource_io.start()
+            if isinstance(social, SocialService) and social.wave_push is not None:
+                wave_push_task = asyncio.create_task(serve_wave_push(stop_wave_push))
             yield
         finally:
+            stop_wave_push.set()
+            if wave_push_task is not None:
+                await wave_push_task
             if isinstance(pairing, ProfilePairingService):
                 # Invalidate prepared reads before waiting on any shutdown owner.
                 pairing.configure_media_source_policy(enabled=False)

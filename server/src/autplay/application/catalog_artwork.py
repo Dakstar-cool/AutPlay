@@ -9,22 +9,14 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from sqlalchemy import text
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 
-from autplay.adapters.postgresql.models.track_metadata import MetadataArtworkRow, TrackMetadataRow
+from autplay.adapters.postgresql.catalog_images import store_image as store_image
+from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.domain.catalog_artwork import ArtMatch, album_label, label
 from autplay.domain.original_artwork import ORIGINAL_BASES, original_artwork_source
 from autplay.domain.track_names import track_names
-
-
-def store_image(session: Session, data: bytes) -> str:
-    sha = hashlib.sha256(data).hexdigest()
-    session.execute(
-        insert(MetadataArtworkRow).values(sha256=sha, content=data).on_conflict_do_nothing()
-    )
-    return sha
 
 
 def attach_images(

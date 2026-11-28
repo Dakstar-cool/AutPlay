@@ -80,6 +80,7 @@ public fun AutPlayAdaptiveShell(
     nowPlayingBar: @Composable () -> Unit = {},
     detailPane: @Composable (UiWidthClass) -> Unit = {},
     snackbarHost: @Composable () -> Unit = {},
+    activeArtistDownloadCount: Int = 0,
     content: @Composable (
         destination: UiDestination,
         contentPadding: PaddingValues,
@@ -112,6 +113,8 @@ public fun AutPlayAdaptiveShell(
                     onNavigateBack = onNavigateBack,
                     onListenTogether = { onDestinationSelected(UiDestination.WaveRooms) },
                     onSettingsClick = onSettingsClick,
+                    activeArtistDownloadCount = activeArtistDownloadCount,
+                    onDownloadsClick = { onDestinationSelected(UiDestination.Downloads) },
                 )
             }
         },
@@ -323,6 +326,8 @@ private fun AutPlayTopBar(
     onNavigateBack: () -> Unit,
     onListenTogether: () -> Unit,
     onSettingsClick: () -> Unit,
+    activeArtistDownloadCount: Int,
+    onDownloadsClick: () -> Unit,
 ) {
     CenterAlignedTopAppBar(
         title = {
@@ -337,16 +342,26 @@ private fun AutPlayTopBar(
         },
         navigationIcon = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                AutPlayIconButton(
-                    UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
-                    modifier = Modifier.testTag("home-listen-together"),
-                )
+                if (destination != UiDestination.WaveRooms) {
+                    AutPlayIconButton(
+                        UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
+                        modifier = Modifier.testTag("home-listen-together"),
+                    )
+                }
                 if (canNavigateBack && destination != UiDestination.Home) {
                     AutPlayIconButton(AutPlayIcon.Back, R.string.action_back, onNavigateBack)
                 }
             }
         },
         actions = {
+            if (activeArtistDownloadCount > 0 && destination != UiDestination.Downloads) {
+                androidx.compose.material3.BadgedBox(badge = {
+                    androidx.compose.material3.Badge { Text(activeArtistDownloadCount.coerceAtMost(99).toString()) }
+                }) {
+                    AutPlayIconButton(AutPlayIcon.Download, R.string.download_artist_active, onDownloadsClick,
+                        modifier = Modifier.testTag("active-artist-downloads"))
+                }
+            }
             AutPlayIconButton(UiDestination.Settings.icon, R.string.action_open_profile_settings, onSettingsClick)
         },
         colors = TopAppBarDefaults.topAppBarColors(

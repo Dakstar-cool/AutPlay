@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="wave_hide_account_codes">Скрыть коды участников</string>
+    <string name="wave_show_account_codes">Указать коды участников</string>
+    <string name="wave_pending_invites">Приглашения послушать вместе</string>
+    <string name="wave_invite_friends">Пригласить друзей</string>
+    <string name="wave_invite_no_friends">Добавьте друзей в профиле, чтобы пригласить их в комнату.</string>
+    <string name="wave_invite_friend">Пригласить: %1$s</string>
+    <string name="wave_friend_fallback">Друг</string>
+    <string name="wave_disconnect_this_device">Отключить это устройство</string>
+    <string name="wave_disconnect_this_device_body">Общая очередь перестанет управлять воспроизведением на этом устройстве.</string>
+    <string name="wave_invite_notification_channel">Приглашения в комнаты</string>
+    <string name="wave_invite_notification_body">Откройте AutPlay, чтобы посмотреть приглашения.</string>
+    <string name="wave_invite_enable_notifications">Включить уведомления о приглашениях</string>
+    <string name="wave_push_enable">Получать приглашения в фоне</string>
+    <string name="wave_push_distributor">Установите и настройте ntfy для вашего сервера.</string>
+    <string name="wave_push_enabled">Фоновые приглашения включены</string>
+    <string name="wave_push_pending">Подключаем доставку приглашений…</string>
+    <string name="wave_push_open_distributor">Открыть ntfy для запуска доставки</string>
+    <string name="wave_push_failed">Проверьте подключение ntfy к вашему серверу и попробуйте ещё раз.</string>
+    <string name="wave_push_disable">Выключить фоновые приглашения</string>
+    <string name="android_update_title">Доступно обновление AutPlay</string>
+    <string name="android_update_message">Вышла версия %1$s. Установить обновление?</string>
+    <string name="android_update_download">Обновиться</string>
+    <string name="android_update_stay">Остаться на текущей версии</string>
+    <string name="android_update_in_progress">Скачиваем и проверяем обновление…</string>
+    <string name="android_update_failed">Не удалось скачать или проверить обновление. Попробуйте ещё раз.</string>
+    <string name="android_update_permission">Разрешите AutPlay устанавливать обновления в настройках Android.</string>
+    <string name="library_artists_added">Добавленные</string>
+    <string name="library_artists_liked">Понравившиеся</string>
+    <string name="library_liked_artists_empty">Пока нет понравившихся исполнителей.</string>
+    <string name="library_removed_tracks">Удалённые треки</string>
+    <string name="library_show_current_tracks">Показать треки медиатеки</string>
+    <string name="library_removed_empty">Удалённых треков нет.</string>
+    <string name="download_artist_active">Активные загрузки исполнителей</string>
+    <string name="wave_invite_sent">Приглашение отправлено. Ожидаем ответа.</string>
+</resources>

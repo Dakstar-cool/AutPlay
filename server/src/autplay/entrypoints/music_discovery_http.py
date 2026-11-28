@@ -78,27 +78,50 @@ def create_music_discovery_router(
     ) -> dict[str, object]:
         return download_service().command(principal(request), operation, action)
 
-    @router.get("/releases/{release_id}/cover")
-    def cover(request: Request, release_id: UUID) -> Response:
-        data = available().release_cover(principal(request), release_id)
+    def image_response(data: bytes | None) -> Response:
+        if data is None:
+            return Response(status_code=202, headers={"Retry-After": "2"})
         return Response(
             data, media_type="image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+        )
+
+    @router.get("/releases/{release_id}/cover")
+    def cover(
+        request: Request,
+        release_id: UUID,
+        background_tasks: BackgroundTasks,
+        deferred: bool = False,
+    ) -> Response:
+        service, owner = available(), principal(request)
+        return image_response(
+            service.deferred_artwork(owner, "release", release_id, background_tasks.add_task)
+            if deferred
+            else service.release_cover(owner, release_id)
         )
 
     @router.get("/discogs/releases/{release_id}/cover")
     def discogs_cover(
-        request: Request, release_id: Annotated[int, Path(ge=1, lt=10**16)]
+        request: Request,
+        release_id: Annotated[int, Path(ge=1, lt=10**16)],
+        background_tasks: BackgroundTasks,
+        deferred: bool = False,
     ) -> Response:
-        data = available().discogs_release_cover(principal(request), release_id)
-        return Response(
-            data, media_type="image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+        service, owner = available(), principal(request)
+        return image_response(
+            service.deferred_artwork(owner, "discogs", release_id, background_tasks.add_task)
+            if deferred
+            else service.discogs_release_cover(owner, release_id)
         )
 
     @router.get("/artists/{artist_id}/portrait")
-    def artist_portrait(request: Request, artist_id: UUID) -> Response:
-        data = available().artist_portrait(principal(request), artist_id)
-        return Response(
-            data, media_type="image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+    def artist_portrait(
+        request: Request, artist_id: UUID, background_tasks: BackgroundTasks, deferred: bool = False
+    ) -> Response:
+        service, owner = available(), principal(request)
+        return image_response(
+            service.deferred_artwork(owner, "artist", artist_id, background_tasks.add_task)
+            if deferred
+            else service.artist_portrait(owner, artist_id)
         )
 
     @router.get("/artist-identity")
@@ -122,10 +145,18 @@ def create_music_discovery_router(
         request: Request,
         q: Annotated[str, Query(min_length=1, max_length=200)],
         kind: MusicDiscoveryKind,
+        background_tasks: BackgroundTasks,
         limit: Annotated[int, Query(ge=1, le=50)] = 25,
         offset: Annotated[int, Query(ge=0, le=1000)] = 0,
     ) -> dict[str, object]:
-        return available().search(principal(request), q, kind, limit=limit, offset=offset)
+        return available().search(
+            principal(request),
+            q,
+            kind,
+            limit=limit,
+            offset=offset,
+            schedule=background_tasks.add_task,
+        )
 
     @router.get("/artists/{artist_id}/overview")
     def artist_overview(
@@ -142,31 +173,48 @@ def create_music_discovery_router(
     def artist_releases(
         artist_id: UUID,
         request: Request,
+        background_tasks: BackgroundTasks,
         limit: Annotated[int, Query(ge=1, le=50)] = 25,
         offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     ) -> dict[str, object]:
         return available().artist_releases(
-            principal(request), artist_id, limit=limit, offset=offset
+            principal(request),
+            artist_id,
+            limit=limit,
+            offset=offset,
+            schedule=background_tasks.add_task,
         )
 
     @router.get("/artists/{artist_id}/tracks")
     def artist_tracks(
         artist_id: UUID,
         request: Request,
+        background_tasks: BackgroundTasks,
         limit: Annotated[int, Query(ge=1, le=50)] = 25,
         offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     ) -> dict[str, object]:
-        return available().artist_tracks(principal(request), artist_id, limit=limit, offset=offset)
+        return available().artist_tracks(
+            principal(request),
+            artist_id,
+            limit=limit,
+            offset=offset,
+            schedule=background_tasks.add_task,
+        )
 
     @router.get("/releases/{release_id}/tracks")
     def release_tracks(
         release_id: UUID,
         request: Request,
+        background_tasks: BackgroundTasks,
         limit: Annotated[int, Query(ge=1, le=50)] = 25,
         offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     ) -> dict[str, object]:
         return available().release_tracks(
-            principal(request), release_id, limit=limit, offset=offset
+            principal(request),
+            release_id,
+            limit=limit,
+            offset=offset,
+            schedule=background_tasks.add_task,
         )
 
     @router.get("/album-tracklist")

@@ -6,6 +6,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
+from sqlalchemy import create_engine, delete, func, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
 from autplay.adapters.postgresql.models import (
     DeviceRow,
     FriendRequestRow,
@@ -23,9 +27,6 @@ from autplay.application.social import SocialError, SocialService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.profile_pairing import public_key_thumbprint, public_spki
 from autplay.domain.wave import WaveForbidden
-from cryptography.hazmat.primitives.asymmetric import ec
-from sqlalchemy import create_engine, delete, func, select, text
-from sqlalchemy.orm import Session, sessionmaker
 
 
 def _principal(session: Session, name: str, now: datetime) -> Principal:
@@ -235,6 +236,91 @@ def test_social_friend_presence_invite_and_active_room_block(database_url: str) 
 
         with sessions.begin() as session:
             assert session.scalar(select(func.count()).select_from(UserSessionRow)) == 3
+    finally:
+        engine.dispose()
+
+
+def test_wave_push_delivery_retries_and_skips_invalid_invitations(database_url: str) -> None:
+    class FakePush:
+        attempted: list[str]
+        status = 503
+
+        def __init__(self) -> None:
+            self.attempted = []
+
+        def subscription(
+            self, endpoint: str, public_key: str, auth_secret: str
+        ) -> tuple[str, bytes, bytes]:
+            return endpoint, b"p" * 65, b"a" * 16
+
+        def send(
+            self,
+            topic: str,
+            public_key: bytes,
+            auth_secret: bytes,
+            ttl: int,
+            invitation_id: UUID,
+            expires_at: datetime,
+        ) -> int:
+            assert 0 < ttl <= 600
+            self.attempted.append(topic)
+            return self.status
+
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+    now = datetime(2026, 8, 25, 13, tzinfo=UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    push = FakePush()
+    social = SocialService(sessions, key, wave_push=push)
+    wave = SqlAlchemyWaveService(sessions)
+    try:
+        with sessions.begin() as session:
+            host = _principal(session, "Host", now)
+            friend = _principal(session, "Friend", now)
+            unregistered = _device_principal(session, friend.user_id, "Other phone", now)
+            _instance(session, key, now)
+        _make_friends(social, host, friend, now)
+        social.set_settings(
+            friend,
+            {
+                "operation_id": str(uuid4()),
+                "friend_presence_visibility_enabled": False,
+                "room_activity_sharing_enabled": False,
+                "invite_availability_enabled": True,
+            },
+            now,
+        )
+        social.update_wave_push(friend, now, ("topic-friend", "public", "auth"))
+        social.update_wave_push(host, now, ("topic-host", "public", "auth"))
+        assert social.update_wave_push(unregistered, now, None) == {"registered": False}
+
+        room = wave.create(host, now, ())
+        op = uuid4()
+        invitation = social.create_invitation(host, room.room_id, friend.user_id, op, now)
+        assert social.create_invitation(host, room.room_id, friend.user_id, op, now) == invitation
+        assert social.dispatch_wave_push(now)
+        assert not social.dispatch_wave_push(now)
+        push.status = 200
+        assert social.dispatch_wave_push(now + timedelta(seconds=5))
+        assert not social.dispatch_wave_push(now + timedelta(seconds=5))
+        assert push.attempted == ["topic-friend", "topic-friend"]
+
+        invitation_id = UUID(str(invitation["invitation_id"]))
+        social.cancel_invitation(host, invitation_id, uuid4(), now + timedelta(seconds=6))
+        cancelled = social.create_invitation(
+            host, room.room_id, friend.user_id, uuid4(), now + timedelta(seconds=7)
+        )
+        social.cancel_invitation(
+            host, UUID(str(cancelled["invitation_id"])), uuid4(), now + timedelta(seconds=8)
+        )
+        assert social.dispatch_wave_push(now + timedelta(seconds=8))
+        assert push.attempted == ["topic-friend", "topic-friend"]
+        with sessions.begin() as session:
+            session.execute(
+                text("UPDATE account.device SET revoked_at=:now WHERE device_id=:device"),
+                {"now": now, "device": friend.device_id},
+            )
+            assert session.scalar(text("SELECT count(*) FROM social.wave_push_subscription")) == 1
     finally:
         engine.dispose()
 

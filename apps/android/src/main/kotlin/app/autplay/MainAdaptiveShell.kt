@@ -57,6 +57,8 @@ internal data class MainAdaptiveShellState(
     val downloadsPendingIntentId: String?,
     val canDownloadSelected: Boolean,
     val downloadsActions: DownloadsUiActions,
+    val activeArtistDownloads: List<app.autplay.ui.downloads.ActiveArtistDownload> = emptyList(),
+    val openArtistDownload: (app.autplay.ui.downloads.ActiveArtistDownload) -> Unit = {},
     val legacyState: LegacySecondaryRouteState,
     val legacyActions: LegacySecondaryRouteActions,
     val nowPlayingDownload: app.autplay.application.download.DownloadIntentPresentation? = null,
@@ -97,6 +99,7 @@ internal fun MainAdaptiveShell(
         app.autplay.ui.downloads.LocalTrackDownloads provides trackDownloads) {
     AutPlayAdaptiveShell(
         selectedDestination = state.destination,
+        activeArtistDownloadCount = state.activeArtistDownloads.size,
         playerReturnDestination = state.previousDestination ?: UiDestination.Home,
         onDestinationSelected = actions.navigate,
         unreadSyncConflicts = state.unreadSyncConflicts,
@@ -196,6 +199,7 @@ internal fun MainAdaptiveShell(
                 stopAfterCurrentTrackActive = state.stopAfterCurrentTrackActive,
                 queueState = state.queueState,
                 onOpenHistory = { actions.navigate(UiDestination.History) },
+                onOpenWaveRoom = { actions.navigate(UiDestination.WaveRooms) },
                 actions = state.nowPlayingActions,
                 modifier = Modifier.padding(contentPadding),
             )
@@ -210,6 +214,8 @@ internal fun MainAdaptiveShell(
                 canDownloadSelected = state.canDownloadSelected,
                 actions = state.downloadsActions,
                 contentPadding = contentPadding,
+                activeArtistDownloads = state.activeArtistDownloads,
+                openArtistDownload = state.openArtistDownload,
             )
             else -> LegacySecondaryRouteRenderer(
                 state = state.legacyState,

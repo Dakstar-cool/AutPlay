@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.LocalContext
 import app.autplay.AutPlayRuntime
 import app.autplay.application.artist.musicSearchKey
+import app.autplay.application.server.CatalogArtworkPending
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.application.library.TrackMetadataRepository
@@ -17,6 +18,7 @@ import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
@@ -103,21 +105,21 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
                             }
                         }
                         if (missing.isFile && System.currentTimeMillis() - missing.lastModified() in 0 until 43_200_000L) return@withLock
-                        coverRequests.withPermit {
-                            val api = AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
-                            val bytes = when {
+                        val api = AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
+                        val bytes = awaitCatalogArtwork {
+                            when {
                                 portrait -> api.catalogArtistPortrait(id)
                                 discogs -> api.discogsCover(id)
                                 else -> api.catalogCover(id)
                             }
-                            val image = decodeCover(bytes) ?: return@withPermit
-                            val temp = File.createTempFile("cover-", ".tmp", directory)
-                            try { temp.writeBytes(bytes); temp.renameTo(file) } finally { temp.delete() }
-                            decodedImages.put(cacheKey, CachedBitmap(image, System.currentTimeMillis()))
-                            missing.delete()
-                            trimCoverFiles(directory)
-                            value = image
-                        }
+                        } ?: return@withLock
+                        val image = decodeCover(bytes) ?: return@withLock
+                        val temp = File.createTempFile("cover-", ".tmp", directory)
+                        try { temp.writeBytes(bytes); temp.renameTo(file) } finally { temp.delete() }
+                        decodedImages.put(cacheKey, CachedBitmap(image, System.currentTimeMillis()))
+                        missing.delete()
+                        trimCoverFiles(directory)
+                        value = image
                     }
                 } catch (cancelled: CancellationException) { throw cancelled } catch (error: Exception) {
                     if (error.message == "SERVER_HTTP_404") runCatching { missing.writeText(""); trimCoverFiles(directory) }
@@ -126,6 +128,18 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
         }
     }
     return bitmap
+}
+
+private suspend fun awaitCatalogArtwork(fetch: suspend () -> ByteArray): ByteArray? {
+    repeat(6) { attempt ->
+        try {
+            return coverRequests.withPermit { fetch() }
+        } catch (pending: CatalogArtworkPending) {
+            if (attempt == 5) return null
+            delay(maxOf(pending.retryAfterMillis, (attempt + 1) * 1_000L))
+        }
+    }
+    return null
 }
 
 private fun decodeCover(bytes: ByteArray): Bitmap? {

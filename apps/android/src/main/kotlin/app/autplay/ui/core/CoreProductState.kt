@@ -107,6 +107,7 @@ public enum class LibraryFilter {
     Downloaded,
     Available,
     Unavailable,
+    Removed,
 }
 
 public enum class DetailKind {
@@ -257,6 +258,7 @@ public data class CoreTrackSummary(
     public val availability: TrackAvailability,
     public val canRemove: Boolean = true,
     public val onDevice: Boolean = false,
+    public val removed: Boolean = false,
 )
 
 public fun filterAndSortTracks(
@@ -272,6 +274,7 @@ public fun filterAndSortTracks(
             LibraryFilter.Downloaded -> track.downloaded
             LibraryFilter.Available -> track.availability == TrackAvailability.Available
             LibraryFilter.Unavailable -> track.availability != TrackAvailability.Available
+            LibraryFilter.Removed -> track.removed
         }
     }
     val stableTieBreak = compareBy<CoreTrackSummary> { it.sourceOrder }.thenBy { it.stableId }

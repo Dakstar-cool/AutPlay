@@ -49,7 +49,11 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
+import app.autplay.application.artist.ArtistId
+import app.autplay.application.artist.ArtistKey
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.playback.ActiveQueueContext
+import app.autplay.domain.ServerProfileId
 import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackControlLockReason
 import app.autplay.playback.presentation.PlaybackPresentationState
@@ -60,6 +64,7 @@ import app.autplay.ui.AutPlayTheme
 import app.autplay.ui.HomeSwipeTarget
 import app.autplay.ui.HomeSwipeTargets
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -68,32 +73,67 @@ class PlaybackPlayerSurfacesTest {
     val composeRule = createComposeRule()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
-    @Test fun titlePillFillsToThePlaybackPosition() {
+    @Test fun timelineMovesItsThumbBelowTrackMetadata() {
         val position = androidx.compose.runtime.mutableLongStateOf(42_000L)
+        val artists = listOf(fixtureArtist("Primary Artist"), fixtureArtist("Guest Artist"))
         composeRule.setContent { AutPlayTheme {
-            NowPlayingScreen(ordinaryState().copy(positionMs = position.longValue), {}, {}, {}, {}, {}, {}, {}, {}, true, {})
+            NowPlayingScreen(ordinaryState().copy(positionMs = position.longValue, artist = "Primary Artist, Guest Artist"),
+                {}, {}, {}, {}, {}, {}, {}, {}, true, {}, artists = artists)
         } }
         val slider = composeRule.onNodeWithContentDescription(context.getString(R.string.player_seek_description))
+        val title = composeRule.onNodeWithTag("player-track-title").getUnclippedBoundsInRoot()
+        val artist = composeRule.onNodeWithTag("player-open-artist").getUnclippedBoundsInRoot()
+        val avatar = composeRule.onNodeWithTag("player-artist-avatar").getUnclippedBoundsInRoot()
+        val track = composeRule.onNodeWithTag("player-seek-track", useUnmergedTree = true)
+        val thumb = composeRule.onNodeWithTag("player-seek-thumb", useUnmergedTree = true)
+        val cover = composeRule.onNodeWithTag("player-cover").getUnclippedBoundsInRoot()
+        assertEquals(16f, (avatar.top - cover.bottom).value, 1f)
+        assertTrue(title.bottom <= artist.top)
+        assertTrue(avatar.right < title.left)
+        assertTrue(artist.bottom < track.getUnclippedBoundsInRoot().top)
+        assertEquals(72f, avatar.width.value, 1f)
         for (fraction in listOf(.25f, .5f, .75f)) {
             composeRule.runOnIdle { position.longValue = (180_000 * fraction).toLong() }
             slider.performScrollTo()
-            val frame = composeRule.onNodeWithTag("player-title-pill", useUnmergedTree = true).captureToImage().asAndroidBitmap()
-            if (InstrumentationRegistry.getArguments().getString("capturePlayer") == "true") {
-                context.openFileOutput("verified-player.png", 0).use {
-                    composeRule.onRoot().captureToImage().asAndroidBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-                context.openFileOutput("verified-timeline.png", 0).use {
-                    frame.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-            }
-            // Sample above the title and away from the rounded ends.
-            val y = frame.height / 4
-            val ink = frame.getPixel(frame.width / 5, y)
-            val base = frame.getPixel(frame.width * 4 / 5, y)
-            org.junit.Assert.assertNotEquals(base, ink)
-            val edge = (frame.width / 5..frame.width * 4 / 5).first { frame.getPixel(it, y) != ink }
-            assertEquals(frame.width * fraction, edge.toFloat(), 3f)
+            val rail = track.getUnclippedBoundsInRoot()
+            val handle = thumb.getUnclippedBoundsInRoot()
+            val center = handle.left + handle.width / 2
+            assertEquals((rail.left + rail.width * fraction).value, center.value, 2f)
+            assertEquals(12f, handle.width.value, 1f)
+            assertEquals(handle.width.value, handle.height.value, 1f)
         }
+        if (InstrumentationRegistry.getArguments().getString("capturePlayer") == "true") {
+            context.openFileOutput("verified-player.png", 0).use {
+                composeRule.onRoot().captureToImage().asAndroidBitmap()
+                    .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
+        }
+    }
+
+    @Test fun artistAvatarOpensOneArtistDirectlyAndOffersPortraitsForSeveral() {
+        val primary = fixtureArtist("Primary Artist")
+        val guest = fixtureArtist("Guest Artist")
+        val artists = androidx.compose.runtime.mutableStateOf(listOf(primary))
+        var opened: String? = null
+        composeRule.setContent { AutPlayTheme {
+            NowPlayingScreen(ordinaryState(), {}, {}, {}, {}, {}, {}, {}, {}, true, {},
+                artists = artists.value, onOpenArtist = { opened = it })
+        } }
+        val avatar = composeRule.onNodeWithTag("player-artist-avatar")
+        avatar.performClick()
+        composeRule.runOnIdle {
+            assertEquals(primary.key.artistId.value, opened)
+            artists.value = listOf(primary, guest)
+        }
+        val front = composeRule.onNodeWithTag("player-primary-avatar", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val back = composeRule.onNodeWithTag("player-secondary-avatar", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertEquals((front.width / 2).value, (back.left - front.left).value, 1f)
+        avatar.performClick()
+        composeRule.onNodeWithTag("player-artist-picker").assertIsDisplayed()
+        val guestId = guest.key.artistId.value
+        composeRule.onNodeWithTag("player-artist-avatar-$guestId", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("player-artist-$guestId").performClick()
+        composeRule.runOnIdle { assertEquals(guestId, opened) }
     }
 
     @Test fun restoringQueueShowsPreparationBeforeCurrentItemArrives() {
@@ -829,6 +869,11 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithTag("player-transport-controls").assertIsDisplayed()
         composeRule.onNodeWithTag("player-open-queue").assertIsDisplayed()
     }
+
+    private fun fixtureArtist(name: String) = ArtistSummary(
+        ArtistKey(ServerProfileId("22179e30-7af4-47c8-b9fc-32e8521295e9"), ArtistId(java.util.UUID.randomUUID().toString())),
+        name, null, null, null, null, null,
+    )
 
     private fun ordinaryState() = PlaybackPresentationState(
         mediaId = "entry-1",

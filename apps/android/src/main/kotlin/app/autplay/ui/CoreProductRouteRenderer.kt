@@ -5,6 +5,7 @@ import app.autplay.application.recommendation.HomeWheelMix
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.Composable
 import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.ui.core.DetailTarget
 import app.autplay.application.search.LibrarySearchKind
 import app.autplay.ui.core.DetailKind
@@ -62,6 +63,7 @@ internal data class CoreProductRouteActions(
     val seekHome: (Long) -> Unit = {},
     val observeHomeTimeline: (Boolean) -> Unit = {},
     val openHistory: (() -> Unit)? = null,
+    val heroArtists: List<ArtistSummary> = emptyList(),
 )
 
 @Composable
@@ -113,6 +115,7 @@ internal fun CoreProductRouteRenderer(
             currentTrackLiked = currentTrackLiked,
             onOpenPlayer = onOpenNowPlaying,
             onOpenHeroArtist = actions.openHeroArtist,
+            heroArtists = actions.heroArtists,
             onTogglePlayPause = onTogglePlayPause,
             onLikeHeroTrack = actions.likeTrack,
             onPreviousTrack = onPreviousTrack,

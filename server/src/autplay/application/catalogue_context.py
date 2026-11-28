@@ -9,6 +9,7 @@ from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
 from autplay.adapters.postgresql.confirmed_edition import musicbrainz_reference
 from autplay.adapters.postgresql.models import (
@@ -50,8 +51,14 @@ def check_catalogue_selection_rate(
 
 
 class CatalogueContextService:
-    def __init__(self, sessions: sessionmaker[Session], http_factory: CatalogueHttpFactory) -> None:
+    def __init__(
+        self,
+        sessions: sessionmaker[Session],
+        http_factory: CatalogueHttpFactory,
+        page_cache: CatalogPageCache | None = None,
+    ) -> None:
         self.sessions, self.http_factory = sessions, http_factory
+        self.page_cache = page_cache
 
     def create(
         self,
@@ -88,26 +95,7 @@ class CatalogueContextService:
         with self.sessions() as session:
             now = self._now(session)
             check_catalogue_selection_rate(session, principal.user_id, now)
-        try:
-            with self.http_factory(principal) as http:
-                card = MusicBrainzCatalogueContextProvider(http).hydrate(
-                    entity_type, entity_id, release_id
-                )
-        except MetadataProviderError as error:
-            if error.code == "metadata_entity_missing":
-                raise MusicError(
-                    "music_catalogue_entity_not_found",
-                    "The catalogue selection is unavailable.",
-                    404,
-                ) from error
-            raise MusicError(
-                "music_catalogue_busy"
-                if error.code == "metadata_provider_busy"
-                else "music_catalogue_unavailable",
-                "The catalogue is temporarily unavailable.",
-                503,
-                retryable=error.retryable,
-            ) from error
+        card = self._load_card(principal, entity_type, entity_id, release_id, now)
         with self.sessions.begin() as session:
             lock_resource_admission(session)
             now = self._now(session)
@@ -130,6 +118,44 @@ class CatalogueContextService:
                 "acquisition_allowed": False,
                 "lookup_metadata": context.card.document(),
             }
+
+    def _load_card(
+        self,
+        principal: Principal,
+        entity_type: CatalogueContextEntity,
+        entity_id: UUID,
+        release_id: UUID | None,
+        now: datetime,
+    ) -> CatalogueTrackCard:
+        cache = self.page_cache
+        saved = cache.saved_track(entity_type, entity_id, release_id) if cache else None
+        if saved and now - saved[1] < timedelta(hours=12):
+            return saved[0]
+        try:
+            with self.http_factory(principal) as http:
+                card = MusicBrainzCatalogueContextProvider(http).hydrate(
+                    entity_type, entity_id, release_id
+                )
+        except MetadataProviderError as error:
+            if error.retryable and saved is not None:
+                return saved[0]
+            if error.code == "metadata_entity_missing":
+                raise MusicError(
+                    "music_catalogue_entity_not_found",
+                    "The catalogue selection is unavailable.",
+                    404,
+                ) from error
+            raise MusicError(
+                "music_catalogue_busy"
+                if error.code == "metadata_provider_busy"
+                else "music_catalogue_unavailable",
+                "The catalogue is temporarily unavailable.",
+                503,
+                retryable=error.retryable,
+            ) from error
+        if cache is not None:
+            cache.remember_tracks([card])
+        return card
 
     def track_reference(self, principal: Principal, context_id: UUID) -> dict[str, object]:
         """Materialize the owner's playlist target from a verified metadata receipt."""

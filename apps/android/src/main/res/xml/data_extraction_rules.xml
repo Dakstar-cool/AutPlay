@@ -2,8 +2,14 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="root" path="." />
+        <exclude domain="sharedpref" path="wave-push.xml" />
+        <exclude domain="sharedpref" path="unifiedpush.connector.xml" />
+        <exclude domain="database" path="unifiedpush-connector" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="root" path="." />
+        <exclude domain="sharedpref" path="wave-push.xml" />
+        <exclude domain="sharedpref" path="unifiedpush.connector.xml" />
+        <exclude domain="database" path="unifiedpush-connector" />
     </device-transfer>
 </data-extraction-rules>

@@ -20,9 +20,13 @@ media3 = "1.10.1"
 okhttp = "5.4.0"
 zxingCore = "3.5.4"
 cameraX = "1.6.2"
+unifiedPush = "3.3.6"
+tinkAndroid = "1.24.0"
 composeMultiplatform = "1.12.1"
 
 [libraries]
+unifiedpush-connector = { module = "org.unifiedpush.android:connector", version.ref = "unifiedPush" }
+google-tink-android = { module = "com.google.crypto.tink:tink-android", version.ref = "tinkAndroid" }
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
 androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }

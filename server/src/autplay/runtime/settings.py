@@ -49,6 +49,9 @@ _COMMON_ENV_FIELDS: Final = {
     "vault_low_disk_bytes": "VAULT_LOW_DISK_BYTES",
 }
 _API_ENV_FIELDS: Final = {
+    "wave_push_origin": "WAVE_PUSH_ORIGIN",
+    "wave_push_publish_origin": "WAVE_PUSH_PUBLISH_ORIGIN",
+    "wave_push_publish_token": "WAVE_PUSH_PUBLISH_TOKEN",
     "discogs_token": "DISCOGS_TOKEN",
     "catalog_cgroup_root": "CATALOG_CGROUP_ROOT",
     "acoustid_client_key": "ACOUSTID_CLIENT_KEY",
@@ -137,10 +140,11 @@ _SECRET_FIELDS: Final = frozenset(
         "jamendo_client_id",
         "acoustid_client_key",
         "metadata_proxy",
+        "wave_push_publish_token",
     }
 )
 _FILE_ONLY_SECRET_FIELDS: Final = frozenset(
-    {"jamendo_client_id", "acoustid_client_key", "discogs_token"}
+    {"jamendo_client_id", "acoustid_client_key", "discogs_token", "wave_push_publish_token"}
 )
 
 
@@ -310,6 +314,9 @@ class ApiSettings(_ExplicitSettings):
 
     discogs_token: SecretStr = Field(default=SecretStr(""), repr=False)
     internet_music_enabled: bool = False
+    wave_push_origin: str | None = Field(default=None, max_length=512, repr=False)
+    wave_push_publish_origin: str | None = Field(default=None, max_length=512, repr=False)
+    wave_push_publish_token: SecretStr | None = Field(default=None, max_length=256, repr=False)
     catalog_cgroup_root: Path | None = None
     acoustid_client_key: SecretStr = Field(default=SecretStr(""), repr=False)
     metadata_proxy: SecretStr | None = Field(default=None, repr=False)

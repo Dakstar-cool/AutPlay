@@ -310,6 +310,11 @@ interface LibraryDao {
             SELECT local_user_track_ref_id FROM library_entry
             WHERE server_profile_id = :profileId AND removed_at_ms IS NULL AND personal_save = 1
             ORDER BY added_at_ms DESC, local_user_track_ref_id LIMIT :limit
+        ), browse_members AS (
+            SELECT local_user_track_ref_id, added_at_ms FROM members WHERE NOT :removed
+            UNION ALL
+            SELECT local_user_track_ref_id, removed_at_ms FROM library_entry
+            WHERE :removed AND server_profile_id = :profileId AND removed_at_ms IS NOT NULL AND personal_save = 1
         )
         SELECT l.local_library_entry_id AS localLibraryEntryId,
                u.local_user_track_ref_id AS localUserTrackRefId, u.raw_title AS nameInput,
@@ -325,9 +330,9 @@ interface LibraryDao {
                     ELSE json_extract(m.payload_json, '$.fields.title') END AS title,
                CASE WHEN json_type(m.payload_json, '$.fields.artist') IS NULL THEN u.raw_artist
                     ELSE json_extract(m.payload_json, '$.fields.artist') END AS artistName,
-               COALESCE(l.added_at_ms, members.added_at_ms) AS addedAtMs,
+               CASE WHEN :removed THEN l.removed_at_ms ELSE COALESCE(l.added_at_ms, members.added_at_ms) END AS addedAtMs,
                COALESCE(l.availability_status, 'PENDING') AS availabilityStatus,
-               0 AS removed,
+               :removed AS removed,
                (u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
                     AND u.resolution_status = 'RESOLVED') AS serverPlaybackCandidate,
                COALESCE(p.preference = 'LIKED', 0) AS loved,
@@ -335,16 +340,17 @@ interface LibraryDao {
                        WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
                          AND a.storage_class = 'USER_IMPORT' AND a.status = 'AVAILABLE'
                          AND (a.persisted_uri_permission = 1 OR a.content_uri LIKE 'content://media/%')) AS onDevice
-        FROM members JOIN user_track_ref u USING (local_user_track_ref_id)
-        LEFT JOIN library_entry l ON l.local_user_track_ref_id = u.local_user_track_ref_id AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL AND l.personal_save = 1
+        FROM browse_members members JOIN user_track_ref u USING (local_user_track_ref_id)
+        LEFT JOIN library_entry l ON l.local_user_track_ref_id = u.local_user_track_ref_id AND l.server_profile_id = :profileId
+            AND (l.removed_at_ms IS NOT NULL) = :removed AND l.personal_save = 1
         LEFT JOIN user_track_preference p ON p.local_user_track_ref_id = u.local_user_track_ref_id AND p.server_profile_id = :profileId
         LEFT JOIN track_metadata_projection m ON m.local_user_track_ref_id = u.local_user_track_ref_id AND m.server_profile_id = :profileId
         WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
-          AND (:limit < 0 OR u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM recent)
+          AND (:removed OR :limit < 0 OR u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM recent)
                OR p.preference = 'LIKED' OR u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM playlist_saves))
         ORDER BY addedAtMs DESC, localUserTrackRefId
     """)
-    fun browseLibrary(profileId: String, limit: Int): Flow<List<LibraryBrowseRow>>
+    fun browseLibrary(profileId: String, limit: Int, removed: Boolean = false): Flow<List<LibraryBrowseRow>>
 
     @Query(LIBRARY_MEMBERSHIP + """
         , playable AS (

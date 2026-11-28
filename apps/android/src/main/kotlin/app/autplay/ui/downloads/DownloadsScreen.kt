@@ -46,12 +46,14 @@ data class DownloadsUiActions(
 
 @androidx.media3.common.util.UnstableApi
 @Composable
-fun DownloadsScreen(
+internal fun DownloadsScreen(
     downloads: List<DownloadIntentPresentation>,
     pendingIntentId: String?,
     canDownloadSelected: Boolean,
     actions: DownloadsUiActions,
     contentPadding: PaddingValues,
+    activeArtistDownloads: List<ActiveArtistDownload> = emptyList(),
+    openArtistDownload: (ActiveArtistDownload) -> Unit = {},
 ) {
     val context = LocalContext.current
     val manager = remember(context) { MediaDownloadComponents.get(context).downloadManager }
@@ -76,7 +78,28 @@ fun DownloadsScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item("downloads-heading") { Text(stringResource(R.string.nav_downloads), style = MaterialTheme.typography.headlineLarge) }
+        if (activeArtistDownloads.isNotEmpty()) item("active-artist-heading") {
+            Text(stringResource(R.string.download_artist_active), style = MaterialTheme.typography.titleLarge)
+        }
+        items(activeArtistDownloads, key = { it.target.operationId }) { download ->
+            AutPlayCard(onClick = { openArtistDownload(download) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(download.target.title ?: stringResource(R.string.catalog_download_artist),
+                        style = MaterialTheme.typography.titleMedium)
+                    val progress = download.progress
+                    val label = when (progress?.phase) {
+                        "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
+                        "inspect", "preview" -> stringResource(R.string.download_catalog_checked, progress.processed, progress.total)
+                        "downloading", "complete" -> stringResource(R.string.download_catalog_processed, progress.processed, progress.total)
+                        else -> stringResource(if (download.running) R.string.music_downloading else R.string.download_state_queued)
+                    }
+                    Text(label, style = MaterialTheme.typography.bodyMedium)
+                    val fraction = progress?.savedFraction
+                    if (fraction == null) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else androidx.compose.material3.LinearProgressIndicator(progress = { fraction.toFloat() }, modifier = Modifier.fillMaxWidth())
+                }
+            }
+        }
         item("downloads-selected") {
             Button(
                 modifier = Modifier.fillMaxWidth().testTag("download-selected"),
@@ -94,7 +117,7 @@ fun DownloadsScreen(
                 }
             }
         }
-        if (downloads.isEmpty()) {
+        if (downloads.isEmpty() && activeArtistDownloads.isEmpty()) {
             item("downloads-empty") { AutPlayStateSurface(AutPlayStateKind.Empty, stringResource(R.string.downloads_empty)) }
         }
         items(downloads, key = DownloadIntentPresentation::stableId) { download ->

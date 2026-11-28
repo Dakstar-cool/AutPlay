@@ -163,28 +163,55 @@ class WaveCoordinator(
     private val clockEstimator = ServerClockEstimator()
     private val playbackPersistence = PlaybackPersistenceRepository(database)
 
-    suspend fun join(roomId: String) {
-        val activeGeneration = generationCounter.incrementAndGet()
+    internal suspend fun resumeActiveRoom(profileId: String) {
+        // A process restart discards the coordinator while Room retains the active queue.
+        val snapshot = database.queueDao().activeSnapshotOnce()
+            ?.takeIf { it.queueType == playbackQueueType && it.serverProfileId == profileId } ?: return
+        val roomId = snapshot.sourceContextId ?: return
+        snapshotMutex.withLock {
+            if (generation != 0L || uiState.value.roomId != null ||
+                database.queueDao().activeSnapshotOnce()?.queueSnapshotId != snapshot.queueSnapshotId) return
+            roomPlaybackSnapshotId = snapshot.queueSnapshotId
+            mutableUiState.value = WaveUiState(roomId = roomId, state = WaveRuntimeState.REJOINING)
+        }
+        scope.launch { join(roomId, expectedGeneration = 0L) }
+    }
+
+    suspend fun join(roomId: String) = join(roomId, expectedGeneration = null)
+
+    private suspend fun join(roomId: String, expectedGeneration: Long?) {
+        if (expectedGeneration != null &&
+            !generationCounter.compareAndSet(expectedGeneration, expectedGeneration + 1)) return
+        val activeGeneration = expectedGeneration?.plus(1) ?: generationCounter.incrementAndGet()
         heartbeat?.cancel()
         connection?.close()
         connection = null
         recover(roomId)
         if (activeGeneration != generation || uiState.value.roomId != roomId) return
-        val cached = projectionStore.room(roomId) ?: return
-        connection = runWaveTransportCall {
-            transport.connect(
-                roomId,
-                cached.lastSequence,
-                cached.roomEpoch,
-                { event -> onEvent(roomId, activeGeneration, event) },
-            ) { reconnect(roomId, activeGeneration) }
-        }
         heartbeat = scope.launch {
             while (isCurrentWaveCallback(uiState.value.roomId, generation, roomId, activeGeneration)) {
                 wait(10_000)
-                if (isCurrentWaveCallback(uiState.value.roomId, generation, roomId, activeGeneration)) recover(roomId)
+                if (isCurrentWaveCallback(uiState.value.roomId, generation, roomId, activeGeneration)) {
+                    recover(roomId)
+                    if (connection == null) connect(roomId, activeGeneration)
+                }
             }
         }
+        connect(roomId, activeGeneration)
+    }
+
+    private suspend fun connect(roomId: String, expectedGeneration: Long) {
+        val cached = projectionStore.room(roomId) ?: return
+        if (!isCurrentWaveCallback(uiState.value.roomId, generation, roomId, expectedGeneration)) return
+        val socket = try {
+            runWaveTransportCall {
+                transport.connect(roomId, cached.lastSequence, cached.roomEpoch,
+                    { event -> onEvent(roomId, expectedGeneration, event) }) { reconnect(roomId, expectedGeneration) }
+            }
+        } catch (error: CancellationException) { throw error }
+        catch (_: Exception) { return }
+        if (isCurrentWaveCallback(uiState.value.roomId, generation, roomId, expectedGeneration)) connection = socket
+        else socket.close()
     }
     suspend fun create(allowUserIds: List<String> = emptyList()): String? {
         check(uiState.value.roomId == null) { "WAVE_ACTIVE_ROOM_REQUIRED_EXIT" }

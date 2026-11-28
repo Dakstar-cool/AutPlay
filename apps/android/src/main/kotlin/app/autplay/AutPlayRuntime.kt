@@ -128,7 +128,7 @@ object AutPlayRuntime {
             settings.deviceId == binding.deviceId && settings.serverBaseUrl != null) { "WAVE_PROFILE_NOT_ACTIVE" }
         val identity = binding to checkNotNull(settings.serverBaseUrl)
         synchronized(this) { waveCoordinatorInstance.takeIf { waveCoordinatorIdentity != identity } }?.disconnectLocally()
-        return synchronized(this) {
+        val coordinator = synchronized(this) {
             if (waveCoordinatorIdentity == identity) waveCoordinatorInstance?.let { return@synchronized it }
             waveCoordinatorInstance?.close()
             val database = database(context)
@@ -150,6 +150,8 @@ object AutPlayRuntime {
                 },
             ).also { waveCoordinatorInstance = it; waveCoordinatorIdentity = identity }
         }
+        coordinator.resumeActiveRoom(binding.serverProfileId.value)
+        return coordinator
     }
 
     /** A room outlives an Activity; changing the authenticated authority releases that owner. */
@@ -281,16 +283,18 @@ object AutPlayRuntime {
         }
         return SocialRuntime(
             binding.serverProfileId,
-            OkHttpSocialPort(
-                apiV1BaseUrl(settings.serverBaseUrl),
-                AndroidKeystoreCredentialStore(context.applicationContext),
-                m5Rotation = m5Rotation(context),
-            ),
+            socialPort(context, settings.serverBaseUrl),
             scope,
             onAcceptedRoom = onAcceptedRoom,
             initialPublicIdCandidate = settings.pendingPublicId,
         )
     }
+
+    internal fun socialPort(context: Context, origin: String): OkHttpSocialPort = OkHttpSocialPort(
+        apiV1BaseUrl(origin),
+        AndroidKeystoreCredentialStore(context.applicationContext),
+        m5Rotation = m5Rotation(context),
+    )
 
     private fun apiV1BaseUrl(serverBaseUrl: String): String = serverBaseUrl.trimEnd('/') + "/api/v1"
 

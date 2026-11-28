@@ -33,7 +33,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -89,7 +88,6 @@ import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.playback.presentation.PlaybackStatus
 import app.autplay.playback.presentation.PlaybackSourcePresentation
 import app.autplay.playback.presentation.RepeatModePresentation
-import app.autplay.playback.presentation.canSeek
 import app.autplay.ui.AutPlayArtwork
 import app.autplay.ui.AutPlayArtworkPlaceholder
 import app.autplay.ui.rememberArtworkPainter
@@ -107,7 +105,6 @@ import app.autplay.ui.AutPlayStateSurface
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.TrackChangeAnimation
 import app.autplay.ui.TrackDisplayInfo
-import app.autplay.ui.TrackProgressTitle
 import app.autplay.ui.downloads.DownloadProgressRing
 import app.autplay.ui.downloads.liveTransferProgress
 import app.autplay.ui.downloads.progressPercent
@@ -252,6 +249,8 @@ public fun NowPlayingScreen(
     onChooseArtists: (() -> Unit)? = null,
     onOpenHistory: (() -> Unit)? = null,
     transferId: String? = null,
+    onToggleRoomPlayback: (() -> Unit)? = null,
+    onOpenWaveRoom: (() -> Unit)? = null,
 ) {
     DisposableEffect(Unit) {
         onObservingChanged(true)
@@ -396,46 +395,62 @@ public fun NowPlayingScreen(
                         }
                     }
                 }
-                PlayerBody(
-                    modifier = Modifier.weight(1f),
-                    scroll = contentScroll,
-                    backdrop = backdrop,
-                    artwork = {
-                        NowPlayingArtworkCarousel(
-                            mediaId = mediaId,
-                            title = state.title ?: stringResource(R.string.player_nothing_playing),
-                            painter = artworkPainter,
-                            targets = swipeTargets,
-                            enabled = state.controls is PlaybackControlGate.Allowed,
-                            onPrevious = onPrevious,
-                            onNext = onNext,
-                            animations = animations,
-                            onOpen = { viewingArtwork = true },
-                            modifier = Modifier.widthIn(max = coverWidth).onGloballyPositioned {
-                                collapseCoverBounds = it.boundsInRoot()
-                                val frame = Rect(it.positionOnScreen(), it.size.toSize())
-                                val ratio = artworkPainter.artworkAspectRatio()
-                                val width = minOf(frame.width, frame.height * ratio)
-                                val half = Offset(width / 2, width / ratio / 2)
-                                coverOnScreen = Rect(frame.center - half, frame.center + half)
-                            }.graphicsLayer { alpha = if (viewingArtwork) 0f else 1f }.testTag("player-cover"),
-                        )
-                    },
+                val wash = remember(backdrop) { Brush.verticalGradient(listOf(backdrop.header, backdrop.surface)) }
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth().background(wash),
+                    verticalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        PlaybackTimeline(state, onSeekBegin, onSeekUpdate, onSeekCommit)
-                        PlayerArtistLink(state.artist, artists, openArtists)
-                        DirectControlMessage(state)
-                        if (requestPhoneAudio != null && (state.controls as? PlaybackControlGate.Locked)?.reason ==
-                            PlaybackControlLockReason.SOURCE_UNAVAILABLE) {
-                            OutlinedButton(onClick = requestPhoneAudio) { Text(stringResource(R.string.player_find_phone_audio)) }
+                    PlayerBody(
+                        modifier = Modifier.weight(1f, fill = false),
+                        scroll = contentScroll,
+                        artwork = {
+                            NowPlayingArtworkCarousel(
+                                mediaId = mediaId,
+                                title = state.title ?: stringResource(R.string.player_nothing_playing),
+                                painter = artworkPainter,
+                                targets = swipeTargets,
+                                enabled = state.controls is PlaybackControlGate.Allowed,
+                                onPrevious = onPrevious,
+                                onNext = onNext,
+                                animations = animations,
+                                onOpen = { viewingArtwork = true },
+                                modifier = Modifier.widthIn(max = coverWidth).onGloballyPositioned {
+                                    collapseCoverBounds = it.boundsInRoot()
+                                    val frame = Rect(it.positionOnScreen(), it.size.toSize())
+                                    val ratio = artworkPainter.artworkAspectRatio()
+                                    val width = minOf(frame.width, frame.height * ratio)
+                                    val half = Offset(width / 2, width / ratio / 2)
+                                    coverOnScreen = Rect(frame.center - half, frame.center + half)
+                                }.graphicsLayer { alpha = if (viewingArtwork) 0f else 1f }.testTag("player-cover"),
+                            )
+                        },
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PlaybackTrackMetadata(
+                                title = state.title ?: stringResource(R.string.player_nothing_playing),
+                                artist = state.artist,
+                                artists = artists,
+                                testTagPrefix = "player",
+                                onOpenArtists = openArtists.takeIf { artists.isNotEmpty() },
+                            )
+                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate) { onSeekCommit() }
+                            if (onOpenWaveRoom != null && (state.context as? ActiveQueueContext.Loaded)?.queueType == "WAVE") {
+                                androidx.compose.material3.TextButton(onClick = onOpenWaveRoom) { Text(stringResource(R.string.nav_wave_rooms)) }
+                            } else DirectControlMessage(state)
+                            if (requestPhoneAudio != null && (state.controls as? PlaybackControlGate.Locked)?.reason ==
+                                PlaybackControlLockReason.SOURCE_UNAVAILABLE) {
+                                OutlinedButton(onClick = requestPhoneAudio) { Text(stringResource(R.string.player_find_phone_audio)) }
+                            }
                         }
                     }
+                    PlayerTransportControls(state, swipeTargets, onPrevious, onNext, onTogglePlayPause,
+                        preference, feedbackEnabled, onLike, onDislike, onClearPreference, onToggleRoomPlayback)
+                    PlayerSecondaryControls(state, serverConnection, downloadState, transferId, onDownload, onToggleShuffle, onCycleRepeat,
+                        sleepTimerRemainingMinutes, stopAfterCurrentTrackActive, onTimer = { sheet = PlayerSheet.Timer })
                 }
-                PlayerTransportControls(state, swipeTargets, onPrevious, onNext, onTogglePlayPause,
-                    preference, feedbackEnabled, onLike, onDislike, onClearPreference)
-                PlayerSecondaryControls(state, serverConnection, downloadState, transferId, onDownload, onToggleShuffle, onCycleRepeat,
-                    sleepTimerRemainingMinutes, stopAfterCurrentTrackActive, onTimer = { sheet = PlayerSheet.Timer })
             }
         }
     }
@@ -466,7 +481,6 @@ private enum class PlayerSheet {
 private fun PlayerBody(
     modifier: Modifier,
     scroll: ScrollState,
-    backdrop: PlayerArtworkBackdrop,
     artwork: @Composable () -> Unit,
     details: @Composable () -> Unit,
 ) {
@@ -474,16 +488,15 @@ private fun PlayerBody(
         val viewportHeight = constraints.maxHeight
         // Measure the text and timeline first so font size and optional actions determine the space for art.
         Layout(
-            modifier = Modifier.fillMaxSize().testTag("now-playing-scroll").verticalScroll(scroll),
+            modifier = Modifier.fillMaxWidth().testTag("now-playing-scroll").verticalScroll(scroll),
             content = {
-                val wash = remember(backdrop) { Brush.verticalGradient(listOf(backdrop.header, backdrop.surface)) }
-                Box(Modifier.fillMaxWidth().background(wash), contentAlignment = Alignment.Center) { artwork() }
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { artwork() }
                 details()
             },
         ) { (art, info), bounds ->
             val controls = info.measure(bounds.copy(minHeight = 0))
-            val coverHeight = (viewportHeight - controls.height).coerceAtLeast(48.dp.roundToPx())
-            val cover = art.measure(bounds.copy(minHeight = coverHeight, maxHeight = coverHeight))
+            val maxCoverHeight = (viewportHeight - controls.height).coerceAtLeast(48.dp.roundToPx())
+            val cover = art.measure(bounds.copy(minHeight = 0, maxHeight = maxCoverHeight))
             layout(bounds.maxWidth, cover.height + controls.height) {
                 cover.placeRelative(0, 0)
                 controls.placeRelative(0, cover.height)
@@ -525,6 +538,7 @@ private fun PlayerTransportControls(
     onLike: () -> Unit,
     onDislike: () -> Unit,
     onClearPreference: () -> Unit,
+    onToggleRoomPlayback: (() -> Unit)?,
 ) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("player-transport-controls"),
@@ -539,8 +553,8 @@ private fun PlayerTransportControls(
         PrimaryTransportButton(
             icon = if (state.isPlaying) AutPlayIcon.Pause else AutPlayIcon.Play,
             labelRes = if (state.isPlaying) R.string.action_pause else R.string.action_play,
-            onClick = onTogglePlayPause,
-            enabled = state.controls is PlaybackControlGate.Allowed,
+            onClick = onToggleRoomPlayback ?: onTogglePlayPause,
+            enabled = onToggleRoomPlayback != null || state.controls is PlaybackControlGate.Allowed,
         )
         AutPlayIconButton(AutPlayIcon.Next, R.string.action_next, onNext,
             enabled = (swipeTargets.next != null || state.nextMediaId != null) && state.controls is PlaybackControlGate.Allowed)
@@ -773,68 +787,6 @@ private fun PrimaryTransportButton(
 }
 
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
-internal fun PlaybackTimeline(
-    state: PlaybackPresentationState,
-    onSeekBegin: (Long) -> Unit,
-    onSeekUpdate: (Long) -> Unit,
-    onSeekCommit: () -> Unit,
-) {
-    val title = state.title ?: stringResource(R.string.player_nothing_playing)
-    val duration = state.durationMs
-    if (duration == null || duration <= 0 || state.isLive) {
-        TrackProgressTitle(title, 0f, Modifier.fillMaxWidth())
-        Text(
-            stringResource(if (state.isLive) R.string.player_timeline_live else R.string.player_timeline_unknown),
-            color = AutPlayTokens.colors.mutedText,
-        )
-        return
-    }
-    var dragging by remember(state.mediaId, duration) { mutableStateOf(false) }
-    val displayed = (state.seekPreviewPositionMs ?: state.positionMs).coerceIn(0, duration)
-    val accessibilityState = stringResource(
-        R.string.player_progress_description,
-        formatDuration(displayed),
-        formatDuration(duration),
-    )
-    val accessibilityLabel = stringResource(R.string.player_seek_description)
-    Column(Modifier.fillMaxWidth()) {
-        Slider(
-            value = displayed.toFloat(),
-            onValueChange = { value ->
-                val target = value.toLong().coerceIn(0, duration)
-                if (!dragging) {
-                    dragging = true
-                    onSeekBegin(target)
-                } else {
-                    onSeekUpdate(target)
-                }
-            },
-            onValueChangeFinished = {
-                dragging = false
-                onSeekCommit()
-            },
-            valueRange = 0f..duration.toFloat(),
-            enabled = state.canSeek,
-            thumb = {},
-            track = { slider -> TrackProgressTitle(title, slider.value / duration, Modifier.fillMaxWidth().testTag("player-title-pill")) },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics {
-                contentDescription = accessibilityLabel
-                stateDescription = accessibilityState
-            },
-        )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(formatDuration(displayed), style = MaterialTheme.typography.labelMedium)
-            Text(
-                formatDuration(duration),
-                style = MaterialTheme.typography.labelMedium,
-                color = AutPlayTokens.colors.mutedText,
-            )
-        }
-    }
-}
-
-@Composable
 private fun PlaybackProgressTrack(
     state: PlaybackPresentationState,
     modifier: Modifier,
@@ -885,24 +837,6 @@ private fun repeatLabel(mode: RepeatModePresentation): Int = when (mode) {
     RepeatModePresentation.All -> R.string.player_repeat_all
 }
 
-private fun formatDuration(valueMs: Long): String {
-    val totalSeconds = valueMs.coerceAtLeast(0) / 1_000
-    val minutes = totalSeconds / 60
-    val seconds = totalSeconds % 60
-    return "%d:%02d".format(minutes, seconds)
-}
-
-@Composable
-private fun PlayerArtistLink(
-    name: String?, artists: List<app.autplay.application.artist.ArtistSummary>, onClick: () -> Unit,
-) {
-    val link = if (artists.isEmpty()) Modifier else Modifier.testTag("player-open-artist")
-        .clickable(onClickLabel = stringResource(R.string.detail_open_artist), onClick = onClick)
-    Text(name ?: artists.singleOrNull()?.name ?: stringResource(R.string.player_unknown_artist),
-        modifier = link, color = if (artists.isEmpty()) AutPlayTokens.colors.mutedText else MaterialTheme.colorScheme.primary,
-        maxLines = 1, overflow = TextOverflow.Ellipsis)
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PlayerArtistPicker(
@@ -928,8 +862,7 @@ internal fun PlayerArtistPicker(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val portrait = app.autplay.ui.rememberLibraryPortrait(artist.name, artist.portraitTrackIds, artist.portraitArtistIds)
-                    app.autplay.ui.ArtistAvatar(artist.name, portrait, Modifier.clearAndSetSemantics {})
+                    ArtistCreditAvatar(artist, Modifier.testTag("player-artist-avatar-$id").clearAndSetSemantics {})
                     Column {
                         Text(artist.name)
                         artist.disambiguation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }

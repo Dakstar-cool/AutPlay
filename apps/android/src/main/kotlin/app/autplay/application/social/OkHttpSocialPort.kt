@@ -69,6 +69,16 @@ class OkHttpSocialPort(
 
     override suspend fun contactCard(profileId: ServerProfileId) = request(profileId, "GET", "/social/contact-card", null) { card(it) }
     override suspend fun snapshot(profileId: ServerProfileId) = request(profileId, "GET", "/social/snapshot", null) { snapshot(it) }
+    internal suspend fun updateWavePush(
+        profileId: ServerProfileId, endpoint: String?, publicKey: String?, auth: String?,
+    ): SocialResult<Unit> = request(
+        profileId, if (endpoint == null) "DELETE" else "PUT", "/social/wave-push",
+        endpoint?.let { buildJsonObject {
+            put("endpoint", it)
+            put("public_key", requireNotNull(publicKey))
+            put("auth", requireNotNull(auth))
+        } }, MAX_SETTINGS_RESPONSE_CHARS,
+    ) { root -> require(root["registered"]?.jsonPrimitive?.booleanOrNull == (endpoint != null)) }
     override suspend fun friendshipCommand(profileId: ServerProfileId, command: FriendshipCommand) = request(profileId, "POST", "/social/friendships/commands", buildJsonObject {
         put("operation_id", command.operationId); put("action", command.action.name); command.targetAccountId?.let { put("target_account_id", it) }; command.contactCard?.let { put("contact_card", it) }
     }) { Unit }
@@ -145,7 +155,12 @@ class OkHttpSocialPort(
     ): Pair<Int, JsonObject> {
         val url = apiBaseUrl.trimEnd('/') + path
         val builder = Request.Builder().url(url).header("Authorization", "Bearer " + access.token.toString(StandardCharsets.UTF_8)).header("Accept", "application/json").header("Cache-Control", "no-store").header("Pragma", "no-cache")
-        when (method) { "GET" -> builder.get(); "PUT" -> builder.put(requireNotNull(value).toString().toRequestBody(JSON)); else -> builder.post(requireNotNull(value).toString().toRequestBody(JSON)) }
+        when (method) {
+            "GET" -> builder.get()
+            "PUT" -> builder.put(requireNotNull(value).toString().toRequestBody(JSON))
+            "DELETE" -> builder.delete()
+            else -> builder.post(requireNotNull(value).toString().toRequestBody(JSON))
+        }
         return client.newCall(builder.build()).readCancellable { response ->
             val source = response.body.source()
             require(!source.request(maxResponseChars.toLong() + 1))

@@ -91,9 +91,6 @@
     <string name="library_artists_loading">Загружаем исполнителей из доступного каталога…</string>
     <string name="library_artists_empty">В этой медиатеке пока нет исполнителей с подтверждённой идентичностью.</string>
     <string name="library_artists_error">Исполнители временно недоступны. Треки и другие локальные разделы продолжают работать.</string>
-    <string name="detail_artist_type">Тип исполнителя</string>
-    <string name="detail_artist_country">Страна</string>
-    <string name="detail_artist_identity_status">Статус идентичности</string>
     <string name="detail_artist_credits">Участие в записи</string>
     <string name="detail_artist_appearances">Записи и релизы</string>
     <string name="detail_artist_credit_unresolved">Идентичность исполнителя для этого кредита пока не подтверждена.</string>
@@ -153,7 +150,7 @@
     <string name="player_timeline_unknown">Шкала времени недоступна</string>
     <string name="player_timeline_live">Прямая трансляция или неизвестная длительность</string>
     <string name="player_timeline_locked_wave">Позицию воспроизведения контролирует ведущий комнаты.</string>
-    <string name="player_timeline_recovering">Восстанавливаем совместное прослушивание. Прямое управление заблокировано.</string>
+    <string name="player_timeline_recovering">Восстанавливаем управление воспроизведением…</string>
     <string name="player_seek_description">Позиция воспроизведения</string>
     <string name="player_shuffle">Перемешать</string>
     <string name="player_repeat_off">Повтор выключен</string>
@@ -642,8 +639,6 @@
     <string name="artist_track_heard">Вы слушали</string>
     <string name="detail_finish_edit">Готово</string>
     <string name="detail_open_artist">Открыть исполнителя</string>
-    <string name="detail_artist_info">Об исполнителе</string>
-    <string name="detail_hide_artist_info">Скрыть сведения</string>
     <string name="personal_library_search">Поиск в моей музыке</string>
     <string name="personal_search_clear">Очистить</string>
     <string name="device_this_phone">%1$s · этот телефон</string>

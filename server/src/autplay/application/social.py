@@ -8,11 +8,12 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Protocol, cast
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.models.account import DeviceRow, UserAccountRow, UserSessionRow
@@ -47,13 +48,143 @@ class SocialError(RuntimeError):
         super().__init__(code)
 
 
+class WavePush(Protocol):
+    def subscription(
+        self, endpoint: str, public_key: str, auth_secret: str
+    ) -> tuple[str, bytes, bytes]: ...
+    def send(
+        self,
+        topic: str,
+        public_key: bytes,
+        auth_secret: bytes,
+        ttl: int,
+        invitation_id: UUID,
+        expires_at: datetime,
+    ) -> int: ...
+
+
 class SocialService:
     """PostgreSQL-only authoritative S1C transitions; no social cache or broker."""
 
     def __init__(
-        self, sessions: sessionmaker[Session], private_key: ec.EllipticCurvePrivateKey | None
+        self,
+        sessions: sessionmaker[Session],
+        private_key: ec.EllipticCurvePrivateKey | None,
+        *,
+        wave_push: WavePush | None = None,
     ) -> None:
         self._sessions, self._private_key = sessions, private_key
+        self.wave_push = wave_push
+
+    def update_wave_push(
+        self,
+        principal: Principal,
+        now: datetime,
+        subscription: tuple[str, str, str] | None,
+    ) -> dict[str, object]:
+        if self.wave_push is None:
+            raise SocialError("wave_push_unavailable")
+        try:
+            parsed = (
+                self.wave_push.subscription(*subscription) if subscription is not None else None
+            )
+        except ValueError:
+            raise SocialError("wave_push_endpoint_invalid") from None
+        with self._sessions.begin() as s:
+            self._active_principal(s, principal, now)
+            self._rate(s, "WAVE_PUSH_UPDATE", str(principal.device_id), 30, now)
+            values = {"user": principal.user_id, "device": principal.device_id}
+            if parsed is None:
+                s.execute(
+                    text("""DELETE FROM social.wave_push_subscription
+                    WHERE user_id=:user AND device_id=:device"""),
+                    values,
+                )
+            else:
+                topic, public_key, auth = parsed
+                try:
+                    s.execute(
+                        text("""
+                        INSERT INTO social.wave_push_subscription (user_id,device_id,topic,public_key,auth_secret)
+                        VALUES (:user,:device,:topic,:key,:auth)
+                        ON CONFLICT (device_id) DO UPDATE SET topic=EXCLUDED.topic,
+                            public_key=EXCLUDED.public_key,auth_secret=EXCLUDED.auth_secret
+                    """),
+                        {**values, "topic": topic, "key": public_key, "auth": auth},
+                    )
+                except IntegrityError:
+                    raise SocialError("wave_push_endpoint_invalid") from None
+        return {"registered": parsed is not None}
+
+    def dispatch_wave_push(self, now: datetime) -> bool:
+        sender = self.wave_push
+        if sender is None:
+            return False
+        with self._sessions.begin() as s:
+            delivery = (
+                s.execute(
+                    text("""
+                SELECT q.invitation_id, q.device_id, q.attempts, i.expires_at, sub.topic,
+                    sub.public_key, sub.auth_secret,
+                    (i.state='PENDING' AND i.expires_at>:now AND room.state='OPEN'
+                    AND room.room_epoch=i.room_epoch AND room.expires_at>:now
+                    AND dev.revoked_at IS NULL AND owner.status='ACTIVE'
+                    AND EXISTS (SELECT FROM account.user_session auth
+                        WHERE auth.device_id=dev.device_id AND auth.user_id=dev.user_id
+                        AND auth.revoked_at IS NULL AND auth.expires_at>:now)) AS live
+                FROM social.wave_push_delivery q
+                JOIN social.wave_push_subscription sub ON sub.device_id=q.device_id
+                JOIN social.friend_room_invitation i ON i.invitation_id=q.invitation_id
+                JOIN wave.room room ON room.room_id=i.room_id
+                JOIN account.device dev ON dev.device_id=q.device_id
+                JOIN account.user_account owner ON owner.user_id=dev.user_id
+                WHERE q.next_attempt_at<=:now
+                ORDER BY q.next_attempt_at,q.invitation_id,q.device_id
+                LIMIT 1 FOR UPDATE OF sub SKIP LOCKED
+            """),
+                    {"now": now},
+                )
+                .mappings()
+                .first()
+            )
+            if delivery is None:
+                return False
+            key = {"invitation": delivery["invitation_id"], "device": delivery["device_id"]}
+            if delivery["live"]:
+                ttl = max(1, int((delivery["expires_at"] - now).total_seconds()))
+                status = sender.send(
+                    delivery["topic"],
+                    delivery["public_key"],
+                    delivery["auth_secret"],
+                    ttl,
+                    delivery["invitation_id"],
+                    delivery["expires_at"],
+                )
+                if status in (404, 410):
+                    s.execute(
+                        text("DELETE FROM social.wave_push_subscription WHERE device_id=:device"),
+                        key,
+                    )
+                    return True
+                if (status in (408, 429) or status >= 500) and delivery["attempts"] < 5:
+                    retry_at = min(
+                        delivery["expires_at"],
+                        now + timedelta(seconds=5 * 2 ** delivery["attempts"]),
+                    )
+                    s.execute(
+                        text("""
+                        UPDATE social.wave_push_delivery SET attempts=attempts+1, next_attempt_at=:retry
+                        WHERE invitation_id=:invitation AND device_id=:device
+                    """),
+                        {**key, "retry": retry_at},
+                    )
+                    return True
+            s.execute(
+                text("""DELETE FROM social.wave_push_delivery
+                WHERE invitation_id=:invitation AND device_id=:device"""),
+                key,
+            )
+        return True
 
     def contact_card(self, principal: Principal, now: datetime) -> dict[str, object]:
         if self._private_key is None:
@@ -905,6 +1036,16 @@ class SocialService:
                 created_at=now,
             )
             s.add(invite)
+            if self.wave_push is not None:
+                s.flush()
+                s.execute(
+                    text("""
+                    INSERT INTO social.wave_push_delivery (invitation_id,device_id,next_attempt_at)
+                    SELECT :invitation, sub.device_id, :now FROM social.wave_push_subscription sub
+                    WHERE sub.user_id=:target
+                """),
+                    {"invitation": invite.invitation_id, "now": now, "target": target},
+                )
             result = self._invite_view(invite, now)
             self._receipt(
                 s,

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI, Request
 from starlette.testclient import TestClient
 
+from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.music_discovery import (
@@ -55,7 +58,14 @@ class Provider:
         return MusicDiscoveryPage((), limit, offset, 0, 0)
 
 
-def app(provider: Provider, *, enabled: bool = True, configured: bool = True) -> FastAPI:
+def app(
+    provider: Provider,
+    *,
+    enabled: bool = True,
+    configured: bool = True,
+    artwork_cache: CatalogPageCache | None = None,
+    artwork_reader: Callable[[Principal, str], bytes | None] | None = None,
+) -> FastAPI:
     def authenticated(request: Request) -> None:
         if request.headers.get("Authorization") != "Bearer owner":
             raise ApiError("auth_invalid", "Authentication is unavailable.", 401)
@@ -69,7 +79,7 @@ def app(provider: Provider, *, enabled: bool = True, configured: bool = True) ->
     install_error_handlers(application)
     application.include_router(
         create_music_discovery_router(
-            MusicDiscoveryService(factory) if configured else None,
+            MusicDiscoveryService(factory, artwork_cache, artwork_reader) if configured else None,
             authenticated=authenticated,
             enabled=enabled,
         ),
@@ -183,3 +193,26 @@ def test_exact_name_lookup_requires_an_account_even_for_a_cached_result() -> Non
         )
         assert response.status_code == 200
         assert response.json() == {"artist_mbid": None}
+
+
+def test_deferred_cover_returns_retry_then_serves_the_saved_image() -> None:
+    cover = b"\xff\xd8\xffcover"
+    cache = Mock()
+    cache.saved.return_value = None
+    cache.saved_artwork.return_value = None
+    cache.read_artwork.side_effect = lambda _key, fetch: fetch()
+    reader = Mock(return_value=cover)
+    with TestClient(app(Provider(), artwork_cache=cache, artwork_reader=reader)) as client:
+        route = f"/api/v1/music/discovery/releases/{uuid4()}/cover"
+        headers = {"Authorization": "Bearer owner"}
+        assert client.get(route, params={"deferred": True}).status_code == 401
+        reader.assert_not_called()
+        pending = client.get(route, params={"deferred": True}, headers=headers)
+        assert pending.status_code == 202 and pending.content == b""
+        assert pending.headers["Retry-After"] == "2"
+        reader.assert_called_once()
+        cache.saved_artwork.return_value = (cover, None)
+        ready = client.get(route, params={"deferred": True}, headers=headers)
+        assert ready.status_code == 200 and ready.content == cover
+        assert ready.headers["Content-Type"] == "image/jpeg"
+        reader.assert_called_once()

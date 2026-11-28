@@ -102,6 +102,12 @@ class PresenceHeartbeatBody(StrictBody):
     operation_id: UUID
 
 
+class WavePushBody(StrictBody):
+    endpoint: str = Field(min_length=1, max_length=1000)
+    public_key: str = Field(min_length=87, max_length=87)
+    auth: str = Field(min_length=22, max_length=22)
+
+
 class ProfileStatisticsSettingsBody(StrictBody):
     operation_id: UUID
     expected_revision: Annotated[StrictInt, Field(ge=0, le=9_223_372_036_854_775_807)]
@@ -158,7 +164,13 @@ def create_social_router(
                         "room_invitation_unavailable",
                         "public_id_not_found",
                     }
-                    else (401 if error.code == "auth_attention_required" else 409)
+                    else (
+                        401
+                        if error.code == "auth_attention_required"
+                        else 503
+                        if error.code == "wave_push_unavailable"
+                        else 409
+                    )
                 )
             )
             raise ApiError(
@@ -172,6 +184,20 @@ def create_social_router(
     def private(response: Response) -> None:
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
+
+    @router.put("/wave-push")
+    def register_wave_push(request: Request, body: WavePushBody, response: Response) -> object:
+        private(response)
+        return call(
+            lambda: service.update_wave_push(
+                p(request), n(), (body.endpoint, body.public_key, body.auth)
+            )
+        )
+
+    @router.delete("/wave-push")
+    def unregister_wave_push(request: Request, response: Response) -> object:
+        private(response)
+        return call(lambda: service.update_wave_push(p(request), n(), None))
 
     @public_id_router.get("/public-id")
     def public_id_get(request: Request) -> object:

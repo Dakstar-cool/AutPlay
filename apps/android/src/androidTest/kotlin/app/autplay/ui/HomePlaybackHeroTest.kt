@@ -2,32 +2,47 @@ package app.autplay.ui
 
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
+import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.ui.player.MarqueeTrackTitle
+import kotlin.math.ceil
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -44,6 +59,7 @@ class HomePlaybackHeroTest {
         var playerOpens = 0
         var toggles = 0
         var likedTrack: String? = null
+        var sought: Long? = null
         composeRule.setContent {
             Box(Modifier.width(320.dp)) {
                 AutPlayTheme {
@@ -62,12 +78,30 @@ class HomePlaybackHeroTest {
                         onPlayTrack = {},
                         onTogglePlayPause = { toggles += 1 },
                         onLike = { likedTrack = it },
+                        playerState = PlaybackPresentationState(
+                            mediaId = "entry",
+                            durationMs = 120_000,
+                            isSeekable = true,
+                            seekEnabled = true,
+                            controls = PlaybackControlGate.Allowed,
+                        ),
+                        onSeek = { sought = it },
                     )
                 }
             }
         }
 
-        composeRule.onNodeWithTag("hero-open-artist").performClick()
+        val artist = composeRule.onNodeWithTag("hero-open-artist")
+        val cover = composeRule.onNodeWithTag("home-cover-0").getUnclippedBoundsInRoot()
+        val title = composeRule.onNodeWithTag("home-track-title").getUnclippedBoundsInRoot()
+        val artistBounds = artist.getUnclippedBoundsInRoot()
+        val avatar = composeRule.onNodeWithTag("hero-artist-avatar")
+        assertEquals(8.dp.value, (avatar.getUnclippedBoundsInRoot().top - cover.bottom).value, 1f)
+        assertTrue(title.bottom <= artistBounds.top)
+        artist.performClick()
+        avatar.performClick()
+        composeRule.onNodeWithContentDescription(context.getString(R.string.player_seek_description))
+            .performTouchInput { click(center) }
         composeRule.onNodeWithTag("home-playback-hero").assertIsDisplayed()
         composeRule.onNodeWithTag("artwork-placeholder", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithContentDescription(context.getString(R.string.action_pause))
@@ -80,11 +114,50 @@ class HomePlaybackHeroTest {
             .assertIsDisplayed().performClick()
 
         composeRule.runOnIdle {
-            assertEquals(1, artistOpens)
+            assertEquals(2, artistOpens)
+            assertEquals(60_000f, checkNotNull(sought).toFloat(), 1_000f)
             assertEquals(1, toggles)
             assertEquals("track", likedTrack)
             assertEquals(1, playerOpens)
         }
+    }
+
+    @Test
+    fun onlyOverflowingTitleScrollsAndPausesAtTheStartOfEachCycle() {
+        val longTitle = "Нарисованный роман"
+        var travelMillis = 0L
+        composeRule.mainClock.autoAdvance = false
+        composeRule.setContent {
+            AutPlayTheme {
+                val density = LocalDensity.current
+                val style = androidx.compose.material3.MaterialTheme.typography.titleLarge
+                val titleWidth = rememberTextMeasurer().measure(longTitle, style, softWrap = false, maxLines = 1).size.width
+                travelMillis = with(density) { ceil((titleWidth + 24.dp.roundToPx()) / 32.dp.toPx() * 1000).toLong() }
+                Column {
+                    MarqueeTrackTitle(longTitle, Modifier.width(140.dp).testTag("long-title"), animations = true)
+                    MarqueeTrackTitle("Старт", Modifier.width(140.dp).testTag("short-title"), animations = true)
+                }
+            }
+        }
+        val longPill = composeRule.onNodeWithTag("long-title")
+        val shortPill = composeRule.onNodeWithTag("short-title")
+        composeRule.mainClock.advanceTimeBy(96)
+        composeRule.onNodeWithText(longTitle).assertIsDisplayed()
+        assertEquals(shortPill.getUnclippedBoundsInRoot().height, longPill.getUnclippedBoundsInRoot().height)
+        val atStart = longPill.captureToImage().asAndroidBitmap()
+        val shortTitle = shortPill.captureToImage().asAndroidBitmap()
+        composeRule.mainClock.advanceTimeBy(800)
+        val scrolling = longPill.captureToImage().asAndroidBitmap()
+        assertFalse(atStart.sameAs(scrolling))
+
+        // At the next wrap, the title stays at its starting offset for 500 ms.
+        composeRule.mainClock.advanceTimeBy(travelMillis - 240)
+        assertTrue(atStart.sameAs(longPill.captureToImage().asAndroidBitmap()))
+        composeRule.mainClock.advanceTimeBy(320)
+        assertTrue(atStart.sameAs(longPill.captureToImage().asAndroidBitmap()))
+        composeRule.mainClock.advanceTimeBy(240)
+        assertFalse(atStart.sameAs(longPill.captureToImage().asAndroidBitmap()))
+        assertTrue(shortTitle.sameAs(shortPill.captureToImage().asAndroidBitmap()))
     }
 
     @Test

@@ -27,9 +27,10 @@ internal fun buildLibraryTrackSummaries(
     downloadedTrackIds: Set<String>,
     serverConnected: Boolean,
     untitledTrack: String,
+    removedOnly: Boolean = false,
 ): List<CoreTrackSummary> {
     val audioByTrack = audioStates.groupBy(CoreLocalAudioSummary::stableId)
-    return entries.asSequence().filterNot(CoreLibraryEntrySummary::removed).mapIndexed { index, entry ->
+    return entries.asSequence().filter { it.removed == removedOnly }.mapIndexed { index, entry ->
         val audio = audioByTrack[entry.localUserTrackRefId].orEmpty()
         val downloaded = entry.localUserTrackRefId in downloadedTrackIds
         CoreTrackSummary(
@@ -40,6 +41,7 @@ internal fun buildLibraryTrackSummaries(
             sourceOrder = index,
             loved = entry.loved,
             onDevice = entry.onDevice,
+            removed = entry.removed,
             canRemove = entry.localLibraryEntryId != null || entry.loved,
             downloaded = downloaded,
             availability = resolveTrackAvailability(

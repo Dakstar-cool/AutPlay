@@ -174,6 +174,8 @@ from .social import (
     SocialOperationReceiptRow,
     SocialRateWindowRow,
     UserBlockRow,
+    WavePushDeliveryRow,
+    WavePushSubscriptionRow,
 )
 from .sona_native_capture import SonaNativeCaptureRow
 from .sync import (
@@ -296,6 +298,8 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     ProfileStatisticsSettingsRow,
     PresenceHeartbeatRow,
     FriendRoomInvitationRow,
+    WavePushDeliveryRow,
+    WavePushSubscriptionRow,
     SocialOperationReceiptRow,
     SocialRateWindowRow,
     GuestInvitationRow,

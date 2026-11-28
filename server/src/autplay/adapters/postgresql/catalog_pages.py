@@ -1,23 +1,29 @@
 """Durable public metadata pages, with a single provider read per cache key."""
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from time import monotonic
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+from autplay.adapters.postgresql.catalog_images import image_bytes, store_image
 from autplay.adapters.postgresql.models import CatalogBrowsePageRow
 from autplay.adapters.postgresql.shared_catalog import (
     OWNER_AUDIO,
     OWNER_CATALOG_DOWNLOAD,
     PUBLISHED_AUDIO,
+)
+from autplay.domain.catalogue_context import (
+    CatalogueContextEntity,
+    CatalogueTrackCard,
+    parse_catalogue_card,
 )
 from autplay.ports.track_metadata import MetadataProviderError
 
@@ -224,19 +230,111 @@ class CatalogPageCache:
             page = session.get(CatalogBrowsePageRow, key)
             return (page.document, page.observed_at) if page is not None else None
 
+    def saved_artwork(self, key: str) -> tuple[bytes | None, datetime] | None:
+        with self.sessions() as session:
+            page = session.get(CatalogBrowsePageRow, key)
+            return (image_bytes(session, page.document), page.observed_at) if page else None
+
+    def read_artwork(self, key: str, refresh: Callable[[], bytes | None]) -> bytes | None:
+        def prepare(session: Session, document: dict[str, object]) -> dict[str, object]:
+            data = document.get("bytes")
+            return {"image_sha256": store_image(session, data)} if isinstance(data, bytes) else {}
+
+        def keep(document: dict[str, object]) -> bool:
+            return "image_sha256" in document or "image" in document
+
+        document = self.update(key, lambda _: {"bytes": refresh()}, retain=keep, prepare=prepare)
+        with self.sessions() as session:
+            return image_bytes(session, document)
+
+    def remember_cards(self, rows: Sequence[object]) -> None:
+        documents = {}
+        for row in rows[:5000]:
+            if not isinstance(row, dict):
+                continue
+            kind = row.get("entity_type")
+            if kind not in {"artist", "release", "recording", "release_track"}:
+                continue
+            try:
+                identity = UUID(str(row.get("entity_id")))
+            except ValueError:
+                continue
+            if row.get("id") != f"musicbrainz:{kind}:{identity}" or not row.get("title"):
+                continue
+            public = {
+                k: v
+                for k, v in row.items()
+                if k not in {"vault_available", "playable_recording_id"}
+            }
+            documents[f"musicbrainz:card-v1:{kind}:{identity}"] = public
+        self._remember(documents, touch=False)
+
+    @staticmethod
+    def _track_key(entity_type: CatalogueContextEntity, entity: UUID, release: UUID | None) -> str:
+        return f"musicbrainz:lookup-v1:{entity_type}:{release or '-'}:{entity}"
+
+    def remember_tracks(self, cards: Sequence[CatalogueTrackCard]) -> None:
+        documents: dict[str, dict[str, object]] = {
+            self._track_key(card.entity_type, card.entity_id, card.release_mbid): dict(
+                card.document()
+            )
+            for card in cards
+        }
+        self._remember(documents, touch=True)
+
+    def saved_track(
+        self, entity_type: CatalogueContextEntity, entity: UUID, release: UUID | None
+    ) -> tuple[CatalogueTrackCard, datetime] | None:
+        saved = self.saved(self._track_key(entity_type, entity, release))
+        if saved is None:
+            return None
+        document, observed_at = saved
+        try:
+            card = parse_catalogue_card(document)
+        except ValueError:
+            return None
+        if (card.entity_type, card.entity_id, card.release_mbid) != (entity_type, entity, release):
+            return None
+        return card, observed_at
+
+    def _remember(self, documents: dict[str, dict[str, object]], *, touch: bool) -> None:
+        if not documents:
+            return
+        now = datetime.now(UTC)
+        with self.sessions.begin() as session:
+            statement = insert(CatalogBrowsePageRow).values(
+                [
+                    {"page_key": key, "document": doc, "observed_at": now}
+                    for key, doc in sorted(documents.items())
+                ]
+            )
+            session.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[CatalogBrowsePageRow.page_key],
+                    set_={"document": statement.excluded.document, "observed_at": now},
+                    where=None
+                    if touch
+                    else CatalogBrowsePageRow.document.is_distinct_from(
+                        statement.excluded.document
+                    ),
+                )
+            )
+
     def update(
         self,
         key: str,
         refresh: Callable[[dict[str, object] | None], dict[str, object]],
         *,
         pending: Callable[[dict[str, object]], bool] | None = None,
+        retain: Callable[[dict[str, object]], bool] | None = None,
+        prepare: Callable[[Session, dict[str, object]], dict[str, object]] | None = None,
     ) -> dict[str, object]:
         with self.sessions.begin() as session:
             cutoff = datetime.now(UTC) - timedelta(hours=12)
             page = session.get(CatalogBrowsePageRow, key)
             if (
                 page is not None
-                and page.observed_at >= cutoff
+                and (page.observed_at >= cutoff or bool(retain and retain(page.document)))
                 and not (pending and pending(page.document))
             ):
                 return page.document
@@ -261,7 +359,7 @@ class CatalogPageCache:
             page = session.get(CatalogBrowsePageRow, key, populate_existing=True)
             if (
                 page is not None
-                and page.observed_at >= cutoff
+                and (page.observed_at >= cutoff or bool(retain and retain(page.document)))
                 and not (pending and pending(page.document))
             ):
                 return page.document
@@ -286,6 +384,8 @@ class CatalogPageCache:
                     if page is not None:
                         return page.document
                 raise
+            if prepare is not None:
+                document = prepare(session, document)
             is_query = key.startswith("musicbrainz:query-v1:")
             if is_query:
                 # Another query can evict this key while its provider request is running.
@@ -300,8 +400,18 @@ class CatalogPageCache:
                 result.on_conflict_do_update(
                     index_elements=[CatalogBrowsePageRow.page_key],
                     set_={"document": result.excluded.document, "observed_at": observed},
+                    where=None
+                    if prepare is None
+                    else ~or_(
+                        CatalogBrowsePageRow.document.has_key("image"),
+                        CatalogBrowsePageRow.document.has_key("image_sha256"),
+                    ),
                 )
             )
+            if prepare is not None:
+                current = session.get(CatalogBrowsePageRow, key, populate_existing=True)
+                assert current is not None
+                return current.document
             if is_query:
                 session.execute(
                     text("""

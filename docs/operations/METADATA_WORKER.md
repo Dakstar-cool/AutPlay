@@ -135,10 +135,22 @@ identical resources share one fetch. Positive images are reused by digest and su
 for seven days. The collector revisits interrupted lookups. Sustained Bandcamp rate limits
 defer that batch; a later invocation with the same cache resumes its missing artwork. It rechecks the owner, recording,
 duration and current labels under the sync publication lock before publishing each change.
-The final step also refreshes existing account references to published Vault recordings.
-Use `--yandex`, `--publisher` or `--archive-candidates` for the additional sources. Use `--catalog-handles-only` for that step alone, or `--cached-searches` to apply updated
+The importer also refreshes existing account references to published Vault recordings.
+The image index links verified Cover Art Archive images and Deezer portraits by their
+provider IDs to the existing SHA-256 image store. Run with `--index-saved-artwork-only`
+to build that index from existing Vault metadata without fetching images. Re-running
+the index reuses completed links.
+Use `--yandex`, `--publisher` or `--archive-candidates` for the additional sources. Use `--catalog-handles-only` to refresh account references by itself, or `--cached-searches` to apply updated
 matching rules to the saved search responses. With `--offline`, image bytes also come exclusively from the cache. Progress counts distinguish newly saved
 covers from track references with a portrait.
+
+Public catalogue reads retain metadata-only cards under their MusicBrainz IDs even when
+the recording has no Vault audio. A later track selection can reuse the validated tags
+for that exact recording or release-track ID. Catalogue pages return before optional image requests
+to providers. Android reads saved images from Sona and can reuse its disk cache when
+Sona is unreachable. A release-group cover can illustrate a card with no exact cover.
+An explicit edition selection still requires exact edition artwork. The audio metadata
+worker can reuse a stored cover immediately for a confirmed edition.
 
 For a residual cohort, use `scripts/vault_artwork_recovery.py` with the same database and cache
 options, a new `--cohort NAME`, and `--mode audit`. The immutable manifest records each

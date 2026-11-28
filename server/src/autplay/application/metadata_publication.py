@@ -7,6 +7,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from autplay.adapters.postgresql.catalog_images import retain_public_artwork
 from autplay.adapters.postgresql.models import SyncEventRow, UserTrackRefRow
 from autplay.adapters.postgresql.models.track_metadata import (
     TrackMetadataRevisionRow,
@@ -89,6 +90,7 @@ def _write_metadata_revision(
     ref.updated_at = row.updated_at
     view = metadata_view(row)
     session.flush()
+    retain_public_artwork(session, row)
     session.add(
         TrackMetadataRevisionRow(
             user_track_ref_id=ref.user_track_ref_id,

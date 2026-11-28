@@ -115,7 +115,8 @@ internal fun LegacySecondaryRouteRenderer(
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (state.destination != UiDestination.Profile && !state.destination.isSettingsDestination) {
+        if (state.destination != UiDestination.Profile && state.destination != UiDestination.WaveRooms &&
+            !state.destination.isSettingsDestination) {
             Text(text = stringResource(state.destination.labelRes), style = MaterialTheme.typography.headlineSmall)
         }
         when (state.view) {
@@ -183,6 +184,8 @@ internal fun LegacySecondaryRouteRenderer(
                 settings = state.settings,
                 libraryEntries = state.libraryEntries,
                 onOpenProfile = { actions.navigate(UiDestination.SettingsAccount) },
+                social = state.social.takeIf { state.socialAvailable },
+                socialActions = actions.social,
             )
             "Server" -> ServerFeaturesScreen(
                 isBound = state.isProfileBound,

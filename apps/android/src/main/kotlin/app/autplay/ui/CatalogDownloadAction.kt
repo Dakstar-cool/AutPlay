@@ -156,7 +156,9 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                     previousError !in setOf("catalog_download_missing", "music_operation_conflict")
                 val op = operation?.takeIf { resume } ?: UUID.randomUUID().toString()
                 starting = op
-                store.begin(target, op, requested.orEmpty(), missing)
+                store.begin(target, op, requested.orEmpty(), missing,
+                    artistTitle = itemTitle.takeIf { kind == "artist" },
+                    artistFromCatalog = (libraryArtist == null).takeIf { kind == "artist" })
                 CatalogDownloadWorker.enqueue(context, profile, user, op, kind, if (tracks == null) artistMbid ?: id else op, false, true,
                     resolveArtist = libraryArtist?.takeIf { artistMbid == null })
             }, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {

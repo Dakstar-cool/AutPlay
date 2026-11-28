@@ -15,7 +15,12 @@ import androidx.compose.ui.test.performTextInput
 import app.autplay.WaveRoomActions
 import app.autplay.WaveRoomScreen
 import app.autplay.application.library.CoreLibraryEntrySummary
+import app.autplay.application.social.FriendSummary
+import app.autplay.application.social.FriendshipStatus
+import app.autplay.application.social.SocialRuntimeState
+import app.autplay.application.social.SocialSnapshot
 import app.autplay.application.wave.WaveQueueItem
+import app.autplay.ui.social.SocialActions
 import app.autplay.application.wave.WaveUiState
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -69,6 +74,29 @@ class WaveRoomScreenTest {
         compose.onNodeWithTag("wave-join").performScrollTo().performClick().assertIsNotEnabled()
         compose.onNodeWithTag("wave-create").assertIsNotEnabled()
         compose.runOnIdle { assertEquals("01ABCDEFGH", joined) }
+    }
+
+    @Test fun hostCanInviteAConfirmedFriendFromTheRoom() {
+        val friend = "11111111-1111-4111-8111-111111111111"
+        val unconfirmed = "22222222-2222-4222-8222-222222222222"
+        var invited: String? = null
+        compose.setContent {
+            AutPlayTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    WaveRoomScreen(WaveUiState(roomId = "room", isHost = true), available = true,
+                        social = SocialRuntimeState(snapshot = SocialSnapshot(friends = listOf(
+                            FriendSummary(friend, "Anna", FriendshipStatus.FRIEND),
+                            FriendSummary(unconfirmed, "Denis", FriendshipStatus.PENDING_OUTBOUND),
+                        ))),
+                        socialActions = SocialActions(inviteFriend = { invited = it }),
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("wave-invite-friends").performScrollTo().performClick()
+        compose.onNodeWithTag("wave-invite-friend-$unconfirmed").assertDoesNotExist()
+        compose.onNodeWithTag("wave-invite-friend-$friend").performClick()
+        compose.runOnIdle { assertEquals(friend, invited) }
     }
 
     @Test fun memberSeesQueueAndLeaveWithoutHostControls() {

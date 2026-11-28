@@ -1,5 +1,7 @@
 package app.autplay.application.wave
 
+import android.content.Context
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.room3.Room
 import androidx.room3.useWriterConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
@@ -22,6 +24,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,23 +33,33 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class WaveRoomLifecycleTest {
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val restartPhase = InstrumentationRegistry.getArguments().getString("waveRestartPhase")
     private lateinit var database: AutPlayDatabase
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var coordinator: WaveCoordinator? = null
 
     @Before fun setup() = runBlocking {
-        database = Room.inMemoryDatabaseBuilder<AutPlayDatabase>(ApplicationProvider.getApplicationContext<android.content.Context>())
-            .setDriver(BundledSQLiteDriver()).build()
-        database.libraryDao().upsertTrackRef(UserTrackRefEntity(
-            TRACK, null, null, RECORDING, "RESOLVED", "Room song", "AutPlay", null, 120_000,
-            1.0, "CLEAN", 1, 0, 1, 1, null, PROFILE,
-        ))
+        if (restartPhase == "seed") context.deleteDatabase(RESTART_DB)
+        val builder = if (restartPhase == null) {
+            Room.inMemoryDatabaseBuilder<AutPlayDatabase>(context)
+        } else {
+            Room.databaseBuilder<AutPlayDatabase>(context, RESTART_DB)
+        }
+        database = builder.setDriver(BundledSQLiteDriver()).build()
+        if (restartPhase != "verify") {
+            database.libraryDao().upsertTrackRef(UserTrackRefEntity(
+                TRACK, null, null, RECORDING, "RESOLVED", "Room song", "AutPlay", null, 120_000,
+                1.0, "CLEAN", 1, 0, 1, 1, null, PROFILE,
+            ))
+        }
     }
 
     @After fun cleanup() {
         coordinator?.close()
         scope.cancel()
         database.close()
+        if (restartPhase == "verify") context.deleteDatabase(RESTART_DB)
     }
 
     @Test fun createQueueStartPauseAndCloseApplyPlaybackExactlyOnce() = runBlocking {
@@ -79,6 +92,58 @@ class WaveRoomLifecycleTest {
         assertNull(room.uiState.value.roomId)
         assertEquals(WaveRuntimeState.CLOSED, room.uiState.value.state)
         assertNull(database.queueDao().activeSnapshotOnce())
+    }
+
+    @Test fun restartedCoordinatorRestoresTheActiveRoomAndClearsItWhenExpired() = runBlocking {
+        val transport = Transport()
+        val initial = createCoordinator(transport, Player())
+        initial.create()
+        initial.enqueueRecording(RECORDING)
+        assertTrue(initial.startFirstQueued())
+        val snapshot = database.queueDao().activeSnapshotOnce()!!.queueSnapshotId
+        initial.close()
+
+        val player = Player()
+        val restarted = createCoordinator(transport, player)
+        restarted.resumeActiveRoom("another-profile")
+        assertNull(restarted.uiState.value.roomId)
+        restarted.resumeActiveRoom(PROFILE)
+        withTimeout(5_000) { restarted.uiState.first { it.state == WaveRuntimeState.PLAYING } }
+        assertTrue(restarted.uiState.value.isHost)
+        assertEquals(snapshot, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+        assertEquals(1, player.starts)
+
+        transport.unavailable = true
+        restarted.recover(ROOM)
+        assertNull(restarted.uiState.value.roomId)
+        assertNull(database.queueDao().activeSnapshotOnce())
+        assertEquals(1, player.restores)
+    }
+
+    @Test fun roomAndHostControlsSurviveAndroidProcessRestart() = runBlocking {
+        assumeTrue(restartPhase in setOf("seed", "verify"))
+        val transport = Transport()
+        val player = Player()
+        val room = createCoordinator(transport, player)
+        if (restartPhase == "seed") {
+            room.create()
+            room.enqueueRecording(RECORDING)
+            assertTrue(room.startFirstQueued())
+            assertEquals(ROOM, room.uiState.value.roomId)
+            assertNotNull(database.queueDao().activeSnapshotOnce())
+        } else {
+            transport.queued = true
+            transport.sequence = 1
+            transport.play()
+            assertNotNull(database.queueDao().activeSnapshotOnce())
+            room.resumeActiveRoom(PROFILE)
+            withTimeout(5_000) { room.uiState.first { it.state == WaveRuntimeState.PLAYING } }
+            assertEquals(ROOM, room.uiState.value.roomId)
+            assertTrue(room.uiState.value.isHost)
+            assertEquals(1, player.starts)
+            room.pauseRoom()
+            assertEquals("PAUSE", transport.command?.kind)
+        }
     }
 
     @Test fun memberAppliesLiveInvalidationWithoutOpeningAnotherSocket() = runBlocking {
@@ -306,6 +371,7 @@ class WaveRoomLifecycleTest {
         var connections = 0
         var closed = false
         var left = false
+        var unavailable = false
         lateinit var event: (WaveEvent) -> Unit
         var blockSnapshot: CompletableDeferred<Unit>? = null
         val snapshotEntered = CompletableDeferred<Unit>()
@@ -316,6 +382,7 @@ class WaveRoomLifecycleTest {
         override suspend fun create(allowUserIds: List<String>): WaveSnapshot = state().copy(roomCode = "01ABCDEFGH")
         override suspend fun joinByCode(code: String): WaveSnapshot = state()
         override suspend fun snapshot(roomId: String): WaveSnapshot {
+            if (unavailable) throw WaveRoomUnavailableException()
             blockSnapshot?.let { snapshotEntered.complete(Unit); it.await() }
             return state()
         }
@@ -345,6 +412,7 @@ class WaveRoomLifecycleTest {
     }
 
     private companion object {
+        const val RESTART_DB = "wave-process-restart-test.db"
         val ROOM = UUID(0, 701).toString()
         val PROFILE = UUID(0, 702).toString()
         val TRACK = UUID(0, 703).toString()

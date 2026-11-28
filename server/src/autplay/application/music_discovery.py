@@ -1,12 +1,13 @@
 """Private catalogue reads over one explicitly owned provider context per operation."""
 
-import base64
 import hashlib
 import json
+import logging
 import re
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, suppress
 from datetime import UTC, datetime, timedelta
+from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 from uuid import UUID
@@ -16,6 +17,13 @@ from autplay.adapters.discogs_tracklist import (
     discogs_edition,
     edition_choices,
     linked_discogs,
+)
+from autplay.adapters.postgresql.catalog_images import (
+    artist_artwork_key,
+    deezer_portrait_key,
+    edition_artwork_key,
+    group_artwork_key,
+    release_artwork_key,
 )
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.public_track_metadata import _lucene, is_cover_url
@@ -40,6 +48,11 @@ type MusicDiscoveryProviderFactory = Callable[
 ]
 
 
+def _public_cards(document: dict[str, object]) -> list[object]:
+    rows = document.get("items")
+    return rows if isinstance(rows, list) else []
+
+
 class MusicDiscoveryService:
     def __init__(
         self,
@@ -52,8 +65,9 @@ class MusicDiscoveryService:
         self.page_cache = page_cache
         self.read_public = read_public
         self.discogs_search = discogs_search
+        self._artwork_prefetch_slots = BoundedSemaphore(1)
 
-    def _image(self, principal: Principal, url: str) -> dict[str, object]:
+    def _image(self, principal: Principal, url: str) -> bytes | None:
         assert self.read_public is not None
         is_portrait = bool(image_url(url, "artist"))
         for _ in range(5):
@@ -61,9 +75,9 @@ class MusicDiscoveryService:
                 break
             data = self.read_public(principal, url)
             if data is None:
-                return {}
+                return None
             if data.startswith((bytes.fromhex("ffd8ff"), bytes.fromhex("89504e470d0a1a0a"))):
-                return {"image": base64.b64encode(data).decode("ascii")}
+                return data
             try:
                 url = json.loads(data)["redirect"]
                 if not isinstance(url, str):
@@ -85,11 +99,15 @@ class MusicDiscoveryService:
             pass
         raise MetadataProviderError("metadata_response_invalid", retryable=False)
 
-    def _cached_image(self, key: str, refresh: Callable[[], dict[str, object]]) -> bytes:
-        if self.read_public is None or self.page_cache is None:
-            raise MusicError("catalog_cover_missing", "Image unavailable.", 404)
+    @staticmethod
+    def _missing_image() -> MusicError:
+        return MusicError("catalog_cover_missing", "Image unavailable.", 404)
+
+    def _cached_image(self, key: str, refresh: Callable[[], bytes | None]) -> bytes:
+        if self.page_cache is None:
+            raise self._missing_image()
         try:
-            saved = self.page_cache.read(key, refresh).get("image")
+            saved = self.page_cache.read_artwork(key, refresh)
         except MetadataProviderError as exc:
             raise MusicError(
                 "catalog_cover_unavailable",
@@ -98,50 +116,176 @@ class MusicDiscoveryService:
                 retryable=exc.retryable,
                 retry_after_seconds=exc.retry_after_seconds,
             ) from exc
-        if not isinstance(saved, str):
-            raise MusicError("catalog_cover_missing", "Image unavailable.", 404)
-        return base64.b64decode(saved, validate=True)
+        if saved is None:
+            raise self._missing_image()
+        return saved
+
+    def _group_for_release(self, release: UUID) -> UUID | None:
+        if self.page_cache is None:
+            return None
+        card = self.page_cache.saved(f"musicbrainz:card-v1:release:{release}")
+        if card is None:
+            return None
+        try:
+            return UUID(str(card[0].get("release_group_id")))
+        except ValueError:
+            return None
 
     def release_cover(self, principal: Principal, release: UUID) -> bytes:
-        def refresh() -> dict[str, object]:
-            if image := self._image(
-                principal, f"https://coverartarchive.org/release/{release}/front-500"
-            ):
-                return image
-            doc = self._public_document(
-                principal,
-                f"https://musicbrainz.org/ws/2/release/{release}?inc=release-groups&fmt=json",
+        cache = self.page_cache
+        if cache is None:
+            raise self._missing_image()
+        exact_key = edition_artwork_key(release)
+        exact = cache.saved_artwork(exact_key)
+        if exact and exact[0]:
+            return exact[0]
+        known_group = self._group_for_release(release)
+
+        def refresh() -> bytes | None:
+            if known_group is not None:
+                saved_group = cache.saved_artwork(group_artwork_key(known_group))
+                if saved_group and saved_group[0]:
+                    return saved_group[0]
+            if self.read_public is None:
+                return None
+            image = cache.read_artwork(
+                exact_key,
+                lambda: self._image(
+                    principal, f"https://coverartarchive.org/release/{release}/front-500"
+                ),
             )
-            group = doc.get("release-group")
-            if doc.get("id") != str(release) or not isinstance(group, dict):
-                return {}
-            try:
-                identity = UUID(str(group.get("id")))
-            except ValueError:
-                return {}
-            return self._image(
-                principal, f"https://coverartarchive.org/release-group/{identity}/front-500"
+            if image is not None:
+                return image
+            identity = known_group
+            if identity is None:
+                doc = self._public_document(
+                    principal,
+                    f"https://musicbrainz.org/ws/2/release/{release}?inc=release-groups&fmt=json",
+                )
+                group = doc.get("release-group")
+                if doc.get("id") != str(release) or not isinstance(group, dict):
+                    return None
+                try:
+                    identity = UUID(str(group["id"]))
+                except KeyError, ValueError:
+                    return None
+            return cache.read_artwork(
+                group_artwork_key(identity),
+                lambda: self._image(
+                    principal, f"https://coverartarchive.org/release-group/{identity}/front-500"
+                ),
             )
 
-        return self._cached_image(f"coverartarchive:front-500:{release}", refresh)
+        return self._cached_image(release_artwork_key(release), refresh)
+
+    def _artwork_request(
+        self, principal: Principal, kind: str, identity: UUID | int
+    ) -> tuple[str, Callable[[], bytes]]:
+        if kind == "discogs" and isinstance(identity, int):
+            return (
+                f"discogs:release-thumb:{identity}",
+                lambda: self.discogs_release_cover(principal, identity),
+            )
+        if kind == "artist" and isinstance(identity, UUID):
+            return artist_artwork_key(identity), lambda: self.artist_portrait(principal, identity)
+        assert kind == "release" and isinstance(identity, UUID)
+        return release_artwork_key(identity), lambda: self.release_cover(principal, identity)
+
+    def _prefetch_artwork(self, jobs: list[Callable[[], bytes]]) -> None:
+        if not self._artwork_prefetch_slots.acquire(blocking=False):
+            return
+        try:
+            for job in jobs:
+                try:
+                    job()
+                except MusicError as error:
+                    if error.status_code == 503 and error.retryable:
+                        return
+                except Exception:
+                    logging.getLogger(__name__).warning("Catalog artwork prefetch failed")
+                    return
+        finally:
+            self._artwork_prefetch_slots.release()
+
+    def deferred_artwork(
+        self,
+        principal: Principal,
+        kind: str,
+        identity: UUID | int,
+        schedule: Callable[[Callable[[], None]], None],
+    ) -> bytes | None:
+        cache = self.page_cache
+        if cache is None:
+            raise self._missing_image()
+        key, job = self._artwork_request(principal, kind, identity)
+        if kind == "release" and isinstance(identity, UUID):
+            exact = cache.saved_artwork(edition_artwork_key(identity))
+            if exact and exact[0]:
+                return exact[0]
+        saved = cache.saved_artwork(key)
+        if saved and saved[0]:
+            return saved[0]
+        if kind == "release" and isinstance(identity, UUID):
+            group = self._group_for_release(identity)
+            if group is not None:
+                stored_group = cache.saved_artwork(group_artwork_key(group))
+                if stored_group and stored_group[0]:
+                    return stored_group[0]
+        if saved and datetime.now(UTC) - saved[1] < timedelta(hours=12):
+            raise self._missing_image()
+        if self.read_public is None:
+            raise self._missing_image()
+        schedule(lambda: self._prefetch_artwork([job]))
+        return None
+
+    def _observe_cards(
+        self,
+        principal: Principal,
+        rows: Sequence[object],
+        schedule: Callable[[Callable[[], None]], None] | None,
+    ) -> None:
+        cache = self.page_cache
+        if cache is None:
+            return
+        cache.remember_cards(rows)
+        if schedule is None or self.read_public is None:
+            return
+        jobs: dict[str, Callable[[], bytes]] = {}
+        for item in rows:
+            if len(jobs) >= 4:
+                break
+            if not isinstance(item, dict) or item.get("entity_type") not in {"artist", "release"}:
+                continue
+            try:
+                identity = UUID(str(item.get("entity_id")))
+            except ValueError:
+                continue
+            key, job = self._artwork_request(principal, item["entity_type"], identity)
+            jobs.setdefault(key, job)
+        if jobs:
+            schedule(lambda: self._prefetch_artwork(list(jobs.values())))
 
     def discogs_release_cover(self, principal: Principal, release: int) -> bytes:
-        def refresh() -> dict[str, object]:
+        def refresh() -> bytes | None:
+            if self.read_public is None:
+                return None
             doc = self._public_document(principal, f"https://api.discogs.com/releases/{release}")
             if doc.get("id") != release:
-                return {}
+                return None
             image = discogs_thumbnail(doc.get("thumb"))
-            return self._image(principal, image) if image else {}
+            return self._image(principal, image) if image else None
 
         return self._cached_image(f"discogs:release-thumb:{release}", refresh)
 
     def artist_portrait(self, principal: Principal, artist: UUID) -> bytes:
-        def refresh() -> dict[str, object]:
+        def refresh() -> bytes | None:
+            if self.read_public is None:
+                return None
             doc = self._public_document(
                 principal, f"https://musicbrainz.org/ws/2/artist/{artist}?inc=url-rels&fmt=json"
             )
             if doc.get("id") != str(artist):
-                return {}
+                return None
             ids = set()
             relations = doc.get("relations", [])
             if not isinstance(relations, list):
@@ -165,15 +309,22 @@ class MusicDiscoveryService:
                 ):
                     ids.add(match[1])
             if len(ids) != 1:
-                return {}
+                return None
             identity = ids.pop()
-            entry = self._public_document(principal, f"https://api.deezer.com/artist/{identity}")
-            photo = image_url(entry.get("picture_big"), "artist")
-            if str(entry.get("id")) != identity or not photo:
-                return {}
-            return self._image(principal, photo)
 
-        return self._cached_image(f"musicbrainz:artist-portrait:{artist}", refresh)
+            def profile_portrait() -> bytes | None:
+                entry = self._public_document(
+                    principal, f"https://api.deezer.com/artist/{identity}"
+                )
+                photo = image_url(entry.get("picture_big"), "artist")
+                if str(entry.get("id")) != identity or not photo:
+                    return None
+                return self._image(principal, photo)
+
+            assert self.page_cache is not None
+            return self.page_cache.read_artwork(deezer_portrait_key(identity), profile_portrait)
+
+        return self._cached_image(artist_artwork_key(artist), refresh)
 
     def artist_by_name(
         self, principal: Principal, name: str, country: str | None, note: str | None
@@ -285,6 +436,7 @@ class MusicDiscoveryService:
         *,
         limit: int = 25,
         offset: int = 0,
+        schedule: Callable[[Callable[[], None]], None] | None = None,
     ) -> dict[str, object]:
         try:
             query = discovery_query(query)
@@ -299,6 +451,7 @@ class MusicDiscoveryService:
             offset,
             lambda provider: provider.search(query, kind, limit=limit, offset=offset),
             key=f"query-v1:{kind.value}:{hashlib.sha256(query.encode()).hexdigest()}",
+            schedule=schedule,
             maximum_offset=MAX_DISCOVERY_OFFSET,
         )
 
@@ -354,10 +507,17 @@ class MusicDiscoveryService:
                 due = pending(data) or (
                     "retry_at" not in data and datetime.now(UTC) - observed >= timedelta(hours=12)
                 )
+            view = artist_overview_view(data, known_baseline)
+            rows: list[object] = [{"entity_type": "artist", "entity_id": str(artist)}]
+            for key_name in ("latest", "releases", "tracks"):
+                value = view.get(key_name)
+                if isinstance(value, dict) and isinstance(value.get("items"), list):
+                    rows.extend(value["items"])
+            self._observe_cards(principal, rows, schedule)
             if due and cache is not None:
                 schedule(update_saved)
             return {
-                **artist_overview_view(data, known_baseline),
+                **view,
                 "artist_mbid": str(artist),
                 "library_artist_id": (
                     cache.library_artist_id(principal.user_id, artist)
@@ -383,6 +543,7 @@ class MusicDiscoveryService:
         *,
         limit: int = 25,
         offset: int = 0,
+        schedule: Callable[[Callable[[], None]], None] | None = None,
     ) -> dict[str, object]:
         return self._read(
             principal,
@@ -390,6 +551,7 @@ class MusicDiscoveryService:
             offset,
             lambda provider: provider.artist_releases(artist_id, limit=limit, offset=offset),
             key=f"artist_releases:{artist_id}",
+            schedule=schedule,
         )
 
     def artist_tracks(
@@ -399,6 +561,7 @@ class MusicDiscoveryService:
         *,
         limit: int = 25,
         offset: int = 0,
+        schedule: Callable[[Callable[[], None]], None] | None = None,
     ) -> dict[str, object]:
         return self._read(
             principal,
@@ -406,6 +569,7 @@ class MusicDiscoveryService:
             offset,
             lambda provider: provider.artist_tracks(artist_id, limit=limit, offset=offset),
             key=f"artist_tracks_v2:{artist_id}",
+            schedule=schedule,
         )
 
     def official_recordings(self, principal: Principal, recordings: list[UUID]) -> set[str]:
@@ -437,6 +601,7 @@ class MusicDiscoveryService:
         *,
         limit: int = 25,
         offset: int = 0,
+        schedule: Callable[[Callable[[], None]], None] | None = None,
     ) -> dict[str, object]:
         cache = self.page_cache
         if cache is None:
@@ -453,7 +618,7 @@ class MusicDiscoveryService:
             raise MusicError(str(exc), "Check the catalogue page.", 422) from exc
 
         try:
-            public = self._mb_edition(principal, release_id)
+            public = self._mb_edition(principal, release_id, schedule=schedule)
         except MetadataProviderError as exc:
             if exc.code == "metadata_release_missing":
                 raise MusicError(
@@ -469,6 +634,7 @@ class MusicDiscoveryService:
         rows = public["items"]
         if not isinstance(rows, list):
             raise MusicError("music_discovery_unavailable", "The edition is unavailable.", 503)
+        cache.remember_cards(rows)
         playable = cache.available_recordings(
             principal.user_id, [row["recording_id"] for row in rows]
         )
@@ -490,7 +656,13 @@ class MusicDiscoveryService:
             "vault_count": sum(row["recording_id"] in playable for row in rows),
         }
 
-    def _mb_edition(self, principal: Principal, release_id: UUID) -> dict[str, Any]:
+    def _mb_edition(
+        self,
+        principal: Principal,
+        release_id: UUID,
+        *,
+        schedule: Callable[[Callable[[], None]], None] | None = None,
+    ) -> dict[str, Any]:
         def edition() -> dict[str, object]:
             with self.provider_factory(principal) as provider:
                 page = provider.release_tracks(release_id, limit=50, offset=0)
@@ -503,9 +675,20 @@ class MusicDiscoveryService:
                     "edition_artist": page.edition_artist,
                 }
 
-        if self.page_cache is None:
+        cache = self.page_cache
+        if cache is None:
             return edition()
-        return self.page_cache.read(f"musicbrainz:album-edition-v2:{release_id}", edition)
+        key = f"musicbrainz:album-edition-v2:{release_id}"
+        if schedule is not None and (saved := cache.saved(key)) is not None:
+            if datetime.now(UTC) - saved[1] >= timedelta(hours=12):
+
+                def refresh_saved() -> None:
+                    with suppress(MetadataProviderError):
+                        cache.read(key, edition)
+
+                schedule(refresh_saved)
+            return saved[0]
+        return cache.read(key, edition)
 
     def _album_mb_rows(self, principal: Principal, mbid: UUID) -> list[dict[str, Any]]:
         edition = self._mb_edition(principal, mbid)
@@ -633,6 +816,7 @@ class MusicDiscoveryService:
         action: Callable[[MusicDiscoveryProvider], MusicDiscoveryPage],
         key: str | None = None,
         maximum_offset: int = MAX_BROWSE_OFFSET,
+        schedule: Callable[[Callable[[], None]], None] | None = None,
     ) -> dict[str, object]:
         try:
             discovery_page_bounds(limit, offset, maximum_offset)
@@ -644,9 +828,21 @@ class MusicDiscoveryService:
                 return action(provider).view()
 
         try:
-            if self.page_cache is not None and key is not None:
-                return self.page_cache.read(f"musicbrainz:{key}:{limit}:{offset}", refresh)
-            return refresh()
+            cache = self.page_cache
+            if cache is None or key is None:
+                return refresh()
+            page_key = f"musicbrainz:{key}:{limit}:{offset}"
+            saved = cache.saved(page_key) if schedule is not None else None
+            result = saved[0] if saved is not None else cache.read(page_key, refresh)
+            self._observe_cards(principal, _public_cards(result), schedule)
+            if saved and schedule and datetime.now(UTC) - saved[1] >= timedelta(hours=12):
+
+                def refresh_saved() -> None:
+                    with suppress(MetadataProviderError):
+                        cache.remember_cards(_public_cards(cache.read(page_key, refresh)))
+
+                schedule(refresh_saved)
+            return result
         except MetadataProviderError as error:
             if error.code in {"metadata_release_missing", "metadata_artist_missing"}:
                 raise MusicError(
