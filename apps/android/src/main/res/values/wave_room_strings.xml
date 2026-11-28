@@ -4,7 +4,6 @@
     <string name="wave_room_next_track">Prepare next track</string>
     <string name="wave_room_next_prepared">Preparing the next track on all devices. Press start when everyone is ready.</string>
     <string name="wave_room_connect">Connect a server</string>
-    <string name="wave_room_access_help">Invite people on the same server, or share a guest invitation after creating the room. Each device needs its own access to the music.</string>
     <string name="wave_room_invite_help">Up to 7 account IDs, separated by commas. Leave empty to listen on your devices or invite a guest.</string>
     <string name="wave_room_queue_count">Room queue · %1$d</string>
     <string name="wave_room_queue_empty">Add music from your library to start listening together.</string>

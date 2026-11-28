@@ -3,6 +3,7 @@ package app.autplay
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import androidx.core.content.edit
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
@@ -71,29 +72,35 @@ internal class WavePushRegistration(private val context: Context, private val pr
     }
 
     fun start() {
-        preferences.edit().putBoolean("$profile.enabled", true).putString("$profile.status", "pending").apply()
+        preferences.edit {
+            putBoolean("$profile.enabled", true)
+            putString("$profile.status", "pending")
+        }
         UnifiedPush.register(context, instance = profile)
     }
 
     fun stop() {
-        preferences.edit().remove("$profile.enabled").apply()
+        preferences.edit { remove("$profile.enabled") }
         UnifiedPush.unregister(context, instance = profile)
         endpointChanged(null, null, null)
     }
 
     fun endpointChanged(endpoint: String?, publicKey: String?, auth: String?) {
-        preferences.edit().putString("$profile.endpoint", endpoint).putString("$profile.public-key", publicKey)
-            .putString("$profile.auth", auth).putString("$profile.status", if (endpoint == null) "failed" else "pending")
-            .apply()
+        preferences.edit {
+            putString("$profile.endpoint", endpoint)
+            putString("$profile.public-key", publicKey)
+            putString("$profile.auth", auth)
+            putString("$profile.status", if (endpoint == null) "failed" else "pending")
+        }
         queueWavePushWork(context, profile, subscription = true)
     }
 
     fun registered() {
-        preferences.edit().putString("$profile.status", "registered").apply()
+        preferences.edit { putString("$profile.status", "registered") }
     }
 
     fun failed() {
-        preferences.edit().putString("$profile.status", "failed").apply()
+        preferences.edit { putString("$profile.status", "failed") }
     }
 }
 

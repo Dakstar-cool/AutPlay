@@ -1,9 +1,9 @@
 package app.autplay
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -82,6 +83,8 @@ private object DailyAndroidUpdate {
         .build()
     private var offer: AndroidRelease? = null
 
+    // The synchronous commit result determines whether this check has been recorded.
+    @SuppressLint("UseKtx")
     suspend fun check(context: Context): AndroidRelease? = scope.async {
         mutex.withLock {
             val today = LocalDate.now().toString()
@@ -172,7 +175,7 @@ internal fun AndroidUpdatePrompt() {
                 } else {
                     try {
                         permissionOffer = available
-                        permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}")))
+                        permission.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()))
                     } catch (_: android.content.ActivityNotFoundException) {
                         permissionOffer = null
                         error = R.string.android_update_permission

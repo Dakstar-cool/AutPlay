@@ -115,13 +115,7 @@
     <string name="player_close_artwork">Закрыть полноэкранную обложку</string>
     <string name="action_like">Нравится</string>
     <string name="action_liked">Понравилось</string>
-    <string name="player_more_options">Ещё</string>
-    <string name="player_taste_exclusion_title">Настройки рекомендаций</string>
     <string name="player_collapse">Свернуть плеер</string>
-    <string name="player_exclude_listen_short">Исключить прослушивание</string>
-    <string name="player_exclude_session_short">Исключить сессию</string>
-    <string name="player_taste_listen_unavailable">Начните прослушивание, чтобы исключить текущий факт.</string>
-    <string name="player_taste_exclusion_error">Не удалось обновить исключение. Повторите попытку.</string>
     <string name="action_dislike">Не нравится</string>
     <string name="action_download">Скачать для офлайн-прослушивания</string>
     <string name="action_choose_folder_again">Снова выбрать папку с музыкой</string>
@@ -181,12 +175,6 @@
     <string name="queue_move_up">Выше</string>
     <string name="queue_move_down">Ниже</string>
     <string name="queue_remove">Убрать</string>
-    <plurals name="queue_editor_more">
-        <item quantity="one">В долговечной очереди сохранена ещё %1$d запись.</item>
-        <item quantity="few">В долговечной очереди сохранено ещё %1$d записи.</item>
-        <item quantity="many">В долговечной очереди сохранено ещё %1$d записей.</item>
-        <item quantity="other">В долговечной очереди сохранено ещё %1$d записи.</item>
-    </plurals>
     <string name="queue_play_next">Играть следующим</string>
     <string name="queue_add_to_end">Добавить в очередь</string>
     <string name="action_failed_friendly">Не удалось выполнить действие. Попробуйте ещё раз.</string>

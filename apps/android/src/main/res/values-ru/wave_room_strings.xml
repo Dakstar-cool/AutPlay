@@ -4,7 +4,6 @@
     <string name="wave_room_next_track">Подготовить следующий трек</string>
     <string name="wave_room_next_prepared">Подготавливаем следующий трек на всех устройствах. Нажмите начать, когда все будут готовы.</string>
     <string name="wave_room_connect">Подключить сервер</string>
-    <string name="wave_room_access_help">Пригласите пользователей того же сервера или поделитесь гостевым приглашением после создания комнаты. Каждому устройству нужен собственный доступ к музыке.</string>
     <string name="wave_room_invite_help">До 7 ID аккаунтов через запятую. Можно оставить пустым для своих устройств или гостевого приглашения.</string>
     <string name="wave_room_queue_count">Очередь комнаты · %1$d</string>
     <string name="wave_room_queue_empty">Добавьте музыку из медиатеки, чтобы начать слушать вместе.</string>

@@ -111,13 +111,7 @@
     <string name="player_close_artwork">Close full-screen artwork</string>
     <string name="action_like">Like</string>
     <string name="action_liked">Liked</string>
-    <string name="player_more_options">More options</string>
-    <string name="player_taste_exclusion_title">Recommendation settings</string>
     <string name="player_collapse">Collapse player</string>
-    <string name="player_exclude_listen_short">Exclude listen</string>
-    <string name="player_exclude_session_short">Exclude session</string>
-    <string name="player_taste_listen_unavailable">Start listening before excluding the current listen.</string>
-    <string name="player_taste_exclusion_error">Couldn’t update Taste Profile exclusion. Try again.</string>
     <string name="action_dislike">Dislike</string>
     <string name="action_download">Download for offline use</string>
     <string name="action_choose_folder_again">Choose music folder again</string>
@@ -177,10 +171,6 @@
     <string name="queue_move_up">Move up</string>
     <string name="queue_move_down">Move down</string>
     <string name="queue_remove">Remove</string>
-    <plurals name="queue_editor_more">
-        <item quantity="one">%1$d more entry is kept in the durable queue.</item>
-        <item quantity="other">%1$d more entries are kept in the durable queue.</item>
-    </plurals>
     <string name="queue_play_next">Play next</string>
     <string name="queue_add_to_end">Add to queue</string>
     <string name="action_failed_friendly">The action could not be completed. Try again.</string>

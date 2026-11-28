@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import app.autplay.application.social.RoomInvitationStatus
 import app.autplay.application.social.RoomInvitationSummary
 import java.time.Instant
@@ -52,6 +53,7 @@ internal fun publishWaveInvitationNotification(
 }
 
 @android.annotation.SuppressLint("MissingPermission")
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Synchronized
 internal fun postWaveInvitationNotification(context: Context, profile: String, pending: Map<String, Instant>) {
     val remaining = pending.values.max().toEpochMilli() - System.currentTimeMillis()
@@ -80,7 +82,7 @@ internal fun postWaveInvitationNotification(context: Context, profile: String, p
         .build()
     try {
         manager.notify(NOTIFICATION_ID, notification)
-        prefs.edit().putStringSet(profile, (seen + pending.keys).toList().takeLast(128).toSet()).apply()
+        prefs.edit { putStringSet(profile, (seen + pending.keys).toList().takeLast(128).toSet()) }
     } catch (_: SecurityException) {
         // Android can revoke this permission between checking and publishing.
     }
