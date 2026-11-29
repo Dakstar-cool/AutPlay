@@ -13,6 +13,35 @@ from local_music_acquisition.source_metadata import (
 )
 
 
+@pytest.mark.parametrize(
+    ("tagged", "publication", "expected"),
+    [
+        ("Song", "Artist - Song (Explicit)", "Song (Explicit)"),
+        ("Song", "Artist | Song [Clean] (Official Audio)", "Song (Clean)"),
+        ("Song", "Artist - Song - Clean Version", "Song (Clean)"),
+        ("Song (Clean)", "Artist - Song (Explicit)", None),
+        ("Song (Clean)", "Artist - Another Song (Explicit)", "Song (Clean)"),
+        ("Song?", "Artist - Song! (Explicit)", "Song?"),
+        ("Song (Live)", "Artist - Song (Explicit)", "Song (Live)"),
+        ("Clean", "Artist - Clean", "Clean"),
+        ("Song", "Artist - Song (Explicit]", "Song"),
+        (None, "Artist - Song (Explicit)", None),
+    ],
+)
+def test_publication_lyric_edition_respects_the_music_tag(
+    tagged: str | None, publication: str, expected: str | None
+) -> None:
+    native = yt_dlp_metadata(
+        {"id": "abcdefghijk", "track": tagged, "title": publication, "artists": ["Artist"]},
+        provider="yt_dlp",
+    )
+    assert native is not None
+    expected_fields = {"artist": "Artist"}
+    if expected is not None:
+        expected_fields["title"] = expected
+    assert native["fields"] == expected_fields
+
+
 def test_explicit_recording_tags_keep_versions_and_real_release_precision() -> None:
     recording = str(uuid4())
     result = yt_dlp_metadata(

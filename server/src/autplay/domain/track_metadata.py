@@ -206,6 +206,39 @@ def lookup_title(value: str, artist: str = "") -> str:
 
 
 _PERFORMANCE_SUFFIX = re.compile(rf"\s+\((live at [^()\n]{{1,80}}|{SESSION_LABEL})\)$", re.I)
+_LYRIC_EDITION_SUFFIX = re.compile(
+    r"(?:\s*([\[(])\s*|\s+[-\u2013\u2014|]\s+)"
+    r"(clean|explicit)(?:\s+(?:version|edit))?\s*([])]?)$",
+    re.I,
+)
+
+
+def _lyric_edition_parts(title: str) -> tuple[str, str | None]:
+    suffix = _LYRIC_EDITION_SUFFIX.search(title)
+    if (
+        suffix
+        and {"(": ")", "[": "]"}.get(suffix[1], "") == suffix[3]
+        and (base := title[: suffix.start()].rstrip())
+    ):
+        return base, suffix[2].capitalize()
+    return title, None
+
+
+def publication_lyric_title(tagged: str, publication: str, artist: str) -> str | None:
+    """Use a publication qualifier only when it describes the tagged recording."""
+    parts = re.split(r"\s+[-\u2013\u2014|]\s+", publication, maxsplit=1)
+    if len(parts) == 2 and artist and normalized(parts[0]) == normalized(artist):
+        publication = parts[1]
+    display_base, display_edition = _lyric_edition_parts(lookup_title(publication))
+    tagged_base, tagged_edition = _lyric_edition_parts(tagged)
+    display_key = unicodedata.normalize("NFKC", display_base).casefold().split()
+    tagged_key = unicodedata.normalize("NFKC", tagged_base).casefold().split()
+    if display_edition is None or display_key != tagged_key:
+        return tagged
+    if tagged_edition is not None:
+        return tagged if tagged_edition == display_edition else None
+    qualified = f"{tagged} ({display_edition})"
+    return qualified if len(qualified) <= 500 else tagged
 
 
 def lookup_names(title: str, artist: str) -> tuple[str, str]:

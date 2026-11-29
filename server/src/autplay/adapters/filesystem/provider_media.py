@@ -24,6 +24,7 @@ from autplay.adapters.youtube_music_catalog import current_song_duration
 from autplay.domain.acquisition_policy import track_review_reasons
 from autplay.domain.track_metadata import (
     MAX_SOURCE_METADATA_BYTES,
+    publication_lyric_title,
     sanitize_source_metadata,
     source_metadata_document,
 )
@@ -73,6 +74,15 @@ def youtube_source_metadata(info: dict[str, Any], candidate_id: str) -> dict[str
             joined = ", ".join(part.strip() for part in values)
             if len(joined) <= 500:
                 fields[name] = joined
+    tagged, publication, artist = fields.get("title"), info.get("title"), fields.get("artist")
+    if isinstance(tagged, str) and isinstance(publication, str) and 1 <= len(publication) <= 500:
+        title = publication_lyric_title(
+            tagged, publication, artist if isinstance(artist, str) else ""
+        )
+        if title is None:
+            del fields["title"]
+        else:
+            fields["title"] = title
     for key in ("release_date", "original_release_date"):
         value = info.get(key)
         if isinstance(value, str) and len(value) <= 10:

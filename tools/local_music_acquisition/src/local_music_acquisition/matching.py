@@ -16,11 +16,44 @@ _DECORATION = re.compile(
 _FEATURE = re.compile(r"\s*[\[(]?\b(?:feat\.?|ft\.?|featuring|w/)\s+(.+?)[\])]?\s*$", re.I)
 _ARTIST_SEPARATOR = re.compile(r"\s*(?:,|\s+&\s+|\s+x\s+|\s+feat\.?\s+|\s+ft\.?\s+)\s*", re.I)
 _REMIX_CREDIT = re.compile(r"\s*[\[(]([^\])]+?)\s+remix[\])]\s*$", re.I)
+_LYRIC_EDITION_SUFFIX = re.compile(
+    r"(?:\s*([\[(])\s*|\s+[-|]\s+)(clean|explicit)(?:\s+(?:version|edit))?\s*([])]?)$",
+    re.I,
+)
 
 
 def normalize(value: str) -> str:
     value = unicodedata.normalize("NFKC", value).casefold().replace("\u0451", "\u0435")
     return " ".join(re.sub(r"[^\w]+", " ", value, flags=re.UNICODE).split())
+
+
+def _lyric_edition_parts(title: str) -> tuple[str, str | None]:
+    suffix = _LYRIC_EDITION_SUFFIX.search(title)
+    if (
+        suffix
+        and {"(": ")", "[": "]"}.get(suffix[1], "") == suffix[3]
+        and (base := title[: suffix.start()].rstrip())
+    ):
+        return base, suffix[2].capitalize()
+    return title, None
+
+
+def publication_lyric_title(tagged: str, publication: str, artist: str) -> str | None:
+    """Use a publication qualifier only when it describes the tagged recording."""
+    publication = normalize_text(publication)
+    parts = re.split(r"\s+[-|]\s+", publication, maxsplit=1)
+    if len(parts) == 2 and artist and normalize(parts[0]) == normalize(artist):
+        publication = parts[1]
+    while (cleaned := _DECORATION.sub("", publication)) != publication:
+        publication = cleaned
+    display_base, display_edition = _lyric_edition_parts(publication)
+    tagged_base, tagged_edition = _lyric_edition_parts(normalize_text(tagged))
+    if display_edition is None or display_base.casefold() != tagged_base.casefold():
+        return tagged
+    if tagged_edition is not None:
+        return tagged if tagged_edition == display_edition else None
+    qualified = f"{tagged} ({display_edition})"
+    return qualified if len(qualified) <= 500 else tagged
 
 
 def recording_identity(artist: str, title: str) -> tuple[frozenset[str], str]:

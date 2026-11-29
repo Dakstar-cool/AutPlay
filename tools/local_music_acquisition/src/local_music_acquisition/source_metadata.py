@@ -10,6 +10,8 @@ from datetime import UTC, date, datetime
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 
+from .matching import publication_lyric_title
+
 MAX_EVIDENCE_BYTES = 16 * 1024
 SOURCE_PROVIDERS = {
     "jamendo": "JAMENDO",
@@ -218,6 +220,11 @@ def yt_dlp_metadata(info: dict[str, object], *, provider: str) -> dict[str, obje
                 and all(_text(a) for a in artists)
             ):
                 fields[name] = ", ".join(str(a) for a in artists)
+    tagged, publication = _text(info.get("track")), _text(info.get("title"))
+    if tagged and publication:
+        fields["title"] = publication_lyric_title(
+            tagged, publication, _text(fields.get("artist")) or ""
+        )
     for key in _DATES:
         value = info.get(key)
         if isinstance(value, str) and re.fullmatch(r"[0-9]{8}", value):

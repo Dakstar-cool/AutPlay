@@ -90,6 +90,35 @@ def test_native_youtube_music_fields_preserve_precision_and_thumbnail_semantics(
     assert youtube_source_metadata({"id": "different00"}, "abcdefghijk") is None
 
 
+@pytest.mark.parametrize(
+    ("tagged", "publication", "expected"),
+    [
+        ("Song", "Artist - Song (Explicit)", "Song (Explicit)"),
+        ("Song", "Artist | Song [Clean] (Official Audio)", "Song (Clean)"),
+        ("Song", "Artist - Song - Clean Version", "Song (Clean)"),
+        ("Song (Clean)", "Artist - Song (Explicit)", None),
+        ("Song (Clean)", "Artist - Another Song (Explicit)", "Song (Clean)"),
+        ("Song?", "Artist - Song! (Explicit)", "Song?"),
+        ("Song (Live)", "Artist - Song (Explicit)", "Song (Live)"),
+        ("Clean", "Artist - Clean", "Clean"),
+        ("Song", "Artist - Song (Explicit]", "Song"),
+        (None, "Artist - Song (Explicit)", None),
+    ],
+)
+def test_publication_lyric_edition_respects_the_music_tag(
+    tagged: str | None, publication: str, expected: str | None
+) -> None:
+    native = youtube_source_metadata(
+        {"id": "abcdefghijk", "track": tagged, "title": publication, "artists": ["Artist"]},
+        "abcdefghijk",
+    )
+    assert native is not None
+    expected_fields = {"artist": "Artist"}
+    if expected is not None:
+        expected_fields["title"] = expected
+    assert native["fields"] == expected_fields
+
+
 def test_uploader_upload_date_and_invalid_optional_leaves_are_not_native_music() -> None:
     native = youtube_source_metadata(
         {
