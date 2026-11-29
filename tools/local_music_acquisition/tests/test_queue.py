@@ -127,6 +127,41 @@ def test_crash_at_publication_recovers_without_network_or_duplicate(
     assert len(list(output.glob("tracks/*/*/*.wav"))) == 1
 
 
+def test_stale_attempt_directory_retries_only_affected_job(tmp_path: Path, audio: bytes) -> None:
+    root, output = setup_queue(tmp_path, "Artist - Conflict\nArtist - Other\n")
+    jobs = read_json(root / "queue.json")["jobs"]
+    conflict_key = next(key for key, item in jobs.items() if item["title"] == "Conflict")
+    namespace = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
+    stale_stage = output / ".acquire" / namespace / conflict_key / "1"
+    stale_stage.mkdir(parents=True)
+    marker = stale_stage / "provider-partial.tmp"
+    marker.write_bytes(b"preserve for diagnostics")
+
+    provider = Provider(audio)
+    first = queue.run_queue(
+        root, providers=(provider,), max_workers=1, max_attempts=1, retry_seconds=1
+    )
+
+    state_path = root / "jobs" / f"{conflict_key}.json"
+    state = read_json(state_path)
+    assert first["retry"] == 1 and first["downloaded"] == 1
+    assert state["state"] == "retry"
+    assert state["error_code"] == "queue_attempt_directory_conflict"
+    assert state["attempts"] == state["attempt_budget_reset"] == 1
+    assert marker.read_bytes() == b"preserve for diagnostics"
+    assert provider.calls == 1
+
+    state["next_retry"] = 0
+    write_json(state_path, state)
+    second = queue.run_queue(
+        root, providers=(provider,), max_workers=1, max_attempts=1, retry_seconds=1
+    )
+    assert second["downloaded"] == 2
+    assert read_json(state_path)["attempts"] == 2
+    assert provider.calls == 2
+    assert marker.read_bytes() == b"preserve for diagnostics"
+
+
 def test_corrupt_completed_file_needs_review_without_overwrite(
     tmp_path: Path, audio: bytes
 ) -> None:

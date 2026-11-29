@@ -302,12 +302,24 @@ def _process(
     # Reserve enough space for temporary and final provider bytes before any network request.
     if shutil.disk_usage(output).free < max_bytes * 3 + 64 * 1024 * 1024:
         raise PlaylistDownloadError("queue_disk_space_low")
-    state.update(state="running", attempts=state["attempts"] + 1, updated_unix=time.time())
-    write_json(state_path, state)
-    # Independent recovery queues may target the same item after an earlier miss.
-    stage = _staging_root(root, output, key) / str(state["attempts"])
+    next_attempt = state["attempts"] + 1
+    stage = _staging_root(root, output, key) / str(next_attempt)
+    now = time.time()
     if stage.exists():
-        raise PlaylistDownloadError("queue_attempt_directory_conflict")
+        # Preserve interrupted output and advance the staging sequence without
+        # spending a provider attempt.
+        state.update(
+            state="retry",
+            attempts=next_attempt,
+            attempt_budget_reset=state.get("attempt_budget_reset", 0) + 1,
+            error_code="queue_attempt_directory_conflict",
+            next_retry=now + retry_seconds,
+            updated_unix=now,
+        )
+        write_json(state_path, state)
+        return
+    state.update(state="running", attempts=next_attempt, updated_unix=now)
+    write_json(state_path, state)
     make_directory(stage)
     outcome = session.download(item, stage)
     state.update(error_code=outcome.error_code, provider=outcome.provider, updated_unix=time.time())
