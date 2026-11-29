@@ -38,18 +38,18 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             if (kind == "playlist" || kind == "library_release") return downloadLibrary(binding, operation)
             val server = AutPlayRuntime.serverFeatures(applicationContext, binding)
             if (kind == "library_artist") return Result.failure()
-            val name = inputData.getString("artist_name")
-            var state = if (name == null) {
-                server.catalogDownloadPreview(operation, kind, id, inputData.getBoolean("alternatives", false))
-            } else try {
-                // A retry resumes the artist chosen when the durable operation was created.
+            var state = try {
                 server.catalogDownload(operation, "status")
             } catch (failure: ServerFeatureHttpException) {
                 if (failure.errorCode != "catalog_download_missing") throw failure
-                val ranking = server.artistRanking(id, name, inputData.getString("country"), inputData.getString("note"))
-                val artist = ranking["artist_mbid"]?.jsonPrimitive?.contentOrNull
-                    ?: return Result.failure(workDataOf("error" to "catalog_artist_unresolved"))
-                server.catalogDownloadPreview(operation, "artist", artist, false)
+                val name = inputData.getString("artist_name")
+                val target = if (name == null) id else {
+                    val ranking = server.artistRanking(id, name, inputData.getString("country"), inputData.getString("note"))
+                    ranking["artist_mbid"]?.jsonPrimitive?.contentOrNull
+                        ?: return Result.failure(workDataOf("error" to "catalog_artist_unresolved"))
+                }
+                checkBinding(binding)
+                server.catalogDownloadPreview(operation, kind, target, inputData.getBoolean("alternatives", false))
             }
             var lastProgress: CatalogDownloadProgress? = null
             val startedAt = SystemClock.elapsedRealtime()
@@ -100,7 +100,11 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                 else -> Result.failure(workDataOf("error" to (error.errorCode ?: "UNAVAILABLE")))
             }
         } catch (_: java.io.IOException) {
-            if (runAttemptCount < 8) Result.retry() else Result.failure(workDataOf("error" to "UNAVAILABLE"))
+            when {
+                advances > 0 -> continueOperation(operation, start, delaySeconds = 30)
+                runAttemptCount < 8 -> Result.retry()
+                else -> Result.failure(workDataOf("error" to "UNAVAILABLE"))
+            }
         }
     }
 

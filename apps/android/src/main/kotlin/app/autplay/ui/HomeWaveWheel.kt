@@ -50,6 +50,9 @@ private val cards = listOf(
     WaveChoice("classical", R.string.home_wheel_classical, Color(0xFF635380)),
 ).associateBy(WaveChoice::id)
 
+@StringRes
+internal fun homeWaveGenreLabel(genre: String): Int? = cards[genre]?.label
+
 @Composable
 internal fun HomeWaveWheel(
     order: List<String>, mixes: Map<String, HomeWheelMix>, playbackAllowed: Boolean, playing: Boolean,

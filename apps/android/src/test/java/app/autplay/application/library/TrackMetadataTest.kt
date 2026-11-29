@@ -5,6 +5,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TrackMetadataTest {
+    @Test fun legacySourceLabelSeparatesTrackTitleFromPlaceholderArtist() {
+        val rawTitle = "\u041b\u0435\u0440\u0430 \u042f\u0441\u043a\u0435\u0432\u0438\u0447 - \u042f \u0443\u0441\u0442\u0430\u043b."
+        val metadata: TrackMetadata? = null
+        val names = metadata.names(rawTitle, "Unknown artist")
+        assertEquals("\u042f \u0443\u0441\u0442\u0430\u043b.", names.title)
+        assertEquals("\u041b\u0435\u0440\u0430 \u042f\u0441\u043a\u0435\u0432\u0438\u0447", names.artist)
+        assertEquals("Song - Live", metadata.names("Song - Live", "Unknown artist").title)
+        assertEquals("Live and Let Die", metadata.names("Paul McCartney - Live and Let Die", "Unknown artist").title)
+        assertEquals("Song - Side B", metadata.names("Song - Side B", "Known Artist").title)
+
+        val cached = TrackMetadata.decode(Json.parseToJsonElement(
+            """{"revision":2,"state":"READY","fields":{"title":"$rawTitle","artist":"Unknown artist"},
+                "provenance":{"title":{"source":"SOURCE_LABEL","normalization_version":"display-v9"},
+                "artist":{"source":"SOURCE_LABEL","normalization_version":"display-v9"}}}"""
+        ).jsonObject)
+        assertEquals(names, cached.names(rawTitle, "Unknown artist"))
+    }
+
     @Test fun impossibleDatesAreRejectedWithoutInventingPrecision() {
         listOf("1998", "2001-04", "2024-02-29").forEach { assertTrue(validMetadataDate(it)) }
         listOf("0000", "2001-13", "2025-02-29", "2025-02-31", "2025-1").forEach { assertFalse(validMetadataDate(it)) }

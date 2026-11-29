@@ -76,7 +76,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
     ): LocalId? {
         val profile = binding?.serverProfileId?.value
         if (mix != null && binding == null) return null
-        val current = if (mix == null) newSession(profile) else PersonalWaveSession.start("GENERAL")
+        val current = if (mix == null) newSession(profile) else PersonalWaveSession.start("GENERAL", genre = mix.genre)
         val slot = if (mix != null) null else synchronized(this) {
             pending.also { pending = null }?.takeIf {
                 online && it.owner == binding && it.wave.mode == current.mode &&

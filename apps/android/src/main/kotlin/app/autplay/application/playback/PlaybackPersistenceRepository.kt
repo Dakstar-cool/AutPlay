@@ -172,14 +172,23 @@ class PlaybackPersistenceRepository(
                 if (cursor?.deviceId != it.deviceId.value) return@withWriteTransaction emptyList()
                 it.copy(journalEpoch = LocalId(cursor.journalEpoch))
             }
-            if (PersonalWaveSession.restore(snapshot.sourceContextId, owner) == null ||
-                dao.entries(snapshotId, MAX_QUEUE_ENTRIES).lastOrNull()?.queueEntryId != lastEntry)
-                return@withWriteTransaction emptyList()
+            val wave = PersonalWaveSession.restore(snapshot.sourceContextId, owner) ?: return@withWriteTransaction emptyList()
+            val tail = dao.entries(snapshotId, MAX_QUEUE_ENTRIES).takeLast(2)
+            if (tail.lastOrNull()?.queueEntryId != lastEntry) return@withWriteTransaction emptyList()
             val profile = snapshot.serverProfileId ?: "legacy-unscoped"
             val library = database.libraryDao()
             val candidates = library.playbackCandidates(profile, owner != null && online, 200, excludeSnapshot = snapshotId)
+            val genre = wave.genre
+            val matching = if (genre == null || candidates.isEmpty()) candidates else {
+                val eligible = database.trackMetadataDao().forTracks(profile, candidates)
+                    .filter { genre in app.autplay.application.recommendation.HomeWheelRanking.cardGenres(it.payloadJson) }
+                    .mapTo(hashSetOf()) { it.localUserTrackRefId }
+                candidates.filter(eligible::contains)
+            }
+            val tailArtists = library.waveRecordings(profile, tail.map { it.localUserTrackRefId }).associateBy { it.refId }
             val now = System.currentTimeMillis()
-            val tracks = library.selectSongRefs(profile, candidates, now, wave = true)
+            val tracks = library.selectSongRefs(profile, matching, now, wave = true,
+                previousArtists = tail.map { tailArtists[it.localUserTrackRefId]?.artist })
             val ids = library.waveRecordings(profile, tracks).associateBy { it.refId }
             val additions = tracks.distinctBy { ids[it]?.catalogRecordingId ?: it }
                 .take(minOf(20, MAX_QUEUE_ENTRIES - size)).mapIndexed { index, track ->

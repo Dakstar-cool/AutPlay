@@ -287,12 +287,13 @@ public fun HomeProductScreen(
         currentTrackRefId = currentTrackRefId,
         currentTrackLiked = currentTrackLiked,
     )
-    val session = playerState.mediaId?.let { (playerState.context as? app.autplay.application.playback.ActiveQueueContext.Loaded)?.snapshotId ?: it }
-    var playedSession by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(session, playerState.isPlaying) {
-        if (session == null || playerState.isPlaying) playedSession = session
-    }
-    val showArtwork = heroState.hasActivePlayback && (heroState.queueArtist != null || playerState.isPlaying || playedSession == session)
+    val showArtwork = heroState.hasActivePlayback && heroState.isPlaying
+    val myWaveTitle = stringResource(R.string.home_my_wave)
+    val namedWaveTitle = heroState.waveGenre?.let(::homeWaveGenreLabel)?.let { stringResource(it) }
+        ?: heroState.queueArtist?.let { stringResource(R.string.artist_popular_playing, it) }
+    val returnToMyWave = onStartMyWave.takeIf { namedWaveTitle != null }
+    val resumeActiveTrack = heroState.hasActivePlayback && heroState.playPauseEnabled
+    val resumeSavedTrack = !heroState.hasActivePlayback && heroState.trackId != null
     val listState = rememberLazyListState()
     val showFirstTrack = state.localMode && state.localLibraryEmpty && heroState.trackId == null && !heroState.hasActivePlayback
     Box(Modifier.fillMaxWidth().padding(contentPadding)) {
@@ -313,13 +314,11 @@ public fun HomeProductScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 val heroModifier = Modifier.requiredWidth(maxWidth + 40.dp)
-                if (playerState.mediaId != null) {
+                if (showArtwork) {
                     DisposableEffect(onTimelineObserving) {
                         onTimelineObserving(true)
                         onDispose { onTimelineObserving(false) }
                     }
-                }
-                if (showArtwork) {
                     HomePlaybackHero(
                         state = heroState,
                         localMode = state.localMode,
@@ -335,29 +334,35 @@ public fun HomeProductScreen(
                         onPrevious = onPreviousTrack,
                         onNext = onNextTrack,
                         artists = heroArtists,
+                        waveTitle = namedWaveTitle ?: myWaveTitle.takeIf { heroState.isPersonalWave },
+                        onReturnToMyWave = returnToMyWave,
+                        returnToMyWaveEnabled = myWaveAllowed,
                     )
                 } else {
                     HomeWaveStartHero(
-                        localMode = state.localMode,
                         state = heroState,
-                        enabled = myWaveAllowed && !showFirstTrack,
+                        waveTitle = namedWaveTitle ?: myWaveTitle,
+                        enabled = resumeActiveTrack || (myWaveAllowed && !showFirstTrack),
+                        waveAllowed = myWaveAllowed,
                         emptyLibrary = showFirstTrack,
-                        onStart = onStartMyWave,
-                        onOpenArtist = onOpenHeroArtist,
-                        onResume = if (heroState.hasActivePlayback) onTogglePlayPause else onContinueListening,
+                        onPlay = when {
+                            resumeActiveTrack -> onTogglePlayPause
+                            resumeSavedTrack -> onContinueListening
+                            else -> onStartMyWave
+                        },
+                        onOpenTrack = if (heroState.hasActivePlayback) onOpenPlayer else onContinueListening,
                         onLike = onLikeHeroTrack,
                         modifier = heroModifier,
-                        playerState = playerState,
-                        onSeek = onSeek,
+                        onReturnToMyWave = returnToMyWave,
                     )
                 }
             }
         }
-        if (showArtwork) {
+        if (!heroState.isPersonalWave && namedWaveTitle == null && (showArtwork || resumeActiveTrack || resumeSavedTrack)) {
             item(key = "home:start-wave") {
                 OutlinedButton(onClick = onStartMyWave, enabled = myWaveAllowed,
-                    modifier = Modifier.fillMaxWidth().testTag("home-my-wave")) {
-                    Text(stringResource(if (heroState.queueArtist == null) R.string.home_my_wave else R.string.home_return_my_wave))
+                    modifier = Modifier.fillMaxWidth().testTag(if (showArtwork) "home-my-wave" else "home-start-new-wave")) {
+                    Text(myWaveTitle)
                 }
             }
         }

@@ -88,6 +88,15 @@ internal fun sessionTitle(value: String): String = sessionCredit.replace(value) 
     else " (" + session.replace(misspelledSession) { if (it.value.endsWith("s", true)) "Sessions" else "Session" } + ")"
 }
 private val titleSeparator = Regex("""\s+[-–—]\s+|_[-–—]_""")
+private val unknownCredit = setOf("unknown artist", "<unknown>")
+internal fun isPlaceholderArtist(artist: String?): Boolean = artist?.let(::artistSearchKey) in unknownCredit
+
+private val versionOnlyLabel = Regex(
+    """(?:live(?: version| session| performance| (?:at|in|from|on) .+)?|""" +
+        """(?:acoustic|instrumental|demo|radio edit)(?: version)?|(?:.+ )?remix|""" +
+        """(?:\d{4} )?remaster(?:ed)?(?: \d{4})?|(?:part|pt\.?) [0-9ivx]+)""",
+    RegexOption.IGNORE_CASE,
+)
 private val snakeWord = Regex("""[\p{L}\p{N}]+(?:[-’'][\p{L}\p{N}]+)*""")
 private const val officialNotice = "(?:official (?:music video|audio|video|lyrics? video|visualizer)|mood video|официальный клип|официальное видео)"
 private const val noticeDetail = """(?:19|20)\d{2}|remaster(?:ed)?(?: \d{4})?|hd|4k|with lyrics|feat\.? [^\[\]()]+"""
@@ -140,13 +149,16 @@ private fun sourceNames(raw: String?, artist: String?, inferArtist: Boolean): Tr
         match.groups[1]?.value?.let { " ($it) " } ?: " "
     }
     stem = musicDisplayTitle(withoutNotice).ifEmpty { stem }
-    var known = credit?.takeUnless { it.isBlank() || it == "Unknown artist" || it == "<unknown>" }?.let(::artistSearchKey)
+    val creditKey = credit?.let(::artistSearchKey)
+    val untagged = creditKey in unknownCredit
+    var known = creditKey?.takeIf { it.isNotBlank() && !untagged }
     while (true) {
         val separator = titleSeparator.find(stem) ?: break
         val prefix = stem.substring(0, separator.range.first)
         val rest = stem.substring(separator.range.last + 1)
         val matches = known != null && (stage?.matches(prefix) == true || artistSearchKey(StageCredits.display(prefix)) == known || artistSearchKey(StageCredits.display(unpackWords(prefix))) == known)
-        val infer = file && known == null && inferArtist && !titleSeparator.containsMatchIn(rest)
+        val infer = known == null && inferArtist && !titleSeparator.containsMatchIn(rest) &&
+            (file || (untagged && prefix.any(Char::isLetter) && !versionOnlyLabel.matches(rest)))
         if (prefix.isEmpty() || rest.isEmpty() || !(matches || infer)) break
         if (infer) {
             credit = musicDisplayCredit(prefix)
@@ -166,13 +178,15 @@ internal fun trackNames(
     rawTitle: String?, artist: String?, title: String? = rawTitle,
     hasTitle: Boolean = false, hasArtist: Boolean = false, cleanSourceTitle: Boolean = false, cleanSourceArtist: Boolean = false,
 ): TrackNames {
-    val fallback = sourceNames(rawTitle, artist, !hasArtist || artist.isNullOrBlank())
-    val effectiveTitle = when {
-        !hasTitle -> fallback.title
-        !cleanSourceTitle || title == null -> title
-        title == rawTitle -> fallback.title
-        else -> sourceNames(title, artist, false).title
+    val inferArtist = !hasArtist || artist.isNullOrBlank() || cleanSourceArtist
+    val fallback = sourceNames(rawTitle, artist, inferArtist)
+    val source = when {
+        !hasTitle -> fallback
+        !cleanSourceTitle || title == null -> TrackNames(title, fallback.artist)
+        title == rawTitle -> fallback
+        else -> sourceNames(title, artist, inferArtist)
     }
-    val names = TrackNames(effectiveTitle, if (hasArtist && !cleanSourceArtist) artist else fallback.artist)
+    val names = source.copy(artist = if (hasArtist && !cleanSourceArtist) artist else
+        source.artist?.takeUnless { artistSearchKey(it) in unknownCredit } ?: fallback.artist)
     return if (hasTitle && !cleanSourceTitle) names else names.withFeaturedArtists(!hasArtist || cleanSourceArtist)
 }

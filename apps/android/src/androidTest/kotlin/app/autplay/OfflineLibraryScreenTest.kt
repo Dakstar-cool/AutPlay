@@ -177,7 +177,7 @@ class OfflineLibraryScreenTest {
         runBlocking { stopPlaybackService() }
         scenario = ActivityScenario.launch(MainActivity::class.java)
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(start).fetchSemanticsNodes().isNotEmpty() }
-        val resumedSong = hasText("Линия моря — $title")
+        val resumedSong = hasText(title) and hasTestTag("home-track-title")
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(resumedSong).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("home-product-list").performScrollToNode(resumedSong)
         composeRule.onNode(resumedSong).assertIsDisplayed()
@@ -185,7 +185,7 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithTag("home-track-carousel").assertDoesNotExist()
         composeRule.onNodeWithTag("persistent-mini-player").assertDoesNotExist()
         saveUiScreenshot("home-review-ready")
-        composeRule.onNodeWithContentDescription(strings.getString(R.string.action_continue)).performClick()
+        composeRule.onNode(start).performClick()
         composeRule.waitUntil(15_000) { PlaybackRuntimeState.state.value.isPlaying }
         composeRule.onNode(pause).assertIsDisplayed()
         composeRule.onNodeWithTag("home-track-carousel").assertIsDisplayed()
@@ -816,11 +816,19 @@ class OfflineLibraryScreenTest {
         waitForNavigation(strings.getString(R.string.nav_home)).performClick()
         val heading = hasText(artist) and hasAnyAncestor(hasTestTag("home-playback-hero"))
         composeRule.onNode(heading).assertIsDisplayed()
-        composeRule.onNodeWithText(strings.getString(R.string.artist_popular_playing)).assertIsDisplayed()
+        composeRule.onNodeWithText(strings.getString(R.string.artist_popular_playing, artist)).assertIsDisplayed()
+        composeRule.onNodeWithTag("home-close-wave").assertIsDisplayed()
         saveUiScreenshot("artist-home")
         composeRule.onNode(heading).performClick()
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("artist-header").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(like and isSelected()).assertIsDisplayed()
+        waitForNavigation(strings.getString(R.string.nav_home)).performClick()
+        composeRule.onNodeWithTag("home-close-wave").performClick()
+        composeRule.waitUntil(15_000) {
+            PlaybackRuntimeState.state.value.let { it.isPlaying && it.queueSnapshotId != snapshot.queueSnapshotId } &&
+                composeRule.onAllNodesWithText(strings.getString(R.string.home_my_wave)).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("home-close-wave").assertDoesNotExist()
         Unit
     }
 

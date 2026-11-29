@@ -65,31 +65,15 @@ internal fun PlaybackTrackMetadata(
         artists.joinToString(", ") { it.name }
     } else stringResource(R.string.player_unknown_artist)
     val openArtistLabel = stringResource(R.string.detail_open_artist)
-    val avatarAction = if (onOpenArtists == null) Modifier else Modifier
-        .clickable(role = Role.Button, onClickLabel = openArtistLabel, onClick = onOpenArtists)
-        .semantics { contentDescription = name }
     val nameAction = if (onOpenArtists == null) Modifier else Modifier
         .clickable(onClickLabel = openArtistLabel, onClick = onOpenArtists)
     val titleAction = if (onOpenTitle == null) Modifier else Modifier.clickable(onClick = onOpenTitle)
-    val first = artists.firstOrNull()
-    val second = artists.getOrNull(1)
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(if (second == null) 48.dp else 72.dp).height(48.dp)
-            .testTag("$testTagPrefix-artist-avatar").then(avatarAction)) {
-            if (second != null) {
-                ArtistCreditAvatar(second, Modifier.align(Alignment.CenterEnd)
-                    .testTag("$testTagPrefix-secondary-avatar").clearAndSetSemantics {})
-            }
-            val topAvatar = Modifier.align(Alignment.CenterStart).zIndex(1f)
-                .then(if (second == null) Modifier else Modifier.border(2.dp, MaterialTheme.colorScheme.surface, CircleShape))
-                .testTag("$testTagPrefix-primary-avatar").clearAndSetSemantics {}
-            if (first == null) ArtistAvatar(name, null, topAvatar)
-            else ArtistCreditAvatar(first, topAvatar)
-        }
+        PlaybackArtistAvatars(name, artists, testTagPrefix, onOpenArtists)
         Column(Modifier.weight(1f)) {
             MarqueeTrackTitle(title, Modifier.testTag(titleTestTag).then(titleAction))
             Text(
@@ -101,6 +85,33 @@ internal fun PlaybackTrackMetadata(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+}
+
+@Composable
+internal fun PlaybackArtistAvatars(
+    name: String,
+    artists: List<ArtistSummary>,
+    testTagPrefix: String,
+    onOpenArtists: (() -> Unit)?,
+) {
+    val openArtistLabel = stringResource(R.string.detail_open_artist)
+    val avatarAction = if (onOpenArtists == null) Modifier else Modifier
+        .clickable(role = Role.Button, onClickLabel = openArtistLabel, onClick = onOpenArtists)
+        .semantics { contentDescription = name }
+    val first = artists.firstOrNull()
+    val second = artists.getOrNull(1)
+    Box(Modifier.width(if (second == null) 48.dp else 72.dp).height(48.dp)
+        .testTag("$testTagPrefix-artist-avatar").then(avatarAction)) {
+        if (second != null) {
+            ArtistCreditAvatar(second, Modifier.align(Alignment.CenterEnd)
+                .testTag("$testTagPrefix-secondary-avatar").clearAndSetSemantics {})
+        }
+        val topAvatar = Modifier.align(Alignment.CenterStart).zIndex(1f)
+            .then(if (second == null) Modifier else Modifier.border(2.dp, MaterialTheme.colorScheme.surface, CircleShape))
+            .testTag("$testTagPrefix-primary-avatar").clearAndSetSemantics {}
+        if (first == null) ArtistAvatar(name, null, topAvatar)
+        else ArtistCreditAvatar(first, topAvatar)
     }
 }
 

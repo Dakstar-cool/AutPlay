@@ -1889,7 +1889,10 @@ private fun OfflineLibraryScreen(
         playReleaseEntry = { id -> presentedReleaseDetail?.let { coreCommandActions.startReleaseEntry(it, id) } },
         heroArtists = playingArtists,
         openHeroArtist = when (playingArtists.size) {
-            0 -> queueArtist?.let { artist ->
+            0 -> queueArtist?.takeIf { artist ->
+                playerState.artist?.let { app.autplay.application.artist.artistSearchKey(it) } ==
+                    app.autplay.application.artist.artistSearchKey(artist.name)
+            }?.let { artist ->
                 {
                     openCoreDetail(DetailTarget(if (artist.fromCatalog) DetailKind.CatalogArtistTracks else DetailKind.Artist,
                         artist.artistId, artist.name))

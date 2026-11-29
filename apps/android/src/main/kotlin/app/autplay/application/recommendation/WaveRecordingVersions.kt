@@ -8,7 +8,8 @@ internal const val LIKED_ORIGINAL_VERSION = "LIKED_ORIGINAL_VERSION"
 private val variationRoles = setOf("REMIX", "COVER", "VERSION")
 
 internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String>, now: Long, wave: Boolean,
-    confirmedVariationRecordings: Set<String> = emptySet(), lessFrequentRecordings: Set<String> = emptySet()): List<String> {
+    confirmedVariationRecordings: Set<String> = emptySet(), lessFrequentRecordings: Set<String> = emptySet(),
+    previousArtists: List<String?> = emptyList()): List<String> {
     if (ids.isEmpty()) return emptyList()
     val rows = waveRecordings(profile, ids).associateBy { it.refId }
     val versions = rows.mapValues { waveVersion(it.value) }
@@ -52,5 +53,5 @@ internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String
         if (row.catalogRecordingId in confirmedVariationRecordings && row.performanceRole !in variationRoles) return@mapNotNull null
         row.takeIf { !version.alternate || version.song in unlocked }
     }
-    return selectSongs(eligible, history, wave, likedSources)
+    return selectSongs(eligible, history, wave, likedSources, previousArtists)
 }

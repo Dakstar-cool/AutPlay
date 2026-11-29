@@ -56,6 +56,7 @@ class CatalogDownloadProgressTest {
         val stage = AtomicInteger()
         val discoveryPages = AtomicInteger()
         val interrupted = AtomicBoolean()
+        val previews = AtomicInteger()
         val credentials = AndroidKeystoreCredentialStore(context)
         val manager = WorkManager.getInstance(context)
         val batch = CollectionDownloadStore(context)
@@ -66,11 +67,12 @@ class CatalogDownloadProgressTest {
                     if (resolveName && request.requestUrl?.encodedPath?.endsWith("/ranking") == true) {
                         return MockResponse().setBody("""{"source":"ListenBrainz","artist_mbid":"$mbid","counts":{}}""")
                     }
-                    if (resolveName && request.method == "GET" && request.path?.contains("/downloads/") == true && !submitted.get()) {
+                    if (request.method == "GET" && request.path?.contains("/downloads/") == true && previews.get() == 0) {
                         return MockResponse().setResponseCode(404).setBody("""{"error":{"code":"catalog_download_missing"}}""")
                     }
-                    if (resolveName && request.path?.endsWith("/preview") == true) {
-                        submitted.set(request.body.readUtf8().contains(mbid))
+                    if (request.path?.endsWith("/preview") == true) {
+                        previews.incrementAndGet()
+                        if (resolveName) submitted.set(request.body.readUtf8().contains(mbid))
                     }
                     if (request.path?.contains("/music/discovery/downloads/") != true) return MockResponse().setResponseCode(404)
                     if (interruptAfterBatch && request.path?.endsWith("/advance") == true && stage.get() == -1) {
@@ -81,7 +83,8 @@ class CatalogDownloadProgressTest {
                             .setBody("""{"error":{"code":"music_discovery_unavailable","retryable":false}}""")
                     }
                     val (phase, saved, missing) = when {
-                        request.path?.endsWith("/preview") == true -> Triple("discovery", 0, 0)
+                        request.path?.endsWith("/preview") == true || (request.method == "GET" && stage.get() == -1) ->
+                            Triple("discovery", 0, 0)
                         request.path?.endsWith("/advance") == true && stage.compareAndSet(-1, 0) -> Triple("preview", 0, 0)
                         stage.get() == 0 -> Triple("downloading", 1, 0)
                         stage.get() == 1 && partial -> Triple("downloading", 2, 1)
@@ -130,8 +133,13 @@ class CatalogDownloadProgressTest {
                 compose.runOnIdle { visible.value = true }
                 waitText(context.getString(R.string.download_catalog_processed, 3, 4))
                 stage.set(2)
-                val result = withTimeout(15_000) { manager.getWorkInfosForUniqueWorkFlow(name).first { jobs -> jobs.any { it.state.isFinished } } }
-                assertEquals(WorkInfo.State.SUCCEEDED, result.single().state)
+                val result = withTimeout(15_000) {
+                    manager.getWorkInfosForUniqueWorkFlow(name).first { jobs ->
+                        jobs.isNotEmpty() && jobs.all { it.state.isFinished }
+                    }
+                }
+                assertEquals(WorkInfo.State.SUCCEEDED, result.single { it.state != WorkInfo.State.CANCELLED }.state)
+                assertEquals(1, previews.get())
                 if (partial) {
                     waitText(context.getString(R.string.download_partial, 3, 4))
                     compose.onNodeWithTag("download-saved-$artist", useUnmergedTree = true).assertDoesNotExist()

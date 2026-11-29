@@ -50,6 +50,16 @@ class WaveRecordingVersionsTest {
         assertEquals(4, selectSongs(mixes, emptyList(), wave = false).size)
     }
 
+    @Test fun waveDistributesAnImportedArtistAcrossOtherCreditsAndAcrossBatches() {
+        val tracks = listOf("Joji", "joji", "Joji feat. Guest", "Other", "Third")
+            .mapIndexed { index, artist -> WaveRecordingRow("$index", "Song $index", artist, null, null) }
+        assertEquals(listOf("0", "3", "1", "4", "2"), selectSongs(tracks, emptyList(), wave = true))
+        assertEquals(listOf("3", "0", "4", "1", "2"),
+            selectSongs(tracks, emptyList(), wave = true, previousArtists = listOf("Joji")))
+        assertEquals(listOf("0", "1", "2"), selectSongs(tracks.take(3), emptyList(), wave = true))
+        assertEquals(listOf("0", "1", "2", "3", "4"), selectSongs(tracks, emptyList(), wave = false))
+    }
+
     @Test fun retitledVersionsShareCooldownAndOneSlotRegardlessOfCredit() {
         val original = WaveRecordingRow("a", "Day", "Singer", null, null, recordingMbid = "recording")
         val mix = WaveRecordingRow("b", "Night", "DJ", null, null, recordingMbid = "mix",

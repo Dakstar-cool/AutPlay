@@ -90,7 +90,7 @@ internal fun waveVersion(row: WaveRecordingRow): WaveVersion {
 
 /** Match known works and source recordings across titles. Ambiguous text never joins two known works. */
 internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecordingRow>, wave: Boolean,
-    sources: List<WaveRecordingRow> = emptyList()): List<String> {
+    sources: List<WaveRecordingRow> = emptyList(), previousArtists: List<String?> = emptyList()): List<String> {
     val rows = (ranked + history + sources).distinctBy { it.refId }
     val versions = rows.associate { it.refId to waveVersion(it) }
     val worksByTitle = rows.filter { it.performanceRole != null && it.workMbid != null }
@@ -149,5 +149,40 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
         }
         addPendingVariant()
     }
-    return selected
+    if (!wave) return selected
+    // Space performers after deduplication and leave each variation in its reserved slot.
+    val byId = ranked.associateBy(WaveRecordingRow::refId)
+    val choices = selected.map { id -> id to waveArtistKey(byId.getValue(id).artist) }
+    val ordinary = choices.filterNot { versions.getValue(it.first).alternate }.toMutableList()
+    val artistCounts = ordinary.groupingBy { it.second }.eachCount().toMutableMap()
+    var lastArtist = waveArtistKey(previousArtists.lastOrNull())
+    var earlierArtist = waveArtistKey(previousArtists.getOrNull(previousArtists.size - 2))
+    return choices.map { choice ->
+        val (id, artist) = if (versions.getValue(choice.first).alternate) choice else {
+            val dominant = artistCounts.entries.firstOrNull { (artist, count) ->
+                artist != null && artist != lastArtist && count * 2 > ordinary.size
+            }?.key
+            val spaced = ordinary.indexOfFirst { (_, artist) ->
+                artist != null && artist != lastArtist && artist != earlierArtist
+            }
+            val next = when {
+                dominant != null -> ordinary.indexOfFirst { it.second == dominant }
+                spaced >= 0 -> spaced
+                else -> ordinary.indexOfFirst { (_, artist) -> artist != lastArtist }
+            }
+            ordinary.removeAt(next.coerceAtLeast(0)).also { (_, artist) ->
+                artistCounts[artist] = artistCounts.getValue(artist) - 1
+            }
+        }
+        earlierArtist = lastArtist
+        lastArtist = artist
+        id
+    }
 }
+
+private val featuredArtist = Regex("""\s+(?:feat\.?|ft\.?|featuring)\s+""", RegexOption.IGNORE_CASE)
+
+private fun waveArtistKey(credit: String?): String? = credit
+    ?.let { featuredArtist.split(it, limit = 2).first() }
+    ?.let(::normalized)
+    ?.takeUnless { it in setOf("", "unknown artist", "<unknown>") }
