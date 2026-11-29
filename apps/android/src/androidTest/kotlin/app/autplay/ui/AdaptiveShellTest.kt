@@ -149,7 +149,8 @@ class AdaptiveShellTest {
 
         together.performClick()
         composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
-        assertEquals(position, together.fetchSemanticsNode().boundsInRoot)
+        together.assertDoesNotExist()
+        assertEquals(menu, settings.fetchSemanticsNode().boundsInRoot)
         settings.performClick()
         composeRule.onNodeWithText("route:settings").assertIsDisplayed()
         assertEquals(position, together.fetchSemanticsNode().boundsInRoot)
