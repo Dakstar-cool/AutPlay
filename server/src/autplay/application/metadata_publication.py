@@ -15,7 +15,11 @@ from autplay.adapters.postgresql.models.track_metadata import (
 )
 from autplay.adapters.postgresql.shared_catalog import ACCOUNT_CATALOG
 from autplay.adapters.postgresql.stage_credits import credit_for_recording
-from autplay.application.metadata_projection import coherent_album_group, metadata_view
+from autplay.application.metadata_projection import (
+    coherent_album_group,
+    coherent_performance,
+    metadata_view,
+)
 from autplay.domain.track_names import project_names
 
 
@@ -76,6 +80,10 @@ def _write_metadata_revision(
     operation_id: UUID | None = None,
     digest: bytes | None = None,
 ) -> None:
+    if "musicbrainz_performance_v1" in row.document and coherent_performance(row.document) is None:
+        document = dict(row.document)
+        del document["musicbrainz_performance_v1"]
+        row.document = document
     if row.document.get("album_group_v1") is not None:
         row.document = {**row.document, "album_group_v1": coherent_album_group(row.document)}
         if (

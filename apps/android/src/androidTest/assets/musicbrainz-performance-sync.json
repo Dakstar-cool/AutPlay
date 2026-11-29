@@ -1,0 +1,35 @@
+[
+  {
+    "title": "Original",
+    "artist": "Artist",
+    "metadata_v1": {
+      "revision": 1,
+      "state": "READY",
+      "fields": {
+        "title": "Original",
+        "artist": "Artist",
+        "mb_recording_id": "10000000-0000-4000-8000-000000000001"
+      },
+      "musicbrainz_performance_v1": {
+        "recording_id": "10000000-0000-4000-8000-000000000001",
+        "role": "COVER",
+        "work_id": "10000000-0000-4000-8000-000000000002",
+        "original_recording_id": "10000000-0000-4000-8000-000000000003",
+        "live": false
+      }
+    }
+  },
+  {
+    "title": "Original",
+    "artist": "Artist",
+    "metadata_v1": {
+      "revision": 2,
+      "state": "READY",
+      "fields": {
+        "title": "Original",
+        "artist": "Artist",
+        "mb_recording_id": "10000000-0000-4000-8000-000000000004"
+      }
+    }
+  }
+]

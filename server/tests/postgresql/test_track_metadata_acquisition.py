@@ -1,6 +1,7 @@
 """Published acquisition handoff, edition grouping and stale-result database proof."""
 
 import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,7 @@ from autplay.domain.auth import Principal
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
 from autplay.domain.jobs import JobError, JobKey, JobLease, RetryableJobError
 from autplay.domain.metadata_execution import MetadataAudioTarget
+from autplay.domain.musicbrainz_performances import PERFORMANCE
 from autplay.domain.resource_admission import AcquisitionClaim
 from autplay.domain.resource_execution import (
     ExecutionKind,
@@ -347,6 +349,106 @@ def test_native_group_and_provenance_survive_missing_catalogue(
         assert event is not None and isinstance(event.payload, dict)
         assert event.payload["metadata_v1"] == view
     engine.dispose()
+
+
+def test_musicbrainz_performance_flows_to_sync_and_clears_on_recording_change(
+    database_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fixture = (
+        Path(__file__).resolve().parents[3]
+        / "apps/android/src/androidTest/assets/musicbrainz-performance-sync.json"
+    )
+    cover, changed = (item["metadata_v1"] for item in json.loads(fixture.read_text("utf-8")))
+    relation = cover["musicbrainz_performance_v1"]
+    recording, work, original = (
+        relation[key] for key in ("recording_id", "work_id", "original_recording_id")
+    )
+    edition = candidate()
+    provider = Provider(replace(edition, fields={**edition.fields, "mb_recording_id": recording}))
+    performance = {"type-id": PERFORMANCE, "attributes": ["cover"]}
+    recording_url = (
+        f"https://musicbrainz.org/ws/2/recording/{recording}?inc=work-rels+recording-rels&fmt=json"
+    )
+    work_url = f"https://musicbrainz.org/ws/2/work/{work}?inc=recording-rels&fmt=json"
+    replies = {
+        recording_url: {
+            "id": recording,
+            "relations": [
+                {**performance, "direction": "forward", "target-type": "work", "work": {"id": work}}
+            ],
+        },
+        work_url: {
+            "id": work,
+            "relations": [
+                {
+                    **performance,
+                    "direction": "backward",
+                    "target-type": "recording",
+                    "recording": {"id": recording},
+                },
+                {
+                    **performance,
+                    "direction": "backward",
+                    "target-type": "recording",
+                    "recording": {"id": original, "video": False},
+                    "attributes": [],
+                },
+            ],
+        },
+    }
+    lookup = Mock(side_effect=lambda url: replies.get(url, {}))
+    monkeypatch.setattr(provider.http, "json", lookup)
+    engine, sessions, principal, ref_id, service = setup(database_url)
+
+    def assert_published(
+        expected_recording: str, expected_performance: object = None
+    ) -> dict[str, object]:
+        view = service.get(principal, ref_id)
+        assert view["fields"]["mb_recording_id"] == expected_recording
+        assert view.get("musicbrainz_performance_v1") == expected_performance
+        with sessions() as session:
+            row = session.get(TrackMetadataRow, ref_id)
+            assert row is not None
+            assert row.document.get("musicbrainz_performance_v1") == view.get(
+                "musicbrainz_performance_v1"
+            )
+            boot = _bootstrap_projections(session, principal.user_id)
+            assert (
+                next(item[3] for item in boot if item[0] == "USER_TRACK_REF")["metadata_v1"] == view
+            )
+            event = session.scalar(
+                select(SyncEventRow)
+                .where(SyncEventRow.aggregate_id == ref_id)
+                .order_by(SyncEventRow.server_row_version.desc())
+            )
+            assert event is not None and isinstance(event.payload, dict)
+            assert event.payload["metadata_v1"] == view
+            return event.payload
+
+    try:
+        with sessions.begin() as session:
+            session.execute(text("UPDATE library.user_track_ref SET raw_duration_ms=180000"))
+        service.enqueue_missing()
+        lease, context = claim(sessions)
+        run(service, lease, context, provider)
+        lookup.assert_any_call(recording_url)
+        lookup.assert_any_call(work_url)
+        cover_event = assert_published(recording, relation)
+        new_recording = changed["fields"]["mb_recording_id"]
+        service.apply_worker(
+            ref_id,
+            1,
+            context,
+            fields={**edition.fields, "mb_recording_id": new_recording},
+            evidence=FieldEvidence("MUSICBRAINZ", edition.source_id, datetime.now(UTC).isoformat()),
+            explicit_selection=True,
+        )
+        changed_event = assert_published(new_recording)
+        (tmp_path / "musicbrainz-performance-sync.json").write_text(
+            json.dumps([cover_event, changed_event]), "utf-8"
+        )
+    finally:
+        engine.dispose()
 
 
 def test_confirmed_edition_publishes_before_optional_cover_retry(database_url: str) -> None:

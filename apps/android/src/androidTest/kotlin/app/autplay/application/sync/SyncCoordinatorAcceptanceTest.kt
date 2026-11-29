@@ -1,5 +1,6 @@
 package app.autplay.application.sync
 
+import android.util.Base64
 import androidx.room3.Room
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -23,6 +24,7 @@ import app.autplay.application.artist.ArtistCreditId
 import app.autplay.application.artist.RoomArtistCatalogPort
 import app.autplay.application.search.LocalTrackSearchRepository
 import app.autplay.application.search.SafeFtsQueryBuilder
+import app.autplay.application.recommendation.selectSongRefs
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
@@ -36,6 +38,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -382,6 +386,43 @@ class SyncCoordinatorAcceptanceTest {
         val second = db.libraryDao().trackRefByServerId(otherProfile.value, server)
         assertNotNull(first); assertNotNull(second)
         assertFalse(first!!.localUserTrackRefId == second!!.localUserTrackRefId)
+    }
+
+    @Test fun syncedMusicBrainzPerformanceControlsWaveEligibility() = runBlocking {
+        seed(profile, "before-performance")
+        val rawEvents = InstrumentationRegistry.getArguments().getString("musicbrainzSyncPayload")
+            ?.let { Base64.decode(it, Base64.DEFAULT).decodeToString() }
+            ?: InstrumentationRegistry.getInstrumentation().context.assets
+                .open("musicbrainz-performance-sync.json").bufferedReader().use { it.readText() }
+        val (cover, recordingChanged) = Json.parseToJsonElement(rawEvents).jsonArray
+        val server = "abababab-abab-4bab-8bab-abababababab"
+        val event = RemoteEvent(
+            "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd", 1, "USER_TRACK_REF_PATCHED", 1,
+            cover.toString(), "USER_TRACK_REF", server, 1,
+        )
+        val coverSync = SyncCoordinator(db, FakeTransport(pull = PullPage("cover", false, listOf(event))))
+        assertTrue(coverSync.run(binding))
+        val library = db.libraryDao()
+        val ref = requireNotNull(library.trackRefByServerId(profile.value, server)).localUserTrackRefId
+        val row = library.waveRecordings(profile.value, listOf(ref)).single()
+        assertEquals("COVER", row.performanceRole)
+        assertEquals("10000000-0000-4000-8000-000000000002", row.workMbid)
+        assertEquals("10000000-0000-4000-8000-000000000003", row.originalRecordingMbid)
+        assertFalse(row.livePerformance)
+        assertTrue(library.selectSongRefs(profile.value, listOf(ref), 10_000, wave = true).isEmpty())
+
+        val update = event.copy(
+            eventId = "dededede-dede-4ede-8ede-dededededede", sequence = 2,
+            payloadJson = recordingChanged.toString(), serverRowVersion = 2,
+        )
+        val updateSync = SyncCoordinator(db, FakeTransport(pull = PullPage("updated", false, listOf(update))))
+        assertTrue(updateSync.run(binding))
+        val updated = library.waveRecordings(profile.value, listOf(ref)).single()
+        assertEquals("10000000-0000-4000-8000-000000000004", updated.recordingMbid)
+        assertNull(updated.performanceRole)
+        assertNull(updated.workMbid)
+        assertNull(updated.originalRecordingMbid)
+        assertEquals(listOf(ref), library.selectSongRefs(profile.value, listOf(ref), 10_000, wave = true))
     }
 
     @Test fun updatedSnapshotRestoresLikesAndPortableChangesUseAccountTrackIdentity() = runBlocking {

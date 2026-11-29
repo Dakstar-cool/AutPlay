@@ -70,6 +70,20 @@ def remix_sources(recording: dict[str, Any]) -> set[str | None]:
     return sources
 
 
+def live_performance(recording: dict[str, Any], work_id: str) -> bool:
+    links = recording.get("relations")
+    return isinstance(links, list) and any(
+        _performance(link)
+        and link.get("direction") == "forward"
+        and link.get("target-type") == "work"
+        and isinstance(work := link.get("work"), dict)
+        and _id(work.get("id")) == work_id
+        and isinstance(attributes := link.get("attributes"), list)
+        and "live" in attributes
+        for link in links
+    )
+
+
 def cover_original(work: dict[str, Any], work_id: str, cover_id: str) -> str | None:
     """Require a reciprocal cover and exactly one unqualified audio recording."""
     raw = work.get("relations")

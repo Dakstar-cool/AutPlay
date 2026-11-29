@@ -906,6 +906,7 @@ class TrackMetadataService:
         expected_acquisition_sha256: str | None = None,
         clear_album_group: bool = False,
         catalog_candidate: MetadataCandidate | None = None,
+        performance: dict[str, object] | None = None,
     ) -> None:
         with self.sessions.begin() as session:
             ref, row = self.locked_job(session, ref_id, generation, context)
@@ -1046,6 +1047,10 @@ class TrackMetadataService:
                         **row.document,
                         "native_acquisition_sha256": acquisition_sha256(row.document),
                     }
+            if performance is not None and performance.get("recording_id") == document_from(
+                row
+            ).fields.get("mb_recording_id"):
+                row.document = {**row.document, "musicbrainz_performance_v1": performance}
             if explicit_selection and not (
                 artwork is None
                 and evidence is not None

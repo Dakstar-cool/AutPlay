@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +20,7 @@ from autplay.adapters.postgresql.models import InternetAcquisitionRow
 from autplay.adapters.postgresql.models.catalog import RecordingRow
 from autplay.adapters.public_track_metadata import MusicBrainzMetadataProvider
 from autplay.application.job_worker import JobExecutionContext
+from autplay.application.metadata_projection import coherent_performance
 from autplay.application.track_metadata import (
     TrackMetadataService,
     acquisition_sha256,
@@ -149,7 +151,6 @@ class TrackMetadataHandler:
                 row.artwork_sha256 and original_artwork_source(row.document.get("artwork_source"))
             )
             fallback_cover_exists = row.artwork_sha256 is not None and not original_exists
-            performance = row.document.get("musicbrainz_performance_v1")
             version = None
             if ref.recording_id and not (selection or edition_locked or fallback_cover_exists):
                 version = session.execute(
@@ -250,6 +251,8 @@ class TrackMetadataHandler:
             )
             fallback_cover_exists = bool(current.artwork_sha256 and not original_exists)
             effective = effective_document.fields
+            effective_recording = effective.get("mb_recording_id")
+            performance = coherent_performance(current.document)
             artist_proof = effective_document.provenance.get("artist")
             actual_artist = effective.get("artist", query.artist)
             if (
@@ -305,6 +308,24 @@ class TrackMetadataHandler:
         def supplemental(
             need_cover: bool, art_query: MetadataQuery, review: tuple[MetadataCandidate, ...] = ()
         ) -> tuple[ArtMatch, bytes | None, bytes | None] | None:
+            nonlocal performance
+            if (
+                performance is None
+                and isinstance(effective_recording, str)
+                and isinstance(self.provider, MusicBrainzMetadataProvider)
+            ):
+                context.raise_if_cancelled()
+                # The optional relationship lookup must not block confirmed metadata.
+                with suppress(MetadataProviderError):
+                    performance = self.provider.recording_performance(effective_recording)
+                if performance is not None:
+                    self.service.apply_worker(
+                        ref_id,
+                        generation,
+                        context,
+                        performance=performance,
+                        expected_acquisition_sha256=self._acquisition_sha256,
+                    )
             need_cover = need_cover and not (fallback_cover_exists or edition_locked or selection)
             portrait_exists = bool(saved_portrait) and label(
                 saved_portrait.get("credit") or saved_portrait.get("name") or ""
@@ -564,6 +585,8 @@ class TrackMetadataHandler:
         with self.service.sessions.begin() as session:
             _, current = self.service.locked_job(session, ref_id, generation, context)
             fields = document_from(current).fields
+            effective_recording = fields.get("mb_recording_id")
+            performance = coherent_performance(current.document)
             original_exists = bool(
                 current.artwork_sha256
                 and original_artwork_source(current.document.get("artwork_source"))

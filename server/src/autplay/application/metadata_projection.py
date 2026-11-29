@@ -54,7 +54,20 @@ def coherent_album_group(document: dict[str, Any]) -> dict[str, object] | None:
     return result
 
 
+def coherent_performance(document: dict[str, Any]) -> dict[str, object] | None:
+    link = document.get("musicbrainz_performance_v1")
+    if (
+        isinstance(link, dict)
+        and isinstance(recording_id := link.get("recording_id"), str)
+        and recording_id
+        and recording_id == document.get("fields", {}).get("mb_recording_id")
+    ):
+        return link
+    return None
+
+
 def metadata_view(row: TrackMetadataRow) -> dict[str, Any]:
+    performance = coherent_performance(row.document)
     return {
         "revision": row.revision,
         "state": row.state,
@@ -72,4 +85,5 @@ def metadata_view(row: TrackMetadataRow) -> dict[str, Any]:
         "candidates": row.candidates,
         "updated_at": row.updated_at.isoformat(),
         "album_group_v1": coherent_album_group(row.document),
+        **({"musicbrainz_performance_v1": performance} if performance else {}),
     }

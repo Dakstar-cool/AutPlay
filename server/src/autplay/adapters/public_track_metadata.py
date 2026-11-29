@@ -31,7 +31,12 @@ from autplay.domain.catalog_artwork import (
 )
 from autplay.domain.featured_artists import same_feature_credit
 from autplay.domain.music_variations import variation_kind
-from autplay.domain.musicbrainz_performances import cover_original, recording_work, remix_sources
+from autplay.domain.musicbrainz_performances import (
+    cover_original,
+    live_performance,
+    recording_work,
+    remix_sources,
+)
 from autplay.domain.original_artwork import (
     catalog_original,
     credited_original,
@@ -855,6 +860,46 @@ class MusicBrainzMetadataProvider:
                 ids.add(recording)
         return ids.pop() if len(ids) == 1 else None
 
+    def recording_performance(
+        self, recording_id: str, *, expected_role: str | None = None
+    ) -> dict[str, object] | None:
+        recording = mbid(recording_id)
+        if not recording:
+            return None
+        detail = self.http.json(
+            f"https://musicbrainz.org/ws/2/recording/{recording}?inc=work-rels+recording-rels&fmt=json"
+        )
+        if detail.get("id") != recording:
+            return None
+        role, work_id = recording_work(detail)
+        sources = remix_sources(detail)
+        if sources and role != "COVER":
+            role = "REMIX"
+        if role is None or (expected_role is not None and role != expected_role):
+            return None
+
+        original = None
+        if role == "COVER" and work_id and not sources:
+            work = self.http.json(
+                f"https://musicbrainz.org/ws/2/work/{work_id}?inc=recording-rels&fmt=json"
+            )
+            original = cover_original(work, work_id, recording)
+        elif role == "REMIX" and len(sources) == 1:
+            original = sources.pop()
+            if original and not work_id and expected_role is None:
+                parent = self.http.json(
+                    f"https://musicbrainz.org/ws/2/recording/{original}?inc=work-rels&fmt=json"
+                )
+                if parent.get("id") == original:
+                    _, work_id = recording_work(parent)
+        return {
+            "recording_id": recording,
+            "role": role,
+            "work_id": work_id,
+            "original_recording_id": original,
+            "live": role == "VERSION" and work_id is not None and live_performance(detail, work_id),
+        }
+
     def find_original_artwork(
         self,
         query: MetadataQuery,
@@ -889,20 +934,8 @@ class MusicBrainzMetadataProvider:
 
         original = mbid(link.get("original_recording_id")) if link.get("role") == kind else None
         if not original:
-            detail = self.http.json(
-                f"https://musicbrainz.org/ws/2/recording/{recording}?inc=work-rels+recording-rels&fmt=json"
-            )
-            if detail.get("id") != recording:
-                return None
-            role, work_id = recording_work(detail)
-            sources = remix_sources(detail)
-            if kind == "REMIX" and role != "COVER" and len(sources) == 1:
-                original = sources.pop()
-            elif kind == "COVER" and role == "COVER" and work_id and not sources:
-                work = self.http.json(
-                    f"https://musicbrainz.org/ws/2/work/{work_id}?inc=recording-rels&fmt=json"
-                )
-                original = cover_original(work, work_id, recording)
+            relation = self.recording_performance(recording, expected_role=kind)
+            original = mbid(relation.get("original_recording_id")) if relation else None
         if original and original != recording:
             match = linked_original(
                 self.http.json(listenbrainz_url([original])), query, kind, original

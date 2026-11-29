@@ -14,6 +14,7 @@ from autplay.adapters.public_track_metadata import (
     _credit_members,
     validate_public_url,
 )
+from autplay.domain.musicbrainz_performances import PERFORMANCE, REMIX
 from autplay.domain.track_metadata import MetadataQuery, automatic_candidate, parse_source_metadata
 from autplay.ports.track_metadata import MetadataProviderError
 
@@ -38,6 +39,78 @@ def recording(number: int, duration: int, releases: Iterable[int]) -> dict[str, 
         "score": 100,
         "releases": [{"id": str(UUID(int=i)), "title": "Album", "date": "1998"} for i in releases],
     }
+
+
+@pytest.mark.parametrize(
+    ("attributes", "role", "live"),
+    [([], "PERFORMANCE", False), (["instrumental"], "VERSION", False), (["live"], "VERSION", True)],
+)
+def test_recording_performance_uses_the_exact_work_link(
+    attributes: list[str], role: str, live: bool
+) -> None:
+    recording_id, work = (str(UUID(int=value)) for value in (31, 32))
+    detail = {
+        "id": recording_id,
+        "relations": [
+            {
+                "type-id": PERFORMANCE,
+                "target-type": "work",
+                "direction": "forward",
+                "attributes": attributes,
+                "work": {"id": work},
+            }
+        ],
+    }
+    provider = MusicBrainzMetadataProvider(Http(detail))
+    assert provider.recording_performance(recording_id) == {
+        "recording_id": recording_id,
+        "role": role,
+        "work_id": work,
+        "original_recording_id": None,
+        "live": live,
+    }
+    assert provider.recording_performance(str(UUID(int=33))) is None
+
+
+def test_recording_performance_links_a_remix_to_its_unambiguous_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remix, original, work, unrelated = (str(UUID(int=value)) for value in (21, 22, 23, 24))
+    link = {"type-id": REMIX, "direction": "forward", "target-type": "recording"}
+    parent = {
+        "id": original,
+        "relations": [
+            {
+                "type-id": PERFORMANCE,
+                "direction": "forward",
+                "target-type": "work",
+                "work": {"id": work},
+                "attributes": [],
+            }
+        ],
+    }
+    edges = [
+        {**link, "recording": {"id": original}},
+        {**link, "direction": "backward", "recording": {"id": unrelated}},
+    ]
+    http = Http({})
+    documents = {
+        f"/ws/2/recording/{remix}": {"id": remix, "relations": edges},
+        f"/ws/2/recording/{original}": parent,
+    }
+    monkeypatch.setattr(http, "json", lambda url: documents[urlsplit(url).path])
+    provider = MusicBrainzMetadataProvider(http)
+    assert provider.recording_performance(remix) == {
+        "recording_id": remix,
+        "role": "REMIX",
+        "work_id": work,
+        "original_recording_id": original,
+        "live": False,
+    }
+    edges.append({**link, "recording": {"id": unrelated}})
+    relation = provider.recording_performance(remix)
+    assert relation is not None and relation["role"] == "REMIX"
+    assert relation["original_recording_id"] is None and relation["work_id"] is None
 
 
 def test_featured_performers_share_the_credit_until_the_end_of_the_guest_list() -> None:
