@@ -367,5 +367,5 @@ def test_repository_alembic_inventory_has_one_expected_head() -> None:
     identity = finalizer._alembic_identity()
 
     assert identity["head"] == "0083_wave_shares"
-    assert identity["revision_count"] == 83
+    assert identity["revision_count"] == 84
     assert identity["head_revision_path"].endswith("0083_wave_shares.py")
