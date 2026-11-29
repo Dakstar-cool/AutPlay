@@ -12,11 +12,14 @@ from typing import Protocol, cast
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric import ec
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.models.account import DeviceRow, UserAccountRow, UserSessionRow
+from autplay.adapters.postgresql.models.catalog import RecordingRow
+from autplay.adapters.postgresql.models.identity import RecordingRedirectRow
+from autplay.adapters.postgresql.models.library import LibraryEntryRow, UserTrackRefRow
 from autplay.adapters.postgresql.models.profile_pairing import ServerInstanceRow
 from autplay.adapters.postgresql.models.public_id import PublicIdRegistrationRow
 from autplay.adapters.postgresql.models.social import (
@@ -29,6 +32,7 @@ from autplay.adapters.postgresql.models.social import (
     SocialOperationReceiptRow,
     SocialRateWindowRow,
     UserBlockRow,
+    WaveShareRow,
 )
 from autplay.adapters.postgresql.models.wave import WaveMemberRow, WaveRoomRow
 from autplay.domain.auth import Principal
@@ -39,6 +43,8 @@ from autplay.domain.profile_pairing import (
     sign_p1363,
     verify_p1363,
 )
+
+WAVE_SHARE_TTL = timedelta(days=7)
 
 
 class SocialError(RuntimeError):
@@ -453,6 +459,159 @@ class SocialService:
                 ],
                 "presence_settings": self._settings_view(settings),
             }
+
+    def wave_shares(self, principal: Principal, now: datetime) -> dict[str, object]:
+        """Display live requests and links to their two participants."""
+        user_id = principal.user_id
+        with self._sessions.begin() as s:
+            self._active_principal(s, principal, now)
+            self._rate(s, "WAVE_SHARE_LIST", str(user_id), 60, now)
+            rows = s.scalars(
+                select(WaveShareRow)
+                .where(
+                    or_(
+                        WaveShareRow.owner_user_id == user_id,
+                        WaveShareRow.recipient_user_id == user_id,
+                    ),
+                    WaveShareRow.expires_at > now,
+                )
+                .order_by(WaveShareRow.created_at.desc(), WaveShareRow.share_id)
+                .limit(200)
+            )
+            return {"shares": [self._wave_share_view(row, user_id) for row in rows]}
+
+    def issue_wave_share(
+        self, principal: Principal, friend: UUID, *, request: bool, now: datetime
+    ) -> dict[str, object]:
+        """A listener may ask. Only the owner may create an active link."""
+        actor = principal.user_id
+        owner, recipient = (friend, actor) if request else (actor, friend)
+        with self._sessions.begin() as s:
+            self._wave_share_pair(s, principal, friend, now)
+            self._rate(s, "WAVE_SHARE_WRITE", str(actor), 30, now)
+            row = s.scalar(
+                select(WaveShareRow).where(
+                    WaveShareRow.owner_user_id == owner,
+                    WaveShareRow.recipient_user_id == recipient,
+                )
+            )
+            if row is not None and row.expires_at > now and (request or row.state == "ACTIVE"):
+                return self._wave_share_view(row, actor)
+            if row is not None:
+                s.delete(row)
+                s.flush()
+            row = WaveShareRow(
+                share_id=uuid4(),
+                owner_user_id=owner,
+                recipient_user_id=recipient,
+                state="REQUESTED" if request else "ACTIVE",
+                created_at=now,
+                expires_at=now + WAVE_SHARE_TTL,
+            )
+            s.add(row)
+            return self._wave_share_view(row, actor)
+
+    def change_wave_share(
+        self, principal: Principal, share_id: UUID, action: str, now: datetime
+    ) -> dict[str, object]:
+        with self._sessions.begin() as s:
+            row = self._owned_wave_share(s, principal, share_id, now, owner=True)
+            self._rate(s, "WAVE_SHARE_WRITE", str(principal.user_id), 30, now)
+            if action == "approve":
+                if row.state == "REQUESTED":
+                    row.state = "ACTIVE"
+                    row.expires_at = now + WAVE_SHARE_TTL
+                return self._wave_share_view(row, principal.user_id)
+            if (action, row.state) not in {("revoke", "ACTIVE"), ("decline", "REQUESTED")}:
+                raise SocialError("wave_share_unavailable")
+            s.delete(row)
+            return {"status": action}
+
+    def open_wave_share(
+        self, principal: Principal, share_id: UUID, now: datetime, *, for_playback: bool = False
+    ) -> tuple[UUID, str]:
+        with self._sessions.begin() as s:
+            row = self._owned_wave_share(s, principal, share_id, now, owner=False)
+            if row.state != "ACTIVE":
+                raise SocialError("wave_share_unavailable")
+            if for_playback:
+                self._rate(s, "WAVE_SHARE_PLAY", str(principal.user_id), 20, now)
+            account = self._account(s, row.owner_user_id)
+            return account.user_id, account.display_name[:120]
+
+    def wave_recording_access(
+        self, principal: Principal, share_id: UUID, recording_ids: tuple[UUID, ...], now: datetime
+    ) -> dict[UUID, bool]:
+        """Recheck the grant after ranking and intersect with the listener's active library."""
+        with self._sessions.begin() as s:
+            share = self._owned_wave_share(s, principal, share_id, now, owner=False)
+            if share.state != "ACTIVE":
+                raise SocialError("wave_share_unavailable")
+            if not recording_ids:
+                return {}
+            rows = s.execute(
+                select(
+                    RecordingRow.recording_id,
+                    func.bool_or(LibraryEntryRow.availability_status == "VAULT"),
+                )
+                .join(UserTrackRefRow, UserTrackRefRow.recording_id == RecordingRow.recording_id)
+                .join(
+                    LibraryEntryRow,
+                    LibraryEntryRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
+                )
+                .where(
+                    RecordingRow.recording_id.in_(recording_ids),
+                    RecordingRow.deleted_at.is_(None),
+                    ~select(RecordingRedirectRow.source_recording_id)
+                    .where(RecordingRedirectRow.source_recording_id == RecordingRow.recording_id)
+                    .exists(),
+                    UserTrackRefRow.user_id == principal.user_id,
+                    UserTrackRefRow.deleted_at.is_(None),
+                    UserTrackRefRow.resolution_status == "RESOLVED",
+                    LibraryEntryRow.user_id == principal.user_id,
+                    LibraryEntryRow.removed_at.is_(None),
+                )
+                .group_by(RecordingRow.recording_id)
+            )
+            return {recording_id: bool(vault) for recording_id, vault in rows}
+
+    def _owned_wave_share(
+        self, s: Session, principal: Principal, share_id: UUID, now: datetime, *, owner: bool
+    ) -> WaveShareRow:
+        row = s.get(WaveShareRow, share_id)
+        if row is None or principal.user_id != (
+            row.owner_user_id if owner else row.recipient_user_id
+        ):
+            raise SocialError("wave_share_unavailable")
+        friend = row.recipient_user_id if owner else row.owner_user_id
+        self._wave_share_pair(s, principal, friend, now)
+        active = s.get(WaveShareRow, share_id, populate_existing=True)
+        if active is None or active.expires_at <= now:
+            raise SocialError("wave_share_unavailable")
+        return active
+
+    def _wave_share_pair(
+        self, s: Session, principal: Principal, friend: UUID, now: datetime
+    ) -> None:
+        actor = principal.user_id
+        if (
+            friend == actor
+            or not self._lock_profile_statistics_accounts(s, principal, friend, now)
+            or not self._is_friend(s, actor, friend)
+            or self._blocked(s, actor, friend)
+        ):
+            raise SocialError("wave_share_unavailable")
+
+    @staticmethod
+    def _wave_share_view(row: WaveShareRow, actor: UUID) -> dict[str, object]:
+        outgoing = actor == row.owner_user_id
+        return {
+            "share_id": str(row.share_id),
+            "friend_account_id": str(row.recipient_user_id if outgoing else row.owner_user_id),
+            "owner": outgoing,
+            "state": row.state,
+            "expires_at": iso8601(row.expires_at),
+        }
 
     def command(
         self, principal: Principal, body: dict[str, object], now: datetime

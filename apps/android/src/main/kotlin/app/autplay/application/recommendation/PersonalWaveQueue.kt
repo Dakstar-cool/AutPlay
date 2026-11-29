@@ -130,6 +130,45 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         }
     }
 
+    suspend fun startShared(
+        binding: ClientEventBinding,
+        replacement: OrdinaryQueueReplacementGuard,
+        order: List<SharedWaveTrack>,
+        stillActive: () -> Boolean,
+    ): LocalId? {
+        if (order.isEmpty()) return null
+        val profile = binding.serverProfileId.value
+        return BindingAuthorityWriteGate.serialized {
+            check(stillActive()) { "WAVE_OWNER_CHANGED" }
+            database.withWriteTransaction {
+                val cursor = SyncBindingInitializer(database).ensure(binding)
+                check(binding.journalEpoch == null || binding.journalEpoch.value == cursor.journalEpoch)
+                val byRecording = database.recommendationPackDao().localCandidates(
+                    profile, binding.userId.value, order.map(SharedWaveTrack::recordingId), 500, activeLibraryOnly = true,
+                ).groupBy { it.recordingId }
+                val entries = order.mapNotNull { item ->
+                    val selected = byRecording[item.recordingId].orEmpty()
+                        .filter { it.isLocallyAvailable || item.vault }
+                        .maxByOrNull { it.isLocallyAvailable }
+                        ?: return@mapNotNull null
+                    NewPlaybackQueueEntry(
+                        LocalId.random(), LocalId(selected.localUserTrackRefId),
+                        "WAVE", "LOCAL_THEN_VAULT",
+                    )
+                }
+                if (entries.isEmpty()) return@withWriteTransaction null
+                check(stillActive()) { "WAVE_OWNER_CHANGED" }
+                val snapshotId = LocalId.random()
+                PlaybackPersistenceRepository(database).activateQueue(
+                    snapshotId, entries, "USER", null, profile, "GENERAL", System.currentTimeMillis(),
+                    ordinaryReplacementGuard = replacement,
+                    initialSessionTasteExcluded = true,
+                )
+                snapshotId
+            }
+        }
+    }
+
     private fun remoteOrder(result: ServerRecommendationResult): WaveOrder {
         require(result.replay == "served" && result.items.size <= OfflineRecommendationPackCodec.MAX_ITEMS)
         return WaveOrder(LocalId(result.requestId), null, result.items.map { item ->

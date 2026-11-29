@@ -213,6 +213,7 @@ EXPECTED_TABLE_KEYS: tuple[str, ...] = (
     "social.friend_room_invitation",
     "social.wave_push_subscription",
     "social.wave_push_delivery",
+    "social.wave_share",
     "social.operation_receipt",
     "social.rate_window",
     "social.guest_invitation",
@@ -408,6 +409,7 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "social.friend_room_invitation": 14,
     "social.wave_push_subscription": 5,
     "social.wave_push_delivery": 4,
+    "social.wave_share": 8,
     "social.operation_receipt": 11,
     "social.rate_window": 5,
     "social.guest_invitation": 17,
@@ -582,6 +584,8 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "wave_push_subscription_user_idx",
         "wave_push_delivery_ready_idx",
         "wave_push_delivery_device_idx",
+        "ix_wave_share_friendship",
+        "ix_wave_share_recipient",
         "uq_social_pending_room_target",
         "ix_social_operation_receipt_expiry",
         "ix_social_rate_window_expiry",
@@ -595,7 +599,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2153
+EXPECTED_COLUMN_COUNT = 2161
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",

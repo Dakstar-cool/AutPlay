@@ -1272,6 +1272,7 @@ interface RecommendationPackDao {
           AND u.server_profile_id = :profileId
           AND u.server_recording_id IN (:recordingIds)
           AND u.deleted_at_ms IS NULL
+          AND (:activeLibraryOnly = 0 OR le.local_library_entry_id IS NOT NULL)
           AND (
               (u.local_recording_id IS NULL AND u.resolution_status = 'RESOLVED')
               OR (r.is_deleted = 0 AND r.redirect_server_recording_id IS NULL
@@ -1291,7 +1292,13 @@ interface RecommendationPackDao {
         LIMIT :limit
         """,
     )
-    suspend fun localCandidates(profileId: String, userId: String, recordingIds: List<String>, limit: Int): List<LocalRecommendationCandidateRow>
+    suspend fun localCandidates(
+        profileId: String,
+        userId: String,
+        recordingIds: List<String>,
+        limit: Int,
+        activeLibraryOnly: Boolean = false,
+    ): List<LocalRecommendationCandidateRow>
 
     @Query(
         """

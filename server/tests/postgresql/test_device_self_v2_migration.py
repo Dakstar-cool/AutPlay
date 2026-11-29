@@ -150,6 +150,7 @@ def test_any_retained_v2_stage_blocks_downgrade_before_any_drop(
     )
     assert database_connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
         "0082_wave_invitation_push",
+        "0083_wave_shares",
     )
 
 
@@ -507,4 +508,5 @@ def test_downgrade_preflight_catches_partial_legacy_labelled_fields_in_each_tabl
     assert snapshot_schema(database_connection) == before
     assert database_connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
         "0082_wave_invitation_push",
+        "0083_wave_shares",
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -746,6 +746,7 @@ class RecommendationService:
         packs: OfflinePackRepository | None = None,
         snapshot_retention: timedelta = timedelta(days=30),
         atomic_writer: AtomicRecommendationWriter | None = None,
+        preview_snapshot: Callable[[UUID, datetime], RecommendationInputSnapshot] | None = None,
     ) -> None:
         self._snapshots = snapshots
         self._traces = traces
@@ -756,6 +757,7 @@ class RecommendationService:
         self._packs = packs
         self._snapshot_retention = snapshot_retention
         self._atomic_writer = atomic_writer
+        self._preview_snapshot = preview_snapshot
 
     def recommend(
         self,
@@ -780,6 +782,26 @@ class RecommendationService:
             query.user_id, retained_until=now + self._snapshot_retention
         )
         return self._serve(query, pipeline, snapshot, self._ids(), now, persist=True)
+
+    def shared_wave(
+        self,
+        owner: UUID,
+        availability: Callable[[tuple[UUID, ...]], Mapping[UUID, bool]],
+    ) -> tuple[tuple[UUID, bool], ...]:
+        """Rank with the owner's full inputs, then expose only recipient-eligible recordings."""
+        if self._preview_snapshot is None:
+            raise ReplayInputUnavailable
+        query = RecommendationQuery(owner, RecommendationSurface.RECOMMENDATIONS, limit=100)
+        pipeline = self._registry.resolve(DEFAULT_PIPELINE_KEY)
+        snapshot = self._preview_snapshot(owner, self._clock())
+        scored = self._runner.candidate_pool(query, snapshot, pipeline)
+        eligible = availability(tuple(item.candidate.recording_id for item in scored))
+        ranked = self._runner.rank(
+            query,
+            tuple(item for item in scored if item.candidate.recording_id in eligible),
+            pipeline,
+        )
+        return tuple((item.recording_id, eligible[item.recording_id]) for item in ranked)
 
     def exact_replay(self, user_id: UUID, request_id: UUID) -> RecommendationResponse:
         response = self._traces.exact(user_id, request_id)

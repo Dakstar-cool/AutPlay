@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Protocol
 from uuid import UUID
@@ -58,6 +58,12 @@ class RecommendationHttpService(Protocol):
         pipeline_key: str,
         pipeline_version: str | None,
     ) -> RecommendationResponse: ...
+
+    def shared_wave(
+        self,
+        owner: UUID,
+        availability: Callable[[tuple[UUID, ...]], Mapping[UUID, bool]],
+    ) -> tuple[tuple[UUID, bool], ...]: ...
 
     def exact_replay(self, user_id: UUID, request_id: UUID) -> RecommendationResponse: ...
 

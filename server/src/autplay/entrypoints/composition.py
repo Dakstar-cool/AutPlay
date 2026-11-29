@@ -1017,6 +1017,7 @@ def build_recommendation_service(
         clock=SystemClock().now,
         packs=SqlAlchemyOfflinePackRepository(runtime),
         atomic_writer=runtime if capture is not None else None,
+        preview_snapshot=runtime.preview_snapshot,
     )
 
 

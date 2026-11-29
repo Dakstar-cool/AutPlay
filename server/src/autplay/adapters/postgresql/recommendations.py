@@ -78,17 +78,24 @@ class SqlAlchemyRecommendationRuntime:
             session.commit()
             return snapshot
 
+    def preview_snapshot(self, user_id: UUID, now: datetime) -> RecommendationInputSnapshot:
+        """Use the same snapshot inputs without retaining sharing activity or training traces."""
+        with self._sessions() as session:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            return self._capture_in_session(session, user_id, retained_until=now, persist=False)
+
     def _capture_in_session(
-        self, session: Session, user_id: UUID, *, retained_until: datetime
+        self, session: Session, user_id: UUID, *, retained_until: datetime, persist: bool = True
     ) -> RecommendationInputSnapshot:
-        session.execute(
-            text(_PURGE_EXPIRED_TEMPORAL_SNAPSHOTS_SQL),
-            {"user_id": user_id, "limit": _SNAPSHOT_CLEANUP_BATCH},
-        )
-        session.execute(
-            text(_PURGE_EXPIRED_SNAPSHOTS_SQL),
-            {"user_id": user_id, "limit": _SNAPSHOT_CLEANUP_BATCH},
-        )
+        if persist:
+            session.execute(
+                text(_PURGE_EXPIRED_TEMPORAL_SNAPSHOTS_SQL),
+                {"user_id": user_id, "limit": _SNAPSHOT_CLEANUP_BATCH},
+            )
+            session.execute(
+                text(_PURGE_EXPIRED_SNAPSHOTS_SQL),
+                {"user_id": user_id, "limit": _SNAPSHOT_CLEANUP_BATCH},
+            )
         rows = session.execute(
             text(_SNAPSHOT_SQL if self._snapshot_policy_version == "1" else _SNAPSHOT_SQL_V2),
             {"user_id": user_id, "limit": self._snapshot_limit},
@@ -147,19 +154,20 @@ class SqlAlchemyRecommendationRuntime:
             (max(track.added_at_ms, track.last_played_at_ms or 0) for track in tracks),
             default=0,
         )
-        row = RecommendationInputSnapshotRow(
-            recommendation_input_snapshot_id=snapshot_id,
-            user_id=user_id,
-            input_snapshot_sha256=input_digest.digest(),
-            interaction_watermark=watermark,
-            catalog_snapshot=catalog_snapshot,
-            availability_snapshot=availability_digest,
-            policy_snapshot_sha256=policy_digest.digest(),
-            snapshot_document=document,
-            retained_until=retained_until,
-        )
-        session.add(row)
-        session.flush()
+        if persist:
+            row = RecommendationInputSnapshotRow(
+                recommendation_input_snapshot_id=snapshot_id,
+                user_id=user_id,
+                input_snapshot_sha256=input_digest.digest(),
+                interaction_watermark=watermark,
+                catalog_snapshot=catalog_snapshot,
+                availability_snapshot=availability_digest,
+                policy_snapshot_sha256=policy_digest.digest(),
+                snapshot_document=document,
+                retained_until=retained_until,
+            )
+            session.add(row)
+            session.flush()
         return RecommendationInputSnapshot(
             RecommendationSnapshotRef(
                 snapshot_id,

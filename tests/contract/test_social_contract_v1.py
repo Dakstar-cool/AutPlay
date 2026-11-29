@@ -93,6 +93,12 @@ REQUIRED_OPERATIONS = {
     "issueGuestRoomDocument",
     "revokeGuestRoomDocument",
     "redeemGuestRoomDocument",
+    "listPersonalWaveShares",
+    "issuePersonalWaveShare",
+    "changePersonalWaveShare",
+    "previewPersonalWaveShare",
+    "playPersonalWaveShare",
+    "openPersonalWaveShareLink",
 }
 REQUIRED_SCENARIOS = {
     "admission-exact-replay",
@@ -217,6 +223,23 @@ def test_openapi_freezes_s1d_recovery_and_authority_surface() -> None:
         for operation in path.values()
     }
     assert set(operations) == REQUIRED_OPERATIONS
+
+    landing = operations["openPersonalWaveShareLink"]
+    assert landing["security"] == []
+    assert set(landing["responses"]["200"]["content"]) == {"text/html"}
+    for operation_id in (
+        "listPersonalWaveShares",
+        "issuePersonalWaveShare",
+        "changePersonalWaveShare",
+        "previewPersonalWaveShare",
+        "playPersonalWaveShare",
+    ):
+        operation = operations[operation_id]
+        assert operation.get("security", api["security"]) == [{"bearerAuth": []}]
+        assert operation["responses"]["200"]["headers"]["Cache-Control"]["$ref"].endswith("NoStore")
+    play = operations["playPersonalWaveShare"]["responses"]["200"]["content"]
+    fields = play["application/json"]["schema"]["properties"]["items"]["items"]["properties"]
+    assert set(fields) == {"recording_id", "vault"}
 
     created = operations["submitAdmissionRequest"]["responses"]["202"]
     assert operations["submitAdmissionRequest"]["security"] == []

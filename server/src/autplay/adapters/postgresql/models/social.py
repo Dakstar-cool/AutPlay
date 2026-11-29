@@ -10,6 +10,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Computed,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -92,6 +93,37 @@ class FriendshipRow(Base):
             ondelete="RESTRICT",
         ),
         CheckConstraint("lower_user_id < higher_user_id", name="ck_social_friendship_order"),
+        {"schema": "social"},
+    )
+
+
+class WaveShareRow(Base):
+    __tablename__ = "wave_share"
+    share_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    owner_user_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    recipient_user_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    lower_user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), Computed("least(owner_user_id, recipient_user_id)", persisted=True)
+    )
+    higher_user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        Computed("greatest(owner_user_id, recipient_user_id)", persisted=True),
+    )
+    state: Mapped[str] = mapped_column(Text())
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    __table_args__ = (
+        UniqueConstraint("owner_user_id", "recipient_user_id", name="uq_wave_share_direction"),
+        ForeignKeyConstraint(
+            ["lower_user_id", "higher_user_id"],
+            ["social.friendship.lower_user_id", "social.friendship.higher_user_id"],
+            name="fk_wave_share_friendship",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("state IN ('REQUESTED', 'ACTIVE')", name="ck_wave_share_state"),
+        CheckConstraint("expires_at > created_at", name="ck_wave_share_expiry"),
+        Index("ix_wave_share_friendship", "lower_user_id", "higher_user_id"),
+        Index("ix_wave_share_recipient", "recipient_user_id", "expires_at"),
         {"schema": "social"},
     )
 
@@ -702,4 +734,5 @@ __all__ = (
     "SocialOperationReceiptRow",
     "SocialRateWindowRow",
     "UserBlockRow",
+    "WaveShareRow",
 )

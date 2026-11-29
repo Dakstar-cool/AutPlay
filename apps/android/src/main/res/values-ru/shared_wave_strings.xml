@@ -1,0 +1,21 @@
+<resources>
+    <string name="shared_wave_title">Личная волна</string>
+    <string name="shared_wave_named">Волна · %1$s</string>
+    <string name="shared_wave_share">Поделиться моей волной</string>
+    <string name="shared_wave_share_explanation">Друг сможет слушать вашу волну семь дней. Доступ можно отозвать в любой момент.</string>
+    <string name="shared_wave_available_only">Волна подбирает музыку по вкусу друга из доступных вам треков.</string>
+    <string name="shared_wave_request">Запросить волну друга</string>
+    <string name="shared_wave_request_sent">Запрос волны отправлен</string>
+    <string name="shared_wave_request_received">Запрос вашей волны</string>
+    <string name="shared_wave_listen_friend">Волна друга</string>
+    <string name="shared_wave_approve">Разрешить доступ</string>
+    <string name="shared_wave_revoke">Отозвать доступ</string>
+    <string name="shared_wave_play">Слушать волну</string>
+    <string name="shared_wave_loading">Загрузка…</string>
+    <string name="shared_wave_expires">Доступ до %1$s</string>
+    <string name="shared_wave_empty">На этом устройстве нет доступных треков из рекомендаций друга.</string>
+    <string name="shared_wave_unavailable">Волна недоступна. Проверьте аккаунт или попросите друга прислать новую ссылку.</string>
+    <string name="shared_wave_rate_limited">Слишком много попыток. Повторите через несколько минут.</string>
+    <string name="shared_wave_try_again">Не удалось загрузить волну. Попробуйте снова.</string>
+    <string name="shared_wave_playback_blocked">Чтобы включить волну, выйдите из комнаты или завершите активный режим воспроизведения.</string>
+</resources>

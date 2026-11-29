@@ -77,6 +77,7 @@ class PlaybackPersistenceRepository(
         nowMs: Long,
         startEntryId: LocalId? = null,
         ordinaryReplacementGuard: OrdinaryQueueReplacementGuard? = null,
+        initialSessionTasteExcluded: Boolean = false,
     ) {
         require(entries.isNotEmpty() && entries.size <= MAX_QUEUE_ENTRIES)
         require(entries.map { it.queueEntryId }.distinct().size == entries.size)
@@ -128,6 +129,7 @@ class PlaybackPersistenceRepository(
                     updatedAtMs = nowMs,
                     serverProfileId = serverProfileId,
                     listeningContext = listeningContext,
+                    sessionExcludedFromTaste = initialSessionTasteExcluded,
                 ),
             )
             database.queueDao().insertEntries(rows)

@@ -182,6 +182,7 @@ def test_downgrade_refuses_either_table_before_any_schema_removal(
     assert snapshot_schema(database_connection) == before
     assert database_connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
         "0082_wave_invitation_push",
+        "0083_wave_shares",
     )
 
 

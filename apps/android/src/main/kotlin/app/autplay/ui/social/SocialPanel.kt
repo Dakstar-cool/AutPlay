@@ -77,6 +77,8 @@ data class SocialActions(
     val lookupPublicId: (String) -> Unit = {},
     val clearPublicIdLookup: () -> Unit = {},
     val sendFoundFriendRequest: () -> Unit = {},
+    val openPersonalWave: ((FriendSummary) -> Unit)? = null,
+    val personalWaveLabel: (String) -> Int = { R.string.shared_wave_title },
 )
 
 @Composable
@@ -219,6 +221,11 @@ private fun FriendRow(friend: FriendSummary, actions: SocialActions, enabled: Bo
                 }
                 FriendshipStatus.PENDING_OUTBOUND -> OutlinedButton(onClick = { actions.cancelFriendRequest(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_cancel_request)) }
                 FriendshipStatus.FRIEND -> {
+                    actions.openPersonalWave?.let { open ->
+                        OutlinedButton(onClick = { open(friend) }, enabled = enabled, modifier = Modifier.touchTarget()) {
+                            Text(stringResource(actions.personalWaveLabel(friend.accountId)))
+                        }
+                    }
                     OutlinedButton(onClick = { actions.viewFriendStatistics(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.statistics_view)) }
                     if (friend.presence == AggregatePresence.AVAILABLE_TO_INVITE) Button(onClick = { actions.inviteFriend(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_invite_to_wave)) }
                     TextButton(onClick = { confirmation = FriendshipConfirmation.Remove }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_remove)) }

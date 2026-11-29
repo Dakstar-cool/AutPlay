@@ -6,6 +6,351 @@
   "x-autplay-implementation-status": "IMPLEMENTED_S1D",
   "x-autplay-public-id-extension": "ADR-055_USER_AUTHORIZED_SAME_SERVER_EXACT_LOOKUP",
   "paths": {
+    "/social/wave-shares": {
+      "get": {
+        "operationId": "listPersonalWaveShares",
+        "responses": {
+          "200": {
+            "description": "The caller's current incoming and outgoing links and requests.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "shares"
+                  ],
+                  "properties": {
+                    "shares": {
+                      "type": "array",
+                      "maxItems": 200,
+                      "items": {
+                        "$ref": "#/components/schemas/PersonalWaveShare"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "issuePersonalWaveShare",
+        "responses": {
+          "200": {
+            "description": "Create an active seven-day link for a confirmed friend or request a friend's approval.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersonalWaveShare"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "friend_account_id",
+                  "action"
+                ],
+                "properties": {
+                  "friend_account_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "share",
+                      "request"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/social/wave-shares/{share_id}/change": {
+      "post": {
+        "operationId": "changePersonalWaveShare",
+        "responses": {
+          "200": {
+            "description": "Author-only approval, denial or revocation.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/PersonalWaveShare"
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "status"
+                      ],
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "decline",
+                            "revoke"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "share_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "action"
+                ],
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "enum": [
+                      "approve",
+                      "decline",
+                      "revoke"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/social/wave-shares/{share_id}": {
+      "get": {
+        "operationId": "previewPersonalWaveShare",
+        "responses": {
+          "200": {
+            "description": "Active link preview for the exact recipient.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "owner_display_name"
+                  ],
+                  "properties": {
+                    "owner_display_name": {
+                      "type": "string",
+                      "maxLength": 120
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "share_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/social/wave-shares/{share_id}/play": {
+      "post": {
+        "operationId": "playPersonalWaveShare",
+        "responses": {
+          "200": {
+            "description": "Live author ranking intersected with the recipient's active library. Vault playback still uses the recipient's ordinary permissions.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "maxItems": 100,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "recording_id",
+                          "vault"
+                        ],
+                        "properties": {
+                          "recording_id": {
+                            "type": "string",
+                            "format": "uuid"
+                          },
+                          "vault": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "share_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/social/wave-shares/open/{share_id}": {
+      "get": {
+        "operationId": "openPersonalWaveShareLink",
+        "security": [],
+        "parameters": [
+          {
+            "name": "share_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Generic browser landing page with no account, grant or track information.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/social/public-id": {"get": {"operationId": "getOwnPublicId", "x-autplay-authorization": "ACTIVE_SESSION_SAME_SERVER_EXACT_ONLY", "x-autplay-rate-limit": "60/account/15m", "responses": {"200": {"description": "Caller-owned registration; no automatic backfill", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicIdView"}}}}, "401": {"$ref": "#/components/responses/PublicIdError"}, "404": {"$ref": "#/components/responses/PublicIdError"}, "409": {"$ref": "#/components/responses/PublicIdError"}, "422": {"$ref": "#/components/responses/PublicIdError"}, "429": {"$ref": "#/components/responses/PublicIdError"}}}, "put": {"operationId": "registerOwnPublicId", "x-autplay-authorization": "ACTIVE_SESSION_SAME_SERVER_EXACT_ONLY", "x-autplay-rate-limit": "10/new-operation/account/15m", "responses": {"200": {"description": "Canonical one-time registration; durable exact replay", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicIdView"}}}}, "401": {"$ref": "#/components/responses/PublicIdError"}, "404": {"$ref": "#/components/responses/PublicIdError"}, "409": {"$ref": "#/components/responses/PublicIdError"}, "422": {"$ref": "#/components/responses/PublicIdError"}, "429": {"$ref": "#/components/responses/PublicIdError"}}, "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicIdCommand"}}}}}},
     "/social/accounts/by-public-id/{public_id}": {"get": {"operationId": "lookupAccountByPublicId", "x-autplay-authorization": "ACTIVE_SESSION_SAME_SERVER_EXACT_ONLY", "x-autplay-rate-limit": "30/account/15m; negative probes counted", "responses": {"200": {"description": "Exact signed contact card; missing, blocked and inactive targets are indistinguishable", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ContactCard"}}}}, "401": {"$ref": "#/components/responses/PublicIdError"}, "404": {"$ref": "#/components/responses/PublicIdError"}, "409": {"$ref": "#/components/responses/PublicIdError"}, "422": {"$ref": "#/components/responses/PublicIdError"}, "429": {"$ref": "#/components/responses/PublicIdError"}}, "parameters": [{"name": "public_id", "in": "path", "required": true, "schema": {"type": "string"}, "description": "One complete ASCII ID, 3-24 letters/digits/underscores; case-insensitive; invalid IDs return the same 404; @ is display-only"}]}},
     "/social/contact-card": {
@@ -254,6 +599,7 @@
       "InvitationId": {"name": "invitation_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
     },
     "schemas": {
+      "PersonalWaveShare": {"type": "object", "additionalProperties": false, "required": ["share_id", "friend_account_id", "owner", "state", "expires_at"], "properties": {"share_id": {"type": "string", "format": "uuid"}, "friend_account_id": {"type": "string", "format": "uuid"}, "owner": {"type": "boolean"}, "state": {"type": "string", "enum": ["REQUESTED", "ACTIVE"]}, "expires_at": {"type": "string", "format": "date-time"}}},
       "PublicIdView": {"$ref": "../../social/v1/public-id-view.schema.json"},
       "PublicIdCommand": {"$ref": "../../social/v1/public-id-command.schema.json"},
       "PublicIdErrorEnvelope": {"type": "object", "additionalProperties": false, "required": ["error"], "properties": {"error": {"type": "object", "additionalProperties": false, "required": ["code", "message", "retryable", "request_id"], "properties": {"code": {"type": "string"}, "message": {"type": "string"}, "retryable": {"type": "boolean"}, "request_id": {"type": "string"}}}}},

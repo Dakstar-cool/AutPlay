@@ -163,6 +163,7 @@ from autplay.entrypoints.sync_http import create_sync_router
 from autplay.entrypoints.training_consent_http import create_training_consent_router
 from autplay.entrypoints.vault_http import AdmittedUploadService, UploadService, create_vault_router
 from autplay.entrypoints.wave_http import WaveBroadcaster, create_wave_router
+from autplay.entrypoints.wave_share_http import create_wave_share_router
 from autplay.entrypoints.web_passkey_http import create_web_passkey_router
 from autplay.ports.music_discovery import MusicDiscoveryHttp
 from autplay.runtime.http import (
@@ -651,6 +652,11 @@ def create_app(
     )
     api_router.include_router(
         create_social_router(social, authenticated=bearer_authentication(authentication))
+    )
+    api_router.include_router(
+        create_wave_share_router(
+            social, recommendations.shared_wave, authenticated=bearer_authentication(authentication)
+        )
     )
     api_router.include_router(
         create_training_consent_router(

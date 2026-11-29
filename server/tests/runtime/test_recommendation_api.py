@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import cast
@@ -115,6 +116,13 @@ class FakeRecommendations:
             NOW,
             NOW + ttl,
         )
+
+    def shared_wave(
+        self,
+        owner: UUID,
+        availability: Callable[[tuple[UUID, ...]], Mapping[UUID, bool]],
+    ) -> tuple[tuple[UUID, bool], ...]:
+        raise AssertionError("ordinary recommendation tests do not open a friend's Wave")
 
     def _response(self, query: RecommendationQuery) -> RecommendationResponse:
         pipeline = baseline_pipeline_definition()

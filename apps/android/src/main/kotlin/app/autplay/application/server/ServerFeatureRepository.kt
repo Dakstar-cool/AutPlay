@@ -5,6 +5,9 @@ import app.autplay.application.library.ExternalCollection
 import app.autplay.application.library.PlaylistImportFile
 import app.autplay.application.library.SharedPlaylist
 import app.autplay.application.recommendation.PersonalWaveSession
+import app.autplay.application.recommendation.SharedWave
+import app.autplay.application.recommendation.SharedWaveLink
+import app.autplay.application.recommendation.SharedWaveTrack
 import app.autplay.application.recommendation.LIKED_ORIGINAL_VERSION
 import app.autplay.data.security.CredentialStore
 import app.autplay.application.search.LibrarySearchKind
@@ -19,10 +22,12 @@ import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Duration
+import java.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.intOrNull
@@ -338,6 +343,63 @@ class ServerFeatureRepository(
             .getValue("imports").jsonArray.map { it.jsonObject.run {
                 getValue("operation_id").jsonPrimitive.content to getValue("name").jsonPrimitive.content
             } }
+
+    internal suspend fun sharedWaves(): List<SharedWave> =
+        waveShareGet(SharedWaveLink.API).requiredArray("shares", 200).map(::decodeSharedWave)
+
+    internal suspend fun issueSharedWave(friend: String, request: Boolean): SharedWave {
+        require(SharedWaveLink.isId(friend))
+        return decodeSharedWave(musicPost(SharedWaveLink.API, buildJsonObject {
+            put("friend_account_id", friend)
+            put("action", if (request) "request" else "share")
+        }))
+    }
+
+    internal suspend fun changeSharedWave(id: String, action: String): SharedWave? {
+        require(SharedWaveLink.isId(id) && action in setOf("approve", "decline", "revoke"))
+        val result = musicPost(SharedWaveLink.API + "/$id/change", buildJsonObject { put("action", action) })
+        return if (action == "approve") decodeSharedWave(result) else null
+    }
+
+    internal fun sharedWaveUrl(id: String): String {
+        require(SharedWaveLink.isId(id))
+        return apiBaseUrl + SharedWaveLink.API + "/open/$id"
+    }
+
+    internal suspend fun sharedWaveOwner(id: String): String {
+        require(SharedWaveLink.isId(id))
+        return waveShareGet(SharedWaveLink.API + "/$id").requiredString("owner_display_name", 120)
+    }
+
+    internal suspend fun sharedWaveTracks(id: String): List<SharedWaveTrack> {
+        require(SharedWaveLink.isId(id))
+        val root = authorized(emptyPost(SharedWaveLink.API + "/$id/play")).jsonObject
+        return root.requiredArray("items", MAX_RECOMMENDATION_ITEMS).map {
+            SharedWaveTrack(it.waveShareId("recording_id"), it.waveShareFlag("vault"))
+        }.also { items -> require(items.distinctBy(SharedWaveTrack::recordingId).size == items.size) }
+    }
+
+    private suspend fun waveShareGet(path: String) =
+        authorized(Request.Builder().url(apiBaseUrl + path).get().build()).jsonObject
+
+    private fun decodeSharedWave(value: JsonObject): SharedWave = SharedWave(
+        id = value.waveShareId("share_id"),
+        friendAccountId = value.waveShareId("friend_account_id"),
+        owner = value.waveShareFlag("owner"),
+        active = when (value.requiredString("state", MAX_SHORT_TEXT)) {
+            "ACTIVE" -> true
+            "REQUESTED" -> false
+            else -> error("SERVER_RESPONSE_INVALID")
+        },
+        expiresAt = Instant.parse(value.requiredString("expires_at", MAX_TIMESTAMP_TEXT)),
+    )
+
+    private fun JsonObject.waveShareId(key: String): String =
+        requiredString(key, UUID_TEXT_LENGTH).also { require(SharedWaveLink.isId(it)) }
+
+    private fun JsonObject.waveShareFlag(key: String): Boolean =
+        (this[key] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+            ?: error("SERVER_RESPONSE_INVALID")
 
     suspend fun publishPlaylist(snapshot: JsonObject): String {
         val result = musicPost("/playlist-shares", snapshot)

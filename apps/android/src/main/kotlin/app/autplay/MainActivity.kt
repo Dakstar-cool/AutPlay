@@ -129,7 +129,6 @@ import app.autplay.application.publicaccess.OwnerProvisioningUiState
 import app.autplay.application.publicaccess.ProfilePairingAccountRegistrationBindingCommitter
 import app.autplay.application.publicaccess.PublicAccountRegistrationCoordinator
 import app.autplay.application.publicaccess.PublicAccountRegistrationState
-import app.autplay.application.social.ContactCard
 import app.autplay.application.statistics.ProfileStatisticsRepository
 import app.autplay.application.statistics.ProfileStatisticsSnapshotOwner
 import app.autplay.data.local.RoomM5LocalIntentMaterializer
@@ -203,7 +202,6 @@ import app.autplay.ui.HomeProblemUiItem
 import app.autplay.ui.LegacyImportRouteActions
 import app.autplay.ui.LegacyImportRouteState
 import app.autplay.ui.profilepairing.ProfilePairingUiState
-import app.autplay.ui.social.SocialActions
 import app.autplay.ui.SearchScreenUiState
 import app.autplay.ui.VaultSearchUiItem
 import app.autplay.ui.rememberAutPlayNavigationState
@@ -254,6 +252,7 @@ internal suspend fun completeOnboarding(
 class MainActivity : ComponentActivity() {
     private val pendingPublicAccountInvitation = MutableStateFlow<ByteArray?>(null)
     private val pendingExternalLink = MutableStateFlow<String?>(null)
+    private val pendingSharedWave = MutableStateFlow<String?>(null)
     private val pendingPlaybackOpen = MutableStateFlow(false)
     private val pendingWaveOpen = MutableStateFlow(false)
     private var downloadResumeRequested = false
@@ -275,6 +274,7 @@ class MainActivity : ComponentActivity() {
         val recommendationRepository = OfflineRecommendationRepository(database, syncScheduler = syncScheduler)
         consumePlaybackOpen(intent)
         consumeWaveOpen(intent)
+        consumeSharedWaveLink(intent)
         consumeSharedDocument(intent)
         setContent {
             AutPlayBootstrap(
@@ -292,6 +292,7 @@ class MainActivity : ComponentActivity() {
                 pendingPlaybackOpen,
                 pendingExternalLink,
                 pendingWaveOpen,
+                pendingSharedWave,
             )
         }
     }
@@ -316,6 +317,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         consumePlaybackOpen(intent)
         consumeWaveOpen(intent)
+        consumeSharedWaveLink(intent)
         consumeSharedDocument(intent)
     }
 
@@ -330,6 +332,14 @@ class MainActivity : ComponentActivity() {
             source.getBooleanExtra(app.autplay.playback.PlaybackNotification.EXTRA_OPEN_HANDLED, false)) return
         source.putExtra(app.autplay.playback.PlaybackNotification.EXTRA_OPEN_HANDLED, true)
         pendingPlaybackOpen.value = true
+    }
+
+    private fun consumeSharedWaveLink(source: Intent?) {
+        if (source?.action != Intent.ACTION_VIEW) return
+        val id = source.dataString?.let(app.autplay.application.recommendation.SharedWaveLink::parse) ?: return
+        source.data = null
+        source.action = Intent.ACTION_MAIN
+        pendingSharedWave.value = id
     }
 
     private fun consumeSharedDocument(source: Intent?) {
@@ -351,8 +361,14 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (mime == "text/plain" && raw.length <= 4096) {
-            raw.split(Regex("""\s+""")).firstOrNull(app.autplay.application.library.ExternalCollection::isProviderLink)
-                ?.let { pendingExternalLink.value = it }
+            val links = raw.split(Regex("""\s+"""))
+            val sharedWave = links.firstNotNullOfOrNull(app.autplay.application.recommendation.SharedWaveLink::parse)
+            if (sharedWave != null) {
+                pendingSharedWave.value = sharedWave
+            } else {
+                links.firstOrNull(app.autplay.application.library.ExternalCollection::isProviderLink)
+                    ?.let { pendingExternalLink.value = it }
+            }
             return
         }
         if (mime != GUEST_DOCUMENT_MIME_TYPE) return
@@ -383,6 +399,7 @@ internal fun AutPlayBootstrap(
     pendingPlaybackOpen: MutableStateFlow<Boolean>? = null,
     pendingExternalLink: MutableStateFlow<String?>? = null,
     pendingWaveOpen: MutableStateFlow<Boolean>? = null,
+    pendingSharedWave: MutableStateFlow<String?>? = null,
 ) {
     if (settingsStore == null || searchRepository == null || sliceRepository == null ||
         playbackRepository == null || playbackOwner == null || downloadRepository == null || syncStatusRepository == null || syncScheduler == null || importRepository == null || recommendationRepository == null
@@ -821,6 +838,7 @@ internal fun AutPlayBootstrap(
                                 initialDestination = initialDestination,
                                 pendingPlaybackOpen = pendingPlaybackOpen,
                                 pendingWaveOpen = pendingWaveOpen,
+                                pendingSharedWave = pendingSharedWave,
                                 clearPairingSafeError = { pairingSafeError = null },
                             )
                         }
@@ -905,6 +923,7 @@ private fun OfflineLibraryScreen(
     initialDestination: UiDestination = UiDestination.Home,
     pendingPlaybackOpen: MutableStateFlow<Boolean>? = null,
     pendingWaveOpen: MutableStateFlow<Boolean>? = null,
+    pendingSharedWave: MutableStateFlow<String?>? = null,
     clearPairingSafeError: () -> Unit,
 ) {
     val activeProfileId = binding?.serverProfileId?.value
@@ -2113,61 +2132,14 @@ private fun OfflineLibraryScreen(
             }
         },
     )
-    val socialActions = SocialActions(
-        refresh = { socialRuntime?.load() },
-        submitPublicId = submit@{ value ->
-            val normalized = app.autplay.application.social.normalizeSocialPublicId(value) ?: return@submit
-            val runtime = socialRuntime
-            if (runtime?.state?.value?.let {
-                    it.publicIdLoading || it.publicIdRegistration is app.autplay.application.social.PublicIdRegistrationState.Confirmed
-                } == true
-            ) return@submit
-            val activeBinding = binding
-            scope.launch {
-                runCatching {
-                    settingsStore.mutate { latest ->
-                        check(latest.activeServerProfileId == activeBinding?.serverProfileId &&
-                            latest.activeUserId == activeBinding?.userId && latest.deviceId == activeBinding?.deviceId
-                        ) { "PUBLIC_ID_CONTEXT_CHANGED" }
-                        latest.copy(pendingPublicId = normalized)
-                    }
-                    runtime?.registerPublicId(normalized)
-                }.onFailure {
-                    if (it is kotlinx.coroutines.CancellationException) throw it
-                    stableError = "PUBLIC_ID_SAVE_UNAVAILABLE"
-                }
-            }
-        },
-        lookupPublicId = { socialRuntime?.lookupPublicId(it) },
-        clearPublicIdLookup = { socialRuntime?.clearPublicIdLookup() },
-        sendFoundFriendRequest = { socialRuntime?.sendFoundFriendRequest() },
-        createContactCard = { socialRuntime?.loadContactCard() },
-        shareContactCard = { card: ContactCard ->
-            val share = Intent(Intent.ACTION_SEND).apply {
-                type = "application/json"
-                putExtra(Intent.EXTRA_TEXT, card.asJson().toString())
-            }
-            context.startActivity(Intent.createChooser(share, shareContactTitle))
-        },
-        importContactCard = { socialRuntime?.importContactCard(it) },
-        acceptFriend = { socialRuntime?.acceptFriend(it) },
-        declineFriend = { socialRuntime?.declineFriend(it) },
-        cancelFriendRequest = { socialRuntime?.cancelFriendRequest(it) },
-        removeFriend = { socialRuntime?.removeFriend(it) },
-        block = { socialRuntime?.block(it) },
-        unblock = { socialRuntime?.unblock(it) },
-        setPresence = { socialRuntime?.setPresence(it) },
-        setProfileStatisticsVisibility = { socialRuntime?.setProfileStatisticsVisibility(it) },
-        viewFriendStatistics = { socialRuntime?.loadFriendProfileStatistics(it) },
-        closeFriendStatistics = { socialRuntime?.clearFriendProfileStatistics() },
-        inviteFriend = { accountId ->
-            val roomId = waveCoordinator?.uiState?.value?.roomId
-            if (roomId == null) stableError = "WAVE_ROOM_REQUIRED"
-            else socialRuntime?.createRoomInvitation(roomId, accountId)
-        },
-        acceptInvitation = { socialRuntime?.acceptRoomInvitation(it) },
-        cancelInvitation = { socialRuntime?.cancelRoomInvitation(it) },
+    val sharedWaveControls = rememberMainSharedWave(
+        binding, myWaveScope, destination, pendingSharedWave, personalWaveQueue,
+        coreProductRepository, playbackOwner, { currentMyWaveBinding }, { currentMyWaveAllowed() },
     )
+    val socialActions = mainSocialActions(
+        scope, context, binding, settingsStore, socialRuntime, waveCoordinator, sharedWaveControls,
+        shareContactTitle,
+    ) { stableError = it }
     val legacySecondaryState = LegacySecondaryRouteState(
         destination = destination,
         view = view,

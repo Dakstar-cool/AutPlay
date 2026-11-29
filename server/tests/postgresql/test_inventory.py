@@ -164,6 +164,7 @@ S1C_TABLES = frozenset(
         ("social", "friend_room_invitation"),
         ("social", "wave_push_subscription"),
         ("social", "wave_push_delivery"),
+        ("social", "wave_share"),
         ("social", "operation_receipt"),
         ("social", "rate_window"),
     }
@@ -178,6 +179,8 @@ S1C_INDEXES = frozenset(
         "wave_push_subscription_user_idx",
         "wave_push_delivery_ready_idx",
         "wave_push_delivery_device_idx",
+        "ix_wave_share_friendship",
+        "ix_wave_share_recipient",
         "uq_social_pending_room_target",
         "ix_social_operation_receipt_expiry",
         "ix_social_rate_window_expiry",
