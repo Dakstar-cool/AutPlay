@@ -453,7 +453,9 @@ def test_v1_bind_and_push_complete_when_bind_waits_for_the_push_cursor(
             engine.dispose()
 
 
-@pytest.mark.parametrize("existing_copy", [None, "portable", "different_playback", "foreign"])
+@pytest.mark.parametrize(
+    "existing_copy", [None, "portable", "different_playback", "different_time", "foreign"]
+)
 def test_projected_track_ids_replay_and_remain_owner_scoped(
     database_url: str, existing_copy: str | None
 ) -> None:
@@ -514,13 +516,18 @@ def test_projected_track_ids_replay_and_remain_owner_scoped(
                 "excluded_from_taste": False,
             },
         )
+        occurred_at = datetime.fromisoformat(str(listening["occurred_at"]))
+        started = occurred_at
+        if existing_copy is not None:
+            started = occurred_at - timedelta(minutes=5)
+            assert isinstance(listening["payload"], dict)
+            listening["payload"]["started_at_ms"] = int(started.timestamp() * 1000)
         for event in (listening, preference):
             event["server_profile_id"] = profile
             _rehash(event)
         listening_id = UUID(str(listening["event_id"]))
         if existing_copy is not None:
             copy_owner = other if existing_copy == "foreign" else owner
-            started = datetime.fromisoformat(str(listening["occurred_at"]))
             with Session(engine) as session:
                 session.add(
                     ListeningEventRow(
@@ -528,7 +535,11 @@ def test_projected_track_ids_replay_and_remain_owner_scoped(
                         user_id=copy_owner.user_id,
                         device_id=copy_owner.device_id,
                         user_track_ref_id=foreign_id if existing_copy == "foreign" else ref_id,
-                        started_at=started.replace(microsecond=started.microsecond // 1000 * 1000),
+                        started_at=(
+                            started - timedelta(seconds=5)
+                            if existing_copy == "different_time"
+                            else started
+                        ).replace(microsecond=started.microsecond // 1000 * 1000),
                         played_ms=200 if existing_copy == "different_playback" else 100,
                         track_duration_ms=1000,
                     )

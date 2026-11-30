@@ -641,6 +641,16 @@ class SyncService:
             feedback = _enum(payload, "explicit_feedback", {"NONE", "LIKE", "DISLIKE"})
             if origin == "RECOMMENDED" and attribution is None:
                 raise ValueError("recommendation required")
+            # The journal occurrence is when playback closed. Newer clients send its start too.
+            occurred_at = event["occurred_at"]
+            started_at = occurred_at
+            started_ms = payload.get("started_at_ms")
+            if started_ms is not None:
+                if type(started_ms) is not int or not 0 <= started_ms <= int(
+                    occurred_at.timestamp() * 1000
+                ):
+                    raise ValueError("started_at_ms")
+                started_at = datetime.fromtimestamp(started_ms / 1000, UTC)
             played = _nonnegative_bounded(payload, "played_ms", 604_800_000)
             duration = _nullable_range(payload, "track_duration_ms", 1, 604_800_000)
             ratio = payload.get("completion_ratio")
@@ -659,7 +669,7 @@ class SyncService:
                 device_id=principal.device_id,
                 user_track_ref_id=ref.user_track_ref_id,
                 recording_id=recording,
-                started_at=event["occurred_at"],
+                started_at=started_at,
                 played_ms=played,
                 track_duration_ms=duration,
                 completion_ratio=ratio,
@@ -680,8 +690,7 @@ class SyncService:
                 existing is None
                 or existing.user_id != principal.user_id
                 or existing.played_ms != played
-                or int(existing.started_at.timestamp() * 1000)
-                != int(event["occurred_at"].timestamp() * 1000)
+                or abs(existing.started_at - started_at) >= timedelta(milliseconds=1)
             ):
                 return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
             if existing.user_track_ref_id != ref.user_track_ref_id:
