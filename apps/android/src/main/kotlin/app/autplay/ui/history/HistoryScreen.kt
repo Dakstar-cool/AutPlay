@@ -16,6 +16,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.dp
 import app.autplay.R
 import app.autplay.application.history.HistoryCursor
@@ -56,7 +58,7 @@ fun HistoryScreen(state: HistoryUiState, actions: HistoryUiActions, contentPaddi
         CenteredPlaybackList(
             currentIndex = if (showActive) 0 else savedCurrentIndex,
             currentKey = current?.id?.takeUnless { state.loading },
-            modifier = Modifier.fillMaxSize().testTag("history-list"),
+            modifier = Modifier.fillMaxSize().testTag("history-list").semantics { testTagsAsResourceId = true },
             spacing = 12.dp,
         ) {
             if (showActive) item(current.id) {
@@ -94,14 +96,16 @@ fun HistoryScreen(state: HistoryUiState, actions: HistoryUiActions, contentPaddi
                     title = event.title ?: stringResource(R.string.track_untitled),
                     artist = event.artist,
                     trackId = event.localUserTrackRefId,
-                    onPlay = { actions.play(event) },
+                    onPlay = event.localUserTrackRefId?.let { { actions.play(event) } },
                     selected = current?.id == event.listeningEventId,
                     detail = listOfNotNull(if (current?.id == event.listeningEventId) stringResource(R.string.queue_current) else null,
                         listenedAt, duration, exclusion).joinToString(" · "),
                     modifier = Modifier.testTag("history-${event.listeningEventId}"),
                 ) {
-                    TextButton(onClick = { actions.open(event) }, modifier = Modifier.testTag("history-open-${event.listeningEventId}")) {
-                        Text(stringResource(R.string.action_open))
+                    if (event.localUserTrackRefId != null) {
+                        TextButton(onClick = { actions.open(event) }, modifier = Modifier.testTag("history-open-${event.listeningEventId}")) {
+                            Text(stringResource(R.string.action_open))
+                        }
                     }
                 }
             }

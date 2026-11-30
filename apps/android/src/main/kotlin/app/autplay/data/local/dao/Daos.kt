@@ -873,6 +873,54 @@ interface HistoryDao {
     @Query("SELECT e.listening_event_id AS listeningEventId, e.local_user_track_ref_id AS localUserTrackRefId, u.raw_title AS title, u.raw_artist AS artist, e.started_at_ms AS startedAtMs, e.played_ms AS playedMs, e.track_duration_ms AS trackDurationMs, e.completion_ratio AS completionRatio, e.event_origin AS eventOrigin, e.context AS context, e.excluded_from_taste AS excludedFromTaste FROM listening_event e JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id WHERE e.server_profile_id = :profileId AND (e.started_at_ms < :beforeStartedAtMs OR (e.started_at_ms = :beforeStartedAtMs AND e.listening_event_id < :beforeEventId)) ORDER BY e.started_at_ms DESC, e.listening_event_id DESC LIMIT :limit")
     suspend fun presentationNextPage(profileId: String, beforeStartedAtMs: Long, beforeEventId: String, limit: Int): List<HistoryPresentationRow>
 
+    /** One row per account record, plus device listens that have no account alias yet. */
+    @Query("""
+        WITH history AS (
+            SELECT r.record_id AS listeningEventId,
+                (SELECT u.local_user_track_ref_id
+                 FROM portable_listening_alias a
+                 JOIN listening_event e ON e.listening_event_id = a.event_id AND e.server_profile_id = :profileId
+                 JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+                     AND u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+                 WHERE a.account_id = r.account_id AND a.record_id = r.record_id
+                 ORDER BY a.event_id LIMIT 1) AS localUserTrackRefId,
+                CAST(json_extract(r.document_json, '$.track_key') AS TEXT) AS trackKey,
+                CAST(json_extract(r.document_json, '$.title') AS TEXT) AS title,
+                CAST(json_extract(r.document_json, '$.artist') AS TEXT) AS artist,
+                CAST(json_extract(r.document_json, '$.started_at_ms') AS INTEGER) AS startedAtMs,
+                CAST(json_extract(r.document_json, '$.played_ms') AS INTEGER) AS playedMs,
+                CAST(json_extract(r.document_json, '$.duration_ms') AS INTEGER) AS trackDurationMs,
+                NULL AS completionRatio,
+                CAST(json_extract(r.document_json, '$.excluded_from_taste') AS INTEGER) AS excludedFromTaste
+            FROM portable_account_record r
+            WHERE r.account_id = :accountId AND r.kind = 'LISTENING'
+            UNION ALL
+            SELECT e.listening_event_id, u.local_user_track_ref_id, NULL, u.raw_title, u.raw_artist,
+                e.started_at_ms, e.played_ms, e.track_duration_ms, e.completion_ratio, e.excluded_from_taste
+            FROM listening_event e
+            LEFT JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+                AND u.server_profile_id = e.server_profile_id
+            LEFT JOIN local_mutation_outbox o ON o.local_change_id = e.listening_event_id
+            WHERE e.server_profile_id = :profileId AND NOT EXISTS (
+                SELECT 1 FROM portable_listening_alias a
+                WHERE a.account_id = :accountId
+                  AND a.event_id IN (e.listening_event_id, o.materialized_event_id)
+            )
+        )
+        SELECT * FROM history
+        WHERE :beforeStartedAtMs IS NULL OR startedAtMs < :beforeStartedAtMs
+            OR (startedAtMs = :beforeStartedAtMs AND listeningEventId < :beforeEventId)
+        ORDER BY startedAtMs DESC, listeningEventId DESC
+        LIMIT :limit
+    """)
+    suspend fun accountPresentationPage(
+        accountId: String,
+        profileId: String,
+        beforeStartedAtMs: Long?,
+        beforeEventId: String?,
+        limit: Int,
+    ): List<AccountHistoryPresentationRow>
+
     /** Includes every retained playback outcome, even when its track is removed from the library. */
     @Query("SELECT COALESCE(SUM(played_ms), 0) FROM listening_event WHERE server_profile_id = :profileId AND started_at_ms <= :throughInclusiveMs AND played_ms > 0")
     suspend fun ownerListenedMs(profileId: String, throughInclusiveMs: Long): Long
@@ -932,6 +980,19 @@ interface HistoryDao {
     suspend fun ownerGenreSourcesPage(profileId: String, throughInclusiveMs: Long, afterTrackId: String, limit: Int): List<OwnerGenreSourceProjection>
 
 }
+
+data class AccountHistoryPresentationRow(
+    val listeningEventId: String,
+    val localUserTrackRefId: String?,
+    val trackKey: String?,
+    val title: String?,
+    val artist: String?,
+    val startedAtMs: Long,
+    val playedMs: Long,
+    val trackDurationMs: Long?,
+    val completionRatio: Double?,
+    val excludedFromTaste: Boolean,
+)
 
 data class HistoryPresentationRow(
     val listeningEventId: String,

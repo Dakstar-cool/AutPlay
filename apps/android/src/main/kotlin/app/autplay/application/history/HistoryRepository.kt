@@ -1,15 +1,21 @@
 package app.autplay.application.history
 
+import androidx.room3.withReadTransaction
 import app.autplay.application.importing.LEGACY_PROFILE_ID
 import app.autplay.application.library.decoded
 import app.autplay.application.library.names
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.dao.AccountHistoryPresentationRow
+import app.autplay.data.local.dao.HistoryPresentationRow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 data class HistoryCursor(val startedAtMs: Long, val listeningEventId: String)
 
 data class HistoryItem(
     val listeningEventId: String,
-    val localUserTrackRefId: String,
+    val localUserTrackRefId: String?,
     val title: String?,
     val artist: String?,
     val startedAtMs: Long,
@@ -24,46 +30,93 @@ data class HistoryPage(
     val nextCursor: HistoryCursor?,
 )
 
-/** Deterministic keyset pagination over presentation-safe Room history. */
+/** Reads the owner's saved listens without writing projected rows back into the playback journal. */
 class HistoryRepository(private val database: AutPlayDatabase) {
     suspend fun loadPage(
         profileId: String?,
         cursor: HistoryCursor? = null,
         pageSize: Int = DEFAULT_PAGE_SIZE,
-    ): HistoryPage {
-        val boundedSize = pageSize.coerceIn(1, MAX_PAGE_SIZE)
-        val owner = profileId ?: LEGACY_PROFILE_ID
-        val rows = if (cursor == null) {
-            database.historyDao().presentationFirstPage(owner, boundedSize + 1)
+        accountId: String? = null,
+    ): HistoryPage = readPage(profileId, accountId, cursor, pageSize.coerceIn(1, MAX_PAGE_SIZE))
+
+    /** Re-read the requested window when aliases or records change so pages share one ordering. */
+    fun observeWindow(profileId: String?, accountId: String?, size: Int): Flow<HistoryPage> {
+        require(size in 1 until Int.MAX_VALUE)
+        return database.invalidationTracker.createFlow(
+            "listening_event", "user_track_ref", "track_metadata_projection", "local_mutation_outbox",
+            "portable_account_record", "portable_listening_alias", "portable_account_scope",
+        ).map { readPage(profileId, accountId, null, size) }.distinctUntilChanged()
+    }
+
+    private suspend fun readPage(
+        profileId: String?,
+        accountId: String?,
+        cursor: HistoryCursor?,
+        size: Int,
+    ): HistoryPage = database.withReadTransaction {
+        val profile = profileId ?: LEGACY_PROFILE_ID
+        val owner = accountId?.takeIf { database.portableAccountDao().scope(profile)?.accountId == it }
+        val rows = if (owner != null) {
+            database.historyDao().accountPresentationPage(
+                owner, profile, cursor?.startedAtMs, cursor?.listeningEventId, size + 1,
+            )
         } else {
-            database.historyDao().presentationNextPage(owner, cursor.startedAtMs, cursor.listeningEventId, boundedSize + 1)
+            val native = if (cursor == null) database.historyDao().presentationFirstPage(profile, size + 1)
+            else database.historyDao().presentationNextPage(profile, cursor.startedAtMs, cursor.listeningEventId, size + 1)
+            native.map { it.forHistory() }
         }
-        val pageRows = rows.take(boundedSize)
-        val next = pageRows.lastOrNull()?.takeIf { rows.size > boundedSize }?.let {
+        val page = rows.take(size)
+        val nativeIds = page.filter { it.trackKey == null }.mapNotNull { it.localUserTrackRefId }.distinct()
+        val metadata = nativeIds.chunked(MAX_PAGE_SIZE).flatMap {
+            database.trackMetadataDao().forTracks(profile, it)
+        }.associateBy { it.localUserTrackRefId }
+        val unresolvedKeys = page.filter { it.localUserTrackRefId == null }.mapNotNull { it.trackKey }.distinct()
+        val tracks = resolveTracks(profile, unresolvedKeys)
+        val items = page.map { row ->
+            val localMetadata = row.localUserTrackRefId?.takeIf { row.trackKey == null }?.let(metadata::get)
+            val names = localMetadata?.decoded().names(row.title, row.artist)
+            HistoryItem(
+                listeningEventId = row.listeningEventId,
+                localUserTrackRefId = row.localUserTrackRefId ?: tracks[row.trackKey],
+                title = names.title,
+                artist = names.artist,
+                startedAtMs = row.startedAtMs,
+                playedMs = row.playedMs,
+                trackDurationMs = row.trackDurationMs,
+                completionRatio = if (row.trackKey == null) row.completionRatio else {
+                    row.trackDurationMs?.takeIf { it > 0 }?.let { (row.playedMs.toDouble() / it).coerceIn(0.0, 1.0) }
+                },
+                excludedFromTaste = row.excludedFromTaste,
+            )
+        }
+        val next = items.lastOrNull()?.takeIf { rows.size > size }?.let {
             HistoryCursor(it.startedAtMs, it.listeningEventId)
         }
-        val metadata = pageRows.map { it.localUserTrackRefId }.distinct().let { ids ->
-            if (ids.isEmpty()) emptyMap() else database.trackMetadataDao().forTracks(owner, ids)
-                .associateBy { it.localUserTrackRefId }
-        }
-        return HistoryPage(
-            items = pageRows.map {
-                val names = metadata[it.localUserTrackRefId]?.decoded().names(it.title, it.artist)
-                HistoryItem(
-                    listeningEventId = it.listeningEventId,
-                    localUserTrackRefId = it.localUserTrackRefId,
-                    title = names.title,
-                    artist = names.artist,
-                    startedAtMs = it.startedAtMs,
-                    playedMs = it.playedMs,
-                    trackDurationMs = it.trackDurationMs,
-                    completionRatio = it.completionRatio,
-                    excludedFromTaste = it.excludedFromTaste,
-                )
-            },
-            nextCursor = next,
-        )
+        HistoryPage(items, next)
     }
+
+    private suspend fun resolveTracks(profile: String, keys: List<String>): Map<String, String> = buildMap {
+        val library = database.libraryDao()
+        for (batch in keys.chunked(MAX_PAGE_SIZE)) {
+            library.trackRefsByServerIds(profile, batch, batch.size).forEach {
+                it.serverUserTrackRefId?.let { key -> putIfAbsent(key, it.localUserTrackRefId) }
+            }
+            library.trackRefs(batch, batch.size).filter { it.serverProfileId == profile && it.deletedAtMs == null }.forEach {
+                putIfAbsent(it.localUserTrackRefId, it.localUserTrackRefId)
+            }
+            library.trackRefsByServerRecordings(profile, batch, batch.size).forEach {
+                it.serverRecordingId?.let { key -> putIfAbsent(key, it.localUserTrackRefId) }
+            }
+            library.trackRefsByRecordings(profile, batch, batch.size).forEach {
+                it.localRecordingId?.let { key -> putIfAbsent(key, it.localUserTrackRefId) }
+            }
+        }
+    }
+
+    private fun HistoryPresentationRow.forHistory() = AccountHistoryPresentationRow(
+        listeningEventId, localUserTrackRefId, null, title, artist, startedAtMs, playedMs,
+        trackDurationMs, completionRatio, excludedFromTaste,
+    )
 
     companion object {
         const val DEFAULT_PAGE_SIZE: Int = 25

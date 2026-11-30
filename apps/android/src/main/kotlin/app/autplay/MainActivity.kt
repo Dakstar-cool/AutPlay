@@ -217,6 +217,7 @@ import app.autplay.application.portableaccount.hasPortableAccountPendingEnrollme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
@@ -1106,40 +1107,18 @@ private fun OfflineLibraryScreen(
         if (destination == UiDestination.Profile) statisticsOwner.refresh()
     }
     val historyRepository = remember(context) { HistoryRepository(AutPlayRuntime.database(context)) }
-    var historyState by remember(activeProfileId) { mutableStateOf(HistoryUiState()) }
-    var historyGeneration by remember(activeProfileId) { mutableIntStateOf(0) }
-    fun requestHistory(reset: Boolean) {
-        if (historyState.loadingMore || (historyState.loading && historyState.items.isNotEmpty())) return
-        val cursor = if (reset) null else historyState.nextCursor ?: return
-        historyGeneration += 1
-        val requestGeneration = historyGeneration
-        historyState = if (reset) {
-            HistoryUiState(loading = true)
-        } else {
-            historyState.copy(loadingMore = true, error = false)
-        }
-        scope.launch {
-            runCatching {
-                historyRepository.loadPage(activeProfileId, cursor)
-            }.onSuccess { page ->
-                if (historyGeneration == requestGeneration) {
-                    historyState = HistoryUiState(
-                        items = if (reset) page.items else (historyState.items + page.items).distinctBy { it.listeningEventId },
-                        loading = false,
-                        loadingMore = false,
-                        error = false,
-                        nextCursor = page.nextCursor,
-                    )
-                }
-            }.onFailure {
-                if (historyGeneration == requestGeneration) {
-                    historyState = historyState.copy(loading = false, loadingMore = false, error = true)
-                }
+    val historyAccountId = binding?.userId?.value
+    val historyBindingCommit = settings.m5Binding?.bindingCommitId
+    var historyState by remember(activeProfileId, historyAccountId, historyBindingCommit) { mutableStateOf(HistoryUiState()) }
+    var historyWindowSize by remember(activeProfileId, historyAccountId) { mutableIntStateOf(HistoryRepository.DEFAULT_PAGE_SIZE) }
+    var historyReload by remember(activeProfileId, historyAccountId) { mutableIntStateOf(0) }
+    LaunchedEffect(destination, activeProfileId, historyAccountId, historyBindingCommit, historyWindowSize, historyReload) {
+        if (destination != UiDestination.History) return@LaunchedEffect
+        historyRepository.observeWindow(activeProfileId, historyAccountId, historyWindowSize)
+            .catch { historyState = historyState.copy(loading = false, loadingMore = false, error = true) }
+            .collect { page ->
+                historyState = HistoryUiState(items = page.items, loading = false, nextCursor = page.nextCursor)
             }
-        }
-    }
-    LaunchedEffect(destination, activeProfileId) {
-        if (destination == UiDestination.History) requestHistory(reset = true)
     }
     LaunchedEffect(destination, socialRuntime) {
         if (destination != UiDestination.Profile) socialRuntime?.clearFriendProfileStatistics()
@@ -2030,17 +2009,24 @@ private fun OfflineLibraryScreen(
         openArtist = { artistId -> openCoreDetail(DetailTarget(DetailKind.Artist, artistId)) },
     )
     val historyActions = HistoryUiActions(
-        retry = { requestHistory(reset = true) },
-        loadMore = { requestHistory(reset = false) },
-        play = { event ->
-            coreCommandActions.startTrack(
-                event.localUserTrackRefId,
-                "ORGANIC",
-                "LIBRARY",
-                event.listeningEventId,
-            )
+        retry = {
+            historyState = historyState.copy(loading = historyState.items.isEmpty(), error = false)
+            historyReload++
         },
-        open = { event -> openCoreDetail(DetailTarget(DetailKind.Track, event.localUserTrackRefId)) },
+        loadMore = {
+            if (!historyState.loadingMore && historyState.nextCursor != null) {
+                historyState = historyState.copy(loadingMore = true, error = false)
+                historyWindowSize += HistoryRepository.DEFAULT_PAGE_SIZE
+            }
+        },
+        play = { event ->
+            event.localUserTrackRefId?.let { trackId ->
+                coreCommandActions.startTrack(trackId, "ORGANIC", "LIBRARY", event.listeningEventId)
+            }
+        },
+        open = { event ->
+            event.localUserTrackRefId?.let { openCoreDetail(DetailTarget(DetailKind.Track, it)) }
+        },
         openLibrary = { navigation.navigate(UiDestination.Library) },
     )
     val activeArtistDownloads = app.autplay.ui.downloads.rememberActiveArtistDownloads(
@@ -2379,7 +2365,8 @@ private fun OfflineLibraryScreen(
             },
             preparingDownloads = preparingDownloads.keys.toSet(),
             historyState = historyState.copy(current = queueProjection?.takeIf {
-                destination == UiDestination.History && it.snapshotId.value == playbackState.queueSnapshotId
+                historyAccountId == null && destination == UiDestination.History &&
+                    it.snapshotId.value == playbackState.queueSnapshotId
             }
                 ?.entries?.firstOrNull { it.isCurrent && it.queueEntryId.value == playbackState.queueEntryId }
                 ?.takeIf { playbackState.isPrepared || playbackState.listeningEventId != null }

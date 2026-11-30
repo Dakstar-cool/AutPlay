@@ -389,14 +389,18 @@ public fun HomeProductScreen(
             HomeReleaseSection(releases = state.releases, onOpenRelease = onOpenRelease)
         }
         val recentItems = state.recentlyPlayed.ifEmpty { state.recentlyAdded }.distinctBy { it.id }.take(3)
-        if (recentItems.isNotEmpty()) {
+        val openHistory = onOpenHistory?.takeIf { !state.localMode || state.recentlyPlayed.isNotEmpty() }
+        if (recentItems.isNotEmpty() || openHistory != null) {
             item("home:recent-heading") {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(stringResource(if (state.recentlyPlayed.isEmpty()) R.string.home_recent_additions else R.string.home_recent_tracks),
-                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    if (state.recentlyPlayed.isNotEmpty() && onOpenHistory != null)
-                        androidx.compose.material3.TextButton(onClick = onOpenHistory) { Text(stringResource(R.string.home_full_history)) }
+                    if (recentItems.isNotEmpty()) {
+                        Text(stringResource(if (state.recentlyPlayed.isEmpty()) R.string.home_recent_additions else R.string.home_recent_tracks),
+                            modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    }
+                    if (openHistory != null) {
+                        androidx.compose.material3.TextButton(onClick = openHistory) { Text(stringResource(R.string.home_full_history)) }
+                    }
                 }
             }
             items(recentItems, key = { "home-recent:${it.id}" }) { track ->
