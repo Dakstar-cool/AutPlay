@@ -43,6 +43,8 @@ data class LibraryBrowseRow(
     val nameInput: String? = title, val hasTitle: Boolean = false, val hasArtist: Boolean = false,
     val cleanSourceTitle: Boolean = false, val cleanSourceArtist: Boolean = false,
     val projectedSourceTitle: Boolean = false,
+    val serverUserTrackRefId: String? = null,
+    val preferenceOnly: Boolean = false,
 )
 
 // Every personal collection view uses the same three independent reasons for membership.
@@ -298,6 +300,7 @@ interface LibraryDao {
         )
         SELECT l.local_library_entry_id AS localLibraryEntryId,
                u.local_user_track_ref_id AS localUserTrackRefId, u.raw_title AS nameInput,
+               u.server_user_track_ref_id AS serverUserTrackRefId,
                json_type(m.payload_json,'$.fields.title') IS NOT NULL AS hasTitle,
                json_type(m.payload_json,'$.fields.artist') IS NOT NULL AS hasArtist,
                CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
@@ -319,6 +322,11 @@ interface LibraryDao {
                (u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
                     AND u.resolution_status = 'RESOLVED') AS serverPlaybackCandidate,
                COALESCE(p.preference = 'LIKED', 0) AS loved,
+               (COALESCE(p.preference = 'LIKED', 0) AND u.server_recording_id IS NULL
+                    AND l.local_library_entry_id IS NULL
+                    AND u.local_user_track_ref_id NOT IN (SELECT local_user_track_ref_id FROM playlist_saves)
+                    AND NOT EXISTS (SELECT 1 FROM local_audio_state source_audio
+                        WHERE source_audio.local_user_track_ref_id=u.local_user_track_ref_id)) AS preferenceOnly,
                EXISTS (SELECT 1 FROM local_audio_state a
                        WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
                          AND a.storage_class = 'USER_IMPORT' AND a.status = 'AVAILABLE'

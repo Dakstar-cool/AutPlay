@@ -1,11 +1,36 @@
 package app.autplay.application.library
 
+import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.application.sync.remoteLocalId
+import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CoreProductRepositoryPolicyTest {
+    @Test
+    fun `browse hides preference replay chains and retains independent releases and saves`() {
+        val owner = UUID.randomUUID().toString()
+        val profile = UUID.randomUUID().toString()
+        val source = CoreLibraryEntrySummary(null, UUID.randomUUID().toString(), "Adieu", "Rammstein",
+            0, "PENDING", false, false, loved = true)
+        fun project(parent: CoreLibraryEntrySummary): CoreLibraryEntrySummary {
+            val id = PortableAccountDataRepository.stableId(owner, "track:v1:${parent.localUserTrackRefId}")
+            return source.copy(localUserTrackRefId = remoteLocalId(profile, id),
+                serverUserTrackRefId = id, preferenceOnly = true)
+        }
+        val copy = project(source)
+        val copyOfCopy = project(copy)
+        val sameTitleOtherRelease = source.copy(localUserTrackRefId = UUID.randomUUID().toString(),
+            serverUserTrackRefId = UUID.randomUUID().toString(), preferenceOnly = true)
+        val savedCopy = project(copyOfCopy).copy(preferenceOnly = false, localLibraryEntryId = UUID.randomUUID().toString())
+        val entries = listOf(copyOfCopy, copy, savedCopy, sameTitleOtherRelease, source)
+
+        assertEquals(listOf(savedCopy, sameTitleOtherRelease, source), withoutPortablePreferenceReplays(entries, owner))
+        assertEquals(entries, withoutPortablePreferenceReplays(entries, UUID.randomUUID().toString()))
+    }
+
     @Test fun `MediaStore does not require a persistable SAF grant but respects actual revocation`() {
         val media = CoreAudioCapabilityState("AVAILABLE", false, requiresPersistedUriPermission = false)
         assertEquals(CoreTrackAvailability.PLAYABLE_LOCAL, CoreProductDetailPolicy.availability(listOf(media)))

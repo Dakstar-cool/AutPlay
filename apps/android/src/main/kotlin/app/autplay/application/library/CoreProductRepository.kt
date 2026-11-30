@@ -3,6 +3,7 @@ package app.autplay.application.library
 import app.autplay.application.artist.trackNames
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.application.playback.OrdinaryQueueReplacementGuard
+import app.autplay.application.portableaccount.PortableAccountDataRepository
 import app.autplay.data.local.entity.RecordingProjectionEntity
 import app.autplay.data.local.entity.ReleaseTrackProjectionEntity
 import app.autplay.domain.ServerId
@@ -27,16 +28,19 @@ class CoreProductRepository(
     private val database: AutPlayDatabase,
 ) {
     private val metadataAlbums = AlbumGroupRepository(database)
-    fun libraryEntries(profileId: String?, limit: Int = Int.MAX_VALUE): Flow<List<CoreLibraryEntrySummary>> =
-        browseEntries(profileId, limit, removed = false)
+    fun libraryEntries(
+        profileId: String?, limit: Int = Int.MAX_VALUE, ownerUserId: String? = null,
+    ): Flow<List<CoreLibraryEntrySummary>> = browseEntries(profileId, limit, removed = false, ownerUserId = ownerUserId)
 
     fun removedLibraryEntries(profileId: String?): Flow<List<CoreLibraryEntrySummary>> =
         browseEntries(profileId, Int.MAX_VALUE, removed = true)
 
-    private fun browseEntries(profileId: String?, limit: Int, removed: Boolean): Flow<List<CoreLibraryEntrySummary>> {
+    private fun browseEntries(
+        profileId: String?, limit: Int, removed: Boolean, ownerUserId: String? = null,
+    ): Flow<List<CoreLibraryEntrySummary>> {
         require(limit > 0)
         return database.libraryDao().browseLibrary(effectiveProfile(profileId), if (limit == Int.MAX_VALUE) -1 else limit, removed)
-            .mapLatest { rows -> withContext(Dispatchers.Default) { rows.map { row ->
+            .mapLatest { rows -> withContext(Dispatchers.Default) { withoutPortablePreferenceReplays(rows, ownerUserId).map { row ->
                 val names = trackNames(row.nameInput, row.artistName, row.title, row.hasTitle, row.hasArtist,
                     row.cleanSourceTitle, row.cleanSourceArtist,
                     projectedSourceTitle = row.projectedSourceTitle, displayOnly = true)
@@ -456,6 +460,18 @@ class CoreProductRepository(
 data class CoreReleaseSummary(val stableId: String, val title: String, val artistName: String?,
     val releaseDateText: String? = null, val ownedTrackCount: Int? = null,
     val artworkTrackId: String? = null, val mbid: String? = null, val releaseGroup: String? = null)
+internal fun withoutPortablePreferenceReplays(
+    entries: List<CoreLibraryEntrySummary>, ownerUserId: String?,
+): List<CoreLibraryEntrySummary> {
+    if (ownerUserId == null || entries.none(CoreLibraryEntrySummary::preferenceOnly)) return entries
+    // Old clients exported the local alias again after applying a portable preference.
+    // The server-derived child ID proves the replay even when multiple editions share a title.
+    val projectedChildren = entries.mapTo(HashSet(entries.size)) { entry ->
+        PortableAccountDataRepository.stableId(ownerUserId, "track:v1:${entry.localUserTrackRefId}")
+    }
+    return entries.filterNot { it.preferenceOnly && it.serverUserTrackRefId in projectedChildren }
+}
+
 typealias CoreLibraryEntrySummary = app.autplay.data.local.dao.LibraryBrowseRow
 data class CoreHomeTrackSummary(
     val stableId: String,

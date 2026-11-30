@@ -1061,8 +1061,9 @@ private fun OfflineLibraryScreen(
     val resources = LocalResources.current
     val coreProductRepository = remember(context) { CoreProductRepository(AutPlayRuntime.database(context)) }
     val artistCatalogPort = remember(context) { RoomArtistCatalogPort(AutPlayRuntime.database(context)) }
-    val libraryEntries by key(coreProductRepository, activeProfileId) {
-        remember { coreProductRepository.libraryEntries(activeProfileId) }.collectAsState(initial = emptyList())
+    val libraryOwnerUserId = binding?.takeIf { it.serverProfileId.value == activeProfileId }?.userId?.value
+    val libraryEntries by key(coreProductRepository, activeProfileId, libraryOwnerUserId) {
+        remember { coreProductRepository.libraryEntries(activeProfileId, ownerUserId = libraryOwnerUserId) }.collectAsState(initial = emptyList())
     }
     val activeQueueContextRepository = remember(context, scope) {
         ActiveQueueContextRepository.fromDatabase(AutPlayRuntime.database(context), scope)

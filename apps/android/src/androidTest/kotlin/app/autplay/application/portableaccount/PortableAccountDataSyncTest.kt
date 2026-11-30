@@ -3,6 +3,8 @@ package app.autplay.application.portableaccount
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.PortableLocalListeningRow
+import app.autplay.data.local.entity.UserTrackPreferenceEntity
+import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.application.library.AddLocalTrackCommand
 import app.autplay.application.library.LocalLibraryCommandRepository
 import app.autplay.application.library.LibraryVerticalSliceRepository
@@ -21,6 +23,23 @@ class PortableAccountDataSyncTest {
     private lateinit var db: AutPlayDatabase
     @Before fun setup() { context.deleteDatabase(name); db = AutPlayDatabase.open(context, name) }
     @After fun cleanup() { db.close(); context.deleteDatabase(name) }
+
+    @Test fun portablePreferenceKeepsServerIdentityWhenItIsCapturedAgain() = runBlocking {
+        val repository = PortableAccountDataRepository(db)
+        val account = id(1); val profile = id(2)
+        val local = id(50); val server = id(51)
+        repository.persistOwnership(account, profile)
+        db.libraryDao().upsertTrackRef(UserTrackRefEntity(local, server, null, null, "UNRESOLVED", "Adieu",
+            "Rammstein", null, null, null, "CLEAN", 1, 0, 1, 1, null, profile))
+        db.libraryDao().upsertPreference(UserTrackPreferenceEntity(local, "LIKED", null, false, "CLEAN", 0, 2, profile))
+        val scope = checkNotNull(db.portableAccountDao().scope(profile))
+
+        assertTrue(repository.capturePage(account, profile, scope, "PREFERENCE"))
+
+        val preference = repository.uploadPage(account, profile).single()
+        assertEquals(PortableAccountDataRepository.stableId(account, "preference:v1:$server"), preference.recordId)
+        assertEquals(server, PortableAccountDataRepository.decode(preference).document.getValue("track_key").jsonPrimitive.content)
+    }
 
     @Test fun removalOnlyCleansEmptyLocalMetadataAndKeepsMusic() = runBlocking {
         val repository = PortableAccountDataRepository(db)
