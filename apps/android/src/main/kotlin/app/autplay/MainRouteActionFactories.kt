@@ -14,6 +14,7 @@ import app.autplay.data.security.BindingAuthorityWriteGate
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.ServerFeatureStateRepository
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.entity.VaultUploadIntentEntity
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.settings.NonSecretSettings
@@ -574,6 +575,7 @@ internal fun buildLegacySecondaryRouteActions(
             scope.launch {
                 try {
                     // A manual retry must replace a worker waiting in exponential backoff.
+                    SyncBindingInitializer(AutPlayRuntime.database(context)).retryInterruptedEvents(activeBinding)
                     syncScheduler.reconcile(syncWorkRequest(activeBinding))
                 } catch (error: CancellationException) {
                     throw error

@@ -650,9 +650,11 @@ class SyncService:
                 raise ValueError("excluded")
         except KeyError, TypeError, ValueError, SyncError, _ProjectionConflict:
             return _rejected(event, "REQUEST_VALIDATION_FAILED", request_id)
-        session.add(
-            ListeningEventRow(
-                listening_event_id=event["event_id"],
+        event_id = event["event_id"]
+        inserted = session.scalar(
+            pg_insert(ListeningEventRow)
+            .values(
+                listening_event_id=event_id,
                 user_id=principal.user_id,
                 device_id=principal.device_id,
                 user_track_ref_id=ref.user_track_ref_id,
@@ -668,7 +670,29 @@ class SyncService:
                 excluded_from_taste=payload["excluded_from_taste"],
                 created_at=_now(),
             )
+            .on_conflict_do_nothing(index_elements=[ListeningEventRow.listening_event_id])
+            .returning(ListeningEventRow.listening_event_id)
         )
+        if inserted is None:
+            # Portable account sync can save the same playback before its native journal arrives.
+            existing = session.get(ListeningEventRow, event_id)
+            if (
+                existing is None
+                or existing.user_id != principal.user_id
+                or existing.played_ms != played
+                or int(existing.started_at.timestamp() * 1000)
+                != int(event["occurred_at"].timestamp() * 1000)
+            ):
+                return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
+            if existing.user_track_ref_id != ref.user_track_ref_id:
+                existing_ref = session.get(UserTrackRefRow, existing.user_track_ref_id)
+                if (
+                    existing_ref is None
+                    or ref.recording_id is None
+                    or existing_ref.recording_id != ref.recording_id
+                ):
+                    return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
+                payload = {**payload, "server_user_track_ref_id": str(existing.user_track_ref_id)}
         session.add(
             SyncEventRow(
                 event_id=event["event_id"],

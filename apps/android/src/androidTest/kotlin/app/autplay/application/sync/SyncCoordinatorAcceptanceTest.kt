@@ -117,6 +117,41 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals("DEAD_LETTER", db.journalDao().event(unrelated.eventId)?.state)
     }
 
+    @Test fun manualRetryRestoresInterruptedSequenceWithoutChangingWireIdentity() = runBlocking {
+        seed(profile, "cursor-a")
+        val first = pending(411).copy(state = "DEAD_LETTER", attemptCount = 8, lastErrorCode = "NETWORK_UNAVAILABLE")
+        val later = pending(412).copy(nextAttemptAtMs = 20_000, lastErrorCode = "DEVICE_SEQUENCE_GAP")
+        val rejected = pending(413).copy(state = "DEAD_LETTER", lastErrorCode = "REQUEST_VALIDATION_FAILED")
+        val otherBinding = binding.copy(
+            deviceId = DeviceId("44444444-4444-4444-8444-444444444445"),
+            serverProfileId = otherProfile,
+            journalEpoch = LocalId("55555555-5555-4555-8555-555555555556"),
+        )
+        seedSecondDevice(db, otherBinding, 1)
+        val other = pending(4).copy(
+            journalLineageId = requireNotNull(db.syncDao().cursor(otherProfile.value)).journalLineageId,
+            deviceId = otherBinding.deviceId.value,
+            serverProfileId = otherProfile.value,
+            state = "DEAD_LETTER",
+            lastErrorCode = "NETWORK_UNAVAILABLE",
+        )
+        listOf(first, later, rejected, other).forEach { db.journalDao().insert(it) }
+
+        SyncBindingInitializer(db).retryInterruptedEvents(binding)
+
+        val recovered = db.journalDao().nextPending(first.journalLineageId, 10, 100)
+        assertEquals(listOf(first.eventId, later.eventId), recovered.map { it.eventId })
+        recovered.zip(listOf(first, later)).forEach { (saved, original) ->
+            assertEquals(original.deviceSequence, saved.deviceSequence)
+            assertEquals(original.payloadJson, saved.payloadJson)
+            org.junit.Assert.assertArrayEquals(original.requestHash, saved.requestHash)
+            assertEquals(0, saved.attemptCount)
+            assertNull(saved.lastErrorCode)
+        }
+        assertEquals("DEAD_LETTER", db.journalDao().event(rejected.eventId)?.state)
+        assertEquals("DEAD_LETTER", db.journalDao().event(other.eventId)?.state)
+    }
+
     @Test fun failedBindingPreservesDeadLettersAndNeverPushes() = runBlocking {
         seed(profile, "cursor-a")
         val event = pending(1).copy(state = "DEAD_LETTER", lastErrorCode = "JOURNAL_RESET_REQUIRED")

@@ -453,13 +453,17 @@ def test_v1_bind_and_push_complete_when_bind_waits_for_the_push_cursor(
             engine.dispose()
 
 
-def test_projected_track_ids_replay_and_remain_owner_scoped(database_url: str) -> None:
+@pytest.mark.parametrize("existing_copy", [None, "portable", "different_playback", "foreign"])
+def test_projected_track_ids_replay_and_remain_owner_scoped(
+    database_url: str, existing_copy: str | None
+) -> None:
     from autplay.adapters.postgresql.models import ListeningEventRow, UserTrackPreferenceRow
 
     engine = create_engine(database_url)
     try:
         with Session(engine) as session:
             owner, other = _principal(session, "owner"), _principal(session, "other")
+            peer = _additional_device(session, owner, "second device")
             ref_id, foreign_id = uuid4(), uuid4()
             for principal, ref in ((owner, ref_id), (other, foreign_id)):
                 session.add(
@@ -513,13 +517,43 @@ def test_projected_track_ids_replay_and_remain_owner_scoped(database_url: str) -
         for event in (listening, preference):
             event["server_profile_id"] = profile
             _rehash(event)
+        listening_id = UUID(str(listening["event_id"]))
+        if existing_copy is not None:
+            copy_owner = other if existing_copy == "foreign" else owner
+            started = datetime.fromisoformat(str(listening["occurred_at"]))
+            with Session(engine) as session:
+                session.add(
+                    ListeningEventRow(
+                        listening_event_id=listening_id,
+                        user_id=copy_owner.user_id,
+                        device_id=copy_owner.device_id,
+                        user_track_ref_id=foreign_id if existing_copy == "foreign" else ref_id,
+                        started_at=started.replace(microsecond=started.microsecond // 1000 * 1000),
+                        played_ms=200 if existing_copy == "different_playback" else 100,
+                        track_duration_ms=1000,
+                    )
+                )
+                session.commit()
         pushed = service.push(owner, {**body, "events": [listening, preference]}, uuid4())
-        assert [ack["outcome"] for ack in pushed["acks"]] == ["APPLIED", "APPLIED"]
+        first_outcome = "APPLIED" if existing_copy in {None, "portable"} else "REJECTED"
+        assert [ack["outcome"] for ack in pushed["acks"]] == [first_outcome, "APPLIED"]
+        assert pushed["acknowledged_through_device_sequence"] == 2
+        if first_outcome == "REJECTED":
+            assert pushed["acks"][0]["error"]["code"] == "EVENT_HASH_MISMATCH"
         replay = service.push(owner, {**body, "events": [listening, preference]}, uuid4())
         assert [ack["outcome"] for ack in replay["acks"]] == ["DUPLICATE", "DUPLICATE"]
+        peer_body = _bind(service, peer, uuid4())
+        published = service.pull(peer, peer_body)["events"]
+        assert [item["event_type"] for item in published] == (
+            ["LISTENING_EVENT_RECORDED", "USER_TRACK_PREFERENCE_SET"]
+            if first_outcome == "APPLIED"
+            else ["USER_TRACK_PREFERENCE_SET"]
+        )
         with Session(engine) as session:
-            row = session.get(ListeningEventRow, UUID(str(listening["event_id"])))
-            assert row is not None and row.user_track_ref_id == ref_id
+            row = session.get(ListeningEventRow, listening_id)
+            assert row is not None
+            assert row.user_track_ref_id == (foreign_id if existing_copy == "foreign" else ref_id)
+            assert row.played_ms == (200 if existing_copy == "different_playback" else 100)
             stored_preference = session.get(UserTrackPreferenceRow, ref_id)
             assert stored_preference is not None and stored_preference.preference == "LIKED"
         assert isinstance(listening["payload"], dict)

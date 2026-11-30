@@ -221,7 +221,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.drop
 import java.util.concurrent.ConcurrentHashMap
 
 internal const val BOOTSTRAP_LABEL = "AutPlay"
@@ -1101,7 +1103,7 @@ private fun OfflineLibraryScreen(
     val statisticsOwner = rememberStatisticsOwner(binding, settings, settingsStore, portableAccountUi, destination)
     val ownerStatisticsState by key(statisticsOwner) { statisticsOwner.state.collectAsState() }
     LaunchedEffect(destination, statisticsOwner) {
-        if (destination == UiDestination.Profile) statisticsOwner.loadIfNeeded()
+        if (destination == UiDestination.Profile) statisticsOwner.refresh()
     }
     val historyRepository = remember(context) { HistoryRepository(AutPlayRuntime.database(context)) }
     var historyState by remember(activeProfileId) { mutableStateOf(HistoryUiState()) }
@@ -2541,13 +2543,14 @@ private fun rememberStatisticsOwner(binding: ClientEventBinding?, settings: NonS
             statisticsSelector.load(statisticsIdentity, accountStatisticsPort).snapshot
         })
     }
-    LaunchedEffect(statisticsOwner, statisticsAccountId, destination) {
+    LaunchedEffect(statisticsOwner, statisticsAccountId, activeProfileId, destination) {
         val account = statisticsAccountId ?: return@LaunchedEffect
-        if (destination != UiDestination.Profile) return@LaunchedEffect
-        AutPlayRuntime.database(context).portableAccountDao().observeRevision(account).collectLatest {
-            delay(750L)
-            statisticsOwner.refreshWith { statisticsSelector.load(statisticsIdentity).snapshot }
-        }
+        if (destination != UiDestination.Profile || activeProfileId != null) return@LaunchedEffect
+        AutPlayRuntime.database(context).portableAccountDao().observeListeningRevision(account)
+            .distinctUntilChanged().drop(1).collectLatest {
+                delay(750L)
+                statisticsOwner.refreshFromCache { statisticsSelector.load(statisticsIdentity).snapshot }
+            }
     }
     DisposableEffect(statisticsOwner) { onDispose { statisticsOwner.close() } }
     return statisticsOwner

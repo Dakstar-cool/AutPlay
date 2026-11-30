@@ -45,8 +45,6 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         return dao.observeListening(accountId)
     }
 
-    fun observeRevision(accountId: String): Flow<Long> = dao.observeRevision(PortableAccountDataCodec.uuid(accountId))
-
     suspend fun scopes(accountId: String): List<PortableAccountScopeEntity> = dao.scopes(PortableAccountDataCodec.uuid(accountId))
 
     /** Offline cache capture uses its own durable pass; it needs neither endpoint nor credential. */

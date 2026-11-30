@@ -29,7 +29,6 @@ class PortableAccountStatisticsRepository(
     /** Null means no checked account snapshot exists; a real zero snapshot remains available. */
     suspend fun refreshAvailable(accountId: String, profile: ServerProfileId?, remote: AccountStatisticsPort?): OwnerProfileStatistics? {
         require(UUID.fromString(accountId).toString() == accountId)
-        var authenticated: OwnerProfileStatistics? = null
         if (profile != null && remote != null) {
             try {
                 val loaded = remote.load(profile, accountId)
@@ -40,12 +39,11 @@ class PortableAccountStatisticsRepository(
                 database.portableAccountDao().putStatistics(PortableAccountStatisticsEntity(
                     accountId = accountId, profileId = profile.value, documentJson = encoded, throughMs = loaded.throughMs,
                 ))
-                authenticated = loaded
+                return loaded
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* The account-owned Room cache survives connectivity failures. */ }
         }
         val local = normalizedSnapshot(accountId)
-        if (authenticated != null) return if (local != null && local.listenedMs > authenticated.listenedMs) local else authenticated
         val saved = database.portableAccountDao().allStatistics(accountId).mapNotNull { row ->
             runCatching { decodeAccountStatistics(row.documentJson.toByteArray(Charsets.UTF_8), accountId) }
                 .getOrNull()?.takeIf { it.throughMs <= clock.millis() + 60_000L }

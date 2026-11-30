@@ -73,8 +73,8 @@ interface PortableAccountDao {
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND record_id IN (SELECT record_id FROM portable_listening_alias WHERE account_id=:account AND event_id IN (:events))")
     suspend fun listeningMatches(account: String, events: List<String>): List<PortableAccountRecordEntity>
     @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account") suspend fun latestRevision(account: String): Long
-    @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account")
-    fun observeRevision(account: String): kotlinx.coroutines.flow.Flow<Long>
+    @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account AND kind='LISTENING'")
+    fun observeListeningRevision(account: String): kotlinx.coroutines.flow.Flow<Long>
     @Query("""SELECT EXISTS(SELECT 1 FROM portable_account_record WHERE account_id=:account)
         OR EXISTS(SELECT 1 FROM portable_account_statistics WHERE account_id=:account)
         OR EXISTS(SELECT 1 FROM portable_account_scope WHERE account_id=:account AND profile_id!='legacy-unscoped')

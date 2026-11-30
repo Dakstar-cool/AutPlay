@@ -11,6 +11,7 @@ from uuid import UUID, uuid5
 import rfc8785
 from sqlalchemy import Text, func, literal, select, text, tuple_
 from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.models import (
@@ -455,8 +456,9 @@ class PortableAccountDataService:
             )
             if existing is None:
                 track = cls._track(session, actor, document, now)
-                session.add(
-                    ListeningEventRow(
+                inserted = session.scalar(
+                    pg_insert(ListeningEventRow)
+                    .values(
                         listening_event_id=row.record_id,
                         user_id=actor.user_id,
                         device_id=actor.device_id,
@@ -475,7 +477,18 @@ class PortableAccountDataService:
                         in {"GENERAL", "WORKOUT", "CYCLING", "WORK", "SLEEP", "PARTY"}
                         else "GENERAL",
                     )
+                    .on_conflict_do_nothing(index_elements=[ListeningEventRow.listening_event_id])
+                    .returning(ListeningEventRow.listening_event_id)
                 )
+                if inserted is None:
+                    # Native sync can commit after the portable alias lookup.
+                    owner = session.scalar(
+                        select(ListeningEventRow.user_id).where(
+                            ListeningEventRow.listening_event_id == row.record_id
+                        )
+                    )
+                    if owner != actor.user_id:
+                        raise ProfilePairingError("account_record_identity_conflict")
         elif row.kind == "PREFERENCE":
             track = cls._track(session, actor, document, now)
             preference = session.get(UserTrackPreferenceRow, track)

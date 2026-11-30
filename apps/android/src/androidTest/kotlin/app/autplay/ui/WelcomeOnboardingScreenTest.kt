@@ -130,6 +130,26 @@ class WelcomeOnboardingScreenTest {
     }
 
     @Test
+    fun signInShowsTheDeviceLimitWhenTheServerRejectsEnrollment() {
+        composeRule.setContent {
+            AutPlayTheme {
+                WelcomeOnboardingScreen(
+                    startWithSignIn = true,
+                    initialPublicId = "existing_user",
+                    initialServer = "https://music.example",
+                    existingAccount = { _, _, _ -> false },
+                    serverSignInError = { "ACCOUNT_DEVICE_LIMIT_REACHED" },
+                    onComplete = { _, _ -> error("Sign-in must not create an account") },
+                )
+            }
+        }
+
+        field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
+        field(R.string.portable_account_sign_in).performScrollTo().performClick()
+        field(R.string.self_pairing_limit).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun signedOutScreenShowsServerQrPasswordToggleAndEditableLogin() {
         var submitted: Pair<String, String>? = null
         val qrAddress = "https://from-qr.example"

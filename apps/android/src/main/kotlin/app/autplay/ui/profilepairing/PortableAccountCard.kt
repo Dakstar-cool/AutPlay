@@ -175,6 +175,7 @@ internal fun PortableAccountCard(state: PortableAccountUiState, actions: Portabl
             }
             if (failed || status.error != null) Text(stringResource(when (status.error) {
                 "ACCOUNT_CHALLENGE_EXPIRED", "ACCOUNT_RECEIPT_EXPIRED" -> R.string.portable_account_expired
+                "ACCOUNT_DEVICE_LIMIT_REACHED" -> R.string.self_pairing_limit
                 "ACCOUNT_RECOVERY_HISTORY_FULL" -> R.string.portable_account_history_full
                 "ACCOUNT_ROOT_TRANSITION_UNAVAILABLE" -> R.string.portable_account_transition_unavailable
                 else -> R.string.portable_account_operation_failed

@@ -220,6 +220,7 @@ public fun WelcomeOnboardingScreen(
                 !signingIn -> R.string.onboarding_save_failed
                 serverSignInError() == "ACCOUNT_IDENTITY_CONFLICT" -> R.string.account_sign_in_mismatch
                 serverSignInError() == "ACCOUNT_AUTHENTICATION_FAILED" -> R.string.account_sign_in_check_credentials
+                serverSignInError() == "ACCOUNT_DEVICE_LIMIT_REACHED" -> R.string.self_pairing_limit
                 else -> R.string.portable_account_operation_failed
             }
             Text(stringResource(message), color = MaterialTheme.colorScheme.error)
