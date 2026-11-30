@@ -55,6 +55,7 @@ data class PortableLocalListeningRow(val eventId: String, val materializedEventI
 
 data class PortableLocalPreferenceRow(val id: String, val trackKey: String, val title: String?, val artist: String?,
     val preference: String, val rating: Int?, val excluded: Boolean, val updatedAtMs: Long)
+data class PortableTrackIdentity(val localId: String, val serverId: String)
 data class PortableLocalEntryRow(val id: String, val recordId: String, val playlistId: String, val trackKey: String, val title: String?,
     val artist: String?, val positionKey: String, val deleted: Boolean, val updatedAtMs: Long)
 
@@ -91,6 +92,13 @@ interface PortableAccountDao {
     @Query("DELETE FROM portable_account_record WHERE account_id=:account AND record_id IN (:records)") suspend fun removeMergedCopies(account: String, records: List<String>)
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND revision>:after ORDER BY revision,record_id LIMIT :limit")
     suspend fun uploadPage(account: String, after: Long, limit: Int): List<PortableAccountRecordEntity>
+    @Query("""SELECT u.local_user_track_ref_id AS localId,
+        coalesce(u.server_recording_id,u.server_user_track_ref_id) AS serverId
+        FROM user_track_ref u JOIN portable_account_scope s ON s.profile_id=u.server_profile_id
+        WHERE s.account_id=:account AND u.server_profile_id=:profile AND u.deleted_at_ms IS NULL
+        AND u.local_user_track_ref_id IN (:keys)
+        AND coalesce(u.server_recording_id,u.server_user_track_ref_id) IS NOT NULL""")
+    suspend fun uploadTrackIdentities(account: String, profile: String, keys: List<String>): List<PortableTrackIdentity>
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND kind=:kind AND record_id>:after ORDER BY record_id LIMIT :limit")
     suspend fun kindPage(account: String, kind: String, after: String, limit: Int): List<PortableAccountRecordEntity>
     @Query("SELECT * FROM portable_account_cursor WHERE account_id=:account AND profile_id=:profile AND source=:source")

@@ -34,11 +34,10 @@ class PortableAccountDataSync(
         suspend fun upload(): Boolean {
             while (true) {
                 coroutineContext.ensureActive()
-                val records = repository.uploadPage(accountId, profileId)
-                if (records.isEmpty()) return true
+                val page = repository.uploadPage(accountId, profileId) ?: return true
                 if (exhausted()) return false
-                transport.upload(accountId, records.map(PortableAccountDataRepository::decode))
-                repository.acknowledgeUpload(accountId, profileId, records.maxOf { it.revision }); pages++
+                transport.upload(accountId, page.records)
+                repository.acknowledgeUpload(accountId, profileId, page.throughRevision); pages++
             }
         }
         if (!upload()) return PortableAccountDataSyncOutcome.CONTINUE

@@ -36,9 +36,36 @@ class PortableAccountDataSyncTest {
 
         assertTrue(repository.capturePage(account, profile, scope, "PREFERENCE"))
 
-        val preference = repository.uploadPage(account, profile).single()
+        val preference = checkNotNull(repository.uploadPage(account, profile)).records.single()
         assertEquals(PortableAccountDataRepository.stableId(account, "preference:v1:$server"), preference.recordId)
-        assertEquals(server, PortableAccountDataRepository.decode(preference).document.getValue("track_key").jsonPrimitive.content)
+        assertEquals(server, preference.document.getValue("track_key").jsonPrimitive.content)
+    }
+
+    @Test fun uploadRewritesStagedPreferenceAliasOnlyForItsOwnProfile() = runBlocking {
+        val repository = PortableAccountDataRepository(db)
+        val account = id(1); val profile = id(2); val otherProfile = id(3)
+        val local = id(50); val server = id(51); val otherLocal = id(52)
+        repository.persistOwnership(account, profile)
+        repository.persistOwnership(account, otherProfile)
+        listOf(local to profile, otherLocal to otherProfile).forEach { (ref, scope) ->
+            db.libraryDao().upsertTrackRef(UserTrackRefEntity(ref, server, null, null, "UNRESOLVED", "Adieu",
+                "Rammstein", null, null, null, "CLEAN", 1, 0, 1, 1, null, scope))
+        }
+        fun preference(key: String, updatedAt: Int, value: String) = PortableAccountDataCodec.checked(
+            PortableAccountDataRepository.stableId(account, "preference:v1:$key"), "PREFERENCE", buildJsonObject {
+                put("version", 1); put("updated_at_ms", updatedAt); put("track_key", key)
+                put("title", "Adieu"); put("artist", "Rammstein"); put("preference", value)
+                put("rating", JsonNull); put("excluded_from_taste", false)
+            },
+        )
+        repository.mergeRecords(account, listOf(preference(server, 1, "NEUTRAL"),
+            preference(otherLocal, 2, "LIKED"), preference(local, 3, "LIKED")))
+
+        val page = checkNotNull(repository.uploadPage(account, profile))
+        assertEquals(listOf(preference(server, 3, "LIKED"), preference(otherLocal, 2, "LIKED")), page.records)
+        assertEquals(db.portableAccountDao().latestRevision(account), page.throughRevision)
+        repository.acknowledgeUpload(account, profile, page.throughRevision)
+        assertNull(repository.uploadPage(account, profile))
     }
 
     @Test fun removalOnlyCleansEmptyLocalMetadataAndKeepsMusic() = runBlocking {
