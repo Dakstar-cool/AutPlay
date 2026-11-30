@@ -5,12 +5,16 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
-from threading import Barrier
+from threading import Barrier, Event
 from typing import Any
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import sessionmaker
+
 from autplay.adapters.internet_music import InternetMusicProvider
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
@@ -39,9 +43,6 @@ from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
 from autplay.ports.track_metadata import MetadataProviderError
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import sessionmaker
 
 from .conftest import DatabaseHarness
 from .test_account_deletion import PairingHarness
@@ -371,7 +372,9 @@ def test_discography_leaves_capacity_for_an_interactive_track_selection(
     assert result["candidates"] == []
 
 
-def test_discographies_take_turns_when_the_server_has_one_slot(admission: AdmissionHarness) -> None:
+def test_discographies_take_turns_when_the_server_has_one_slot(
+    admission: AdmissionHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from autplay.adapters.postgresql.models import CatalogDownloadRow
     from autplay.application.catalog_downloads import _BULK_LOCK_NAMESPACE, CatalogDownloads
 
@@ -399,8 +402,24 @@ def test_discographies_take_turns_when_the_server_has_one_slot(admission: Admiss
 
     make_due(*operations)
     first, second = operations
-    assert downloads.command(actor, second, "advance")["retry_after_seconds"] > 0
-    assert "retry_after_seconds" not in downloads.command(actor, first, "advance")
+    second_yielded, allow_wait_to_commit = Event(), Event()
+    wait = downloads._wait
+
+    def pause_second_wait(state: dict[str, Any], seconds: int, now: datetime) -> dict[str, Any]:
+        if state["scope"]["id"] == str(artist_ids[1]):
+            second_yielded.set()
+            assert allow_wait_to_commit.wait(timeout=5)
+        return wait(state, seconds, now)
+
+    monkeypatch.setattr(downloads, "_wait", pause_second_wait)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        later = executor.submit(downloads.command, actor, second, "advance")
+        try:
+            assert second_yielded.wait(timeout=5)
+            assert "retry_after_seconds" not in downloads.command(actor, first, "advance")
+        finally:
+            allow_wait_to_commit.set()
+        assert later.result(timeout=5)["retry_after_seconds"] > 0
     make_due(second)
     assert "retry_after_seconds" not in downloads.command(actor, second, "advance")
     assert [call.args[1] for call in discovery.artist_tracks.call_args_list] == artist_ids

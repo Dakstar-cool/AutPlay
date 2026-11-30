@@ -218,9 +218,6 @@ class CatalogDownloads:
         state: dict[str, Any],
         now: datetime,
     ) -> bool:
-        owner_lock = func.hashtextextended(f"catalog-download-turn:{row.user_id}", 0)
-        if not session.scalar(select(func.pg_try_advisory_xact_lock(owner_lock))):
-            return False
         retry_at = cast(CatalogDownloadRow.document["retry_at"].astext, DateTime(timezone=True))
         queued_at = cast(CatalogDownloadRow.document["queued_at"].astext, DateTime(timezone=True))
         since = datetime.fromisoformat(state["queued_at"]) if state.get("queued_at") else now
@@ -240,6 +237,10 @@ class CatalogDownloads:
             )
             is not None
         ):
+            return False
+        # A waiter that yields must not briefly lock out the operation it is yielding to.
+        owner_lock = func.hashtextextended(f"catalog-download-turn:{row.user_id}", 0)
+        if not session.scalar(select(func.pg_try_advisory_xact_lock(owner_lock))):
             return False
         return any(
             session.scalar(select(func.pg_try_advisory_xact_lock(_BULK_LOCK_NAMESPACE, slot)))
