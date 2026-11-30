@@ -2212,6 +2212,7 @@ private fun OfflineLibraryScreen(
             accountLabel = pairingRuntimeState.accountLabel,
             deviceLabel = pairingRuntimeState.deviceLabel,
             pendingSyncCount = syncStatus.pending,
+            syncAttentionCount = syncStatus.deadLetters + syncStatus.conflicts,
             devices = pairingRuntimeState.devices,
             sessions = pairingRuntimeState.sessions,
             localDataChoiceRequired = pairingRuntimeState.localDataChoiceRequired,

@@ -577,6 +577,7 @@ internal fun buildLegacySecondaryRouteActions(
                     // A manual retry must replace a worker waiting in exponential backoff.
                     SyncBindingInitializer(AutPlayRuntime.database(context)).retryInterruptedEvents(activeBinding)
                     syncScheduler.reconcile(syncWorkRequest(activeBinding))
+                    AutPlayRuntime.reconcileListeningSync(context, activeBinding)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {

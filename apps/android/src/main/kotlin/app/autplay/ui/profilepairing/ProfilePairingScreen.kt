@@ -61,6 +61,7 @@ internal data class ProfilePairingUiState(
     val accountLabel: String? = null,
     val deviceLabel: String? = null,
     val pendingSyncCount: Int = 0,
+    val syncAttentionCount: Int = 0,
     val devices: List<app.autplay.application.profilepairing.DeviceSummary> = emptyList(),
     val sessions: List<String> = emptyList(),
     /** Runtime-owned trust gate; no enrollment bearer entry is rendered before trust confirmation. */
@@ -879,6 +880,8 @@ private fun ConnectedProfile(
                 state.pendingSyncCount,
             ),
         )
+    }
+    if (state.pendingSyncCount > 0 || state.syncAttentionCount > 0) {
         Button(onClick = actions.openSync) { Text(stringResource(R.string.profile_open_sync)) }
     }
     if (state.devices.isNotEmpty()) {

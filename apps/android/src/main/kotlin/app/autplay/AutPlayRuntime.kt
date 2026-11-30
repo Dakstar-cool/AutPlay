@@ -7,6 +7,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.work.WorkManager
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.application.sync.ListeningSyncRecovery
 import app.autplay.application.guestroom.GuestRoomRuntime
 import app.autplay.application.guestroom.GuestWaveProjectionStore
 import app.autplay.application.sync.OkHttpSyncTransport
@@ -199,8 +200,18 @@ object AutPlayRuntime {
     }
 
     /** Creates the bounded server-surface adapter for the active profile only. */
-    suspend fun serverFeatures(context: Context, binding: ClientEventBinding): ServerFeatureRepository {
+    suspend fun serverFeatures(context: Context, binding: ClientEventBinding): ServerFeatureRepository =
+        serverFeatures(context, binding, applicationNonSecretSettingsStore(context.applicationContext).settings.first())
+
+    suspend fun reconcileListeningSync(context: Context, binding: ClientEventBinding) {
         val settings = applicationNonSecretSettingsStore(context.applicationContext).settings.first()
+        val server = serverFeatures(context, binding, settings)
+        ListeningSyncRecovery(database(context), server::historyPage, checkBinding = {
+            checkActiveRequestBinding(context, binding, settings, "SYNC_PROFILE_NOT_ACTIVE")
+        }).reconcile(binding)
+    }
+
+    private fun serverFeatures(context: Context, binding: ClientEventBinding, settings: NonSecretSettings): ServerFeatureRepository {
         check(settings.activeServerProfileId == binding.serverProfileId && settings.activeUserId == binding.userId &&
             settings.deviceId == binding.deviceId && settings.serverBaseUrl != null
         ) {

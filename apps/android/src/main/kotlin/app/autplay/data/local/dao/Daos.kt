@@ -1035,6 +1035,26 @@ interface JournalDao {
     """)
     suspend fun requeueInterruptedSync(lineageId: String): Int
 
+    @Query("""
+        SELECT * FROM offline_journal_event
+        WHERE journal_lineage_id = :lineageId AND server_profile_id = :profileId
+          AND state = 'DEAD_LETTER' AND last_error_code = 'EVENT_HASH_MISMATCH'
+          AND event_type = 'LISTENING_EVENT_RECORDED' AND schema_version = 1
+          AND aggregate_type = 'LISTENING_EVENT' AND aggregate_local_id = event_id
+    """)
+    suspend fun rejectedListeningEvents(lineageId: String, profileId: String): List<OfflineJournalEventEntity>
+
+    @Query("""
+        UPDATE offline_journal_event
+        SET state = 'ACKED', acked_at_ms = :ackedAtMs, next_attempt_at_ms = NULL, last_error_code = NULL,
+            lease_token = NULL, lease_expires_at_ms = NULL
+        WHERE journal_lineage_id = :lineageId AND server_profile_id = :profileId AND event_id IN (:eventIds)
+          AND state = 'DEAD_LETTER' AND last_error_code = 'EVENT_HASH_MISMATCH'
+          AND event_type = 'LISTENING_EVENT_RECORDED' AND schema_version = 1
+          AND aggregate_type = 'LISTENING_EVENT' AND aggregate_local_id = event_id
+    """)
+    suspend fun acknowledgeSavedListeningEvents(lineageId: String, profileId: String, eventIds: List<String>, ackedAtMs: Long): Int
+
     @Query("UPDATE offline_journal_event SET state = 'SENDING', lease_token = :leaseToken, lease_expires_at_ms = :leaseExpiresAtMs, attempt_count = attempt_count + 1 WHERE journal_lineage_id = :lineageId AND event_id = :eventId AND state = 'PENDING'")
     suspend fun lease(lineageId: String, eventId: String, leaseToken: String, leaseExpiresAtMs: Long): Int
 

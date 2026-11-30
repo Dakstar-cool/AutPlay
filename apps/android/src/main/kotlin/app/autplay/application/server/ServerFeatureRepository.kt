@@ -81,7 +81,10 @@ data class RemoteHistoryEntry(
     val recordingId: String?,
     val playedMs: Long,
     val eventOrigin: String,
+    val startedAt: Instant,
 )
+
+data class RemoteHistoryPage(val items: List<RemoteHistoryEntry>, val nextCursor: String?)
 
 data class RemoteLibrarySnapshot(
     val entries: List<RemoteLibraryEntry>,
@@ -574,16 +577,27 @@ class ServerFeatureRepository(
                 rowVersion = value.requiredLong("row_version"),
             )
         }
-        val history = page("/library/history", limit).map { value ->
+        return RemoteLibrarySnapshot(entries, playlists, historyPage(limit).items)
+    }
+
+    suspend fun historyPage(limit: Int, cursor: String? = null): RemoteHistoryPage {
+        require(limit in 1..100)
+        val url = "$apiBaseUrl/library/history".toHttpUrl().newBuilder()
+            .addQueryParameter("limit", limit.toString())
+            .apply { if (cursor != null) addQueryParameter("cursor", cursor) }
+            .build()
+        val response = authorized(Request.Builder().url(url).get().build()).jsonObject
+        val history = response.requiredArray("items", limit).map { value ->
             RemoteHistoryEntry(
                 listeningEventId = value.requiredString("listening_event_id", UUID_TEXT_LENGTH),
                 userTrackRefId = value.requiredString("user_track_ref_id", UUID_TEXT_LENGTH),
                 recordingId = value.optionalString("recording_id", UUID_TEXT_LENGTH),
                 playedMs = value.requiredLong("played_ms"),
                 eventOrigin = value.requiredString("event_origin", MAX_SHORT_TEXT),
+                startedAt = Instant.parse(value.requiredString("started_at", MAX_TIMESTAMP_TEXT)),
             )
         }
-        return RemoteLibrarySnapshot(entries, playlists, history)
+        return RemoteHistoryPage(history, response.optionalString("next_cursor", 200))
     }
 
     suspend fun searchLibrary(query: String, limit: Int = 50, kind: LibrarySearchKind = LibrarySearchKind.All, includeCatalog: Boolean = false): List<RemoteLibraryEntry> =
