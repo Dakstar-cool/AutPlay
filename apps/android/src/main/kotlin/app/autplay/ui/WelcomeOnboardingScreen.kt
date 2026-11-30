@@ -1,6 +1,10 @@
 package app.autplay.ui
 
+import android.app.Activity
+import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,16 +31,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import app.autplay.EnrollmentQrScannerActivity
 import app.autplay.R
 import app.autplay.application.portableaccount.PortableAccountCrypto
+import app.autplay.application.profilepairing.OriginNormalizer
 import app.autplay.application.social.normalizeSocialPublicId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -50,9 +56,16 @@ public fun WelcomeOnboardingScreen(
     createAccount: (suspend (String, CharArray) -> Boolean)? = null,
     existingAccount: (suspend (String, String, CharArray) -> Boolean)? = null,
     onExitSignIn: () -> Unit = {},
+    startWithSignIn: Boolean = false,
+    initialServer: String? = null,
+    onOfflineSignIn: (() -> Unit)? = null,
+    serverSignInError: () -> String? = { null },
+    allowUnsafeServerQr: Boolean = false,
+    signInFooter: @Composable () -> Unit = {},
 ) {
-    var signingIn by rememberSaveable { mutableStateOf(false) }
-    var server by rememberSaveable { mutableStateOf("") }
+    var signingIn by rememberSaveable(startWithSignIn) { mutableStateOf(startWithSignIn) }
+    var server by rememberSaveable { mutableStateOf(initialServer.orEmpty()) }
+    var invalidServerQr by rememberSaveable { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var saveFailed by rememberSaveable { mutableStateOf(false) }
     var publicIdInput by rememberSaveable { mutableStateOf(initialPublicId.orEmpty()) }
@@ -64,6 +77,19 @@ public fun WelcomeOnboardingScreen(
     val passwordsMatch = createAccount == null || password == passwordConfirmation
     val ready = publicId != null && if (signingIn) server.isNotBlank() && password.isNotEmpty() else passwordValid && passwordsMatch
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val qrScanner = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val payload = result.data?.getStringExtra(EnrollmentQrScannerActivity.EXTRA_PAYLOAD)
+            val origin = signInServerOriginFromQr(payload, allowUnsafeServerQr)
+            invalidServerQr = origin == null
+            if (origin != null) {
+                onExitSignIn()
+                saveFailed = false
+                server = origin
+            }
+        }
+    }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     SecureAccountWindow(createAccount != null || signingIn)
@@ -76,7 +102,7 @@ public fun WelcomeOnboardingScreen(
         passwordConfirmation = ""
         saveFailed = false
     }
-    BackHandler(enabled = signingIn && !saving) { changeMode(false) }
+    BackHandler(enabled = signingIn && !startWithSignIn && !saving) { changeMode(false) }
     fun submit() {
         val selectedId = publicId ?: return
         if (saving || !ready) return
@@ -117,16 +143,28 @@ public fun WelcomeOnboardingScreen(
     ) {
         Text(stringResource(if (signingIn) R.string.onboarding_sign_in_title else R.string.onboarding_welcome_title),
             style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        if (existingAccount != null) {
+        if (existingAccount != null && !startWithSignIn) {
             OutlinedButton(onClick = { changeMode(!signingIn) }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(if (signingIn) R.string.portable_account_create else R.string.portable_account_existing))
             }
         }
         if (signingIn) {
-            OutlinedTextField(value = server, onValueChange = { server = it.take(2048); saveFailed = false },
+            Text(stringResource(R.string.account_sign_in_hint), style = MaterialTheme.typography.bodyMedium)
+            OutlinedButton(
+                onClick = {
+                    keyboard?.hide()
+                    qrScanner.launch(Intent(context, EnrollmentQrScannerActivity::class.java))
+                },
+                enabled = !saving, modifier = Modifier.fillMaxWidth(),
+            ) { Text(stringResource(R.string.profile_scan_server_qr)) }
+            OutlinedTextField(
+                value = server,
+                onValueChange = { server = it.take(2048); invalidServerQr = false; saveFailed = false },
                 label = { Text(stringResource(R.string.profile_server_origin)) }, enabled = !saving,
                 singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
-                modifier = Modifier.fillMaxWidth())
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (invalidServerQr) Text(stringResource(R.string.account_qr_invalid), color = MaterialTheme.colorScheme.error)
         } else Text(stringResource(R.string.onboarding_welcome_body), style = MaterialTheme.typography.bodyLarge)
         OutlinedTextField(
             value = publicIdInput,
@@ -140,31 +178,29 @@ public fun WelcomeOnboardingScreen(
             modifier = Modifier.fillMaxWidth(),
         )
         if (createAccount != null || signingIn) {
-            OutlinedTextField(
+            AccountPasswordField(
                 value = password,
                 onValueChange = { password = it.take(256); saveFailed = false },
-                label = { Text(stringResource(R.string.portable_account_password)) },
+                label = R.string.portable_account_password,
                 supportingText = { if (!signingIn) Text(stringResource(if (password.isNotEmpty() && !passwordValid)
                     R.string.onboarding_password_invalid else R.string.portable_account_password_rules)) },
                 isError = !signingIn && password.isNotEmpty() && !passwordValid,
-                enabled = !saving, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
+                enabled = !saving,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
                     imeAction = if (signingIn) ImeAction.Done else ImeAction.Next),
                 keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }, onDone = { submit() }),
                 modifier = Modifier.fillMaxWidth(),
             )
-            if (!signingIn) OutlinedTextField(
+            if (!signingIn) AccountPasswordField(
                 value = passwordConfirmation,
                 onValueChange = { passwordConfirmation = it.take(256); saveFailed = false },
-                label = { Text(stringResource(R.string.portable_account_password_repeat)) },
+                label = R.string.portable_account_password_repeat,
                 supportingText = {
                     if (passwordConfirmation.isNotEmpty() && !passwordsMatch)
                         Text(stringResource(R.string.onboarding_password_mismatch))
                 },
                 isError = passwordConfirmation.isNotEmpty() && !passwordsMatch,
-                enabled = !saving, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
+                enabled = !saving,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { keyboard?.hide(); focus.clearFocus() }),
                 modifier = Modifier.fillMaxWidth(),
@@ -180,10 +216,30 @@ public fun WelcomeOnboardingScreen(
             Text(stringResource(R.string.onboarding_saving), style = MaterialTheme.typography.bodyMedium)
         }
         if (saveFailed) {
-            Text(stringResource(if (signingIn) R.string.portable_account_operation_failed else R.string.onboarding_save_failed), color = MaterialTheme.colorScheme.error)
+            val message = when {
+                !signingIn -> R.string.onboarding_save_failed
+                serverSignInError() == "ACCOUNT_IDENTITY_CONFLICT" -> R.string.account_sign_in_mismatch
+                serverSignInError() == "ACCOUNT_AUTHENTICATION_FAILED" -> R.string.account_sign_in_check_credentials
+                else -> R.string.portable_account_operation_failed
+            }
+            Text(stringResource(message), color = MaterialTheme.colorScheme.error)
         }
         Button(onClick = ::submit, enabled = !saving && ready, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(if (signingIn) R.string.portable_account_sign_in else R.string.onboarding_continue_local))
         }
+        if (signingIn) {
+            if (onOfflineSignIn != null) {
+                OutlinedButton(
+                    onClick = { onExitSignIn(); onOfflineSignIn() },
+                    enabled = !saving, modifier = Modifier.fillMaxWidth(),
+                ) { Text(stringResource(R.string.account_sign_in_offline)) }
+            }
+            if (!saving) signInFooter()
+        }
     }
 }
+
+internal fun signInServerOriginFromQr(payload: String?, allowUnsafeHttp: Boolean = false): String? =
+    payload?.trim()?.takeIf { it.length in 2..2048 }?.let {
+        runCatching { OriginNormalizer.normalize(it, allowUnsafeHttp) }.getOrNull()
+    }

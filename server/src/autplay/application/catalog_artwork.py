@@ -19,12 +19,31 @@ from autplay.domain.original_artwork import ORIGINAL_BASES, original_artwork_sou
 from autplay.domain.track_names import track_names
 
 
+def legacy_cover_status(sha: str | None, document: dict[str, Any]) -> str:
+    if not sha:
+        return "missing"
+    source = document.get("artwork_source") or {}
+    provenance = document.get("provenance") or {}
+    if (
+        source.get("locked")
+        or source.get("source") == "USER"
+        or document.get("selection")
+        or any((provenance.get(key) or {}).get("locked") for key in ("album", "mb_release_id"))
+    ):
+        return "protected"
+    if source.get("source") in {None, "EMBEDDED", "FILENAME", "SOURCE_LABEL"}:
+        return "eligible"
+    return "other_source"
+
+
 def attach_images(
     session: Session,
     row: TrackMetadataRow,
     match: ArtMatch,
     cover: bytes | None,
     portrait: bytes | None,
+    *,
+    replace_legacy: bool = False,
 ) -> bool:
     document = dict(row.document)
     fields = document.get("fields") or {}
@@ -61,8 +80,16 @@ def attach_images(
         or (fields.get("mb_release_id") and not (verified_group or verified_release or original))
     )
     previous = document.get("artwork_source") or {}
-    replaceable = row.artwork_sha256 is None or (not original and original_artwork_source(previous))
+    legacy = (
+        replace_legacy
+        and not original
+        and legacy_cover_status(row.artwork_sha256, document) == "eligible"
+    )
+    replaceable = row.artwork_sha256 is None or (
+        not original and (original_artwork_source(previous) or legacy)
+    )
     if cover and replaceable and not selected and not previous.get("locked"):
+        prior_sha = row.artwork_sha256
         row.artwork_sha256 = store_image(session, cover)
         entity = f"{match.entity}:{match.album_id}" if match.album_id else f"track:{match.track_id}"
         document["artwork_source"] = {
@@ -73,6 +100,8 @@ def attach_images(
             "observed_at": datetime.now(UTC).isoformat(),
             "locked": False,
         }
+        if legacy:
+            document["artwork_source"]["replaces_legacy_cover"] = prior_sha
         if original:
             document["artwork_source"].update(
                 original_track_id=str(match.track_id), original_artist=match.artist
@@ -202,6 +231,8 @@ def inherit_catalog_images(
                 ):
                     if isinstance(source.get(key), str):
                         inherited[key] = source[key]
+            if re.fullmatch(r"[a-f0-9]{64}", str(source.get("replaces_legacy_cover", ""))):
+                inherited["replaces_legacy_cover"] = source["replaces_legacy_cover"]
             tagged_album = album_label(fields.get("album"))
             original = original_artwork_source(source)
             if (

@@ -152,7 +152,9 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
                 names.map { name -> Triple(name, row, names.size == 1) }
             }.groupBy { nameKey(it.first) }
             val tags = tracks.flatMap { row ->
-                val names = trackNames(row.nameInput, row.artist, row.title, row.hasTitle, row.hasArtist, row.cleanSourceTitle, row.cleanSourceArtist)
+                val names = trackNames(row.nameInput, row.artist, row.title, row.hasTitle, row.hasArtist,
+                    row.cleanSourceTitle, row.cleanSourceArtist,
+                    projectedSourceTitle = row.projectedSourceTitle, displayOnly = true)
                 val track = row.copy(title = names.title, artist = names.artist)
                 displayArtists(track.artist.orEmpty()).map { it to track }
             }

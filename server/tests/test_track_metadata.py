@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 from uuid import UUID
 
 import pytest
+
 from autplay.domain.track_metadata import (
     FieldEvidence,
     MetadataCandidate,
@@ -400,6 +401,16 @@ def test_source_metadata_canonical_roundtrip_preserves_genres_dates_and_native_i
     assert parse_album_group(album_group_document(group)) == group
     assert native_album_group_for(replace(source, external_ids={}), group.evidence) is None
     assert native_album_group_for(replace(source, provider="yt_dlp"), group.evidence) is None
+
+
+@pytest.mark.parametrize("album", ["[muzmo.ru]", "(www.lightaudio.ru)", "HITMOS", "[mp3on.net]"])
+def test_native_album_identity_cannot_promote_a_source_watermark(album: str) -> None:
+    raw = native_document()
+    raw["fields"] = {"title": "Song", "artist": "Artist", "album": album}
+    source = parse_source_metadata(raw)
+    proof = FieldEvidence("SOURCE_NATIVE", "bandcamp:123", "2026-10-06")
+    assert native_album_group_for(source, proof) is None
+    assert source.fields["album"] == album
 
 
 def test_explicit_native_album_identity_groups_with_unknown_album_artist() -> None:

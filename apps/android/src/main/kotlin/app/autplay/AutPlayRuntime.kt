@@ -19,6 +19,7 @@ import app.autplay.playback.Media3WavePrefetchExecutor
 import app.autplay.application.recommendation.DecodedOfflinePack
 import app.autplay.application.recommendation.OfflineRecommendationRepository
 import app.autplay.application.recommendation.OkHttpRecommendationPackTransport
+import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.social.OkHttpSocialPort
 import app.autplay.application.social.SocialRuntime
@@ -37,12 +38,18 @@ import app.autplay.work.WorkManagerDeferredWorkScheduler
 /** Process-scoped graph shared by the Activity and Media3 services. */
 object AutPlayRuntime {
     @Volatile private var databaseInstance: AutPlayDatabase? = null
+    private var artistPageCacheInstance: ArtistPageCache? = null
     @Volatile private var guestRoomRuntimeInstance: GuestRoomRuntime? = null
     private var waveCoordinatorIdentity: Pair<ClientEventBinding, String>? = null
     private var waveCoordinatorInstance: WaveCoordinator? = null
 
     fun database(context: Context): AutPlayDatabase = databaseInstance ?: synchronized(this) {
         databaseInstance ?: AutPlayDatabase.open(context.applicationContext).also { databaseInstance = it }
+    }
+
+    internal fun artistPages(context: Context): ArtistPageCache = synchronized(this) {
+        artistPageCacheInstance ?: ArtistPageCache(CoreProductRepository(database(context)).artistChanges())
+            .also { artistPageCacheInstance = it }
     }
 
     /** Metadata sync runs on every connected network, independently of offline downloads. */
@@ -58,6 +65,8 @@ object AutPlayRuntime {
     fun closeDatabaseForTests() = synchronized(this) {
         closeWaveCoordinator()
         guestRoomRuntimeInstance = null
+        artistPageCacheInstance?.close()
+        artistPageCacheInstance = null
         databaseInstance?.close()
         databaseInstance = null
     }

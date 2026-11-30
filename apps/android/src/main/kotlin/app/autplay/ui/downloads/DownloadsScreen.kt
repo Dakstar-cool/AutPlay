@@ -87,6 +87,9 @@ internal fun DownloadsScreen(
                     Text(download.target.title ?: stringResource(R.string.catalog_download_artist),
                         style = MaterialTheme.typography.titleMedium)
                     val progress = download.progress
+                    if (download.running && (progress?.retryAfterSeconds ?: 0) > 0) {
+                        Text(stringResource(R.string.download_catalog_waiting))
+                    }
                     val label = when (progress?.phase) {
                         "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
                         "inspect", "preview" -> stringResource(R.string.download_catalog_checked, progress.processed, progress.total)

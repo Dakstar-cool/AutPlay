@@ -6,10 +6,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import app.autplay.application.artist.ArtistAppearance
 import app.autplay.application.artist.ArtistCatalogPort
@@ -19,18 +17,17 @@ import app.autplay.application.artist.ArtistId
 import app.autplay.application.artist.ArtistKey
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
-import app.autplay.application.artist.ArtistLocalTarget
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CoreTrackDetail
+import app.autplay.application.sync.ClientEventBinding
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
 import app.autplay.domain.ServerProfileId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 
 internal data class OfflineDetailRequestKey(
     val generation: Long,
@@ -51,26 +48,12 @@ internal class OfflineDetailRequestGuard(initialGeneration: Long = 0L) {
 
 private val artistDetailKinds = setOf(DetailKind.Artist, DetailKind.ArtistTracks, DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums)
 
-internal data class CachedArtistPage(
-    val artist: ArtistDetail,
-    val appearances: List<ArtistAppearance> = emptyList(),
-    val albums: List<CoreReleaseSummary> = emptyList(),
-    val completedRevision: Long? = null,
-)
-
-internal class ArtistPageCache {
-    val pages = object : LinkedHashMap<ArtistKey, CachedArtistPage>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ArtistKey, CachedArtistPage>?): Boolean = size > 8
-    }
-    var revision by mutableLongStateOf(0L)
-        private set
-
-    fun invalidate() { revision++ }
-}
-
 /** Keeps detail loading data-flow out of the root Compose declaration. */
 @Stable
-internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache = ArtistPageCache()) {
+internal class OfflineCoreDetailState(
+    private val artistCache: ArtistPageCache = ArtistPageCache(),
+    private val owner: ClientEventBinding? = null,
+) {
     var track: CoreTrackDetail? by mutableStateOf(null)
     var release: CoreReleaseDetail? by mutableStateOf(null)
     var playlist: CorePlaylistDetail? by mutableStateOf(null)
@@ -100,7 +83,7 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
     fun restoreArtist(profileId: String?, contextKey: String, target: DetailTarget?) {
         if (target == null || target.kind !in artistDetailKinds) return
         val key = runCatching { ArtistKey(app.autplay.application.artist.artistScope(profileId), ArtistId(target.stableId)) }.getOrNull()
-        key?.let { artistCache.pages[it] }?.let { showArtist(it, contextKey, target) }
+        key?.let { artistCache.page(owner, it) }?.let { showArtist(it, contextKey, target) }
     }
 
     private fun reset(target: DetailTarget?) {
@@ -159,39 +142,11 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
                 }
                 DetailKind.Artist, DetailKind.ArtistTracks, DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums -> {
                     val key = ArtistKey(app.autplay.application.artist.artistScope(profileId), ArtistId(target.stableId))
-                    val revision = artistCache.revision
-                    val previous = artistCache.pages[key]
-                    if (previous != null) showArtist(previous, contextKey, target)
-                    if (previous?.completedRevision == revision) return
-
-                    var detail: ArtistDetail? = null
-                    val appearances = artistCatalogPort.loadArtistPage(key, MAX_ARTIST_CREDITS, MAX_ARTIST_CREDIT_MEMBERS) {
-                        detail = it
-                        if (previous?.completedRevision == null && requestGuard.accepts(request)) {
-                            val header = CachedArtistPage(it, previous?.appearances.orEmpty())
-                            artistCache.pages[key] = header
-                            showArtist(header, contextKey, target)
-                        }
+                    val page = artistCache.load(repository, artistCatalogPort, owner, key, profileId) {
+                        if (requestGuard.accepts(request)) showArtist(it, contextKey, target)
                     }
                     if (!requestGuard.accepts(request)) return
-                    if (appearances == null) {
-                        artistCache.pages.remove(key)
-                        reset(target)
-                    } else {
-                        val partial = CachedArtistPage(requireNotNull(detail), appearances)
-                        if (previous?.completedRevision == null) {
-                            artistCache.pages[key] = partial
-                            showArtist(partial, contextKey, target)
-                        }
-                        val albums = withContext(Dispatchers.Default) {
-                            val tracks = appearances.mapNotNull { (it.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }.toSet()
-                            repository.artistReleases(profileId ?: "legacy-unscoped", tracks)
-                        }
-                        if (!requestGuard.accepts(request)) return
-                        val page = partial.copy(albums = albums, completedRevision = revision)
-                        artistCache.pages[key] = page
-                        showArtist(page, contextKey, target)
-                    }
+                    if (page == null) reset(target)
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -239,7 +194,7 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
             app.autplay.domain.ServerId(subjectId),
             MAX_SUBJECT_CREDITS,
         ).mapNotNull { link ->
-            artistCatalogPort.credit(activeProfile, link.creditId, MAX_ARTIST_CREDIT_MEMBERS)
+            artistCatalogPort.credit(activeProfile, link.creditId, MAX_SUBJECT_CREDIT_MEMBERS)
         }
     }
 
@@ -247,8 +202,7 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
         const val SUBJECT_RECORDING = "RECORDING"
         const val SUBJECT_RELEASE = "RELEASE"
         const val MAX_SUBJECT_CREDITS = 8
-        const val MAX_ARTIST_CREDITS = 100
-        const val MAX_ARTIST_CREDIT_MEMBERS = 50
+        const val MAX_SUBJECT_CREDIT_MEMBERS = 50
     }
 }
 
@@ -256,22 +210,21 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
 internal fun rememberOfflineCoreDetailState(
     repository: CoreProductRepository,
     artistCatalogPort: ArtistCatalogPort,
+    cache: ArtistPageCache,
     target: DetailTarget?,
     profileId: String?,
     contextKey: String,
-    ownerKey: String,
+    owner: ClientEventBinding?,
     weeklyRelease: RecentRelevantReleaseRow? = null,
     reportError: (String) -> Unit,
 ): OfflineCoreDetailState {
-    val cache = remember(ownerKey, profileId, repository, artistCatalogPort) { ArtistPageCache() }
-    LaunchedEffect(cache) { repository.artistChanges().collect { cache.invalidate() } }
     val route = if (target != null && target.kind in artistDetailKinds) DetailTarget(DetailKind.Artist, target.stableId) else target
-    val state = remember(cache, contextKey, route) {
-        OfflineCoreDetailState(cache).also { it.restoreArtist(profileId, contextKey, route) }
+    val state = remember(cache, owner, contextKey, route) {
+        OfflineCoreDetailState(cache, owner).also { it.restoreArtist(profileId, contextKey, route) }
     }
     LaunchedEffect(state, weeklyRelease) {
         if (route?.kind == DetailKind.Artist) {
-            snapshotFlow { cache.revision }.conflate().collect {
+            cache.revision.collect {
                 state.load(repository, artistCatalogPort, route, profileId, contextKey, reportError = reportError)
             }
         } else if (target?.kind == DetailKind.Track) {

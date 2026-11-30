@@ -119,12 +119,35 @@ def test_discography_uses_the_next_matching_audio_if_the_first_source_disappears
         "search": str(search),
         "alternate_candidates": ["second"],
     }
-    state = {"recordings": {str(recording): item}, "poll": 0}
+    state = {"scope": {"kind": "artist"}, "recordings": {str(recording): item}, "poll": 0}
     service._download(actor, operation, state)
     assert item["state"] == "available" and "acquisition" not in item
     service._download(actor, operation, state)
-    sources.select.assert_called_once_with(actor, search, "second", recording_mbid=recording)
+    sources.select.assert_called_once_with(
+        actor, search, "second", recording_mbid=recording, bulk=True
+    )
     assert item["state"] == "vault"
+
+
+def test_discography_checks_each_recording_only_once_in_vault() -> None:
+    discovery = Mock()
+    service = CatalogDownloads(Mock(), discovery, Mock(), Mock())
+    actor = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    operation = uuid4()
+    recordings = {str(uuid4()): {"state": "pending", "title": ""} for _ in range(120)}
+    ready = next(iter(recordings))
+    discovery.page_cache.available_recordings.side_effect = lambda _, keys: (
+        {ready: str(uuid4())} if ready in keys else {}
+    )
+    state = {"scope": {"kind": "artist"}, "recordings": recordings}
+    for _ in range(4):
+        service._inspect(actor, operation, state)
+    batches = [call.args[1] for call in discovery.page_cache.available_recordings.call_args_list]
+    assert [len(batch) for batch in batches] == [50, 50, 20]
+    assert [key for batch in batches for key in batch] == sorted(recordings)
+    assert recordings[ready]["state"] == "vault"
+    assert sum(item["state"] == "missing" for item in recordings.values()) == 1
+    service.sources.search.assert_not_called()
 
 
 def test_discography_prefers_the_official_standard_recording_and_keeps_distinct_editions() -> None:

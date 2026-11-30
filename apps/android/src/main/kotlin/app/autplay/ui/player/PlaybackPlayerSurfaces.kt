@@ -90,8 +90,9 @@ import app.autplay.playback.presentation.PlaybackSourcePresentation
 import app.autplay.playback.presentation.RepeatModePresentation
 import app.autplay.ui.AutPlayArtwork
 import app.autplay.ui.AutPlayArtworkPlaceholder
+import app.autplay.ui.trackPreferenceTint
 import app.autplay.ui.rememberArtworkPainter
-import app.autplay.ui.rememberTrackArtworkBitmap
+import app.autplay.ui.rememberTrackOrArtistArtworkBitmap
 import app.autplay.ui.rememberSystemAnimationsEnabled
 import app.autplay.ui.HomeSwipeTargets
 import app.autplay.ui.AutPlayIcon
@@ -129,6 +130,7 @@ public fun PlaybackMiniPlayer(
     onPrevious: (() -> Unit)? = null,
     onNext: (() -> Unit)? = null,
     onChooseArtists: (() -> Unit)? = null,
+    artworkArtist: app.autplay.application.artist.ArtistSummary? = null,
 ) {
     DisposableEffect(Unit) {
         onObservingChanged(true)
@@ -163,13 +165,14 @@ public fun PlaybackMiniPlayer(
                     modifier = Modifier.weight(1f).padding(end = 4.dp).testTag("mini-player-track"),
                 ) { displayed ->
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AutPlayArtwork(displayed.title, size = 40.dp, trackId = state.localTrackRefId)
+                        val cover = rememberTrackOrArtistArtworkBitmap(state.localTrackRefId, state.artist, artworkArtist)
+                        AutPlayArtwork(displayed.title, size = 40.dp, painter = rememberArtworkPainter(cover))
                         Column(Modifier.weight(1f)) {
-                            Text(
+                            MarqueeTrackTitle(
                                 displayed.title,
+                                animations = animations,
                                 style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                color = miniColors.onSecondaryContainer,
                             )
                             Text(
                                 displayed.artist,
@@ -186,20 +189,14 @@ public fun PlaybackMiniPlayer(
                         }
                     }
                 }
-                IconButton(
-                    onClick = onLike,
-                    enabled = likeEnabled,
-                    modifier = Modifier
-                        .size(AutPlayTokens.dimensions.minimumTouchTarget)
-                        .testTag("mini-player-like")
-                        .semantics { selected = liked },
-                ) {
-                    AutPlayPlatformIcon(
-                        if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
-                        stringResource(if (liked) R.string.action_liked else R.string.action_like),
-                        tint = if (liked) miniColors.primary else miniColors.onSecondaryContainer,
-                    )
-                }
+                PreferenceIconButton(
+                    if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
+                    if (liked) R.string.action_liked else R.string.action_like,
+                    liked, likeEnabled, onLike,
+                    modifier = Modifier.testTag("mini-player-like"),
+                    background = miniColors.secondaryContainer,
+                    unselectedTint = miniColors.onSecondaryContainer,
+                )
                 AutPlayIconButton(
                     icon = if (state.isPlaying) AutPlayIcon.Pause else AutPlayIcon.Play,
                     labelRes = if (state.isPlaying) R.string.action_pause else R.string.action_play,
@@ -251,6 +248,7 @@ public fun NowPlayingScreen(
     transferId: String? = null,
     onToggleRoomPlayback: (() -> Unit)? = null,
     onOpenWaveRoom: (() -> Unit)? = null,
+    onShareTrack: (() -> Unit)? = null,
 ) {
     DisposableEffect(Unit) {
         onObservingChanged(true)
@@ -291,7 +289,7 @@ public fun NowPlayingScreen(
         }
         return
     }
-    val artwork = rememberTrackArtworkBitmap(state.localTrackRefId)
+    val artwork = rememberTrackOrArtistArtworkBitmap(state.localTrackRefId, state.artist, artists.firstOrNull())
     val artworkPainter = rememberArtworkPainter(artwork)
     val backdrop = rememberPlayerArtworkBackdrop(artwork)
     val collapseMotion = rememberPlayerCollapseMotion()
@@ -394,6 +392,11 @@ public fun NowPlayingScreen(
                             Icon(painterResource(R.drawable.ic_autplay_add), stringResource(R.string.playlist_add_selected))
                         }
                     }
+                    if (onShareTrack != null) {
+                        IconButton(onClick = onShareTrack, modifier = Modifier.testTag("player-share-track")) {
+                            Icon(painterResource(R.drawable.ic_autplay_share), stringResource(R.string.track_share))
+                        }
+                    }
                 }
                 val wash = remember(backdrop) { Brush.verticalGradient(listOf(backdrop.header, backdrop.surface)) }
                 Column(
@@ -435,6 +438,7 @@ public fun NowPlayingScreen(
                                 artists = artists,
                                 testTagPrefix = "player",
                                 onOpenArtists = openArtists.takeIf { artists.isNotEmpty() },
+                                trackId = state.localTrackRefId,
                             )
                             PlaybackTimeline(state, onSeekBegin, onSeekUpdate) { onSeekCommit() }
                             if (onOpenWaveRoom != null && (state.context as? ActiveQueueContext.Loaded)?.queueType == "WAVE") {
@@ -464,7 +468,7 @@ public fun NowPlayingScreen(
         )
     }
     if (localArtistPicker && onChooseArtists == null && artists.size > 1) {
-        PlayerArtistPicker(artists, { localArtistPicker = false }) {
+        PlayerArtistPicker(artists, { localArtistPicker = false }, state.localTrackRefId) {
             localArtistPicker = false
             onOpenArtist(it)
         }
@@ -546,7 +550,8 @@ private fun PlayerTransportControls(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val disliked = preference == PlaybackPreferenceUiState.Disliked
-        PreferenceIconButton(AutPlayIcon.HeartOff, R.string.action_dislike, disliked, feedbackEnabled,
+        PreferenceIconButton(if (disliked) AutPlayIcon.HeartOffFilled else AutPlayIcon.HeartOff,
+            R.string.action_dislike, disliked, feedbackEnabled,
             if (disliked) onClearPreference else onDislike)
         AutPlayIconButton(AutPlayIcon.Previous, R.string.action_previous, onPrevious,
             enabled = (swipeTargets.previous != null || state.previousMediaId != null) && state.controls is PlaybackControlGate.Allowed)
@@ -671,30 +676,18 @@ private fun PreferenceIconButton(
     selected: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    background: Color = MaterialTheme.colorScheme.background,
+    unselectedTint: Color = MaterialTheme.colorScheme.onSurface,
 ) {
-    val label = stringResource(labelRes)
-    Surface(
-        shape = CircleShape,
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-        contentColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-    ) {
-        IconButton(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = Modifier.size(48.dp).semantics {
-                contentDescription = label
-                this.selected = selected
-                if (selected) stateDescription = label
-            },
-        ) {
-            AutPlayPlatformIcon(
-                icon = icon,
-                contentDescription = null,
-                modifier = Modifier.size(24.dp),
-                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            )
-        }
-    }
+    AutPlayIconButton(
+        icon = icon,
+        labelRes = labelRes,
+        onClick = onClick,
+        modifier = modifier.semantics { this.selected = selected },
+        enabled = enabled,
+        tint = if (selected) trackPreferenceTint(background) else unselectedTint,
+    )
 }
 
 @Composable
@@ -842,6 +835,7 @@ private fun repeatLabel(mode: RepeatModePresentation): Int = when (mode) {
 internal fun PlayerArtistPicker(
     artists: List<app.autplay.application.artist.ArtistSummary>,
     onDismiss: () -> Unit,
+    trackId: String?,
     onSelect: (String) -> Unit,
 ) {
     ModalBottomSheet(
@@ -862,7 +856,7 @@ internal fun PlayerArtistPicker(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ArtistCreditAvatar(artist, Modifier.testTag("player-artist-avatar-$id").clearAndSetSemantics {})
+                    ArtistCreditAvatar(artist, Modifier.testTag("player-artist-avatar-$id").clearAndSetSemantics {}, trackId)
                     Column {
                         Text(artist.name)
                         artist.disambiguation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }

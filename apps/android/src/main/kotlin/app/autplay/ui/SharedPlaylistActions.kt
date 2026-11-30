@@ -6,19 +6,28 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import app.autplay.AutPlayRuntime
 import app.autplay.R
+import app.autplay.application.library.ExternalCollection
 import app.autplay.application.library.LibraryVerticalSliceRepository
-import app.autplay.application.library.SharedPlaylist
 import app.autplay.application.library.PlaylistImportFile
+import app.autplay.application.library.SharedPlaylist
 import app.autplay.application.library.playlistPublication
+import app.autplay.application.library.trackPublication
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.domain.LocalId
@@ -28,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 
 private fun NonSecretSettings.playlistBinding(): ClientEventBinding? {
     if (accountSignedOut) return null
@@ -37,17 +47,44 @@ private fun NonSecretSettings.playlistBinding(): ClientEventBinding? {
 
 @Composable
 internal fun SharePlaylistAction(playlistId: String) {
+    var confirm by rememberSaveable(playlistId) { mutableStateOf(false) }
+    OutlinedButton(onClick = { confirm = true }) { Text(stringResource(R.string.playlist_share)) }
+    if (confirm) SharePublicationDialog(
+        playlistId,
+        R.string.playlist_share,
+        R.string.playlist_share_permanent,
+        onDismiss = { confirm = false },
+    ) { database, profile -> playlistPublication(database, playlistId, profile) }
+}
+
+@Composable
+internal fun ShareTrackDialog(trackId: String, onDismiss: () -> Unit) {
+    val untitled = stringResource(R.string.track_share_untitled)
+    SharePublicationDialog(
+        trackId,
+        R.string.track_share,
+        R.string.track_share_permanent,
+        onDismiss,
+    ) { database, profile -> trackPublication(database, trackId, profile, untitled) }
+}
+
+@Composable
+private fun SharePublicationDialog(
+    targetId: String,
+    @StringRes title: Int,
+    @StringRes notice: Int,
+    onDismiss: () -> Unit,
+    publication: suspend (AutPlayDatabase, String) -> JsonObject,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var confirm by rememberSaveable(playlistId) { mutableStateOf(false) }
-    var busy by remember(playlistId) { mutableStateOf(false) }
-    var error by remember(playlistId) { mutableIntStateOf(0) }
-    OutlinedButton(onClick = { error = 0; confirm = true }) { Text(stringResource(R.string.playlist_share)) }
-    if (confirm) AutPlayDialog(
-        onDismissRequest = { if (!busy) confirm = false },
-        title = { Text(stringResource(R.string.playlist_share)) },
+    var busy by remember(targetId) { mutableStateOf(false) }
+    var error by remember(targetId) { mutableIntStateOf(0) }
+    AutPlayDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(stringResource(title)) },
         text = { Column {
-            Text(stringResource(R.string.playlist_share_permanent))
+            Text(stringResource(notice))
             if (error != 0) Text(stringResource(error))
         } },
         confirmButton = { TextButton(enabled = !busy, onClick = {
@@ -57,27 +94,28 @@ internal fun SharePlaylistAction(playlistId: String) {
                     val binding = applicationNonSecretSettingsStore(context).settings.first().playlistBinding()
                     if (binding == null) error = R.string.playlist_share_needs_server
                     else {
-                        val body = playlistPublication(AutPlayRuntime.database(context), playlistId, binding.serverProfileId.value)
+                        val body = publication(AutPlayRuntime.database(context), binding.serverProfileId.value)
                         val url = AutPlayRuntime.serverFeatures(context, binding).publishPlaylist(body)
                         val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url)
                         context.startActivity(Intent.createChooser(intent, null))
-                        confirm = false
+                        onDismiss()
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { error = R.string.playlist_share_error }
                 finally { busy = false }
             }
         }) { Text(stringResource(R.string.playlist_share_link)) } },
-        dismissButton = { TextButton(enabled = !busy, onClick = { confirm = false }) { Text(stringResource(android.R.string.cancel)) } },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(android.R.string.cancel)) } },
     )
 }
 
 @Composable
-internal fun ImportPlaylistAction() {
+internal fun LibraryImportAction() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by remember(context) { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
     val recipient = settings?.playlistBinding()
+    var choosingSource by rememberSaveable { mutableStateOf(false) }
     var opening by rememberSaveable(recipient) { mutableStateOf(false) }
     var link by rememberSaveable(recipient) { mutableStateOf("") }
     var uri by rememberSaveable(recipient) { mutableStateOf<String?>(null) }
@@ -92,21 +130,52 @@ internal fun ImportPlaylistAction() {
             uri = selected.toString()
         }
     }
-    OutlinedButton(enabled = recipient != null, onClick = { opening = true }) {
-        Text(stringResource(R.string.playlist_import_file))
+    OutlinedButton(onClick = { choosingSource = true }, modifier = Modifier.testTag("library-import")) {
+        Text(stringResource(R.string.library_import))
     }
     var externalLink by rememberSaveable(recipient) { mutableStateOf<String?>(null) }
     var favorites by rememberSaveable(recipient) { mutableStateOf(false) }
-    OutlinedButton(enabled = recipient != null, onClick = { favorites = false; externalLink = "" }) {
-        Text(stringResource(R.string.ext_import))
-    }
-    OutlinedButton(enabled = recipient != null, onClick = { favorites = true; externalLink = "" }) {
-        Text(stringResource(R.string.ext_favorites))
-    }
+    if (choosingSource) AutPlayDialog(
+        onDismissRequest = { choosingSource = false },
+        title = { Text(stringResource(R.string.library_import)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = recipient != null,
+                    onClick = {
+                        choosingSource = false
+                        opening = true
+                    },
+                ) { Text(stringResource(R.string.playlist_import_file)) }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = recipient != null,
+                    onClick = {
+                        choosingSource = false
+                        favorites = false
+                        externalLink = ""
+                    },
+                ) { Text(stringResource(R.string.ext_import)) }
+                OutlinedButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = recipient != null,
+                    onClick = {
+                        choosingSource = false
+                        favorites = true
+                        externalLink = ""
+                    },
+                ) { Text(stringResource(R.string.ext_favorites)) }
+                if (settings != null && recipient == null) Text(stringResource(R.string.playlist_import_needs_account))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { choosingSource = false }) { Text(stringResource(android.R.string.cancel)) }
+        },
+    )
     if (recipient != null) externalLink?.let { initial ->
         ExternalCollectionDialog(recipient, initial, favorites) { externalLink = null }
     }
-    if (settings != null && recipient == null) Text(stringResource(R.string.playlist_import_needs_account))
     if (opening) AutPlayDialog(
         onDismissRequest = { opening = false },
         title = { Text(stringResource(R.string.playlist_import_file)) },
@@ -117,7 +186,7 @@ internal fun ImportPlaylistAction() {
         } },
         confirmButton = { TextButton(enabled = link.trim().let { it.startsWith("https://") || it.startsWith("http://") }, onClick = {
             operation = LocalId.random().value
-            if (app.autplay.application.library.ExternalCollection.isProviderLink(link)) {
+            if (ExternalCollection.isProviderLink(link)) {
                 favorites = false
                 externalLink = link.trim()
             } else uri = link.trim()

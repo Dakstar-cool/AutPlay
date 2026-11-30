@@ -45,7 +45,8 @@ internal sealed interface PlaylistTrackTarget {
     data class Catalogue(val selection: MusicCatalogueContextRequest) : PlaylistTrackTarget
 }
 
-internal data class CatalogJob(val id: AccountUuid, val phase: String, val counts: Map<String, Int>, val issues: List<Pair<String, String>> = emptyList())
+internal data class CatalogJob(val id: AccountUuid, val phase: String, val counts: Map<String, Int>,
+    val issues: List<Pair<String, String>> = emptyList(), val retryAfterSeconds: Int = 0)
 
 internal class DesktopOnlineMusic(
     private val services: DesktopAccountServices,
@@ -315,7 +316,7 @@ internal class DesktopOnlineMusic(
         }
         return CatalogJob(id, phase, listOf("vault", "queued", "available", "missing", "failed").associateWith {
             counts[it]?.jsonPrimitive?.intOrNull?.also { n -> require(n >= 0) } ?: 0
-        }, issues)
+        }, issues, value["retry_after_seconds"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 86_400) ?: 0)
     }
 
     suspend fun stream(lease: AccountLease, hit: VaultHit, page: List<VaultHit>) {

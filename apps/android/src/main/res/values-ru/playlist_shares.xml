@@ -1,4 +1,8 @@
 <resources>
+    <string name="track_share">Поделиться треком</string>
+    <string name="track_share_permanent">Любой, у кого есть ссылка, сможет открыть трек и импортировать его как плейлист из одной записи. Доступность аудио зависит от библиотеки получателя.</string>
+    <string name="track_share_untitled">Трек без названия</string>
+    <string name="library_import">Импорт</string>
     <string name="playlist_share">Поделиться плейлистом</string>
     <string name="playlist_share_permanent">Любой, у кого есть ссылка, сможет открыть эту версию даже после изменения или удаления плейлиста.</string>
     <string name="playlist_share_link">Создать ссылку</string>

@@ -120,6 +120,7 @@ public enum class AutPlayIcon {
     Favorite,
     FavoriteFilled,
     HeartOff,
+    HeartOffFilled,
     ThumbUp,
     ThumbDown,
     Timer,

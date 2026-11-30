@@ -132,6 +132,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             failed -> stringResource(R.string.download_retry_inline)
             partial && total == 0 -> stringResource(R.string.music_internet_empty)
             partial -> stringResource(R.string.download_partial, ready, total)
+            busy && (progress?.retryAfterSeconds ?: 0) > 0 -> stringResource(R.string.download_catalog_waiting)
             busy && result == null && requested == null -> when (progress?.phase) {
                 "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
                 "inspect", "preview" -> stringResource(R.string.download_catalog_checked, progress.processed, progress.total)

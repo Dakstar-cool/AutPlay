@@ -736,6 +736,40 @@ class OfflineRecommendationRepositoryTest {
     }
 
     @Test
+    fun emptyServerWavePlaysSyncedUnlikedTracksAndHonorsAccountExclusions() = runBlocking {
+        val dao = database.libraryDao()
+        val template = requireNotNull(dao.trackRef(TRACK))
+        suspend fun addRef(recording: String = LocalId.random().value, profile: String = PROFILE): String {
+            val id = LocalId.random().value
+            dao.upsertTrackRef(template.copy(
+                localUserTrackRefId = id, localRecordingId = null, serverRecordingId = recording,
+                serverUserTrackRefId = LocalId.random().value, serverProfileId = profile,
+                rawTitle = "Song $id", syncState = "CLEAN",
+            ))
+            return id
+        }
+        val first = addRef()
+        val second = addRef()
+        val blockedRecording = LocalId.random().value
+        val blocked = addRef(blockedRecording)
+        addRef(blockedRecording)
+        dao.upsertPreference(UserTrackPreferenceEntity(blocked, "DISLIKED", null, false, "CLEAN", 0, NOW, PROFILE))
+        addRef(profile = OTHER_PROFILE)
+        val removed = addRef()
+        val entry = requireNotNull(dao.entry(LIBRARY_ENTRY))
+        dao.upsertEntry(entry.copy(localLibraryEntryId = LocalId.random().value, localUserTrackRefId = removed, removedAtMs = NOW))
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val queue = PersonalWaveQueue(database)
+        assertEquals(null, queue.start(BINDING, guard, false, { true }) { _, _ -> error("Unexpected offline fetch") })
+        val id = requireNotNull(queue.start(BINDING, guard, true, { true }) { _, _ ->
+            app.autplay.application.server.ServerRecommendationResult(REQUEST, "served", emptyList())
+        })
+        val entries = database.queueDao().entries(id.value, 10)
+        assertEquals(setOf(first, second), entries.map { it.localUserTrackRefId }.toSet())
+        assertTrue(entries.all { it.sourceOrigin == "WAVE" && it.recommendationAttributionJson == null })
+    }
+
+    @Test
     fun waveUsesAnOwnedFreshPackWhenDisconnected() = runBlocking {
         val now = System.currentTimeMillis()
         OfflineRecommendationRepository(database).storeVerifiedPack(pack(expiresAtMs = now + 60_000), BINDING, now)

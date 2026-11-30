@@ -669,7 +669,11 @@ private fun CatalogDownloadDialog(service: DesktopOnlineMusic, lease: AccountLea
                         Text("$title · $label", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                if (busy) LinearProgressIndicator()
+                if (busy) {
+                    if ((state?.retryAfterSeconds ?: 0) > 0)
+                        Text(if (ru) "В очереди · ожидание ресурсов сервера" else "Queued · waiting for server resources")
+                    LinearProgressIndicator()
+                }
                 if (error) Text(if (ru) "Не удалось обновить загрузку" else "Could not update download")
             }
         }, confirmButton = {

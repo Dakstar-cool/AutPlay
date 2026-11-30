@@ -13,6 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -139,6 +140,9 @@ private fun semanticColors(scheme: ColorScheme, dark: Boolean, accent: AutPlayAc
     success = scheme.tertiary,
     info = scheme.secondary,
 )
+
+internal fun trackPreferenceTint(background: Color): Color =
+    if (background.luminance() > .5f) Color(0xFF9B3E45) else Color(0xFFFFA3A3)
 
 private val AutPlayShapes = Shapes(
     extraSmall = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),

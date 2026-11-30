@@ -20,7 +20,9 @@ import app.autplay.application.playback.ActiveQueueContextRepository
 import app.autplay.data.settings.NonSecretSettingsStore
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.playback.AutPlayPlaybackService
+import app.autplay.playback.PlaybackRuntimeState
 import app.autplay.playback.isResolvedPlaybackSource
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -42,7 +44,7 @@ import kotlinx.coroutines.launch
 @UnstableApi
 class PlaybackPresentationAdapter(
     context: Context,
-    lifecycle: Lifecycle,
+    private val lifecycle: Lifecycle,
     private val queueContextRepository: ActiveQueueContextRepository,
     initialMiniPlayerDismissed: Boolean = false,
     private val onMiniPlayerDismissedChanged: (Boolean) -> Unit = {},
@@ -58,7 +60,8 @@ class PlaybackPresentationAdapter(
     private val owner = app.autplay.playback.ServicePlaybackSessionOwner(appContext)
     private var controller: MediaController? = null
     private var foreground = false
-    private var connecting = false
+    private var connectionFuture: ListenableFuture<MediaController>? = null
+    private var closed = false
     private val observingSurfaces = mutableSetOf<String>()
     private var ticker: Job? = null
     private var gesture: TimelineSeekGesture.State = TimelineSeekGesture.Idle
@@ -67,7 +70,18 @@ class PlaybackPresentationAdapter(
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             if (shouldRestoreDismissedMiniPlayer(playWhenReady, reason)) setMiniPlayerDismissed(false)
         }
-        override fun onEvents(player: Player, events: Player.Events) = publishFromController()
+        override fun onEvents(player: Player, events: Player.Events) {
+            publishFromController()
+            if (!foreground && !canKeepControllerInBackground()) releaseController()
+        }
+    }
+
+    private val controllerListener = object : MediaController.Listener {
+        override fun onDisconnected(disconnected: MediaController) {
+            if (controller !== disconnected) return
+            releaseController()
+            connect()
+        }
     }
 
     init {
@@ -81,7 +95,7 @@ class PlaybackPresentationAdapter(
         }
         lifecycle.addObserver(this)
         scope.launch {
-            app.autplay.playback.PlaybackRuntimeState.state.map { it.queueEntryId to it.repeatMode }
+            PlaybackRuntimeState.state.map { it.queueEntryId to it.repeatMode }
                 .distinctUntilChanged().collect { publishFromController() }
         }
         scope.launch {
@@ -94,13 +108,14 @@ class PlaybackPresentationAdapter(
     override fun onStart(owner: LifecycleOwner) {
         foreground = true
         connect()
-        updateTicker()
+        publishFromController()
     }
 
     override fun onStop(owner: LifecycleOwner) {
         foreground = false
+        gesture = TimelineSeekGesture.Idle
         updateTicker()
-        releaseController()
+        if (canKeepControllerInBackground()) publishFromController() else releaseController()
     }
 
     override fun onDestroy(owner: LifecycleOwner) = close()
@@ -199,24 +214,20 @@ class PlaybackPresentationAdapter(
     }
 
     private fun connect() {
-        if (!foreground || !dismissalRestored || controller != null || connecting) return
-        connecting = true
-        publishFromController()
+        if (closed || !foreground || !dismissalRestored || controller != null || connectionFuture != null) return
         val token = SessionToken(appContext, ComponentName(appContext, AutPlayPlaybackService::class.java))
-        val future = MediaController.Builder(appContext, token).buildAsync()
+        val future = MediaController.Builder(appContext, token).setListener(controllerListener).buildAsync()
+        connectionFuture = future
+        publishFromController()
         future.addListener(
             {
+                if (connectionFuture !== future) return@addListener
+                connectionFuture = null
                 val resolved = runCatching { future.get() }.getOrNull()
-                connecting = false
-                if (foreground) {
-                    controller = resolved?.also {
-                        it.addListener(listener)
-                        // A play request can arrive from system controls while this Activity is stopped.
-                        // Dismissal paused the retained session, so a new play intent restores its surface.
-                        if (it.playWhenReady) setMiniPlayerDismissed(false)
-                    }
-                } else {
-                    resolved?.release()
+                controller = resolved?.also {
+                    it.addListener(listener)
+                    // A play request can arrive from system controls while this Activity is stopped.
+                    if (it.playWhenReady) setMiniPlayerDismissed(false)
                 }
                 publishFromController()
             },
@@ -226,41 +237,39 @@ class PlaybackPresentationAdapter(
 
     private fun publishFromController() {
         if (!dismissalRestored) return
-        val current = controller
+        val current = controller ?: run {
+            publishDisconnected()
+            updateTicker()
+            return
+        }
         val context = queueContextRepository.context.value
-        val mediaId = current?.currentMediaItem?.mediaId
-        val duration = current?.duration?.takeIf { it != androidx.media3.common.C.TIME_UNSET && it >= 0 }
-        val live = current?.isCurrentMediaItemLive == true
-        val seekable = current?.isCurrentMediaItemSeekable == true && !live && duration != null
-        val gate = current?.let { gateFor(it, context, Player.COMMAND_PLAY_PAUSE) }
-            ?: PlaybackCommandGate.evaluate(context, mediaId, commandAvailable = false)
-        val seekEnabled = current?.let {
-            gateFor(it, context, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, seekable = seekable) is PlaybackControlGate.Allowed
-        } == true
+        val mediaId = current.currentMediaItem?.mediaId
+        val duration = current.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it >= 0 }
+        val live = current.isCurrentMediaItemLive
+        val seekable = current.isCurrentMediaItemSeekable && !live && duration != null
+        val gate = gateFor(current, context, Player.COMMAND_PLAY_PAUSE)
+        val seekEnabled =
+            gateFor(current, context, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, seekable = seekable) is PlaybackControlGate.Allowed
         val next = PlaybackPresentationState(
             miniPlayerDismissed = _state.value.miniPlayerDismissed,
             mediaId = mediaId,
-            title = current?.mediaMetadata?.title?.toString()?.let(::musicDisplayTitle),
-            artist = current?.mediaMetadata?.artist?.toString()?.let(::musicDisplayCredit),
-            localTrackRefId = current?.mediaMetadata?.extras?.getString("local_user_track_ref_id"),
-            positionMs = current?.currentPosition?.coerceAtLeast(0) ?: 0,
-            bufferedPositionMs = current?.bufferedPosition?.coerceAtLeast(0) ?: 0,
+            title = current.mediaMetadata.title?.toString()?.let(::musicDisplayTitle),
+            artist = current.mediaMetadata.artist?.toString()?.let(::musicDisplayCredit),
+            localTrackRefId = current.mediaMetadata.extras?.getString("local_user_track_ref_id"),
+            positionMs = current.currentPosition.coerceAtLeast(0),
+            bufferedPositionMs = current.bufferedPosition.coerceAtLeast(0),
             durationMs = duration,
             isLive = live,
             isSeekable = seekable,
-            isPlaying = current?.isPlaying == true,
-            connection = when {
-                current != null -> PlaybackConnectionState.Connected
-                connecting -> PlaybackConnectionState.Connecting
-                else -> PlaybackConnectionState.Disconnected
-            },
-            playbackStatus = when (current?.playbackState) {
+            isPlaying = current.isPlaying,
+            connection = PlaybackConnectionState.Connected,
+            playbackStatus = when (current.playbackState) {
                 Player.STATE_BUFFERING -> PlaybackStatus.Buffering
                 Player.STATE_READY -> PlaybackStatus.Ready
                 Player.STATE_ENDED -> PlaybackStatus.Ended
                 else -> PlaybackStatus.Idle
             },
-            source = when (current?.mediaMetadata?.extras?.getString("selected_source")) {
+            source = when (current.mediaMetadata.extras?.getString("selected_source")) {
                 "LOCAL_URI" -> PlaybackSourcePresentation.Local
                 "MEDIA3_DOWNLOAD" -> PlaybackSourcePresentation.Download
                 "VAULT_STREAM" -> PlaybackSourcePresentation.Vault
@@ -268,22 +277,16 @@ class PlaybackPresentationAdapter(
             },
             context = context,
             controls = gate,
-            dismissEnabled = current?.let {
-                PlaybackCommandGate.evaluateDismissal(context, mediaId,
-                    it.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)) is PlaybackControlGate.Allowed
-            } == true,
-            previousMediaId = current?.let { adjacentMediaId(it, context, forward = false) },
-            nextMediaId = current?.let { adjacentMediaId(it, context, forward = true) },
+            dismissEnabled = PlaybackCommandGate.evaluateDismissal(context, mediaId,
+                current.isCommandAvailable(Player.COMMAND_PLAY_PAUSE)) is PlaybackControlGate.Allowed,
+            previousMediaId = adjacentMediaId(current, context, forward = false),
+            nextMediaId = adjacentMediaId(current, context, forward = true),
             seekEnabled = seekEnabled,
-            shuffleEnabled = current?.let {
-                gateFor(it, context, Player.COMMAND_SET_SHUFFLE_MODE) is PlaybackControlGate.Allowed
-            } == true,
-            repeatEnabled = current?.let {
-                gateFor(it, context, Player.COMMAND_SET_REPEAT_MODE) is PlaybackControlGate.Allowed
-            } == true,
-            shuffleModeEnabled = current?.shuffleModeEnabled == true,
-            repeatOnce = app.autplay.playback.PlaybackRuntimeState.state.value.let { it.queueEntryId == mediaId && it.repeatMode == "ONCE" },
-            repeatMode = when (current?.repeatMode) {
+            shuffleEnabled = gateFor(current, context, Player.COMMAND_SET_SHUFFLE_MODE) is PlaybackControlGate.Allowed,
+            repeatEnabled = gateFor(current, context, Player.COMMAND_SET_REPEAT_MODE) is PlaybackControlGate.Allowed,
+            shuffleModeEnabled = current.shuffleModeEnabled,
+            repeatOnce = PlaybackRuntimeState.state.value.let { it.queueEntryId == mediaId && it.repeatMode == "ONCE" },
+            repeatMode = when (current.repeatMode) {
                 Player.REPEAT_MODE_ONE -> RepeatModePresentation.One
                 Player.REPEAT_MODE_ALL -> RepeatModePresentation.All
                 else -> RepeatModePresentation.Off
@@ -341,6 +344,9 @@ class PlaybackPresentationAdapter(
     }
 
     override fun close() {
+        if (closed) return
+        closed = true
+        lifecycle.removeObserver(this)
         ticker?.cancel()
         ticker = null
         foreground = false
@@ -349,17 +355,31 @@ class PlaybackPresentationAdapter(
     }
 
     private fun releaseController() {
-        controller?.removeListener(listener)
-        controller?.release()
+        val future = connectionFuture
+        connectionFuture = null
+        future?.let { MediaController.releaseFuture(it) }
+        val previous = controller
         controller = null
+        previous?.removeListener(listener)
+        previous?.release()
         publishDisconnected()
+        updateTicker()
     }
+
+    // An active session already keeps the service alive. Release its UI client when audio stops.
+    private fun canKeepControllerInBackground(): Boolean = controller?.let {
+        it.playWhenReady && (it.playbackState == Player.STATE_READY || it.playbackState == Player.STATE_BUFFERING)
+    } == true
 
     private fun publishDisconnected() {
         gesture = TimelineSeekGesture.Idle
-        _state.value = _state.value.copy(
-            connection = PlaybackConnectionState.Disconnected,
-            controls = PlaybackControlGate.Locked(PlaybackControlLockReason.COMMAND_UNAVAILABLE),
+        val previous = _state.value
+        val confirmed = previous.takeIf { it.mediaId != null && it.mediaId == PlaybackRuntimeState.state.value.queueEntryId }
+        val context = queueContextRepository.context.value
+        _state.value = (confirmed ?: PlaybackPresentationState(miniPlayerDismissed = previous.miniPlayerDismissed)).copy(
+            context = context,
+            connection = if (connectionFuture != null) PlaybackConnectionState.Connecting else PlaybackConnectionState.Disconnected,
+            controls = PlaybackCommandGate.evaluate(context, confirmed?.mediaId, commandAvailable = false),
             dismissEnabled = false,
             seekEnabled = false,
             shuffleEnabled = false,

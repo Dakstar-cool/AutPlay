@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -17,13 +16,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.semantics.heading
@@ -50,39 +47,39 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, artworkTrackId
     releaseId: String? = null, trackCount: Int? = null, artistMbid: String? = null,
     artistTracks: List<String> = emptyList(), artistCredits: List<String> = emptyList(), controls: @Composable () -> Unit = {}) {
     val colors = MaterialTheme.colorScheme
-    val portrait = rememberLibraryPortrait(name, artistTracks, artistCredits) ?: rememberCatalogCover(artistMbid, portrait = true)
+    val portrait = rememberArtistPortrait(name, artistTracks, artistCredits, artistMbid)
     val image = portrait ?: rememberTrackArtwork(artworkTrackId) ?: rememberCatalogCover(releaseId)
-    BoxWithConstraints(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large).testTag("artist-header")) {
-        Box(Modifier.fillMaxWidth().height((maxWidth * 1.10f).coerceIn(292.dp, 460.dp))
-            .background(Brush.linearGradient(listOf(colors.primaryContainer, colors.tertiaryContainer))),
-            contentAlignment = Alignment.Center) {
-            if (image != null) Image(image, null, Modifier.matchParentSize().testTag("artist-banner-art"),
-                contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
-            Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                0f to Color.Transparent, .36f to Color.Black.copy(alpha = .36f),
-                .52f to Color.Black.copy(alpha = .70f), 1f to Color.Black.copy(alpha = .82f))))
-            Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(name, style = MaterialTheme.typography.displaySmall, color = Color.White,
-                    textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.semantics { heading() })
-                val count = trackCount?.let { pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, it, it) }
-                val details = listOfNotNull(subtitle?.takeIf { it.isNotBlank() }, count).joinToString(" · ")
-                if (details.isNotEmpty()) Text(details, color = Color.White, style = MaterialTheme.typography.bodyMedium)
-                controls()
+    Column(Modifier.fillMaxWidth().testTag("artist-header"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large)) {
+            Box(Modifier.fillMaxWidth().height((maxWidth * 1.10f).coerceIn(292.dp, 460.dp))
+                .background(Brush.linearGradient(listOf(colors.primaryContainer, colors.tertiaryContainer)))
+                .testTag("artist-banner"), contentAlignment = Alignment.Center) {
+                if (image != null) Image(image, null, Modifier.matchParentSize().testTag("artist-banner-art"),
+                    contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
+                else ArtistAvatar(name, null, Modifier.size(88.dp))
             }
         }
+        Text(name, style = MaterialTheme.typography.displaySmall, maxLines = 3, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.semantics { heading() })
+        val count = trackCount?.let { pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, it, it) }
+        val details = listOfNotNull(subtitle?.takeIf { it.isNotBlank() }, count).joinToString(" · ")
+        if (details.isNotEmpty()) Text(details, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        controls()
     }
 }
 
 @Composable
-internal fun ArtistPlaybackControls(state: CoreProductDetailUiState, artistId: String, name: String) {
+internal fun ArtistPlaybackControls(
+    state: CoreProductDetailUiState,
+    artistId: String,
+    name: String,
+    artist: app.autplay.application.artist.ArtistSummary? = null,
+    artistMbid: String? = null,
+) {
     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
         state.collectionLiked?.let { liked ->
             FilledIconButton(onClick = { state.setCollectionLiked(!liked) },
-                modifier = Modifier.size(56.dp).testTag("collection-like").semantics { selected = liked },
-                colors = IconButtonDefaults.filledIconButtonColors(containerColor = Color.Black.copy(alpha = .62f),
-                    contentColor = Color.White)) {
+                modifier = Modifier.size(56.dp).testTag("collection-like").semantics { selected = liked }) {
                 AutPlayPlatformIcon(if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                     stringResource(if (liked) R.string.action_liked else R.string.action_like))
             }
@@ -90,6 +87,9 @@ internal fun ArtistPlaybackControls(state: CoreProductDetailUiState, artistId: S
         FilledIconButton(onClick = { state.playArtistTracks(artistId, name, state.artistPlaybackTracks) },
             enabled = state.artistPlaybackTracks.isNotEmpty(), modifier = Modifier.size(56.dp).testTag("collection-listen")) {
             AutPlayPlatformIcon(AutPlayIcon.Play, stringResource(R.string.detail_collection_listen), Modifier.size(28.dp))
+        }
+        Column(Modifier.weight(1f, fill = false)) {
+            CatalogDownloadAction("artist", artistId, name, libraryArtist = artist, artistMbid = artistMbid)
         }
     }
 }

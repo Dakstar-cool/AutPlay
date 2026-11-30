@@ -28,6 +28,9 @@ import androidx.media3.session.SessionError
 import app.autplay.waveConnections
 import app.autplay.domain.wave.WavePrefetchMode
 import app.autplay.AutPlayRuntime
+import app.autplay.application.artist.RoomArtistCatalogPort
+import app.autplay.application.artist.artistScope
+import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.playback.PlaybackPersistenceRepository
@@ -50,6 +53,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -168,6 +172,38 @@ class AutPlayPlaybackService : MediaSessionService() {
         }
         scope.launch { restoreQueue(autoplay = false) }
         val playbackSettings = applicationNonSecretSettingsStore(applicationContext).settings
+        scope.launch {
+            val catalog = RoomArtistCatalogPort(database)
+            val repository = CoreProductRepository(database)
+            val cache = AutPlayRuntime.artistPages(applicationContext)
+            val audibleTrack = PlaybackRuntimeState.state.map { state ->
+                state.localUserTrackRefId.takeIf { state.isPlaying }
+            }.distinctUntilChanged()
+            combine(audibleTrack, playbackSettings) { trackId, settings ->
+                if (trackId == null || settings.accountSignedOut) return@combine null
+                val owner = settings.activeServerProfileId?.let { profile ->
+                    val user = settings.activeUserId ?: return@combine null
+                    val device = settings.deviceId ?: return@combine null
+                    ClientEventBinding(user, device, profile)
+                }
+                trackId to owner
+            }.distinctUntilChanged().collectLatest { target ->
+                val (trackId, owner) = target ?: return@collectLatest
+                val profile = owner?.serverProfileId?.value
+                try {
+                    val ref = database.libraryDao().trackRef(trackId) ?: return@collectLatest
+                    if (ref.deletedAtMs != null || ref.serverProfileId != (profile ?: "legacy-unscoped")) return@collectLatest
+                    val artists = catalog.observeTrackArtists(artistScope(profile), trackId).first { it.isNotEmpty() }
+                    for (artist in artists.take(MAX_PREFETCH_ARTISTS)) {
+                        cache.load(repository, catalog, owner, artist.key, profile)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Optional local preload. Opening the page can retry through the same cache.
+                }
+            }
+        }
         scope.launch {
             playbackSettings.collectLatest { settings ->
                 stateMutex.withLock {
@@ -1655,6 +1691,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             ACTION_SET_SESSION_TASTE_EXCLUDED,
         )
         private const val PERIODIC_CHECKPOINT_MS = 15_000L
+        private const val MAX_PREFETCH_ARTISTS = 3
         private const val TRANSITION_VOLUME_UPDATE_MS = 50L
         private const val MAX_CHECKPOINT_DELTA_MS = 300_000L
         private val ORDINARY_QUEUE_TYPES = setOf("USER", "SEARCH", "LIBRARY", "PLAYLIST")

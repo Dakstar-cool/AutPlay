@@ -236,6 +236,7 @@ private fun platformIconResource(icon: AutPlayIcon): Int = when (icon) {
     AutPlayIcon.Favorite -> R.drawable.ic_autplay_favorite
     AutPlayIcon.FavoriteFilled -> R.drawable.ic_autplay_favorite_filled
     AutPlayIcon.HeartOff -> R.drawable.ic_autplay_heart_off
+    AutPlayIcon.HeartOffFilled -> R.drawable.ic_autplay_heart_off_filled
     AutPlayIcon.ThumbUp -> R.drawable.ic_autplay_thumb_up
     AutPlayIcon.ThumbDown -> R.drawable.ic_autplay_thumb_down
     AutPlayIcon.Timer -> R.drawable.ic_autplay_timer

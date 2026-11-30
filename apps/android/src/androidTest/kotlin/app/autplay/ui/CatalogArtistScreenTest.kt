@@ -98,6 +98,79 @@ class CatalogArtistScreenTest {
         } finally { file.delete() }
     }
 
+    @Test fun artistActionsSitBelowTheCoverAndHeardTracksFollowTheAlbums() {
+        val id = UUID.randomUUID().toString()
+        val profile = ServerProfileId(UUID.randomUUID().toString())
+        val artist = ArtistSummary(ArtistKey(profile, ArtistId(id)), "Example Artist", null, null, null, null, null)
+        val album = UUID.randomUUID().toString()
+        val recording = UUID.randomUUID().toString()
+        val tracks = listOf(
+            ArtistAppearance(null, "RECORDING", ServerId(recording), "Heard track",
+                ArtistLocalTarget.Track("local-track"), listenCount = 1),
+            ArtistAppearance(null, "RELEASE", ServerId(album), "Example album",
+                ArtistLocalTarget.Release(album), releaseDate = "2024"),
+        )
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.setContent { AutPlayTheme {
+            CoreProductDetailScreen(CoreProductDetailUiState(
+                DetailTarget(DetailKind.Artist, id), artist = ArtistDetail(artist, emptyList()),
+                artistAppearances = tracks, collectionLiked = false, artistPlaybackTracks = listOf("local-track"),
+            ))
+        } }
+        val details = compose.onNodeWithTag("collection-details")
+        val banner = compose.onNodeWithTag("artist-banner").getUnclippedBoundsInRoot()
+        val title = compose.onNodeWithText("Example Artist").getUnclippedBoundsInRoot()
+        val play = compose.onNodeWithTag("collection-listen").getUnclippedBoundsInRoot()
+        val like = compose.onNodeWithTag("collection-like").getUnclippedBoundsInRoot()
+        org.junit.Assert.assertTrue(banner.bottom <= title.top && title.bottom <= play.top)
+        assertEquals(play.top, like.top)
+        val download = hasContentDescription(context.getString(R.string.catalog_download_artist), substring = true)
+        compose.waitUntil(5_000) { compose.onAllNodes(download).fetchSemanticsNodes().size == 1 }
+        org.junit.Assert.assertTrue(compose.onNode(download).getUnclippedBoundsInRoot().top >= title.bottom)
+        val sections = listOf(R.string.catalog_latest_release, R.string.catalog_popular_tracks,
+            R.string.library_section_albums, R.string.detail_artist_popular)
+        for ((index, section) in sections.withIndex()) {
+            details.performScrollToIndex(index * 2 + 1)
+            compose.onNodeWithText(context.getString(section)).assertIsDisplayed()
+        }
+    }
+
+    @Test fun artworkUsesThePortraitWhenTheTrackCoverIsMissing() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val artistId = UUID.randomUUID().toString()
+        val releaseId = UUID.randomUUID().toString()
+        val directory = java.io.File(context.cacheDir, "catalog-art").apply { mkdirs() }
+        val portrait = java.io.File(directory, "artist-$artistId")
+        val cover = java.io.File(directory, releaseId)
+        fun writeImage(file: java.io.File, color: Int) {
+            val bitmap = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(color)
+            file.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            bitmap.recycle()
+        }
+        writeImage(portrait, android.graphics.Color.BLUE)
+        writeImage(cover, android.graphics.Color.RED)
+        val settings = app.autplay.data.settings.NonSecretSettings(
+            activeServerProfileId = ServerProfileId(UUID.randomUUID().toString()),
+            activeUserId = app.autplay.domain.UserId(UUID.randomUUID().toString()),
+            deviceId = app.autplay.domain.DeviceId(UUID.randomUUID().toString()))
+        var release by mutableStateOf<String?>(null)
+        val pixel = java.util.concurrent.atomic.AtomicReference<Int?>()
+        try {
+            compose.setContent { AutPlayTheme(artworkSettings = settings) {
+                val art = rememberTrackOrArtistArtworkBitmap(null, "Example Artist",
+                    artistMbid = artistId, releaseMbid = release)
+                SideEffect { pixel.set(art?.getPixel(0, 0)) }
+            } }
+            compose.waitUntil(5_000) { pixel.get() == android.graphics.Color.BLUE }
+            compose.runOnIdle { release = releaseId }
+            compose.waitUntil(5_000) { pixel.get() == android.graphics.Color.RED }
+        } finally {
+            portrait.delete()
+            cover.delete()
+        }
+    }
+
     @Test fun keygenChurchLightAt320dp() = verify("KEYGEN CHURCH", AutPlayThemeMode.Light)
     @Test fun jointArtistDarkAt320dp() = verify("SVRGN", AutPlayThemeMode.Dark)
     @Test fun keygenChurchDarkAt320dp() = verify("KEYGEN CHURCH", AutPlayThemeMode.Dark)

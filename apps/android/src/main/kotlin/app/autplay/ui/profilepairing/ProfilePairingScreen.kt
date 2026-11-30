@@ -221,12 +221,7 @@ internal fun ProfilePairingScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         if (showHero) PersonalServerHero(state)
-        state.portableAccount?.let { account ->
-            if (!account.bound || account.status.publicId != null) PortableAccountCard(account, actions.portableAccount)
-            else OutlinedButton(onClick = { pendingConfirmation = ProfileRemoteAction.LOGOUT_CURRENT }) {
-                Text(stringResource(R.string.account_sign_out))
-            }
-        }
+        state.portableAccount?.let { account -> PortableAccountCard(account, actions.portableAccount) }
         state.selfPairing?.let { SelfPairingCard(it, actions.selfPairing) }
         state.accountRecovery?.let { AccountRecoveryCard(it, actions.accountRecovery) }
         state.accountDeletion?.let { AccountDeletionCard(it, actions.accountDeletion) }

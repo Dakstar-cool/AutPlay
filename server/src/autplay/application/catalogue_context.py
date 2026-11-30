@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
+from math import ceil
 from uuid import UUID, uuid4
 
 from sqlalchemy import ColumnElement, func, or_, select
@@ -35,18 +36,23 @@ type CatalogueHttpFactory = Callable[[Principal], AbstractContextManager[MusicDi
 def check_catalogue_selection_rate(
     session: Session, owner: UUID, now: datetime, *, bulk: bool = False
 ) -> None:
-    count = session.scalar(
-        select(func.count())
-        .select_from(InternetCatalogueContextRow)
-        .where(
-            InternetCatalogueContextRow.user_id == owner,
-            InternetCatalogueContextRow.observed_at > now - timedelta(minutes=1),
-        )
-    )
     # Leave three of the fifteen selections per minute for interactive catalogue use.
-    if count is not None and count >= (12 if bulk else 15):
+    limit = 12 if bulk else 15
+    observed = InternetCatalogueContextRow.observed_at
+    recent = session.scalars(
+        select(observed)
+        .where(InternetCatalogueContextRow.user_id == owner, observed > now - timedelta(minutes=1))
+        .order_by(observed.desc())
+        .limit(limit)
+    ).all()
+    if len(recent) == limit:
+        remaining = (recent[-1] + timedelta(minutes=1) - now).total_seconds()
         raise MusicError(
-            "music_catalogue_busy", "Please wait before selecting again.", 429, retryable=True
+            "music_catalogue_busy",
+            "Please wait before selecting again.",
+            429,
+            retryable=True,
+            retry_after_seconds=max(1, ceil(remaining)),
         )
 
 

@@ -51,6 +51,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,7 +64,6 @@ import app.autplay.application.playback.ArtistPlayback
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackPresentationState
-import app.autplay.ui.player.PlaybackArtistAvatars
 
 public data class HomePlaybackHeroUiState(
     public val trackId: String?,
@@ -151,7 +151,7 @@ public fun HomePlaybackHero(
         Unit
     }
     val colors = MaterialTheme.colorScheme
-    val bitmap = rememberTrackArtworkBitmap(state.trackId)
+    val bitmap = rememberTrackOrArtistArtworkBitmap(state.trackId, artist, artists.firstOrNull())
     val palette = app.autplay.ui.player.rememberArtworkPalette(bitmap)
     val coverTint = palette?.dominant ?: colors.secondary
     val secondaryTint = palette?.accent ?: androidx.compose.ui.graphics.lerp(coverTint, colors.tertiary, .35f)
@@ -165,16 +165,10 @@ public fun HomePlaybackHero(
         if (waveTitle != null) {
             WaveSourceHeader(waveTitle, onReturnToMyWave, returnToMyWaveEnabled)
         }
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            PlaybackArtistAvatars(artist, artists, "hero", onOpenArtist)
-            val artistAction = if (onOpenArtist == null) Modifier else Modifier.clickable(
-                onClickLabel = stringResource(R.string.detail_open_artist), onClick = onOpenArtist,
-            )
-            WaveHeadline(artist, Modifier.weight(1f, fill = false).testTag("hero-open-artist").then(artistAction))
-        }
+        val artistAction = if (onOpenArtist == null) Modifier else Modifier.clickable(
+            onClickLabel = stringResource(R.string.detail_open_artist), onClick = onOpenArtist,
+        )
+        WaveHeadline(artist, Modifier.testTag("hero-open-artist").then(artistAction))
         HomeArtworkCarousel(
             title = title, targets = swipeTargets, motion = motion,
             enabled = playbackAllowed && state.trackId != null, canOpen = hasPlaybackTarget,
@@ -372,17 +366,16 @@ private fun HeroIconButton(
     label: String,
     enabled: Boolean,
     onClick: () -> Unit,
-    selected: Boolean = false,
+    selected: Boolean? = null,
 ) {
     val lightSurface = MaterialTheme.colorScheme.background.luminance() > 0.5f
     Surface(
         shape = CircleShape,
         color = when {
-            selected -> MaterialTheme.colorScheme.primary
             lightSurface -> MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
             else -> Color.Black.copy(alpha = 0.34f)
         },
-        contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(
             1.dp,
             if (lightSurface) {
@@ -399,14 +392,15 @@ private fun HeroIconButton(
                 .size(AutPlayTokens.dimensions.minimumTouchTarget)
                 .semantics {
                     contentDescription = label
-                    if (selected) stateDescription = label
+                    if (selected != null) this.selected = selected
                 },
         ) {
             AutPlayPlatformIcon(
                 icon = icon,
                 contentDescription = null,
                 modifier = Modifier.size(24.dp),
-                tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                tint = if (selected == true) trackPreferenceTint(MaterialTheme.colorScheme.background)
+                    else MaterialTheme.colorScheme.onSurface,
             )
         }
     }

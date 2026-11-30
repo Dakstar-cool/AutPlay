@@ -113,7 +113,7 @@ public data class CoreArtistUiItem(
 private fun ArtistCard(artist: CoreArtistUiItem, onClick: () -> Unit) {
     AutPlayCard(onClick = onClick) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val image = rememberLibraryPortrait(artist.name, artist.portraitTrackIds, artist.portraitArtistIds)
+            val image = rememberArtistPortrait(artist.name, artist.portraitTrackIds, artist.portraitArtistIds)
             ArtistAvatar(artist.name, image)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(artist.name, style = MaterialTheme.typography.titleMedium)
@@ -705,15 +705,23 @@ public fun LibraryProductScreen(
         }
     }
     Column(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding() + 4.dp)) {
-        androidx.compose.material3.OutlinedTextField(
-            value = query, onValueChange = { query = it.take(200) }, singleLine = true,
-            label = { Text(stringResource(R.string.personal_library_search)) },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding)
-                .testTag("personal-library-search"),
-            trailingIcon = if (query.isEmpty()) null else { {
-                androidx.compose.material3.TextButton(onClick = { query = "" }) { Text(stringResource(R.string.personal_search_clear)) }
-            } },
-        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = query, onValueChange = { query = it.take(200) }, singleLine = true,
+                label = { Text(stringResource(R.string.personal_library_search)) },
+                modifier = Modifier.weight(1f).testTag("personal-library-search"),
+                trailingIcon = if (query.isEmpty()) null else { {
+                    androidx.compose.material3.TextButton(onClick = { query = "" }) {
+                        Text(stringResource(R.string.personal_search_clear))
+                    }
+                } },
+            )
+            LibraryImportAction()
+        }
         LibraryBrowseControls(displayState, onSectionChange, onFilterChange, onSortChange, onOpenDownloads, onAddLocal,
             likedArtistsOnly, onArtistFilterChange = { likedArtistsOnly = it })
         if (displayState.section == LibrarySection.Tracks && displayState.filter == LibraryFilter.Removed) {
@@ -731,7 +739,6 @@ public fun LibraryProductScreen(
                 onSelect, onOpenCollection, onRemoveOrRestore)
             return@Column
         }
-        if (displayState.section == LibrarySection.Playlists) ImportPlaylistAction()
         val collections = displayState.section == LibrarySection.Albums || displayState.section == LibrarySection.Playlists
         LazyVerticalGrid(
             columns = if (collections) GridCells.Adaptive(132.dp) else GridCells.Fixed(1),

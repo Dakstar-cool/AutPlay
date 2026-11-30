@@ -54,6 +54,9 @@ def page_cache(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
     cache = factory.return_value
     cache.read.side_effect = cold_read
+    cache.saved.return_value = None
+    cache.saved_artwork.return_value = None
+    cache.read_artwork.side_effect = lambda key, refresh: refresh()
     cache.available_recordings.return_value = {}
     return cast(Mock, cache)
 
@@ -197,11 +200,12 @@ def test_actual_api_uses_one_catalog_runtime_with_owner_transport_and_contained_
         assert response.json()["items"][0]["track_number"] == 3
         page_cache.available_recordings.assert_called_once_with(OWNER.user_id, [str(RECORDING_ID)])
         cover_path = f"/api/v1/music/discovery/releases/{RELEASE_ID}/cover"
+        initial_reads = list(runtime.work.public_reads)
         assert client.get(cover_path).status_code == 401
-        assert not runtime.work.public_reads
+        assert runtime.work.public_reads == initial_reads
         cover = client.get(cover_path, headers={"Authorization": "Bearer owner"})
         assert cover.status_code == 200 and cover.content == COVER
-        assert runtime.work.public_reads == [
+        assert runtime.work.public_reads == initial_reads + [
             (OWNER, f"https://coverartarchive.org/release/{RELEASE_ID}/front-500")
         ]
         assert constructions == [app.state.settings]
@@ -339,7 +343,9 @@ def test_context_route_shares_the_browse_coordinator_and_accepts_only_entity_ide
             }
 
     def build_context(
-        sessions: sessionmaker[Session], http_factory: CatalogueHttpFactory
+        sessions: sessionmaker[Session],
+        http_factory: CatalogueHttpFactory,
+        _page_cache: catalog_pages.CatalogPageCache,
     ) -> CatalogueContextService:
         return cast(CatalogueContextService, Context(sessions, http_factory))
 

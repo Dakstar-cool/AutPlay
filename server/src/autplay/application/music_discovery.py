@@ -625,7 +625,9 @@ class MusicDiscoveryService:
                     "music_discovery_entity_not_found", "The edition is unavailable.", 404
                 ) from exc
             raise MusicError(
-                "music_discovery_unavailable",
+                "music_discovery_busy"
+                if exc.code == "metadata_provider_busy"
+                else "music_discovery_unavailable",
                 "The catalogue is temporarily unavailable.",
                 503,
                 retryable=exc.retryable,

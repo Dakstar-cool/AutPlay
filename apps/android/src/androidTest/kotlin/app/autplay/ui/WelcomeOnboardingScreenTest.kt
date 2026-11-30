@@ -1,16 +1,26 @@
 package app.autplay.ui
 
+import android.app.Activity
+import android.content.Intent
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.EnrollmentQrScannerActivity
 import app.autplay.R
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
@@ -117,6 +127,46 @@ class WelcomeOnboardingScreenTest {
         composeRule.onNodeWithText(context.getString(R.string.portable_account_sign_in)).performScrollTo().performClick()
         composeRule.waitUntil(5_000) { chosenId != null }
         composeRule.runOnIdle { assertEquals("local_listener", chosenId) }
+    }
+
+    @Test
+    fun signedOutScreenShowsServerQrPasswordToggleAndEditableLogin() {
+        var submitted: Pair<String, String>? = null
+        val qrAddress = "https://from-qr.example"
+        val registry = object : ActivityResultRegistry(), ActivityResultRegistryOwner {
+            override val activityResultRegistry: ActivityResultRegistry get() = this
+            override fun <I, O> onLaunch(
+                requestCode: Int, contract: ActivityResultContract<I, O>, input: I, options: ActivityOptionsCompat?,
+            ) {
+                dispatchResult(requestCode, Activity.RESULT_OK,
+                    Intent().putExtra(EnrollmentQrScannerActivity.EXTRA_PAYLOAD, qrAddress))
+            }
+        }
+        composeRule.setContent {
+            CompositionLocalProvider(LocalActivityResultRegistryOwner provides registry) {
+                AutPlayTheme {
+                    WelcomeOnboardingScreen(
+                    startWithSignIn = true,
+                    initialPublicId = "previous_user",
+                    initialServer = "https://music.example",
+                    onOfflineSignIn = {},
+                    existingAccount = { origin, id, _ -> submitted = origin to id; true },
+                        onComplete = { _, _ -> error("Sign-in must not create an account") },
+                    )
+                }
+            }
+        }
+        field(R.string.profile_scan_server_qr).performScrollTo().assertIsDisplayed().performClick()
+        field(R.string.profile_server_origin).assertTextContains(qrAddress)
+        field(R.string.account_sign_in_offline).performScrollTo().assertIsDisplayed()
+        field(R.string.ui_friends_refresh_public_id_label).performScrollTo().performTextReplacement("remote_user")
+        field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)
+        composeRule.onNodeWithContentDescription(context.getString(R.string.account_show_password))
+            .performScrollTo().performClick()
+        composeRule.onNodeWithContentDescription(context.getString(R.string.account_hide_password)).assertIsDisplayed().performClick()
+        field(R.string.portable_account_sign_in).performScrollTo().performClick()
+        composeRule.waitUntil(5_000) { submitted != null }
+        composeRule.runOnIdle { assertEquals(qrAddress to "remote_user", submitted) }
     }
 
     private fun fillValidForm() {

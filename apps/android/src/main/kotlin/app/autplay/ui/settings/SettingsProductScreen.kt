@@ -23,10 +23,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import app.autplay.CheckForAndroidUpdate
+import app.autplay.LocalCheckForAndroidUpdate
 import app.autplay.R
 import app.autplay.application.social.ProfileStatisticsSettingsState
 import app.autplay.data.settings.NonSecretSettings
@@ -226,6 +230,7 @@ internal fun SettingsProductScreen(
         }
         UiDestination.SettingsAbout -> SettingsPageSurface {
             Text(stringResource(R.string.settings_app_version, app.autplay.BuildConfig.VERSION_NAME))
+            LocalCheckForAndroidUpdate.current?.let { AndroidUpdateCheckButton(it) }
             HorizontalDivider()
             Text(stringResource(R.string.settings_transfer), style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.settings_transfer_scope), color = AutPlayTokens.colors.mutedText)
@@ -265,6 +270,41 @@ internal fun SettingsProductScreen(
             }
         }
         else -> Unit
+    }
+}
+
+@Composable
+private fun AndroidUpdateCheckButton(check: CheckForAndroidUpdate) {
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<Int?>(null) }
+    OutlinedButton(
+        enabled = !checking,
+        onClick = {
+            if (!checking) {
+                checking = true
+                scope.launch {
+                    try {
+                        status = check().fold(
+                            onSuccess = { available -> if (available) null else R.string.android_update_current },
+                            onFailure = { R.string.android_update_check_failed },
+                        )
+                    } finally {
+                        checking = false
+                    }
+                }
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(stringResource(R.string.android_update_check))
+    }
+    (if (checking) R.string.android_update_checking else status)?.let { message ->
+        Text(
+            stringResource(message),
+            color = AutPlayTokens.colors.mutedText,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
     }
 }
 

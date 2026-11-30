@@ -178,6 +178,7 @@ from autplay.runtime.resource_io_transport import ResourceIoH11Protocol
 from autplay.runtime.settings import ApiSettings, SettingsLoadError, load_api_settings
 from autplay.runtime.vault_io import VaultIoCoordinator
 from autplay.runtime.web_security import AdminWebSecurityMiddleware
+from autplay.runtime.worker_health import catalog_bulk_slots
 from autplay.web.renderer import AdminTemplateRenderer
 
 API_V1_PREFIX: Final = "/api/v1"
@@ -451,6 +452,7 @@ def create_app(
                 music_discovery,
                 catalogue_context,
                 internet_sources,
+                bulk_slots=catalog_bulk_slots(),
             )
             if music_discovery and catalogue_context
             else None,

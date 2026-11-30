@@ -29,6 +29,10 @@ from autplay.adapters.postgresql.models import (
     UploadSessionRow,
     UserTrackRefRow,
 )
+from autplay.adapters.postgresql.models.catalogue_context import (
+    InternetCatalogueContextRow,
+    InternetSearchContextRow,
+)
 from autplay.adapters.postgresql.models.internet_music import (
     InternetAcquisitionRow,
     InternetSearchRow,
@@ -48,6 +52,7 @@ from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.vault_uploads import VaultNotFoundError, VaultPrincipal
 from autplay.domain.acquisition_policy import MAX_TRACK_SECONDS, track_review_reasons
 from autplay.domain.auth import AccountRole, Principal
+from autplay.domain.catalogue_context import CatalogueTrackCard
 from autplay.domain.jobs import (
     JobCancellationRequested,
     JobKey,
@@ -176,6 +181,66 @@ class InternetMusicService:
             )
             return self._search_view(row)
 
+    def reusable_catalogue_search(
+        self,
+        principal: Principal,
+        query: str,
+        card: CatalogueTrackCard,
+        excluded: frozenset[str],
+    ) -> dict[str, Any] | None:
+        """Reuse the owner's immutable search only for an identical catalogue receipt."""
+        now = datetime.now(UTC)
+        digest = hashlib.sha256(rfc8785.dumps(card.document())).digest()
+        with self.sessions() as session:
+            previous = session.scalar(
+                select(InternetSearchRow)
+                .join(
+                    InternetSearchContextRow,
+                    InternetSearchContextRow.search_id == InternetSearchRow.search_id,
+                )
+                .join(
+                    InternetCatalogueContextRow,
+                    InternetCatalogueContextRow.context_id == InternetSearchContextRow.context_id,
+                )
+                .where(
+                    InternetSearchRow.user_id == principal.user_id,
+                    InternetCatalogueContextRow.user_id == principal.user_id,
+                    InternetSearchRow.query == " ".join(query.split()),
+                    InternetSearchRow.expires_at > now,
+                    InternetSearchRow.created_at >= now - timedelta(hours=6),
+                    InternetCatalogueContextRow.context_sha256 == digest,
+                )
+                .order_by(InternetSearchRow.created_at.desc())
+                .limit(1)
+            )
+            if previous is None:
+                return None
+            result = self._search_view(previous)
+            failed = set(
+                session.scalars(
+                    select(InternetAcquisitionRow.candidate_id).where(
+                        InternetAcquisitionRow.user_id == principal.user_id,
+                        InternetAcquisitionRow.search_id == previous.search_id,
+                        InternetAcquisitionRow.state == "FAILED",
+                    )
+                )
+            )
+            excluded_ids = failed | excluded
+            result["candidates"] = [
+                item for item in result["candidates"] if item["candidate_id"] not in excluded_ids
+            ]
+            matches = any(
+                card.corroborates(
+                    title=item["title"],
+                    artist=item["artist"],
+                    measured_duration_ms=item["duration_ms"],
+                )
+                for item in result["candidates"]
+            )
+            if matches or (not excluded_ids and previous.created_at >= now - timedelta(minutes=10)):
+                return result
+            return None
+
     def select(
         self,
         principal: Principal,
@@ -183,6 +248,7 @@ class InternetMusicService:
         candidate_id: str,
         *,
         recording_mbid: UUID | None = None,
+        bulk: bool = False,
     ) -> dict[str, Any]:
         with self.sessions.begin() as session:
             lock_resource_admission(session)
@@ -327,7 +393,7 @@ class InternetMusicService:
                     key=INTERNET_ACQUIRE_JOB,
                     user_id=principal.user_id,
                     payload={"acquisition_id": str(identity)},
-                    priority=2,
+                    priority=3 if bulk else 2,
                     idempotency_scope=f"music-acquire:{principal.user_id}",
                     idempotency_key=f"{search_id}:{candidate_id}",
                 )

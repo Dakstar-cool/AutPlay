@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.ui.HomeSwipeTargets
+import app.autplay.ui.ShareTrackDialog
 import app.autplay.ui.queue.QueueEditorUiActions
 import app.autplay.ui.queue.QueueEditorUiState
 
@@ -69,6 +70,8 @@ internal fun NowPlayingRouteRenderer(
         .collectAsState(initial = network.activeNetwork != null)
     var playlistTrack by rememberSaveable { mutableStateOf<String?>(null) }
     playlistTrack?.let { AddTrackToPlaylistDialog(it, actions.playlists, actions.playlistActions, { playlistTrack = null }) }
+    var shareTrack by rememberSaveable { mutableStateOf<String?>(null) }
+    shareTrack?.let { ShareTrackDialog(it) { shareTrack = null } }
     val context = LocalContext.current
     val permission = app.autplay.playback.phoneAudioReadPermission
     var requestedEntry by rememberSaveable { mutableStateOf<String?>(null) }
@@ -89,6 +92,7 @@ internal fun NowPlayingRouteRenderer(
         }) else null,
         artists = actions.artists,
         onAddToPlaylist = state.localTrackRefId?.let { { playlistTrack = it } },
+        onShareTrack = state.localTrackRefId?.let { { shareTrack = it } },
         onOpenArtist = actions.openArtist,
         onChooseArtists = actions.chooseArtists,
         onTogglePlayPause = actions.togglePlayPause,

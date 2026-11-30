@@ -59,6 +59,9 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                     setProgress(progress.asData())
                     lastProgress = progress
                 }
+                val retryAfter = progress?.retryAfterSeconds ?: 0
+                if (retryAfter > 15) return continueOperation(operation, start, retryAfter.toLong())
+                if (retryAfter > 0) delay(retryAfter * 1_000L)
                 when (state["phase"]?.jsonPrimitive?.content) {
                     "preview" -> {
                         if (!start) return Result.success()
@@ -81,7 +84,7 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                         }
                         return Result.success()
                     }
-                    "downloading" -> if (state["counts"]?.jsonObject?.get("available")?.jsonPrimitive?.int == 0) delay(4_000)
+                    "downloading" -> if (retryAfter == 0 && state["counts"]?.jsonObject?.get("available")?.jsonPrimitive?.int == 0) delay(4_000)
                 }
                 if (applicationNonSecretSettingsStore(applicationContext).settings.first().let {
                     it.activeServerProfileId != profile || it.activeUserId != user
@@ -95,7 +98,8 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             val retryable = error.retryable ?: (error.status == 429 || error.status >= 500)
             when {
                 !retryable -> Result.failure(workDataOf("error" to error.errorCode))
-                advances > 0 -> continueOperation(operation, start, if (error.status == 429) 60 else 30)
+                error.status == 429 -> continueOperation(operation, start, ((error.retryAfterMs ?: 60_000) + 999) / 1_000)
+                advances > 0 -> continueOperation(operation, start, 30)
                 runAttemptCount < 8 -> Result.retry()
                 else -> Result.failure(workDataOf("error" to (error.errorCode ?: "UNAVAILABLE")))
             }

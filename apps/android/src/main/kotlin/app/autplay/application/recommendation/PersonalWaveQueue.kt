@@ -110,9 +110,13 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 val entries = recommended.ifEmpty {
                     val owner = profile ?: "legacy-unscoped"
                     val library = database.libraryDao()
+                    // An empty, successful ranking can still leave streamable account tracks.
+                    // The playback resolver checks current Vault access for each selected ref.
+                    val allowSyncedCatalog = online && remote?.items?.isEmpty() == true
                     val sampled = library.playbackCandidates(
-                        owner, vaultAvailable = false, limit = 200,
-                        onlyUnresolved = remote != null, randomOrder = remote != null,
+                        owner, vaultAvailable = allowSyncedCatalog, limit = 200,
+                        onlyUnresolved = remote != null && !allowSyncedCatalog, randomOrder = remote != null,
+                        includeSyncedCatalog = allowSyncedCatalog,
                     )
                     library.selectSongRefs(owner, database.preferCollections(binding?.userId?.value ?: database.portableAccountDao().scope(owner)?.accountId ?: owner, owner, sampled), now, wave = true,
                         confirmedVariationRecordings = ranked?.confirmedVariations.orEmpty(), lessFrequentRecordings = ranked?.lessFrequent.orEmpty()).map {

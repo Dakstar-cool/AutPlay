@@ -20,6 +20,7 @@ def test_search_requires_an_available_catalog_audio_track(monkeypatch: pytest.Mo
         artists=[{"name": "Oasis"}],
         album={"name": "Definitely Maybe"},
         duration_seconds=276,
+        isExplicit=False,
     )
 
     def search(query: str, *, filter: str, limit: int) -> list[dict[str, object]]:
@@ -46,6 +47,7 @@ def test_search_requires_an_available_catalog_audio_track(monkeypatch: pytest.Mo
             rank=1,
         )
     ]
+    assert catalog.song_candidates("Oasis", include_explicit=True)[0]["explicit"] is False
     assert catalog.song_candidates("Oasis live at Wembley") == []
     # A confirmed edition may contain a released live recording or a studio track.
     live = song | {"title": "Song (Live at Wembley)"}

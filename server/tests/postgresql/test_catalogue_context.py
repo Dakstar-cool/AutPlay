@@ -360,14 +360,89 @@ def test_discography_leaves_capacity_for_an_interactive_track_selection(
     assert downloads.command(actor, operation, "advance")["phase"] == "inspect"
     for _ in range(12):
         downloads.command(actor, operation, "advance")
-    with pytest.raises(MusicError, match="music_catalogue_busy"):
-        downloads.command(actor, operation, "advance")
-    assert downloads.command(actor, operation, "status")["counts"]["pending"] == 1
+    waiting = downloads.command(actor, operation, "advance")
+    assert waiting["retry_after_seconds"] > 0
+    assert waiting["counts"]["pending"] == 1
+    assert downloads.command(actor, operation, "advance")["counts"]["pending"] == 1
     selected = contexts.create(actor, CatalogueContextEntity.RECORDING, recording)
     result = sources.search(
         actor, "Artist Song", uuid4(), UUID(str(selected["catalogue_context_id"]))
     )
     assert result["candidates"] == []
+
+
+def test_discographies_take_turns_when_the_server_has_one_slot(admission: AdmissionHarness) -> None:
+    from autplay.adapters.postgresql.models import CatalogDownloadRow
+    from autplay.application.catalog_downloads import _BULK_LOCK_NAMESPACE, CatalogDownloads
+
+    actor = admission.actor()
+    artist_ids, operations = [uuid4(), uuid4()], [uuid4(), uuid4()]
+    discovery = Mock()
+    discovery.artist_tracks.return_value = {"items": [], "next_offset": None}
+    downloads = CatalogDownloads(admission.sessions, discovery, Mock(), Mock(), bulk_slots=1)
+    for operation, artist in zip(operations, artist_ids, strict=True):
+        downloads.preview(actor, operation, "artist", artist, False)
+    with admission.sessions.begin() as occupied:
+        occupied.execute(select(func.pg_advisory_xact_lock(_BULK_LOCK_NAMESPACE, 0)))
+        for operation in operations:
+            assert downloads.command(actor, operation, "advance")["retry_after_seconds"] > 0
+    discovery.artist_tracks.assert_not_called()
+
+    def make_due(*identities: UUID) -> None:
+        with admission.sessions.begin() as session:
+            for identity in identities:
+                row = session.get_one(CatalogDownloadRow, identity)
+                row.document = {
+                    **row.document,
+                    "retry_at": (datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+                }
+
+    make_due(*operations)
+    first, second = operations
+    assert downloads.command(actor, second, "advance")["retry_after_seconds"] > 0
+    assert "retry_after_seconds" not in downloads.command(actor, first, "advance")
+    make_due(second)
+    assert "retry_after_seconds" not in downloads.command(actor, second, "advance")
+    assert [call.args[1] for call in discovery.artist_tracks.call_args_list] == artist_ids
+
+
+def test_discography_reuses_only_a_matching_recent_search_for_its_owner(
+    admission: AdmissionHarness,
+) -> None:
+    from dataclasses import replace
+
+    actor = admission.actor()
+    other = admission.actor()
+    selection = card()
+    identity, receipt = uuid4(), uuid4()
+    with admission.sessions.begin() as session:
+        PostgresCatalogueContextRepository(session).create(
+            actor.user_id, receipt, selection, datetime.now(UTC)
+        )
+    provider = Mock(spec_set=InternetMusicProvider)
+    provider.search.return_value = [
+        {"candidate_id": "candidate00", "title": "Song", "artist": "Artist", "duration_ms": 180000}
+    ]
+    service = InternetMusicService(admission.sessions, object(), provider)
+    response = service.search(actor, "Artist Song", identity, receipt)
+    assert (
+        service.reusable_catalogue_search(actor, " Artist  Song ", selection, frozenset())
+        == response
+    )
+    assert service.reusable_catalogue_search(other, "Artist Song", selection, frozenset()) is None
+    assert (
+        service.reusable_catalogue_search(
+            actor, "Artist Song", replace(selection, title="Song (Live)"), frozenset()
+        )
+        is None
+    )
+    assert (
+        service.reusable_catalogue_search(
+            actor, "Artist Song", selection, frozenset({"candidate00"})
+        )
+        is None
+    )
+    provider.search.assert_called_once_with("Artist Song")
 
 
 def test_artist_download_pages_all_recordings_and_editions_before_idempotent_start(

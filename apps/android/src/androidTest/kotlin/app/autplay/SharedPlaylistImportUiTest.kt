@@ -52,7 +52,11 @@ class SharedPlaylistImportUiTest {
                 onboardingRevision = CURRENT_ONBOARDING_REVISION, activeServerProfileId = binding.serverProfileId,
                 activeUserId = binding.userId, deviceId = binding.deviceId, accountSignedOut = false)) }
             ActivityScenario.launch(MainActivity::class.java).use {
-                openPlaylists()
+                openLibrary()
+                compose.onNodeWithTag("personal-library-search").performTextInput("unrelated search")
+                compose.onNodeWithTag("library-import").assertIsDisplayed().performClick()
+                compose.onNodeWithText("Import by link").assertIsDisplayed()
+                compose.onNodeWithText("Transfer favorites").assertIsDisplayed()
                 compose.onNodeWithText("Import playlist").performClick()
                 compose.onNodeWithText("Choose TXT or AutPlay file").performClick()
                 val automation = instrumentation.uiAutomation
@@ -152,11 +156,15 @@ class SharedPlaylistImportUiTest {
         }
     }
 
-    private fun openPlaylists() {
+    private fun openLibrary() {
         val label = localizedAppContext(InstrumentationRegistry.getInstrumentation().targetContext, app.autplay.ui.AppLanguage.English).getString(R.string.nav_library)
         val tab = androidx.compose.ui.test.hasContentDescription(label) and hasClickAction()
         compose.waitUntil(12_000) { compose.onAllNodes(tab).fetchSemanticsNodes().isNotEmpty() }
         compose.onNode(tab).performClick()
+    }
+
+    private fun openPlaylists() {
+        openLibrary()
         compose.onNodeWithTag("library-sections").performScrollToNode(hasTestTag("library-tab-Playlists"))
         compose.onNodeWithTag("library-tab-Playlists").performClick()
     }

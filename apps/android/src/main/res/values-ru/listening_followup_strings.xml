@@ -26,6 +26,10 @@
     <string name="android_update_in_progress">Скачиваем и проверяем обновление…</string>
     <string name="android_update_failed">Не удалось скачать или проверить обновление. Попробуйте ещё раз.</string>
     <string name="android_update_permission">Разрешите AutPlay устанавливать обновления в настройках Android.</string>
+    <string name="android_update_check">Проверить обновления</string>
+    <string name="android_update_checking">Проверяем обновления…</string>
+    <string name="android_update_current">Доступных обновлений нет.</string>
+    <string name="android_update_check_failed">Не удалось проверить обновления. Попробуйте ещё раз.</string>
     <string name="library_artists_added">Добавленные</string>
     <string name="library_artists_liked">Понравившиеся</string>
     <string name="library_liked_artists_empty">Пока нет понравившихся исполнителей.</string>

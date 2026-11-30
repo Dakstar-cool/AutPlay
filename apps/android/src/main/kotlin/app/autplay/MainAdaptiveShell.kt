@@ -126,7 +126,10 @@ internal fun MainAdaptiveShell(
                     likeEnabled = state.currentTrackRefId != null,
                     onLike = { state.currentTrackRefId?.let(actions.likeTrack) },
                     onDismiss = actions.dismissMiniPlayer,
-                    onChooseArtists = state.nowPlayingActions.chooseArtists.takeIf { state.nowPlayingActions.artists.size > 1 },
+                    onChooseArtists = state.nowPlayingActions.artists.singleOrNull()?.let { artist ->
+                        { state.nowPlayingActions.openArtist(artist.key.artistId.value) }
+                    } ?: state.nowPlayingActions.chooseArtists.takeIf { state.nowPlayingActions.artists.size > 1 },
+                    artworkArtist = state.nowPlayingActions.artists.firstOrNull(),
                     onPrevious = state.nowPlayingActions.previous,
                     onNext = state.nowPlayingActions.next,
                 )

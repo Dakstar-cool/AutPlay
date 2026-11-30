@@ -235,8 +235,10 @@ public fun CoreProductDetailScreen(
                     val controls = @Composable { ArtistPlaybackControls(state, target.stableId, target.label) }
                     val overview = state.serverOverview
                     if (overview != null || state.overviewLoading) {
-                        ArtistHeader(target.label, artistMbid = target.stableId, releaseId = overview?.latest?.items?.firstOrNull()?.releaseId
-                            ?: overview?.releases?.items?.firstOrNull()?.releaseId, controls = controls)
+                        ArtistHeader(target.label, artistMbid = target.stableId,
+                            trackCount = overview?.tracks?.totalCount?.takeUnless { overview.tracks.truncated },
+                            releaseId = overview?.latest?.items?.firstOrNull()?.releaseId
+                                ?: overview?.releases?.items?.firstOrNull()?.releaseId, controls = controls)
                     } else CatalogArtistHeader(target.label, target.stableId, controls)
                 } else CollectionLike(state)
                 InternetMetadataDiscoverySection(target.stableId,
@@ -245,6 +247,7 @@ public fun CoreProductDetailScreen(
                     onOpenCatalog = onOpenDetail, artistVisits = catalogVisits,
                     onPlayHeardTrack = onPlayTrack,
                     artistOverview = state.serverOverview, overviewLoading = state.overviewLoading,
+                    artistHeaderIncludesDownload = !release && !target.label.isNullOrBlank(),
                     initialTitle = target.label, initialTarget = InternetMetadataBrowseTarget(
                         if (release) InternetMetadataDiscoveryEntity.RELEASE else InternetMetadataDiscoveryEntity.ARTIST, target.stableId))
             }
@@ -259,8 +262,11 @@ public fun CoreProductDetailScreen(
             }
             state.track != null -> {
                 val detail = state.track
-                item { AutPlayArtwork(detail.title.orEmpty(), size = 220.dp, trackId = detail.localUserTrackRefId,
-                    catalogCoverId = detail.metadata?.text("mb_release_id")) }
+                item {
+                    val artwork = rememberTrackOrArtistArtworkBitmap(detail.localUserTrackRefId, detail.artistName,
+                        releaseMbid = detail.metadata?.text("mb_release_id"))
+                    AutPlayArtwork(detail.title.orEmpty(), size = 220.dp, painter = rememberArtworkPainter(artwork))
+                }
                 item {
                     DetailHeading(
                         detail.title ?: stringResource(R.string.player_nothing_playing),
@@ -444,6 +450,9 @@ public fun CoreProductDetailScreen(
                             stringResource(R.string.artist_track_heard) else null,
                         modifier = modifier.testTag("$section-track-${row.displayKey}"),
                         showPlayIcon = section != "artist" || collaborations,
+                        artworkArtist = performers.firstOrNull() ?: detail.summary,
+                        artworkArtistMbid = row.catalogPerformers.firstOrNull()?.first
+                            ?: state.artistMbid.takeIf { performers.isEmpty() || performers.first().key == detail.summary.key },
                         artistLinks = if (performers.size > 1 || row.catalogPerformers.size > 1) { {
                             val links = if (performers.size > 1) performers.map {
                                 it.name to DetailTarget(DetailKind.Artist, it.key.artistId.value)
@@ -484,19 +493,8 @@ public fun CoreProductDetailScreen(
                         artistCredits = detail.summary.portraitArtistIds,
                         artistTracks = tracks.mapNotNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId },
                         releaseId = album?.mbid, trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings }) {
-                        ArtistPlaybackControls(state, detail.summary.key.artistId.value, detail.summary.name)
+                        ArtistPlaybackControls(state, detail.summary.key.artistId.value, detail.summary.name, detail.summary, state.artistMbid)
                     }
-                }
-                if (personal.isNotEmpty()) {
-                    item { DetailSectionHeading(stringResource(R.string.detail_artist_popular)) }
-                    items(personal.take(heardLimit), key = { "personal:${it.displayKey}" }) { trackRow(it, section = "personal") }
-                    if (personal.size > heardLimit) item {
-                        OutlinedButton(onClick = { heardLimit += 25 }) { Text(stringResource(R.string.music_catalogue_more)) }
-                    }
-                }
-                item {
-                    CatalogDownloadAction("artist", detail.summary.key.artistId.value, detail.summary.name,
-                        libraryArtist = detail.summary, artistMbid = state.artistMbid)
                 }
                 val today = java.time.LocalDate.now().toString()
                 albums.firstOrNull { it.date != null && it.date <= today }?.takeUnless {
@@ -533,6 +531,13 @@ public fun CoreProductDetailScreen(
                 if (state.albumsIncomplete) item {
                     CatalogueErrorText("music_catalogue_unavailable")
                     OutlinedButton(onClick = state.retryAlbums) { Text(stringResource(R.string.music_retry)) }
+                }
+                if (personal.isNotEmpty()) {
+                    item { DetailSectionHeading(stringResource(R.string.detail_artist_popular)) }
+                    items(personal.take(heardLimit), key = { "personal:${it.displayKey}" }) { trackRow(it, section = "personal") }
+                    if (personal.size > heardLimit) item {
+                        OutlinedButton(onClick = { heardLimit += 25 }) { Text(stringResource(R.string.music_catalogue_more)) }
+                    }
                 }
                 val other = appearances.filter { it.subjectType != "RECORDING" && it.subjectType != "RELEASE" }
                 if (other.isNotEmpty()) {
@@ -703,10 +708,10 @@ internal fun ArtistLocalTarget.toDetailTarget(): DetailTarget = when (this) {
     is ArtistLocalTarget.Release -> DetailTarget(DetailKind.Release, localReleaseId)
 }
 
-private val ArtistAlbumPreviewWidth = 148.dp
+internal val ArtistAlbumPreviewWidth = 148.dp
 
 @Composable
-private fun ArtistAlbumCover(album: ArtistAlbumTile, artwork: Map<String, String?>, modifier: Modifier,
+internal fun ArtistAlbumCover(album: ArtistAlbumTile, artwork: Map<String, String?>, modifier: Modifier,
     open: (DetailTarget) -> Unit, section: String = "artist") {
     CollectionCoverTile(album.title ?: stringResource(R.string.detail_artist_release),
         artwork[album.localId] ?: album.artworkTrackId, releaseYear(album.date), modifier.testTag("$section-album-${album.key}"),

@@ -1114,17 +1114,24 @@ class TrackMetadataService:
                     .values(sha256=sha, content=artwork)
                     .on_conflict_do_nothing()
                 )
-                # Embedded cover stays preferred over external art on background refresh.
                 previous_artwork = row.document.get("artwork_source") or {}
-                replace_fallback = previous_artwork.get(
-                    "source"
-                ) == "PUBLIC_CATALOG" and evidence.source in {"SOURCE_NATIVE", "MUSICBRAINZ"}
+                # A verified repair must survive re-reading the old audio or acquisition art.
+                prefer_embedded = not previous_artwork.get("replaces_legacy_cover")
+                replace_fallback = previous_artwork.get("source") == "PUBLIC_CATALOG" and (
+                    evidence.source == "MUSICBRAINZ"
+                    or (prefer_embedded and evidence.source == "SOURCE_NATIVE")
+                )
                 if row.artwork_sha256 is None or (
                     not previous_artwork.get("locked")
-                    and (evidence.source == "EMBEDDED" or replace_fallback)
+                    and ((prefer_embedded and evidence.source == "EMBEDDED") or replace_fallback)
                 ):
                     row.artwork_sha256 = sha
-                    row.document = {**row.document, "artwork_source": asdict(evidence)}
+                    art_source = asdict(evidence)
+                    if previous_artwork.get("replaces_legacy_cover"):
+                        art_source["replaces_legacy_cover"] = previous_artwork[
+                            "replaces_legacy_cover"
+                        ]
+                    row.document = {**row.document, "artwork_source": art_source}
             if public_images:
                 match, cover_image, portrait_image = public_images
                 attach_images(session, row, match, cover_image, portrait_image)

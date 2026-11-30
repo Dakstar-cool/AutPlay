@@ -35,10 +35,10 @@ data class TrackMetadata(val revision: Long, val state: String, val fields: Json
 
 internal fun TrackMetadataEntity.decoded(): TrackMetadata = TrackMetadata.decode(Json.parseToJsonElement(payloadJson).jsonObject)
 
-private fun JsonObject?.isSourceLabel(checkPlaceholderCredit: Boolean = false): Boolean =
+private fun JsonObject?.isSourceLabel(ignoreNormalizationVersion: Boolean = false): Boolean =
     this?.get("source")?.jsonPrimitive?.contentOrNull in setOf("EMBEDDED", "SOURCE_NATIVE", "FILENAME", "SOURCE_LABEL") &&
         this?.get("locked")?.jsonPrimitive?.booleanOrNull != true &&
-        (checkPlaceholderCredit || this?.get("normalization_version")?.jsonPrimitive?.contentOrNull != "display-v9")
+        (ignoreNormalizationVersion || this?.get("normalization_version")?.jsonPrimitive?.contentOrNull != "display-v9")
 
 internal fun TrackMetadata?.allowsRawArtistAlias(): Boolean {
     val proof = this?.provenance?.get("artist") as? JsonObject
@@ -46,14 +46,18 @@ internal fun TrackMetadata?.allowsRawArtistAlias(): Boolean {
         proof?.get("source")?.jsonPrimitive?.contentOrNull != "USER"
 }
 
-internal fun TrackMetadata?.names(rawTitle: String?, rawArtist: String?): TrackNames {
+internal fun TrackMetadata?.names(rawTitle: String?, rawArtist: String?, displayOnly: Boolean = true): TrackNames {
     val hasTitle = this?.fields?.containsKey("title") == true
     val hasArtist = this?.fields?.containsKey("artist") == true
     val artist = if (hasArtist) this?.text("artist") else rawArtist
     val placeholderCredit = isPlaceholderArtist(artist)
+    val titleProof = this?.provenance?.get("title") as? JsonObject
+    val cleanTitle = titleProof.isSourceLabel(placeholderCredit)
     return trackNames(rawTitle, artist, this?.text("title"), hasTitle, hasArtist,
-        (this?.provenance?.get("title") as? JsonObject).isSourceLabel(placeholderCredit),
-        (this?.provenance?.get("artist") as? JsonObject).isSourceLabel(placeholderCredit))
+        cleanTitle,
+        (this?.provenance?.get("artist") as? JsonObject).isSourceLabel(placeholderCredit),
+        projectedSourceTitle = !cleanTitle && titleProof.isSourceLabel(ignoreNormalizationVersion = true),
+        displayOnly = displayOnly)
 }
 
 /** The caller owns the Room transaction, including the FTS refresh. */

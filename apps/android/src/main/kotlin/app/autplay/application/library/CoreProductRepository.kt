@@ -37,7 +37,9 @@ class CoreProductRepository(
         require(limit > 0)
         return database.libraryDao().browseLibrary(effectiveProfile(profileId), if (limit == Int.MAX_VALUE) -1 else limit, removed)
             .mapLatest { rows -> withContext(Dispatchers.Default) { rows.map { row ->
-                val names = trackNames(row.nameInput, row.artistName, row.title, row.hasTitle, row.hasArtist, row.cleanSourceTitle, row.cleanSourceArtist)
+                val names = trackNames(row.nameInput, row.artistName, row.title, row.hasTitle, row.hasArtist,
+                    row.cleanSourceTitle, row.cleanSourceArtist,
+                    projectedSourceTitle = row.projectedSourceTitle, displayOnly = true)
                 row.copy(title = names.title, artistName = names.artist)
             } } }
     }
@@ -127,8 +129,7 @@ class CoreProductRepository(
 
     internal fun releaseSummaries(profileId: String?, limit: Int): Flow<List<CoreReleaseSummary>> =
         combine(database.catalogProjectionDao().releasesForProfile(effectiveProfile(profileId), limit),
-            metadataAlbums.observe(profileId), database.catalogProjectionDao().libraryEditionTracks(effectiveProfile(profileId)),
-            database.catalogProjectionDao().taggedAlbumTracks(effectiveProfile(profileId), emptyList(), true, true)) { canonical, groups, tracks, tagged ->
+            metadataAlbums.observe(profileId), database.catalogProjectionDao().libraryEditionTracks(effectiveProfile(profileId))) { canonical, groups, tracks ->
             val editions = tracks.groupBy { it.releaseId }
             val matched = editions.values.mapNotNull { it.first().releaseMbid }.groupingBy { it }.eachCount().filterValues { it == 1 }.keys
             val legacyIds = canonical.associate { it.release.serverReleaseId to it.release.localReleaseId }
@@ -144,7 +145,7 @@ class CoreProductRepository(
                     mbid = album.group.releaseId.takeIf { album.group.provider == "MUSICBRAINZ" }) } +
                 summaries + canonical.filterNot { it.release.serverReleaseId in editions }.map { (release, artworkTrackId) ->
                     CoreReleaseSummary(release.localReleaseId, release.title, release.displayArtist, release.releaseDateText, artworkTrackId = artworkTrackId)
-                } + tagged.summaries()).sortedWith(compareByDescending<CoreReleaseSummary> { it.releaseDateText }
+                }).sortedWith(compareByDescending<CoreReleaseSummary> { it.releaseDateText }
                 .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }.thenBy { it.stableId }).take(limit)
         }
 
@@ -164,8 +165,7 @@ class CoreProductRepository(
             row.releaseDate, artworkTrackId = coverTracks[row.releaseId], mbid = row.releaseMbid, releaseGroup = row.releaseGroupId) } +
             metadata.map { album -> CoreReleaseSummary(album.group.stableId, album.group.title, album.group.albumArtist,
                 album.group.releaseDate, artworkTrackId = album.artworkTrackId,
-                mbid = album.group.releaseId.takeIf { album.group.provider == "MUSICBRAINZ" }) } +
-            pages.flatMap { catalog.taggedAlbumTracks(profile, it, false, false).first() }.summaries()
+                mbid = album.group.releaseId.takeIf { album.group.provider == "MUSICBRAINZ" }) }
     }
 
     fun artistChanges(): Flow<Unit> = database.invalidationTracker.createFlow(
@@ -297,13 +297,6 @@ class CoreProductRepository(
         }
         val profile = effectiveProfile(profileId)
         val catalog = database.catalogProjectionDao()
-        if (localReleaseId.startsWith("tag-album:")) {
-            val rows = catalog.taggedAlbumTracks(profile, emptyList(), true, false).first().filter { it.albumKey() == localReleaseId }
-            val first = rows.firstOrNull() ?: return null
-            return CoreReleaseDetail(localReleaseId, null, first.album, first.albumArtist, rows.firstNotNullOfOrNull { it.date },
-                null, null, rows.map { CoreReleaseDetailTrack("tag-member:${it.trackId}", it.recording, it.disc, it.position,
-                    it.position?.toString(), it.title.orEmpty(), it.artist.orEmpty(), it.duration, it.trackId) }, rows.coverTrackId())
-        }
         val editionId = when {
             localReleaseId.startsWith(EDITION_PREFIX) -> localReleaseId.removePrefix(EDITION_PREFIX)
             localReleaseId.startsWith(METADATA_ALBUM_PREFIX + "musicbrainz:release:") -> {
@@ -664,18 +657,3 @@ internal fun combineArtistEditions(id: String, editions: List<CoreReleaseDetail>
 
 internal const val EDITION_PREFIX = "catalog-edition:"
 internal fun editionTargetId(id: String) = EDITION_PREFIX + id
-
-internal fun app.autplay.data.local.dao.TaggedAlbumTrack.albumKey(): String {
-    val key = albumArtist.trim().lowercase(java.util.Locale.ROOT) + "\u0000" + album.trim().lowercase(java.util.Locale.ROOT)
-    return "tag-album:" + java.util.UUID.nameUUIDFromBytes(key.toByteArray(Charsets.UTF_8))
-}
-
-private fun List<app.autplay.data.local.dao.TaggedAlbumTrack>.coverTrackId(): String =
-    (firstOrNull { it.hasArtwork } ?: first()).trackId
-
-private fun List<app.autplay.data.local.dao.TaggedAlbumTrack>.summaries(): List<CoreReleaseSummary> =
-    groupBy { it.albumKey() }.map { (id, tracks) ->
-        val first = tracks.first()
-        CoreReleaseSummary(id, first.album, first.albumArtist, tracks.firstNotNullOfOrNull { it.date },
-            tracks.size, tracks.coverTrackId())
-    }

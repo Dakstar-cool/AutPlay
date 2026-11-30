@@ -304,6 +304,27 @@ class ArtistIdProjectionTest {
         } finally { db.close() }
     }
 
+    @Test fun trackWithCommaInArtistCreditOpensOneArtistWithTheRecording(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val name = "comma-artist-${System.nanoTime()}.db"
+        val db = AutPlayDatabase.open(context, name)
+        try {
+            val band = "Chunk! No, Captain Chunk!"
+            db.catalogProjectionDao().upsertRecordings(listOf(recording("r1", RECORDING_ONE, "Come On (Demo 2007)")))
+            db.libraryDao().upsertTrackRefs(listOf(track("comma-track", "r1", RECORDING_ONE, PROFILE_ONE)
+                .copy(rawArtist = band, rawTitle = "Come On (Demo 2007)")))
+            val port = RoomArtistCatalogPort(db)
+            val profile = ServerProfileId(PROFILE_ONE)
+            val artist = port.observeTrackArtists(profile, "comma-track").first().single()
+            assertEquals(band, artist.name)
+            assertEquals(artist.key, port.search(profile, band).first().single().key)
+            assertEquals("Come On (Demo 2007)", port.allAppearances(artist.key).single().title)
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     private fun recording(localId: String, serverId: String, title: String) = RecordingProjectionEntity(
         localId, serverId, null, title, title.lowercase(), "Same", "same", "{}", 180_000,
         "SONG", null, 0, null, 1, 1,

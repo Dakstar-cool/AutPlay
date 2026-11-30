@@ -7,6 +7,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ArtistNavigationTest {
+    @Test fun commasInBareCreditsKeepArtistNamesWhole() {
+        val band = "Chunk! No, Captain Chunk!"
+        assertEquals(listOf(band), app.autplay.application.artist.displayArtists(band))
+        assertEquals(listOf("Earth, Wind & Fire"), app.autplay.application.artist.displayArtists("Earth, Wind & Fire"))
+        assertEquals(listOf(band, "Guest"), app.autplay.application.artist.displayArtists("$band feat. Guest"))
+        assertEquals(listOf("First", "Second"), app.autplay.application.artist.displayArtists("First; Second"))
+    }
+
     @Test fun explicitGuestsMoveTogetherWithTheTitle() {
         fun check(title: String, artist: String, expectedTitle: String, expectedArtist: String) {
             val names = app.autplay.application.artist.trackNames(title, artist)
@@ -42,6 +50,10 @@ class ArtistNavigationTest {
             Triple("The Session", "Artist", "The Session"),
             Triple("По разные стороны (Mood Video)", "Максим Свобода", "По разные стороны"),
             Triple("Song [Mood Video] (Acoustic)", "Artist", "Song (Acoustic)"),
+            Triple("Song [ОФИЦИАЛЬНАЯ ПРЕМЬЕРА ТРЕКА!] (Acoustic)", "Artist", "Song (Acoustic)"),
+            Triple("Song (Live) — официальная премьера трека", "Artist", "Song (Live)"),
+            Triple("Song официальная премьера трека!", "Artist", "Song"),
+            Triple("Официальная премьера трека", "Artist", "Официальная премьера трека"),
             Triple("Mood Video", "Artist", "Mood Video"),
             Triple("Hello @someone", "Artist", "Hello @someone"),
             Triple("молчи speed up", "кис-кис", "молчи (Sped Up)"),
@@ -56,6 +68,61 @@ class ArtistNavigationTest {
             assertEquals(artist, names.artist)
             assertEquals(expected, app.autplay.application.artist.trackNames(expected, artist).title)
         }
+    }
+
+    @Test fun publicationAndPromotionNoticesAreRemovedFromSourceTitles() {
+        val premieres = listOf(
+            "Премьера трека", "Премьера песни", "Премьера сингла", "Премьера клипа",
+            "Официальная премьера", "Official Track Premiere",
+        )
+        val otherNotices = listOf(
+            "Официальное аудио", "Официальный видеоклип", "Лирик-видео", "Текст песни",
+            "Видео с текстом", "Новый трек", "Новая песня", "Новинка 2026", "New Song",
+            "Официальный клип", "Official Music Video", "Official Audio",
+        )
+        fun sourceTitle(value: String) = app.autplay.application.artist.trackNames(value, null).title
+
+        for (notice in premieres + otherNotices) {
+            assertEquals("Song (Live)", sourceTitle("Song [$notice] (Live)"))
+            assertEquals("Song (Live)", sourceTitle("Song (Live) — $notice"))
+        }
+        for (notice in premieres) {
+            assertEquals("Song", sourceTitle("Song $notice"))
+        }
+        assertEquals("Song (Live)", sourceTitle("Song — Новый трек | Official Track Premiere (Live)"))
+        for (literal in listOf(
+            "Премьера", "Официальная премьера трека - Song", "Очень новая песня",
+            "Я пишу текст песни", "Song (Remix 2026)",
+        )) {
+            assertEquals(literal, sourceTitle(literal))
+        }
+    }
+
+    @Test fun auditedNoticesAndVersionsAreCleanedInDisplayedTitles() {
+        val cases = listOf(
+            "Курорт (Премьера клипа, 2020)" to "Курорт",
+            "Мен таулума | Премьера трека 2026" to "Мен таулума",
+            "Выпуская дым | 2019 Премьера" to "Выпуская дым",
+            "Лететь как птица (Премьера)" to "Лететь как птица",
+            "Suffer (Music Video)" to "Suffer",
+            "Fighter (Official HD Video)" to "Fighter",
+            "Sapés comme jamais (Clip officiel)" to "Sapés comme jamais",
+            "We Are The Hearts (Lyrics) [CC]" to "We Are The Hearts",
+            "Моё молчание (Lyric video 2024)" to "Моё молчание",
+            "Firefly [NCS Release]" to "Firefly",
+            "Smile (Calvin Logue Edit) [FREE DOWNLOAD]" to "Smile",
+            "Song (Original Mix / Visualizer) [Preview]" to "Song",
+            "Zombie (No Need To Argue - Full Album)" to "Zombie",
+            "Прочь от всех (альбом «Прочь от всех», 2016)" to "Прочь от всех",
+            "Song (Album Version (Explicit)) - Song with Lyrics" to "Song",
+            "Снег (Live Music Video 2023) | Official Snippet" to "Снег",
+            "Live and Let Die" to "Live and Let Die",
+            "Preview" to "Preview",
+        )
+        for ((raw, title) in cases) {
+            assertEquals(title, app.autplay.application.artist.trackNames(raw, null, displayOnly = true).title)
+        }
+        assertEquals("Video", app.autplay.application.artist.trackNames("Artist - Video", "Artist", displayOnly = true).title)
     }
 
     @Test fun downloadSiteTagsAreRemovedFromSourceTitlesAndCredits() {

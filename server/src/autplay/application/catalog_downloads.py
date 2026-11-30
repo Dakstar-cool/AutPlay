@@ -3,10 +3,11 @@
 import re
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from math import ceil
 from typing import Any
 from uuid import UUID, uuid5
 
-from sqlalchemy import func, select
+from sqlalchemy import DateTime, cast, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
@@ -51,6 +52,16 @@ _PERFORMANCE = re.compile(
 )
 _VERSION_NOTE = re.compile(r"[\[(]([^\])]+)[\])]|[ \t]+[-\u2013\u2014][ \t]+(.+)$")
 _DOWNLOAD_IDLE_TIMEOUT = timedelta(hours=1)
+_QUEUE_POLL_SECONDS = 2
+_QUEUE_TURN_GRACE = timedelta(seconds=15)
+_QUEUE_WAIT_ERRORS = {
+    "music_catalogue_busy": _QUEUE_POLL_SECONDS,
+    "music_discovery_busy": _QUEUE_POLL_SECONDS,
+    "music_search_rate_limit": 60,
+    "music_queue_full": 4,
+}
+_VAULT_BATCH_SIZE = 50
+_BULK_LOCK_NAMESPACE = 1803122344
 
 
 def _studio_recording(card: dict[str, Any]) -> bool:
@@ -69,6 +80,8 @@ class CatalogDownloads:
         discovery: MusicDiscoveryService,
         contexts: CatalogueContextService,
         sources: InternetMusicService,
+        *,
+        bulk_slots: int = 1,
     ) -> None:
         self.sessions, self.discovery, self.contexts, self.sources = (
             sessions,
@@ -76,6 +89,7 @@ class CatalogDownloads:
             contexts,
             sources,
         )
+        self.bulk_slots = bulk_slots
 
     def preview(
         self, actor: Principal, operation: UUID, kind: str, target: UUID, alternatives: bool
@@ -156,17 +170,89 @@ class CatalogDownloads:
                     self._check_capacity(session, actor, now)
                     row.updated_at = now
                     return self._view(row)
-                if phase == "discovery":
-                    self._discover(actor, state)
-                elif phase == "inspect":
-                    self._inspect(actor, operation, state)
-                elif phase == "downloading":
-                    self._download(actor, operation, state)
+                if phase in {"discovery", "inspect", "downloading"}:
+                    state = self._advance(session, actor, row, state, now)
             else:
                 raise MusicError("catalog_download_action_invalid", "Unknown command.", 422)
             if state != row.document:
                 row.document, row.updated_at = state, datetime.now(UTC)
             return self._view(row)
+
+    def _advance(
+        self,
+        session: Session,
+        actor: Principal,
+        row: CatalogDownloadRow,
+        state: dict[str, Any],
+        now: datetime,
+    ) -> dict[str, Any]:
+        retry_at = state.get("retry_at")
+        if retry_at and datetime.fromisoformat(retry_at) > now:
+            return state
+        bulk = state["scope"]["kind"] != "recording"
+        if bulk and not self._take_turn(session, row, state, now):
+            return self._wait(row.document, _QUEUE_POLL_SECONDS, now)
+        phase = state["phase"]
+        try:
+            if phase == "discovery":
+                self._discover(actor, state)
+            elif phase == "inspect":
+                self._inspect(actor, row.operation_id, state)
+            else:
+                self._download(actor, row.operation_id, state)
+        except MusicError as error:
+            fallback = _QUEUE_WAIT_ERRORS.get(error.code)
+            if not bulk or not error.retryable or fallback is None:
+                raise
+            return self._wait(
+                row.document, error.retry_after_seconds or fallback, datetime.now(UTC)
+            )
+        state.pop("retry_at", None)
+        state.pop("queued_at", None)
+        return state
+
+    def _take_turn(
+        self,
+        session: Session,
+        row: CatalogDownloadRow,
+        state: dict[str, Any],
+        now: datetime,
+    ) -> bool:
+        owner_lock = func.hashtextextended(f"catalog-download-turn:{row.user_id}", 0)
+        if not session.scalar(select(func.pg_try_advisory_xact_lock(owner_lock))):
+            return False
+        retry_at = cast(CatalogDownloadRow.document["retry_at"].astext, DateTime(timezone=True))
+        queued_at = cast(CatalogDownloadRow.document["queued_at"].astext, DateTime(timezone=True))
+        since = datetime.fromisoformat(state["queued_at"]) if state.get("queued_at") else now
+        # A due operation that stopped polling can hold its place only for a short grace period.
+        if (
+            session.scalar(
+                select(CatalogDownloadRow.operation_id)
+                .where(
+                    CatalogDownloadRow.user_id == row.user_id,
+                    CatalogDownloadRow.operation_id != row.operation_id,
+                    CatalogDownloadRow.updated_at >= now - _DOWNLOAD_IDLE_TIMEOUT,
+                    retry_at.between(now - _QUEUE_TURN_GRACE, now),
+                    (queued_at < since)
+                    | ((queued_at == since) & (CatalogDownloadRow.operation_id < row.operation_id)),
+                )
+                .limit(1)
+            )
+            is not None
+        ):
+            return False
+        return any(
+            session.scalar(select(func.pg_try_advisory_xact_lock(_BULK_LOCK_NAMESPACE, slot)))
+            for slot in range(self.bulk_slots)
+        )
+
+    @staticmethod
+    def _wait(state: dict[str, Any], seconds: int, now: datetime) -> dict[str, Any]:
+        return {
+            **state,
+            "queued_at": state.get("queued_at") or now.isoformat(),
+            "retry_at": (now + timedelta(seconds=seconds)).isoformat(),
+        }
 
     def device_files(self, actor: Principal, operation: UUID, offset: int) -> dict[str, Any]:
         """Resolve a stable page of the completed selection for download on this device."""
@@ -428,15 +514,17 @@ class CatalogDownloads:
         if not pending:
             state["phase"] = "preview"
             return
-        mbid, item = min(pending, key=lambda entry: (entry[1].get("priority", 1), entry[0]))
         cache = self.discovery.page_cache
-        if cache:
-            batch = {key for key, _ in pending[:49]} | {mbid}
-            available = cache.available_recordings(actor.user_id, list(batch))
-            for key in available:
-                state["recordings"][key]["state"] = "vault"
-            if mbid in available:
-                return
+        offset = state.get("vault_scan_offset", 0)
+        recordings = state["recordings"]
+        if cache is not None and offset < len(recordings):
+            keys = sorted(recordings)[offset : offset + _VAULT_BATCH_SIZE]
+            batch = [key for key in keys if recordings[key]["state"] == "pending"]
+            for key in cache.available_recordings(actor.user_id, batch):
+                recordings[key]["state"] = "vault"
+            state["vault_scan_offset"] = offset + len(keys)
+            return
+        mbid, item = min(pending, key=lambda entry: (entry[1].get("priority", 1), entry[0]))
         expected = item.get("source_title", item["title"])
         if (
             not expected
@@ -463,18 +551,26 @@ class CatalogDownloads:
                 duration_ms=item["duration_ms"],
                 recording_title=item["title"] if item["title"] != expected else None,
             )
-        with self.sessions.begin() as session:
-            if session.get(InternetCatalogueContextRow, context_id) is None:
-                if state["scope"]["kind"] != "recording":
-                    _acquire_sync_owner_publish_lock(session, actor.user_id)
-                    check_catalogue_selection_rate(
-                        session, actor.user_id, datetime.now(UTC), bulk=True
-                    )
-                PostgresCatalogueContextRepository(session).create(
-                    actor.user_id, context_id, card, datetime.now(UTC)
-                )
+        bulk = state["scope"]["kind"] != "recording"
+        excluded = frozenset(item.get("failed_candidates", ()))
         try:
-            result = self.sources.search(actor, item["query"], search_id, context_id)
+            result = (
+                self.sources.reusable_catalogue_search(actor, item["query"], card, excluded)
+                if bulk
+                else None
+            )
+            if result is None:
+                with self.sessions.begin() as session:
+                    if session.get(InternetCatalogueContextRow, context_id) is None:
+                        if bulk:
+                            _acquire_sync_owner_publish_lock(session, actor.user_id)
+                            check_catalogue_selection_rate(
+                                session, actor.user_id, datetime.now(UTC), bulk=True
+                            )
+                        PostgresCatalogueContextRepository(session).create(
+                            actor.user_id, context_id, card, datetime.now(UTC)
+                        )
+                result = self.sources.search(actor, item["query"], search_id, context_id)
         except MusicError as exc:
             if exc.code == "music_catalogue_context_expired":
                 item["attempt"] = attempt + 1
@@ -486,7 +582,7 @@ class CatalogDownloads:
         matches = [
             c
             for c in result["candidates"]
-            if c["candidate_id"] not in item.get("failed_candidates", ())
+            if c["candidate_id"] not in excluded
             and card.corroborates(
                 title=c["title"], artist=c["artist"], measured_duration_ms=c["duration_ms"]
             )
@@ -497,7 +593,7 @@ class CatalogDownloads:
         candidate = matches[0]
         item.update(
             state="available",
-            search=str(search_id),
+            search=result["search_id"],
             candidate=candidate["candidate_id"],
             alternate_candidates=[c["candidate_id"] for c in matches[1:]],
         )
@@ -546,7 +642,11 @@ class CatalogDownloads:
             source_mbid, item = available
             try:
                 status = self.sources.select(
-                    actor, UUID(item["search"]), item["candidate"], recording_mbid=UUID(source_mbid)
+                    actor,
+                    UUID(item["search"]),
+                    item["candidate"],
+                    recording_mbid=UUID(source_mbid),
+                    bulk=state["scope"]["kind"] != "recording",
                 )
             except MusicError as exc:
                 if exc.code == "music_search_expired":
@@ -591,8 +691,15 @@ class CatalogDownloads:
         counts = dict.fromkeys(("pending", "vault", "queued", "available", "missing", "failed"), 0)
         for item in items.values():
             counts[item["state"]] += 1
+        retry_at = state.get("retry_at")
+        retry_after = (
+            ceil((datetime.fromisoformat(retry_at) - datetime.now(UTC)).total_seconds())
+            if retry_at
+            else 0
+        )
         return {
             "operation_id": str(row.operation_id),
+            **({"retry_after_seconds": retry_after} if retry_after > 0 else {}),
             "phase": state["phase"],
             "counts": counts,
             "total": len(items),

@@ -1,0 +1,14 @@
+# Metadata discovery works without download credentials or a database.
+# Set auto_download=true in the operator's private copy to enqueue Vault jobs.
+[popular_releases]
+auto_download = false
+sources = ["apple", "listenbrainz", "musicbrainz", "deezer", "lastfm", "spotify", "chartmetric"]
+countries = ["us", "gb", "ru"]
+days = 30
+daily_limit = 20
+source_limit = 50
+enrichment_limit = 60
+interval_hours = 12
+require_first_release = true
+# Spotify Dev Mode can browse explicitly configured artists instead of new-releases.
+spotify_artist_ids = []

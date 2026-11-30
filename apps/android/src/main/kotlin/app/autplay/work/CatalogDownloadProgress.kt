@@ -14,6 +14,7 @@ internal data class CatalogDownloadProgress(
     val pending: Int,
     val saved: Int,
     val unavailable: Int,
+    val retryAfterSeconds: Int = 0,
 ) {
     val processed: Int get() = when (phase) {
         "inspect", "preview" -> total - pending
@@ -23,12 +24,12 @@ internal data class CatalogDownloadProgress(
         saved.coerceIn(0, total).toDouble() / total
 
     fun asData() = workDataOf("phase" to phase, "total" to total, "pending" to pending,
-        "saved" to saved, "unavailable" to unavailable)
+        "saved" to saved, "unavailable" to unavailable, "retryAfterSeconds" to retryAfterSeconds)
 
     companion object {
         fun from(data: Data): CatalogDownloadProgress? = data.getString("phase")?.let { phase ->
             CatalogDownloadProgress(phase, data.getInt("total", 0), data.getInt("pending", 0),
-                data.getInt("saved", 0), data.getInt("unavailable", 0))
+                data.getInt("saved", 0), data.getInt("unavailable", 0), data.getInt("retryAfterSeconds", 0))
         }
 
         fun from(state: JsonObject): CatalogDownloadProgress? {
@@ -36,7 +37,9 @@ internal data class CatalogDownloadProgress(
             val counts = state["counts"]?.jsonObject ?: return null
             fun count(key: String) = counts[key]?.jsonPrimitive?.intOrNull ?: 0
             val total = state["total"]?.jsonPrimitive?.intOrNull ?: counts.values.sumOf { it.jsonPrimitive.intOrNull ?: 0 }
-            return CatalogDownloadProgress(phase, total, count("pending"), count("vault"), count("missing") + count("failed"))
+            val retryAfter = state["retry_after_seconds"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 86_400) ?: 0
+            return CatalogDownloadProgress(phase, total, count("pending"), count("vault"),
+                count("missing") + count("failed"), retryAfter)
         }
     }
 }

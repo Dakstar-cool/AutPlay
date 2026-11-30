@@ -24,6 +24,7 @@ import app.autplay.R
 import app.autplay.application.portableaccount.PortableAccountStatus
 import app.autplay.application.portableaccount.PortableAccountCrypto
 import app.autplay.application.social.normalizeSocialPublicId
+import app.autplay.ui.AccountPasswordField
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.PreferenceSection
 import app.autplay.ui.SecureAccountWindow
@@ -35,7 +36,7 @@ internal data class PortableAccountActions(
     val create: suspend (String, CharArray) -> Boolean = { _, password -> password.fill('\u0000'); false },
     val connect: suspend (String, CharArray, Boolean) -> Boolean = { _, password, _ -> password.fill('\u0000'); false },
     val removeEmptyLocalAccount: suspend (String, CharArray) -> Boolean = { _, _ -> false },
-    val signOut: suspend (String, CharArray) -> Boolean = { _, _ -> false },
+    val signOut: suspend () -> Boolean = { false },
     val revokeOtherDevice: suspend (app.autplay.domain.DeviceId, String, CharArray) -> Boolean = { _, _, _ -> false },
     val exportRecovery: () -> Unit = {}, val retry: () -> Unit = {},
     val importRecovery: () -> Unit = {}, val clearRecoveryFile: () -> Unit = {},
@@ -48,7 +49,8 @@ internal data class PortableAccountActions(
 internal fun PortableAccountCard(state: PortableAccountUiState, actions: PortableAccountActions) {
     val status = state.status
     val scope = rememberCoroutineScope()
-    var login by remember(status.publicId, state.suggestedId) { mutableStateOf(status.publicId ?: state.suggestedId.orEmpty()) }
+    val knownLogin = status.publicId ?: status.serverPublicId
+    var login by remember(knownLogin, state.suggestedId) { mutableStateOf(knownLogin ?: state.suggestedId.orEmpty()) }
     var password by remember { mutableStateOf("") }
     var repeated by remember { mutableStateOf("") }
     var working by remember { mutableStateOf(false) }
@@ -58,9 +60,14 @@ internal fun PortableAccountCard(state: PortableAccountUiState, actions: Portabl
     var exportedCode by remember { mutableStateOf("") }
     var showSignOut by remember { mutableStateOf(false) }
     val hasAccount = status.publicId != null
-    val needsPassword = !state.bound && (!hasAccount || state.trustedServer)
-    if (showSignOut) AccountSignOutDialog(status.publicId.orEmpty(), status.recoveryUnsaved,
-        onDismiss = { showSignOut = false }, onConfirm = actions.signOut)
+    val setupServerPassword = state.bound && status.serverPublicId != null && !status.serverCopyReady
+    val needsPassword = setupServerPassword || !state.bound && (!hasAccount || state.trustedServer)
+    if (showSignOut) AccountSignOutDialog(
+        recoveryUnsaved = status.recoveryUnsaved,
+        onDismiss = { showSignOut = false },
+        onConfirm = actions.signOut,
+        needsServerPasswordSetup = setupServerPassword,
+    )
     PreferenceSection(stringResource(R.string.portable_account_title), AutPlayIcon.Profile,
         stringResource(R.string.portable_account_summary), initiallyExpanded = !hasAccount || state.trustedServer || status.recoveryUnsaved) {
         SecureAccountWindow(needsPassword || recoveryMode || exportedCode.isNotEmpty())
@@ -97,16 +104,15 @@ internal fun PortableAccountCard(state: PortableAccountUiState, actions: Portabl
                 Text(stringResource(R.string.portable_account_pending))
                 Button(onClick = actions.retry, enabled = !working && !status.busy) { Text(stringResource(R.string.profile_retry)) }
             } else if (needsPassword && !recoveryMode) {
-                OutlinedTextField(value = login, onValueChange = { login = it.take(24) }, enabled = !working && !hasAccount,
+                if (setupServerPassword) Text(stringResource(R.string.account_setup_sign_in_hint))
+                OutlinedTextField(value = login, onValueChange = { login = it.take(24) }, enabled = !working && knownLogin == null,
                     label = { Text(stringResource(R.string.portable_account_login)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = password, onValueChange = { password = it.take(256) }, enabled = !working,
-                    label = { Text(stringResource(R.string.portable_account_password)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                AccountPasswordField(value = password, onValueChange = { password = it.take(256) },
+                    label = R.string.portable_account_password, enabled = !working, modifier = Modifier.fillMaxWidth())
                 if (!hasAccount) {
                     Text(stringResource(R.string.portable_account_password_rules), style = MaterialTheme.typography.bodySmall)
-                    OutlinedTextField(value = repeated, onValueChange = { repeated = it.take(256) }, enabled = !working,
-                        label = { Text(stringResource(R.string.portable_account_password_repeat)) }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    AccountPasswordField(value = repeated, onValueChange = { repeated = it.take(256) },
+                        label = R.string.portable_account_password_repeat, enabled = !working, modifier = Modifier.fillMaxWidth())
                 }
                 fun submit(connect: Boolean, register: Boolean) {
                     val material = password.toCharArray()
@@ -118,13 +124,13 @@ internal fun PortableAccountCard(state: PortableAccountUiState, actions: Portabl
                 }
                 if (!hasAccount || state.bound) Button(enabled = !working && !status.busy && normalizeSocialPublicId(login) != null &&
                     (hasAccount || password == repeated && PortableAccountCrypto.validPassword(password.toCharArray())), onClick = { submit(false, false) }) {
-                    Text(stringResource(if (hasAccount) R.string.portable_account_copy_to_server else R.string.portable_account_create))
+                    Text(stringResource(if (setupServerPassword) R.string.account_setup_sign_in else R.string.portable_account_create))
                 }
-                if (state.trustedServer) Button(enabled = !working && !status.busy && normalizeSocialPublicId(login) != null && password.isNotEmpty(), onClick = { submit(true, hasAccount) }) {
+                if (!state.bound && state.trustedServer) Button(enabled = !working && !status.busy && normalizeSocialPublicId(login) != null && password.isNotEmpty(), onClick = { submit(true, hasAccount) }) {
                     Text(stringResource(if (hasAccount) R.string.portable_account_connect else R.string.portable_account_sign_in))
                 }
             }
-            if (hasAccount && !status.pendingEnrollment) {
+            if ((hasAccount || state.bound) && !status.pendingEnrollment) {
                 OutlinedButton(onClick = { showSignOut = true }, enabled = !working && !status.busy) {
                     Text(stringResource(R.string.account_sign_out))
                 }

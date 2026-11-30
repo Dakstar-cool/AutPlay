@@ -23,13 +23,11 @@ data class LibraryReleaseRow(@Embedded val release: ReleaseProjectionEntity, val
 data class EditionCoverTrack(val releaseId: String, val trackRef: String?)
 data class LibraryPlaylistRow(@Embedded val playlist: PlaylistEntity, val artworkTrackId: String?)
 
-data class TaggedAlbumTrack(val trackId: String, val recording: String?, val album: String, val albumArtist: String,
-    val artist: String?, val title: String?, val date: String?, val duration: Long?, val disc: Int?, val position: Int?,
-    val hasArtwork: Boolean = false)
 
 data class LibraryArtistTrack(val trackId: String, val recordingId: String?, val title: String?, val artist: String?,
     val nameInput: String? = title, val hasTitle: Boolean = false, val hasArtist: Boolean = false,
-    val cleanSourceTitle: Boolean = false, val cleanSourceArtist: Boolean = false)
+    val cleanSourceTitle: Boolean = false, val cleanSourceArtist: Boolean = false,
+    val projectedSourceTitle: Boolean = false)
 
 data class LibraryBrowseRow(
     val localLibraryEntryId: String?,
@@ -44,6 +42,7 @@ data class LibraryBrowseRow(
     val onDevice: Boolean = false,
     val nameInput: String? = title, val hasTitle: Boolean = false, val hasArtist: Boolean = false,
     val cleanSourceTitle: Boolean = false, val cleanSourceArtist: Boolean = false,
+    val projectedSourceTitle: Boolean = false,
 )
 
 // Every personal collection view uses the same three independent reasons for membership.
@@ -82,6 +81,9 @@ interface CatalogProjectionDao {
                CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
                      AND coalesce(json_extract(m.payload_json,'$.provenance.title.normalization_version'),'') <> 'display-v9'
                      AND coalesce(json_extract(m.payload_json,'$.provenance.title.locked'),0)=0 THEN 1 ELSE 0 END AS cleanSourceTitle,
+               CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
+                     AND json_extract(m.payload_json,'$.provenance.title.normalization_version') = 'display-v9'
+                     AND coalesce(json_extract(m.payload_json,'$.provenance.title.locked'),0)=0 THEN 1 ELSE 0 END AS projectedSourceTitle,
                CASE WHEN json_extract(m.payload_json,'$.provenance.artist.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
                      AND coalesce(json_extract(m.payload_json,'$.provenance.artist.normalization_version'),'') <> 'display-v9'
                      AND coalesce(json_extract(m.payload_json,'$.provenance.artist.locked'),0)=0 THEN 1 ELSE 0 END AS cleanSourceArtist,
@@ -156,28 +158,6 @@ interface CatalogProjectionDao {
         WHERE e.profile=:profile AND e.deleted=0 AND u.local_user_track_ref_id IN (:tracks)""")
     suspend fun editionsForTracks(profile: String, tracks: List<String>): List<CatalogEditionTrack>
 
-    @Query(LIBRARY_MEMBERSHIP + """SELECT u.local_user_track_ref_id AS trackId, u.local_recording_id AS recording,
-        coalesce(json_extract(m.payload_json,'$.fields.album'),u.raw_album,'') AS album,
-        coalesce(json_extract(m.payload_json,'$.fields.album_artist'),json_extract(m.payload_json,'$.fields.artist'),u.raw_artist,'') AS albumArtist,
-        coalesce(json_extract(m.payload_json,'$.fields.artist'),u.raw_artist) AS artist,
-        coalesce(json_extract(m.payload_json,'$.fields.title'),u.raw_title) AS title,
-        json_extract(m.payload_json,'$.fields.release_date') AS date, u.raw_duration_ms AS duration,
-        CAST(json_extract(m.payload_json,'$.fields.disc_number') AS INTEGER) AS disc,
-        CAST(json_extract(m.payload_json,'$.fields.track_number') AS INTEGER) AS position,
-        m.artwork_sha256 IS NOT NULL AS hasArtwork
-        FROM user_track_ref u LEFT JOIN track_metadata_projection m ON m.server_profile_id=u.server_profile_id
-            AND m.local_user_track_ref_id=u.local_user_track_ref_id
-        WHERE u.server_profile_id=:profileId AND u.deleted_at_ms IS NULL
-            AND (:allTracks OR u.local_user_track_ref_id IN (:ids))
-            AND (:personal=0 OR u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM members))
-            AND coalesce(json_extract(m.payload_json,'$.fields.album'),u.raw_album,'') != ''
-            AND json_extract(m.payload_json,'$.album_group_v1.key') IS NULL
-            AND NOT EXISTS (SELECT 1 FROM catalog_edition_track e WHERE e.profile=:profileId
-                AND e.recordingId=u.server_recording_id AND e.deleted=0)
-            AND NOT EXISTS (SELECT 1 FROM release_track_projection rt JOIN release_projection r USING(local_release_id)
-                WHERE rt.local_recording_id=u.local_recording_id AND r.is_deleted=0)
-        ORDER BY disc IS NULL,disc,position IS NULL,position,title,trackId""")
-    fun taggedAlbumTracks(profileId: String, ids: List<String>, allTracks: Boolean, personal: Boolean): Flow<List<TaggedAlbumTrack>>
 
     @Query("""SELECT ids.releaseId, (
         SELECT u.local_user_track_ref_id FROM catalog_edition_track e JOIN user_track_ref u
@@ -323,6 +303,9 @@ interface LibraryDao {
                CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
                      AND coalesce(json_extract(m.payload_json,'$.provenance.title.normalization_version'),'') <> 'display-v9'
                      AND coalesce(json_extract(m.payload_json,'$.provenance.title.locked'),0)=0 THEN 1 ELSE 0 END AS cleanSourceTitle,
+               CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
+                     AND json_extract(m.payload_json,'$.provenance.title.normalization_version') = 'display-v9'
+                     AND coalesce(json_extract(m.payload_json,'$.provenance.title.locked'),0)=0 THEN 1 ELSE 0 END AS projectedSourceTitle,
                CASE WHEN json_extract(m.payload_json,'$.provenance.artist.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
                      AND coalesce(json_extract(m.payload_json,'$.provenance.artist.normalization_version'),'') <> 'display-v9'
                      AND coalesce(json_extract(m.payload_json,'$.provenance.artist.locked'),0)=0 THEN 1 ELSE 0 END AS cleanSourceArtist,
@@ -386,11 +369,30 @@ interface LibraryDao {
               WHERE p.local_user_track_ref_id = u.local_user_track_ref_id AND p.server_profile_id = :profileId
                 AND (p.preference = 'DISLIKED' OR p.excluded_from_taste = 1)
           )
-          AND EXISTS (
-              SELECT 1 FROM library_entry l
-              WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
-                AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL
+          AND (
+              EXISTS (
+                  SELECT 1 FROM library_entry l
+                  WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
+                    AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL
+              )
+              OR (
+                  :includeSyncedCatalog = 1 AND :vaultAvailable = 1 AND u.sync_state = 'CLEAN'
+                  AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
+                  AND u.resolution_status = 'RESOLVED'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM library_entry l
+                      WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
+                        AND l.server_profile_id = :profileId AND l.removed_at_ms IS NOT NULL
+                  )
+              )
           )
+          AND (:includeSyncedCatalog = 0 OR NOT EXISTS (
+              SELECT 1 FROM user_track_ref sibling
+              JOIN user_track_preference p ON p.local_user_track_ref_id = sibling.local_user_track_ref_id
+              WHERE sibling.server_profile_id = :profileId AND p.server_profile_id = :profileId
+                AND sibling.server_recording_id = u.server_recording_id AND sibling.deleted_at_ms IS NULL
+                AND (p.preference = 'DISLIKED' OR p.excluded_from_taste = 1)
+          ))
           AND (
               EXISTS (
                   SELECT 1 FROM local_audio_state a
@@ -417,6 +419,7 @@ interface LibraryDao {
     suspend fun playbackCandidates(
         profileId: String, vaultAvailable: Boolean, limit: Int, onlyUnresolved: Boolean = false,
         randomOrder: Boolean = true, excludeSnapshot: String? = null,
+        includeSyncedCatalog: Boolean = false,
     ): List<String>
 
     @Query(WAVE_RECORDINGS + """
