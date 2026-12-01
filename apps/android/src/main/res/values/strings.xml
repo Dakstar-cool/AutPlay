@@ -144,6 +144,7 @@
     <string name="player_preparing">Preparing playback…</string>
     <string name="player_unknown_artist">Unknown artist</string>
     <string name="player_buffering">Buffering</string>
+    <string name="player_vault_network_unavailable">Can’t reach Vault to play this track.</string>
     <string name="player_timeline_unknown">Timeline unavailable</string>
     <string name="player_timeline_live">Live or unknown duration</string>
     <string name="player_timeline_locked_wave">The room host controls playback position.</string>

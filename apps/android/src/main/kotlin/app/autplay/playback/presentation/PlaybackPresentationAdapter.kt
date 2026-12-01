@@ -21,7 +21,9 @@ import app.autplay.data.settings.NonSecretSettingsStore
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.playback.AutPlayPlaybackService
 import app.autplay.playback.PlaybackRuntimeState
+import app.autplay.playback.PlaybackUnavailableReason
 import app.autplay.playback.isResolvedPlaybackSource
+import app.autplay.playback.isTransientPlaybackFailure
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -95,7 +97,9 @@ class PlaybackPresentationAdapter(
         }
         lifecycle.addObserver(this)
         scope.launch {
-            PlaybackRuntimeState.state.map { it.queueEntryId to it.repeatMode }
+            PlaybackRuntimeState.state.map {
+                Triple(it.queueEntryId to it.localUserTrackRefId, it.repeatMode, it.unavailableReason)
+            }
                 .distinctUntilChanged().collect { publishFromController() }
         }
         scope.launch {
@@ -154,7 +158,7 @@ class PlaybackPresentationAdapter(
     fun resumeIfPaused(snapshotId: String) {
         val current = controller ?: return
         val context = queueContextRepository.context.value as? ActiveQueueContext.Loaded ?: return
-        if (context.snapshotId == snapshotId && !current.isPlaying &&
+        if (context.snapshotId == snapshotId && !commandPort(current).hasPlayIntent &&
             gateFor(current, context, Player.COMMAND_PLAY_PAUSE) is PlaybackControlGate.Allowed
         ) {
             current.play()
@@ -243,7 +247,16 @@ class PlaybackPresentationAdapter(
             return
         }
         val context = queueContextRepository.context.value
-        val mediaId = current.currentMediaItem?.mediaId
+        val item = current.currentMediaItem ?: run {
+            publishWithoutCurrentItem(context, PlaybackConnectionState.Connected)
+            updateTicker()
+            return
+        }
+        val mediaId = item.mediaId
+        val previous = _state.value.takeIf { it.mediaId == mediaId }
+        val runtime = PlaybackRuntimeState.state.value.takeIf { it.queueEntryId == mediaId }
+        val metadata = current.mediaMetadata
+        val itemMetadata = item.mediaMetadata
         val duration = current.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it >= 0 }
         val live = current.isCurrentMediaItemLive
         val seekable = current.isCurrentMediaItemSeekable && !live && duration != null
@@ -253,15 +266,20 @@ class PlaybackPresentationAdapter(
         val next = PlaybackPresentationState(
             miniPlayerDismissed = _state.value.miniPlayerDismissed,
             mediaId = mediaId,
-            title = current.mediaMetadata.title?.toString()?.let(::musicDisplayTitle),
-            artist = current.mediaMetadata.artist?.toString()?.let(::musicDisplayCredit),
-            localTrackRefId = current.mediaMetadata.extras?.getString("local_user_track_ref_id"),
+            title = (metadata.title ?: itemMetadata.title)?.toString()?.let(::musicDisplayTitle) ?: previous?.title,
+            artist = (metadata.artist ?: itemMetadata.artist)?.toString()?.let(::musicDisplayCredit) ?: previous?.artist,
+            localTrackRefId = itemMetadata.extras?.getString("local_user_track_ref_id")
+                ?: runtime?.localUserTrackRefId ?: previous?.localTrackRefId,
             positionMs = current.currentPosition.coerceAtLeast(0),
             bufferedPositionMs = current.bufferedPosition.coerceAtLeast(0),
             durationMs = duration,
             isLive = live,
             isSeekable = seekable,
             isPlaying = current.isPlaying,
+            playWhenReady = current.playWhenReady,
+            vaultNetworkUnavailable = itemMetadata.extras?.getString("unavailable_reason") ==
+                PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name ||
+                (current.playbackState == Player.STATE_IDLE && runtime?.unavailableReason == "NETWORK_RECOVERY_EXHAUSTED"),
             connection = PlaybackConnectionState.Connected,
             playbackStatus = when (current.playbackState) {
                 Player.STATE_BUFFERING -> PlaybackStatus.Buffering
@@ -366,19 +384,38 @@ class PlaybackPresentationAdapter(
         updateTicker()
     }
 
-    // An active session already keeps the service alive. Release its UI client when audio stops.
-    private fun canKeepControllerInBackground(): Boolean = controller?.let {
-        it.playWhenReady && (it.playbackState == Player.STATE_READY || it.playbackState == Player.STATE_BUFFERING)
-    } == true
+    // Keep an active session attached through the transient error between Vault retry attempts.
+    private fun canKeepControllerInBackground(): Boolean {
+        val current = controller ?: return false
+        if (!current.playWhenReady) return false
+        return when (current.playbackState) {
+            Player.STATE_READY, Player.STATE_BUFFERING -> true
+            Player.STATE_IDLE -> current.playerError?.let(::isTransientPlaybackFailure) == true &&
+                _state.value.source == PlaybackSourcePresentation.Vault &&
+                _state.value.dismissEnabled
+            else -> false
+        }
+    }
 
     private fun publishDisconnected() {
+        val connection =
+            if (connectionFuture != null) PlaybackConnectionState.Connecting else PlaybackConnectionState.Disconnected
+        publishWithoutCurrentItem(queueContextRepository.context.value, connection)
+    }
+
+    private fun publishWithoutCurrentItem(context: ActiveQueueContext, connection: PlaybackConnectionState) {
         gesture = TimelineSeekGesture.Idle
         val previous = _state.value
-        val confirmed = previous.takeIf { it.mediaId != null && it.mediaId == PlaybackRuntimeState.state.value.queueEntryId }
-        val context = queueContextRepository.context.value
+        val confirmed = previous.takeIf {
+            it.mediaId != null && when (context) {
+                is ActiveQueueContext.Loaded -> context.currentEntryId == it.mediaId
+                ActiveQueueContext.Absent -> false
+                ActiveQueueContext.Loading, ActiveQueueContext.Unavailable -> PlaybackRuntimeState.state.value.queueEntryId == it.mediaId
+            }
+        }
         _state.value = (confirmed ?: PlaybackPresentationState(miniPlayerDismissed = previous.miniPlayerDismissed)).copy(
             context = context,
-            connection = if (connectionFuture != null) PlaybackConnectionState.Connecting else PlaybackConnectionState.Disconnected,
+            connection = connection,
             controls = PlaybackCommandGate.evaluate(context, confirmed?.mediaId, commandAvailable = false),
             dismissEnabled = false,
             seekEnabled = false,

@@ -19,6 +19,7 @@ import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.hasTestTag
@@ -127,6 +128,15 @@ class AdaptiveShellTest {
                     ) { destination, _, _ ->
                         if (destination == UiDestination.Home) {
                             Text("open-player", Modifier.clickable { navigation.navigate(UiDestination.NowPlaying) })
+                        } else if (destination == UiDestination.NowPlaying) {
+                            NowPlayingScreen(
+                                state = PlaybackPresentationState(mediaId = "fixture"),
+                                onTogglePlayPause = {}, onToggleShuffle = {}, onCycleRepeat = {},
+                                onSeekBegin = {}, onSeekUpdate = {}, onSeekCommit = {},
+                                onLike = {}, onDislike = {}, feedbackEnabled = false, onObservingChanged = {},
+                                onOpenWaveRoom = { navigation.navigate(UiDestination.WaveRooms) },
+                                onOpenSettings = { navigation.navigate(UiDestination.Settings) },
+                            )
                         } else {
                             Text("route:${destination.route}")
                         }
@@ -149,7 +159,8 @@ class AdaptiveShellTest {
 
         together.performClick()
         composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
-        together.assertDoesNotExist()
+        together.assertIsDisplayed().assertIsNotEnabled()
+        assertEquals(position, together.fetchSemanticsNode().boundsInRoot)
         assertEquals(menu, settings.fetchSemanticsNode().boundsInRoot)
         settings.performClick()
         composeRule.onNodeWithText("route:settings").assertIsDisplayed()
@@ -158,9 +169,16 @@ class AdaptiveShellTest {
         composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
         back.performClick()
         composeRule.onNodeWithText("open-player").performClick()
-        composeRule.onNodeWithText("route:now-playing").assertIsDisplayed()
-        together.assertDoesNotExist()
-        settings.assertDoesNotExist()
+        val playerTogether = composeRule.onNodeWithTag("player-listen-together").assertIsDisplayed()
+        val playerPosition = playerTogether.fetchSemanticsNode().boundsInRoot
+        val playerMenu = settings.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(playerPosition.right < playerMenu.left)
+        assertEquals(playerPosition.center.y, playerMenu.center.y, 1f)
+        playerTogether.performClick()
+        composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
+        back.performClick()
+        settings.performClick()
+        composeRule.onNodeWithText("route:settings").assertIsDisplayed()
     }
 
     @Test

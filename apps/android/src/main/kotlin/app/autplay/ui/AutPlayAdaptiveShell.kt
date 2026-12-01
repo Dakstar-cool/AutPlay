@@ -342,12 +342,11 @@ private fun AutPlayTopBar(
         },
         navigationIcon = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (destination != UiDestination.WaveRooms) {
-                    AutPlayIconButton(
-                        UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
-                        modifier = Modifier.testTag("home-listen-together"),
-                    )
-                }
+                AutPlayIconButton(
+                    UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
+                    modifier = Modifier.testTag("home-listen-together"),
+                    enabled = destination != UiDestination.WaveRooms,
+                )
                 if (canNavigateBack && destination != UiDestination.Home) {
                     AutPlayIconButton(AutPlayIcon.Back, R.string.action_back, onNavigateBack)
                 }

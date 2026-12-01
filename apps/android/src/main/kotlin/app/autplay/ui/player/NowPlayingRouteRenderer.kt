@@ -43,6 +43,7 @@ internal data class NowPlayingRouteActions(
     val playlistActions: ManualPlaylistActions = ManualPlaylistActions(),
     val openArtist: (String) -> Unit = {},
     val chooseArtists: (() -> Unit)? = null,
+    val openFallbackArtist: (() -> Unit)? = null,
     val toggleRoomPlayback: (() -> Unit)? = null,
 )
 
@@ -64,6 +65,7 @@ internal fun NowPlayingRouteRenderer(
     transferId: String? = null,
     onOpenHistory: (() -> Unit)? = null,
     onOpenWaveRoom: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
 ) {
     val network = LocalContext.current.getSystemService(android.net.ConnectivityManager::class.java)
     val online by remember(network) { app.autplay.networkAvailability(network) }
@@ -95,9 +97,11 @@ internal fun NowPlayingRouteRenderer(
         onShareTrack = state.localTrackRefId?.let { { shareTrack = it } },
         onOpenArtist = actions.openArtist,
         onChooseArtists = actions.chooseArtists,
+        onOpenFallbackArtist = actions.openFallbackArtist,
         onTogglePlayPause = actions.togglePlayPause,
         onToggleRoomPlayback = actions.toggleRoomPlayback,
         onOpenWaveRoom = onOpenWaveRoom,
+        onOpenSettings = onOpenSettings,
         onToggleShuffle = actions.toggleShuffle,
         onCycleRepeat = actions.cycleRepeat,
         onPrevious = onPrevious,

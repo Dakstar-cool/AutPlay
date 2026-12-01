@@ -64,6 +64,8 @@ import app.autplay.application.playback.ArtistPlayback
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.playback.presentation.canTogglePlayPause
+import app.autplay.playback.presentation.hasPlayIntent
 
 public data class HomePlaybackHeroUiState(
     public val trackId: String?,
@@ -92,10 +94,10 @@ public fun buildHomePlaybackHeroUiState(
             trackId = currentTrackRefId,
             title = playerState.title,
             artist = playerState.artist,
-            isPlaying = playerState.isPlaying,
+            isPlaying = playerState.hasPlayIntent,
             hasActivePlayback = true,
             liked = currentTrackLiked,
-            playPauseEnabled = playerState.controls is PlaybackControlGate.Allowed,
+            playPauseEnabled = playerState.canTogglePlayPause,
             playbackKey = playerState.mediaId,
             queueArtist = ArtistPlayback.from(playerState.context, playerState.mediaId)?.name,
             isPersonalWave = PersonalWaveSession.isPersonalQueue(source),
@@ -171,7 +173,9 @@ public fun HomePlaybackHero(
         WaveHeadline(artist, Modifier.testTag("hero-open-artist").then(artistAction))
         HomeArtworkCarousel(
             title = title, targets = swipeTargets, motion = motion,
-            enabled = playbackAllowed && state.trackId != null, canOpen = hasPlaybackTarget,
+            enabled = state.trackId != null &&
+                (if (playerState.mediaId == null) playbackAllowed else playerState.controls is PlaybackControlGate.Allowed),
+            canOpen = hasPlaybackTarget,
             onOpen = openTarget, onPrevious = onPrevious, onNext = onNext,
             compactCover = true, artworkPainter = rememberArtworkPainter(bitmap),
         )
@@ -207,6 +211,7 @@ internal fun HomeWaveStartHero(
     onLike: (String) -> Unit,
     modifier: Modifier = Modifier,
     onReturnToMyWave: (() -> Unit)? = null,
+    onOpenArtist: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val play = if ((state.hasActivePlayback && state.playPauseEnabled) || (!state.hasActivePlayback && state.trackId != null)) {
@@ -233,14 +238,29 @@ internal fun HomeWaveStartHero(
         if (state.title != null || state.trackId != null || state.hasActivePlayback) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                TrackProgressTitle(
-                    state.title ?: stringResource(R.string.player_nothing_playing), 0f,
-                    Modifier.weight(1f).testTag("home-track-title").clickable(
-                        enabled = state.hasActivePlayback || waveAllowed,
-                        onClickLabel = if (state.hasActivePlayback) null else stringResource(R.string.action_continue),
-                        onClick = onOpenTrack,
-                    ),
-                )
+                Column(Modifier.weight(1f)) {
+                    TrackProgressTitle(
+                        state.title ?: stringResource(R.string.player_nothing_playing), 0f,
+                        Modifier.testTag("home-track-title").clickable(
+                            enabled = state.hasActivePlayback || waveAllowed,
+                            onClickLabel = if (state.hasActivePlayback) null else stringResource(R.string.action_continue),
+                            onClick = onOpenTrack,
+                        ),
+                    )
+                    val artist = state.artist
+                    if (!artist.isNullOrBlank() && onOpenArtist != null) {
+                        Text(
+                            artist,
+                            Modifier.testTag("hero-open-artist").clickable(
+                                onClickLabel = stringResource(R.string.detail_open_artist), onClick = onOpenArtist,
+                            ),
+                            color = colors.primary,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 if (state.trackId != null) HeroIconButton(
                     icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                     label = stringResource(if (state.liked) R.string.action_liked else R.string.action_like),

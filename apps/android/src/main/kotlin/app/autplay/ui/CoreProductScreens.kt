@@ -355,6 +355,7 @@ public fun HomeProductScreen(
                         onLike = onLikeHeroTrack,
                         modifier = heroModifier,
                         onReturnToMyWave = returnToMyWave,
+                        onOpenArtist = onOpenHeroArtist,
                     )
                 }
             }

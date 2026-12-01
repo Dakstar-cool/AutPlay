@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -85,6 +86,8 @@ import app.autplay.playback.presentation.PlaybackConnectionState
 import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackControlLockReason
 import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.playback.presentation.canTogglePlayPause
+import app.autplay.playback.presentation.hasPlayIntent
 import app.autplay.playback.presentation.PlaybackStatus
 import app.autplay.playback.presentation.PlaybackSourcePresentation
 import app.autplay.playback.presentation.RepeatModePresentation
@@ -97,6 +100,7 @@ import app.autplay.ui.rememberSystemAnimationsEnabled
 import app.autplay.ui.HomeSwipeTargets
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
+import app.autplay.ui.UiDestination
 import app.autplay.ui.queue.QueueEditorPanel
 import app.autplay.ui.queue.QueueEditorUiActions
 import app.autplay.ui.queue.QueueEditorUiState
@@ -198,10 +202,10 @@ public fun PlaybackMiniPlayer(
                     unselectedTint = miniColors.onSecondaryContainer,
                 )
                 AutPlayIconButton(
-                    icon = if (state.isPlaying) AutPlayIcon.Pause else AutPlayIcon.Play,
-                    labelRes = if (state.isPlaying) R.string.action_pause else R.string.action_play,
+                    icon = if (state.hasPlayIntent) AutPlayIcon.Pause else AutPlayIcon.Play,
+                    labelRes = if (state.hasPlayIntent) R.string.action_pause else R.string.action_play,
                     onClick = onTogglePlayPause,
-                    enabled = state.controls is PlaybackControlGate.Allowed,
+                    enabled = state.canTogglePlayPause,
                 )
             }
             PlaybackProgressTrack(state, Modifier.fillMaxWidth().height(2.dp), miniColors)
@@ -249,6 +253,8 @@ public fun NowPlayingScreen(
     onToggleRoomPlayback: (() -> Unit)? = null,
     onOpenWaveRoom: (() -> Unit)? = null,
     onShareTrack: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
+    onOpenFallbackArtist: (() -> Unit)? = null,
 ) {
     DisposableEffect(Unit) {
         onObservingChanged(true)
@@ -279,13 +285,7 @@ public fun NowPlayingScreen(
                 AutPlayStateSurface(kind, stringResource(if (kind == AutPlayStateKind.Loading)
                     R.string.player_preparing else R.string.player_nothing_playing))
             }
-            IconButton(
-                onClick = { collapse?.invoke() },
-                enabled = collapse != null,
-                modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
-            ) {
-                Icon(painterResource(R.drawable.ic_autplay_expand), stringResource(R.string.player_collapse))
-            }
+            PlayerTopBar(collapse, onOpenWaveRoom, onOpenSettings, Modifier.align(Alignment.TopStart))
         }
         return
     }
@@ -303,7 +303,7 @@ public fun NowPlayingScreen(
     var localArtistPicker by rememberSaveable(mediaId) { mutableStateOf(false) }
     val openArtists: () -> Unit = {
         when (artists.size) {
-            0 -> Unit
+            0 -> onOpenFallbackArtist?.invoke() ?: Unit
             1 -> onOpenArtist(artists.single().key.artistId.value)
             else -> if (onChooseArtists == null) localArtistPicker = true else onChooseArtists()
         }
@@ -371,19 +371,13 @@ public fun NowPlayingScreen(
             }
             SideEffect { collapseMotion.travel = collapseTravel }
             Column(Modifier.fillMaxSize()) {
-                Row(
-                    Modifier.fillMaxWidth().background(backdrop.header).padding(horizontal = 8.dp)
-                        .onGloballyPositioned { collapseHeaderBounds = it.boundsInRoot() }
-                        .testTag("player-collapse-header"),
-                    verticalAlignment = Alignment.CenterVertically,
+                PlayerTopBar(
+                    onCollapse = collapse?.let { action -> { collapseMotion.collapse(animations, action) } },
+                    onOpenWaveRoom = onOpenWaveRoom,
+                    onOpenSettings = onOpenSettings,
+                    modifier = Modifier.background(backdrop.header)
+                        .onGloballyPositioned { collapseHeaderBounds = it.boundsInRoot() },
                 ) {
-                    IconButton(onClick = { collapse?.let { collapseMotion.collapse(animations, it) } }, enabled = collapse != null) {
-                        Icon(painterResource(R.drawable.ic_autplay_expand), stringResource(R.string.player_collapse))
-                    }
-                    Text(
-                        stringResource(R.string.nav_now_playing), Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
                     IconButton(onClick = { sheet = PlayerSheet.Queue }, modifier = Modifier.testTag("player-open-queue")) {
                         AutPlayPlatformIcon(AutPlayIcon.Playlist, stringResource(R.string.queue_editor_title))
                     }
@@ -437,13 +431,11 @@ public fun NowPlayingScreen(
                                 artist = state.artist,
                                 artists = artists,
                                 testTagPrefix = "player",
-                                onOpenArtists = openArtists.takeIf { artists.isNotEmpty() },
+                                onOpenArtists = openArtists.takeIf { artists.isNotEmpty() || onOpenFallbackArtist != null },
                                 trackId = state.localTrackRefId,
                             )
                             PlaybackTimeline(state, onSeekBegin, onSeekUpdate) { onSeekCommit() }
-                            if (onOpenWaveRoom != null && (state.context as? ActiveQueueContext.Loaded)?.queueType == "WAVE") {
-                                androidx.compose.material3.TextButton(onClick = onOpenWaveRoom) { Text(stringResource(R.string.nav_wave_rooms)) }
-                            } else DirectControlMessage(state)
+                            DirectControlMessage(state)
                             if (requestPhoneAudio != null && (state.controls as? PlaybackControlGate.Locked)?.reason ==
                                 PlaybackControlLockReason.SOURCE_UNAVAILABLE) {
                                 OutlinedButton(onClick = requestPhoneAudio) { Text(stringResource(R.string.player_find_phone_audio)) }
@@ -471,6 +463,38 @@ public fun NowPlayingScreen(
         PlayerArtistPicker(artists, { localArtistPicker = false }, state.localTrackRefId) {
             localArtistPicker = false
             onOpenArtist(it)
+        }
+    }
+}
+
+@Composable
+private fun PlayerTopBar(
+    onCollapse: (() -> Unit)?,
+    onOpenWaveRoom: (() -> Unit)?,
+    onOpenSettings: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    Row(
+        modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag("player-collapse-header"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (onOpenWaveRoom != null) {
+            AutPlayIconButton(
+                UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onOpenWaveRoom,
+                modifier = Modifier.testTag("player-listen-together"),
+            )
+        }
+        IconButton(onClick = { onCollapse?.invoke() }, enabled = onCollapse != null) {
+            Icon(painterResource(R.drawable.ic_autplay_expand), stringResource(R.string.player_collapse))
+        }
+        Text(
+            stringResource(R.string.nav_now_playing), Modifier.weight(1f),
+            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        actions()
+        if (onOpenSettings != null) {
+            AutPlayIconButton(UiDestination.Settings.icon, R.string.action_open_profile_settings, onOpenSettings)
         }
     }
 }
@@ -555,11 +579,12 @@ private fun PlayerTransportControls(
             if (disliked) onClearPreference else onDislike)
         AutPlayIconButton(AutPlayIcon.Previous, R.string.action_previous, onPrevious,
             enabled = (swipeTargets.previous != null || state.previousMediaId != null) && state.controls is PlaybackControlGate.Allowed)
+        val pause = if (onToggleRoomPlayback != null) state.isPlaying else state.hasPlayIntent
         PrimaryTransportButton(
-            icon = if (state.isPlaying) AutPlayIcon.Pause else AutPlayIcon.Play,
-            labelRes = if (state.isPlaying) R.string.action_pause else R.string.action_play,
+            icon = if (pause) AutPlayIcon.Pause else AutPlayIcon.Play,
+            labelRes = if (pause) R.string.action_pause else R.string.action_play,
             onClick = onToggleRoomPlayback ?: onTogglePlayPause,
-            enabled = onToggleRoomPlayback != null || state.controls is PlaybackControlGate.Allowed,
+            enabled = onToggleRoomPlayback != null || state.canTogglePlayPause,
         )
         AutPlayIconButton(AutPlayIcon.Next, R.string.action_next, onNext,
             enabled = (swipeTargets.next != null || state.nextMediaId != null) && state.controls is PlaybackControlGate.Allowed)
@@ -809,6 +834,7 @@ private fun DirectControlMessage(state: PlaybackPresentationState) {
     val reason = (state.controls as? PlaybackControlGate.Locked)?.reason
     val message = when {
         reason == PlaybackControlLockReason.WAVE_QUEUE -> R.string.player_timeline_locked_wave
+        state.vaultNetworkUnavailable -> R.string.player_vault_network_unavailable
         reason == PlaybackControlLockReason.SOURCE_UNAVAILABLE -> R.string.player_source_unavailable
         reason in setOf(
             PlaybackControlLockReason.CONTEXT_LOADING,

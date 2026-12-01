@@ -128,7 +128,8 @@ internal fun MainAdaptiveShell(
                     onDismiss = actions.dismissMiniPlayer,
                     onChooseArtists = state.nowPlayingActions.artists.singleOrNull()?.let { artist ->
                         { state.nowPlayingActions.openArtist(artist.key.artistId.value) }
-                    } ?: state.nowPlayingActions.chooseArtists.takeIf { state.nowPlayingActions.artists.size > 1 },
+                    } ?: if (state.nowPlayingActions.artists.isEmpty()) state.nowPlayingActions.openFallbackArtist
+                        else state.nowPlayingActions.chooseArtists,
                     artworkArtist = state.nowPlayingActions.artists.firstOrNull(),
                     onPrevious = state.nowPlayingActions.previous,
                     onNext = state.nowPlayingActions.next,
@@ -203,6 +204,7 @@ internal fun MainAdaptiveShell(
                 queueState = state.queueState,
                 onOpenHistory = { actions.navigate(UiDestination.History) },
                 onOpenWaveRoom = { actions.navigate(UiDestination.WaveRooms) },
+                onOpenSettings = { actions.navigate(UiDestination.Settings) },
                 actions = state.nowPlayingActions,
                 modifier = Modifier.padding(contentPadding),
             )

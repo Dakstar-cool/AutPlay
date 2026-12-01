@@ -891,7 +891,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                 is AndroidSourceResolution.Unavailable -> {
                     val reason = resolved.reason.name
                     QueueItemResolution(
-                        item = unavailableItem(entry.queueEntryId, reason, track?.rawTitle, track?.rawArtist),
+                        item = unavailableItem(entry.queueEntryId, entry.localUserTrackRefId, reason, track?.rawTitle, track?.rawArtist),
                         source = null,
                         unavailableReason = reason,
                         title = track?.rawTitle,
@@ -995,6 +995,7 @@ class AutPlayPlaybackService : MediaSessionService() {
 
     private fun unavailableItem(
         queueEntryId: String,
+        localTrackRefId: String,
         reason: String,
         title: String?,
         artist: String?,
@@ -1005,7 +1006,10 @@ class AutPlayPlaybackService : MediaSessionService() {
             MediaMetadata.Builder()
                 .setTitle(title)
                 .setArtist(artist)
-                .setExtras(Bundle().apply { putString("unavailable_reason", reason) })
+            .setExtras(Bundle().apply {
+                putString("unavailable_reason", reason)
+                putString("local_user_track_ref_id", localTrackRefId)
+            })
                 .build(),
         )
         .build()

@@ -51,6 +51,7 @@ import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ActivityScenario
+import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.data.settings.NonSecretSettings
@@ -276,10 +277,24 @@ class OfflineLibraryScreenTest {
         val hero = hasAnyAncestor(hasTestTag("home-playback-hero"))
         val pause = hasContentDescription(strings.getString(R.string.action_pause)) and hero
         composeRule.waitUntil(10_000) { composeRule.onAllNodes(pause).fetchSemanticsNodes().isNotEmpty() }
+        requireNotNull(scenario).moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+        val artist = hasTestTag("hero-open-artist") and hasClickAction()
+        composeRule.onNode(pause and isEnabled()).assertIsDisplayed()
+        composeRule.onNode(artist).assertIsDisplayed()
+        val like = hasContentDescription(strings.getString(R.string.action_like)) and hero
+        composeRule.onNode(like and isEnabled()).performClick()
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodes(hasContentDescription(strings.getString(R.string.action_liked)) and hero and isSelected())
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        org.junit.Assert.assertEquals(queueId, PlaybackRuntimeState.state.value.queueSnapshotId)
         saveUiScreenshot("home-artist-glow")
         composeRule.onNode(pause).performClick()
         composeRule.waitUntil(10_000) { !PlaybackRuntimeState.state.value.isPlaying }
         composeRule.onNodeWithTag("home-wave-wheel").assertIsDisplayed()
+        composeRule.onNode(artist).assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("collection-details").assertExists()
+        androidx.test.espresso.Espresso.pressBack()
         scenario?.close()
         runBlocking { stopPlaybackService() }
         scenario = ActivityScenario.launch(MainActivity::class.java)
@@ -730,13 +745,28 @@ class OfflineLibraryScreenTest {
         composeRule.waitUntil(20_000) {
             PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == playable.value }
         }
-        val original = requireNotNull(queue.activeSnapshotOnce()).queueSnapshotId
+        val firstWave = requireNotNull(queue.activeSnapshotOnce()).queueSnapshotId
         openLibrary()
+        tapLibraryTitle(playable.value, "Wave fixture")
+        composeRule.waitUntil(15_000) {
+            PlaybackRuntimeState.state.value.let { it.isPlaying && it.queueSnapshotId != firstWave }
+        }
+        val selected = requireNotNull(queue.activeSnapshotOnce())
+        org.junit.Assert.assertEquals("LIBRARY", selected.queueType)
         tapLibraryTitle(TRACK, "Offline sample")
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(noAudio).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithText(noAudio).assertIsDisplayed()
-        org.junit.Assert.assertEquals(original, queue.activeSnapshotOnce()?.queueSnapshotId)
+        org.junit.Assert.assertEquals(selected.queueSnapshotId, queue.activeSnapshotOnce()?.queueSnapshotId)
         org.junit.Assert.assertEquals(playable.value, PlaybackRuntimeState.state.value.localUserTrackRefId)
+        composeRule.onNodeWithText(strings.getString(R.string.action_dismiss_error)).performClick()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        composeRule.onNodeWithTag("home-product-list").performScrollToNode(start)
+        composeRule.onNode(start).performClick()
+        composeRule.waitUntil(20_000) {
+            PlaybackRuntimeState.state.value.let { it.isPlaying && it.queueSnapshotId != selected.queueSnapshotId }
+        }
+        val replacement = requireNotNull(queue.activeSnapshotOnce())
+        org.junit.Assert.assertTrue(app.autplay.application.recommendation.PersonalWaveSession.isPersonalQueue(replacement.sourceContextId))
     }
 
     private fun tapLibraryTitle(trackId: String, title: String) {

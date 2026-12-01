@@ -1919,6 +1919,15 @@ private fun OfflineLibraryScreen(
             activeProfileId, preferenceOwner, libraryOwnerUserId)::find
     }
     val queueArtist = app.autplay.application.playback.ArtistPlayback.from(playerState.context, playerState.mediaId)
+    val openQueueArtist: (() -> Unit)? = queueArtist?.takeIf { artist ->
+        playerState.artist?.let { app.autplay.application.artist.artistSearchKey(it) } ==
+            app.autplay.application.artist.artistSearchKey(artist.name)
+    }?.let { artist ->
+        {
+            openCoreDetail(DetailTarget(if (artist.fromCatalog) DetailKind.CatalogArtistTracks else DetailKind.Artist,
+                artist.artistId, artist.name))
+        }
+    }
     val coreRouteActions = CoreProductRouteActions(
         seekHome = { target ->
             playerAdapter.beginSeek(target)
@@ -1931,15 +1940,7 @@ private fun OfflineLibraryScreen(
         playReleaseEntry = { id -> presentedReleaseDetail?.let { coreCommandActions.startReleaseEntry(it, id) } },
         heroArtists = playingArtists,
         openHeroArtist = when (playingArtists.size) {
-            0 -> queueArtist?.takeIf { artist ->
-                playerState.artist?.let { app.autplay.application.artist.artistSearchKey(it) } ==
-                    app.autplay.application.artist.artistSearchKey(artist.name)
-            }?.let { artist ->
-                {
-                    openCoreDetail(DetailTarget(if (artist.fromCatalog) DetailKind.CatalogArtistTracks else DetailKind.Artist,
-                        artist.artistId, artist.name))
-                }
-            }
+            0 -> openQueueArtist
             1 -> { { openCoreDetail(DetailTarget(DetailKind.Artist, playingArtists.single().key.artistId.value)) } }
             else -> { { artistPickerOpen = true } }
         },
@@ -2047,6 +2048,7 @@ private fun OfflineLibraryScreen(
         playlists = coreRouteActions.manualPlaylists,
         playlistActions = manualPlaylistActions,
         chooseArtists = { artistPickerOpen = true },
+        openFallbackArtist = openQueueArtist,
         openArtist = { artistId -> openCoreDetail(DetailTarget(DetailKind.Artist, artistId)) },
     )
     val historyActions = HistoryUiActions(
