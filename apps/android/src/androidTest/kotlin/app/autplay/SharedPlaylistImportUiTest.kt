@@ -133,7 +133,7 @@ class SharedPlaylistImportUiTest {
             ActivityScenario.launch(MainActivity::class.java).use {
                 openPlaylists()
                 compose.onNodeWithText(name).performClick()
-                compose.onNodeWithText("Share playlist").performClick()
+                compose.onNodeWithContentDescription("Share playlist").performClick()
                 compose.onNodeWithText("Create link").performClick()
                 compose.waitUntil(15_000) { sent.get() != null }
                 val intent = sent.get()

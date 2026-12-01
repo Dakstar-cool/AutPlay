@@ -19,4 +19,7 @@
     <string name="playlist_copy_saved">Playlist saved</string>
     <string name="playlist_save_error">Could not save the playlist. Try again.</string>
     <string name="playlist_copy_no_audio">No audio available in your library</string>
+    <string name="playlist_drag_entry">Reorder track</string>
+    <string name="playlist_entry_removed">Track removed</string>
+    <string name="playlist_undo">Undo</string>
 </resources>

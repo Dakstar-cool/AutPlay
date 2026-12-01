@@ -46,15 +46,15 @@ private fun NonSecretSettings.playlistBinding(): ClientEventBinding? {
 }
 
 @Composable
-internal fun SharePlaylistAction(playlistId: String) {
+internal fun SharePlaylistAction(playlistId: String, hiddenEntries: () -> Set<String> = { emptySet() }) {
     var confirm by rememberSaveable(playlistId) { mutableStateOf(false) }
-    OutlinedButton(onClick = { confirm = true }) { Text(stringResource(R.string.playlist_share)) }
+    AutPlayIconButton(AutPlayIcon.Share, R.string.playlist_share, onClick = { confirm = true })
     if (confirm) SharePublicationDialog(
         playlistId,
         R.string.playlist_share,
         R.string.playlist_share_permanent,
         onDismiss = { confirm = false },
-    ) { database, profile -> playlistPublication(database, playlistId, profile) }
+    ) { database, profile -> playlistPublication(database, playlistId, profile, hiddenEntries()) }
 }
 
 @Composable

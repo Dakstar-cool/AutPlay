@@ -14,14 +14,15 @@ internal class CollectionDownloadStore(context: Context) {
 
     fun operation(key: String): String? = prefs.getString(key, null)
     fun begin(key: String, operation: String, refs: Set<String>, missing: Int,
-        artistTitle: String? = null, artistFromCatalog: Boolean? = null) {
+        artistTitle: String? = null, artistFromCatalog: Boolean? = null, preserveOrder: Boolean = false) {
         val previous = this.operation(key)
         prefs.edit(commit = true) {
             if (previous != null && previous != operation) {
-                for (field in listOf("requested", "missing", "device", "saved", "unavailable", "artistTitle", "artistFromCatalog", "artistPhase")) remove("$previous:$field")
+                for (field in listOf("requested", "requestedOrder", "missing", "device", "saved", "unavailable", "artistTitle", "artistFromCatalog", "artistPhase")) remove("$previous:$field")
             }
             putString(key, operation)
             putStringSet("$operation:requested", refs)
+            if (preserveOrder) putString("$operation:requestedOrder", refs.joinToString("\n"))
             putInt("$operation:missing", missing)
             if (artistTitle != null) putString("$operation:artistTitle", artistTitle.take(300))
             if (artistFromCatalog != null) putBoolean("$operation:artistFromCatalog", artistFromCatalog)
@@ -29,6 +30,10 @@ internal class CollectionDownloadStore(context: Context) {
     }
 
     fun requested(operation: String): Set<String> = prefs.getStringSet("$operation:requested", emptySet()).orEmpty()
+    fun requestedInOrder(operation: String): List<String> =
+        prefs.getString("$operation:requestedOrder", null)?.let { if (it.isEmpty()) emptyList() else it.lines() }
+            ?: requested(operation).toList()
+
     fun missing(operation: String) = prefs.getInt("$operation:missing", 0)
 
     fun artistPhase(operation: String): String? = prefs.getString("$operation:artistPhase", null)

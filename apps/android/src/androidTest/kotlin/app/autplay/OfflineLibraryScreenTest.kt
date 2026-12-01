@@ -1074,7 +1074,7 @@ class OfflineLibraryScreenTest {
         }
         checkQueue(pages.playlist, sequence, 2)
         tag("playlist-toggle-edit").performClick()
-        composeRule.onNodeWithText(strings.getString(R.string.playlist_rename)).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription(strings.getString(R.string.playlist_rename)).assertIsDisplayed()
         tag("playlist-toggle-edit").performClick()
         tag("playlist-entry-${pages.playlistEntries.last()}").assertIsDisplayed()
         Unit

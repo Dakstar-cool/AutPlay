@@ -172,6 +172,7 @@ import app.autplay.ui.history.HistoryUiState
 import app.autplay.ui.downloads.DownloadsUiActions
 import app.autplay.ui.downloads.controlArtistDownload
 import app.autplay.ui.playlist.ManualPlaylistUi
+import app.autplay.ui.playlist.PendingPlaylistRemovals
 import app.autplay.ui.queue.QueueEditorUiActions
 import app.autplay.ui.queue.QueueEditorUiEntry
 import app.autplay.ui.queue.QueueEditorUiState
@@ -1212,16 +1213,21 @@ private fun OfflineLibraryScreen(
         binding?.deviceId?.value,
     ) { mutableStateMapOf<String, RecommendationPresentationResult>() }
     val coreBindingKey = activeProfileId ?: LEGACY_PROFILE_ID
-    var playlistMutationNonce by remember(coreBindingKey) { mutableIntStateOf(0) }
     val detailOwnerKey = "$coreBindingKey:${binding?.userId?.value}:${binding?.deviceId?.value}"
-    val detailContextKey = "$detailOwnerKey:$playlistMutationNonce"
-    val playlistMutationActions = remember(scope, sliceRepository, coreBindingKey, commandErrorState) {
+    val detailContextKey = detailOwnerKey
+    val currentPlaylistOwner = androidx.compose.runtime.rememberUpdatedState(binding)
+    val pendingPlaylistRemovals = remember(scope, sliceRepository, detailOwnerKey, commandErrorState) {
+        PendingPlaylistRemovals(scope, commit = { id ->
+            if (currentPlaylistOwner.value != binding) throw kotlinx.coroutines.CancellationException()
+            sliceRepository.removePlaylistEntry(binding, LocalId(id), LocalId.random(), System.currentTimeMillis())
+        }, onError = { stableError = "PLAYLIST_ENTRY_UNAVAILABLE" })
+    }
+    val playlistMutationActions = remember(scope, sliceRepository, detailOwnerKey, commandErrorState) {
         buildManualPlaylistActions(
             scope = scope,
             binding = { binding },
             sliceRepository = sliceRepository,
             reportError = { stableError = it },
-            onChanged = { playlistMutationNonce += 1 },
         )
     }
     var selectedTrackRefId by remember(coreBindingKey) {
@@ -1525,6 +1531,7 @@ private fun OfflineLibraryScreen(
         searchSessionId = { searchSessionId },
         setSearchSessionId = { searchSessionId = it },
         playlistDetail = { coreDetailState.playlist },
+        hiddenPlaylistEntries = pendingPlaylistRemovals::hiddenEntries,
         libraryEntries = { libraryEntries },
         setLibraryError = { libraryError = it },
         selectedDetail = { coreProductState.selectedDetail },
@@ -1862,6 +1869,8 @@ private fun OfflineLibraryScreen(
         track = presentedTrackDetail,
         release = presentedReleaseDetail,
         playlist = presentedPlaylistDetail,
+        updatePlaylistViewport = coreDetailState::updatePlaylistViewport,
+        pendingPlaylistRemovals = pendingPlaylistRemovals,
         artist = presentedArtistDetail,
         artistAppearances = presentedArtistAppearances,
         ranking = artistRanking.counts,

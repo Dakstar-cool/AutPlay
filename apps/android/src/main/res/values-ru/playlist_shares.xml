@@ -19,4 +19,7 @@
     <string name="playlist_copy_saved">Плейлист сохранён</string>
     <string name="playlist_save_error">Не удалось сохранить плейлист. Попробуйте ещё раз.</string>
     <string name="playlist_copy_no_audio">В вашей библиотеке нет доступного аудио</string>
+    <string name="playlist_drag_entry">Изменить позицию трека</string>
+    <string name="playlist_entry_removed">Трек удалён</string>
+    <string name="playlist_undo">Отменить</string>
 </resources>

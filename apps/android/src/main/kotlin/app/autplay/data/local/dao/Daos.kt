@@ -22,6 +22,7 @@ data class HeardCatalogueTrack(val mbid: String?, val trackId: String, val recor
 data class LibraryReleaseRow(@Embedded val release: ReleaseProjectionEntity, val artworkTrackId: String?)
 data class EditionCoverTrack(val releaseId: String, val trackRef: String?)
 data class LibraryPlaylistRow(@Embedded val playlist: PlaylistEntity, val artworkTrackId: String?)
+data class PlaylistOrderRow(val entryId: String, val trackRefId: String, val unavailable: Boolean)
 
 
 data class LibraryArtistTrack(val trackId: String, val recordingId: String?, val title: String?, val artist: String?,
@@ -738,6 +739,39 @@ interface PlaylistDao {
     @Query("SELECT * FROM playlist_entry WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL ORDER BY active_position_key ASC LIMIT :limit") fun activeEntries(playlistId: String, limit: Int): Flow<List<PlaylistEntryEntity>>
     @Query("UPDATE playlist_entry SET position_key = :positionKey, active_position_key = :positionKey WHERE local_playlist_entry_id = :entryId AND removed_at_ms IS NULL") suspend fun moveEntry(entryId: String, positionKey: String): Int
     @Query("SELECT count(*) FROM playlist_entry WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL") suspend fun activeEntryCount(playlistId: String): Int
+    @Query("""
+        SELECT e.local_playlist_entry_id AS entryId, e.local_user_track_ref_id AS trackRefId,
+            (u.local_user_track_ref_id IS NULL OR u.deleted_at_ms IS NOT NULL OR u.resolution_status = 'CATALOG_ONLY') AS unavailable
+        FROM playlist_entry e LEFT JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+            AND u.server_profile_id = :profile
+        WHERE e.local_playlist_id = :playlistId AND e.server_profile_id = :profile AND e.removed_at_ms IS NULL
+        ORDER BY e.active_position_key ASC LIMIT :limit
+    """)
+    suspend fun activeOrder(playlistId: String, profile: String, limit: Int): List<PlaylistOrderRow>
+
+    @Query("""
+        SELECT e.local_user_track_ref_id FROM playlist_entry e
+        JOIN track_metadata_projection m ON m.server_profile_id = e.server_profile_id
+            AND m.local_user_track_ref_id = e.local_user_track_ref_id
+        JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+            AND u.server_profile_id = :profile AND u.deleted_at_ms IS NULL
+        WHERE e.local_playlist_id = :playlistId AND e.server_profile_id = :profile
+            AND e.removed_at_ms IS NULL
+            AND (m.artwork_sha256 IS NOT NULL OR
+                CASE WHEN json_valid(m.payload_json) THEN json_type(m.payload_json, '$.fields.mb_release_id') = 'text' ELSE 0 END)
+            ORDER BY e.active_position_key ASC LIMIT 1
+    """)
+    suspend fun firstArtworkTrack(playlistId: String, profile: String): String?
+
+    @Query("""
+        SELECT active_position_key FROM playlist_entry
+        WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL
+            AND (:upper IS NULL OR active_position_key < :upper)
+            AND (:excluded IS NULL OR local_playlist_entry_id != :excluded)
+        ORDER BY active_position_key DESC LIMIT 1
+    """)
+    suspend fun previousActivePosition(playlistId: String, upper: String?, excluded: String?): String?
+
     @Query("SELECT * FROM playlist WHERE local_playlist_id = :playlistId") suspend fun playlist(playlistId: String): PlaylistEntity?
     @Query("SELECT * FROM playlist WHERE server_profile_id = :profileId AND server_playlist_id = :serverId LIMIT 1") suspend fun playlistByServerId(profileId: String, serverId: String): PlaylistEntity?
     @Query("SELECT * FROM playlist WHERE deleted_at_ms IS NULL ORDER BY updated_at_ms DESC LIMIT :limit") fun activePlaylists(limit: Int): Flow<List<PlaylistEntity>>

@@ -437,7 +437,6 @@ internal fun buildManualPlaylistActions(
     binding: () -> ClientEventBinding?,
     sliceRepository: LibraryVerticalSliceRepository,
     reportError: (String) -> Unit,
-    onChanged: () -> Unit = {},
     playEntry: (String) -> Unit = {},
 ): ManualPlaylistActions = ManualPlaylistActions(
     create = { name, description ->
@@ -446,7 +445,7 @@ internal fun buildManualPlaylistActions(
                 sliceRepository.createPlaylist(
                     binding(), LocalId.random(), LocalId.random(), name, description, System.currentTimeMillis(),
                 )
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_CREATE_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_CREATE_UNAVAILABLE") }
         }
     },
     createWithTrack = { operationId, name, description, trackId ->
@@ -454,7 +453,7 @@ internal fun buildManualPlaylistActions(
         scope.launch {
             runCatching {
                 sliceRepository.createPlaylistWithTrack(owner, LocalId(operationId), name, description, LocalId(trackId), System.currentTimeMillis())
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_CREATE_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_CREATE_UNAVAILABLE") }
         }
     },
     rename = { playlistId, name, description ->
@@ -463,14 +462,14 @@ internal fun buildManualPlaylistActions(
                 sliceRepository.updatePlaylistMetadata(
                     binding(), LocalId(playlistId), LocalId.random(), name, description, System.currentTimeMillis(),
                 )
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_UPDATE_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_UPDATE_UNAVAILABLE") }
         }
     },
     delete = { playlistId ->
         scope.launch {
             runCatching {
                 sliceRepository.deletePlaylist(binding(), LocalId(playlistId), LocalId.random(), System.currentTimeMillis())
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_DELETE_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_DELETE_UNAVAILABLE") }
         }
     },
     addTrack = { playlistId, trackRefId ->
@@ -478,16 +477,9 @@ internal fun buildManualPlaylistActions(
             runCatching {
                 sliceRepository.addPlaylistEntry(
                     binding(), LocalId(playlistId), LocalId.random(), LocalId(trackRefId), LocalId.random(), null, null,
-                    System.currentTimeMillis(),
+                    System.currentTimeMillis(), prepend = true,
                 )
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
-        }
-    },
-    removeEntry = { entryId ->
-        scope.launch {
-            runCatching {
-                sliceRepository.removePlaylistEntry(binding(), LocalId(entryId), LocalId.random(), System.currentTimeMillis())
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
         }
     },
     moveEntryBefore = { entryId, beforeEntryId ->
@@ -496,7 +488,7 @@ internal fun buildManualPlaylistActions(
                 sliceRepository.reorderPlaylistEntry(
                     binding(), LocalId(entryId), beforeEntryId?.let(::LocalId), LocalId.random(), System.currentTimeMillis(),
                 )
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
         }
     },
     playEntry = playEntry,

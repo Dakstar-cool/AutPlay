@@ -17,6 +17,8 @@ import app.autplay.application.artist.ArtistId
 import app.autplay.application.artist.ArtistKey
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
+import app.autplay.application.library.PlaylistViewport
+import app.autplay.application.library.page
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CoreTrackDetail
@@ -26,7 +28,10 @@ import app.autplay.ui.core.DetailTarget
 import app.autplay.domain.ServerProfileId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
 internal data class OfflineDetailRequestKey(
@@ -57,6 +62,12 @@ internal class OfflineCoreDetailState(
     var track: CoreTrackDetail? by mutableStateOf(null)
     var release: CoreReleaseDetail? by mutableStateOf(null)
     var playlist: CorePlaylistDetail? by mutableStateOf(null)
+        private set
+    private val playlistViewport = MutableStateFlow(PlaylistViewport())
+
+    fun updatePlaylistViewport(anchorId: String?, firstIndex: Int, lastIndex: Int) {
+        playlistViewport.value = PlaylistViewport(anchorId, firstIndex, lastIndex)
+    }
     var artist: ArtistDetail? by mutableStateOf(null)
     var artistAlbums: List<CoreReleaseSummary> by mutableStateOf(emptyList())
     var artistAppearances: List<ArtistAppearance> by mutableStateOf(emptyList())
@@ -136,10 +147,7 @@ internal class OfflineCoreDetailState(
                         subjectArtistCredits = credits
                     }
                 }
-                DetailKind.Playlist -> {
-                    val loadedPlaylist = repository.playlistDetail(target.stableId, profileId)
-                    if (requestGuard.accepts(request)) playlist = loadedPlaylist
-                }
+                DetailKind.Playlist -> error("Use observePlaylist for playlist details")
                 DetailKind.Artist, DetailKind.ArtistTracks, DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums -> {
                     val key = ArtistKey(app.autplay.application.artist.artistScope(profileId), ArtistId(target.stableId))
                     val page = artistCache.load(repository, artistCatalogPort, owner, key, profileId) {
@@ -174,6 +182,59 @@ internal class OfflineCoreDetailState(
         }
         if (error) reportError("DETAIL_UNAVAILABLE")
         loading = false
+    }
+
+    internal suspend fun observePlaylist(
+        repository: CoreProductRepository,
+        target: DetailTarget,
+        profileId: String?,
+        contextKey: String,
+        reportError: (String) -> Unit,
+    ) {
+        fun present(detail: CorePlaylistDetail?) {
+            playlist = detail
+            loading = false
+            error = detail == null
+            loadedContextKey = contextKey
+            loadedTarget = target
+        }
+        repository.playlistChanges().collectLatest {
+            try {
+                val opening = playlist == null
+                if (opening) {
+                    present(repository.playlistBrowse(target.stableId, profileId, completeOrder = false))
+                    if (playlist == null) {
+                        reportError("DETAIL_UNAVAILABLE")
+                        return@collectLatest
+                    }
+                }
+                val firstPage = playlist
+                val current = if (opening && firstPage != null && firstPage.order.size == firstPage.totalEntries) firstPage
+                else repository.playlistBrowse(target.stableId, profileId, completeOrder = true, viewport = playlistViewport.value)
+                present(current)
+                if (current == null) {
+                    reportError("DETAIL_UNAVAILABLE")
+                    return@collectLatest
+                }
+                var cached = current.rowsById
+                playlistViewport.map { viewport -> viewport.aroundAnchor(current.order).pages(current.order.size) }
+                    .distinctUntilChanged().collectLatest { pages ->
+                        val wanted = pages.flatMap { current.order.page(it) }
+                        if (wanted.size != cached.size || wanted.any { it.localPlaylistEntryId !in cached }) {
+                            val missing = wanted.filter { it.localPlaylistEntryId !in cached }
+                            val loaded = repository.playlistRows(missing, profileId).associateBy { it.localPlaylistEntryId }
+                            val rows = wanted.mapNotNull { cached[it.localPlaylistEntryId] ?: loaded[it.localPlaylistEntryId] }
+                            cached = rows.associateBy { it.localPlaylistEntryId }
+                            present(current.copy(entries = rows))
+                        }
+                    }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (playlist == null) present(null)
+                reportError("DETAIL_UNAVAILABLE")
+            }
+        }
     }
 
     internal fun matches(contextKey: String, target: DetailTarget?): Boolean =
@@ -231,7 +292,9 @@ internal fun rememberOfflineCoreDetailState(
             repository.trackMetadataChanges(target.stableId, profileId).collectLatest {
                 state.load(repository, artistCatalogPort, target, profileId, contextKey, reportError = reportError)
             }
-        } else if (target?.kind in setOf(DetailKind.Release, DetailKind.Playlist)) {
+        } else if (target?.kind == DetailKind.Playlist) {
+            state.observePlaylist(repository, target, profileId, contextKey, reportError)
+        } else if (target?.kind == DetailKind.Release) {
             repository.releaseChanges().collectLatest {
                 state.load(repository, artistCatalogPort, target, profileId, contextKey, weeklyRelease, reportError)
             }

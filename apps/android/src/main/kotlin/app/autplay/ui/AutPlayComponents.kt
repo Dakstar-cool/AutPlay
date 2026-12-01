@@ -244,4 +244,9 @@ private fun platformIconResource(icon: AutPlayIcon): Int = when (icon) {
     AutPlayIcon.Sun -> R.drawable.ic_autplay_sun
     AutPlayIcon.Moon -> R.drawable.ic_autplay_moon
     AutPlayIcon.ChevronDown -> R.drawable.ic_autplay_chevron_down
+    AutPlayIcon.Edit -> R.drawable.ic_autplay_edit
+    AutPlayIcon.Share -> R.drawable.ic_autplay_share
+    AutPlayIcon.Drag -> R.drawable.ic_autplay_drag
+    AutPlayIcon.Close -> R.drawable.ic_autplay_close
+    AutPlayIcon.Delete -> R.drawable.ic_autplay_delete
 }

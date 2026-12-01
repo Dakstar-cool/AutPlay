@@ -128,6 +128,11 @@ public enum class AutPlayIcon {
     Sun,
     Moon,
     ChevronDown,
+    Edit,
+    Share,
+    Drag,
+    Close,
+    Delete,
 }
 
 /** Width categories based on the Android adaptive-layout guidance breakpoints. */

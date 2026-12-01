@@ -62,8 +62,8 @@ import app.autplay.ui.core.DetailTarget
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.playlist.AddTrackToPlaylistDialog
 import app.autplay.ui.playlist.ManualPlaylistActions
-import app.autplay.ui.playlist.ManualPlaylistEditor
-import app.autplay.ui.playlist.ManualPlaylistEntryUi
+import app.autplay.ui.playlist.PlaylistDetailScreen
+import app.autplay.ui.playlist.PendingPlaylistRemovals
 import app.autplay.ui.playlist.localizedPlaylistText
 import app.autplay.ui.playlist.ManualPlaylistUi
 import java.text.NumberFormat
@@ -75,6 +75,8 @@ public data class CoreProductDetailUiState(
     public val track: CoreTrackDetail? = null,
     public val release: CoreReleaseDetail? = null,
     public val playlist: CorePlaylistDetail? = null,
+    public val updatePlaylistViewport: (String?, Int, Int) -> Unit = { _, _, _ -> },
+    public val pendingPlaylistRemovals: PendingPlaylistRemovals? = null,
     public val artist: ArtistDetail? = null,
     public val artistMbid: String? = null,
     public val localArtistAlbums: List<app.autplay.application.library.CoreReleaseSummary> = emptyList(),
@@ -140,8 +142,6 @@ public fun CoreProductDetailScreen(
             androidx.compose.material3.TextButton(onClick = { selectedCard = null }) { Text(stringResource(android.R.string.cancel)) }
         })
     }
-    var editing by rememberSaveable(state.target?.stableId) { mutableStateOf(false) }
-    androidx.activity.compose.BackHandler(enabled = editing) { editing = false }
     val playlistText = localizedPlaylistText()
     val appearances = remember(state.artistAppearances) { state.artistAppearances.distinctBy { it.subjectType to it.displayKey } }
     val recordings = remember(state.artistAppearances, state.publicRecordings, state.libraryRecordings,
@@ -163,6 +163,14 @@ public fun CoreProductDetailScreen(
         lastDepth = depth
     }
     viewStates.SaveableStateProvider(depth) {
+    if (state.playlist != null && !state.loading && !state.error) {
+        key(state.playlist.localPlaylistId) {
+            PlaylistDetailScreen(state.playlist, contentPadding,
+                manualPlaylistActions.copy(playEntry = onPlayPlaylistEntry),
+                state.pendingPlaylistRemovals, state.updatePlaylistViewport)
+        }
+        return@SaveableStateProvider
+    }
     if (state.target?.kind == DetailKind.ArtistAlbums && state.artist != null && !state.loading && !state.error) {
         LazyVerticalGrid(columns = GridCells.Adaptive(132.dp),
             state = key(state.target.stableId) { rememberLazyGridState() },
@@ -550,51 +558,6 @@ public fun CoreProductDetailScreen(
                     ) { appearance ->
                         ArtistAppearanceCard(appearance, onOpenDetail)
                     }
-                }
-            }
-            state.playlist != null -> {
-                val detail = state.playlist
-                val first = detail.entries.firstOrNull { !it.unavailable }
-                item(key = "playlist-header") {
-                    CollectionDetailHeader(detail.name, detail.description, null, detail.entries.size, detail.artworkTrackId,
-                        onListen = first?.let { { onPlayPlaylistEntry(it.localPlaylistEntryId) } }) {
-                        CatalogDownloadAction("playlist", detail.localPlaylistId, detail.name,
-                            tracks = remember(detail.entries) { detail.entries.map { entry -> entry.localUserTrackRefId.takeUnless { entry.unavailable } } })
-                        if (detail.playlistType == "MANUAL") {
-                            OutlinedButton(onClick = { editing = !editing }, modifier = Modifier.testTag("playlist-toggle-edit")) {
-                                Text(stringResource(if (editing) R.string.detail_finish_edit else R.string.action_edit))
-                            }
-                        }
-                    }
-                }
-                if (detail.playlistType == "MANUAL") item(key = "playlist-share") { SharePlaylistAction(detail.localPlaylistId) }
-                if (!editing) {
-                    if (detail.entries.isEmpty()) item { Text(playlistText.empty, color = AutPlayTokens.colors.mutedText) }
-                    itemsIndexed(detail.entries, key = { _, entry -> entry.localPlaylistEntryId }) { index, entry ->
-                        CollectionTrackRow((index + 1).toString(), entry.title ?: stringResource(R.string.player_nothing_playing),
-                            if (entry.unavailable) listOfNotNull(entry.artistName, stringResource(R.string.playlist_copy_no_audio)).joinToString(" · ")
-                            else entry.artistName, entry.durationMs, if (entry.unavailable) null else ({ onPlayPlaylistEntry(entry.localPlaylistEntryId) }),
-                            "playlist-entry-${entry.localPlaylistEntryId}")
-                    }
-                } else item(key = "playlist-editor:${detail.localPlaylistId}") {
-                    ManualPlaylistEditor(
-                        playlist = ManualPlaylistUi(
-                            playlistId = detail.localPlaylistId,
-                            name = detail.name,
-                            description = detail.description,
-                            entries = detail.entries.map { entry ->
-                                ManualPlaylistEntryUi(
-                                    entryId = entry.localPlaylistEntryId,
-                                    trackRefId = entry.localUserTrackRefId,
-                                    title = entry.title ?: stringResource(R.string.player_nothing_playing),
-                                    subtitle = entry.artistName ?: stringResource(R.string.library_unknown_artist),
-                                    playable = !entry.unavailable,
-                                )
-                            },
-                        ),
-                        actions = manualPlaylistActions.copy(playEntry = onPlayPlaylistEntry),
-                        text = playlistText,
-                    )
                 }
             }
         }

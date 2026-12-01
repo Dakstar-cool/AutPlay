@@ -84,6 +84,7 @@ internal fun buildCoreCommandActions(
     searchSessionId: () -> String?,
     setSearchSessionId: (String) -> Unit,
     playlistDetail: () -> CorePlaylistDetail?,
+    hiddenPlaylistEntries: (String) -> Set<String>,
     libraryEntries: () -> List<CoreLibraryEntrySummary>,
     setLibraryError: (Boolean) -> Unit,
     selectedDetail: () -> DetailTarget?,
@@ -146,9 +147,7 @@ internal fun buildCoreCommandActions(
         playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
     }
 
-    fun playCollection(queueType: String, collectionId: String, rows: List<Pair<String, String>>, entryId: String) {
-        val selected = rows.indexOfFirst { it.first == entryId }
-        if (selected < 0) return
+    fun playCollection(queueType: String, collectionId: String, entryId: String, loadRows: suspend () -> List<Pair<String, String>>) {
         val actionKey = "play:$queueType:$collectionId:$entryId"
         if (!actionGate.begin(actionKey)) return
         val owner = binding()
@@ -156,9 +155,14 @@ internal fun buildCoreCommandActions(
         scope.launch {
             try {
                 runCatching {
-                    val entries = rows.map { (_, trackId) ->
-                        NewPlaybackQueueEntry(queueEntryId = LocalId.random(), trackRefId = LocalId(trackId),
-                            sourceOrigin = queueType, sourceAudioPolicy = "LOCAL_THEN_VAULT")
+                    val rows = loadRows()
+                    val selected = rows.indexOfFirst { it.first == entryId }
+                    check(selected >= 0)
+                    val entries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        rows.map { (_, trackId) ->
+                            NewPlaybackQueueEntry(queueEntryId = LocalId.random(), trackRefId = LocalId(trackId),
+                                sourceOrigin = queueType, sourceAudioPolicy = "LOCAL_THEN_VAULT")
+                        }
                     }
                     startSelectedQueue(entries, entries[selected], queueType, collectionId, owner, request)
                 }.onFailure {
@@ -398,7 +402,7 @@ internal fun buildCoreCommandActions(
                     }
                     if (playbackSelection.get() == request && binding() == owner && searchSessionId() == sessionId) {
                         check(queue.any { it.first == id })
-                        playCollection("SEARCH", sessionId, queue, id)
+                        playCollection("SEARCH", sessionId, id) { queue }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -411,17 +415,23 @@ internal fun buildCoreCommandActions(
         },
         startArtistTracks = { artist, tracks ->
             tracks.firstOrNull()?.let { first ->
-                playCollection("LIBRARY", artist.source(), tracks.map { it to it }, first)
+                playCollection("LIBRARY", artist.source(), first) { tracks.map { it to it } }
             }
         },
         startReleaseEntry = { detail, entryId ->
             val rows = detail.tracks.mapNotNull { row -> row.localUserTrackRefId?.let { row.localReleaseTrackId to it } }
-            playCollection("LIBRARY", detail.localReleaseId, rows, entryId)
+            if (rows.any { it.first == entryId }) playCollection("LIBRARY", detail.localReleaseId, entryId) { rows }
         },
         startPlaylistEntry = { entryId ->
             playlistDetail()?.let { detail ->
-                val rows = detail.entries.filterNot { it.unavailable }.map { it.localPlaylistEntryId to it.localUserTrackRefId }
-                playCollection("PLAYLIST", detail.localPlaylistId, rows, entryId)
+                val profile = binding()?.serverProfileId?.value
+                val hidden = hiddenPlaylistEntries(detail.localPlaylistId)
+                playCollection("PLAYLIST", detail.localPlaylistId, entryId) {
+                    coreProductRepository.playlistOrder(detail.localPlaylistId, profile).mapNotNull { entry ->
+                        if (entry.unavailable || entry.localPlaylistEntryId in hidden) null
+                        else entry.localPlaylistEntryId to entry.localUserTrackRefId
+                    }
+                }
             }
         },
         updateLibraryMembership = membership@{ trackRefId, restoreRemoved ->

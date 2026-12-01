@@ -139,15 +139,17 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
     private suspend fun downloadLibrary(binding: ClientEventBinding, operation: String): Result {
         val db = AutPlayRuntime.database(applicationContext)
         val repository = DownloadIntentRepository(applicationContext, db)
-        val requested = batches.requested(operation)
+        val requested = batches.requestedInOrder(operation)
         val admitted = mutableSetOf<String>()
         val profile = binding.serverProfileId.value
         for (page in requested.chunked(500)) {
             val offline = db.searchDao().offlineTrackIds(profile, page, permanentOnly = true).first().toSet()
-            val owned = db.libraryDao().trackRefs(page, page.size).filter { it.serverProfileId == profile && it.deletedAtMs == null }
-            for (track in owned) {
+            val owned = db.libraryDao().trackRefs(page, page.size)
+                .filter { it.serverProfileId == profile && it.deletedAtMs == null }
+                .mapTo(mutableSetOf()) { it.localUserTrackRefId }
+            for (ref in page) {
+                if (ref !in owned) continue
                 checkBinding(binding)
-                val ref = track.localUserTrackRefId
                 if (ref !in offline) {
                     try {
                         repository.requestPreferredVaultDownload(LocalId(ref), binding.serverProfileId,
