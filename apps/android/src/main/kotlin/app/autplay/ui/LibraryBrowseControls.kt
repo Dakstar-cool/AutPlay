@@ -95,11 +95,7 @@ internal fun LibraryBrowseControls(
                 }
             }
         }
-        IconButton(onClick = onAdd, enabled = !state.importingLocalTrack,
-            modifier = Modifier.size(48.dp).testTag("library-add")) {
-            Icon(painterResource(R.drawable.ic_autplay_add),
-                stringResource(if (state.importingLocalTrack) R.string.library_adding_local else R.string.library_add_local))
-        }
+        LibraryAddLocalAction(state.importingLocalTrack, onAdd)
     }
     if (state.section == LibrarySection.Artists) {
         Row(Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding)
@@ -109,6 +105,14 @@ internal fun LibraryBrowseControls(
             AutPlayChip(stringResource(R.string.library_artists_liked), likedArtistsOnly, { onArtistFilterChange(true) },
                 Modifier.testTag("library-artists-liked").semantics { selected = likedArtistsOnly })
         }
+    }
+}
+
+@Composable
+internal fun LibraryAddLocalAction(importing: Boolean, onAdd: () -> Unit) {
+    IconButton(onClick = onAdd, enabled = !importing, modifier = Modifier.size(48.dp).testTag("library-add")) {
+        Icon(painterResource(R.drawable.ic_autplay_add),
+            stringResource(if (importing) R.string.library_adding_local else R.string.library_add_local))
     }
 }
 

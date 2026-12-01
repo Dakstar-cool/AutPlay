@@ -1269,12 +1269,21 @@ private fun OfflineLibraryScreen(
         if (toPlayer || previous == null) navigation.navigateBack()
     }
     val hasVisibleCoreDetail = destination == UiDestination.Library && coreProductState.selectedDetail != null
-    BackHandler(enabled = destination != UiDestination.Home || navigation.canNavigateBack) {
-        if (hasVisibleCoreDetail) {
-            backFromDetail()
-        } else if (!navigation.navigateBack()) {
-            navigation.navigate(UiDestination.Home)
+    val hasLibrarySection = destination == UiDestination.Library && coreProductState.librarySection != LibrarySection.Overview
+    fun returnToLibraryOverview() {
+        coreProductState.librarySection = LibrarySection.Overview
+        coreProductState.libraryFilter = LibraryFilter.All
+        coreProductState.libraryListAnchor = null
+    }
+    fun navigateBack() {
+        when {
+            hasVisibleCoreDetail -> backFromDetail()
+            hasLibrarySection -> returnToLibraryOverview()
+            !navigation.navigateBack() -> navigation.navigate(UiDestination.Home)
         }
+    }
+    BackHandler(enabled = destination != UiDestination.Home || navigation.canNavigateBack) {
+        navigateBack()
     }
     var selectedUploadCandidate by remember { mutableStateOf<VaultUploadCandidate?>(null) }
     var remoteImportJobId by rememberSaveable(activeProfileId) { mutableStateOf<String?>(null) }
@@ -1530,6 +1539,9 @@ private fun OfflineLibraryScreen(
         myWaveCurrentBinding = { currentMyWaveBinding },
         myWaveScope = myWaveScope,
         personalWaveQueue = personalWaveQueue,
+        libraryCollectionWave = remember(context) {
+            app.autplay.application.library.LibraryCollectionWave(AutPlayRuntime.database(context))
+        },
         fetchWave = { owner, wave -> AutPlayRuntime.serverFeatures(context, owner).recommendations(wave = wave) },
     )
     val manualPlaylistActions = playlistMutationActions.copy(
@@ -1688,6 +1700,7 @@ private fun OfflineLibraryScreen(
         coreProductRepository, activeProfileId, untitledLibraryTrack, allLibraryTrackSummaries, coreProductState,
         selectedTrackRefId, playlists, libraryReleases, repositorySnapshot, importJob?.reviewRequiredCount ?: 0,
         libraryImportInProgress, lastImportedTitle, libraryError, favorites,
+        overviewVisible = destination == UiDestination.Library,
     )
     val detailRequestIsCurrent = coreDetailState.matches(detailContextKey, coreProductState.selectedDetail)
     val presentedTrackDetail = coreDetailState.track.takeIf { detailRequestIsCurrent }
@@ -1892,8 +1905,9 @@ private fun OfflineLibraryScreen(
         }
     } else emptyList()
     var artistPickerOpen by rememberSaveable(coreBindingKey, playingTrackId) { mutableStateOf(false) }
-    val searchPersonal = remember(context, activeProfileId, preferenceOwner, coreProductRepository, artistCatalogPort) {
-        PersonalLibrarySearch(AutPlayRuntime.database(context), coreProductRepository, artistCatalogPort, activeProfileId, preferenceOwner)::find
+    val searchPersonal = remember(context, activeProfileId, libraryOwnerUserId, preferenceOwner, coreProductRepository, artistCatalogPort) {
+        PersonalLibrarySearch(AutPlayRuntime.database(context), coreProductRepository, artistCatalogPort,
+            activeProfileId, preferenceOwner, libraryOwnerUserId)::find
     }
     val queueArtist = app.autplay.application.playback.ArtistPlayback.from(playerState.context, playerState.mediaId)
     val coreRouteActions = CoreProductRouteActions(
@@ -1945,6 +1959,7 @@ private fun OfflineLibraryScreen(
         },
         playWheelMix = coreCommandActions.startMyWave,
         startMyWave = { coreCommandActions.startMyWave(null) },
+        startLibraryWave = coreCommandActions.startLibraryWave,
         myWaveAllowed = myWaveAllowed(),
         openOffline = ::openOfflineLibrary,
         openHistory = { navigation.navigate(UiDestination.History) },
@@ -1972,8 +1987,10 @@ private fun OfflineLibraryScreen(
         likeTrack = coreCommandActions.likeTrack,
         changeLibrarySection = { section ->
             if (section == LibrarySection.Offline) navigation.navigate(UiDestination.Downloads)
+            else if (section == LibrarySection.Overview) returnToLibraryOverview()
             else {
-                if (coreProductState.librarySection != section && coreProductState.libraryFilter == LibraryFilter.Removed) {
+                if (coreProductState.librarySection == LibrarySection.Overview ||
+                    (coreProductState.librarySection != section && coreProductState.libraryFilter == LibraryFilter.Removed)) {
                     coreProductState.libraryFilter = LibraryFilter.All
                 }
                 coreProductState.librarySection = section
@@ -2366,7 +2383,7 @@ private fun OfflineLibraryScreen(
             previousDestination = navigation.previousDestination,
             destination = destination,
             unreadSyncConflicts = syncStatus.deadLetters + syncStatus.conflicts,
-            navigationCanGoBack = navigation.canNavigateBack,
+            navigationCanGoBack = hasLibrarySection || navigation.canNavigateBack,
             hasVisibleCoreDetail = hasVisibleCoreDetail,
             playerState = playerState,
             currentTrackRefId = displayedTrackRefId,
@@ -2428,13 +2445,11 @@ private fun OfflineLibraryScreen(
             navigate = { target ->
                 if (target == UiDestination.Library) {
                     closeCoreDetail()
-                    coreProductState.librarySection = LibrarySection.Tracks
-                    coreProductState.libraryFilter = LibraryFilter.All
-                    coreProductState.libraryListAnchor = null
+                    returnToLibraryOverview()
                 }
                 navigation.navigate(target)
             },
-            navigateBack = navigation::navigateBack,
+            navigateBack = ::navigateBack,
             closeCoreDetail = ::backFromDetail,
             togglePlayPause = playbackActions::toggleDirectPlayPause,
             dismissMiniPlayer = playerAdapter::dismissMiniPlayer,

@@ -359,6 +359,28 @@ interface LibraryDao {
     """)
     suspend fun nextPlayableLibraryTrack(profileId: String, trackId: String, server: Boolean): String?
 
+    @Query(LIBRARY_MEMBERSHIP + """
+        SELECT u.local_user_track_ref_id
+        FROM members JOIN user_track_ref u USING(local_user_track_ref_id)
+        WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM user_track_preference p
+              WHERE p.local_user_track_ref_id = u.local_user_track_ref_id AND p.server_profile_id = :profileId
+                AND (p.preference = 'DISLIKED' OR p.excluded_from_taste = 1)
+          )
+          AND (
+              EXISTS (SELECT 1 FROM local_audio_state a WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
+                  AND a.status = 'AVAILABLE' AND (a.persisted_uri_permission = 1 OR a.content_uri LIKE 'content://media/%'))
+              OR EXISTS (SELECT 1 FROM download_intent d WHERE d.local_user_track_ref_id = u.local_user_track_ref_id
+                  AND COALESCE(d.server_profile_id, 'legacy-unscoped') = :profileId AND d.state = 'COMPLETED')
+              OR (:vaultAvailable AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
+                  AND u.resolution_status = 'RESOLVED')
+          )
+        ORDER BY RANDOM()
+        LIMIT :limit
+    """)
+    suspend fun collectionWaveCandidates(profileId: String, vaultAvailable: Boolean, limit: Int): List<String>
+
     @Query(
         """
         SELECT u.local_user_track_ref_id
@@ -1015,20 +1037,11 @@ interface HistoryDao {
     )
     suspend fun ownerTopTracksSnapshot(profileId: String, throughInclusiveMs: Long, limit: Int): List<OwnerTopTrackProjection>
 
-    @Query(
-        """
-        SELECT TRIM(u.raw_artist) AS artist_name, COUNT(*) AS play_session_count, SUM(e.played_ms) AS listened_ms
-        FROM listening_event e
-        JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
-                             AND u.server_profile_id = e.server_profile_id
-        WHERE e.server_profile_id = :profileId AND e.started_at_ms <= :throughInclusiveMs AND e.played_ms > 0
-          AND NULLIF(TRIM(u.raw_artist), '') IS NOT NULL
-        GROUP BY TRIM(u.raw_artist)
-        ORDER BY listened_ms DESC, play_session_count DESC, artist_name ASC
-        LIMIT :limit
-        """,
-    )
+    @Query(OWNER_TOP_ARTISTS)
     suspend fun ownerTopArtistsSnapshot(profileId: String, throughInclusiveMs: Long, limit: Int): List<OwnerTopArtistProjection>
+
+    @Query(OWNER_TOP_ARTISTS)
+    fun observeOwnerTopArtists(profileId: String, throughInclusiveMs: Long, limit: Int): Flow<List<OwnerTopArtistProjection>>
 
     /** Page by stable track identity, not event count; no archive horizon or top-track cutoff. */
     @Query(
@@ -1047,6 +1060,18 @@ interface HistoryDao {
     suspend fun ownerGenreSourcesPage(profileId: String, throughInclusiveMs: Long, afterTrackId: String, limit: Int): List<OwnerGenreSourceProjection>
 
 }
+
+private const val OWNER_TOP_ARTISTS = """
+    SELECT TRIM(u.raw_artist) AS artist_name, COUNT(*) AS play_session_count, SUM(e.played_ms) AS listened_ms
+    FROM listening_event e
+    JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+                         AND u.server_profile_id = e.server_profile_id
+    WHERE e.server_profile_id = :profileId AND e.started_at_ms <= :throughInclusiveMs AND e.played_ms > 0
+      AND NULLIF(TRIM(u.raw_artist), '') IS NOT NULL
+    GROUP BY TRIM(u.raw_artist)
+    ORDER BY listened_ms DESC, play_session_count DESC, artist_name ASC
+    LIMIT :limit
+"""
 
 data class AccountHistoryPresentationRow(
     val listeningEventId: String,

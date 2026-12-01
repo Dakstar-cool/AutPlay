@@ -94,6 +94,7 @@ public enum class AutPlayIcon {
     Home,
     Search,
     Library,
+    Album,
     Playlist,
     History,
     Download,

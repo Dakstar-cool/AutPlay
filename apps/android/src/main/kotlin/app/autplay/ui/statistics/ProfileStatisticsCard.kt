@@ -221,7 +221,7 @@ private fun trackCountText(count: Long): String = pluralStringResource(
 private fun Long.pluralQuantity(): Int = coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
 @Composable
-private fun ownerDurationText(listenedMs: Long): String = when (listenedMs) {
+internal fun ownerDurationText(listenedMs: Long): String = when (listenedMs) {
     in 1L..999L -> stringResource(R.string.profile_stats_duration_subsecond)
     in 1_000L..59_999L -> stringResource(R.string.profile_stats_duration_seconds, listenedMs / 1_000L)
     else -> durationText(listenedMs)

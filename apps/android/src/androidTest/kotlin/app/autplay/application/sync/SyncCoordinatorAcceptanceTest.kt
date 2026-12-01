@@ -520,10 +520,31 @@ class SyncCoordinatorAcceptanceTest {
             "USER_TRACK_PREFERENCE", other, 1)
         val remote = FakeTransport(pull = PullPage("current", false, listOf(portable), 2), bootstrapPages = listOf(snapshot))
         assertTrue(SyncCoordinator(db, remote).run(binding))
-        val favorites = db.libraryDao().browseLibrary(profile.value, Int.MAX_VALUE).first().filter { it.loved }
-        assertEquals(setOf("From account", "Portable favorite"), favorites.map { it.title }.toSet())
-        assertTrue(favorites.none { it.onDevice })
-        assertEquals(2, db.syncDao().cursor(profile.value)?.personalLibraryVersion)
+        val library = app.autplay.application.library.CoreProductRepository(db)
+        val updates = kotlinx.coroutines.channels.Channel<List<app.autplay.application.library.CoreLibraryEntrySummary>>(
+            kotlinx.coroutines.channels.Channel.UNLIMITED,
+        )
+        val collector = launch { library.libraryEntries(profile.value, ownerUserId = binding.userId.value).collect { updates.send(it) } }
+        try {
+            val favorites = kotlinx.coroutines.withTimeout(5_000) { updates.receive().filter { it.loved } }
+            assertEquals(setOf("From account", "Portable favorite"), favorites.map { it.title }.toSet())
+            assertTrue(favorites.none { it.onDevice })
+            assertEquals(2, db.syncDao().cursor(profile.value)?.personalLibraryVersion)
+
+            val removeLike = RemoteEvent("16161616-1616-4616-8616-161616161616", 2, "USER_TRACK_PREFERENCE_SET", 1,
+                """{"server_user_track_ref_id":"$ref","preference":"NEUTRAL"}""", "USER_TRACK_PREFERENCE", ref, 2)
+            assertTrue(SyncCoordinator(db, FakeTransport(pull = PullPage("after-unlike", false, listOf(removeLike), 2))).run(binding))
+            val afterSync = kotlinx.coroutines.withTimeout(5_000) {
+                var currentlyLiked: List<String?>
+                do {
+                    currentlyLiked = updates.receive().filter { it.loved }.map { it.title }
+                } while ("From account" in currentlyLiked)
+                currentlyLiked
+            }
+            assertEquals(listOf("Portable favorite"), afterSync)
+        } finally {
+            collector.cancelAndJoin()
+        }
     }
 
     @Test fun catalogArtistReplayAndStaleVersionCannotReplaceNewerIdentity() = runBlocking {

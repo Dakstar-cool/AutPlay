@@ -212,6 +212,7 @@ private fun platformIconResource(icon: AutPlayIcon): Int = when (icon) {
     AutPlayIcon.Home -> R.drawable.ic_autplay_home
     AutPlayIcon.Search -> R.drawable.ic_autplay_search
     AutPlayIcon.Library -> R.drawable.ic_autplay_library
+    AutPlayIcon.Album -> R.drawable.ic_autplay_album
     AutPlayIcon.Playlist, AutPlayIcon.History -> R.drawable.ic_autplay_list
     AutPlayIcon.Download -> R.drawable.ic_autplay_download
     AutPlayIcon.Downloaded -> R.drawable.ic_autplay_downloaded

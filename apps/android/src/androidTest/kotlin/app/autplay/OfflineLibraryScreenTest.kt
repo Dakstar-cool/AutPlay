@@ -42,6 +42,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
@@ -159,7 +160,7 @@ class OfflineLibraryScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         for ((destination, screen) in listOf(
             R.string.nav_search to "search-product-list",
-            R.string.nav_library to "library-product-list",
+            R.string.nav_library to "library-overview-list",
         )) {
             waitForNavigation(defaultStrings.getString(destination)).performClick()
             composeRule.onNodeWithTag(screen).assertIsDisplayed()
@@ -169,6 +170,94 @@ class OfflineLibraryScreenTest {
             composeRule.onNodeWithTag("home-product-list").assertIsDisplayed()
             composeRule.onNodeWithTag(screen).assertDoesNotExist()
         }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun libraryOverviewRanksArtistsByDurationAndSharesTheLiveFavoriteFilter(): Unit = runBlocking {
+        val short = importPlayableSample("Short play", artist = "Multiple Sessions")
+        val long = importPlayableSample("Long play", artist = "More Listening")
+        val database = AutPlayRuntime.database(context)
+        val library = LibraryVerticalSliceRepository(database)
+        val now = System.currentTimeMillis()
+        repeat(2) {
+            library.recordListening(null, LocalId.random(), short, 20_000, 180_000, false, "ORGANIC", now = now)
+        }
+        library.recordListening(null, LocalId.random(), long, 180_000, 180_000, false, "ORGANIC", now = now)
+        library.setPlaybackPreference(null, long, LocalId.random(), "LIKED", null, now)
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        val wave = composeRule.onNodeWithTag("library-collection-wave")
+        val favorites = composeRule.onNodeWithTag("library-liked-preview")
+        val overview = composeRule.onNodeWithTag("library-overview-list")
+        wave.assertIsDisplayed()
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodes(hasTestTag("library-liked-preview") and hasText("Long play")).fetchSemanticsNodes().isNotEmpty()
+        }
+        favorites.assert(hasText("Long play")).assert(!hasText("Short play"))
+        favorites.assert(hasText(strings.resources.getQuantityString(R.plurals.ui_library_refresh_collection_track_count, 1, 1)))
+        org.junit.Assert.assertTrue(wave.getUnclippedBoundsInRoot().bottom <= favorites.getUnclippedBoundsInRoot().top)
+        val artistSection = hasTestTag("library-most-listened-artists")
+        overview.performScrollToNode(artistSection)
+        val more = composeRule.onNode(hasText("More Listening") and hasAnyAncestor(artistSection), useUnmergedTree = true)
+        val multiple = composeRule.onNode(hasText("Multiple Sessions") and hasAnyAncestor(artistSection), useUnmergedTree = true)
+        composeRule.waitUntil(10_000) { more.isDisplayed() && multiple.isDisplayed() }
+        org.junit.Assert.assertTrue(more.getUnclippedBoundsInRoot().left < multiple.getUnclippedBoundsInRoot().left)
+
+        overview.performScrollToNode(hasTestTag("library-liked-preview"))
+        favorites.performClick()
+        val heart = composeRule.onNodeWithTag("library-favorites")
+        heart.assert(isSelected()).performClick()
+        scrollLibraryTo(hasTestTag("library-track-${short.value}"))
+        heart.performClick()
+        scrollLibraryTo(hasTestTag("library-track-${long.value}"))
+        composeRule.onNodeWithTag("library-track-${short.value}").assertDoesNotExist()
+        composeRule.onNodeWithTag("library-like-${long.value}").assert(isSelected()).performClick()
+        val empty = strings.getString(R.string.library_favorites_empty)
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
+        androidx.test.espresso.Espresso.pressBack()
+        overview.assertIsDisplayed()
+        favorites.assert(hasText(empty)).assert(!hasText("Long play"))
+        favorites.assert(hasText(strings.resources.getQuantityString(R.plurals.ui_library_refresh_collection_track_count, 0, 0)))
+        openLibraryOverviewSection("Downloads")
+        composeRule.waitUntil(10_000) { composeRule.onNodeWithTag("downloads-list").isDisplayed() }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun collectionWaveStartsFromPersonalMembersAndPreservesPlaybackWhenNoTracksRemain(): Unit = runBlocking {
+        val cached = importPlayableSample("Cached only", artist = "First")
+        val liked = importPlayableSample("Liked only", artist = "Second")
+        val database = AutPlayRuntime.database(context)
+        val library = LibraryVerticalSliceRepository(database)
+        val now = System.currentTimeMillis()
+        for (track in listOf(cached, liked)) {
+            val saved = requireNotNull(database.libraryDao().entryForTrack(track.value))
+            database.libraryDao().upsertEntry(saved.copy(personalSave = false))
+        }
+        library.setPlaybackPreference(null, liked, LocalId.random(), "LIKED", null, now)
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        val enabledWave = hasTestTag("library-collection-wave") and isEnabled()
+        val start = composeRule.onNode(enabledWave)
+        composeRule.waitUntil(10_000) { composeRule.onAllNodes(enabledWave).fetchSemanticsNodes().isNotEmpty() }
+        start.performClick()
+        composeRule.waitUntil(15_000) {
+            PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == liked.value }
+        }
+        val queue = requireNotNull(database.queueDao().activeSnapshotOnce())
+        org.junit.Assert.assertEquals("LIBRARY", queue.queueType)
+        org.junit.Assert.assertEquals("library-collection-wave", queue.sourceContextId)
+        org.junit.Assert.assertEquals(listOf(liked.value),
+            database.queueDao().entries(queue.queueSnapshotId, 20).map { it.localUserTrackRefId })
+        library.setPlaybackPreference(null, liked, LocalId.random(), "NEUTRAL", null, now + 1)
+        composeRule.waitUntil(10_000) { composeRule.onAllNodes(enabledWave).fetchSemanticsNodes().isNotEmpty() }
+        start.performClick()
+        val empty = strings.getString(R.string.library_wave_empty)
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
+        org.junit.Assert.assertEquals(queue.queueSnapshotId, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
     }
 
     @Test
@@ -235,6 +324,7 @@ class OfflineLibraryScreenTest {
         composeRule.onNode(pause).performTouchInput { click() }
         composeRule.waitUntil(10_000) { !PlaybackRuntimeState.state.value.isPlaying }
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         composeRule.onNodeWithTag("library-product-list").assertIsDisplayed()
         val like = hasTestTag("mini-player-like")
         composeRule.onNode(like).performTouchInput { click() }
@@ -280,6 +370,7 @@ class OfflineLibraryScreenTest {
         val next = strings.getString(R.string.player_next_track)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         val row = hasTestTag("library-track-$first")
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(row).performClick()
@@ -695,6 +786,7 @@ class OfflineLibraryScreenTest {
         org.junit.Assert.assertTrue(database.catalogProjectionDao().releasesForProfile(PROFILE, 10).first().all { it.artworkTrackId == TRACK })
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("library-track-$TRACK").fetchSemanticsNodes().isNotEmpty() }
         saveUiScreenshot("library-tracks")
         composeRule.onNodeWithTag("library-sort").performClick()
@@ -738,11 +830,13 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithText("Morning Walk").performClick()
         composeRule.onNodeWithTag("collection-details").assertIsDisplayed()
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         composeRule.onNodeWithTag("library-tab-Tracks").assert(isSelected())
         composeRule.onNodeWithTag("library-track-$TRACK").assertIsDisplayed()
         composeRule.onNodeWithTag("library-favorites").performClick()
         composeRule.onNodeWithTag("personal-library-search").performTextInput("unmatched")
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         composeRule.onNodeWithTag("library-track-$TRACK").assertIsDisplayed()
     }
 
@@ -797,6 +891,7 @@ class OfflineLibraryScreenTest {
             composeRule.onNodeWithTag("player-artist-${fixture.artistIds[0]}").assertIsDisplayed()
         }
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         tap("library-track-${tracks[0]}")
         composeRule.waitUntil(15_000) { PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == tracks[0] } }
         val queue = requireNotNull(db.queueDao().activeSnapshotOnce())
@@ -845,8 +940,7 @@ class OfflineLibraryScreenTest {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        composeRule.onNodeWithTag("library-sections").performScrollToNode(hasTestTag("library-tab-Albums"))
-        composeRule.onNodeWithTag("library-tab-Albums").performClick()
+        openLibraryOverviewSection("Albums")
         val tile = hasTestTag("library-album:${pages.album}")
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(tile).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(tile).performClick()
@@ -899,8 +993,11 @@ class OfflineLibraryScreenTest {
             composeRule.onAllNodesWithTag(name).fetchSemanticsNodes().isNotEmpty()
         }
         fun openTile(tab: String, tile: String) {
-            tag("library-sections").performScrollToNode(hasTestTag("library-tab-$tab"))
-            tag("library-tab-$tab").performClick()
+            val overview = composeRule.onNodeWithTag("library-overview-list")
+            if (overview.isDisplayed()) openLibraryOverviewSection(tab) else {
+                tag("library-sections").performScrollToNode(hasTestTag("library-tab-$tab"))
+                tag("library-tab-$tab").performClick()
+            }
             awaitTag(tile)
             tag(tile).performClick()
             awaitTag("collection-listen")
@@ -997,6 +1094,7 @@ class OfflineLibraryScreenTest {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         val row = hasTestTag("library-track-$cool")
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(row).performClick()
@@ -1050,6 +1148,7 @@ class OfflineLibraryScreenTest {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         val row = hasTestTag("library-track-$withArt")
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(row).performClick()
@@ -1150,8 +1249,7 @@ class OfflineLibraryScreenTest {
         home.performScrollToNode(hasTestTag("home-recent"))
         composeRule.onAllNodesWithTag("home-recent")[0].assertIsDisplayed()
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        node("library-sections").performScrollToNode(hasTestTag("library-tab-Albums"))
-        shown("library-tab-Albums").performClick()
+        openLibraryOverviewSection("Albums")
         shown("library-album:${pages.album}").performClick()
         shown("album-track-${pages.albumEntries.last()}")
         shown("collection-open-artist").performClick()
@@ -1172,6 +1270,7 @@ class OfflineLibraryScreenTest {
         awaitTrack(tracks.last())
 
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         shown("library-track-${tracks.last()}")
         shown("library-favorites")
         shown("library-downloads")
@@ -1313,8 +1412,7 @@ class OfflineLibraryScreenTest {
         seedLibraryTrack("legacy-unscoped")
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()
-        composeRule.onNodeWithTag("library-sections").performScrollToNode(hasTestTag("library-tab-Albums"))
-        composeRule.onNodeWithTag("library-tab-Albums").performClick()
+        openLibraryOverviewSection("Albums")
         saveUiScreenshot("settings-entry")
         composeRule.onNodeWithContentDescription(strings.getString(R.string.action_open_profile_settings)).performClick()
         composeRule.onNodeWithContentDescription(strings.getString(R.string.action_open_settings)).assertDoesNotExist()
@@ -1375,6 +1473,7 @@ class OfflineLibraryScreenTest {
 
     private fun openLibrary() {
         waitForNavigation(defaultStrings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Tracks")
         composeRule.onNodeWithTag("library-product-list").assertIsDisplayed()
         composeRule.onNode(
             hasText(defaultStrings.getString(R.string.library_section_offline)) and hasClickAction(),
@@ -1382,6 +1481,12 @@ class OfflineLibraryScreenTest {
         composeRule.onNode(
             hasText(defaultStrings.getString(R.string.library_filter_unavailable)) and hasClickAction(),
         ).assertDoesNotExist()
+    }
+
+    private fun openLibraryOverviewSection(section: String) {
+        val tile = "library-overview-$section"
+        composeRule.onNodeWithTag("library-overview-list").performScrollToKey("sections")
+        composeRule.onNodeWithTag(tile).assertIsDisplayed().performTouchInput { click() }
     }
 
     private fun scrollLibraryTo(matcher: SemanticsMatcher) {

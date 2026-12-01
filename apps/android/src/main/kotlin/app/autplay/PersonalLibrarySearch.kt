@@ -25,6 +25,7 @@ internal class PersonalLibrarySearch(
     private val artists: RoomArtistCatalogPort,
     private val profile: String?,
     private val preferenceOwner: String = profile ?: "legacy-unscoped",
+    private val ownerUserId: String? = null,
 ) {
     fun find(section: LibrarySection, filter: LibraryFilter, query: String): Flow<LibraryScreenUiState> {
         val state = LibraryScreenUiState(localMode = profile == null, tracks = emptyList(), section = section, filter = filter)
@@ -36,7 +37,8 @@ internal class PersonalLibrarySearch(
         fun matchesCredit(credit: String?) = credit != null && artistQuery in artistSearchKey(credit)
         val results = when (section) {
             LibrarySection.Tracks -> {
-                val tracks = if (filter == LibraryFilter.Removed) library.removedLibraryEntries(profile) else library.libraryEntries(profile)
+                val tracks = if (filter == LibraryFilter.Removed) library.removedLibraryEntries(profile)
+                    else library.libraryEntries(profile, ownerUserId = ownerUserId)
                 tracks.map { rows ->
                 state.copy(tracks = rows.filter { (filter != LibraryFilter.Loved || it.loved) &&
                     (filter != LibraryFilter.OnDevice || it.onDevice) &&

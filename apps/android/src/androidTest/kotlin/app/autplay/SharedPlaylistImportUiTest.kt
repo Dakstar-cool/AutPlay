@@ -165,7 +165,7 @@ class SharedPlaylistImportUiTest {
 
     private fun openPlaylists() {
         openLibrary()
-        compose.onNodeWithTag("library-sections").performScrollToNode(hasTestTag("library-tab-Playlists"))
-        compose.onNodeWithTag("library-tab-Playlists").performClick()
+        compose.onNodeWithTag("library-overview-list").performScrollToKey("sections")
+        compose.onNodeWithTag("library-overview-Playlists").assertIsDisplayed().performTouchInput { click() }
     }
 }

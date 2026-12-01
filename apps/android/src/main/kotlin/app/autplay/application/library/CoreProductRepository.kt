@@ -4,6 +4,7 @@ import app.autplay.application.artist.trackNames
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.application.playback.OrdinaryQueueReplacementGuard
 import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.application.statistics.OwnerTopArtist
 import app.autplay.data.local.entity.RecordingProjectionEntity
 import app.autplay.data.local.entity.ReleaseTrackProjectionEntity
 import app.autplay.domain.ServerId
@@ -93,6 +94,11 @@ class CoreProductRepository(
         require(limit in 1..5_000)
         return database.historyDao().recentForProfile(effectiveProfile(profileId), limit).map { it.size }
     }
+
+    fun mostListenedArtists(profileId: String?): Flow<List<OwnerTopArtist>> =
+        database.historyDao().observeOwnerTopArtists(effectiveProfile(profileId), Long.MAX_VALUE, 5)
+            .map { rows -> rows.map { OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs) } }
+            .distinctUntilChanged()
 
     /** A new personal queue cannot take authority from a group or an unknown queue type. */
     suspend fun ordinaryPlaybackReplacementGuard(profileId: String?): OrdinaryQueueReplacementGuard? {

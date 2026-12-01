@@ -7,6 +7,7 @@ import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.CoreTrackDetail
 import app.autplay.application.library.CoreLibraryEntrySummary
+import app.autplay.application.library.LibraryCollectionWave
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.playback.ArtistPlayback
 import app.autplay.application.playback.NewPlaybackQueueEntry
@@ -51,6 +52,7 @@ internal data class CoreCommandActions(
     val startRecommendation: (String) -> Unit,
     val startTrack: (String, String, String, String?) -> Unit,
     val startMyWave: (HomeWheelMix?) -> Unit,
+    val startLibraryWave: () -> Unit,
     val startSearchTrack: (String) -> Unit,
     val startVaultSearchTrack: (String, Set<String>) -> Unit,
     val startArtistTracks: (ArtistPlayback, List<String>) -> Unit,
@@ -96,6 +98,7 @@ internal fun buildCoreCommandActions(
     myWaveCurrentBinding: () -> ClientEventBinding?,
     myWaveScope: CoroutineScope,
     personalWaveQueue: PersonalWaveQueue,
+    libraryCollectionWave: LibraryCollectionWave,
     fetchWave: suspend (ClientEventBinding, PersonalWaveSession) -> ServerRecommendationResult,
     preparingDownload: (String, Boolean) -> Unit = { _, _ -> },
 ): CoreCommandActions {
@@ -276,6 +279,31 @@ internal fun buildCoreCommandActions(
                         if (it is CancellationException) throw it
                         if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
                     }
+                } finally {
+                    actionGate.complete(actionKey)
+                }
+            }
+        },
+        startLibraryWave = libraryWave@{
+            if (!myWaveAllowed()) return@libraryWave
+            val actionKey = "play:library-wave"
+            if (!actionGate.begin(actionKey)) return@libraryWave
+            val owner = binding()
+            val request = playbackSelection.incrementAndGet()
+            fun stillActive(): Boolean = binding() == owner && playbackSelection.get() == request && myWaveAllowed()
+            scope.launch {
+                try {
+                    val replacement = coreProductRepository.ordinaryPlaybackReplacementGuard(owner?.serverProfileId?.value)
+                        ?: return@launch
+                    val snapshot = libraryCollectionWave.start(owner, replacement, myWaveVaultAvailable(), ::stillActive)
+                    if (stillActive()) {
+                        if (snapshot == null) reportError("LIBRARY_WAVE_EMPTY")
+                        else playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (stillActive()) reportError("PLAYBACK_UNAVAILABLE")
                 } finally {
                     actionGate.complete(actionKey)
                 }
