@@ -164,7 +164,8 @@ def test_duo_evidence_across_catalog_and_frozen_like_replay(database_url: str) -
         service = build_recommendation_service(engine)
         query = RecommendationQuery(owner, RecommendationSurface.RECOMMENDATIONS, exploration=0)
         response = service.recommend(query)
-        assert response.request.pipeline.version == "3"
+        assert response.request.pipeline.version == "4"
+        assert service.recommend(query, pipeline_version="3").items == response.items
         assert [item.artist_key for item in response.items] == list(
             map(str, (fit, reversed_duo, solo))
         )

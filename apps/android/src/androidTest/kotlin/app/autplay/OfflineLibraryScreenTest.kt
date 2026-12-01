@@ -324,6 +324,33 @@ class OfflineLibraryScreenTest {
 
     @Test
     @SdkSuppress(minSdkVersion = 29)
+    fun rotatingDuringMyWaveKeepsThePlayingQueueAndListen() {
+        val track = startLocalWave("Wave rotation fixture")
+        composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.listeningEventId != null }
+        val original = PlaybackRuntimeState.state.value
+        val activity = requireNotNull(scenario)
+        try {
+            activity.onActivity { it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+            composeRule.waitUntil(15_000) {
+                var landscape = false
+                activity.onActivity {
+                    landscape = it.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                }
+                landscape
+            }
+            composeRule.onNodeWithTag("home-playback-hero").assertIsDisplayed()
+            val rotated = PlaybackRuntimeState.state.value
+            org.junit.Assert.assertTrue(rotated.isPlaying)
+            org.junit.Assert.assertEquals(track.value, rotated.localUserTrackRefId)
+            org.junit.Assert.assertEquals(original.queueSnapshotId, rotated.queueSnapshotId)
+            org.junit.Assert.assertEquals(original.listeningEventId, rotated.listeningEventId)
+        } finally {
+            activity.onActivity { it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
+        }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
     fun miniPlayerControlsTheSameTrackAcrossNavigation() {
         val title = "Midnight Train Along the Coast and Beyond the Observatory"
         val trackId = startLocalWave(title)

@@ -44,7 +44,9 @@ class _MemoryRuntime:
         self.snapshot = snapshot
         self.responses: dict[UUID, RecommendationResponse] = {}
 
-    def capture(self, user_id: UUID, *, retained_until: datetime) -> RecommendationInputSnapshot:
+    def capture(
+        self, user_id: UUID, *, retained_until: datetime, include_short_term_interest: bool = False
+    ) -> RecommendationInputSnapshot:
         assert user_id == self.snapshot.tracks[0].recording_id or self.snapshot.tracks == ()
         del retained_until
         return self.snapshot
@@ -185,6 +187,28 @@ def _query(user_id: UUID, *, limit: int = 10, seed: int = 42) -> RecommendationQ
         limit=limit,
         seed=seed,
     )
+
+
+@pytest.mark.parametrize(
+    ("age", "boost"),
+    [(0, 0.30), (86_400_000, 0.15), (172_800_000, 0.075), (259_200_000, 0.0), (None, 0.0)],
+)
+def test_favorites_addition_decays_to_zero_and_stays_out_of_packs(
+    age: int | None, boost: float
+) -> None:
+    track = replace(_track(uuid4(), preference="LIKED"), favorites_play_age_ms=age)
+    snapshot = replace(_snapshot((track,)), policy_version="4")
+    runner = RecommendationPipelineRunner()
+    query = _query(uuid4())
+    old = runner.run(query, snapshot, baseline_pipeline_definition("3"))[0]
+    current = runner.run(query, snapshot, baseline_pipeline_definition("4"))[0]
+    assert current.score - old.score == pytest.approx(boost)
+    pack = runner.run(
+        replace(query, surface=RecommendationSurface.OFFLINE_PACK),
+        snapshot,
+        baseline_pipeline_definition("4"),
+    )[0]
+    assert "RECENT_FAVORITES_PLAY" not in pack.reason_codes
 
 
 @pytest.mark.parametrize("surface", list(RecommendationSurface))

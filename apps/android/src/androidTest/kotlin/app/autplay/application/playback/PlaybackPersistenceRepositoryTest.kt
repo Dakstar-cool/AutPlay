@@ -140,6 +140,53 @@ class PlaybackPersistenceRepositoryTest {
         assertEquals(current!!.listeningEventId.value, database.queueDao().activeSnapshotOnce()?.activeListeningEventId)
     }
 
+    @Test fun favoritesSelectionMarksOneListenAcrossRestoration() = runBlocking {
+        val profile = uuid(610)
+        val owner = PlaybackSessionOwnerBinding(uuid(611), uuid(612), profile)
+        val entries = (1..3).map {
+            val ref = id(620 + it)
+            database.libraryDao().upsertTrackRef(track(ref, uuid(630 + it), profile).copy(serverUserTrackRefId = ref.value))
+            NewPlaybackQueueEntry(id(640 + it), ref, "LIBRARY", "LOCAL_THEN_VAULT")
+        }
+        val selected = entries[1].queueEntryId
+        val repository = PlaybackPersistenceRepository(database)
+        repository.activateQueue(id(650), entries, "LIBRARY", null, profile, "GENERAL", 10,
+            startEntryId = selected, startsFromFavorites = true)
+        val first = repository.startSession(selected, 0, 20, owner)
+        database.close()
+        database = AutPlayDatabase.open(context, databaseName)
+        val restored = PlaybackPersistenceRepository(database)
+        val checkpoint = requireNotNull(restored.recoverSession())
+        assertEquals(first.listeningEventId, checkpoint.listeningEventId)
+        restored.finalizeSession(checkpoint, 500, 1_000, 500, 30)
+        val payload = requireNotNull(database.journalDao().event(first.listeningEventId.value)).payloadJson
+        assertTrue(payload.contains("\"playback_source\":\"FAVORITES_MANUAL\""))
+        for (entry in listOf(entries[2].queueEntryId, selected)) {
+            val automatic = restored.startSession(entry, 0, 40, owner)
+            restored.finalizeSession(automatic, 500, 1_000, 500, 50)
+            val nextPayload = requireNotNull(database.journalDao().event(automatic.listeningEventId.value)).payloadJson
+            assertTrue("playback_source" !in nextPayload)
+        }
+    }
+
+    @Test fun bypassedFavoriteNeverMarksTheAutomaticSuccessorOrLaterPlayback() = runBlocking {
+        val profile = uuid(660)
+        val owner = PlaybackSessionOwnerBinding(uuid(661), uuid(662), profile)
+        val repository = PlaybackPersistenceRepository(database)
+        val ref = id(663)
+        database.libraryDao().upsertTrackRef(track(ref, uuid(664), profile))
+        val selected = id(665)
+        val successor = id(666)
+        val entries = listOf(selected, successor).map { NewPlaybackQueueEntry(it, ref, "LIBRARY", "LOCAL_THEN_VAULT") }
+        repository.activateQueue(id(667), entries, "LIBRARY", null, profile, "GENERAL", 10,
+            startEntryId = selected, startsFromFavorites = true)
+        for (entry in listOf(successor, selected)) {
+            val session = repository.startSession(entry, 0, 20, owner)
+            repository.finalizeSession(session, 500, 1_000, 500, 30)
+            assertTrue("playback_source" !in requireNotNull(database.journalDao().event(session.listeningEventId.value)).payloadJson)
+        }
+    }
+
     @Test fun shutdownCheckpointCannotResurrectFinalizedOrReplaceNewSession() = runBlocking {
         val repository = PlaybackPersistenceRepository(database)
         database.libraryDao().upsertTrackRef(track(id(80), uuid(81)))
@@ -430,9 +477,9 @@ class PlaybackPersistenceRepositoryTest {
         val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL")
         val library = database.libraryDao()
         for (i in 1..3) {
-            // Third handle resolves to the same recording as the first.
-            val recording = if (i == 3) 1 else i
-            library.upsertTrackRef(track(id(i), uuid(recording)).copy(serverUserTrackRefId = uuid(i + 10), rawTitle = "Song $recording"))
+            // A new release of the first song can arrive after its queued reference is removed.
+            val song = if (i == 3) 1 else i
+            library.upsertTrackRef(track(id(i), uuid(i)).copy(serverUserTrackRefId = uuid(i + 10), rawTitle = "Song $song"))
             library.upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(uuid(20 + i), null, uuid(i),
                 1, "LOCAL", "LOCAL", "CLEAN", null, 0, null, 1))
             database.localAudioDao().upsertState(app.autplay.data.local.entity.LocalAudioStateEntity(
@@ -442,6 +489,7 @@ class PlaybackPersistenceRepositoryTest {
         }
         repo.activateQueue(wave.id, listOf(NewPlaybackQueueEntry(id(100), id(1), "WAVE", "LOCAL_THEN_VAULT")),
             "USER", wave.queueContext(null), null, "GENERAL", 1)
+        library.upsertTrackRef(requireNotNull(library.trackRef(uuid(1))).copy(deletedAtMs = 2))
         val added = repo.extendWave(wave.id.value, uuid(100), 1, null, false)
         assertEquals(listOf(uuid(2)), added.map { it.localUserTrackRefId })
         assertEquals(emptyList<Any>(), repo.extendWave(wave.id.value, uuid(100), 1, null, false))

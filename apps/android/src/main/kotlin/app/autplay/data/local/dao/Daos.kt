@@ -387,7 +387,6 @@ interface LibraryDao {
         SELECT u.local_user_track_ref_id
         FROM user_track_ref u
         WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
-          AND (:onlyUnresolved = 0 OR u.server_recording_id IS NULL)
           AND (:excludeSnapshot IS NULL OR NOT EXISTS (
               SELECT 1 FROM queue_entry e JOIN user_track_ref queued
                 ON queued.local_user_track_ref_id = e.local_user_track_ref_id
@@ -448,7 +447,7 @@ interface LibraryDao {
         """,
     )
     suspend fun playbackCandidates(
-        profileId: String, vaultAvailable: Boolean, limit: Int, onlyUnresolved: Boolean = false,
+        profileId: String, vaultAvailable: Boolean, limit: Int,
         randomOrder: Boolean = true, excludeSnapshot: String? = null,
         includeSyncedCatalog: Boolean = false,
     ): List<String>
@@ -460,7 +459,7 @@ interface LibraryDao {
     suspend fun waveRecordings(profileId: String, refIds: List<String>): List<WaveRecordingRow>
 
     @Query(WAVE_RECORDINGS + """
-        WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+        WHERE u.server_profile_id = :profileId
           AND u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM queue_entry
               WHERE queue_snapshot_id = :snapshotId)
         """)

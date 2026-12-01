@@ -53,6 +53,7 @@ from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.application.metadata_projection import metadata_view
 from autplay.domain.auth import Principal
+from autplay.domain.recommendations import FAVORITES_PLAYBACK_SOURCE
 
 _MAX_PAYLOAD_BYTES: Final = 262_144
 _MAX_BATCH: Final = 100
@@ -645,6 +646,10 @@ class SyncService:
             occurred_at = event["occurred_at"]
             started_at = occurred_at
             started_ms = payload.get("started_at_ms")
+            if payload.get("playback_source") == FAVORITES_PLAYBACK_SOURCE and (
+                origin != "ORGANIC" or attribution is not None or started_ms is None
+            ):
+                raise ValueError("invalid Favorites playback source")
             if started_ms is not None:
                 if type(started_ms) is not int or not 0 <= started_ms <= int(
                     occurred_at.timestamp() * 1000

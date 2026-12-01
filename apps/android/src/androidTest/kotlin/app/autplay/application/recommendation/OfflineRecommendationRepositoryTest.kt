@@ -7,6 +7,7 @@ import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.library.projectMetadata
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.LibraryEntryEntity
+import app.autplay.data.local.entity.LocalAudioStateEntity
 import app.autplay.data.local.entity.AggregateRedirectEntity
 import app.autplay.data.local.entity.TombstoneEntity
 import app.autplay.data.local.entity.RecordingProjectionEntity
@@ -782,6 +783,37 @@ class OfflineRecommendationRepositoryTest {
         assertEquals(PACK, attr.getValue("offline_pack_id").jsonPrimitive.content)
         assertEquals(REQUEST, attr.getValue("recommendation_request_id").jsonPrimitive.content)
         assertEquals(0, database.journalDao().eventCount())
+    }
+
+    @Test
+    fun waveStartsFromTheLocalLibraryWhenTheOnlineRankingHasNoLocalMatches() = runBlocking {
+        database.localAudioDao().upsertState(LocalAudioStateEntity(
+            LocalId.random().value, TRACK, null, null, "content://media/audio/709", true, null,
+            null, null, null, null, null, null, null, null, 180_000, "AVAILABLE", "USER_IMPORT",
+            null, null, null, NOW, NOW,
+        ))
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        suspend fun start(usePack: Boolean): app.autplay.data.local.entity.QueueEntryEntity {
+            if (usePack) {
+                val now = System.currentTimeMillis()
+                OfflineRecommendationRepository(database).storeVerifiedPack(pack(expiresAtMs = now + 60_000), BINDING, now)
+            }
+            val previous = database.queueDao().activeSnapshotOnce()
+            val replacement = previous?.let { guard.copy(snapshotId = it.queueSnapshotId, queueType = it.queueType) } ?: guard
+            val id = requireNotNull(PersonalWaveQueue(database).start(BINDING, replacement, true, { true }) { _, _ ->
+                app.autplay.application.server.ServerRecommendationResult(REQUEST, "served", listOf(
+                    app.autplay.application.server.ServerRecommendationItem(LocalId.random().value, 1, 0.5, "BASELINE", "recommendations"),
+                ))
+            })
+            return database.queueDao().entries(id.value, 2).single()
+        }
+        val local = start(usePack = false)
+        assertEquals(TRACK, local.localUserTrackRefId)
+        assertEquals("WAVE", local.sourceOrigin)
+        val cached = start(usePack = true)
+        assertEquals(TRACK, cached.localUserTrackRefId)
+        assertEquals("RECOMMENDED", cached.sourceOrigin)
+        assertTrue(requireNotNull(cached.recommendationAttributionJson).contains(PACK))
     }
 
     @Test

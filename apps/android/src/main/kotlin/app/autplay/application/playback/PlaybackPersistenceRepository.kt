@@ -25,12 +25,16 @@ import app.autplay.playback.QueueRestore
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
+import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+internal const val FAVORITES_PLAYBACK_SOURCE = "FAVORITES_MANUAL"
+private const val FAVORITES_START_PREFIX = "favorites-start:"
 
 data class NewPlaybackQueueEntry(
     val queueEntryId: LocalId,
@@ -85,6 +89,7 @@ class PlaybackPersistenceRepository(
         startEntryId: LocalId? = null,
         ordinaryReplacementGuard: OrdinaryQueueReplacementGuard? = null,
         initialSessionTasteExcluded: Boolean = false,
+        startsFromFavorites: Boolean = false,
     ) {
         require(entries.isNotEmpty() && entries.size <= MAX_QUEUE_ENTRIES)
         require(entries.map { it.queueEntryId }.distinct().size == entries.size)
@@ -94,6 +99,9 @@ class PlaybackPersistenceRepository(
         }
         val currentEntryId = startEntryId?.value ?: rows.first().queueEntryId
         require(rows.any { it.queueEntryId == currentEntryId })
+        require(!startsFromFavorites || (queueType == "LIBRARY" && sourceContextId == null &&
+            rows.first { it.queueEntryId == currentEntryId }.sourceOrigin == "LIBRARY"))
+        val queueContext = if (startsFromFavorites) FAVORITES_START_PREFIX + currentEntryId else sourceContextId
         database.withWriteTransaction {
             ordinaryReplacementGuard?.let { expected ->
                 val previous = database.queueDao().activeSnapshotOnce()
@@ -110,7 +118,7 @@ class PlaybackPersistenceRepository(
                 QueueSnapshotEntity(
                     queueSnapshotId = snapshotId.value,
                     queueType = queueType,
-                    sourceContextId = sourceContextId,
+                    sourceContextId = queueContext,
                     currentEntryId = currentEntryId,
                     currentPositionMs = 0,
                     shuffleMode = "OFF",
@@ -289,10 +297,15 @@ class PlaybackPersistenceRepository(
                 }
                 OfflineRecommendationRepository(database).recordWavePlaybackImpression(binding, attribution, nowMs)
             }
+            val favoriteEntry = snapshot.sourceContextId?.takeIf { snapshot.queueType == "LIBRARY" }
+                ?.takeIf { it.startsWith(FAVORITES_START_PREFIX) }?.removePrefix(FAVORITES_START_PREFIX)
+            if (favoriteEntry != null) {
+                require(database.queueDao().promoteActiveSnapshot(snapshot.queueSnapshotId, "LIBRARY", null, nowMs) == 1)
+            }
             require(database.queueDao().beginActiveListenTasteExclusion(snapshot.queueSnapshotId, nowMs) == 1)
             val checkpoint = LogicalListeningSession.start(
                 toCore(entry),
-                LocalId.random(),
+                if (favoriteEntry == entry.queueEntryId) favoriteListeningId(entry.queueEntryId) else LocalId.random(),
                 nowMs,
                 positionMs,
                 ownerBinding,
@@ -486,6 +499,9 @@ class PlaybackPersistenceRepository(
             startedAtMs = finalized.startedAtMs,
             sessionStartPositionMs = current.startPositionMs,
             sessionEndPositionMs = finalized.endPositionMs,
+            playbackSource = FAVORITES_PLAYBACK_SOURCE.takeIf {
+                queueEntry.sourceOrigin == "LIBRARY" && finalized.listeningEventId == favoriteListeningId(queueEntry.queueEntryId)
+            },
         )
         database.queueDao().clearFinalizedSession(
             snapshot.queueSnapshotId,
@@ -520,6 +536,10 @@ class PlaybackPersistenceRepository(
             nowMs,
         ) == 1)
     }
+
+    // Keep the one-shot source recoverable from the existing checkpoint after process death.
+    private fun favoriteListeningId(entryId: String): LocalId =
+        LocalId(UUID.nameUUIDFromBytes("$FAVORITES_START_PREFIX$entryId".toByteArray(Charsets.UTF_8)).toString())
 
     private fun toCore(row: QueueEntryEntity): PlaybackQueueEntry = PlaybackQueueEntry(
         queueEntryId = LocalId(row.queueEntryId),

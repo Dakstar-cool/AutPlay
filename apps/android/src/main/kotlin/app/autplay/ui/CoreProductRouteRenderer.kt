@@ -65,6 +65,7 @@ internal data class CoreProductRouteActions(
     val observeHomeTimeline: (Boolean) -> Unit = {},
     val openHistory: (() -> Unit)? = null,
     val heroArtists: List<ArtistSummary> = emptyList(),
+    val playFavorite: (String) -> Unit = playTrack,
 )
 
 @Composable
@@ -175,7 +176,9 @@ internal fun CoreProductRouteRenderer(
                 }),
                 contentPadding = contentPadding,
                 onAddLocal = actions.addLocal,
-                onSelect = actions.playTrack,
+                onSelect = if (libraryState.section == LibrarySection.Tracks && libraryState.filter == LibraryFilter.Loved) {
+                    actions.playFavorite
+                } else actions.playTrack,
                 onRemoveOrRestore = actions.removeOrRestore,
                 onLike = actions.likeTrack,
                 onSectionChange = actions.changeLibrarySection,

@@ -2013,6 +2013,9 @@ private fun OfflineLibraryScreen(
         openReview = { navigation.navigate(UiDestination.ImportReview) },
         changeLibraryAnchor = { coreProductState.libraryListAnchor = it },
         playTrack = { coreCommandActions.startTrack(it, "LIBRARY", "LIBRARY", null) },
+        playFavorite = {
+            coreCommandActions.startTrack(it, app.autplay.application.playback.FAVORITES_PLAYBACK_SOURCE, "LIBRARY", null)
+        },
         playPlaylistEntry = coreCommandActions.startPlaylistEntry,
         downloadTrack = coreCommandActions.downloadTrack,
         repairAccess = { activityLaunchers.chooseLibraryRoot.launch(null) },

@@ -101,12 +101,16 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                     it.copy(journalEpoch = LocalId(cursor.journalEpoch))
                 }
                 val now = System.currentTimeMillis()
-                val ranked = if (binding == null) null else remote?.let(::remoteOrder) ?: cachedOrder(binding, now)
-
-                if (mix != null && ranked?.pack?.value != mix.packId) return@withWriteTransaction null
-                val recommended = if (ranked != null && binding != null) {
-                    rankedEntries(binding, wave, ranked, online && remote != null, now, mix)
+                val remoteRanking = remote?.let(::remoteOrder)
+                val remoteEntries = if (binding != null && remoteRanking != null) {
+                    rankedEntries(binding, wave, remoteRanking, online, now)
                 } else emptyList()
+                val cached = if (binding != null && remoteEntries.isEmpty()) cachedOrder(binding, now) else null
+                if (mix != null && cached?.pack?.value != mix.packId) return@withWriteTransaction null
+                val recommended = remoteEntries.ifEmpty {
+                    if (binding != null && cached != null) rankedEntries(binding, wave, cached, false, now, mix)
+                    else emptyList()
+                }
                 if (mix != null && recommended.size < 2) return@withWriteTransaction null
                 val entries = recommended.ifEmpty {
                     val owner = profile ?: "legacy-unscoped"
@@ -116,11 +120,12 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                     val allowSyncedCatalog = online && remote?.items?.isEmpty() == true
                     val sampled = library.playbackCandidates(
                         owner, vaultAvailable = allowSyncedCatalog, limit = 200,
-                        onlyUnresolved = remote != null && !allowSyncedCatalog, randomOrder = remote != null,
+                        randomOrder = remote != null,
                         includeSyncedCatalog = allowSyncedCatalog,
                     )
+                    val ranking = remoteRanking ?: cached
                     library.selectSongRefs(owner, database.preferCollections(binding?.userId?.value ?: database.portableAccountDao().scope(owner)?.accountId ?: owner, owner, sampled), now, wave = true,
-                        confirmedVariationRecordings = ranked?.confirmedVariations.orEmpty(), lessFrequentRecordings = ranked?.lessFrequent.orEmpty()).map {
+                        confirmedVariationRecordings = ranking?.confirmedVariations.orEmpty(), lessFrequentRecordings = ranking?.lessFrequent.orEmpty()).map {
                         NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT")
                     }
                 }

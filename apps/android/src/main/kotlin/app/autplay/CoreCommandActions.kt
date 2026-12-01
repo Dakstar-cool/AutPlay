@@ -10,6 +10,7 @@ import app.autplay.application.library.CoreLibraryEntrySummary
 import app.autplay.application.library.LibraryCollectionWave
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.playback.ArtistPlayback
+import app.autplay.application.playback.FAVORITES_PLAYBACK_SOURCE
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.recommendation.PersonalWaveQueue
@@ -119,6 +120,7 @@ internal fun buildCoreCommandActions(
         sourceContextId: String?,
         owner: ClientEventBinding?,
         request: Long,
+        startsFromFavorites: Boolean = false,
     ) {
         if (playbackSelection.get() != request || binding() != owner) return
         val reason = unavailablePlaybackSource(selected.trackRefId)
@@ -143,6 +145,7 @@ internal fun buildCoreCommandActions(
             listeningContext = "GENERAL",
             nowMs = System.currentTimeMillis(),
             startEntryId = selected.queueEntryId,
+            startsFromFavorites = startsFromFavorites,
         )
         playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
     }
@@ -273,12 +276,12 @@ internal fun buildCoreCommandActions(
                             NewPlaybackQueueEntry(
                                 queueEntryId = LocalId.random(),
                                 trackRefId = LocalId(id),
-                                sourceOrigin = sourceOrigin,
+                                sourceOrigin = if (sourceOrigin == FAVORITES_PLAYBACK_SOURCE) "LIBRARY" else sourceOrigin,
                                 sourceAudioPolicy = "LOCAL_THEN_VAULT",
                             )
                         }
                         startSelectedQueue(entries, entries.first { it.trackRefId.value == trackRefId },
-                            queueType, sourceContextId, owner, request)
+                            queueType, sourceContextId, owner, request, startsFromFavorites = sourceOrigin == FAVORITES_PLAYBACK_SOURCE)
                     }.onFailure {
                         if (it is CancellationException) throw it
                         if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")

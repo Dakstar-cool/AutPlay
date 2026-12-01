@@ -379,6 +379,7 @@ class LibraryVerticalSliceRepository(
         sessionStartPositionMs: Long? = null,
         sessionEndPositionMs: Long? = null,
         personalWaveFallback: Boolean = false,
+        playbackSource: String? = null,
     ): SliceMutationResult {
         require(playedMs in 0..604_800_000 && (durationMs == null || durationMs in 1..604_800_000))
         require(startedAtMs in 0..now)
@@ -402,6 +403,7 @@ class LibraryVerticalSliceRepository(
         val variationFields = buildString {
             if (surface != null) append(",\"variation_surface\":" + q(surface))
             if (kind != null) append(",\"variation_kind\":" + q(kind))
+            if (playbackSource != null) append(",\"playback_source\":" + q(playbackSource))
         }
         val ratio = durationMs?.let { (playedMs.toDouble() / it).coerceIn(0.0, 1.0) }
         val payload = "{\"completion_ratio\":${ratio ?: "null"},\"context\":${q(context)},\"event_origin\":${q(origin)},\"excluded_from_taste\":$excluded,\"explicit_feedback\":\"NONE\",\"interaction_type\":\"LISTENING_EVENT_RECORDED\",\"local_user_track_ref_id\":${q(trackRefId.value)},\"started_at_ms\":$startedAtMs$variationFields,\"played_ms\":$playedMs,\"recommendation\":${attribution ?: "null"},\"recording_id\":${track.serverRecordingId?.let(::q) ?: "null"},\"server_user_track_ref_id\":${track.serverUserTrackRefId?.let(::q) ?: "null"},\"track_duration_ms\":${durationMs ?: "null"}}"

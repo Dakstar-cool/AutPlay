@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -23,9 +24,16 @@ from autplay.adapters.postgresql.models import (
     UserInteractionEventRow,
     UserTrackRefRow,
 )
+from autplay.application.music_library import MusicLibraryService
 from autplay.application.sync import SyncError, SyncService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.profile_pairing import public_spki
+from autplay.domain.recommendations import (
+    FAVORITES_PLAYBACK_SOURCE,
+    RecommendationQuery,
+    RecommendationSurface,
+)
+from autplay.entrypoints.composition import build_recommendation_service
 from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
@@ -623,6 +631,123 @@ def _recommendation_fixture(session: Session, user_id: UUID) -> tuple[UUID, UUID
         {"request": request_id, "recording": recording_id},
     )
     return request_id, recording_id
+
+
+def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_url: str) -> None:
+    engine = create_engine(database_url)
+    now = datetime.now(UTC)
+    try:
+        with Session(engine) as session:
+            owner, other = (
+                _principal(session, "favorites-owner"),
+                _principal(session, "favorites-other"),
+            )
+            ref_id = uuid4()
+            recordings: dict[UUID, UUID] = {}
+            for principal, ref in ((owner, ref_id), (other, uuid4())):
+                session.add(
+                    UserTrackRefRow(
+                        user_track_ref_id=ref,
+                        user_id=principal.user_id,
+                        raw_title="Track",
+                        raw_artist="Artist",
+                    )
+                )
+                session.flush()
+                session.add(
+                    LibraryEntryRow(
+                        user_id=principal.user_id,
+                        user_track_ref_id=ref,
+                        source="LOCAL",
+                        availability_status="LOCAL",
+                    )
+                )
+                session.flush()
+                recording = MusicLibraryService.prepare_in_transaction(
+                    session, principal.user_id, ref
+                )
+                session.execute(
+                    text(
+                        "UPDATE catalog.recording SET identity_status = 'ACTIVE' "
+                        "WHERE recording_id = :id"
+                    ),
+                    {"id": recording},
+                )
+                recordings[principal.user_id] = recording
+            session.commit()
+        recording_id = recordings[owner.user_id]
+
+        sync = SyncService(engine, cursor_secret=b"test-only-sync-secret-with-32-bytes")
+        body = _bind(sync, owner, uuid4())
+        recommendations = build_recommendation_service(engine)
+        query = RecommendationQuery(owner.user_id, RecommendationSurface.RECOMMENDATIONS, limit=1)
+
+        def push(sequence: int, hours_ago: int, **fields: object) -> str:
+            event = _event(
+                owner,
+                uuid4(),
+                sequence,
+                "LISTENING_EVENT_RECORDED",
+                "LISTENING_EVENT",
+                {
+                    "interaction_type": "LISTENING_EVENT_RECORDED",
+                    "local_user_track_ref_id": str(ref_id),
+                    "server_user_track_ref_id": str(ref_id),
+                    "recording_id": str(recording_id),
+                    "played_ms": 100,
+                    "track_duration_ms": 1000,
+                    "completion_ratio": 0.1,
+                    "explicit_feedback": "NONE",
+                    "context": "GENERAL",
+                    "excluded_from_taste": False,
+                    "event_origin": "ORGANIC",
+                    "recommendation": None,
+                    "started_at_ms": int((now - timedelta(hours=hours_ago)).timestamp() * 1000),
+                    **fields,
+                },
+            )
+            event["server_profile_id"] = body["server_profile_id"]
+            _rehash(event)
+            response = sync.push(owner, {**body, "events": [event]}, uuid4())
+            return cast(str, response["acks"][0]["outcome"])
+
+        def boost(query: RecommendationQuery) -> list[float]:
+            return [
+                contribution.raw_score
+                for item in recommendations.recommend(query).items
+                for contribution in item.contributions
+                if contribution.source_key == "short_term_interest"
+            ]
+
+        assert push(1, 73, playback_source=FAVORITES_PLAYBACK_SOURCE) == "APPLIED"
+        assert push(2, 0) == "APPLIED"
+        assert boost(query) == []
+        assert push(3, 48, playback_source=FAVORITES_PLAYBACK_SOURCE) == "APPLIED"
+        assert boost(query) == pytest.approx([0.075], abs=0.0001)
+        assert push(4, 1, playback_source=FAVORITES_PLAYBACK_SOURCE) == "APPLIED"
+        assert (
+            push(5, 0, playback_source=FAVORITES_PLAYBACK_SOURCE, excluded_from_taste=True)
+            == "APPLIED"
+        )
+        assert push(6, -1, playback_source=FAVORITES_PLAYBACK_SOURCE) == "REJECTED"
+        assert boost(query) == pytest.approx([0.29375], abs=0.0001)
+        assert boost(replace(query, user_id=other.user_id)) == []
+        assert boost(replace(query, surface=RecommendationSurface.OFFLINE_PACK)) == []
+
+        response = recommendations.recommend(query)
+        assert response.request.pipeline.version == "4"
+        assert "RECENT_FAVORITES_PLAY" in response.items[0].reason_codes
+        replay = recommendations.algorithmic_replay(
+            owner.user_id, response.request.recommendation_request_id
+        )
+        assert replay.items == response.items
+        previous = recommendations.recommend(query, pipeline_version="3")
+        assert "RECENT_FAVORITES_PLAY" not in previous.items[0].reason_codes
+        assert response.items[0].score - previous.items[0].score == pytest.approx(
+            0.29375, abs=0.0001
+        )
+    finally:
+        engine.dispose()
 
 
 def test_push_exactly_once_conflict_delete_and_owner_isolation(database_url: str) -> None:

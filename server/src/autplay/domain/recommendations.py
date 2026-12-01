@@ -15,6 +15,9 @@ SUPPORTED_CONTEXTS = frozenset({"GENERAL", "WORKOUT", "CYCLING", "WORK", "SLEEP"
 MAX_RECOMMENDATION_ITEMS = 100
 MAX_RECOMMENDATION_EXCLUSIONS = 10_000
 MAX_PACK_BYTES = 524_288
+FAVORITES_PLAYBACK_SOURCE = "FAVORITES_MANUAL"
+SHORT_TERM_PRIMARY_MS = 24 * 60 * 60 * 1000
+SHORT_TERM_EXPIRY_MS = 3 * SHORT_TERM_PRIMARY_MS
 
 
 class RecommendationSurface(StrEnum):
@@ -111,6 +114,7 @@ class SnapshotTrack:
     verified_audio_variant_id: UUID | None = None
     starter_artist_weight: int = 0
     artist_acts: tuple[str, ...] = ()
+    favorites_play_age_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +127,7 @@ class RecommendationInputSnapshot:
     policy_version: str = "1"
 
     def __post_init__(self) -> None:
-        if self.policy_version not in {"1", "2", "3"}:
+        if self.policy_version not in {"1", "2", "3", "4"}:
             raise ValueError("unsupported recommendation snapshot policy")
         recording_ids = tuple(track.recording_id for track in self.tracks)
         if len(recording_ids) != len(set(recording_ids)):
