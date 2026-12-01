@@ -21,11 +21,11 @@ sys.modules[_SPEC.name] = bridge
 _SPEC.loader.exec_module(bridge)
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(("enabled", "import_claimed"), [(False, False), (True, False), (True, True)])
 def test_popular_releases_use_an_owner_scoped_lane_and_pause_before_claiming(
-    tmp_path, monkeypatch, enabled,
+    tmp_path, monkeypatch, enabled, import_claimed,
 ):
-    from autplay.application.playlist_vault import PLAYLIST_TRACK
+    from autplay.application.playlist_vault import COLLECTION_TRACK, PLAYLIST_TRACK
     from autplay.application.popular_releases import POPULAR_RELEASE_JOB
     from autplay.entrypoints import worker_cpu
 
@@ -37,7 +37,9 @@ def test_popular_releases_use_an_owner_scoped_lane_and_pause_before_claiming(
 
     def build(**kwargs):
         worker = Mock()
-        worker.run_once.return_value.outcome.value = "IDLE"
+        worker.run_once.return_value.outcome.value = (
+            "COMPLETED" if import_claimed and COLLECTION_TRACK in kwargs["handlers"] else "IDLE"
+        )
         for key in kwargs["handlers"]:
             workers[key] = (worker, kwargs["uow_factory"])
         return worker
@@ -49,7 +51,8 @@ def test_popular_releases_use_an_owner_scoped_lane_and_pause_before_claiming(
     bridge.playlist_worker(backend, tmp_path, stop, Mock(), config)
     release_worker, release_uow = workers[POPULAR_RELEASE_JOB]
     assert release_uow._claim_owner == backend.owner
-    assert release_worker.run_once.call_count == int(enabled)
+    assert release_worker.run_once.call_count == int(enabled and not import_claimed)
+    assert workers[COLLECTION_TRACK][0] is workers[PLAYLIST_TRACK][0]
     assert workers[PLAYLIST_TRACK][0] is not release_worker
 
 

@@ -25,6 +25,7 @@ from autplay.application.collection_projection import (
     recording_matches,
     refresh_saved_collection,
 )
+from autplay.application.playlist_vault import enqueue_collection_tracks
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.domain.external_collections import (
     CollectionError,
@@ -535,6 +536,8 @@ class ExternalCollections:
                 project_collection(session, row)
             session.flush()
             refresh_saved_collection(session, row)
+            if row.action in {"PLAYLIST", "FAVORITES"} and row.import_job_id is not None:
+                enqueue_collection_tracks(session, row.owner, row.import_job_id)
             if (
                 previous
                 and self._complete(row)

@@ -66,6 +66,14 @@ def test_preview_confirm_replay_and_owner_edits(database_url: str) -> None:
         assert not session.scalar(
             text("SELECT count(*) FROM jobs.job WHERE job_type LIKE 'music.playlist.%'")
         )
+        assert (
+            session.scalar(
+                text("""SELECT count(*) FROM jobs.job
+            WHERE job_type='music.collection.track' AND user_id=:owner AND priority=2"""),
+                {"owner": owner},
+            )
+            == 1
+        )
     repeat = uuid4()
     assert preview(repeat)["collection_id"] == first["collection_id"]
     service.confirm(owner, repeat, 1)
@@ -171,10 +179,24 @@ def test_yandex_shared_favorites_reconcile_full_count_and_confirm(database_url: 
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(UserTrackPreferenceRow)) == liked
         assert session.scalar(select(func.count()).select_from(PlaylistEntryRow)) == 0
+        assert (
+            session.scalar(
+                text("""SELECT count(*) FROM jobs.job
+            WHERE job_type='music.collection.track' AND user_id=:owner AND priority=2"""),
+                {"owner": owner},
+            )
+            == liked
+        )
     engine.dispose()
 
 
 def test_yandex_likes_restore_missing_metadata_without_recreating_track(database_url: str) -> None:
+    from datetime import timedelta
+    from unittest.mock import Mock
+
+    from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
+    from autplay.application.playlist_vault import COLLECTION_TRACK, PlaylistVaultHandler
+
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, expire_on_commit=False)
     with sessions.begin() as session:
@@ -219,6 +241,22 @@ def test_yandex_likes_restore_missing_metadata_without_recreating_track(database
             )
             == 1
         )
+    with sessions.begin() as session:
+        (lease,) = PostgresJobRepository(session).claim(
+            worker_id="collection-test",
+            supported=(COLLECTION_TRACK,),
+            lease_interval=timedelta(minutes=1),
+            limit=1,
+        )
+    search, acquire = Mock(return_value=[]), Mock()
+    handler = PlaylistVaultHandler(sessions, search, acquire)
+    handler(Mock(), lease)
+    search.assert_called_once_with("Artist Recovered")
+    with sessions.begin() as session:
+        session.get_one(UserTrackPreferenceRow, identity).preference = "NEUTRAL"
+    handler(Mock(), lease)
+    search.assert_called_once()
+    acquire.assert_not_called()
     engine.dispose()
 
 
