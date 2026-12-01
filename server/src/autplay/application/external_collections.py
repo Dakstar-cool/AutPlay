@@ -582,12 +582,21 @@ class ExternalCollections:
             row.state, row.revision = "READING", row.revision + 1
 
     @staticmethod
+    def _expected(row: CollectionImportRow) -> int | None:
+        doc = row.snapshot
+        likes = doc.get("likes_count")
+        if row.provider == "yandex" and row.action == "FAVORITES" and likes is not None:
+            return int(likes)
+        expected = doc.get("expected")
+        return int(expected) if expected is not None else None
+
+    @staticmethod
     def _complete(row: CollectionImportRow) -> bool:
         doc = row.snapshot
         count = len(doc.get("tracks", []))
         return (
             row.state in {"PREVIEW", "SAVED"}
-            and doc.get("expected") in {None, count}
+            and ExternalCollections._expected(row) in {None, count}
             and doc.get("likes_count") in {None, count}
         )
 
@@ -595,7 +604,7 @@ class ExternalCollections:
     def _view(session: Session, row: CollectionImportRow, offset: int = 0) -> dict[str, Any]:
         doc = row.snapshot
         tracks = doc.get("tracks", [])
-        expected, likes = doc.get("expected"), doc.get("likes_count")
+        expected, likes = ExternalCollections._expected(row), doc.get("likes_count")
         matches, available = recording_matches(session, row)
         identified = sum(t["track_id"] in matches for t in tracks)
         playable = sum(matches.get(t["track_id"]) in available for t in tracks)

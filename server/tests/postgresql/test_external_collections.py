@@ -12,7 +12,7 @@ from autplay.adapters.postgresql.models import (
 )
 from autplay.application.external_collections import ExternalCollections
 from autplay.domain.external_collections import CollectionError, CollectionLink
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from .test_sync_runtime import _principal
@@ -116,6 +116,53 @@ def test_preview_confirm_replay_and_owner_edits(database_url: str) -> None:
             select(PlaylistEntryRow).where(PlaylistEntryRow.removed_at.is_(None))
         ).all()
         assert len(active_entries) == 2
+    engine.dispose()
+
+
+def test_yandex_shared_favorites_reconcile_full_count_and_confirm(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    listed, liked = 4327, 4393
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        assert provider == "yandex" and token is None
+        if path == "/users/7/likes/tracks":
+            return {"result": {"library": {"tracks": [{"id": str(i)} for i in range(liked)]}}}
+        assert path.startswith("/playlist/lk.")
+        return {
+            "result": {
+                "title": "Favorites",
+                "kind": 3,
+                "owner": {"uid": 7},
+                "trackCount": listed,
+                "tracks": [
+                    {
+                        "track": {
+                            "id": str(i),
+                            "title": f"Track {i}",
+                            "artists": [{"name": "Artist"}],
+                        }
+                    }
+                    for i in range(listed)
+                ],
+            }
+        }
+
+    service = ExternalCollections(sessions, CollectionReader(fetch))
+    with sessions.begin() as session:
+        owner = _principal(session, "Favorites").user_id
+    operation = uuid4()
+    link = f"https://music.yandex.ru/playlists/lk.{uuid4()}"
+    preview = service.start(owner, operation, link, favorites=True, new_copy=False)
+    assert preview["complete"]
+    assert preview["read"] == preview["expected"] == preview["likes_count"] == liked
+    saved = service.confirm(owner, operation, preview["revision"])
+    assert saved["state"] == "SAVED" and saved["complete"]
+    repeated = service.confirm(owner, operation, preview["revision"])
+    assert repeated["import_job_id"] == saved["import_job_id"]
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(UserTrackPreferenceRow)) == liked
+        assert session.scalar(select(func.count()).select_from(PlaylistEntryRow)) == 0
     engine.dispose()
 
 
