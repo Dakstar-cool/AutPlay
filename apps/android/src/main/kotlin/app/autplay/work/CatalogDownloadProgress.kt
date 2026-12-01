@@ -4,6 +4,7 @@ import androidx.work.Data
 import androidx.work.WorkInfo
 import androidx.work.workDataOf
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -55,7 +56,7 @@ internal data class CatalogDownloadProgress(
             val retryAfter = state["retry_after_seconds"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 86_400) ?: 0
             return CatalogDownloadProgress(phase, total, count("pending"), count("vault"),
                 count("missing") + count("failed"), retryAfter,
-                state["wait_reason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.length in 1..128 })
+                (state["wait_reason"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.length in 1..128 })
         }
     }
 }

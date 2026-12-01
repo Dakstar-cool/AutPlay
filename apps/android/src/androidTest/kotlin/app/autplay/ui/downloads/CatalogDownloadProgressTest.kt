@@ -51,6 +51,8 @@ class CatalogDownloadProgressTest {
             tags = setOf(CatalogDownloadProgress.WAIT_TAG + "music_search_rate_limit"))
         val restored = CatalogDownloadProgress.from(progress.asData())
         assertEquals(progress, restored)
+        val oldResponse = Json.parseToJsonElement("""{"phase":"inspect","counts":{}}""").jsonObject
+        assertEquals(null, CatalogDownloadProgress.from(oldResponse)?.waitReason)
         assertEquals(acquisition, CatalogDownloadProgress.currentWait(current, restored))
         assertEquals("music_search_rate_limit", CatalogDownloadProgress.currentWait(queued, null))
         assertEquals(null, CatalogDownloadProgress.currentWait(queued, progress.copy(waitReason = null)))
