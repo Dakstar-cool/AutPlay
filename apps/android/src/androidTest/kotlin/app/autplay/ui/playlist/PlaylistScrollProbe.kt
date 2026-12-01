@@ -44,7 +44,7 @@ class PlaylistScrollProbe {
 
     @Suppress("DEPRECATION")
     @Test fun openAndFlingSyntheticPlaylists() {
-        assumeTrue(context.packageName == "app.autplay.qa" &&
+        assumeTrue(context.packageName in setOf("app.autplay.qa", "app.autplay.qa.releasecheck") &&
             InstrumentationRegistry.getArguments().getString("playlistScrollProbe") == "true")
         val settings = applicationNonSecretSettingsStore(context)
         val original = runBlocking { settings.settings.first() }
@@ -68,7 +68,7 @@ class PlaylistScrollProbe {
                     }
                     val strings = localizedAppContext(context, AppLanguage.English)
                     click(strings.getString(R.string.nav_library))
-                    click("Playlists", findTab = true)
+                    click(strings.getString(R.string.library_section_playlists), findTab = true)
                     for (count in counts) {
                         repeat(3) { visit ->
                             val playlist = name(count)
@@ -134,14 +134,19 @@ class PlaylistScrollProbe {
     private fun awaitNode(label: String, clickable: Boolean = false, findTab: Boolean = false): AccessibilityNodeInfo {
         val until = SystemClock.elapsedRealtime() + 20_000
         val scrollRight = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT
+        val scrollDown = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN
         while (SystemClock.elapsedRealtime() < until) {
             findNode { node ->
                 node.text?.contains(label, ignoreCase = true) == true ||
                     node.contentDescription?.contains(label, ignoreCase = true) == true
             }?.let { node -> (if (clickable) clickableAncestor(node) else node)?.let { return it } }
-            if (findTab) findNode { scrollRight in it.actionList }?.let { node ->
-                node.performAction(scrollRight.id)
-                node.recycle()
+            if (findTab) {
+                for (direction in listOf(scrollRight, scrollDown)) {
+                    val node = findNode { direction in it.actionList } ?: continue
+                    val moved = node.performAction(direction.id)
+                    node.recycle()
+                    if (moved) break
+                }
             }
             SystemClock.sleep(75)
         }

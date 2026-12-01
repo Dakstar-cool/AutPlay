@@ -26,9 +26,6 @@
     <string name="account_setup_sign_in">Set up password sign-in</string>
     <string name="account_setup_sign_in_hint">Save a password for this server account to sign in with the same ID on another device.</string>
     <string name="account_sign_out_failed">Could not sign out. Finish or cancel any account connection in progress and try again.</string>
-    <string name="account_session_failed">Could not complete the action. Check your password and finish or cancel any pending connection. An account with data cannot be removed here.</string>
-    <string name="account_remove_empty_local">Remove empty local account</string>
-    <string name="account_remove_empty_explanation">Permanently remove this newly created account from this phone. This is available only if it has never connected to a server and has no music, playlists or history. Enter its password to confirm.</string>
     <string name="nav_profile_settings">Profile and settings</string>
     <string name="action_open_profile_settings">Open profile and settings</string>
     <string name="settings_profile_summary">Listening stats and friends</string>
