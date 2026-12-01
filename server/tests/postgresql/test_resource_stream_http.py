@@ -11,21 +11,29 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import SecretStr
+from sqlalchemy import func, select
+from starlette.testclient import TestClient
+
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.adapters.postgresql.models import AudioVariantRow, VaultObjectRow, VaultReplicaRow
 from autplay.adapters.postgresql.models.resource_admission import ResourceIoPermitRow
 from autplay.application.auth import AuthService
+from autplay.application.resource_admission import ResourceAdmissionService
 from autplay.domain.auth import InvalidAccessTokenError, Principal
 from autplay.domain.resource_admission import ResourceKind, ResourceRequest
+from autplay.domain.resource_execution import (
+    ExecutionStatus,
+    ExecutionTicket,
+    ExitKind,
+    ProcessExitEvidence,
+)
 from autplay.domain.vault import OpaqueStorageKey, Sha256Digest, VaultLimits
 from autplay.entrypoints.composition import build_stream_lookup
 from autplay.entrypoints.resource_stream_http import ProcessStreamGateway
 from autplay.entrypoints.stream import create_stream_app
 from autplay.runtime.settings import StreamSettings
 from autplay.runtime.vault_io import VaultIoCoordinator
-from pydantic import SecretStr
-from sqlalchemy import func, select
-from starlette.testclient import TestClient
 
 from .resource_io_support import InProcessResourceTransport
 from .test_resource_admission_runtime import AdmissionHarness, admission, fence, play
@@ -99,8 +107,19 @@ def idle(coordinator: VaultIoCoordinator) -> None:
 
 @pytest.mark.parametrize("resource_type", ["PLAY_INSTANCE", "DOWNLOAD_INTENT"])
 def test_gated_http_preserves_ranges_and_heads_without_unadmitted_file_reads(
-    admission: AdmissionHarness, tmp_path: Path, resource_type: str
+    admission: AdmissionHarness, tmp_path: Path, resource_type: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    closures: list[ProcessExitEvidence] = []
+    original_confirm = ResourceAdmissionService.confirm_execution_exit
+
+    def capture_confirm(
+        service: ResourceAdmissionService, ticket: ExecutionTicket, proof: ProcessExitEvidence
+    ) -> ExecutionStatus:
+        status = original_confirm(service, ticket, proof)
+        closures.append(proof)
+        return status
+
+    monkeypatch.setattr(ResourceAdmissionService, "confirm_execution_exit", capture_confirm)
     admission.budget()
     actor = admission.actor()
     variant_id, recording_id = seed_variant(admission, actor, tmp_path)
@@ -156,6 +175,10 @@ def test_gated_http_preserves_ranges_and_heads_without_unadmitted_file_reads(
         idle(coordinator)
         wrong = client.get(address, headers={**headers, "AutPlay-Resource-Type": "UPLOAD_INTENT"})
         assert wrong.status_code == 409
+        assert [(proof.kind, proof.exit_code) for proof in closures] == [
+            (ExitKind.PROCESS_EXIT, 0),
+            (ExitKind.PROCESS_EXIT, 0),
+        ]
     assert not coordinator.pending() and not coordinator.supervisor.snapshot()
     with admission.sessions() as session:
         assert session.scalar(select(func.count()).select_from(ResourceIoPermitRow)) == 0
