@@ -6,11 +6,6 @@ from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, select, text
-from sqlalchemy.engine import Engine
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session, sessionmaker
-
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
 from autplay.adapters.postgresql.models import LibraryEntryRow, SyncEventRow, UserTrackRefRow
@@ -25,6 +20,10 @@ from autplay.application.track_metadata import METADATA_JOB, TrackMetadataServic
 from autplay.domain.auth import Principal
 from autplay.domain.catalog_artwork import ArtMatch
 from autplay.domain.track_metadata import FieldEvidence
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session, sessionmaker
 
 from .conftest import DatabaseHarness
 from .test_music_library import owner
@@ -331,11 +330,10 @@ def test_interactive_refresh_runs_before_backfill(database_url: str) -> None:
 
 
 def test_http_owner_auth_validation_and_private_cache_headers(database_url: str) -> None:
-    from fastapi import FastAPI, Request
-    from starlette.testclient import TestClient
-
     from autplay.entrypoints.metadata_http import create_metadata_router
     from autplay.runtime.http import ApiError, install_error_handlers
+    from fastapi import FastAPI, Request
+    from starlette.testclient import TestClient
 
     engine, sessions, principal, ref_id, service = setup(database_url)
     foreign = owner(sessions)

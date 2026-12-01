@@ -3,8 +3,6 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from sqlalchemy.orm import Session
-
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.application.catalog_artwork import (
     attach_images,
@@ -19,6 +17,7 @@ from autplay.domain.catalog_artwork import (
     native_image_host,
     search_url,
 )
+from sqlalchemy.orm import Session
 
 
 def require_match(match: ArtMatch | None) -> ArtMatch:

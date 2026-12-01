@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -402,7 +403,7 @@ def test_musicbrainz_performance_flows_to_sync_and_clears_on_recording_change(
 
     def assert_published(
         expected_recording: str, expected_performance: object = None
-    ) -> dict[str, object]:
+    ) -> Mapping[str, object]:
         view = service.get(principal, ref_id)
         assert view["fields"]["mb_recording_id"] == expected_recording
         assert view.get("musicbrainz_performance_v1") == expected_performance

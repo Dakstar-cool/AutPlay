@@ -1,7 +1,6 @@
 from typing import Any
 
 import pytest
-
 from autplay.adapters.external_collections import CollectionReader
 from autplay.domain.external_collections import CollectionError, parse_collection_link
 
@@ -115,7 +114,6 @@ def test_soundcloud_reads_tracks_and_sets_with_app_authorization(
     from urllib.parse import parse_qs, urlsplit
 
     import requests
-
     from autplay.adapters.external_collections import read_metadata
 
     owner = "soundcloud:users:42"

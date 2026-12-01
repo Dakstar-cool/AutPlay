@@ -5,7 +5,6 @@ from dataclasses import asdict, replace
 from uuid import UUID
 
 import pytest
-
 from autplay.domain.track_metadata import (
     FieldEvidence,
     MetadataCandidate,

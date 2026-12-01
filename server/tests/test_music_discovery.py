@@ -131,7 +131,8 @@ def test_discography_uses_the_next_matching_audio_if_the_first_source_disappears
 
 def test_discography_checks_each_recording_only_once_in_vault() -> None:
     discovery = Mock()
-    service = CatalogDownloads(Mock(), discovery, Mock(), Mock())
+    sources = Mock()
+    service = CatalogDownloads(Mock(), discovery, Mock(), sources)
     actor = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
     operation = uuid4()
     recordings = {str(uuid4()): {"state": "pending", "title": ""} for _ in range(120)}
@@ -147,7 +148,7 @@ def test_discography_checks_each_recording_only_once_in_vault() -> None:
     assert [key for batch in batches for key in batch] == sorted(recordings)
     assert recordings[ready]["state"] == "vault"
     assert sum(item["state"] == "missing" for item in recordings.values()) == 1
-    service.sources.search.assert_not_called()
+    sources.search.assert_not_called()
 
 
 def test_discography_prefers_the_official_standard_recording_and_keeps_distinct_editions() -> None:
