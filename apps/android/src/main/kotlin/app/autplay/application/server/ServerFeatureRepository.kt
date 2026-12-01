@@ -19,6 +19,7 @@ import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.network.readCancellable
 import app.autplay.domain.ServerProfileId
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Duration
@@ -205,6 +206,9 @@ class ServerFeatureRepository(
     private val beforeRequest: suspend () -> Unit = {},
 ) : InternetMetadataDiscoveryPort {
     private val client = client.withAutPlayRedirectPolicy()
+    private val collectionSaveClient by lazy {
+        this.client.newBuilder().readTimeout(Duration.ofMinutes(2)).callTimeout(Duration.ofMinutes(2)).build()
+    }
     private val serverRoot = serverBaseUrl.trimEnd('/')
     private val streamRoot = streamBaseUrl.trimEnd('/')
     private val apiBaseUrl = "$serverRoot/api/v1"
@@ -325,9 +329,29 @@ class ServerFeatureRepository(
         return ExternalCollection.decode(musicPost("/collection-imports/$operation/resume", JsonObject(emptyMap())))
     }
 
-    suspend fun confirmCollection(preview: ExternalCollection): ExternalCollection =
-        ExternalCollection.decode(musicPost("/collection-imports/${preview.operation}/confirm",
-            buildJsonObject { put("revision", preview.revision); preview.selectionKey?.let { put("selection_key", it) } }))
+    suspend fun confirmCollection(preview: ExternalCollection): ExternalCollection {
+        val request = Request.Builder().url("$apiBaseUrl/collection-imports/${preview.operation}/confirm")
+            .post(buildJsonObject {
+                put("revision", preview.revision)
+                preview.selectionKey?.let { put("selection_key", it) }
+            }.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
+        return try {
+            ExternalCollection.decode(authorized(request, requestClient = collectionSaveClient).jsonObject)
+        } catch (error: Exception) {
+            val ambiguous = error is IOException ||
+                (error is ServerFeatureHttpException && (error.status == 408 || error.status >= 500))
+            if (!ambiguous) throw error
+            // The server can commit a save before the client receives its response.
+            val current = try {
+                collectionPage(preview.operation, 0)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw error
+            }
+            if (current.state == "SAVED") current else throw error
+        }
+    }
 
     suspend fun collectionPage(operation: String, offset: Int): ExternalCollection {
         requireUuidLike(operation)
@@ -1134,22 +1158,27 @@ class ServerFeatureRepository(
         .post(ByteArray(0).toRequestBody(null))
         .build()
 
-    private suspend fun authorized(request: Request, expectBody: Boolean = true) =
-        authorizedRaw(request, expectBody).body?.let(Json::parseToJsonElement)
+    private suspend fun authorized(request: Request, expectBody: Boolean = true, requestClient: OkHttpClient = client) =
+        authorizedRaw(request, expectBody, requestClient = requestClient).body?.let(Json::parseToJsonElement)
             ?: JsonObject(emptyMap())
 
-    private suspend fun authorizedRaw(request: Request, expectBody: Boolean, binary: Boolean = false): HttpResult =
+    private suspend fun authorizedRaw(
+        request: Request,
+        expectBody: Boolean,
+        binary: Boolean = false,
+        requestClient: OkHttpClient = client,
+    ): HttpResult =
         withContext(Dispatchers.IO) {
             beforeRequest()
             var access = sessionCredentials.access(profileId)
             try {
-                var result = executeOnce(request, access, expectBody, binary)
+                var result = executeOnce(requestClient, request, access, expectBody, binary)
                 if (result.status == 401) {
                     val rejectedGeneration = access.generation
                     access.close()
                     beforeRequest()
                     access = sessionCredentials.refreshAfterRejection(profileId, rejectedGeneration)
-                    result = executeOnce(request, access, expectBody, binary)
+                    result = executeOnce(requestClient, request, access, expectBody, binary)
                 }
                 if (result.status == 401 || result.status == 403) throw SessionRequiredException()
                 if (result.status !in 200..299) throw ServerFeatureHttpException.from(result.status, result.body,
@@ -1160,13 +1189,19 @@ class ServerFeatureRepository(
             }
         }
 
-    private suspend fun executeOnce(request: Request, access: SessionAccess, expectBody: Boolean, binary: Boolean = false): HttpResult {
+    private suspend fun executeOnce(
+        requestClient: OkHttpClient,
+        request: Request,
+        access: SessionAccess,
+        expectBody: Boolean,
+        binary: Boolean,
+    ): HttpResult {
         beforeRequest()
         val authorized = request.newBuilder()
             .header("Authorization", "Bearer ${access.token.toString(StandardCharsets.UTF_8)}")
             .header("Cache-Control", "no-store")
             .build()
-        return client.newCall(authorized).readCancellable { response ->
+        return requestClient.newCall(authorized).readCancellable { response ->
             HttpResult(
                 response.code,
                 if (expectBody && !binary) response.body.readBoundedUtf8(MAX_RESPONSE_BYTES) else null,

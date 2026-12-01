@@ -611,16 +611,27 @@ class ExternalCollections:
         if row.import_job_id:
             counts = session.execute(
                 text(f"""
-                WITH visible AS (SELECT recording_id FROM ({PUBLISHED_AUDIO}) pub UNION
-                    SELECT recording_id FROM ({OWNER_AUDIO}) own WHERE user_id=:owner)
-                SELECT count(r.id), count(v.recording_id) FROM importing.import_entry e
-                LEFT JOIN library.user_track_ref u ON u.user_track_ref_id=e.user_track_ref_id
-                    AND u.user_id=:owner
-                LEFT JOIN playlist.imported_track_reference i
-                    ON i.user_track_ref_id=u.user_track_ref_id
-                CROSS JOIN LATERAL (SELECT coalesce(e.selected_recording_id,u.recording_id,
-                    i.source_recording_id) AS id) r
-                LEFT JOIN visible v ON v.recording_id=r.id WHERE e.import_job_id=:job
+                WITH occurrences AS MATERIALIZED (
+                    SELECT r.id AS recording_id, count(*) AS entries
+                    FROM importing.import_entry e
+                    LEFT JOIN library.user_track_ref u ON u.user_track_ref_id=e.user_track_ref_id
+                        AND u.user_id=:owner
+                    LEFT JOIN playlist.imported_track_reference i
+                        ON i.user_track_ref_id=u.user_track_ref_id
+                    CROSS JOIN LATERAL (SELECT coalesce(e.selected_recording_id,u.recording_id,
+                        i.source_recording_id) AS id) r
+                    WHERE e.import_job_id=:job AND r.id IS NOT NULL
+                    GROUP BY r.id
+                ), visible AS MATERIALIZED (
+                    SELECT recording_id FROM ({PUBLISHED_AUDIO}) pub
+                    WHERE recording_id IN (SELECT recording_id FROM occurrences)
+                    UNION
+                    SELECT recording_id FROM ({OWNER_AUDIO}) own WHERE user_id=:owner
+                    AND recording_id IN (SELECT recording_id FROM occurrences)
+                )
+                SELECT coalesce(sum(o.entries),0)::bigint,
+                       coalesce(sum(o.entries) FILTER (WHERE v.recording_id IS NOT NULL),0)::bigint
+                FROM occurrences o LEFT JOIN visible v USING(recording_id)
             """),
                 {"owner": row.owner, "job": row.import_job_id},
             ).one()
