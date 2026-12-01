@@ -15,10 +15,7 @@ import rfc8785
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from autplay.application.recommendations import (
-    recommendation_input_snapshot_document,
-    recommendation_snapshot_limit,
-)
+from autplay.application.recommendations import recommendation_snapshot_limit
 from autplay.application.sona_shadow import recommendation_ranking_document
 from autplay.application.training_consent import TrainingConsentService
 from autplay.domain.recommendations import (
@@ -114,6 +111,8 @@ class SqlAlchemySonaNativeCapture:
         response: RecommendationResponse,
         snapshot: RecommendationInputSnapshot,
         revision: int,
+        *,
+        canonical_input: bytes,
     ) -> None:
         trace = response.request
         params = {
@@ -169,12 +168,7 @@ class SqlAlchemySonaNativeCapture:
             "request": trace.canonical_request,
             "request_sha256": trace.request_sha256,
             "input_snapshot_sha256": snapshot.reference.input_snapshot_sha256,
-            "input_snapshot": recommendation_input_snapshot_document(
-                trace.query.user_id,
-                interaction_watermark=snapshot.reference.interaction_watermark,
-                tracks=snapshot.tracks,
-                policy_version=snapshot.policy_version,
-            ),
+            "input_snapshot": None,
             "ranking": recommendation_ranking_document(response.items),
             "source_facts": facts,
             "source_count_lower_bound": int(count),
@@ -182,12 +176,12 @@ class SqlAlchemySonaNativeCapture:
             "candidate_policy_cap": recommendation_snapshot_limit(snapshot.policy_version),
             "source_fact_cap": MAX_SOURCE_FACTS,
         }
-        payload = rfc8785.dumps(document)
+        payload = _capture_payload(document, canonical_input)
         if len(payload) > MAX_CAPTURE_BYTES:
             # Preserve the full P11 universe and an explicit rejected-source marker.
             document["source_facts"] = []
             document["collection_status"] = status = "SOURCE_LIMIT"
-            payload = rfc8785.dumps(document)
+            payload = _capture_payload(document, canonical_input)
         if len(payload) > MAX_CAPTURE_BYTES:
             raise ValueError("sona_native_capture_envelope_over_cap")
         session.execute(
@@ -210,6 +204,16 @@ class SqlAlchemySonaNativeCapture:
                 "digest": sha256(payload).digest(),
             },
         )
+
+
+def _capture_payload(document: dict[str, JsonValue], canonical_input: bytes) -> bytes:
+    # The input already supplied the snapshot hash. Compose the outer object in
+    # RFC 8785 key order and use the library to encode the other fields.
+    fields = []
+    for key in sorted(document, key=lambda value: value.encode("utf-16be")):
+        value = canonical_input if key == "input_snapshot" else rfc8785.dumps(document[key])
+        fields.append(rfc8785.dumps(key) + b":" + value)
+    return b"{" + b",".join(fields) + b"}"
 
 
 def cleanup_native_capture(sessions: Callable[[], Session], *, limit: int = 100) -> int:

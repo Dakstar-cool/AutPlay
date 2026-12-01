@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -56,6 +56,12 @@ _MAX_SNAPSHOT_TRACKS = RECOMMENDATION_MAX_SNAPSHOT_TRACKS
 _SNAPSHOT_CLEANUP_BATCH = 100
 
 
+@dataclass(frozen=True, slots=True)
+class _CapturedSnapshot:
+    snapshot: RecommendationInputSnapshot
+    canonical_input: bytes
+
+
 class SqlAlchemyRecommendationRuntime:
     """Short-transaction owner-filtered P11 persistence adapter."""
 
@@ -75,19 +81,20 @@ class SqlAlchemyRecommendationRuntime:
         with self._sessions() as session:
             # Keep the catalog/history rows and their watermark on one MVCC view.
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-            snapshot = self._capture_in_session(session, user_id, retained_until=retained_until)
+            captured = self._capture_in_session(session, user_id, retained_until=retained_until)
             session.commit()
-            return snapshot
+            return captured.snapshot
 
     def preview_snapshot(self, user_id: UUID, now: datetime) -> RecommendationInputSnapshot:
         """Use the same snapshot inputs without retaining sharing activity or training traces."""
         with self._sessions() as session:
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-            return self._capture_in_session(session, user_id, retained_until=now, persist=False)
+            captured = self._capture_in_session(session, user_id, retained_until=now, persist=False)
+            return captured.snapshot
 
     def _capture_in_session(
         self, session: Session, user_id: UUID, *, retained_until: datetime, persist: bool = True
-    ) -> RecommendationInputSnapshot:
+    ) -> _CapturedSnapshot:
         if persist:
             session.execute(
                 text(_PURGE_EXPIRED_TEMPORAL_SNAPSHOTS_SQL),
@@ -169,7 +176,7 @@ class SqlAlchemyRecommendationRuntime:
             )
             session.add(row)
             session.flush()
-        return RecommendationInputSnapshot(
+        snapshot = RecommendationInputSnapshot(
             RecommendationSnapshotRef(
                 snapshot_id,
                 input_digest.hexdigest(),
@@ -182,6 +189,7 @@ class SqlAlchemyRecommendationRuntime:
             retained_until,
             self._snapshot_policy_version,
         )
+        return _CapturedSnapshot(snapshot, encoded)
 
     def load(self, user_id: UUID, snapshot_id: UUID) -> RecommendationInputSnapshot | None:
         """Load an unexpired retained snapshot without substituting current state."""
@@ -332,13 +340,19 @@ class SqlAlchemyRecommendationRuntime:
                 if capture is not None and not query.shadow
                 else None
             )
-            snapshot = self._capture_in_session(
+            captured = self._capture_in_session(
                 session, query.user_id, retained_until=retained_until
             )
-            response = serve(snapshot)
+            response = serve(captured.snapshot)
             self._save_in_session(session, response)
             if capture is not None and revision is not None:
-                capture.save(session, response, snapshot, revision)
+                capture.save(
+                    session,
+                    response,
+                    captured.snapshot,
+                    revision,
+                    canonical_input=captured.canonical_input,
+                )
             return response
 
     def exact(self, user_id: UUID, request_id: UUID) -> RecommendationResponse | None:

@@ -12,6 +12,7 @@ from uuid import UUID, uuid4, uuid7
 
 import pytest
 import rfc8785
+from autplay.adapters.postgresql import sona_native_capture
 from autplay.adapters.postgresql.models.sync import DeviceEventInboxRow, SyncEventRow
 from autplay.adapters.postgresql.recommendations import (
     SqlAlchemyOfflinePackRepository,
@@ -26,7 +27,7 @@ from autplay.application.recommendations import (
     StaticRecommendationVersionRegistry,
 )
 from autplay.application.sona_shadow import recommendation_ranking_document
-from autplay.domain.recommendations import RecommendationQuery, RecommendationSurface
+from autplay.domain.recommendations import JsonValue, RecommendationQuery, RecommendationSurface
 from autplay.domain.training_consent import TrainingConsentEvidenceError
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -274,6 +275,38 @@ def test_limits_and_missing_provenance_are_explicit(
     limited = next(doc for doc in _documents(pair) if doc["collection_status"] == "SOURCE_LIMIT")
     assert limited["source_facts"] == []
     assert limited["source_count_lower_bound"] == 2
+
+
+def test_payload_limit_retry_reuses_canonical_input(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    with Session(pair.engine) as session, session.begin():
+        _seed_many_candidates(session, pair.actor, 6)
+    _fact(pair)
+    recommendations, _ = _runtime(pair)
+    query = RecommendationQuery(pair.actor.user_id, RecommendationSurface.HOME)
+    recommendations.recommend(query)
+    [baseline] = _documents(pair)
+    reduced = {**baseline, "source_facts": [], "collection_status": "SOURCE_LIMIT"}
+    cap = len(rfc8785.dumps(reduced)) + 32
+    assert cap < len(rfc8785.dumps(baseline))
+    monkeypatch.setattr(sona_native_capture, "MAX_CAPTURE_BYTES", cap)
+    original = sona_native_capture._capture_payload
+    encoded_inputs: list[bytes] = []
+
+    def record(document: dict[str, JsonValue], canonical_input: bytes) -> bytes:
+        encoded_inputs.append(canonical_input)
+        return original(document, canonical_input)
+
+    monkeypatch.setattr(sona_native_capture, "_capture_payload", record)
+    response = recommendations.recommend(query)
+    assert len(encoded_inputs) == 2
+    assert encoded_inputs[0] is encoded_inputs[1]
+    capped = next(doc for doc in _documents(pair) if doc["collection_status"] == "SOURCE_LIMIT")
+    assert capped["source_facts"] == []
+    assert capped["input_snapshot"] == baseline["input_snapshot"]
+    assert sha256(encoded_inputs[0]).hexdigest() == response.request.snapshot.input_snapshot_sha256
 
 
 def test_payload_is_immutable_and_account_disable_erases(pair: PairingHarness) -> None:
