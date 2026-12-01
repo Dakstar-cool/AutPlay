@@ -45,7 +45,7 @@ def catalog_child_launch(
 def training_child_launch() -> tuple[list[str], dict[str, str]]:
     """Launch the optional training package from its own pinned environment."""
 
-    return _python_child_launch("autplay_sona_training.controlled_child")
+    return _python_child_launch("autplay.adapters.filesystem.training_bootstrap")
 
 
 def provider_child_launch() -> tuple[list[str], dict[str, str]]:

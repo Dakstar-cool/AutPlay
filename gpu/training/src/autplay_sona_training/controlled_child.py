@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 import stat
 import sys
 from contextlib import redirect_stdout, suppress
 from pathlib import Path
 from typing import BinaryIO
-from uuid import uuid4
 
 from autplay.adapters.filesystem.inventory_protocol import MAX_INVENTORY_REPLY_BYTES
+from autplay.adapters.filesystem.training_bootstrap import main
 from autplay.adapters.filesystem.vault_child import (
     ChildProtocolError,
     decode_document,
@@ -152,37 +151,6 @@ def execute(
             if checkpoint.is_dir() and not checkpoint.is_symlink():
                 shutil.rmtree(checkpoint)
         raise
-
-
-def main() -> int:
-    source, destination = sys.stdin.buffer, sys.stdout.buffer
-    try:
-        write_frame(
-            destination,
-            b"H",
-            encode_document({"pid": os.getpid(), "nonce": uuid4().hex}),
-        )
-        tag, payload = read_frame(source, maximum=MAX_INVENTORY_REPLY_BYTES)
-        if tag != b"G":
-            raise ChildProtocolError()
-        command = SonaControlledTrainingCommand.parse(
-            decode_document(payload, maximum=MAX_INVENTORY_REPLY_BYTES)
-        )
-        result = execute(command, source, destination)
-        write_frame(
-            destination,
-            b"R",
-            encode_document(result.document(), maximum=MAX_INVENTORY_REPLY_BYTES),
-        )
-        return 0
-    except BaseException:
-        with suppress(ValueError, OSError):
-            write_frame(
-                destination,
-                b"E",
-                encode_document({"version": 1, "code": "controlled_training_failed"}),
-            )
-        return 2
 
 
 if __name__ == "__main__":
