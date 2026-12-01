@@ -1131,6 +1131,10 @@ private fun OfflineLibraryScreen(
         }
     }
     val coreActionGate = remember { SingleFlightActionGate() }
+    val playbackSelection = remember { java.util.concurrent.atomic.AtomicLong() }
+    val selectionSourceResolver = remember(context) {
+        app.autplay.playback.AndroidPlaybackSourceResolver.production(context, AutPlayRuntime.database(context))
+    }
     val preparingDownloads = remember(settings.activeServerProfileId, settings.activeUserId) { mutableStateMapOf<String, Boolean>() }
     var searchCompleted by rememberSaveable { mutableStateOf(false) }
     var searchSessionId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1500,6 +1504,11 @@ private fun OfflineLibraryScreen(
         },
         playbackRepository = playbackRepository,
         playbackOwner = playbackOwner,
+        playbackSelection = playbackSelection,
+        unavailablePlaybackSource = { trackId ->
+            val result = selectionSourceResolver.resolve(trackId, System.currentTimeMillis())
+            (result as? app.autplay.playback.AndroidSourceResolution.Unavailable)?.reason
+        },
         searchResultStore = searchResultStore,
         vaultSearchResultStore = vaultSearchResultStore,
         prepareVaultQueue = ::prepareVaultTargets,

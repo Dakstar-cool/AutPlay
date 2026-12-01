@@ -13,10 +13,14 @@
     <string name="ext_session">Предпросмотр SoundCloud доступен до закрытия окна.</string>
     <string name="ext_connect">Подключить Spotify</string>
     <string name="ext_saved">Сохранено в аккаунте</string>
+    <string name="ext_favorites_saved">Треки добавлены в избранное</string>
+    <string name="ext_playlist_saved">Плейлист сохранён в «Моей музыке»</string>
     <string name="ext_unknown">Недоступный трек</string>
     <string name="ext_sync_pending">Коллекция сохранена в аккаунте. Повторите попытку, чтобы обновить данные на устройстве.</string>
     <string name="ext_failed">Не удалось завершить импорт. Проверьте ссылку, соединение и доступ к источнику.</string>
     <string name="ext_save">Сохранить</string>
+    <string name="ext_save_playlist">Сохранить плейлист</string>
+    <string name="ext_add_favorites">Добавить треки в избранное</string>
     <string name="ext_continue">Продолжить</string>
     <string name="ext_close">Закрыть</string>
     <string name="ext_catalog_selection">Сохранить из каталога (%1$d)</string>

@@ -13,10 +13,14 @@
     <string name="ext_session">SoundCloud preview is available for this session.</string>
     <string name="ext_connect">Connect Spotify</string>
     <string name="ext_saved">Saved to your account</string>
+    <string name="ext_favorites_saved">Tracks added to your favorites</string>
+    <string name="ext_playlist_saved">Saved as a playlist in My Music</string>
     <string name="ext_unknown">Unavailable track</string>
     <string name="ext_sync_pending">This collection is saved to your account. Try again to update this device.</string>
     <string name="ext_failed">Could not complete the import. Check the link, connection and source access.</string>
     <string name="ext_save">Save</string>
+    <string name="ext_save_playlist">Save playlist</string>
+    <string name="ext_add_favorites">Add tracks to favorites</string>
     <string name="ext_continue">Continue</string>
     <string name="ext_close">Close</string>
     <string name="ext_catalog_selection">Save from catalog (%1$d)</string>

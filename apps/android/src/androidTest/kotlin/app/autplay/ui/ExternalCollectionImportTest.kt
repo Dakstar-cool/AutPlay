@@ -99,11 +99,11 @@ class ExternalCollectionImportTest {
                     }
                 }
                 compose.onNodeWithText(context.getString(R.string.playlist_preview)).performClick()
-                val save = context.getString(R.string.ext_save)
+                val save = context.getString(R.string.ext_save_playlist)
                 compose.waitUntil(10_000) { compose.onAllNodesWithText(save).fetchSemanticsNodes().isNotEmpty() }
                 compose.onNodeWithText(save).performClick()
 
-                val saved = context.getString(R.string.ext_saved)
+                val saved = context.getString(R.string.ext_playlist_saved)
                 val failed = context.getString(R.string.ext_failed)
                 compose.waitUntil(10_000) { compose.onAllNodesWithText(saved).fetchSemanticsNodes().isNotEmpty() }
                 compose.waitUntil(20_000) { reportCalls.get() > 0 }

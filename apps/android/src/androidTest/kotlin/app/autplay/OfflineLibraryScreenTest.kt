@@ -593,33 +593,67 @@ class OfflineLibraryScreenTest {
     }
 
     @Test
+    @SdkSuppress(minSdkVersion = 29)
     fun libraryTrackTapCreatesTheExactQueueAndKeepsLibraryOpen() = runBlocking {
-        seedLibraryTrack(PROFILE)
+        val playable = importPlayableSample("Offline sample")
+        applicationNonSecretSettingsStore(context).mutate { it.copy(appLanguage = AppLanguage.English.storedValue) }
         scenario = ActivityScenario.launch(MainActivity::class.java)
         openLibrary()
-        assertSingleTrackVisible()
-        // The list extends behind bottom navigation; reveal the row before tapping its center.
-        composeRule.onNodeWithTag("library-product-list").performTouchInput {
-            swipeUp(startY = center.y)
-        }
-        saveUiScreenshot("track-row-library")
-        // Tap the track title. On compact screens the middle of the row can be a download button.
-        val title = hasText("Offline sample") and hasAnyAncestor(hasTestTag("library-track-$TRACK"))
-        composeRule.onNode(title, useUnmergedTree = true).performTouchInput { click() }
+        tapLibraryTitle(playable.value, "Offline sample")
 
         composeRule.waitUntil(timeoutMillis = 10_000) {
             runBlocking {
                 val dao = AutPlayRuntime.database(context).queueDao()
                 val snapshot = dao.activeSnapshotOnce() ?: return@runBlocking false
                 val entries = dao.entries(snapshot.queueSnapshotId, 10)
-                entries.size == 1 && entries.single().localUserTrackRefId == TRACK &&
+                entries.size == 1 && entries.single().localUserTrackRefId == playable.value &&
                     snapshot.currentEntryId == entries.single().queueEntryId
             }
         }
         composeRule.onNodeWithTag("library-product-list").assertIsDisplayed()
-        assertSingleTrackVisible()
-        // This unavailable fixture proves queue activation and navigation, not audio playback.
+        composeRule.onNodeWithTag("library-track-${playable.value}").assertIsDisplayed()
         Unit
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun metadataOnlyTrackPreservesTheQueueAndDoesNotBlockMyWave() = runBlocking {
+        val playable = importPlayableSample("Wave fixture")
+        applicationNonSecretSettingsStore(context).mutate { it.copy(appLanguage = AppLanguage.English.storedValue) }
+        seedLibraryTrack("legacy-unscoped")
+        val queue = AutPlayRuntime.database(context).queueDao()
+        val strings = defaultStrings
+        val noAudio = strings.getString(R.string.player_source_unavailable)
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        openLibrary()
+        tapLibraryTitle(TRACK, "Offline sample")
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(noAudio).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithText(noAudio).assertIsDisplayed()
+        org.junit.Assert.assertNull(queue.activeSnapshotOnce())
+
+        composeRule.onNodeWithText(strings.getString(R.string.action_dismiss_error)).performClick()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        val start = hasTestTag("home-my-wave") and isEnabled()
+        composeRule.waitUntil(15_000) { composeRule.onAllNodes(start).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNode(start).performClick()
+        composeRule.waitUntil(20_000) {
+            PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == playable.value }
+        }
+        val original = requireNotNull(queue.activeSnapshotOnce()).queueSnapshotId
+        openLibrary()
+        tapLibraryTitle(TRACK, "Offline sample")
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(noAudio).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithText(noAudio).assertIsDisplayed()
+        org.junit.Assert.assertEquals(original, queue.activeSnapshotOnce()?.queueSnapshotId)
+        org.junit.Assert.assertEquals(playable.value, PlaybackRuntimeState.state.value.localUserTrackRefId)
+    }
+
+    private fun tapLibraryTitle(trackId: String, title: String) {
+        val row = hasTestTag("library-track-$trackId")
+        scrollLibraryTo(row)
+        // The middle of a compact library row can be a secondary action.
+        composeRule.onNode(hasText(title) and hasAnyAncestor(row), useUnmergedTree = true)
+            .performTouchInput { click() }
     }
 
     @Test

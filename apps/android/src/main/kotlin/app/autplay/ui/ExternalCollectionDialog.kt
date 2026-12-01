@@ -104,14 +104,25 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
         catch (_: Exception) { /* The link field can still be used. */ }
     }
     val page = preview
-    AutPlayDialog(onDismissRequest = onClose, title = { Text(page?.name ?: stringResource(
-        if (favorites) R.string.ext_favorites else R.string.ext_import)) }, text = {
+    AutPlayDialog(onDismissRequest = onClose, title = {
+        Column {
+            Text(page?.name ?: stringResource(if (favorites) R.string.ext_favorites else R.string.ext_import))
+            if (page?.state == "SAVED") Text(
+                stringResource(when (page.action) {
+                    "FAVORITES" -> R.string.ext_favorites_saved
+                    "PLAYLIST" -> R.string.ext_playlist_saved
+                    else -> R.string.ext_saved
+                }),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    }, text = {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             if (page == null) {
                 OutlinedTextField(link, { link = it.take(2048); operation = null }, singleLine = true,
                     label = { Text(stringResource(R.string.ext_link)) })
                 if (onFavoritesSaved == null) Row { Checkbox(favorites, { favorites = it; operation = null }, enabled = !busy)
-                    Text(stringResource(R.string.ext_favorites)) }
+                    Text(stringResource(R.string.ext_add_favorites)) }
                 if (!favorites) Row { Checkbox(newCopy, { newCopy = it; operation = null }, enabled = !busy)
                     Text(stringResource(R.string.ext_new_copy)) }
                 if (recent.isNotEmpty()) Text(stringResource(R.string.ext_recent))
@@ -138,7 +149,6 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                 page.authorization?.let { auth -> TextButton(onClick = {
                     context.startActivity(Intent(Intent.ACTION_VIEW, auth.toUri()))
                 }) { Text(stringResource(R.string.ext_connect)) } }
-                if (page.state == "SAVED") Text(stringResource(R.string.ext_saved))
                 page.missingOccurrences?.takeIf { it > 0 }?.let { Text(stringResource(R.string.ext_missing, it)) }
                 if (page.state == "CANCELLED") Text(stringResource(R.string.ext_cancelled))
                 page.tracks.forEach { Text(it.ifEmpty { stringResource(R.string.ext_unknown) }) }
@@ -173,7 +183,11 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
             }
             page.state == "PREVIEW" || page.selectionKey != null -> TextButton(enabled = !busy, onClick = { load { service().confirmCollection(page) } }) {
                 if (page.selectionKey != null) Text(stringResource(R.string.ext_catalog_selection, page.playable))
-                else Text(stringResource(if (page.action == "FAVORITES") R.string.ext_favorites else R.string.ext_save))
+                else Text(stringResource(when (page.action) {
+                    "FAVORITES" -> R.string.ext_add_favorites
+                    "PLAYLIST" -> R.string.ext_save_playlist
+                    else -> R.string.ext_save
+                }))
             }
             page.state in setOf("AUTH_REQUIRED", "READING", "PARTIAL") -> TextButton(enabled = !busy, onClick = {
                 load { service().resumeCollection(page.operation) }
