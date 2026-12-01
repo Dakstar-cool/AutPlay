@@ -5,19 +5,18 @@ name. A newer date does not automatically make a report authoritative for a diff
 
 ## Current entry points
 
-- [`RELEASE_NOTES_1.0.11.md`](RELEASE_NOTES_1.0.11.md) describes the Android, Mac Community and Sona server release.
-
-- [`RELEASE_NOTES_1.0.8.md`](RELEASE_NOTES_1.0.8.md) describes the public Android 1.0.8 release,
+- [AutPlay 1.0.27](RELEASE_NOTES_1.0.27.md) covers the Android library, playlist editing, account history and Sona import and download changes.
+- [AutPlay 1.0.11](RELEASE_NOTES_1.0.11.md) describes the Android, Mac Community and Sona server release.
+- [AutPlay 1.0.8](RELEASE_NOTES_1.0.8.md) describes the public Android 1.0.8 release,
   compatible 0066 server image, exact signed artifact and physical M52 acceptance scope.
-- [`RELEASE_NOTES_1.0.0.md`](RELEASE_NOTES_1.0.0.md) records the historical first-production candidate
+- [AutPlay 1.0.0 candidate](RELEASE_NOTES_1.0.0.md) records the historical first-production candidate
   boundary. It does not claim publication or deployment without the generated release manifest and
   target evidence.
-- [`RELEASE_NOTES_0.4.0.md`](RELEASE_NOTES_0.4.0.md) describes the published development release.
-- [`SECURITY_REVIEW.md`](SECURITY_REVIEW.md) records the current security boundary and identifies
+- [AutPlay 0.4.0](RELEASE_NOTES_0.4.0.md) describes the published development release.
+- [Security review](SECURITY_REVIEW.md) records the current security boundary and identifies
   which evidence is historical.
-- [`../operations/PRODUCTION_READINESS_PLAN.md`](../operations/PRODUCTION_READINESS_PLAN.md) owns
-  future production work and current blockers.
-- [`../operations/CI_RELEASE.md`](../operations/CI_RELEASE.md) owns current CI/release mechanics.
+- The [production readiness plan](../operations/PRODUCTION_READINESS_PLAN.md) tracks pending work and current blockers.
+- The [CI and release guide](../operations/CI_RELEASE.md) explains how to verify and publish a release.
 
 ## Historical reports
 
