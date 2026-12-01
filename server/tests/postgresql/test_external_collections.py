@@ -293,9 +293,9 @@ def test_yandex_playlist_relinks_only_compatible_owner_vault_audio(database_url:
     service = ExternalCollections(sessions, CollectionReader(fetch))
     link = "https://music.yandex.ru/users/test/playlists/8"
 
-    def save(user: UUID) -> dict[str, Any]:
+    def save(user: UUID, *, favorites: bool = False) -> dict[str, Any]:
         operation = uuid4()
-        preview = service.start(user, operation, link, favorites=False, new_copy=False)
+        preview = service.start(user, operation, link, favorites=favorites, new_copy=False)
         return service.confirm(user, operation, preview["revision"])
 
     original = save(owner.user_id)
@@ -311,6 +311,9 @@ def test_yandex_playlist_relinks_only_compatible_owner_vault_audio(database_url:
     recovered = save(owner.user_id)
     assert recovered["playable"] == 1 and recovered["collection_id"] == original["collection_id"]
     assert save(other.user_id)["playable"] == 0
+    favorites = save(owner.user_id, favorites=True)
+    assert favorites["playable"] == 1
+    assert save(other.user_id, favorites=True)["playable"] == 0
     engine.dispose()
 
 

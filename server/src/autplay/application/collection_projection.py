@@ -108,7 +108,7 @@ def recording_matches(
         }
         for key, item in tracks.items()
         if row.provider == "yandex"
-        and row.action == "PLAYLIST"
+        and row.action in {"PLAYLIST", "FAVORITES"}
         and item.get("title")
         and item.get("artist")
         and item.get("duration_ms")
