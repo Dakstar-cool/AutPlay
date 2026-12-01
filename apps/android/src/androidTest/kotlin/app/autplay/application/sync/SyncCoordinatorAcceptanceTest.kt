@@ -188,6 +188,49 @@ class SyncCoordinatorAcceptanceTest {
         assertNotNull(db.syncDao().runtimeStatus(profile.value))
     }
 
+    @Test fun collectionImportAppliesPreviouslyDeferredEvents() = runBlocking {
+        seed(profile, "before-import")
+        val track = UUID.randomUUID().toString()
+        val playlist = UUID.randomUUID().toString()
+        val entry = UUID.randomUUID().toString()
+        fun projected(sequence: Long, type: String, id: String, payload: String) = RemoteEvent(
+            UUID.randomUUID().toString(), sequence, "EXTERNAL_COLLECTION_PROJECTED", 1, payload, type, id, 1,
+        )
+        val events = listOf(
+            projected(1, "USER_TRACK_REF", track, """{"title":"Imported track","artist":"Artist"}"""),
+            projected(2, "LIBRARY_ENTRY", UUID.randomUUID().toString(),
+                """{"server_user_track_ref_id":"$track","source":"IMPORT","availability_status":"PENDING","personal_save":true}"""),
+            projected(3, "USER_TRACK_PREFERENCE", track,
+                """{"server_user_track_ref_id":"$track","preference":"LIKED","excluded_from_taste":true}"""),
+            projected(4, "PLAYLIST", playlist, """{"name":"Imported playlist"}"""),
+            projected(5, "PLAYLIST_ENTRY", entry,
+                """{"server_playlist_id":"$playlist","server_user_track_ref_id":"$track","position_key":"00000000:$entry"}"""),
+        )
+        val unsupported = events.map { it.copy(schemaVersion = 2) }
+        val beforeUpgrade = SyncCoordinator(db, FakeTransport(pull = PullPage("after-import", false, unsupported)))
+        assertEquals(SyncRunOutcome.RETRY, beforeUpgrade.runForWorker(binding))
+        assertEquals("before-import", db.syncDao().cursor(profile.value)?.opaqueCursor)
+
+        val replay = SyncCoordinator(db, FakeTransport(pull = PullPage("after-import", false, events)))
+        assertTrue(replay.run(binding))
+        assertTrue(replay.run(binding))
+        assertEquals("after-import", db.syncDao().cursor(profile.value)?.opaqueCursor)
+        assertTrue(events.all { db.syncDao().isServerEventApplied(profile.value, it.eventId) })
+        assertEquals(0, db.syncDao().clearDeferred(profile.value, events.map { it.eventId }))
+
+        val imported = requireNotNull(db.libraryDao().trackRefByServerId(profile.value, track))
+        assertEquals("Imported track", imported.rawTitle)
+        assertEquals("PENDING", db.libraryDao().entryForTrack(imported.localUserTrackRefId)?.availabilityStatus)
+        val like = requireNotNull(db.libraryDao().preference(imported.localUserTrackRefId))
+        assertEquals("LIKED", like.preference)
+        assertTrue(like.excludedFromTaste)
+        val saved = requireNotNull(db.playlistDao().playlistByServerId(profile.value, playlist))
+        assertEquals("Imported playlist", saved.name)
+        val member = db.playlistDao().activeEntryList(saved.localPlaylistId, 10).single()
+        assertEquals(imported.localUserTrackRefId, member.localUserTrackRefId)
+        assertEquals("00000000:$entry", member.positionKey)
+    }
+
     @Test fun invalidCursorPreservesPendingJournalAndRequestsReset() = runBlocking {
         seed(profile, "cursor-a")
         db.journalDao().insert(OfflineJournalEventEntity("99999999-9999-4999-8999-999999999999", "77777777-7777-4777-8777-777777777777", "99999999-9999-4999-8999-999999999999", binding.userId.value, binding.deviceId.value, profile.value, 1, "USER_TRACK_REF_CREATED", 1, "USER_TRACK_REF", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", null, null, "{}", byteArrayOf(1), 1, "PENDING", 0, null, null, null, null, null))
@@ -365,7 +408,7 @@ class SyncCoordinatorAcceptanceTest {
         // committed only after the second/final bootstrap page has applied atomically.
         assertEquals("final-cursor", db.syncDao().cursor(profile.value)?.opaqueCursor)
         assertEquals("PENDING", db.journalDao().event(pending.eventId)?.state)
-        assertFalse(db.syncDao().isServerEventKnown(profile.value, server))
+        assertFalse(db.syncDao().isServerEventApplied(profile.value, server))
     }
 
     @Test fun expiredBootstrapSnapshotRestartsWithoutLosingLocalJournal() = runBlocking {
