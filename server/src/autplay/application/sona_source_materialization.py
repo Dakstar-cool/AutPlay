@@ -55,6 +55,7 @@ from autplay.domain.recommendations import (
     RecommendationSnapshotRef,
     RecommendationSurface,
     SnapshotTrack,
+    decode_recommendation_exclusions,
 )
 from autplay.domain.sona import (
     UNKNOWN_SEMANTIC_ID,
@@ -373,6 +374,9 @@ def build_sona_source_historical_inputs(
             "canonicalization_version",
         ),
         shadow=_source_boolean(query_document, "shadow"),
+        excluded_recording_ids=decode_recommendation_exclusions(
+            query_document.get("exclude_recording_ids", [])
+        ),
     )
     raw_tracks = record.snapshot_document.get("tracks")
     if not isinstance(raw_tracks, list):

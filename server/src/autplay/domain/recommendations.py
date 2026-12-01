@@ -13,6 +13,7 @@ type JsonValue = JsonScalar | list[JsonValue] | dict[str, JsonValue]
 
 SUPPORTED_CONTEXTS = frozenset({"GENERAL", "WORKOUT", "CYCLING", "WORK", "SLEEP", "PARTY"})
 MAX_RECOMMENDATION_ITEMS = 100
+MAX_RECOMMENDATION_EXCLUSIONS = 10_000
 MAX_PACK_BYTES = 524_288
 
 
@@ -37,6 +38,7 @@ class RecommendationQuery:
     schema_version: int = 1
     canonicalization_version: int = 1
     shadow: bool = False
+    excluded_recording_ids: tuple[UUID, ...] = ()
 
     def __post_init__(self) -> None:
         if self.context not in SUPPORTED_CONTEXTS:
@@ -47,6 +49,23 @@ class RecommendationQuery:
             raise ValueError("exploration must be between 0 and 1")
         if self.schema_version != 1 or self.canonicalization_version != 1:
             raise ValueError("recommendation request version is unsupported")
+        if len(self.excluded_recording_ids) > MAX_RECOMMENDATION_EXCLUSIONS:
+            raise ValueError("too many recommendation exclusions")
+        if self.excluded_recording_ids:
+            if self.surface is not RecommendationSurface.RECOMMENDATIONS:
+                raise ValueError("recommendation exclusions require the recommendations surface")
+            object.__setattr__(
+                self, "excluded_recording_ids", tuple(sorted(set(self.excluded_recording_ids)))
+            )
+
+
+def decode_recommendation_exclusions(value: JsonValue) -> tuple[UUID, ...]:
+    """Read the optional exclusions from a persisted canonical request."""
+    if not isinstance(value, list) or len(value) > MAX_RECOMMENDATION_EXCLUSIONS:
+        raise ValueError("invalid recommendation exclusions")
+    if not all(isinstance(item, str) for item in value):
+        raise ValueError("invalid recommendation exclusion ID")
+    return tuple(UUID(item) for item in value if isinstance(item, str))
 
 
 @dataclass(frozen=True, slots=True)

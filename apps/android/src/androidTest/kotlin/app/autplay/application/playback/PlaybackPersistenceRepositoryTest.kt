@@ -2,8 +2,16 @@ package app.autplay.application.playback
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.application.recommendation.PersonalWaveSession
+import app.autplay.application.recommendation.WAVE_DAY_MS
+import app.autplay.application.recommendation.selectSongRefs
+import app.autplay.application.server.ServerRecommendationItem
+import app.autplay.application.server.ServerRecommendationResult
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.ListeningEventEntity
+import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
@@ -17,6 +25,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -422,7 +431,8 @@ class PlaybackPersistenceRepositoryTest {
         val library = database.libraryDao()
         for (i in 1..3) {
             // Third handle resolves to the same recording as the first.
-            library.upsertTrackRef(track(id(i), uuid(if (i == 3) 1 else i)).copy(serverUserTrackRefId = uuid(i + 10)))
+            val recording = if (i == 3) 1 else i
+            library.upsertTrackRef(track(id(i), uuid(recording)).copy(serverUserTrackRefId = uuid(i + 10), rawTitle = "Song $recording"))
             library.upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(uuid(20 + i), null, uuid(i),
                 1, "LOCAL", "LOCAL", "CLEAN", null, 0, null, 1))
             database.localAudioDao().upsertState(app.autplay.data.local.entity.LocalAudioStateEntity(
@@ -438,6 +448,84 @@ class PlaybackPersistenceRepositoryTest {
         val restored = requireNotNull(repo.restoreActive())
         assertEquals(uuid(100), restored.snapshot.currentEntryId)
         assertEquals(listOf(uuid(1), uuid(2)), restored.entries.map { it.localUserTrackRefId })
+    }
+
+    @Test fun waveContinuationExcludesTheEntireQueueAndKeepsServerAttribution() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val profile = uuid(550)
+        val binding = ClientEventBinding(UserId(uuid(551)), DeviceId(uuid(552)), ServerProfileId(profile))
+        val cursor = SyncBindingInitializer(database).ensure(binding)
+        val owner = binding.copy(journalEpoch = LocalId(cursor.journalEpoch))
+        val wave = PersonalWaveSession.start("GENERAL")
+        val library = database.libraryDao()
+        for (i in 1..4) {
+            val title = if (i == 3) "Song 1" else "Song $i"
+            library.upsertTrackRef(track(id(i), uuid(i + 10), profile).copy(
+                serverUserTrackRefId = uuid(i + 20), rawTitle = title,
+            ))
+        }
+        val starting = listOf(
+            NewPlaybackQueueEntry(id(101), id(1), "WAVE", "LOCAL_THEN_VAULT"),
+            NewPlaybackQueueEntry(id(102), id(2), "WAVE", "LOCAL_THEN_VAULT"),
+        )
+        repo.activateQueue(wave.id, starting, "USER", wave.queueContext(owner), profile, "GENERAL", 1, startEntryId = id(102))
+        val queue = requireNotNull(repo.restoreActive())
+        val continuation = requireNotNull(repo.prepareWaveContinuation(queue, binding))
+        assertEquals(wave, continuation.session)
+        assertEquals(listOf(uuid(11), uuid(12)), continuation.excludedRecordingIds)
+
+        val response = ServerRecommendationResult(uuid(103), "served", (1..4).map { i ->
+            ServerRecommendationItem(uuid(i + 10), i, 1.0, "LIKED_TRACK", "recommendations")
+        })
+        val additions = repo.extendWave(wave.id.value, uuid(102), 2, binding, true, response)
+        assertEquals(listOf(uuid(4)), additions.map { it.localUserTrackRefId })
+        val appended = additions.single()
+        assertEquals("RECOMMENDED", appended.sourceOrigin)
+        assertEquals(uuid(103), appended.recommendationRequestId)
+        assertNotNull(appended.recommendationAttributionJson)
+        assertEquals(0, repo.extendWave(wave.id.value, uuid(102), 2, binding, true, response).size)
+        val restored = requireNotNull(repo.restoreActive())
+        assertEquals(uuid(102), restored.snapshot.currentEntryId)
+        assertEquals(listOf(uuid(1), uuid(2), uuid(4)), restored.entries.map { it.localUserTrackRefId })
+    }
+
+    @Test fun waveReadsFavoriteEvidenceAndCooldownFromRoom() = runBlocking {
+        val day = WAVE_DAY_MS
+        val now = 40 * day
+        val profile = uuid(580)
+        val library = database.libraryDao()
+        for (i in 1..5) {
+            library.upsertTrackRef(track(id(i), uuid(i + 10), profile).copy(
+                serverUserTrackRefId = uuid(i + 20), rawTitle = "Song $i",
+            ))
+        }
+        library.upsertPreference(UserTrackPreferenceEntity(uuid(1), "LIKED", null, false, "CLEAN", 0, now, profile))
+
+        suspend fun listen(event: Int, ref: Int, at: Long, origin: String, excluded: Boolean = false) {
+            database.historyDao().insert(ListeningEventEntity(
+                uuid(event), uuid(ref), uuid(ref + 10), at, 60_000, 60_000, 1.0, origin, "GENERAL",
+                null, "NONE", excluded, "CLEAN", at, serverProfileId = profile,
+            ))
+        }
+        listen(101, 1, now - 2 * day, "ORGANIC")
+        listen(102, 1, now - day / 2, "SEARCH")
+        listen(103, 2, now - day / 3, "RECOMMENDED")
+        listen(104, 2, now - day / 3 + 60_000, "RECOMMENDED")
+        listen(105, 3, now - 2 * day, "ORGANIC")
+        listen(106, 3, now - day / 2, "SEARCH", excluded = true)
+        listen(107, 4, now - day / 3 + 120_000, "PLAYLIST")
+        listen(108, 4, now - day / 3 + 121_000, "PLAYLIST")
+
+        val refs = (1..5).map(::uuid)
+        assertEquals(setOf(uuid(1), uuid(2)), library.favoriteWaveRefs(profile, now - 30 * day, now, refs, ranked = true).toSet())
+        assertEquals(listOf(uuid(1)), library.favoriteWaveRefs(profile, now - 30 * day, now, refs, ranked = false))
+        val recent = library.recentlyPlayedWaveRecordings(profile, now - 7 * day, now, "", 200)
+            .associate { it.recording.refId to it.lastPlayedAtMs }
+        assertEquals(now - 2 * day, recent[uuid(3)])
+        assertEquals(now - day / 2, recent[uuid(1)])
+
+        assertEquals(listOf(uuid(1)), library.selectSongRefs(profile, listOf(uuid(1)), now, wave = true, queueSize = 9))
+        assertTrue(library.selectSongRefs(profile, listOf(uuid(1)), now, wave = false).isEmpty())
     }
 
     private fun track(

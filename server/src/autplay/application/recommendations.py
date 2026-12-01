@@ -650,7 +650,10 @@ class RecommendationPipelineRunner:
     ) -> tuple[SnapshotTrack, ...]:
         """Apply the production mandatory filter to an external model's snapshot universe."""
 
-        candidates = tuple(Candidate(track, ()) for track in snapshot.tracks)
+        excluded = set(query.excluded_recording_ids)
+        candidates = tuple(
+            Candidate(track, ()) for track in snapshot.tracks if track.recording_id not in excluded
+        )
         return tuple(
             candidate.track
             for candidate in self._mandatory_filter(snapshot.policy_version).apply(
@@ -691,7 +694,11 @@ class RecommendationPipelineRunner:
             )
             for source_rank, (recording_id, score) in enumerate(scores, 1)
         )
-        allowed = self._mandatory_filter(snapshot.policy_version).apply(query, candidates)
+        excluded = set(query.excluded_recording_ids)
+        allowed = self._mandatory_filter(snapshot.policy_version).apply(
+            query,
+            tuple(candidate for candidate in candidates if candidate.recording_id not in excluded),
+        )
         score_by_id = dict(scores)
         scored = tuple(
             ScoredCandidate(candidate, score_by_id[candidate.recording_id], ("SONA_SHADOW_SCORE",))
@@ -717,6 +724,9 @@ class RecommendationPipelineRunner:
                 raise ReplayInputUnavailable
             batches.append(generator.generate(query, snapshot, representation, budget))
         pool = self._composer.compose(batches)
+        if query.excluded_recording_ids:
+            excluded = set(query.excluded_recording_ids)
+            pool = tuple(candidate for candidate in pool if candidate.recording_id not in excluded)
         filter_version = next(c.version for c in pipeline.components if c.kind == "filter")
         filtered = self._mandatory_filter(filter_version).apply(query, pool)
         scored = self._ranker.score(query, filtered)
@@ -948,6 +958,11 @@ def request_document(
         "exploration": query.exploration,
         "seed": query.seed,
         "shadow": query.shadow,
+        **(
+            {"exclude_recording_ids": [str(item) for item in query.excluded_recording_ids]}
+            if query.excluded_recording_ids
+            else {}
+        ),
         "pipeline": {
             "key": pipeline.pipeline_key,
             "version": pipeline.version,

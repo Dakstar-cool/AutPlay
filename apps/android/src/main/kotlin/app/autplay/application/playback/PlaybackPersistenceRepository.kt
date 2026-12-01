@@ -4,6 +4,8 @@ import androidx.room3.withWriteTransaction
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.library.SliceMutationResult
 import app.autplay.application.recommendation.OfflineRecommendationRepository
+import app.autplay.application.recommendation.PersonalWaveQueue
+import app.autplay.application.server.ServerRecommendationResult
 import app.autplay.application.recommendation.selectSongRefs
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.application.sync.ClientEventBinding
@@ -51,6 +53,11 @@ data class RestoredPlaybackQueue(
     val media: QueueRestore,
 )
 
+internal data class WaveContinuationRequest(
+    val session: PersonalWaveSession,
+    val excludedRecordingIds: List<String>,
+)
+
 data class PlaybackTasteExclusionState(
     val queueSnapshotId: String? = null,
     val queueEntryId: String? = null,
@@ -83,20 +90,7 @@ class PlaybackPersistenceRepository(
         require(entries.map { it.queueEntryId }.distinct().size == entries.size)
         require(TOKEN_UPPER.matches(queueType) && TOKEN_UPPER.matches(listeningContext))
         val rows = entries.mapIndexed { index, entry ->
-            val attribution = entry.recommendationAttributionJson?.let(P07PayloadCodec::canonicalize)
-            val parsed = attribution?.let(::parseAttribution)
-            require((entry.sourceOrigin == "RECOMMENDED") == (parsed != null))
-            QueueEntryEntity(
-                queueEntryId = entry.queueEntryId.value,
-                queueSnapshotId = snapshotId.value,
-                localUserTrackRefId = entry.trackRefId.value,
-                position = index.toLong(),
-                sourceOrigin = entry.sourceOrigin,
-                recommendationRequestId = parsed?.recommendationRequestId,
-                sourceAudioPolicy = entry.sourceAudioPolicy,
-                createdAtMs = nowMs,
-                recommendationAttributionJson = attribution,
-            )
+            queueEntry(snapshotId.value, entry, index, nowMs)
         }
         val currentEntryId = startEntryId?.value ?: rows.first().queueEntryId
         require(rows.any { it.queueEntryId == currentEntryId })
@@ -159,45 +153,92 @@ class PlaybackPersistenceRepository(
         return RestoredPlaybackQueue(snapshot, entries, media)
     }
 
-    internal suspend fun extendWave(snapshotId: String, lastEntry: String, size: Int,
-                                    binding: ClientEventBinding?, online: Boolean): List<QueueEntryEntity> =
+    internal suspend fun prepareWaveContinuation(
+        queue: RestoredPlaybackQueue,
+        binding: ClientEventBinding,
+    ): WaveContinuationRequest? {
+        if (queue.entries.size >= MAX_QUEUE_ENTRIES) return null
+        val owner = waveOwner(binding) ?: return null
+        val session = PersonalWaveSession.restore(queue.snapshot.sourceContextId, owner) ?: return null
+        val excluded = database.queueDao().recordingIds(
+            queue.snapshot.queueSnapshotId, binding.serverProfileId.value, MAX_QUEUE_ENTRIES,
+        )
+        return WaveContinuationRequest(session, excluded)
+    }
+
+    private suspend fun waveOwner(binding: ClientEventBinding): ClientEventBinding? {
+        val cursor = database.syncDao().cursor(binding.serverProfileId.value)
+        if (cursor?.deviceId != binding.deviceId.value ||
+            (binding.journalEpoch != null && binding.journalEpoch.value != cursor.journalEpoch)) return null
+        return binding.copy(journalEpoch = LocalId(cursor.journalEpoch))
+    }
+
+    internal suspend fun extendWave(
+        snapshotId: String, lastEntry: String, size: Int, binding: ClientEventBinding?, online: Boolean,
+        remote: ServerRecommendationResult? = null,
+    ): List<QueueEntryEntity> =
         database.withWriteTransaction {
             val dao = database.queueDao()
             val snapshot = dao.activeSnapshotOnce() ?: return@withWriteTransaction emptyList()
             if (snapshot.queueSnapshotId != snapshotId || snapshot.queueType != "USER" ||
                 snapshot.serverProfileId != binding?.serverProfileId?.value || size >= MAX_QUEUE_ENTRIES)
                 return@withWriteTransaction emptyList()
-            val owner = binding?.let {
-                val cursor = database.syncDao().cursor(it.serverProfileId.value)
-                if (cursor?.deviceId != it.deviceId.value) return@withWriteTransaction emptyList()
-                it.copy(journalEpoch = LocalId(cursor.journalEpoch))
-            }
+            val owner = binding?.let { waveOwner(it) ?: return@withWriteTransaction emptyList() }
             val wave = PersonalWaveSession.restore(snapshot.sourceContextId, owner) ?: return@withWriteTransaction emptyList()
-            val tail = dao.entries(snapshotId, MAX_QUEUE_ENTRIES).takeLast(2)
-            if (tail.lastOrNull()?.queueEntryId != lastEntry) return@withWriteTransaction emptyList()
+            val entries = dao.entries(snapshotId, MAX_QUEUE_ENTRIES)
+            if (entries.size != size || entries.lastOrNull()?.queueEntryId != lastEntry) {
+                return@withWriteTransaction emptyList()
+            }
             val profile = snapshot.serverProfileId ?: "legacy-unscoped"
             val library = database.libraryDao()
-            val candidates = library.playbackCandidates(profile, owner != null && online, 200, excludeSnapshot = snapshotId)
-            val genre = wave.genre
-            val matching = if (genre == null || candidates.isEmpty()) candidates else {
-                val eligible = database.trackMetadataDao().forTracks(profile, candidates)
-                    .filter { genre in app.autplay.application.recommendation.HomeWheelRanking.cardGenres(it.payloadJson) }
-                    .mapTo(hashSetOf()) { it.localUserTrackRefId }
-                candidates.filter(eligible::contains)
-            }
-            val tailArtists = library.waveRecordings(profile, tail.map { it.localUserTrackRefId }).associateBy { it.refId }
+            val queued = library.queuedWaveRecordings(profile, snapshotId)
+            val byRef = queued.associateBy { it.refId }
+            val previousArtists = entries.takeLast(2).map { byRef[it.localUserTrackRefId]?.artist }
             val now = System.currentTimeMillis()
-            val tracks = library.selectSongRefs(profile, matching, now, wave = true,
-                previousArtists = tail.map { tailArtists[it.localUserTrackRefId]?.artist })
-            val ids = library.waveRecordings(profile, tracks).associateBy { it.refId }
-            val additions = tracks.distinctBy { ids[it]?.catalogRecordingId ?: it }
-                .take(minOf(20, MAX_QUEUE_ENTRIES - size)).mapIndexed { index, track ->
-                    QueueEntryEntity(LocalId.random().value, snapshotId, track, (size + index).toLong(),
-                        "WAVE", null, "LOCAL_THEN_VAULT", now)
+            val recommended = if (remote != null && owner != null && online) {
+                PersonalWaveQueue(database).continuationEntries(owner, wave, remote, queued, previousArtists, now, size)
+            } else emptyList()
+            val next = recommended.ifEmpty {
+                val candidates = library.playbackCandidates(profile, owner != null && online, 200, excludeSnapshot = snapshotId)
+                val genre = wave.genre
+                val matching = if (genre == null || candidates.isEmpty()) candidates else {
+                    val eligible = database.trackMetadataDao().forTracks(profile, candidates)
+                        .filter { genre in app.autplay.application.recommendation.HomeWheelRanking.cardGenres(it.payloadJson) }
+                        .mapTo(hashSetOf()) { it.localUserTrackRefId }
+                    candidates.filter(eligible::contains)
                 }
+                library.selectSongRefs(profile, matching, now, wave = true, previousArtists = previousArtists,
+                    queued = queued, queueSize = size)
+                    .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
+            }
+            val additions = next.take(minOf(20, MAX_QUEUE_ENTRIES - size)).mapIndexed { index, entry ->
+                queueEntry(snapshotId, entry, size + index, now)
+            }
             if (additions.isNotEmpty()) dao.insertEntries(additions)
             additions
         }
+
+    private fun queueEntry(
+        snapshotId: String,
+        entry: NewPlaybackQueueEntry,
+        position: Int,
+        nowMs: Long,
+    ): QueueEntryEntity {
+        val attribution = entry.recommendationAttributionJson?.let(P07PayloadCodec::canonicalize)
+        val parsed = attribution?.let(::parseAttribution)
+        require((entry.sourceOrigin == "RECOMMENDED") == (parsed != null))
+        return QueueEntryEntity(
+            queueEntryId = entry.queueEntryId.value,
+            queueSnapshotId = snapshotId,
+            localUserTrackRefId = entry.trackRefId.value,
+            position = position.toLong(),
+            sourceOrigin = entry.sourceOrigin,
+            recommendationRequestId = parsed?.recommendationRequestId,
+            sourceAudioPolicy = entry.sourceAudioPolicy,
+            createdAtMs = nowMs,
+            recommendationAttributionJson = attribution,
+        )
+    }
 
     suspend fun startSession(
         entryId: LocalId,

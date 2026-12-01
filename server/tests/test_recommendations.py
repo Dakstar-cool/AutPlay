@@ -396,6 +396,23 @@ def test_exact_and_algorithmic_replay_match_and_missing_retained_input_fails() -
         service.algorithmic_replay(user_id, served.request.recommendation_request_id)
 
 
+def test_continuation_excludes_recordings_before_diversity_without_losing_taste() -> None:
+    user_id = uuid4()
+    queued = _track(user_id, artist="liked", release="same-release", preference="LIKED")
+    next_track = _track(uuid4(), artist="liked", release="same-release")
+    snapshot = _snapshot((queued, next_track))
+    runner = RecommendationPipelineRunner()
+    pipeline = baseline_pipeline_definition()
+    query = _query(user_id)
+    first = runner.run(query, snapshot, pipeline)
+    assert [row.recording_id for row in first] == [queued.recording_id]
+
+    continuation = replace(query, excluded_recording_ids=(queued.recording_id,))
+    result = runner.run(continuation, snapshot, pipeline)
+    assert [row.recording_id for row in result] == [next_track.recording_id]
+    assert "RELATED_ARTIST_RELEASE_METADATA" in result[0].reason_codes
+
+
 def test_evaluation_report_is_reproducible_and_includes_candidate_metrics() -> None:
     user_id = uuid4()
     relevant = uuid4()

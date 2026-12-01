@@ -161,6 +161,19 @@ def test_owner_snapshot_atomic_trace_replay_pack_and_latency(database_url: str) 
         )
         assert exact.items == response.items == replayed.items
         assert exact.request.request_sha256 == replayed.request.request_sha256
+        assert "exclude_recording_ids" not in response.request.canonical_request
+
+        heard, queued = (item.recording_id for item in response.items[:2])
+        continuation = service.recommend(
+            replace(response.request.query, excluded_recording_ids=(queued, heard))
+        )
+        continuation_id = continuation.request.recommendation_request_id
+        assert {item.recording_id for item in continuation.items} == owner_recordings - {
+            heard,
+            queued,
+        }
+        assert service.exact_replay(owner.user_id, continuation_id) == continuation
+        assert service.algorithmic_replay(owner.user_id, continuation_id) == continuation
 
         pack = service.offline_pack(
             RecommendationQuery(

@@ -38,6 +38,7 @@ from autplay.domain.recommendations import (
     RecommendationSnapshotRef,
     RecommendationSurface,
     SnapshotTrack,
+    decode_recommendation_exclusions,
 )
 
 from .artist_onboarding import starter_evidence
@@ -513,6 +514,9 @@ def _query_from_document(value: Mapping[str, JsonValue]) -> RecommendationQuery:
         schema_version=_integer(value, "schema_version"),
         canonicalization_version=_integer(value, "canonicalization_version"),
         shadow=_boolean(value, "shadow"),
+        excluded_recording_ids=decode_recommendation_exclusions(
+            value.get("exclude_recording_ids", [])
+        ),
     )
 
 

@@ -35,6 +35,8 @@ import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.playback.RestoredPlaybackQueue
+import app.autplay.application.recommendation.PersonalWaveQueue
+import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.domain.LocalId
 import app.autplay.application.wave.WavePlaybackAnchor
@@ -88,6 +90,7 @@ class AutPlayPlaybackService : MediaSessionService() {
     private var stopAfterQueueEntryId: String? = null
     private var sleepTimerGeneration = 0L
     private var queueGeneration = 0L
+    private var waveExtensionJob: Job? = null
     private var queueRestoreRequest = 0L
     private val resolutionJobs = mutableMapOf<String, Job>()
     private val resolvedQueueEntryIds = mutableSetOf<String>()
@@ -745,6 +748,8 @@ class AutPlayPlaybackService : MediaSessionService() {
         scheduledPlayJob?.cancel()
         scheduledPlayJob = null
         queueGeneration += 1
+        waveExtensionJob?.cancel()
+        waveExtensionJob = null
         cancelResolutionJobs(resolutionJobs)
         resolvedQueueEntryIds.clear()
         queueEntryIndices = restored?.entries?.mapIndexed { index, entry -> entry.queueEntryId to index }?.toMap()
@@ -1406,41 +1411,67 @@ class AutPlayPlaybackService : MediaSessionService() {
         val entryId = player.currentMediaItem?.mediaId ?: return false
         scope.launch {
             stateMutex.withLock {
-                if (restored !== queue || player.currentMediaItem?.mediaId != entryId ||
-                    player.playbackState != Player.STATE_ENDED) return@withLock
-                val extended = extendWaveIfNeeded(queue)
-                if (extended.entries.size > queue.entries.size) {
-                    player.seekTo(queue.entries.size, 0L)
-                    scheduleQueueResolution(extended, queueGeneration)
-                    player.play()
-                }
+                val active = restored ?: return@withLock
+                if (active.snapshot.queueSnapshotId != queue.snapshot.queueSnapshotId ||
+                    player.currentMediaItem?.mediaId != entryId || player.playbackState != Player.STATE_ENDED) return@withLock
+                player.playWhenReady = true
+                scheduleWaveExtension(active)
             }
         }
         return true
     }
 
-    private suspend fun extendWaveIfNeeded(queue: RestoredPlaybackQueue): RestoredPlaybackQueue {
+    /** Start one refill near the tail; the HTTP request never owns the player mutex. */
+    private fun scheduleWaveExtension(queue: RestoredPlaybackQueue) {
         val current = player.currentMediaItemIndex
-        if (!app.autplay.application.recommendation.PersonalWaveSession.isPersonalQueue(queue.snapshot.sourceContextId) ||
+        if (!PersonalWaveSession.isPersonalQueue(queue.snapshot.sourceContextId) ||
             current !in queue.entries.indices || (current < queue.entries.size - 3 && hasDifferentSuccessor()) ||
-            player.repeatMode != Player.REPEAT_MODE_OFF) return queue
-        val settings = applicationNonSecretSettingsStore(applicationContext).settings.first()
-        if (settings.accountSignedOut) return queue
-        val binding = settings.activeUserId?.let { user ->
-            val device = settings.deviceId ?: return@let null
-            val profile = settings.activeServerProfileId ?: return@let null
-            ClientEventBinding(user, device, profile)
+            player.repeatMode != Player.REPEAT_MODE_OFF || waveExtensionJob?.isActive == true) return
+        val generation = queueGeneration
+        waveExtensionJob = scope.launch {
+            val store = applicationNonSecretSettingsStore(applicationContext)
+            val settings = store.settings.first()
+            if (settings.accountSignedOut) return@launch
+            val binding = settings.activeUserId?.let { user ->
+                val device = settings.deviceId ?: return@let null
+                val profile = settings.activeServerProfileId ?: return@let null
+                ClientEventBinding(user, device, profile)
+            }
+            val remote = if (binding != null && app.autplay.myWaveNetworkAvailable(applicationContext)) {
+                persistence.prepareWaveContinuation(queue, binding)?.let { request ->
+                    PersonalWaveQueue.fetchContinuation {
+                        AutPlayRuntime.serverFeatures(applicationContext, binding)
+                            .continueWave(request.session, request.excludedRecordingIds)
+                    }
+                }
+            } else null
+
+            stateMutex.withLock {
+                val active = restored ?: return@withLock
+                if (generation != queueGeneration || active.snapshot.queueSnapshotId != queue.snapshot.queueSnapshotId ||
+                    active.entries.lastOrNull()?.queueEntryId != queue.entries.last().queueEntryId ||
+                    player.repeatMode != Player.REPEAT_MODE_OFF) return@withLock
+                val latest = store.settings.first()
+                if (latest.accountSignedOut || latest.activeServerProfileId != settings.activeServerProfileId ||
+                    latest.activeUserId != settings.activeUserId || latest.deviceId != settings.deviceId ||
+                    latest.serverBaseUrl != settings.serverBaseUrl || latest.streamBaseUrl != settings.streamBaseUrl ||
+                    latest.m5Binding?.bindingCommitId != settings.m5Binding?.bindingCommitId) return@withLock
+
+                val additions = persistence.extendWave(
+                    queue.snapshot.queueSnapshotId, queue.entries.last().queueEntryId, queue.entries.size, binding,
+                    app.autplay.myWaveNetworkAvailable(applicationContext), remote,
+                )
+                if (additions.isEmpty()) return@withLock
+                val updated = active.copy(entries = active.entries + additions)
+                restored = updated
+                queueEntryIndices = updated.entries.mapIndexed { i, entry -> entry.queueEntryId to i }.toMap()
+                val resume = player.playbackState == Player.STATE_ENDED && player.playWhenReady && stopAfterQueueEntryId == null
+                player.addMediaItems(additions.map { placeholder(it.queueEntryId) })
+                if (resume) player.seekTo(queue.entries.size, 0L)
+                scheduleQueueResolution(updated, generation)
+                publishRuntimeState()
+            }
         }
-        val additions = persistence.extendWave(queue.snapshot.queueSnapshotId, queue.entries.last().queueEntryId,
-            queue.entries.size, binding, app.autplay.myWaveNetworkAvailable(applicationContext))
-        if (additions.isEmpty()) return queue
-        val updated = queue.copy(entries = queue.entries + additions)
-        restored = updated
-        queueEntryIndices = updated.entries.mapIndexed { i, entry -> entry.queueEntryId to i }.toMap()
-        val ended = player.playbackState == Player.STATE_ENDED && player.playWhenReady && stopAfterQueueEntryId == null
-        player.addMediaItems(additions.map { placeholder(it.queueEntryId) })
-        if (ended) player.seekTo(queue.entries.size, 0L)
-        return updated
     }
 
     private fun hasDifferentSuccessor(activePlayer: Player = player) =
@@ -1498,7 +1529,8 @@ class AutPlayPlaybackService : MediaSessionService() {
                     }
                     if (current != null && !isSameRestore) finalizeCurrentLocked(transitionMetrics)
                     val queue = restored ?: return@withLock
-                    scheduleQueueResolution(extendWaveIfNeeded(queue), queueGeneration)
+                    scheduleWaveExtension(queue)
+                    scheduleQueueResolution(queue, queueGeneration)
                     if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && player.currentMediaItem?.mediaId == mediaItem?.mediaId) {
                         // An explicit skip may leave a failed remote source for an already resolved local one.
                         settleCurrentSource(allowRetry = true)
@@ -1594,7 +1626,10 @@ class AutPlayPlaybackService : MediaSessionService() {
                     // Only finalize if no queued command has replaced the ended queue.
                     if (player.playbackState == Player.STATE_ENDED) {
                         finalizeCurrentLocked(capturePlayerMetrics())
-                        restored?.let { scheduleQueueResolution(extendWaveIfNeeded(it), queueGeneration) }
+                        restored?.let {
+                            scheduleWaveExtension(it)
+                            scheduleQueueResolution(it, queueGeneration)
+                        }
                     }
                 }
             }

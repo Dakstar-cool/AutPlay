@@ -436,6 +436,13 @@ interface LibraryDao {
         """)
     suspend fun waveRecordings(profileId: String, refIds: List<String>): List<WaveRecordingRow>
 
+    @Query(WAVE_RECORDINGS + """
+        WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+          AND u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM queue_entry
+              WHERE queue_snapshot_id = :snapshotId)
+        """)
+    suspend fun queuedWaveRecordings(profileId: String, snapshotId: String): List<WaveRecordingRow>
+
     @Query("""
         SELECT local_user_track_ref_id AS refId, variation_kind AS kind,
                coalesce(variation_surface, CASE WHEN event_origin = 'RECOMMENDED' AND json_valid(recommendation_attribution_json)
@@ -469,23 +476,70 @@ interface LibraryDao {
         """)
     suspend fun likedWaveRecordings(profileId: String, after: String, limit: Int): List<WaveRecordingRow>
 
-    @Query(WAVE_RECORDINGS + """
-        WHERE u.server_profile_id = :profileId AND u.local_user_track_ref_id > :after
-          AND u.local_user_track_ref_id IN (
-              SELECT local_user_track_ref_id FROM listening_event
-              WHERE server_profile_id = :profileId AND excluded_from_taste = 0 AND played_ms > 0
-                AND started_at_ms > :since AND started_at_ms <= :now
-              UNION
-              SELECT e.local_user_track_ref_id FROM queue_snapshot s
-              JOIN queue_entry e ON e.queue_snapshot_id = s.queue_snapshot_id AND e.queue_entry_id = s.current_entry_id
-              WHERE s.is_active = 1 AND COALESCE(s.server_profile_id, 'legacy-unscoped') = :profileId
-                AND s.active_listening_event_id IS NOT NULL AND s.active_session_observed_played_ms > 0
-                AND s.session_excluded_from_taste = 0 AND s.active_listen_excluded_from_taste = 0
-                AND s.active_session_started_at_ms > :since AND s.active_session_started_at_ms <= :now
-          )
-        ORDER BY u.local_user_track_ref_id LIMIT :limit
+    @Query("""
+        SELECT track.*, activity.lastPlayedAtMs
+        FROM (""" + WAVE_RECORDINGS + """
+            WHERE u.server_profile_id = :profileId AND u.local_user_track_ref_id > :after
+        ) track
+        JOIN (
+            SELECT refId, max(startedAt) AS lastPlayedAtMs FROM (
+                SELECT local_user_track_ref_id AS refId, started_at_ms AS startedAt FROM listening_event
+                WHERE server_profile_id = :profileId AND excluded_from_taste = 0 AND played_ms > 0
+                  AND local_user_track_ref_id > :after AND started_at_ms > :since AND started_at_ms <= :now
+                UNION ALL
+                SELECT e.local_user_track_ref_id AS refId, s.active_session_started_at_ms AS startedAt
+                FROM queue_snapshot s
+                JOIN queue_entry e ON e.queue_snapshot_id = s.queue_snapshot_id AND e.queue_entry_id = s.current_entry_id
+                WHERE s.is_active = 1 AND COALESCE(s.server_profile_id, 'legacy-unscoped') = :profileId
+                  AND s.active_listening_event_id IS NOT NULL AND s.active_session_observed_played_ms > 0
+                  AND s.session_excluded_from_taste = 0 AND s.active_listen_excluded_from_taste = 0
+                  AND e.local_user_track_ref_id > :after
+                  AND s.active_session_started_at_ms > :since AND s.active_session_started_at_ms <= :now
+            ) GROUP BY refId
+        ) activity ON activity.refId = track.refId
+        ORDER BY track.refId LIMIT :limit
     """)
-    suspend fun recentlyPlayedWaveRecordings(profileId: String, since: Long, now: Long, after: String, limit: Int): List<WaveRecordingRow>
+    suspend fun recentlyPlayedWaveRecordings(
+        profileId: String, since: Long, now: Long, after: String, limit: Int,
+    ): List<RecentlyPlayedWaveRecording>
+
+    @Query("""
+        WITH listens AS (
+            SELECT coalesce(server_recording_id, local_user_track_ref_id) AS recordingKey,
+                   listening_event_id, started_at_ms, event_origin, played_ms,
+                   CASE WHEN coalesce(session_start_position_ms, 0) <= 5000 AND excluded_from_taste = 0
+                         AND (event_origin IN ('ORGANIC', 'SEARCH', 'PLAYLIST', 'RECOMMENDED')
+                              OR (event_origin = 'WAVE' AND variation_surface = 'personal_wave'))
+                         AND (completion_ratio >= 0.6 OR (completion_ratio IS NULL AND played_ms >= 30000))
+                        THEN 1 ELSE 0 END AS qualified
+            FROM listening_event
+            WHERE server_profile_id = :profile AND started_at_ms > :since AND started_at_ms <= :now
+              AND played_ms > 0
+        ), sequential AS (
+            SELECT *, lag(recordingKey) OVER chron AS previousKey, lag(qualified) OVER chron AS previousQualified,
+                   lag(started_at_ms) OVER chron AS previousStart, lag(played_ms) OVER chron AS previousPlayed
+            FROM listens
+            WINDOW chron AS (ORDER BY started_at_ms, listening_event_id)
+        ), favorites AS (
+            SELECT recordingKey FROM sequential
+            WHERE qualified = 1
+            GROUP BY recordingKey
+            HAVING count(DISTINCT CASE WHEN event_origin IN ('ORGANIC', 'SEARCH')
+                                      THEN started_at_ms / 86400000 END) >= 2
+                OR max(CASE WHEN previousKey = recordingKey AND previousQualified = 1
+                              AND started_at_ms - previousStart BETWEEN max(1000, previousPlayed - 5000) AND 1200000
+                             THEN 1 ELSE 0 END) = 1
+        )
+        SELECT u.local_user_track_ref_id FROM user_track_ref u
+        WHERE u.server_profile_id = :profile AND u.local_user_track_ref_id IN (:refIds)
+          AND coalesce(u.server_recording_id, u.local_user_track_ref_id) IN (SELECT recordingKey FROM favorites)
+          AND (:ranked OR EXISTS (
+              SELECT 1 FROM user_track_preference p
+              WHERE p.server_profile_id = :profile AND p.local_user_track_ref_id = u.local_user_track_ref_id
+                AND p.preference = 'LIKED' AND p.excluded_from_taste = 0
+          ))
+    """)
+    suspend fun favoriteWaveRefs(profile: String, since: Long, now: Long, refIds: List<String>, ranked: Boolean): List<String>
 
     @Upsert suspend fun upsertTrackRef(row: UserTrackRefEntity)
     @Upsert suspend fun upsertTrackRefs(rows: List<UserTrackRefEntity>)
@@ -729,6 +783,16 @@ interface QueueDao {
     @Query("SELECT * FROM queue_snapshot WHERE queue_snapshot_id = :snapshotId") suspend fun snapshot(snapshotId: String): QueueSnapshotEntity?
     @Query("SELECT * FROM queue_entry WHERE queue_entry_id = :entryId") suspend fun entry(entryId: String): QueueEntryEntity?
     @Query("SELECT * FROM queue_entry WHERE queue_snapshot_id = :snapshotId ORDER BY position ASC LIMIT :limit") suspend fun entries(snapshotId: String, limit: Int): List<QueueEntryEntity>
+    @Query("""
+        SELECT DISTINCT u.server_recording_id FROM queue_entry e
+        JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+        WHERE e.queue_snapshot_id = :snapshotId AND u.server_profile_id = :profileId
+          AND u.server_recording_id IS NOT NULL
+        ORDER BY u.server_recording_id
+        LIMIT :limit
+    """)
+    suspend fun recordingIds(snapshotId: String, profileId: String, limit: Int): List<String>
+
     @Query("DELETE FROM queue_entry WHERE queue_snapshot_id = :snapshotId") suspend fun deleteEntriesForSnapshot(snapshotId: String): Int
     @Query("UPDATE queue_snapshot SET queue_type = :queueType, source_context_id = :sourceContextId, updated_at_ms = :nowMs WHERE queue_snapshot_id = :snapshotId AND active_slot = 'ACTIVE'")
     suspend fun promoteActiveSnapshot(snapshotId: String, queueType: String, sourceContextId: String?, nowMs: Long): Int

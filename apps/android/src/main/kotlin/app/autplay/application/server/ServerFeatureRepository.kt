@@ -790,7 +790,12 @@ class ServerFeatureRepository(
     }
 
     suspend fun recommendations(limit: Int = 25, wave: PersonalWaveSession? = null): ServerRecommendationResult =
-        recommendationRequest("/recommendations", limit, wave)
+        recommendationRequest(limit, wave)
+
+    internal suspend fun continueWave(
+        wave: PersonalWaveSession,
+        excludedRecordingIds: List<String>,
+    ): ServerRecommendationResult = recommendationRequest(50, wave, excludedRecordingIds)
 
     suspend fun homeRecommendations(limit: Int = 25): ServerRecommendationResult {
         require(limit in 1..100)
@@ -932,19 +937,27 @@ class ServerFeatureRepository(
         return authorized(Request.Builder().url(url).get().build()).jsonObject.requiredArray("items", limit)
     }
 
-    private suspend fun recommendationRequest(path: String, limit: Int, wave: PersonalWaveSession?): ServerRecommendationResult {
+    private suspend fun recommendationRequest(
+        limit: Int,
+        wave: PersonalWaveSession?,
+        excludedRecordingIds: List<String>? = null,
+    ): ServerRecommendationResult {
         require(limit in 1..100)
         suspend fun post(includeCalendar: Boolean): JsonObject = authorized(
-            Request.Builder().url(apiBaseUrl + path)
-                .post(recommendationBody(limit, wave, includeCalendar).toRequestBody(JSON_MEDIA_TYPE))
+            Request.Builder().url("$apiBaseUrl/recommendations")
+                .post(recommendationBody(limit, wave, includeCalendar, excludedRecordingIds).toRequestBody(JSON_MEDIA_TYPE))
                 .build(),
         ).jsonObject
-        val root = try {
-            post(includeCalendar = true)
-        } catch (error: ServerFeatureHttpException) {
-            if (wave == null || error.status != 422) throw error
-            // Pre-pilot P11 accepts the same context, seed and limit in its original request shape.
+        val root = if (excludedRecordingIds != null) {
             post(includeCalendar = false)
+        } else {
+            try {
+                post(includeCalendar = true)
+            } catch (error: ServerFeatureHttpException) {
+                if (wave == null || error.status != 422) throw error
+                // Pre-pilot P11 accepts the same context, seed and limit in its original request shape.
+                post(includeCalendar = false)
+            }
         }
         if (wave != null) {
             val requestId = root.requiredString("recommendation_request_id", UUID_TEXT_LENGTH)
@@ -957,6 +970,7 @@ class ServerFeatureRepository(
 
     private fun recommendationBody(
         limit: Int, wave: PersonalWaveSession? = null, includeCalendar: Boolean = true,
+        excludedRecordingIds: List<String>? = null,
     ): String = buildJsonObject {
         put("context", wave?.mode ?: "GENERAL")
         if (wave != null && includeCalendar) put("wave_session", wave.requestContext())
@@ -966,6 +980,9 @@ class ServerFeatureRepository(
         put("pipeline_key", "cpu-baseline")
         put("pipeline_version", JsonNull)
         put("shadow", false)
+        if (!excludedRecordingIds.isNullOrEmpty()) {
+            put("exclude_recording_ids", JsonArray(excludedRecordingIds.map(::JsonPrimitive)))
+        }
     }.toString()
 
     private fun decodeRecommendationResult(root: JsonObject): ServerRecommendationResult =

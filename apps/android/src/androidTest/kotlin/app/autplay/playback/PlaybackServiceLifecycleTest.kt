@@ -160,7 +160,10 @@ class PlaybackServiceLifecycleTest {
         try {
             fixture.start(listOf("readable", "readable"), sourceContextId = wave.queueContext(null),
                 queueIndices = listOf(0)) {
-                fixture.database.libraryDao().upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(
+                val library = fixture.database.libraryDao()
+                val successor = requireNotNull(library.trackRef(fixture.tracks[1]))
+                library.upsertTrackRef(successor.copy(rawTitle = "Wave successor"))
+                library.upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(
                     LocalId.random().value, null, fixture.tracks[1], 1, "LOCAL", "LOCAL", "CLEAN", null, 0, null, 1,
                 ))
                 fixture.database.useWriterConnection { connection ->
