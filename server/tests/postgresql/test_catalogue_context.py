@@ -11,10 +11,7 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import sessionmaker
-
+import rfc8785
 from autplay.adapters.internet_music import InternetMusicProvider
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
@@ -42,7 +39,11 @@ from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
+from autplay.domain.music_search import SEARCH_POLICY
 from autplay.ports.track_metadata import MetadataProviderError
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import sessionmaker
 
 from .conftest import DatabaseHarness
 from .test_account_deletion import PairingHarness
@@ -113,6 +114,46 @@ def test_live_edition_admits_only_the_matching_recording(admission: AdmissionHar
         record = session.get_one(InternetAcquisitionRow, UUID(operation["acquisition_id"]))
         assert record.selected_snapshot["policy"] == "catalogue-performance-v1"
     provider.search.assert_not_called()
+
+
+def test_editorial_candidates_cannot_be_queued_from_a_legacy_snapshot(
+    admission: AdmissionHarness,
+) -> None:
+    principal = admission.actor()
+    provider = Mock(spec_set=InternetMusicProvider)
+    track: dict[str, Any] = {
+        "candidate_id": "candidate00",
+        "provider": "YouTube",
+        "artist": "Artist",
+        "rank": 1,
+        "duration_ms": 15000,
+        "title": "Chemical Reaction",
+    }
+    teaser = {**track, "candidate_id": "candidate01", "title": "Chemical Reaction (Teaser)"}
+    provider.search.return_value = [teaser, track]
+    service = InternetMusicService(admission.sessions, object(), provider)
+    search_id = uuid4()
+    query = "Artist Chemical Reaction"
+    assert service.search(principal, query, search_id)["candidates"] == [track]
+
+    legacy_id = uuid4()
+    candidates = [dict(item, policy=SEARCH_POLICY) for item in (teaser, track)]
+    with admission.sessions.begin() as session:
+        session.add(
+            InternetSearchRow(
+                search_id=legacy_id,
+                user_id=principal.user_id,
+                query=query,
+                candidates=candidates,
+                snapshot_sha256=hashlib.sha256(rfc8785.dumps(candidates)).digest(),
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        )
+    assert service.search(principal, query, legacy_id)["candidates"] == [track]
+    with pytest.raises(MusicError) as expired:
+        service.select(principal, legacy_id, "candidate01")
+    assert expired.value.code == "music_search_expired"
+    assert service.select(principal, legacy_id, "candidate00")["state"] == "QUEUED"
 
 
 def test_private_catalogue_handle_without_audio_is_idempotent(admission: AdmissionHarness) -> None:

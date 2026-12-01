@@ -49,7 +49,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
     artistVisits: LruCache<CatalogArtistVisitKey, CatalogArtistVisit>? = null,
     artistOverview: app.autplay.ArtistOverview? = null, overviewLoading: Boolean = false,
     onPlayHeardTrack: ((String) -> Unit)? = null, initialTitle: String? = null,
-    artistHeaderIncludesDownload: Boolean = false) {
+    artistHeaderIncludesDownload: Boolean = false, artistPublicCounts: Map<String, Long> = emptyMap()) {
     val context = LocalContext.current
     val settings by remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
     val profile = if (session != null) session.binding?.serverProfileId else settings?.activeServerProfileId
@@ -298,8 +298,14 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             val cover = rememberCatalogCover(target?.entityId)
             if (cover != null) AutPlayArtwork(scope.query, size = 124.dp, painter = cover)
         }
-        val visibleCards = if (releases && target?.entity == InternetMetadataDiscoveryEntity.ARTIST)
-            cards.sortedWith(compareByDescending<InternetMetadataDiscoveryCard> { it.releaseDate }.thenBy { it.title }) else cards
+        val visibleCards = remember(cards, releases, target, artistPage, artistPublicCounts) {
+            when {
+                releases && target?.entity == InternetMetadataDiscoveryEntity.ARTIST ->
+                    cards.sortedWith(compareByDescending<InternetMetadataDiscoveryCard> { it.releaseDate }.thenBy { it.title })
+                artistPage -> rankedArtistCards(cards, artistPublicCounts)
+                else -> cards
+            }
+        }
         visibleCards.forEach { card ->
             var visible by remember(card.id) { mutableStateOf(false) }
             Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer,

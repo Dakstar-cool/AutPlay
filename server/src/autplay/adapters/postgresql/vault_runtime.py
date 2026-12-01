@@ -68,6 +68,7 @@ from autplay.application.vault_uploads import (
     VaultNotFoundError,
     VaultPrincipal,
 )
+from autplay.domain.acquisition_policy import has_non_track_label
 from autplay.domain.discovery import AcquisitionAuthorizationReceipt, DiscoveryError
 from autplay.domain.ingest_execution import IngestExecutionStatus
 from autplay.domain.jobs import JobKey, LeaseFence, RetryableJobError
@@ -77,6 +78,7 @@ from autplay.domain.vault import (
     AudioTechnicalMetadata,
     ChromaprintEvidence,
     ChunkWriteResult,
+    NonTrackLabelError,
     OpaqueStorageKey,
     Sha256Digest,
     VaultLimits,
@@ -477,6 +479,9 @@ class PostgresVaultRuntime(UploadRepository):
         if session.actor_kind != "DEVICE" and not self._source_commit_authorized(session):
             self._quarantine_finalize_conflict(session, code="source_authorization_unavailable")
             return "SOURCE_UNAVAILABLE"
+        recording = self._session.get(RecordingRow, session.target_recording_id)
+        if recording and has_non_track_label(recording.title, f"({recording.version_text or ''})"):
+            raise NonTrackLabelError
         existing = self._session.execute(
             select(VaultObjectRow)
             .where(VaultObjectRow.sha256 == verified.sha256.value)

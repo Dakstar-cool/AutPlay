@@ -50,7 +50,11 @@ from autplay.application.job_worker import JobExecutionContext, JobLeaseLost, Jo
 from autplay.application.music_library import MusicError, MusicLibraryService
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.vault_uploads import VaultNotFoundError, VaultPrincipal
-from autplay.domain.acquisition_policy import MAX_TRACK_SECONDS, track_review_reasons
+from autplay.domain.acquisition_policy import (
+    MAX_TRACK_SECONDS,
+    has_non_track_label,
+    track_review_reasons,
+)
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.catalogue_context import CatalogueTrackCard
 from autplay.domain.jobs import (
@@ -131,13 +135,16 @@ class InternetMusicService:
         try:
             if performance is None:
                 candidates = [
-                    dict(item, policy=SEARCH_POLICY) for item in self.provider.search(query)
+                    dict(item, policy=SEARCH_POLICY)
+                    for item in self.provider.search(query)
+                    if not has_non_track_label(item.get("title"))
                 ]
             else:
                 candidates = [
                     dict(item, policy=RELEASED_PERFORMANCE_POLICY)
                     for item in self.provider.search_released_performance(query)
-                    if performance.corroborates(
+                    if not has_non_track_label(item.get("title"))
+                    and performance.corroborates(
                         title=item["title"],
                         artist=item["artist"],
                         measured_duration_ms=item["duration_ms"],
@@ -279,6 +286,10 @@ class InternetMusicService:
                     raise MusicError(
                         "music_search_expired", "Search again for a studio track.", 409
                     )
+                if existing.state != "READY" and has_non_track_label(
+                    existing.selected_snapshot.get("title")
+                ):
+                    raise MusicError("music_search_expired", "Search again for a music track.", 409)
                 self._restore_ready(session, principal, existing)
                 return self._status_view(session, existing)
             if search.expires_at <= datetime.now(UTC):
@@ -292,8 +303,10 @@ class InternetMusicService:
                 raise MusicError(
                     "music_candidate_not_found", "Select a result from this search.", 404
                 )
-            if candidate.get("policy") not in ACQUISITION_POLICIES:
-                raise MusicError("music_search_expired", "Search again for a studio track.", 409)
+            if candidate.get("policy") not in ACQUISITION_POLICIES or has_non_track_label(
+                candidate.get("title")
+            ):
+                raise MusicError("music_search_expired", "Search again for a music track.", 409)
             # After handoff the provider job can be complete while Vault still owns the bytes.
             pending_ingest = exists(
                 select(UploadSessionRow.upload_session_id)
@@ -331,6 +344,10 @@ class InternetMusicService:
                 .order_by(exact_source.desc(), InternetAcquisitionRow.created_at.desc())
             )
             for previous in previous_selections:
+                if previous.state != "READY" and has_non_track_label(
+                    previous.selected_snapshot.get("title")
+                ):
+                    continue
                 if recording_mbid is not None:
                     original = PostgresCatalogueContextRepository(session).for_acquisition(
                         principal.user_id, previous.acquisition_id
@@ -592,6 +609,7 @@ class InternetMusicService:
                 {key: value for key, value in item.items() if key != "policy"}
                 for item in row.candidates
                 if item.get("policy") in ACQUISITION_POLICIES
+                and not has_non_track_label(item.get("title"))
             ],
         }
 
@@ -617,7 +635,9 @@ class InternetMusicHandler:
             row = self._locked(session, identity, context)
             if row.state == "READY":
                 return
-            if row.selected_snapshot.get("policy") not in ACQUISITION_POLICIES:
+            if row.selected_snapshot.get("policy") not in ACQUISITION_POLICIES or (
+                has_non_track_label(row.selected_snapshot.get("title"))
+            ):
                 row.state, row.error_code = "FAILED", "provider_track_policy_rejected"
                 session.commit()
                 raise TerminalJobError("provider_track_policy_rejected")

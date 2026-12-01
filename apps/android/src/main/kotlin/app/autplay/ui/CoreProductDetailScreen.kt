@@ -144,8 +144,7 @@ public fun CoreProductDetailScreen(
     }
     val playlistText = localizedPlaylistText()
     val appearances = remember(state.artistAppearances) { state.artistAppearances.distinctBy { it.subjectType to it.displayKey } }
-    val recordings = remember(state.artistAppearances, state.publicRecordings, state.libraryRecordings,
-        state.publicCounts, state.ranking, state.artistMbid) { artistRecordings(state) }
+    val recordings = rememberArtistRecordings(state)
     val albums = remember(appearances, state.publicEditions, state.localArtistAlbums) {
         artistAlbums(appearances, state.publicEditions, state.localArtistAlbums)
     }
@@ -255,6 +254,7 @@ public fun CoreProductDetailScreen(
                     onOpenCatalog = onOpenDetail, artistVisits = catalogVisits,
                     onPlayHeardTrack = onPlayTrack,
                     artistOverview = state.serverOverview, overviewLoading = state.overviewLoading,
+                    artistPublicCounts = state.publicCounts,
                     artistHeaderIncludesDownload = !release && !target.label.isNullOrBlank(),
                     initialTitle = target.label, initialTarget = InternetMetadataBrowseTarget(
                         if (release) InternetMetadataDiscoveryEntity.RELEASE else InternetMetadataDiscoveryEntity.ARTIST, target.stableId))

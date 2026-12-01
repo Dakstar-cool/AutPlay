@@ -20,6 +20,7 @@ from yt_dlp.extractor.soundcloud import SoundcloudIE, SoundcloudSearchIE
 from yt_dlp.globals import plugin_dirs
 from yt_dlp.utils import DownloadError
 
+from ..acquisition_policy import has_non_track_label
 from ..audio_validation import audio_duration
 from ..matching import SEARCH_LIMIT, candidate_matches
 from ..source_catalog import track_url as _track_url
@@ -90,6 +91,8 @@ def _candidate(info: object, provider: str) -> tuple[dict[str, Any], str] | None
         return None
     extractor = info.get("ie_key") or info.get("extractor_key")
     if extractor != _EXTRACTORS[provider] or not re.fullmatch(r"[0-9]{1,24}", str(info.get("id"))):
+        return None
+    if has_non_track_label(info.get("title"), info.get("track"), info.get("album")):
         return None
     url = _track_url(info.get("webpage_url"), provider)
     return (info, url) if url else None

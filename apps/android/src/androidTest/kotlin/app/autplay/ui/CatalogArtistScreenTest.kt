@@ -67,6 +67,38 @@ class CatalogArtistScreenTest {
         } finally { kotlinx.coroutines.runBlocking { dao.deleteCatalogPage(profile.value, key) } }
     }
 
+    @Test fun iceNineKillsPortraitUsesInitialsThenSurvivesARepeatOpen() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val id = UUID.randomUUID().toString()
+        val file = java.io.File(context.cacheDir, "catalog-art/artist-$id")
+        val mounted = mutableStateOf(true)
+        val settings = app.autplay.data.settings.NonSecretSettings(
+            activeServerProfileId = ServerProfileId(UUID.randomUUID().toString()),
+            activeUserId = app.autplay.domain.UserId(UUID.randomUUID().toString()),
+            deviceId = app.autplay.domain.DeviceId(UUID.randomUUID().toString()))
+        try {
+            compose.setContent { AutPlayTheme(artworkSettings = settings) {
+                if (mounted.value) ArtistHeader("Ice Nine Kills", artistMbid = id)
+            } }
+            compose.onNodeWithText("IN").assertIsDisplayed()
+            compose.runOnIdle { mounted.value = false }
+            compose.waitForIdle()
+            file.parentFile!!.mkdirs()
+            val image = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+            file.outputStream().use { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            compose.runOnIdle { mounted.value = true }
+            compose.waitUntil(8_000) {
+                compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
+            compose.runOnIdle { mounted.value = false }
+            compose.waitForIdle()
+            org.junit.Assert.assertTrue(file.delete())
+            compose.runOnIdle { mounted.value = true }
+            compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
+        } finally { file.delete() }
+    }
+
     @Test fun albumCoverSurvivesLeavingCompositionWithoutReadingTheFileAgain() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val id = UUID.randomUUID().toString()

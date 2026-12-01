@@ -451,6 +451,77 @@ def test_musicbrainz_performance_flows_to_sync_and_clears_on_recording_change(
         engine.dispose()
 
 
+def test_legacy_cover_replacement_persists_only_for_the_exact_edition(database_url: str) -> None:
+    from dataclasses import replace
+
+    from autplay.adapters.postgresql.catalog_images import store_image
+    from autplay.application.catalog_artwork import attach_images
+    from autplay.domain.catalog_artwork import ArtMatch
+
+    engine, sessions, _, ref, _ = setup(database_url)
+    edition, other = str(uuid4()), str(uuid4())
+    old_cover, confirmed_cover = b"fixture legacy cover", b"fixture exact edition cover"
+    match = ArtMatch(
+        artist_id=None,
+        artist="Artist",
+        track_id=str(uuid4()),
+        album_id=edition,
+        cover=f"https://coverartarchive.org/release/{edition}/front-500",
+        portrait=None,
+        title="Original",
+        album="Original edition",
+        credit="Artist",
+        provider="COVER_ART_ARCHIVE",
+        entity="release",
+        basis="selected_release",
+    )
+    try:
+        with sessions.begin() as session:
+            old_sha = store_image(session, old_cover)
+            row = TrackMetadataRow(
+                user_track_ref_id=ref,
+                state="READY",
+                artwork_sha256=old_sha,
+                document={
+                    "fields": {
+                        "title": "Original",
+                        "artist": "Artist",
+                        "album": "Original edition",
+                        "mb_release_id": edition,
+                    },
+                    "artwork_source": {"source": "EMBEDDED"},
+                },
+            )
+            session.add(row)
+            assert not attach_images(
+                session,
+                row,
+                replace(match, album_id=other),
+                confirmed_cover,
+                None,
+                replace_legacy=True,
+            )
+            assert row.artwork_sha256 == old_sha
+            assert attach_images(session, row, match, confirmed_cover, None, replace_legacy=True)
+        with sessions.begin() as session:
+            row = session.get_one(TrackMetadataRow, ref)
+            new_sha = hashlib.sha256(confirmed_cover).hexdigest()
+            assert row.artwork_sha256 == new_sha
+            assert row.document["fields"]["mb_release_id"] == edition
+            assert (
+                row.document["artwork_source"]["source_id"]
+                == f"COVER_ART_ARCHIVE:release:{edition}"
+            )
+            assert row.document["artwork_source"]["replaces_legacy_cover"] == old_sha
+            assert session.get_one(MetadataArtworkRow, new_sha).content == confirmed_cover
+            assert session.get_one(MetadataArtworkRow, old_sha).content == old_cover
+            assert not attach_images(
+                session, row, match, confirmed_cover, None, replace_legacy=True
+            )
+    finally:
+        engine.dispose()
+
+
 def test_confirmed_edition_publishes_before_optional_cover_retry(database_url: str) -> None:
     engine, sessions, principal, ref_id, service = setup(database_url)
     with sessions.begin() as session:

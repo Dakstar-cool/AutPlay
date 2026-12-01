@@ -280,6 +280,33 @@ class ArtistIdProjectionTest {
         }
     }
 
+    @Test fun iceNineKillsAliasesHaveOnePageWithoutUnknownArtistPlaceholders() = runBlocking {
+        val db = AutPlayDatabase.open(ApplicationProvider.getApplicationContext(), "artist-ink-${System.nanoTime()}.db")
+        try {
+            val library = db.libraryDao()
+            val profile = ServerProfileId(PROFILE_ONE)
+            val tags = listOf("Ice Nine Kills", "  ICE NINE KILLS ", "Unknown", "Unknown artist")
+            for ((index, artist) in tags.withIndex()) {
+                val ref = "ink-$index"
+                library.upsertTrackRef(track(ref, "recording-$index", RECORDING_ONE, PROFILE_ONE)
+                    .copy(localRecordingId = null, serverRecordingId = null, rawArtist = artist, rawTitle = ref))
+                library.upsertPreference(app.autplay.data.local.entity.UserTrackPreferenceEntity(
+                    ref, "LIKED", null, false, "SYNCED", 0, 10, PROFILE_ONE))
+            }
+            val port = RoomArtistCatalogPort(db)
+            val band = port.browse(profile, 10).single()
+            assertTrue(band.name.equals("Ice Nine Kills", ignoreCase = true))
+            val cache = app.autplay.ArtistPageCache()
+            val repository = app.autplay.application.library.CoreProductRepository(db)
+            val first = requireNotNull(cache.load(repository, port, null, band.key, PROFILE_ONE))
+            val repeat = requireNotNull(cache.load(repository, port, null, band.key, PROFILE_ONE))
+            assertEquals(setOf("ink-0", "ink-1"), first.appearances.map { it.title }.toSet())
+            org.junit.Assert.assertSame(first, repeat)
+            assertEquals("Unknown", library.trackRef("ink-2")?.rawArtist)
+            assertEquals("Unknown artist", library.trackRef("ink-3")?.rawArtist)
+        } finally { db.close() }
+    }
+
     @Test fun likedTrackWithoutCatalogCreditCreatesAnArtistAndPlayableTrack() = runBlocking {
         val db = AutPlayDatabase.open(ApplicationProvider.getApplicationContext(), "liked-artist-${System.nanoTime()}.db")
         try {

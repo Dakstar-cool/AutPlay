@@ -1768,7 +1768,7 @@ private fun OfflineLibraryScreen(
         presentedArtistDetail?.summary?.key?.artistId?.value ?: artistId ?: catalogArtist, presentedArtistDetail?.summary,
         presentedArtistDetail?.summary?.name ?: coreProductState.selectedDetail?.label)
     // Curated catalogue alias for the band whose legacy imports use several spellings.
-    val publicArtistId = artistRanking.artistMbid?.takeIf { catalogArtist == null || it == catalogArtist } ?: app.autplay.application.artist.ARTIST_25_17_MBID.takeIf {
+    val publicArtistId = catalogArtist ?: artistRanking.artistMbid ?: app.autplay.application.artist.ARTIST_25_17_MBID.takeIf {
         presentedArtistDetail?.summary?.let { artist -> artist.name == "25/17" &&
             artist.preferenceByName && artist.disambiguation.isNullOrBlank() &&
                 artist.countryCode in setOf(null, "RU") && artist.artistType in setOf(null, "GROUP", "UNKNOWN") } == true
@@ -1897,7 +1897,7 @@ private fun OfflineLibraryScreen(
         subjectArtistCredits = presentedSubjectArtistCredits,
     ).let { detail ->
         if (selectedCollection?.kind == DetailKind.Artist || catalogArtist != null) {
-            detail.copy(artistPlaybackTracks = app.autplay.ui.rememberArtistPlaybackTracks(context, binding, detail, artistRanking.loading))
+            detail.copy(artistPlaybackTracks = app.autplay.ui.rememberArtistPlaybackTracks(context, binding, detail))
         } else detail
     }
     val displayedQueueEntryId = playerState.mediaId
