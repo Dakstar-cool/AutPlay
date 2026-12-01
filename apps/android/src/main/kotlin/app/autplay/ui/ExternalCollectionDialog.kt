@@ -2,6 +2,7 @@ package app.autplay.ui
 
 import android.content.Intent
 import androidx.core.net.toUri
+import androidx.work.await
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
@@ -15,13 +16,18 @@ import androidx.compose.ui.res.stringResource
 import app.autplay.AutPlayRuntime
 import app.autplay.R
 import app.autplay.application.library.ExternalCollection
+import app.autplay.application.server.ServerFeatureHttpException
+import app.autplay.application.server.ServerFeatureStateRepository
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.work.DeferredWorkKind
 import app.autplay.work.DeferredWorkRequest
 import app.autplay.work.DeferredWorkSubject
+import app.autplay.work.RemoteImportWorkScheduler
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: String, initialFavorites: Boolean,
@@ -36,12 +42,14 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
     var preview by remember { mutableStateOf<ExternalCollection?>(null) }
     var recent by remember { mutableStateOf(emptyList<Pair<String, String>>()) }
     var registered by remember { mutableStateOf<String?>(null) }
+    var followUpPending by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableIntStateOf(0) }
     fun load(block: suspend () -> ExternalCollection) {
         if (busy) return
         busy = true
         error = 0
+        followUpPending = false
         scope.launch {
             try {
                 var page = block()
@@ -51,18 +59,31 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                     preview = page
                 }
                 if (page.state == "SAVED" && registered != page.operation) {
-                    page.job?.let { id ->
-                        app.autplay.application.server.ServerFeatureStateRepository(AutPlayRuntime.database(context))
-                            .recordImportReport(binding.serverProfileId, service().importReport(id), System.currentTimeMillis())
-                        app.autplay.work.RemoteImportWorkScheduler.enqueue(context, id)
+                    // The save is committed. Hand off local work even if the dialog closes.
+                    val queued = withContext(NonCancellable) {
+                        val syncQueued = runCatching {
+                            AutPlayRuntime.syncScheduler(context).enqueue(DeferredWorkRequest(
+                                DeferredWorkKind.SYNC, DeferredWorkSubject.Device(binding.deviceId), binding.serverProfileId,
+                            ))
+                        }.isSuccess
+                        val reportQueued = runCatching {
+                            page.job?.let { id ->
+                                ServerFeatureStateRepository(AutPlayRuntime.database(context))
+                                    .rememberCollectionImport(binding.serverProfileId, id, System.currentTimeMillis())
+                                RemoteImportWorkScheduler.enqueue(context, id).await()
+                            }
+                        }.isSuccess
+                        syncQueued && reportQueued
                     }
-                    AutPlayRuntime.syncScheduler(context).enqueue(DeferredWorkRequest(DeferredWorkKind.SYNC,
-                        DeferredWorkSubject.Device(binding.deviceId), binding.serverProfileId))
-                    registered = page.operation
-                    if (page.action == "FAVORITES") onFavoritesSaved?.invoke()
+                    if (queued) {
+                        registered = page.operation
+                        if (page.action == "FAVORITES") onFavoritesSaved?.invoke()
+                    } else {
+                        followUpPending = true
+                    }
                 }
             } catch (e: CancellationException) { throw e }
-            catch (e: app.autplay.application.server.ServerFeatureHttpException) {
+            catch (e: ServerFeatureHttpException) {
                 error = when (e.errorCode?.removePrefix("external_import_")) {
                     "soundcloud_not_configured", "spotify_not_configured" -> R.string.ext_not_configured
                     "choose_favorites" -> R.string.ext_choose_favorites
@@ -137,6 +158,7 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                     load { service().cancelCollection(page.operation) }
                 }) { Text(stringResource(R.string.ext_cancel)) }
             }
+            if (followUpPending) Text(stringResource(R.string.ext_sync_pending))
             if (error != 0) Text(stringResource(error))
             if (busy) LinearProgressIndicator()
         }
@@ -146,6 +168,9 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                 val id = operation ?: UUID.randomUUID().toString().also { operation = it }
                 load { service().startCollection(link.trim(), favorites, id, newCopy && !favorites) }
             }) { Text(stringResource(R.string.playlist_preview)) }
+            page.state == "SAVED" && followUpPending -> TextButton(enabled = !busy, onClick = { load { page } }) {
+                Text(stringResource(R.string.sync_retry))
+            }
             page.state == "PREVIEW" || page.selectionKey != null -> TextButton(enabled = !busy, onClick = { load { service().confirmCollection(page) } }) {
                 if (page.selectionKey != null) Text(stringResource(R.string.ext_catalog_selection, page.playable))
                 else Text(stringResource(if (page.action == "FAVORITES") R.string.ext_favorites else R.string.ext_save))

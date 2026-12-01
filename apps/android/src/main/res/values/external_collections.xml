@@ -14,6 +14,7 @@
     <string name="ext_connect">Connect Spotify</string>
     <string name="ext_saved">Saved to your account</string>
     <string name="ext_unknown">Unavailable track</string>
+    <string name="ext_sync_pending">This collection is saved to your account. Try again to update this device.</string>
     <string name="ext_failed">Could not complete the import. Check the link, connection and source access.</string>
     <string name="ext_save">Save</string>
     <string name="ext_continue">Continue</string>

@@ -672,6 +672,9 @@ interface ServerFeatureProjectionDao {
     @Upsert
     suspend fun upsertRemoteImportJob(row: RemoteImportJobProjectionEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertRemoteImportJobIfMissing(row: RemoteImportJobProjectionEntity)
+
     @Query("SELECT * FROM remote_import_job_projection WHERE server_profile_id = :profileId AND import_job_id = :importJobId")
     suspend fun remoteImportJob(profileId: String, importJobId: String): RemoteImportJobProjectionEntity?
 

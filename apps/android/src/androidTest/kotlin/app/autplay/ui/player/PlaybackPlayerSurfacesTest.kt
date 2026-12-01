@@ -99,6 +99,7 @@ class PlaybackPlayerSurfacesTest {
             val handle = thumb.getUnclippedBoundsInRoot()
             val center = handle.left + handle.width / 2
             assertEquals((rail.left + rail.width * fraction).value, center.value, 2f)
+            assertEquals((rail.top + rail.height / 2).value, (handle.top + handle.height / 2).value, .01f)
             assertEquals(12f, handle.width.value, 1f)
             assertEquals(handle.width.value, handle.height.value, 1f)
         }

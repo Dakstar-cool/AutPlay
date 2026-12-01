@@ -154,6 +154,24 @@ class OfflineLibraryScreenTest {
     }
 
     @Test
+    fun systemBackReturnsToHomeFromSearchAndLibrary() {
+        runBlocking { applicationNonSecretSettingsStore(context).mutate { it.copy(appLanguage = "EN") } }
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        for ((destination, screen) in listOf(
+            R.string.nav_search to "search-product-list",
+            R.string.nav_library to "library-product-list",
+        )) {
+            waitForNavigation(defaultStrings.getString(destination)).performClick()
+            composeRule.onNodeWithTag(screen).assertIsDisplayed()
+
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+
+            composeRule.onNodeWithTag("home-product-list").assertIsDisplayed()
+            composeRule.onNodeWithTag(screen).assertDoesNotExist()
+        }
+    }
+
+    @Test
     @SdkSuppress(minSdkVersion = 29)
     fun homeStartsLocalWaveAndContinuesSameQueueAfterPause() {
         val strings = localizedAppContext(context, AppLanguage.Russian)

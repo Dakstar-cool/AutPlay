@@ -1,6 +1,5 @@
 package app.autplay.ui.player
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.MarqueeSpacing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
@@ -10,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
@@ -27,9 +27,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -52,6 +54,7 @@ import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.formatDuration
 import app.autplay.ui.rememberPlaybackArtistPortrait
 import app.autplay.ui.rememberSystemAnimationsEnabled
+import kotlin.math.roundToInt
 
 @Composable
 internal fun PlaybackTrackMetadata(
@@ -198,18 +201,30 @@ internal fun PlaybackTimeline(
             },
             valueRange = 0f..duration.toFloat(),
             enabled = canSeek,
-            thumb = { Box(Modifier.size(thumbDiameter).background(played, CircleShape).testTag("player-seek-thumb")) },
+            // Slider reserves the thumb width for its drag geometry. Draw the visible thumb
+            // inside the rail layout so their vertical centers use the same coordinates.
+            thumb = { Spacer(Modifier.size(thumbDiameter)) },
             track = { slider ->
-                // Equal slot heights keep both centers aligned after pixel rounding.
-                Canvas(Modifier.fillMaxWidth().height(thumbDiameter).testTag("player-seek-track")) {
-                    val rtl = layoutDirection == LayoutDirection.Rtl
-                    val start = if (rtl) size.width else 0f
-                    val end = size.width - start
-                    val current = start + (end - start) * (slider.value / duration).coerceIn(0f, 1f)
-                    val origin = Offset(start, center.y)
-                    val stroke = 2.dp.toPx()
-                    drawLine(remaining, origin, Offset(end, center.y), stroke, StrokeCap.Round)
-                    if (current != start) drawLine(played, origin, Offset(current, center.y), stroke, StrokeCap.Round)
+                val fraction = (slider.value / duration).coerceIn(0f, 1f)
+                Layout(
+                    content = {
+                        Box(Modifier.size(thumbDiameter).background(played, CircleShape).testTag("player-seek-thumb"))
+                    },
+                    modifier = Modifier.fillMaxWidth().height(thumbDiameter).testTag("player-seek-track").drawBehind {
+                        val start = if (layoutDirection == LayoutDirection.Rtl) size.width else 0f
+                        val end = size.width - start
+                        val current = start + (end - start) * fraction
+                        val origin = Offset(start, center.y)
+                        val stroke = 2.dp.toPx()
+                        drawLine(remaining, origin, Offset(end, center.y), stroke, StrokeCap.Round)
+                        if (current != start) drawLine(played, origin, Offset(current, center.y), stroke, StrokeCap.Round)
+                    },
+                ) { children, constraints ->
+                    val thumb = children.single().measure(constraints.copy(minWidth = 0, minHeight = 0))
+                    layout(constraints.minWidth, constraints.minHeight) {
+                        val x = (constraints.minWidth * fraction - thumb.width / 2f).roundToInt()
+                        thumb.placeRelative(x, (constraints.minHeight - thumb.height) / 2)
+                    }
                 }
             },
             modifier = Modifier.fillMaxWidth().semantics {

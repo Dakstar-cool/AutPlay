@@ -1264,8 +1264,12 @@ private fun OfflineLibraryScreen(
         if (toPlayer || previous == null) navigation.navigateBack()
     }
     val hasVisibleCoreDetail = destination == UiDestination.Library && coreProductState.selectedDetail != null
-    BackHandler(enabled = hasVisibleCoreDetail || navigation.canNavigateBack) {
-        if (hasVisibleCoreDetail) backFromDetail() else navigation.navigateBack()
+    BackHandler(enabled = destination != UiDestination.Home || navigation.canNavigateBack) {
+        if (hasVisibleCoreDetail) {
+            backFromDetail()
+        } else if (!navigation.navigateBack()) {
+            navigation.navigate(UiDestination.Home)
+        }
     }
     var selectedUploadCandidate by remember { mutableStateOf<VaultUploadCandidate?>(null) }
     var remoteImportJobId by rememberSaveable(activeProfileId) { mutableStateOf<String?>(null) }
