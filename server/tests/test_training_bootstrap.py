@@ -7,7 +7,6 @@ from types import ModuleType
 from uuid import UUID
 
 import pytest
-
 from autplay.adapters.filesystem import training_bootstrap
 from autplay.adapters.filesystem.vault_child import decode_document, read_frame, write_frame
 
