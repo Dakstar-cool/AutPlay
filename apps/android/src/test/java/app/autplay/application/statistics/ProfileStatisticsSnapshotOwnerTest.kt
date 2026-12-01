@@ -106,6 +106,23 @@ class ProfileStatisticsSnapshotOwnerTest {
     }
 
     @Test
+    fun cacheRefreshAppliesGenreCorrectionsWithoutNewListening() = runBlocking {
+        val original = snapshot(5)
+        val owner = ProfileStatisticsSnapshotOwner(this, null) { original }
+        owner.refresh()
+        yield()
+
+        val enriched = original.copy(throughMs = 6, topGenres = listOf(OwnerTopGenre("Rock", 5)))
+        owner.refreshFromCache { enriched }
+        yield()
+        assertSame(enriched, owner.state.value.snapshot)
+
+        owner.refreshFromCache { original }
+        yield()
+        assertSame(enriched, owner.state.value.snapshot)
+    }
+
+    @Test
     fun disposingProfileCancelsItsPendingRead() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val gate = CompletableDeferred<OwnerProfileStatistics>()

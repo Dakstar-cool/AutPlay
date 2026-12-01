@@ -90,6 +90,11 @@ internal fun TrackMetadataPanel(detail: CoreTrackDetail) {
                 Text("${stringResource(label)}: $value · $sourceLabel", style = MaterialTheme.typography.bodyMedium)
             }
         }
+        val genres = metadata?.genres().orEmpty()
+        if (genres.isNotEmpty()) {
+            Text(stringResource(R.string.metadata_genres_value, genres.joinToString(", ")),
+                style = MaterialTheme.typography.bodyMedium)
+        }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (!busy && work.any { it.state == WorkInfo.State.FAILED }) Text(stringResource(R.string.metadata_command_failed), color = MaterialTheme.colorScheme.error)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

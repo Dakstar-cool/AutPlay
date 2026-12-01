@@ -10,9 +10,6 @@ import java.util.Locale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
 /** Explicit local snapshot reads. Playback, Room invalidation and day rollover never refresh it. */
@@ -61,15 +58,8 @@ class ProfileStatisticsRepository(
 /** Only real, bounded metadata genres participate; malformed/unknown data stays unavailable. */
 internal fun metadataGenres(payload: String): List<String> {
     if (payload.length > 140_000) return emptyList()
-    val metadata = runCatching { TrackMetadata.decode(Json.parseToJsonElement(payload).jsonObject) }.getOrNull()
-        ?: return emptyList()
-    val values = metadata.fields["genres"] as? JsonArray ?: return emptyList()
-    if (values.size > 12) return emptyList()
-    return values.mapNotNull { value ->
-        (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {
-            it.length in 1..100 && it.none { character -> character.code < 32 }
-        }
-    }.distinctBy { it.lowercase(Locale.ROOT) }
+    return runCatching { TrackMetadata.decode(Json.parseToJsonElement(payload).jsonObject).genres() }
+        .getOrDefault(emptyList())
 }
 
 /** Calendar-day windows include the current local day and are capped at the injected current time. */

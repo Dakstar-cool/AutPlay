@@ -53,7 +53,7 @@ class ProfileStatisticsSnapshotOwner(
         }
     }
 
-    /** New offline listening facts can update the card quietly while it is open. */
+    /** New listening facts and genre corrections can update the open card quietly. */
     fun refreshFromCache(readSnapshot: suspend () -> OwnerProfileStatistics) {
         if (closed || mutableState.value.loading || cacheJob?.isActive == true) return
         cacheJob = scope.launch {
@@ -62,7 +62,10 @@ class ProfileStatisticsSnapshotOwner(
                 coroutineContext.ensureActive()
                 val current = mutableState.value
                 val previous = current.snapshot
-                if (!closed && (previous == null || snapshot.listenedMs > previous.listenedMs)) {
+                val genreCorrection = previous != null && snapshot.accountId == previous.accountId &&
+                    snapshot.throughMs >= previous.throughMs && snapshot.listenedMs == previous.listenedMs &&
+                    snapshot.topGenres != previous.topGenres
+                if (!closed && (previous == null || snapshot.listenedMs > previous.listenedMs || genreCorrection)) {
                     mutableState.value = current.copy(
                         snapshot = snapshot, refreshFailed = false, accountBased = snapshot.accountId != null,
                     )

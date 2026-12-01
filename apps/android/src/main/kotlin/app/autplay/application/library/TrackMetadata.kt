@@ -5,6 +5,7 @@ import app.autplay.application.artist.isPlaceholderArtist
 import app.autplay.application.artist.trackNames
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.TrackMetadataEntity
+import java.util.Locale
 import kotlinx.serialization.json.*
 
 data class TrackMetadata(val revision: Long, val state: String, val fields: JsonObject,
@@ -12,6 +13,16 @@ data class TrackMetadata(val revision: Long, val state: String, val fields: Json
     /** Explicit null stays empty; absence falls back to the original file description. */
     fun text(name: String, fallback: String? = null): String? = if (fields.containsKey(name))
         (fields[name] as? JsonPrimitive)?.contentOrNull else fallback
+
+    fun genres(): List<String> {
+        val values = fields["genres"] as? JsonArray ?: return emptyList()
+        if (values.size > 12) return emptyList()
+        return values.mapNotNull { value ->
+            (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {
+                it.length in 1..100 && it.none { character -> character.code < 32 }
+            }
+        }.distinctBy { it.lowercase(Locale.ROOT) }
+    }
 
     companion object {
         fun decode(root: JsonObject): TrackMetadata {
