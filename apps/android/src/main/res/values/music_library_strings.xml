@@ -65,6 +65,7 @@
     <string name="download_percent">%1$d%%</string>
     <string name="download_playlist">Download playlist</string>
     <string name="download_partial">Saved %1$d of %2$d · Retry</string>
+    <string name="download_no_vault_audio">No Vault audio available for these tracks</string>
     <string name="download_saved_count">Saved %1$d of %2$d</string>
     <string name="download_retry_inline">Download failed · Retry</string>
     <string name="download_bytes_of">%1$s of %2$s</string>

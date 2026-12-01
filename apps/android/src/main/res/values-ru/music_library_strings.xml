@@ -65,6 +65,7 @@
     <string name="download_percent">%1$d%%</string>
     <string name="download_playlist">Скачать плейлист</string>
     <string name="download_partial">Сохранено %1$d из %2$d · Повторить</string>
+    <string name="download_no_vault_audio">Для этих треков пока нет доступного аудио в Vault</string>
     <string name="download_saved_count">Сохранено %1$d из %2$d</string>
     <string name="download_retry_inline">Не удалось загрузить · Повторить</string>
     <string name="download_bytes_of">%1$s из %2$s</string>

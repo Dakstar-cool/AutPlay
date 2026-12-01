@@ -1627,13 +1627,14 @@ private fun OfflineLibraryScreen(
         remember { searchRepository.offlineTrackIds(activeProfileId, searchTrackIds) }.collectAsState(initial = emptyList())
     }
     val untitledTrack = stringResource(R.string.player_nothing_playing)
+    val untitledLibraryTrack = stringResource(R.string.library_untitled_track)
     val queueControls = buildOfflineQueueControls(
         scope, { queueProjection }, queueEditorRepository, playbackOwner,
         activeProfileId, untitledTrack,
         reportError = { stableError = it },
     )
-    val allLibraryTrackSummaries = remember(libraryEntries, localAudioStates, downloadedTrackIds, binding != null, untitledTrack) {
-        buildLibraryTrackSummaries(libraryEntries, localAudioStates, downloadedTrackIds, binding != null, untitledTrack)
+    val allLibraryTrackSummaries = remember(libraryEntries, localAudioStates, downloadedTrackIds, binding != null, untitledLibraryTrack) {
+        buildLibraryTrackSummaries(libraryEntries, localAudioStates, downloadedTrackIds, binding != null, untitledLibraryTrack)
     }
     val homeProblemCounts = countHomeProblems(
         tracks = allLibraryTrackSummaries,
@@ -1684,7 +1685,7 @@ private fun OfflineLibraryScreen(
         remember { preferences.observeFavorites(preferenceOwner) }.collectAsState(initial = emptyList()).value
     }
     val libraryScreenState = rememberLibraryBrowseState(
-        coreProductRepository, activeProfileId, untitledTrack, allLibraryTrackSummaries, coreProductState,
+        coreProductRepository, activeProfileId, untitledLibraryTrack, allLibraryTrackSummaries, coreProductState,
         selectedTrackRefId, playlists, libraryReleases, repositorySnapshot, importJob?.reviewRequiredCount ?: 0,
         libraryImportInProgress, lastImportedTitle, libraryError, favorites,
     )

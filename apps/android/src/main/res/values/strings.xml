@@ -70,6 +70,7 @@
     <string name="library_add_local_success">Added “%1$s” to the local collection</string>
     <string name="library_empty_body">Choose a music folder or add a local track to get started.</string>
     <string name="library_unknown_artist">Unknown artist</string>
+    <string name="library_untitled_track">Title unavailable</string>
     <string name="library_on_device">On device</string>
     <string name="library_on_device_empty">No audio files from this device yet</string>
     <string name="library_favorites_shortcut">Favorites</string>

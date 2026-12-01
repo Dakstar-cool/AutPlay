@@ -51,7 +51,7 @@ def track_key(owner: UUID, provider: str, track: dict[str, Any]) -> UUID | None:
 def recording_matches(
     session: Session, row: CollectionImportRow, items: list[dict[str, Any]] | None = None
 ) -> tuple[dict[str, UUID], set[UUID]]:
-    """A unique version-compatible ID can identify a recording before bytes are available."""
+    """Resolve provider identity first, with a conservative owner-visible Vault fallback."""
     tracks = {
         t["track_id"]: t
         for t in (items if items is not None else row.snapshot.get("tracks", []))
@@ -99,6 +99,44 @@ def recording_matches(
         for key, item in tracks.items()
         if item.get("album_id") and item.get("disc") and item.get("number")
     ]
+    labels = [
+        {
+            "key": key,
+            "title": item["title"],
+            "artist": item["artist"],
+            "duration_ms": item["duration_ms"],
+        }
+        for key, item in tracks.items()
+        if row.provider == "yandex"
+        and row.action == "PLAYLIST"
+        and item.get("title")
+        and item.get("artist")
+        and item.get("duration_ms")
+    ]
+    if labels:
+        candidates += """
+            UNION ALL
+            SELECT l.key,r.recording_id,'vault_label',r.title,a.display_name
+            FROM jsonb_to_recordset(CAST(:labels AS jsonb))
+                AS l(key text,title text,artist text,duration_ms bigint)
+            JOIN catalog.recording r ON lower(btrim(r.title))=lower(btrim(l.title))
+                AND abs(r.duration_ms-l.duration_ms)<=2000
+            JOIN catalog.artist_credit a ON a.artist_credit_id=r.artist_credit_id
+                AND lower(btrim(a.display_name))=lower(btrim(l.artist))
+            UNION ALL
+            SELECT l.key,r.recording_id,'vault_label',p.document->>'title',p.document->>'artist'
+            FROM jsonb_to_recordset(CAST(:labels AS jsonb))
+                AS l(key text,title text,artist text,duration_ms bigint)
+            JOIN catalog.browse_page p ON lower(btrim(p.document->>'title'))=lower(btrim(l.title))
+                AND lower(btrim(p.document->>'artist'))=lower(btrim(l.artist))
+                AND p.page_key LIKE 'vault-display-v1:%'
+            JOIN catalog.recording r ON p.page_key='vault-display-v1:'||r.recording_id::text
+                AND abs(r.duration_ms-l.duration_ms)<=2000
+                AND p.document->>'source_title'=r.title
+                AND p.document->>'identity_status'=r.identity_status
+            JOIN catalog.artist_credit a ON a.artist_credit_id=r.artist_credit_id
+                AND p.document->>'source_artist'=a.display_name
+        """
     matches = session.execute(
         text(f"""
         WITH visible AS (SELECT recording_id FROM ({PUBLISHED_AUDIO}) pub UNION
@@ -109,7 +147,8 @@ def recording_matches(
                v.recording_id IS NOT NULL AS playable
         FROM ({candidates}) c JOIN catalog.recording r USING(recording_id)
         LEFT JOIN visible v USING(recording_id)
-        WHERE r.deleted_at IS NULL AND (v.recording_id IS NOT NULL OR EXISTS (
+        WHERE r.deleted_at IS NULL AND (c.proof <> 'vault_label' OR v.recording_id IS NOT NULL)
+          AND (v.recording_id IS NOT NULL OR EXISTS (
             SELECT FROM library.user_track_ref u WHERE u.recording_id=r.recording_id
             AND u.user_id=:owner AND u.deleted_at IS NULL))
     """),
@@ -118,10 +157,12 @@ def recording_matches(
             "provider": row.provider,
             "ids": list(tracks),
             "editions": json.dumps(editions),
+            "labels": json.dumps(labels),
         },
     )
     by_id: dict[str, set[UUID]] = {}
     manual: dict[str, set[UUID]] = {}
+    vault_labels: dict[str, set[UUID]] = {}
     playable: set[UUID] = set()
     for candidate in matches:
         item = tracks[candidate.key]
@@ -130,7 +171,7 @@ def recording_matches(
             if candidate.playable:
                 playable.add(candidate.recording_id)
             continue
-        if candidate.proof == "edition" and (
+        if candidate.proof in {"edition", "vault_label"} and (
             not item["title"]
             or not item["artist"]
             or normalize_text(item["title"]) != normalize_text(candidate.edition_title)
@@ -159,10 +200,13 @@ def recording_matches(
             and normalize_text(item["version"]) != normalize_text(candidate.version_text or "")
         ):
             continue
-        by_id.setdefault(candidate.key, set()).add(candidate.recording_id)
+        matched = vault_labels if candidate.proof == "vault_label" else by_id
+        matched.setdefault(candidate.key, set()).add(candidate.recording_id)
         if candidate.playable:
             playable.add(candidate.recording_id)
     by_id.update(manual)
+    for key, recordings in vault_labels.items():
+        by_id.setdefault(key, recordings)
     return {k: next(iter(v)) for k, v in by_id.items() if len(v) == 1}, playable
 
 
@@ -418,6 +462,24 @@ def project_collection(session: Session, row: CollectionImportRow) -> None:
             )
             session.add(ref)
             created.append((ref, t))
+        elif key in existing and row.provider == "yandex" and not ref.deleted_at:
+            recovered = {}
+            for field in ("title", "artist", "album", "duration_ms"):
+                name = "raw_" + field
+                if not getattr(ref, name) and t.get(field):
+                    setattr(ref, name, t[field])
+                    recovered[field] = t[field]
+            if recovered:
+                ref.row_version += 1
+                ref.updated_at = now
+                _sync(
+                    session,
+                    owner,
+                    "USER_TRACK_REF",
+                    ref.user_track_ref_id,
+                    recovered,
+                    ref.row_version,
+                )
         refs[key] = ref.user_track_ref_id
     session.flush()
     for ref, t in created:

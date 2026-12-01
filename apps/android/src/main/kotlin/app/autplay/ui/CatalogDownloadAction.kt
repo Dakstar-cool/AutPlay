@@ -133,6 +133,8 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             phase == "paused" -> stringResource(R.string.download_state_paused)
             failed -> stringResource(R.string.download_retry_inline)
             partial && total == 0 -> stringResource(R.string.music_internet_empty)
+            partial && requested != null && ready == 0 && result.refs.isEmpty() && result.unavailable > 0 ->
+                stringResource(R.string.download_no_vault_audio)
             partial -> stringResource(R.string.download_partial, ready, total)
             busy && (progress?.retryAfterSeconds ?: 0) > 0 -> stringResource(R.string.download_catalog_waiting)
             busy && result == null && requested == null -> when (progress?.phase) {

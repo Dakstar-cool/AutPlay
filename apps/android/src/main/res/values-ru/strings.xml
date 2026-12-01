@@ -72,6 +72,7 @@
     <string name="library_add_local_success">Трек «%1$s» добавлен в локальную коллекцию</string>
     <string name="library_empty_body">Выберите папку с музыкой или добавьте локальный трек.</string>
     <string name="library_unknown_artist">Неизвестный исполнитель</string>
+    <string name="library_untitled_track">Название недоступно</string>
     <string name="library_on_device">С устройства</string>
     <string name="library_on_device_empty">Пока нет аудиофайлов с этого устройства</string>
     <string name="library_favorites_shortcut">Избранное</string>

@@ -3,17 +3,19 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.orm import sessionmaker
+
 from autplay.adapters.external_collections import CollectionReader
 from autplay.adapters.postgresql.models import (
     CollectionImportRow,
     LibraryEntryRow,
     PlaylistEntryRow,
     UserTrackPreferenceRow,
+    UserTrackRefRow,
 )
 from autplay.application.external_collections import ExternalCollections
 from autplay.domain.external_collections import CollectionError, CollectionLink
-from sqlalchemy import create_engine, func, select, text
-from sqlalchemy.orm import sessionmaker
 
 from .test_sync_runtime import _principal
 
@@ -148,7 +150,13 @@ def test_yandex_shared_favorites_reconcile_full_count_and_confirm(database_url: 
             }
         }
 
-    service = ExternalCollections(sessions, CollectionReader(fetch))
+    def details(ids: list[str], token: str | None) -> list[dict[str, Any]]:
+        assert len(ids) == liked - listed
+        return [
+            {"id": key, "title": f"Track {key}", "artists": [{"name": "Artist"}]} for key in ids
+        ]
+
+    service = ExternalCollections(sessions, CollectionReader(fetch, yandex_details=details))
     with sessions.begin() as session:
         owner = _principal(session, "Favorites").user_id
     operation = uuid4()
@@ -163,6 +171,108 @@ def test_yandex_shared_favorites_reconcile_full_count_and_confirm(database_url: 
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(UserTrackPreferenceRow)) == liked
         assert session.scalar(select(func.count()).select_from(PlaylistEntryRow)) == 0
+    engine.dispose()
+
+
+def test_yandex_likes_restore_missing_metadata_without_recreating_track(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    with sessions.begin() as session:
+        owner = _principal(session, "Restore favorites").user_id
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        if path.endswith("/likes/tracks"):
+            return {"result": {"library": {"tracks": [{"id": "17"}]}}}
+        return {"result": {"title": "Favorites", "kind": 3, "owner": {"uid": 7}, "tracks": []}}
+
+    details: list[dict[str, Any]] = []
+    service = ExternalCollections(
+        sessions, CollectionReader(fetch, yandex_details=lambda *_: details)
+    )
+    link = f"https://music.yandex.ru/playlists/lk.{uuid4()}"
+
+    def save() -> None:
+        operation = uuid4()
+        preview = service.start(owner, operation, link, favorites=True, new_copy=False)
+        service.confirm(owner, operation, preview["revision"])
+
+    save()
+    with sessions() as session:
+        ref = session.scalars(select(UserTrackRefRow).where(UserTrackRefRow.user_id == owner)).one()
+        assert ref.raw_title is None
+        identity = ref.user_track_ref_id
+    details.append({"id": "17", "title": "Recovered", "artists": [{"name": "Artist"}]})
+    save()
+    with sessions() as session:
+        ref = session.scalars(select(UserTrackRefRow).where(UserTrackRefRow.user_id == owner)).one()
+        assert (ref.user_track_ref_id, ref.raw_title, ref.raw_artist) == (
+            identity,
+            "Recovered",
+            "Artist",
+        )
+        assert session.get(UserTrackPreferenceRow, identity).preference == "LIKED"
+        assert (
+            session.scalar(
+                text("""SELECT count(*) FROM sync.sync_event WHERE aggregate_id=:ref
+            AND payload->>'title'='Recovered' AND server_row_version=:version"""),
+                {"ref": identity, "version": ref.row_version},
+            )
+            == 1
+        )
+    engine.dispose()
+
+
+def test_yandex_playlist_relinks_only_compatible_owner_vault_audio(database_url: str) -> None:
+    from .test_track_metadata import setup
+    from .test_track_metadata_acquisition import publish_audio
+
+    engine, sessions, owner, ref, _ = setup(database_url)
+    with sessions.begin() as session:
+        other = _principal(session, "Other account")
+        track = session.get_one(UserTrackRefRow, ref)
+        title, artist = track.raw_title, track.raw_artist
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        items = [
+            {"id": "122", "title": title, "artists": [{"name": artist}], "durationMs": 180000},
+            {"id": "123", "title": title, "artists": [{"name": artist}], "durationMs": 190000},
+            {
+                "id": "124",
+                "title": title,
+                "artists": [{"name": artist}],
+                "durationMs": 180000,
+                "version": "Live",
+            },
+        ]
+        return {
+            "result": {
+                "title": "Training",
+                "trackCount": 3,
+                "tracks": [{"track": t} for t in items],
+            }
+        }
+
+    service = ExternalCollections(sessions, CollectionReader(fetch))
+    link = "https://music.yandex.ru/users/test/playlists/8"
+
+    def save(user: UUID) -> dict[str, Any]:
+        operation = uuid4()
+        preview = service.start(user, operation, link, favorites=False, new_copy=False)
+        return service.confirm(user, operation, preview["revision"])
+
+    original = save(owner.user_id)
+    assert original["playable"] == 0
+    publish_audio(sessions, owner, ref)
+    with sessions.begin() as session:
+        session.execute(
+            text("""UPDATE catalog.recording SET duration_ms=180000
+            WHERE recording_id=(SELECT recording_id FROM library.user_track_ref
+                                WHERE user_track_ref_id=:ref)"""),
+            {"ref": ref},
+        )
+    recovered = save(owner.user_id)
+    assert recovered["playable"] == 1 and recovered["collection_id"] == original["collection_id"]
+    assert save(other.user_id)["playable"] == 0
     engine.dispose()
 
 
@@ -325,14 +435,15 @@ def test_http_authorization_callback_and_revocation(
 ) -> None:
     from urllib.parse import parse_qs, urlsplit
 
+    from cryptography.fernet import Fernet
+    from pydantic import SecretStr
+    from starlette.testclient import TestClient
+
     from autplay.adapters import collection_access
     from autplay.domain.auth import InvalidAccessTokenError, Principal
     from autplay.domain.external_collections import CollectionPage, SourceTrack
     from autplay.entrypoints.api import create_app
     from autplay.runtime.settings import ApiSettings
-    from cryptography.fernet import Fernet
-    from pydantic import SecretStr
-    from starlette.testclient import TestClient
 
     sessions = sessionmaker(create_engine(database_url))
     with sessions.begin() as session:
