@@ -420,6 +420,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                             limits=vault_limits,
                             tree_factory=ingest_runtime.tree_factory,
                             client_id=client_id.get_secret_value(),
+                            download_proxy=(
+                                runtime_settings.jamendo_download_proxy.get_secret_value()
+                                if runtime_settings.jamendo_download_proxy
+                                else None
+                            ),
                             max_download_bytes=runtime_settings.jamendo_max_download_bytes,
                         ),
                     )

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from datetime import date
 from email.message import Message
 from http.client import HTTPException
@@ -17,6 +18,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import httpx2
+
+from autplay.adapters.media.tools import FfprobeInspector
 from autplay.domain.acquisition_policy import track_review_reasons
 from autplay.domain.discovery import (
     DiscoveryCandidate,
@@ -26,6 +30,7 @@ from autplay.domain.discovery import (
     ProviderTrackObservation,
     ProviderTrackPage,
 )
+from autplay.domain.vault import MediaValidationError
 from autplay.ports.source_adapters import (
     AdapterLimits,
     CredentialRequirement,
@@ -79,6 +84,7 @@ class JamendoProvider:
         client_id: str,
         *,
         timeout_seconds: float = 15.0,
+        download_proxy: str | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -88,6 +94,7 @@ class JamendoProvider:
             raise ValueError("Jamendo timeout is invalid")
         self._client_id = client_id
         self._timeout_seconds = timeout_seconds
+        self._download_proxy = download_proxy
         self._monotonic_clock = monotonic_clock
         self._sleeper = sleeper
         self._gate_lock = threading.Lock()
@@ -100,6 +107,16 @@ class JamendoProvider:
             raise DiscoveryError("discovery_query_invalid")
         if not 1 <= limit <= self.manifest.limits.max_results_per_query:
             raise DiscoveryError("discovery_limit_invalid")
+        track_url = re.fullmatch(
+            r"https://(?:www\.)?jamendo\.com/track/([0-9]{1,20})(?:/[^/?# ]+)?/?",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+        if track_url is not None:
+            candidate = self.lookup(track_url[1])
+            if track_review_reasons(candidate.duration_seconds, candidate.title, candidate.album):
+                return ()
+            return (candidate,)
         payload = self._request_json(
             JAMENDO_TRACKS_URL,
             {
@@ -277,15 +294,25 @@ class JamendoProvider:
         created = False
         try:
             self._wait_for_request_slot()
-            with self._opener.open(request, timeout=self._timeout_seconds) as response:
-                if response.status != 200:
+            with self._audio_response(request) as (status, headers, chunks):
+                if status != 200:
                     raise DiscoveryError("discovery_acquisition_failed")
-                content_type = response.headers.get_content_type().casefold()
-                declared = _declared_length(response.headers, max_bytes)
+                content_type = headers.get_content_type().casefold()
+                declared = _declared_length(headers, max_bytes)
+                # The Jamendo download origin can label an MP3 attachment as text/html.
+                # Apply the media probe only to this well-framed attachment response.
+                mislabeled_mp3 = (
+                    content_type == "text/html"
+                    and declared is not None
+                    and headers.get_content_disposition() == "attachment"
+                    and (headers.get_filename() or "").casefold().endswith(".mp3")
+                )
+                if content_type not in _AUDIO_TYPES and not mislabeled_mp3:
+                    raise DiscoveryError("discovery_content_invalid")
                 byte_count = 0
                 with destination.open("xb") as output:
                     created = True
-                    while chunk := response.read(min(32 * 1024, max_bytes + 1 - byte_count)):
+                    for chunk in chunks:
                         byte_count += len(chunk)
                         if byte_count > max_bytes:
                             raise DiscoveryError("discovery_response_too_large")
@@ -294,23 +321,55 @@ class JamendoProvider:
                     os.fsync(output.fileno())
                 if declared is not None and byte_count != declared:
                     raise DiscoveryError("discovery_acquisition_failed")
-                if (
-                    byte_count < 1_024
-                    or content_type not in _AUDIO_TYPES
-                    or not _looks_like_mp3(destination)
-                ):
+                if byte_count < 1_024 or not _looks_like_mp3(destination):
                     raise DiscoveryError("discovery_content_invalid")
+                if mislabeled_mp3:
+                    try:
+                        media = FfprobeInspector("ffprobe", timeout_seconds=10).inspect(destination)
+                    except MediaValidationError:
+                        raise DiscoveryError("discovery_content_invalid") from None
+                    if media.codec != "mp3" or media.container != "mp3":
+                        raise DiscoveryError("discovery_content_invalid")
         except DiscoveryError:
             if created and not preserve_partial:
                 with suppress(OSError):
                     destination.unlink(missing_ok=True)
             raise
-        except HTTPError, URLError, OSError, ValueError, HTTPException:
+        except HTTPError, URLError, OSError, ValueError, HTTPException, httpx2.HTTPError:
             if created and not preserve_partial:
                 with suppress(OSError):
                     destination.unlink(missing_ok=True)
             raise DiscoveryError("discovery_acquisition_failed") from None
         return byte_count
+
+    @contextmanager
+    def _audio_response(self, request: Request) -> Iterator[tuple[int, Message, Iterator[bytes]]]:
+        if self._download_proxy is None:
+            with self._opener.open(request, timeout=self._timeout_seconds) as response:
+                yield (
+                    response.status,
+                    response.headers,
+                    iter(lambda: response.read(32 * 1024), b""),
+                )
+            return
+        # Storage URLs may carry private download parameters.
+        logging.getLogger("httpx2").setLevel(logging.WARNING)
+        logging.getLogger("httpcore2").setLevel(logging.WARNING)
+        with (
+            httpx2.Client(
+                proxy=self._download_proxy,
+                timeout=self._timeout_seconds,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client,
+            client.stream(
+                "GET", request.full_url, headers=dict(request.header_items())
+            ) as response,
+        ):
+            headers = Message()
+            for name, value in response.headers.multi_items():
+                headers[name] = value
+            yield response.status_code, headers, response.iter_raw(chunk_size=32 * 1024)
 
     def _request_json(self, url: str, parameters: Mapping[str, str]) -> bytes:
         query = urlencode({"client_id": self._client_id, **parameters})

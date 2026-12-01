@@ -3,10 +3,14 @@ from __future__ import annotations
 import json
 import traceback
 from datetime import date
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import URLError
 from uuid import UUID, uuid4
 
+import httpx2
 import pytest
 from autplay.adapters import jamendo
 from autplay.application.manual_discovery import ManualDiscoveryService
@@ -18,6 +22,7 @@ from autplay.domain.discovery import (
     ProviderTrackObservation,
     ProviderTrackPage,
 )
+from autplay.domain.vault import MediaValidationError
 
 
 def _candidate(*, allowed: bool = True) -> DiscoveryCandidate:
@@ -125,12 +130,76 @@ def test_artist_lookup_rejects_missing_wrong_and_ambiguous_tracks(track_ids: lis
         jamendo._artist_track_candidate(json.dumps(data).encode(), "10")
 
 
+def test_search_by_jamendo_track_link_uses_exact_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    record = _candidate(allowed=False)
+    provider = jamendo.JamendoProvider("test_client")
+    seen = []
+
+    def lookup(track_id: str) -> DiscoveryCandidate:
+        seen.append(track_id)
+        return record
+
+    monkeypatch.setattr(provider, "lookup", lookup)
+    assert provider.search("https://www.jamendo.com/track/10/morning-light", limit=1) == (record,)
+    assert seen == ["10"]
+
+
 def test_parser_rejects_non_allowlisted_download_origin() -> None:
     with pytest.raises(DiscoveryError, match="discovery_provider_response_invalid"):
         jamendo._parse_candidates(
             _response(allowed=True, download_url="https://attacker.example/track.mp3"),
             limit=1,
         )
+
+
+@pytest.mark.parametrize(
+    ("disposition", "declared_length", "valid_audio", "expected_error"),
+    [
+        ('attachment; filename="track.mp3"', 1_500, True, None),
+        (None, 1_500, True, "discovery_content_invalid"),
+        ('attachment; filename="track.mp3"', 1_600, True, "discovery_acquisition_failed"),
+        ('attachment; filename="track.mp3"', 1_500, False, "discovery_content_invalid"),
+    ],
+)
+def test_mislabeled_mp3_attachment_requires_exact_length_and_media_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disposition: str | None,
+    declared_length: int,
+    valid_audio: bool,
+    expected_error: str | None,
+) -> None:
+    headers = Message()
+    headers["Content-Type"] = "text/html; charset=UTF-8"
+    headers["Content-Length"] = str(declared_length)
+    if disposition is not None:
+        headers["Content-Disposition"] = disposition
+
+    class Response(BytesIO):
+        status = 200
+
+    response = Response(b"ID3" + 1_497 * b"x")
+    response.headers = headers
+    provider = jamendo.JamendoProvider("test_client")
+    monkeypatch.setattr(provider, "_opener", SimpleNamespace(open=lambda *a, **k: response))
+    destination = tmp_path / "source.mp3"
+    inspected: list[Path] = []
+
+    def inspect(_inspector: object, path: Path) -> SimpleNamespace:
+        inspected.append(path)
+        if not valid_audio:
+            raise MediaValidationError()
+        return SimpleNamespace(codec="mp3", container="mp3")
+
+    monkeypatch.setattr(jamendo.FfprobeInspector, "inspect", inspect)
+    if expected_error is None:
+        assert provider.acquire(_candidate(), destination, max_bytes=2048) == 1_500
+        assert inspected == [destination]
+    else:
+        with pytest.raises(DiscoveryError, match=expected_error):
+            provider.acquire(_candidate(), destination, max_bytes=2048)
+        assert not destination.exists()
+        assert inspected == ([] if valid_audio else [destination])
 
 
 def test_provider_failure_traceback_never_contains_client_id(
@@ -150,6 +219,43 @@ def test_provider_failure_traceback_never_contains_client_id(
 
     rendered = "".join(traceback.format_exception(exc_info.value))
     assert client_id not in rendered
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_download_proxy_only_fetches_the_authorized_storage_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, redirect: bool
+) -> None:
+    requests: list[httpx2.URL] = []
+    source = _candidate()
+    media = b"ID3" + 1_497 * b"x"
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request.url)
+        if redirect:
+            return httpx2.Response(302, headers={"Location": "https://another.example/unsafe.mp3"})
+        return httpx2.Response(
+            200, stream=httpx2.ByteStream(media), headers={"Content-Type": "audio/mpeg"}
+        )
+
+    actual_client = httpx2.Client
+
+    def proxy_client(**options: object) -> httpx2.Client:
+        assert options["proxy"] == "socks5://proxy.example:1080"
+        assert options["follow_redirects"] is False
+        assert options["trust_env"] is False
+        return actual_client(transport=httpx2.MockTransport(handle), follow_redirects=False)
+
+    monkeypatch.setattr(jamendo.httpx2, "Client", proxy_client)
+    adapter = jamendo.JamendoProvider("test_client", download_proxy="socks5://proxy.example:1080")
+    output = tmp_path / "source.mp3"
+    if redirect:
+        with pytest.raises(DiscoveryError, match="discovery_acquisition_failed"):
+            adapter.acquire(source, output, max_bytes=2048)
+        assert not output.exists()
+    else:
+        assert adapter.acquire(source, output, max_bytes=2048) == len(media)
+        assert output.read_bytes() == media
+    assert list(map(str, requests)) == [source.download_url]
 
 
 class _Provider:

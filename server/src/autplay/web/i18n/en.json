@@ -336,7 +336,7 @@
   "download": "Stage download",
   "discovery_title": "Manual music discovery",
   "discovery_intro": "Search Jamendo metadata and explicitly add an artist-authorized track through the verified Vault pipeline.",
-  "discovery_query": "Artist or track",
+  "discovery_query": "Artist, track, or Jamendo link",
   "discovery_results": "Jamendo search results",
   "discovery_staging_notice": "Search reads metadata only. Add to Vault queues a durable job; the track appears as ready only after rights recheck, identity materialization and verified Vault ingest.",
   "discovery_staged": "The selected file and attribution evidence were staged on the server.",

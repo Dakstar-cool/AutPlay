@@ -614,7 +614,13 @@ def build_manual_discovery_service(settings: ApiSettings) -> ManualDiscoveryServ
         raise RuntimeError("Jamendo configuration is unavailable")
     return ManualDiscoveryService(
         JamendoProvider(
-            client_id.get_secret_value(), timeout_seconds=settings.jamendo_timeout_seconds
+            client_id.get_secret_value(),
+            timeout_seconds=settings.jamendo_timeout_seconds,
+            download_proxy=(
+                settings.jamendo_download_proxy.get_secret_value()
+                if settings.jamendo_download_proxy
+                else None
+            ),
         ),
         staging_root=staging_root,
         max_download_bytes=settings.jamendo_max_download_bytes,

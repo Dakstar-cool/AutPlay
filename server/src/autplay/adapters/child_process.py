@@ -60,12 +60,17 @@ def provider_child_launch() -> tuple[list[str], dict[str, str]]:
     return arguments, environment
 
 
-def discovery_child_launch(client_id: str) -> tuple[list[str], dict[str, str]]:
-    """Pass only the explicitly configured Jamendo credential to its fixed child."""
+def discovery_child_launch(
+    client_id: str, *, download_proxy: str | None = None
+) -> tuple[list[str], dict[str, str]]:
+    """Pass the Jamendo credential, optional dedicated proxy and media tool path."""
     if re.fullmatch(r"[A-Za-z0-9_-]{4,100}", client_id) is None:
         raise ValueError("discovery_provider_configuration_invalid")
     arguments, environment = _python_child_launch("autplay.adapters.filesystem.discovery_child")
     environment["AUTPLAY_JAMENDO_CLIENT_ID"] = client_id
+    environment["PATH"] = os.environ.get("PATH", "")
+    if download_proxy:
+        environment["AUTPLAY_JAMENDO_DOWNLOAD_PROXY"] = download_proxy
     return arguments, environment
 
 

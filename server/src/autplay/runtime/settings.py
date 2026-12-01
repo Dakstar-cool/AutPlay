@@ -92,6 +92,7 @@ _API_ENV_FIELDS: Final = {
     "jamendo_enabled": "JAMENDO_ENABLED",
     "discovery_automation_enabled": "DISCOVERY_AUTOMATION_ENABLED",
     "jamendo_client_id": "JAMENDO_CLIENT_ID",
+    "jamendo_download_proxy": "JAMENDO_DOWNLOAD_PROXY",
     "jamendo_staging_root": "JAMENDO_STAGING_ROOT",
     "jamendo_timeout_seconds": "JAMENDO_TIMEOUT_SECONDS",
     "jamendo_max_download_bytes": "JAMENDO_MAX_DOWNLOAD_BYTES",
@@ -121,6 +122,7 @@ _WORKER_ENV_FIELDS: Final = {
     "jamendo_enabled": "JAMENDO_ENABLED",
     "discovery_automation_enabled": "DISCOVERY_AUTOMATION_ENABLED",
     "jamendo_client_id": "JAMENDO_CLIENT_ID",
+    "jamendo_download_proxy": "JAMENDO_DOWNLOAD_PROXY",
     "jamendo_staging_root": "JAMENDO_STAGING_ROOT",
     "jamendo_timeout_seconds": "JAMENDO_TIMEOUT_SECONDS",
     "jamendo_max_download_bytes": "JAMENDO_MAX_DOWNLOAD_BYTES",
@@ -138,6 +140,7 @@ _SECRET_FIELDS: Final = frozenset(
         "admin_web_source_hmac_secret",
         "admin_web_csrf_hmac_secret",
         "jamendo_client_id",
+        "jamendo_download_proxy",
         "acoustid_client_key",
         "metadata_proxy",
         "wave_push_publish_token",
@@ -371,6 +374,7 @@ class ApiSettings(_ExplicitSettings):
     jamendo_client_id: SecretStr | None = Field(
         default=None, repr=False, min_length=4, max_length=100
     )
+    jamendo_download_proxy: SecretStr | None = Field(default=None, repr=False)
     jamendo_staging_root: Path | None = None
     jamendo_timeout_seconds: float = Field(default=15.0, ge=1.0, le=15.0)
     jamendo_max_download_bytes: int = Field(
@@ -540,6 +544,7 @@ class WorkerSettings(_ExplicitSettings):
     jamendo_client_id: SecretStr | None = Field(
         default=None, repr=False, min_length=4, max_length=100
     )
+    jamendo_download_proxy: SecretStr | None = Field(default=None, repr=False)
     jamendo_staging_root: Path | None = None
     jamendo_timeout_seconds: float = Field(default=15.0, ge=1.0, le=15.0)
     jamendo_max_download_bytes: int = Field(

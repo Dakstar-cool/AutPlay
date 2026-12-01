@@ -64,7 +64,10 @@ def execute_command(
 
 
 def _provider() -> JamendoProvider:
-    return JamendoProvider(os.environ.get("AUTPLAY_JAMENDO_CLIENT_ID", ""))
+    return JamendoProvider(
+        os.environ.get("AUTPLAY_JAMENDO_CLIENT_ID", ""),
+        download_proxy=os.environ.get("AUTPLAY_JAMENDO_DOWNLOAD_PROXY"),
+    )
 
 
 def main(*, provider_factory: Callable[[], JamendoProvider] = _provider) -> int:

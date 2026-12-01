@@ -552,12 +552,14 @@ def test_worker_settings_never_receive_api_signing_secret() -> None:
 def test_worker_jamendo_is_explicit_and_uses_secret_file(tmp_path: Path) -> None:
     secret_file = tmp_path / "jamendo-client-id"
     secret_file.write_text("private-client-id\n", encoding="utf-8")
+    proxy = "socks5://j-test-user:j-test-credential@proxy.example:1080"
 
     settings = load_worker_settings(
         environ={
             "AUTPLAY_DATABASE_URL": DATABASE_URL,
             "AUTPLAY_JAMENDO_ENABLED": "true",
             "AUTPLAY_JAMENDO_CLIENT_ID_FILE": str(secret_file),
+            "AUTPLAY_JAMENDO_DOWNLOAD_PROXY": proxy,
             "AUTPLAY_JAMENDO_STAGING_ROOT": str(tmp_path / "provider-staging"),
         },
         overrides={"vault_root": tmp_path / "vault"},
@@ -568,6 +570,9 @@ def test_worker_jamendo_is_explicit_and_uses_secret_file(tmp_path: Path) -> None
     assert settings.jamendo_client_id is not None
     assert settings.jamendo_client_id.get_secret_value() == "private-client-id"
     assert "private-client-id" not in repr(settings)
+    assert settings.jamendo_download_proxy is not None
+    assert settings.jamendo_download_proxy.get_secret_value() == proxy
+    assert "j-test-credential" not in repr(settings)
 
 
 def test_worker_automation_gate_is_explicit_and_requires_provider(tmp_path: Path) -> None:
