@@ -10,7 +10,9 @@ saver off, at comparable temperature and with the same network conditions.
 Build a side-by-side debug APK and the instrumentation APK with the pinned wrapper
 and one worker. Install both on the same isolated emulator or QA phone. Run the
 same probe APK against each target APK signed by the same QA key. The probe only
-runs when explicitly enabled and the side-by-side app has no connected profile.
+runs when explicitly enabled in an unpaired `app.autplay.qa` or
+`app.autplay.qa.releasecheck` installation. For a release check on a phone
+already used for QA, use the separate releasecheck installation and its matching test APK.
 It inserts playlists with 20 and 5,200 entries, unique entry IDs, repeated track
 refs, local metadata, and some entries with no audio. It restores the app settings.
 Remove the disposable installation after collecting evidence.

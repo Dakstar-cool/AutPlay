@@ -105,6 +105,7 @@ class PlaylistScrollProbe {
         val x = bounds.centerX()
         val from = (bounds.top + bounds.height() * 0.83f).toInt()
         val to = (bounds.top + bounds.height() * 0.45f).toInt()
+        val firstVisible = visibleTrack(count)
         probe.reset()
         var peakPssKb = 0
         repeat(5) {
@@ -113,7 +114,31 @@ class PlaylistScrollProbe {
             val memory = Debug.MemoryInfo().also(Debug::getMemoryInfo)
             peakPssKb = maxOf(peakPssKb, memory.totalPss)
         }
-        Log.i(TAG, "scroll rows=$count mode=$mode ${probe.result()} samplePeakPssKb=$peakPssKb")
+        val metrics = probe.result()
+        val lastVisible = visibleTrack(count)
+        Log.i(TAG, "scroll rows=$count mode=$mode $metrics samplePeakPssKb=$peakPssKb " +
+            "visibleSampleBefore=$firstVisible visibleSampleAfter=$lastVisible")
+        if (count >= 5_000) {
+            check(firstVisible != null && lastVisible != null && firstVisible != lastVisible) {
+                "The $mode swipe segment did not move between visible synthetic rows."
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun visibleTrack(count: Int): Int? {
+        val pattern = Regex("Synthetic $count track (\\d+)")
+        val until = SystemClock.elapsedRealtime() + 3_000
+        do {
+            var index: Int? = null
+            findNode { node ->
+                index = node.text?.let { pattern.find(it) }?.groupValues?.get(1)?.toInt()
+                index != null
+            }?.recycle()
+            if (index != null) return index
+            SystemClock.sleep(75)
+        } while (SystemClock.elapsedRealtime() < until)
+        return null
     }
 
     private fun back() = shell("input keyevent 4")
