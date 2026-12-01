@@ -18,7 +18,7 @@ internal class CollectionDownloadStore(context: Context) {
         val previous = this.operation(key)
         prefs.edit(commit = true) {
             if (previous != null && previous != operation) {
-                for (field in listOf("requested", "missing", "device", "saved", "unavailable", "artistTitle", "artistFromCatalog")) remove("$previous:$field")
+                for (field in listOf("requested", "missing", "device", "saved", "unavailable", "artistTitle", "artistFromCatalog", "artistPhase")) remove("$previous:$field")
             }
             putString(key, operation)
             putStringSet("$operation:requested", refs)
@@ -30,6 +30,12 @@ internal class CollectionDownloadStore(context: Context) {
 
     fun requested(operation: String): Set<String> = prefs.getStringSet("$operation:requested", emptySet()).orEmpty()
     fun missing(operation: String) = prefs.getInt("$operation:missing", 0)
+
+    fun artistPhase(operation: String): String? = prefs.getString("$operation:artistPhase", null)
+
+    fun setArtistPhase(operation: String, phase: String?) = prefs.edit(commit = true) {
+        if (phase == null) remove("$operation:artistPhase") else putString("$operation:artistPhase", phase)
+    }
 
     fun finish(operation: String, refs: Set<String>, saved: Int, unavailable: Int) = prefs.edit(commit = true) {
         putStringSet("$operation:device", refs)
@@ -50,9 +56,11 @@ internal class CollectionDownloadStore(context: Context) {
             trySend(values.mapNotNull { (key, value) ->
                 if (!key.startsWith(prefix) || !key.endsWith(":false")) return@mapNotNull null
                 val operation = value as? String ?: return@mapNotNull null
-                if ("$operation:saved" in values) return@mapNotNull null
+                val phase = values["$operation:artistPhase"]
+                if ("$operation:saved" in values || phase == "cancelled") return@mapNotNull null
                 ArtistDownloadTarget(operation, key.removePrefix(prefix).removeSuffix(":false"),
-                    values["$operation:artistTitle"] as? String, values["$operation:artistFromCatalog"] as? Boolean)
+                    values["$operation:artistTitle"] as? String, values["$operation:artistFromCatalog"] as? Boolean,
+                    paused = phase == "paused")
             }.sortedBy { it.operationId })
         }
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> publish() }
@@ -63,7 +71,8 @@ internal class CollectionDownloadStore(context: Context) {
 
     fun changes(key: String) = callbackFlow {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
-            if (changed == key || changed == "${operation(key)}:saved") trySend(Unit)
+            val operation = operation(key)
+            if (changed == key || changed == "$operation:saved" || changed == "$operation:artistPhase") trySend(Unit)
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         trySend(Unit)
@@ -76,6 +85,7 @@ internal data class ArtistDownloadTarget(
     val artistId: String,
     val title: String?,
     val fromCatalog: Boolean?,
+    val paused: Boolean,
 )
 
 internal data class DownloadBatchResult(val refs: Set<String>, val saved: Int, val unavailable: Int)

@@ -324,6 +324,48 @@ def test_idle_catalogue_downloads_release_capacity_and_resume_at_the_saved_offse
     assert downloads.command(actor, fresh, "start")["phase"] == "downloading"
 
 
+def test_discography_pause_resume_and_cancel_preserve_checkpoint(
+    admission: AdmissionHarness,
+) -> None:
+    from autplay.adapters.postgresql.models import CatalogDownloadRow
+    from autplay.application.catalog_downloads import CatalogDownloads
+
+    actor, other, artist, operation = admission.actor(), admission.actor(), uuid4(), uuid4()
+    discovery = Mock()
+    downloads = CatalogDownloads(admission.sessions, discovery, Mock(), Mock())
+    downloads.preview(actor, operation, "artist", artist, False)
+    with admission.sessions.begin() as session:
+        row = session.get_one(CatalogDownloadRow, operation)
+        wait = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+        row.document = {**row.document, "offset": 50, "queued_at": wait, "retry_at": wait}
+
+    with pytest.raises(MusicError, match="catalog_download_missing"):
+        downloads.command(other, operation, "pause")
+    for action in ("pause", "pause", "advance", "start", "status"):
+        paused = downloads.command(actor, operation, action)
+        assert paused["phase"] == "paused" and "retry_after_seconds" not in paused
+    discovery.artist_tracks.assert_not_called()
+
+    active = [uuid4() for _ in range(20)]
+    for competing in active:
+        downloads.preview(actor, competing, "artist", artist, False)
+    with pytest.raises(MusicError, match="music_catalogue_busy"):
+        downloads.command(actor, operation, "resume")
+    assert downloads.command(actor, operation, "status")["phase"] == "paused"
+    assert downloads.command(actor, active[0], "cancel")["phase"] == "cancelled"
+    assert downloads.command(actor, operation, "resume")["phase"] == "discovery"
+    assert downloads.command(actor, operation, "resume")["phase"] == "discovery"
+    discovery.artist_tracks.return_value = {"items": [], "next_offset": None}
+    assert downloads.command(actor, operation, "advance")["phase"] == "discovery"
+    discovery.artist_tracks.assert_called_once_with(actor, artist, limit=50, offset=50)
+
+    for action in ("cancel", "cancel", "resume", "advance", "start"):
+        assert downloads.command(actor, operation, action)["phase"] == "cancelled"
+    assert downloads.preview(actor, operation, "artist", artist, False)["phase"] == "cancelled"
+    assert downloads.preview(actor, uuid4(), "artist", artist, False)["phase"] == "discovery"
+    discovery.artist_tracks.assert_called_once()
+
+
 def test_discography_leaves_capacity_for_an_interactive_track_selection(
     admission: AdmissionHarness,
 ) -> None:

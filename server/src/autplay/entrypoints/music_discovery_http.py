@@ -73,8 +73,10 @@ def create_music_discovery_router(
         return download_service().device_files(principal(request), operation, offset)
 
     @router.post("/downloads/{operation}/{action}")
-    def advance(
-        request: Request, operation: UUID, action: Literal["advance", "start"]
+    def download_command(
+        request: Request,
+        operation: UUID,
+        action: Literal["advance", "start", "pause", "resume", "cancel"],
     ) -> dict[str, object]:
         return download_service().command(principal(request), operation, action)
 

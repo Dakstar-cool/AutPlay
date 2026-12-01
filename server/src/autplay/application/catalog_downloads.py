@@ -37,6 +37,8 @@ from autplay.domain.catalogue_context import (
 from autplay.domain.music_discovery import song_version, source_title
 from autplay.domain.track_metadata import version_markers
 
+_ACTIVE_PHASES = frozenset({"discovery", "inspect", "downloading"})
+
 
 def _items(page: dict[str, object]) -> list[dict[str, Any]]:
     items = page.get("items")
@@ -127,7 +129,7 @@ class CatalogDownloads:
             .select_from(CatalogDownloadRow)
             .where(
                 CatalogDownloadRow.user_id == actor.user_id,
-                CatalogDownloadRow.document["phase"].astext.not_in(["complete", "preview"]),
+                CatalogDownloadRow.document["phase"].astext.in_(_ACTIVE_PHASES),
                 CatalogDownloadRow.updated_at > now - _DOWNLOAD_IDLE_TIMEOUT,
             )
         )
@@ -149,28 +151,40 @@ class CatalogDownloads:
                 return self._view(row)
             state = deepcopy(row.document)
             phase = state["phase"]
-            if action == "start":
+            if action in {"pause", "resume", "cancel"}:
+                if action == "pause" and phase in _ACTIVE_PHASES | {"preview"}:
+                    state.update(phase="paused", resume_phase=phase)
+                elif action == "resume" and phase == "paused":
+                    resumed = state.pop("resume_phase")
+                    if resumed in _ACTIVE_PHASES:
+                        _acquire_sync_owner_publish_lock(session, actor.user_id)
+                        self._check_capacity(session, actor, datetime.now(UTC))
+                    state["phase"] = resumed
+                elif action == "cancel" and phase not in {"cancelled", "complete"}:
+                    state.pop("resume_phase", None)
+                    state["phase"] = "cancelled"
+                if state["phase"] in {"paused", "cancelled"}:
+                    state.pop("queued_at", None)
+                    state.pop("retry_at", None)
+            elif action == "start":
                 if phase == "preview":
                     _acquire_sync_owner_publish_lock(session, actor.user_id)
                     self._check_capacity(session, actor, datetime.now(UTC))
                     state["phase"] = "downloading"
-                elif phase not in {"downloading", "complete"}:
+                elif phase not in {"downloading", "complete", "paused", "cancelled"}:
                     raise MusicError(
                         "catalog_preview_incomplete", "Wait for the complete preview.", 409
                     )
             elif action == "advance":
                 now = datetime.now(UTC)
-                if (
-                    phase in {"discovery", "inspect", "downloading"}
-                    and row.updated_at <= now - _DOWNLOAD_IDLE_TIMEOUT
-                ):
+                if phase in _ACTIVE_PHASES and row.updated_at <= now - _DOWNLOAD_IDLE_TIMEOUT:
                     # Re-admit this checkpoint in a short transaction. The following
                     # advance can call the provider without holding the owner's lock.
                     _acquire_sync_owner_publish_lock(session, actor.user_id)
                     self._check_capacity(session, actor, now)
                     row.updated_at = now
                     return self._view(row)
-                if phase in {"discovery", "inspect", "downloading"}:
+                if phase in _ACTIVE_PHASES:
                     state = self._advance(session, actor, row, state, now)
             else:
                 raise MusicError("catalog_download_action_invalid", "Unknown command.", 422)
@@ -228,6 +242,7 @@ class CatalogDownloads:
                 .where(
                     CatalogDownloadRow.user_id == row.user_id,
                     CatalogDownloadRow.operation_id != row.operation_id,
+                    CatalogDownloadRow.document["phase"].astext.in_(_ACTIVE_PHASES),
                     CatalogDownloadRow.updated_at >= now - _DOWNLOAD_IDLE_TIMEOUT,
                     retry_at.between(now - _QUEUE_TURN_GRACE, now),
                     (queued_at < since)

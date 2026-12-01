@@ -82,15 +82,16 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
     key(profile, user, scope, id) {
         val target = "$profile:$user:$scope:$id:false"
         val store = remember { CollectionDownloadStore(context) }
-        val snapshot by remember { store.changes(target).map {
-            val operation = store.operation(target)
-            operation to operation?.let(store::result)
-        } }.collectAsStateWithLifecycle(initialValue = store.operation(target).let { it to it?.let(store::result) })
-        val (operation, result) = snapshot
+        fun readSnapshot() = store.operation(target).let { operation ->
+            Triple(operation, operation?.let(store::result), operation?.let(store::artistPhase))
+        }
+        val snapshot by remember { store.changes(target).map { readSnapshot() } }
+            .collectAsStateWithLifecycle(initialValue = readSnapshot())
+        val (operation, result, phase) = snapshot
         val manager = remember { WorkManager.getInstance(context) }
         val workList = key(operation) {
             if (operation == null) null else remember {
-                manager.getWorkInfosForUniqueWorkFlow("catalog-download:$operation:true")
+                manager.getWorkInfosForUniqueWorkFlow(CatalogDownloadWorker.workName(operation, start = true))
             }.collectAsStateWithLifecycle(initialValue = null).value
         }
         val work = workList?.firstOrNull { it.state == WorkInfo.State.RUNNING }
@@ -126,9 +127,10 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             total > 0 && transferShare != null -> (ready + transferShare) / total
             else -> null
         }
-        val failed = !busy && !complete && work?.state == WorkInfo.State.FAILED
+        val failed = phase == null && !busy && !complete && work?.state == WorkInfo.State.FAILED
         val partial = !busy && !complete && result != null && device != null
         val caption = when {
+            phase == "paused" -> stringResource(R.string.download_state_paused)
             failed -> stringResource(R.string.download_retry_inline)
             partial && total == 0 -> stringResource(R.string.music_internet_empty)
             partial -> stringResource(R.string.download_partial, ready, total)
@@ -148,12 +150,12 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             busy -> stringResource(R.string.music_downloading)
             else -> title
         }
-        val enabled = !busy && (!complete || kind == "artist") && tracks?.isEmpty() != true && (refs.isEmpty() || device != null)
+        val enabled = phase != "paused" && !busy && (!complete || kind == "artist") && tracks?.isEmpty() != true && (refs.isEmpty() || device != null)
         val description = listOfNotNull(label, itemTitle, caption).joinToString(" · ")
         Row(modifier = Modifier.testTag("download-$kind-$id").semantics { contentDescription = description }
             .clickable(enabled = enabled, role = Role.Button) {
                 val previousError = work?.outputData?.getString("error")
-                val resume = tracks == null && result == null &&
+                val resume = phase != "cancelled" && tracks == null && result == null &&
                     previousError !in setOf("catalog_download_missing", "music_operation_conflict")
                 val op = operation?.takeIf { resume } ?: UUID.randomUUID().toString()
                 starting = op

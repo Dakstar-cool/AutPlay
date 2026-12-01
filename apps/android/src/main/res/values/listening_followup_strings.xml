@@ -37,5 +37,6 @@
     <string name="library_show_current_tracks">Show current tracks</string>
     <string name="library_removed_empty">No removed tracks.</string>
     <string name="download_artist_active">Active artist downloads</string>
+    <string name="download_artist_command_failed">Could not update the download. Try again.</string>
     <string name="wave_invite_sent">Invitation sent. Waiting for a reply.</string>
 </resources>

@@ -37,5 +37,6 @@
     <string name="library_show_current_tracks">Показать треки медиатеки</string>
     <string name="library_removed_empty">Удалённых треков нет.</string>
     <string name="download_artist_active">Активные загрузки исполнителей</string>
+    <string name="download_artist_command_failed">Не удалось изменить состояние загрузки. Попробуйте ещё раз.</string>
     <string name="wave_invite_sent">Приглашение отправлено. Ожидаем ответа.</string>
 </resources>

@@ -526,7 +526,7 @@ class ServerFeatureRepository(
         val path = "/music/discovery/downloads/$operation"
         return when (action) {
             "status" -> authorized(Request.Builder().url(apiBaseUrl + path).get().build()).jsonObject
-            "start", "advance" -> musicPost("$path/$action", buildJsonObject {})
+            "start", "advance", "pause", "resume", "cancel" -> musicPost("$path/$action", buildJsonObject {})
             else -> error("Unknown catalogue operation")
         }
     }

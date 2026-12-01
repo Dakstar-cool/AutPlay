@@ -170,6 +170,7 @@ import app.autplay.ui.player.playerServerConnection
 import app.autplay.ui.history.HistoryUiActions
 import app.autplay.ui.history.HistoryUiState
 import app.autplay.ui.downloads.DownloadsUiActions
+import app.autplay.ui.downloads.controlArtistDownload
 import app.autplay.ui.playlist.ManualPlaylistUi
 import app.autplay.ui.queue.QueueEditorUiActions
 import app.autplay.ui.queue.QueueEditorUiEntry
@@ -2045,8 +2046,29 @@ private fun OfflineLibraryScreen(
     val activeArtistDownloads = app.autplay.ui.downloads.rememberActiveArtistDownloads(
         context, binding?.serverProfileId?.value, binding?.userId?.value, repositorySnapshot.artists,
     )
+    var pendingArtistCommands by remember(binding?.serverProfileId, binding?.userId) { mutableStateOf(emptySet<String>()) }
+    var failedArtistCommands by remember(binding?.serverProfileId, binding?.userId) { mutableStateOf(emptySet<String>()) }
     val downloadsActions = DownloadsUiActions(
         allowMetered = { scope.launch { settingsStore.mutate { it.copy(downloadOnMeteredNetwork = true) } } },
+        pendingArtistCommands = pendingArtistCommands,
+        failedArtistCommands = failedArtistCommands,
+        controlArtist = { target, command ->
+            if (binding != null && target.operationId !in pendingArtistCommands) {
+                pendingArtistCommands += target.operationId
+                failedArtistCommands -= target.operationId
+                scope.launch {
+                    try {
+                        controlArtistDownload(context, binding, target, command)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        failedArtistCommands += target.operationId
+                    } finally {
+                        pendingArtistCommands -= target.operationId
+                    }
+                }
+            }
+        },
         play = { download ->
             coreCommandActions.startTrack(
                 download.localUserTrackRefId,
