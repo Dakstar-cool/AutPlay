@@ -254,24 +254,24 @@ class PlaybackNetworkRecoveryTest {
             } finally { fixture.close() }
         }
     }
+}
 
-    private fun fixtureBytes(): ByteArray {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        return instrumentation.targetContext.contentResolver.openInputStream(
-            Uri.parse("content://${instrumentation.context.packageName}.readable/audio/tone"),
-        )!!.use { it.readBytes() }
-    }
+internal fun fixtureBytes(): ByteArray {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    return instrumentation.targetContext.contentResolver.openInputStream(
+        Uri.parse("content://${instrumentation.context.packageName}.readable/audio/tone"),
+    )!!.use { it.readBytes() }
+}
 
-    private fun audioResponse(request: RecordedRequest, bytes: ByteArray): MockResponse {
-        val response = MockResponse().setHeader("Content-Type", "audio/wav").setHeader("Accept-Ranges", "bytes")
-        if (request.method == "HEAD") return response.setHeader("Content-Length", bytes.size)
-        val range = request.getHeader("Range")?.removePrefix("bytes=")
-        val start = range?.substringBefore('-')?.toIntOrNull() ?: 0
-        val end = (range?.substringAfter('-')?.toIntOrNull() ?: bytes.lastIndex).coerceAtMost(bytes.lastIndex)
-        if (start !in 0..end) return response.setResponseCode(416).setHeader("Content-Range", "bytes */${bytes.size}")
-        if (range != null) {
-            response.setResponseCode(206).setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
-        }
-        return response.setBody(Buffer().write(bytes, start, end - start + 1))
+internal fun audioResponse(request: RecordedRequest, bytes: ByteArray): MockResponse {
+    val response = MockResponse().setHeader("Content-Type", "audio/wav").setHeader("Accept-Ranges", "bytes")
+    if (request.method == "HEAD") return response.setHeader("Content-Length", bytes.size)
+    val range = request.getHeader("Range")?.removePrefix("bytes=")
+    val start = range?.substringBefore('-')?.toIntOrNull() ?: 0
+    val end = (range?.substringAfter('-')?.toIntOrNull() ?: bytes.lastIndex).coerceAtMost(bytes.lastIndex)
+    if (start !in 0..end) return response.setResponseCode(416).setHeader("Content-Range", "bytes */${bytes.size}")
+    if (range != null) {
+        response.setResponseCode(206).setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
     }
+    return response.setBody(Buffer().write(bytes, start, end - start + 1))
 }

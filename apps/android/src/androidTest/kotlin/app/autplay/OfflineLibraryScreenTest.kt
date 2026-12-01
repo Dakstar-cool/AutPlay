@@ -277,11 +277,16 @@ class OfflineLibraryScreenTest {
         val hero = hasAnyAncestor(hasTestTag("home-playback-hero"))
         val pause = hasContentDescription(strings.getString(R.string.action_pause)) and hero
         composeRule.waitUntil(10_000) { composeRule.onAllNodes(pause).fetchSemanticsNodes().isNotEmpty() }
-        requireNotNull(scenario).moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+        val unlockedAt = if (physicalPlaybackProbeEnabled()) physicalPlaybackLockCycle() else {
+            requireNotNull(scenario).moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
+            null
+        }
         val artist = hasTestTag("hero-open-artist") and hasClickAction()
         composeRule.onNode(pause and isEnabled()).assertIsDisplayed()
         composeRule.onNode(artist).assertIsDisplayed()
         val like = hasContentDescription(strings.getString(R.string.action_like)) and hero
+        composeRule.onNode(like and isEnabled()).assertIsDisplayed()
+        if (unlockedAt != null) recordPhysicalControlsReady("local", unlockedAt)
         composeRule.onNode(like and isEnabled()).performClick()
         composeRule.waitUntil(10_000) {
             composeRule.onAllNodes(hasContentDescription(strings.getString(R.string.action_liked)) and hero and isSelected())
@@ -320,6 +325,106 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithTag("persistent-mini-player").assertDoesNotExist()
         org.junit.Assert.assertEquals(queueId, PlaybackRuntimeState.state.value.queueSnapshotId)
         org.junit.Assert.assertEquals(trackId.value, PlaybackRuntimeState.state.value.localUserTrackRefId)
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun physicalVaultStreamRecoversAfterLockAndRetainsHomeActions() = runBlocking {
+        org.junit.Assume.assumeTrue(physicalPlaybackProbeEnabled())
+        val fixture = app.autplay.playback.PlaybackServiceLifecycleTest.Fixture(1)
+        val available = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstOpen = java.util.concurrent.atomic.AtomicBoolean(true)
+        val failures = java.util.concurrent.atomic.AtomicInteger()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val bytes = app.autplay.playback.fixtureBytes()
+        try {
+            fixture.vaultServer(object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                    if (request.getHeader("Authorization") != "Bearer " + "a".repeat(64)) {
+                        return okhttp3.mockwebserver.MockResponse().setResponseCode(401)
+                    }
+                    val audio = app.autplay.playback.audioResponse(request, bytes)
+                    if (request.method == "HEAD") return audio
+                    if (firstOpen.compareAndSet(true, false)) {
+                        // This GET starts real playback before its socket drops midway through the WAV.
+                        return audio.throttleBody(32_768, 400, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                    }
+                    if (!available.get()) {
+                        failures.incrementAndGet()
+                        return okhttp3.mockwebserver.MockResponse().setResponseCode(503)
+                    }
+                    reads.incrementAndGet()
+                    return audio
+                }
+            })
+            val settings = applicationNonSecretSettingsStore(context)
+            val loopback = settings.settings.first()
+            val binding = app.autplay.application.sync.ClientEventBinding(
+                requireNotNull(loopback.activeUserId), requireNotNull(loopback.deviceId),
+                requireNotNull(loopback.activeServerProfileId),
+            )
+            val title = "Physical Vault fixture"
+            val track = LocalId.random()
+            val testPackage = InstrumentationRegistry.getInstrumentation().context.packageName
+            val temporaryAudio = "content://$testPackage.readable/audio/tone"
+            LibraryVerticalSliceRepository(fixture.database).importUri(
+                binding = binding, trackRefId = track, libraryEntryId = LocalId.random(),
+                audioStateId = LocalId.random(), changeId = LocalId.random(), title = title, artist = "QA Vault Artist",
+                inspection = ContentUriInspector(context.contentResolver).inspect(temporaryAudio),
+                persistedPermission = false, now = System.currentTimeMillis(),
+            )
+            val dao = fixture.database.localAudioDao()
+            val source = dao.statesForPlayback(track.value, 1).single()
+            dao.upsertState(source.copy(
+                contentUri = "content://$testPackage.missing/audio/${fixture.audioIds.single()}",
+                serverAudioVariantId = fixture.audioIds.single(),
+            ))
+            settings.mutate { it.copy(
+                appLanguage = AppLanguage.English.storedValue, onboardingRevision = CURRENT_ONBOARDING_REVISION,
+                pendingPublicId = "activity_fixture",
+            ) }
+            scenario = ActivityScenario.launch(MainActivity::class.java)
+            openLibrary()
+            tapLibraryTitle(track.value, title)
+            waitForNavigation(defaultStrings.getString(R.string.nav_home)).performClick()
+            val queue = fixture.database.queueDao()
+            fixture.await("playing authorized Vault audio before its transport drops") {
+                PlaybackRuntimeState.state.value.isPlaying && PlaybackRuntimeState.state.value.localUserTrackRefId == track.value
+            }
+            fixture.await("Vault queue and failing audio request", timeoutMs = 25_000) { failures.get() > 0 && queue.activeSnapshotOnce() != null }
+            val original = requireNotNull(queue.activeSnapshotOnce())
+            val unlockedAt = physicalPlaybackLockCycle { available.set(true) }
+            composeRule.waitUntil(15_000) {
+                val current = PlaybackRuntimeState.state.value
+                reads.get() > 0 && current.isPlaying && current.localUserTrackRefId == track.value
+            }
+            val hero = hasAnyAncestor(hasTestTag("home-playback-hero"))
+            val pause = hasContentDescription(defaultStrings.getString(R.string.action_pause)) and hero and isEnabled()
+            val artist = hasTestTag("hero-open-artist") and hasClickAction()
+            composeRule.waitUntil(10_000) { composeRule.onAllNodes(pause).fetchSemanticsNodes().isNotEmpty() }
+            val like = hasContentDescription(defaultStrings.getString(R.string.action_like)) and hero and isEnabled()
+            composeRule.onNode(pause).assertIsDisplayed()
+            composeRule.onNode(like).assertIsDisplayed()
+            composeRule.onNode(artist).assertIsDisplayed()
+            recordPhysicalControlsReady("Vault", unlockedAt)
+            composeRule.onNode(pause).performClick()
+            composeRule.waitUntil(10_000) { !PlaybackRuntimeState.state.value.isPlaying }
+            composeRule.onNode(like).performClick()
+            fixture.await("like persisted for the original Vault track") {
+                fixture.database.libraryDao().preference(track.value)?.preference == "LIKED"
+            }
+            composeRule.onNode(artist).assertIsDisplayed().performClick()
+            composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("artist-header").fetchSemanticsNodes().isNotEmpty() }
+            val restored = requireNotNull(queue.activeSnapshotOnce())
+            org.junit.Assert.assertEquals(original.queueSnapshotId, restored.queueSnapshotId)
+            org.junit.Assert.assertEquals(original.currentEntryId, restored.currentEntryId)
+        } finally {
+            scenario?.close()
+            scenario = null
+            fixture.close()
+        }
+        Unit
     }
 
     @Test
