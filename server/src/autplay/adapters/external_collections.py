@@ -76,16 +76,16 @@ def read_metadata(
     if token:
         headers["Authorization"] = ("Bearer " if provider == "spotify" else "OAuth ") + token
     try:
-        request = requests.get if form is None else requests.post
-        options = {} if form is None else {"data": form}
-        with request(
-            ORIGINS[provider] + path,
-            headers=headers,
-            timeout=(4, 12),
-            allow_redirects=False,
-            stream=True,
-            **options,
-        ) as response:
+        url = ORIGINS[provider] + path
+        if form is None:
+            result = requests.get(
+                url, headers=headers, timeout=(4, 12), allow_redirects=False, stream=True
+            )
+        else:
+            result = requests.post(
+                url, data=form, headers=headers, timeout=(4, 12), allow_redirects=False, stream=True
+            )
+        with result as response:
             if (
                 provider == "soundcloud"
                 and path.startswith("/resolve?")
@@ -276,7 +276,13 @@ class CollectionReader:
         if favorites and str(playlist.get("kind")) == "3":
             owner_id = identifier((playlist.get("owner") or {}).get("uid") or playlist.get("uid"))
             if owner_id:
-                marks = read(f"/users/{owner_id}/likes/tracks")["library"]["tracks"]
+                try:
+                    marks = read(f"/users/{owner_id}/likes/tracks")["library"]["tracks"]
+                except CollectionError as error:
+                    if link.key == "me" or error.status not in {403, 404}:
+                        raise
+                    # A shared playlist can be readable with its owner's likes inventory private.
+                    return page
                 by_id = {identifier(m["id"]): m for m in marks}
                 known = {t.track_id for t in tracks}
                 page.tracks = [

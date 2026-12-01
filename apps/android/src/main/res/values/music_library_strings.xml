@@ -72,6 +72,11 @@
     <string name="download_catalog_found">Searching the catalog · Tracks found: %1$d</string>
     <string name="download_catalog_checked">Tracks checked: %1$d of %2$d</string>
     <string name="download_catalog_processed">Tracks processed: %1$d of %2$d</string>
+    <string name="download_catalog_wait_turn">Waiting for another discography to finish its turn</string>
+    <string name="download_catalog_wait_catalogue">Waiting for catalogue search to become available</string>
+    <string name="download_catalog_wait_queue">Waiting for space in the download queue</string>
+    <string name="download_catalog_wait_limit">Waiting for the catalogue request limit to reset</string>
+    <string name="download_catalog_wait_acquisition">Waiting for tracks to be saved to the Vault</string>
     <string name="download_catalog_waiting">Queued · waiting for server resources</string>
     <string name="catalog_download_unresolved">Could not identify this artist in the catalogue. Your saved tracks are available on this page.</string>
 </resources>

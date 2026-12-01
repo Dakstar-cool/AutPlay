@@ -91,8 +91,8 @@ internal fun DownloadsScreen(
                     Text(download.target.title ?: stringResource(R.string.catalog_download_artist),
                         style = MaterialTheme.typography.titleMedium)
                     val progress = download.progress
-                    if (download.running && (progress?.retryAfterSeconds ?: 0) > 0) {
-                        Text(stringResource(R.string.download_catalog_waiting))
+                    if (!download.target.paused && download.waitReason != null) {
+                        Text(stringResource(catalogWaitLabel(download.waitReason)))
                     }
                     val label = if (download.target.paused) stringResource(R.string.download_state_paused) else when (progress?.phase) {
                         "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
@@ -181,6 +181,16 @@ internal fun DownloadsScreen(
             }
         }
     }
+}
+
+@androidx.annotation.StringRes
+internal fun catalogWaitLabel(reason: String): Int = when (reason) {
+    "catalog_download_waiting_for_turn" -> R.string.download_catalog_wait_turn
+    "music_catalogue_busy", "music_discovery_busy" -> R.string.download_catalog_wait_catalogue
+    "music_queue_full" -> R.string.download_catalog_wait_queue
+    "music_search_rate_limit" -> R.string.download_catalog_wait_limit
+    "catalog_download_waiting_for_acquisition" -> R.string.download_catalog_wait_acquisition
+    else -> R.string.download_catalog_waiting
 }
 
 @Composable

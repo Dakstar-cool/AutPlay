@@ -103,7 +103,8 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             val retryable = error.retryable ?: (error.status == 429 || error.status >= 500)
             when {
                 !retryable -> Result.failure(workDataOf("error" to error.errorCode))
-                error.status == 429 -> continueOperation(operation, start, lastProgress, ((error.retryAfterMs ?: 60_000) + 999) / 1_000)
+                error.status == 429 -> continueOperation(operation, start, lastProgress,
+                    ((error.retryAfterMs ?: 60_000) + 999) / 1_000, error.errorCode)
                 advances > 0 -> continueOperation(operation, start, lastProgress, 30)
                 runAttemptCount < 8 -> Result.retry()
                 else -> Result.failure(workDataOf("error" to (error.errorCode ?: "UNAVAILABLE")))
@@ -119,13 +120,18 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
 
     private suspend fun continueOperation(
         operation: String, start: Boolean, progress: CatalogDownloadProgress?, delaySeconds: Long = 0,
+        waitReason: String? = progress?.waitReason,
     ): Result {
         val manager = WorkManager.getInstance(applicationContext)
         val name = workName(operation, start)
         // A stopped worker can replay after its successor was already committed.
         if (manager.getWorkInfosForUniqueWorkFlow(name).first().none { it.state == WorkInfo.State.BLOCKED }) {
-            manager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE,
-                request(inputData).setInitialDelay(Duration.ofSeconds(delaySeconds)).build()).await()
+            val next = request(inputData).setInitialDelay(Duration.ofSeconds(delaySeconds))
+            if (delaySeconds > 0) {
+                val reason = waitReason?.takeIf { it.length in 1..128 } ?: CatalogDownloadProgress.GENERIC_WAIT
+                next.addTag(CatalogDownloadProgress.WAIT_TAG + reason)
+            }
+            manager.enqueueUniqueWork(name, ExistingWorkPolicy.APPEND_OR_REPLACE, next.build()).await()
         }
         return Result.success(progress?.asData() ?: Data.EMPTY)
     }

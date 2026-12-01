@@ -72,6 +72,11 @@
     <string name="download_catalog_found">Поиск в каталоге · найдено треков: %1$d</string>
     <string name="download_catalog_checked">Проверено треков: %1$d из %2$d</string>
     <string name="download_catalog_processed">Обработано треков: %1$d из %2$d</string>
+    <string name="download_catalog_wait_turn">Ожидание очереди на обработку дискографии</string>
+    <string name="download_catalog_wait_catalogue">Ожидание освобождения поиска по каталогу</string>
+    <string name="download_catalog_wait_queue">Ожидание места в очереди загрузок</string>
+    <string name="download_catalog_wait_limit">Ожидание снятия ограничения частоты запросов к каталогу</string>
+    <string name="download_catalog_wait_acquisition">Ожидание загрузки треков в Vault</string>
     <string name="download_catalog_waiting">В очереди · ожидание ресурсов сервера</string>
     <string name="catalog_download_unresolved">Не удалось определить исполнителя в каталоге. Его сохранённые треки доступны на этой странице.</string>
 </resources>

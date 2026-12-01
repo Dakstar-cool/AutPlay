@@ -9,6 +9,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import app.autplay.R
+import app.autplay.work.CatalogDownloadProgress
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
@@ -36,6 +39,25 @@ import org.junit.Test
 
 class CatalogDownloadProgressTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun serverWaitReasonsSurviveWorkerProgressAndDelayedContinuation() {
+        val acquisition = "catalog_download_waiting_for_acquisition"
+        val state = Json.parseToJsonElement(
+            """{"phase":"downloading","counts":{"queued":2},"wait_reason":"$acquisition"}"""
+        ).jsonObject
+        val progress = requireNotNull(CatalogDownloadProgress.from(state))
+        val current = WorkInfo(id = UUID.randomUUID(), state = WorkInfo.State.RUNNING, tags = emptySet())
+        val queued = WorkInfo(id = UUID.randomUUID(), state = WorkInfo.State.ENQUEUED,
+            tags = setOf(CatalogDownloadProgress.WAIT_TAG + "music_search_rate_limit"))
+        val restored = CatalogDownloadProgress.from(progress.asData())
+        assertEquals(progress, restored)
+        assertEquals(acquisition, CatalogDownloadProgress.currentWait(current, restored))
+        assertEquals("music_search_rate_limit", CatalogDownloadProgress.currentWait(queued, null))
+        assertEquals(null, CatalogDownloadProgress.currentWait(queued, progress.copy(waitReason = null)))
+        assertEquals(CatalogDownloadProgress.GENERIC_WAIT,
+            CatalogDownloadProgress.currentWait(current, progress.copy(waitReason = null, retryAfterSeconds = 2)))
+        assertEquals(R.string.download_catalog_waiting, catalogWaitLabel("future_reason"))
+    }
 
     @Test fun oneTapDiscographyShowsProgressAndFilledIconAtItsOriginalPosition() = verifyDiscography(partial = false)
     @Test fun localArtistStartsTheResolvedDiscographyWithOneTap() = verifyDiscography(partial = false, resolveName = true)

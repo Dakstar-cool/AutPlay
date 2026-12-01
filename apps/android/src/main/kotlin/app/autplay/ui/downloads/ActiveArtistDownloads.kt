@@ -27,6 +27,7 @@ internal data class ActiveArtistDownload(
     val target: ArtistDownloadTarget,
     val running: Boolean,
     val progress: CatalogDownloadProgress?,
+    val waitReason: String? = null,
 )
 
 internal enum class ArtistDownloadCommand(val wire: String) {
@@ -83,10 +84,11 @@ internal fun rememberActiveArtistDownloads(
                     work.getWorkInfosForUniqueWorkFlow(CatalogDownloadWorker.workName(target.operationId, start = true)).map { workers ->
                         val active = workers.firstOrNull { it.state == WorkInfo.State.RUNNING }
                             ?: workers.firstOrNull { !it.state.isFinished }
+                        val progress = active?.progress?.let(CatalogDownloadProgress::from)
                         if (active == null && !target.paused) null else ActiveArtistDownload(
                             target, active?.state == WorkInfo.State.RUNNING,
-                            active?.progress?.let(CatalogDownloadProgress::from)
-                                ?: workers.firstNotNullOfOrNull { CatalogDownloadProgress.from(it.outputData) },
+                            progress ?: workers.firstNotNullOfOrNull { CatalogDownloadProgress.from(it.outputData) },
+                            CatalogDownloadProgress.currentWait(active, progress),
                         )
                     }
                 }) { downloads -> downloads.filterNotNull() }

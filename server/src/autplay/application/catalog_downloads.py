@@ -166,6 +166,7 @@ class CatalogDownloads:
                 if state["phase"] in {"paused", "cancelled"}:
                     state.pop("queued_at", None)
                     state.pop("retry_at", None)
+                    state.pop("wait_reason", None)
             elif action == "start":
                 if phase == "preview":
                     _acquire_sync_owner_publish_lock(session, actor.user_id)
@@ -205,7 +206,9 @@ class CatalogDownloads:
             return state
         bulk = state["scope"]["kind"] != "recording"
         if bulk and not self._take_turn(session, row, state, now):
-            return self._wait(row.document, _QUEUE_POLL_SECONDS, now)
+            return self._wait(
+                row.document, _QUEUE_POLL_SECONDS, now, "catalog_download_waiting_for_turn"
+            )
         phase = state["phase"]
         try:
             if phase == "discovery":
@@ -219,10 +222,11 @@ class CatalogDownloads:
             if not bulk or not error.retryable or fallback is None:
                 raise
             return self._wait(
-                row.document, error.retry_after_seconds or fallback, datetime.now(UTC)
+                row.document, error.retry_after_seconds or fallback, datetime.now(UTC), error.code
             )
         state.pop("retry_at", None)
         state.pop("queued_at", None)
+        state.pop("wait_reason", None)
         return state
 
     def _take_turn(
@@ -263,11 +267,12 @@ class CatalogDownloads:
         )
 
     @staticmethod
-    def _wait(state: dict[str, Any], seconds: int, now: datetime) -> dict[str, Any]:
+    def _wait(state: dict[str, Any], seconds: int, now: datetime, reason: str) -> dict[str, Any]:
         return {
             **state,
             "queued_at": state.get("queued_at") or now.isoformat(),
             "retry_at": (now + timedelta(seconds=seconds)).isoformat(),
+            "wait_reason": reason,
         }
 
     def device_files(self, actor: Principal, operation: UUID, offset: int) -> dict[str, Any]:
@@ -713,9 +718,18 @@ class CatalogDownloads:
             if retry_at
             else 0
         )
+        wait_reason = state.get("wait_reason") if retry_after > 0 else None
+        if (
+            wait_reason is None
+            and state["phase"] == "downloading"
+            and counts["queued"]
+            and not (counts["pending"] or counts["available"])
+        ):
+            wait_reason = "catalog_download_waiting_for_acquisition"
         return {
             "operation_id": str(row.operation_id),
             **({"retry_after_seconds": retry_after} if retry_after > 0 else {}),
+            **({"wait_reason": wait_reason} if wait_reason else {}),
             "phase": state["phase"],
             "counts": counts,
             "total": len(items),

@@ -18,6 +18,9 @@ import app.autplay.application.download.DownloadIntentPresentation
 import app.autplay.download.ArtistDownloadTarget
 import app.autplay.ui.AutPlayTheme
 import app.autplay.work.CatalogDownloadProgress
+import app.autplay.R
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.compose.ui.test.onNodeWithText
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -101,7 +104,8 @@ class DownloadsScreenTest {
 
     @Test fun artistDownloadPauseResumeAndCancelUseTheSameOperation() {
         val target = ArtistDownloadTarget("discography-operation", "artist-id", "Test Artist", true, paused = false)
-        val running = ActiveArtistDownload(target, true, CatalogDownloadProgress("downloading", 12, 3, 5, 1))
+        val running = ActiveArtistDownload(target, false, CatalogDownloadProgress("downloading", 12, 3, 5, 1),
+            waitReason = "music_search_rate_limit")
         val active = mutableStateOf<ActiveArtistDownload?>(running)
         val actions = mutableListOf<Pair<String, ArtistDownloadCommand>>()
         compose.setContent {
@@ -120,7 +124,10 @@ class DownloadsScreenTest {
             }
         }
 
+        val waitingLabel = InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.download_catalog_wait_limit)
+        compose.onNodeWithText(waitingLabel).assertExists()
         compose.onNodeWithTag("discography-pause-${target.operationId}").performClick()
+        compose.onNodeWithText(waitingLabel).assertDoesNotExist()
         compose.onNodeWithTag("discography-resume-${target.operationId}").performClick()
         compose.onNodeWithTag("discography-cancel-${target.operationId}").performClick()
         compose.onNodeWithTag("discography-cancel-${target.operationId}").assertDoesNotExist()

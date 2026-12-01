@@ -27,6 +27,7 @@ import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.download.CollectionDownloadStore
 import app.autplay.download.MediaDownloadComponents
 import app.autplay.ui.downloads.DownloadProgressRing
+import app.autplay.ui.downloads.catalogWaitLabel
 import app.autplay.work.CatalogDownloadProgress
 import app.autplay.work.CatalogDownloadWorker
 import java.util.UUID
@@ -122,6 +123,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         val busy = workerBusy || activeIds.isNotEmpty()
         val complete = !busy && total > 0 && ready == total
         val progress = work?.progress?.let(CatalogDownloadProgress::from)
+        val waitReason = CatalogDownloadProgress.currentWait(work, progress)
         val fraction = when {
             workerBusy && requested == null && result == null -> if (kind == "artist") progress?.savedFraction else null
             total > 0 && transferShare != null -> (ready + transferShare) / total
@@ -136,7 +138,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             partial && requested != null && ready == 0 && result.refs.isEmpty() && result.unavailable > 0 ->
                 stringResource(R.string.download_no_vault_audio)
             partial -> stringResource(R.string.download_partial, ready, total)
-            busy && (progress?.retryAfterSeconds ?: 0) > 0 -> stringResource(R.string.download_catalog_waiting)
+            busy && waitReason != null -> stringResource(catalogWaitLabel(waitReason))
             busy && result == null && requested == null -> when (progress?.phase) {
                 "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
                 "inspect", "preview" -> stringResource(R.string.download_catalog_checked, progress.processed, progress.total)

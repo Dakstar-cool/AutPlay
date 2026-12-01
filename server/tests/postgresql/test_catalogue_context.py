@@ -378,13 +378,20 @@ def test_discography_pause_resume_and_cancel_preserve_checkpoint(
     with admission.sessions.begin() as session:
         row = session.get_one(CatalogDownloadRow, operation)
         wait = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
-        row.document = {**row.document, "offset": 50, "queued_at": wait, "retry_at": wait}
+        row.document = {
+            **row.document,
+            "offset": 50,
+            "queued_at": wait,
+            "retry_at": wait,
+            "wait_reason": "music_catalogue_busy",
+        }
 
     with pytest.raises(MusicError, match="catalog_download_missing"):
         downloads.command(other, operation, "pause")
     for action in ("pause", "pause", "advance", "start", "status"):
         paused = downloads.command(actor, operation, action)
         assert paused["phase"] == "paused" and "retry_after_seconds" not in paused
+        assert "wait_reason" not in paused
     discovery.artist_tracks.assert_not_called()
 
     active = [uuid4() for _ in range(20)]
@@ -446,6 +453,8 @@ def test_discography_leaves_capacity_for_an_interactive_track_selection(
         downloads.command(actor, operation, "advance")
     waiting = downloads.command(actor, operation, "advance")
     assert waiting["retry_after_seconds"] > 0
+    assert waiting["wait_reason"] == "music_catalogue_busy"
+    assert downloads.command(actor, operation, "status")["wait_reason"] == waiting["wait_reason"]
     assert waiting["counts"]["pending"] == 1
     assert downloads.command(actor, operation, "advance")["counts"]["pending"] == 1
     selected = contexts.create(actor, CatalogueContextEntity.RECORDING, recording)
@@ -463,15 +472,49 @@ def test_discographies_take_turns_when_the_server_has_one_slot(
 
     actor = admission.actor()
     artist_ids, operations = [uuid4(), uuid4()], [uuid4(), uuid4()]
+    recording, single_operation = uuid4(), uuid4()
+
+    def card(identity: UUID) -> dict[str, Any]:
+        return {
+            "recording_id": str(identity),
+            "title": "Song",
+            "artist": "Artist",
+            "duration_ms": 150000,
+        }
+
+    cards = {artist: [card(uuid4()) for _ in range(51)] for artist in artist_ids}
+
+    def artist_tracks(actor: Principal, artist: UUID, *, limit: int, offset: int) -> dict[str, Any]:
+        items = cards[artist]
+        end = offset + limit
+        return {"items": items[offset:end], "next_offset": end if end < len(items) else None}
+
     discovery = Mock()
-    discovery.artist_tracks.return_value = {"items": [], "next_offset": None}
-    downloads = CatalogDownloads(admission.sessions, discovery, Mock(), Mock(), bulk_slots=1)
+    discovery.artist_tracks.side_effect = artist_tracks
+    discovery.artist_releases.return_value = {"items": [], "next_offset": None}
+    discovery.page_cache.available_recordings.side_effect = lambda owner, keys: set(keys)
+    contexts = Mock()
+    contexts.create.return_value = {"lookup_metadata": card(recording)}
+    downloads = CatalogDownloads(admission.sessions, discovery, contexts, Mock(), bulk_slots=1)
     for operation, artist in zip(operations, artist_ids, strict=True):
         downloads.preview(actor, operation, "artist", artist, False)
+    downloads.preview(actor, single_operation, "recording", recording, False)
     with admission.sessions.begin() as occupied:
         occupied.execute(select(func.pg_advisory_xact_lock(_BULK_LOCK_NAMESPACE, 0)))
         for operation in operations:
-            assert downloads.command(actor, operation, "advance")["retry_after_seconds"] > 0
+            view = downloads.command(actor, operation, "advance")
+            assert view["retry_after_seconds"] > 0
+            assert view["wait_reason"] == "catalog_download_waiting_for_turn"
+        for action, phase in (
+            ("advance", "inspect"),
+            ("advance", "inspect"),
+            ("advance", "preview"),
+            ("start", "downloading"),
+            ("advance", "complete"),
+        ):
+            single = downloads.command(actor, single_operation, action)
+            assert single["phase"] == phase and "wait_reason" not in single
+        assert single["counts"]["vault"] == 1
     discovery.artist_tracks.assert_not_called()
 
     def make_due(*identities: UUID) -> None:
@@ -488,24 +531,43 @@ def test_discographies_take_turns_when_the_server_has_one_slot(
     second_yielded, allow_wait_to_commit = Event(), Event()
     wait = downloads._wait
 
-    def pause_second_wait(state: dict[str, Any], seconds: int, now: datetime) -> dict[str, Any]:
+    def pause_second_wait(
+        state: dict[str, Any], seconds: int, now: datetime, reason: str
+    ) -> dict[str, Any]:
         if state["scope"]["id"] == str(artist_ids[1]):
             second_yielded.set()
             assert allow_wait_to_commit.wait(timeout=5)
-        return wait(state, seconds, now)
+        return wait(state, seconds, now, reason)
 
     monkeypatch.setattr(downloads, "_wait", pause_second_wait)
     with ThreadPoolExecutor(max_workers=1) as executor:
         later = executor.submit(downloads.command, actor, second, "advance")
         try:
             assert second_yielded.wait(timeout=5)
-            assert "retry_after_seconds" not in downloads.command(actor, first, "advance")
+            advanced = downloads.command(actor, first, "advance")
+            assert "retry_after_seconds" not in advanced and "wait_reason" not in advanced
         finally:
             allow_wait_to_commit.set()
         assert later.result(timeout=5)["retry_after_seconds"] > 0
     make_due(second)
     assert "retry_after_seconds" not in downloads.command(actor, second, "advance")
     assert [call.args[1] for call in discovery.artist_tracks.call_args_list] == artist_ids
+    restarted = CatalogDownloads(admission.sessions, discovery, contexts, Mock(), bulk_slots=1)
+    for action, phase in (
+        ("advance", "discovery"),
+        ("advance", "inspect"),
+        ("advance", "inspect"),
+        ("advance", "inspect"),
+        ("advance", "preview"),
+        ("start", "downloading"),
+        ("advance", "complete"),
+    ):
+        for operation in operations:
+            current = restarted.command(actor, operation, action)
+            assert current["phase"] == phase and "wait_reason" not in current
+            assert current["total"] == 51
+            if phase == "complete":
+                assert current["counts"]["vault"] == 51
 
 
 def test_discography_reuses_only_a_matching_recent_search_for_its_owner(
@@ -684,7 +746,10 @@ def test_artist_download_pages_all_recordings_and_editions_before_idempotent_sta
     with admission.sessions() as session:
         selected = session.scalars(select(InternetAcquisitionRow)).one()
         assert selected.selected_snapshot["title"] == "Track 0"
-    assert service().command(actor, operation, "advance")["counts"]["queued"] == 2
+    queued = service().command(actor, operation, "advance")
+    assert queued["counts"]["queued"] == 2
+    assert queued["wait_reason"] == "catalog_download_waiting_for_acquisition"
+    assert service().command(actor, operation, "status")["wait_reason"] == queued["wait_reason"]
     repeated = uuid4()
     service().preview(actor, repeated, "release", edition, False)
     for _ in range(28):

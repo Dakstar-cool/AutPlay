@@ -3,19 +3,20 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, func, select, text
-from sqlalchemy.orm import sessionmaker
-
 from autplay.adapters.external_collections import CollectionReader
 from autplay.adapters.postgresql.models import (
     CollectionImportRow,
     LibraryEntryRow,
     PlaylistEntryRow,
+    PlaylistRow,
+    SyncEventRow,
     UserTrackPreferenceRow,
     UserTrackRefRow,
 )
 from autplay.application.external_collections import ExternalCollections
 from autplay.domain.external_collections import CollectionError, CollectionLink
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.orm import sessionmaker
 
 from .test_sync_runtime import _principal
 
@@ -190,6 +191,168 @@ def test_yandex_shared_favorites_reconcile_full_count_and_confirm(database_url: 
     engine.dispose()
 
 
+def test_yandex_forms_save_before_the_review_report_is_available(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import cast
+
+    from autplay.application.auth import AuthService
+    from autplay.application.imports import ImportService
+    from autplay.domain.auth import InvalidAccessTokenError, Principal
+    from autplay.domain.external_collections import CollectionPage
+    from autplay.entrypoints.api import create_app
+    from autplay.runtime.http import ApiError
+    from autplay.runtime.settings import ApiSettings
+    from pydantic import SecretStr
+    from starlette.testclient import TestClient
+
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        owner, other = _principal(session, "Import owner"), _principal(session, "Other")
+
+    class Auth:
+        def authenticate_access(self, token: str) -> Principal:
+            if token == "owner":
+                return owner
+            if token == "other":
+                return other
+            raise InvalidAccessTokenError()
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        assert provider == "yandex" and token is None
+        if path == "/users/7/likes/tracks":
+            raise CollectionError("source_access_required", 403)
+        assert path in {"/users/test/playlists/3", "/users/test/playlists/8"}
+        favorites = path.endswith("/3")
+        return {
+            "result": {
+                "title": "Favorites" if favorites else "Tren",
+                "kind": 3 if favorites else 8,
+                "owner": {"uid": 7},
+                "trackCount": 3,
+                "tracks": [
+                    {"track": {"id": key, "title": key, "artists": [{"name": "Artist"}]}}
+                    for key in (["first", "second"] if favorites else ["third", "first", "third"])
+                ],
+            }
+        }
+
+    reader, read_page = CollectionReader(fetch), CollectionReader.page
+
+    def from_fixture(
+        self: CollectionReader,
+        link: CollectionLink,
+        favorites: bool,
+        cursor: str | None,
+        token: str | None = None,
+    ) -> CollectionPage:
+        return read_page(reader, link, favorites, cursor, token)
+
+    def report_unavailable(*args: object, **kwargs: object) -> None:
+        raise ApiError("runtime_unavailable", "Fixture report outage.", 503, retryable=True)
+
+    monkeypatch.setattr(CollectionReader, "page", from_fixture)
+    settings = ApiSettings(
+        database_url=SecretStr(database_url),
+        auth_signing_secret=SecretStr("runtime-test-signing-secret-at-least-32-bytes"),
+        public_access_source_hmac_secret=SecretStr("fixture-source-secret-at-least-32-bytes"),
+    )
+    base = "/api/v1/collection-imports"
+    headers = {"Authorization": "Bearer owner"}
+    with TestClient(create_app(settings, auth_service=cast(AuthService, Auth()))) as client:
+        for favorites, kind, expected in (
+            (True, 3, ["first", "second"]),
+            (False, 8, ["third", "first", "third"]),
+        ):
+            operation = uuid4()
+            operation_url = f"{base}/{operation}"
+            body = {
+                "operation_id": str(operation),
+                "url": f"https://music.yandex.ru/users/test/playlists/{kind}",
+                "favorites": favorites,
+            }
+            preview_response = client.post(base, json=body, headers=headers)
+            assert preview_response.status_code == 200
+            preview = preview_response.json()
+            assert preview["state"] == "PREVIEW"
+            assert preview["read"] == len(expected) and preview["expected"] == 3
+            assert preview["complete"] is not favorites and preview["likes_count"] is None
+            assert [entry["track_id"] for entry in preview["entries"]] == expected
+
+            command = {"revision": preview["revision"]}
+            with monkeypatch.context() as outage:
+                outage.setattr(ImportService, "report", report_unavailable)
+                result = client.post(operation_url + "/confirm", json=command, headers=headers)
+                assert result.status_code == 200
+                saved = result.json()
+                assert saved["state"] == "SAVED"
+                report_url = f"/api/v1/imports/{saved['import_job_id']}"
+                assert client.get(report_url, headers=headers).status_code == 503
+            assert client.get(operation_url, headers=headers).json() == saved
+            assert client.post(base, json=body, headers=headers).json() == saved
+            assert (
+                client.post(operation_url + "/confirm", json=command, headers=headers).json()
+                == saved
+            )
+            report = client.get(report_url, params={"limit": 1}, headers=headers)
+            assert report.status_code == 200
+            review = report.json()
+            assert review["progress_total"] == len(expected)
+            assert review["entries"][0]["source_row_key"] == "00000000"
+            next_page = client.get(
+                report_url, params={"after": review["next_after"]}, headers=headers
+            )
+            assert [entry["source_row_key"] for entry in next_page.json()["entries"]] == [
+                f"{index:08d}" for index in range(1, len(expected))
+            ]
+            assert (
+                client.get(report_url, headers={"Authorization": "Bearer other"}).status_code == 404
+            )
+
+    with sessions() as session:
+        assert session.scalars(select(PlaylistRow.name)).all() == ["Tren"]
+        assert session.scalars(
+            select(UserTrackRefRow.raw_title)
+            .join(
+                PlaylistEntryRow,
+                PlaylistEntryRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
+            )
+            .order_by(PlaylistEntryRow.position_key)
+        ).all() == ["third", "first", "third"]
+        assert session.scalars(select(UserTrackPreferenceRow.preference)).all() == [
+            "LIKED",
+            "LIKED",
+        ]
+        assert session.scalar(text("SELECT count(*) FROM library.listening_event")) == 0
+        for aggregate, count in (
+            ("PLAYLIST", 1),
+            ("PLAYLIST_ENTRY", 3),
+            ("USER_TRACK_PREFERENCE", 2),
+        ):
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(SyncEventRow)
+                    .where(
+                        SyncEventRow.user_id == owner.user_id,
+                        SyncEventRow.aggregate_type == aggregate,
+                    )
+                )
+                == count
+            )
+        assert (
+            session.scalar(
+                text(
+                    "SELECT count(*) FROM jobs.job "
+                    "WHERE job_type='music.collection.track' AND priority=2"
+                )
+            )
+            == 3
+        )
+    engine.dispose()
+
+
 def test_yandex_likes_restore_missing_metadata_without_recreating_track(database_url: str) -> None:
     from datetime import timedelta
     from unittest.mock import Mock
@@ -232,7 +395,8 @@ def test_yandex_likes_restore_missing_metadata_without_recreating_track(database
             "Recovered",
             "Artist",
         )
-        assert session.get(UserTrackPreferenceRow, identity).preference == "LIKED"
+        preference = session.get(UserTrackPreferenceRow, identity)
+        assert preference is not None and preference.preference == "LIKED"
         assert (
             session.scalar(
                 text("""SELECT count(*) FROM sync.sync_event WHERE aggregate_id=:ref
@@ -476,15 +640,14 @@ def test_http_authorization_callback_and_revocation(
 ) -> None:
     from urllib.parse import parse_qs, urlsplit
 
-    from cryptography.fernet import Fernet
-    from pydantic import SecretStr
-    from starlette.testclient import TestClient
-
     from autplay.adapters import collection_access
     from autplay.domain.auth import InvalidAccessTokenError, Principal
     from autplay.domain.external_collections import CollectionPage, SourceTrack
     from autplay.entrypoints.api import create_app
     from autplay.runtime.settings import ApiSettings
+    from cryptography.fernet import Fernet
+    from pydantic import SecretStr
+    from starlette.testclient import TestClient
 
     sessions = sessionmaker(create_engine(database_url))
     with sessions.begin() as session:
