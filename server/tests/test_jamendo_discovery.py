@@ -88,6 +88,43 @@ def test_parser_keeps_discovery_but_separates_playable_permission() -> None:
     assert playable[0].acquisition_allowed is True
 
 
+@pytest.mark.parametrize("allowed", [True, False])
+def test_empty_primary_lookup_uses_exact_artist_track_and_fresh_permission(
+    monkeypatch: pytest.MonkeyPatch, allowed: bool
+) -> None:
+    expected = _candidate(allowed=allowed)
+    document = json.loads(_response(allowed=allowed, download_url=expected.download_url or ""))
+    track = document["results"][0]
+    artist = {"id": track.pop("artist_id"), "name": track.pop("artist_name"), "tracks": [track]}
+    del track["shareurl"]
+    calls = []
+
+    def request(url: str, parameters: dict[str, str]) -> bytes:
+        calls.append(url)
+        if url == jamendo.JAMENDO_TRACKS_URL:
+            assert parameters["id"] == "10"
+            rows = []
+        else:
+            assert parameters["track_id"] == "10"
+            rows = [artist]
+        return json.dumps({"headers": document["headers"], "results": rows}).encode()
+
+    provider = jamendo.JamendoProvider("test_client")
+    monkeypatch.setattr(provider, "_request_json", request)
+    assert provider.lookup("10") == expected
+    assert calls == [jamendo.JAMENDO_TRACKS_URL, f"{jamendo.JAMENDO_ARTISTS_URL}tracks/"]
+
+
+@pytest.mark.parametrize("track_ids", [[], ["11"], ["10", "10"]])
+def test_artist_lookup_rejects_missing_wrong_and_ambiguous_tracks(track_ids: list[str]) -> None:
+    data = {
+        "headers": {"status": "success", "code": 0},
+        "results": [{"id": "20", "name": "Open Artist", "tracks": [{"id": t} for t in track_ids]}],
+    }
+    with pytest.raises(DiscoveryError):
+        jamendo._artist_track_candidate(json.dumps(data).encode(), "10")
+
+
 def test_parser_rejects_non_allowlisted_download_origin() -> None:
     with pytest.raises(DiscoveryError, match="discovery_provider_response_invalid"):
         jamendo._parse_candidates(

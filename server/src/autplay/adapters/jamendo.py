@@ -132,7 +132,21 @@ class JamendoProvider:
             },
         )
         candidates = _parse_candidates(payload, limit=1)
-        if len(candidates) != 1 or candidates[0].provider_track_id != provider_track_id:
+        if not candidates:
+            # Jamendo also indexes tracks under their artist. A fresh exact lookup
+            # there can still succeed when the primary track index is empty.
+            payload = self._request_json(
+                f"{JAMENDO_ARTISTS_URL}tracks/",
+                {
+                    "format": "json",
+                    "track_id": provider_track_id,
+                    "track_type": "single albumtrack",
+                    "audiodlformat": "mp32",
+                    "limit": "1",
+                },
+            )
+            return _artist_track_candidate(payload, provider_track_id)
+        if candidates[0].provider_track_id != provider_track_id:
             raise DiscoveryError("discovery_target_not_found")
         return candidates[0]
 
@@ -354,7 +368,7 @@ def _declared_length(headers: Message, maximum: int) -> int | None:
     return length
 
 
-def _parse_candidates(payload: bytes, *, limit: int) -> tuple[DiscoveryCandidate, ...]:
+def _result_rows(payload: bytes, *, limit: int) -> list[dict[str, object]]:
     try:
         document = json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -369,13 +383,44 @@ def _parse_candidates(payload: bytes, *, limit: int) -> tuple[DiscoveryCandidate
         or headers.get("code") != 0
     ):
         raise DiscoveryError("discovery_adapter_unavailable")
-    if not isinstance(results, list) or len(results) > limit:
+    if (
+        not isinstance(results, list)
+        or len(results) > limit
+        or any(not isinstance(row, dict) for row in results)
+    ):
         raise DiscoveryError("discovery_provider_response_invalid")
+    return results
+
+
+def _artist_track_candidate(payload: bytes, track_id: str) -> DiscoveryCandidate:
+    artists = _result_rows(payload, limit=1)
+    if not artists:
+        raise DiscoveryError("discovery_target_not_found")
+    artist = artists[0]
+    tracks = artist.get("tracks")
+    if not isinstance(tracks, list) or len(tracks) > 1:
+        raise DiscoveryError("discovery_provider_response_invalid")
+    if not tracks:
+        raise DiscoveryError("discovery_target_not_found")
+    track = tracks[0]
+    if not isinstance(track, dict):
+        raise DiscoveryError("discovery_provider_response_invalid")
+    if track.get("id") != track_id:
+        raise DiscoveryError("discovery_target_not_found")
+    return _parse_candidate(
+        {
+            **track,
+            "artist_id": artist.get("id"),
+            "artist_name": artist.get("name"),
+            "shareurl": f"https://www.jamendo.com/track/{track_id}",
+        }
+    )
+
+
+def _parse_candidates(payload: bytes, *, limit: int) -> tuple[DiscoveryCandidate, ...]:
     candidates: list[DiscoveryCandidate] = []
     seen: set[str] = set()
-    for raw in results:
-        if not isinstance(raw, dict):
-            raise DiscoveryError("discovery_provider_response_invalid")
+    for raw in _result_rows(payload, limit=limit):
         candidate = _parse_candidate(raw)
         if candidate.provider_track_id not in seen:
             seen.add(candidate.provider_track_id)
