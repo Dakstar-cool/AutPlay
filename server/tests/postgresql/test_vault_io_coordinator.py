@@ -14,6 +14,8 @@ from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.adapters.filesystem.vault_process_upload import ProcessVaultChunkWriter
 from autplay.adapters.postgresql.models import UploadSessionRow
 from autplay.adapters.postgresql.models.resource_admission import ResourceIoPermitRow
+from autplay.adapters.postgresql.models.vault import AudioVariantRow
+from autplay.adapters.postgresql.resource_limits import RESOURCE_ADMISSION_LOCK
 from autplay.application.resource_admission import ResourceAdmissionService
 from autplay.domain.auth import Principal
 from autplay.domain.resource_admission import (
@@ -22,14 +24,22 @@ from autplay.domain.resource_admission import (
     ResourceKind,
     ResourceRequest,
 )
-from autplay.domain.resource_execution import ExecutionStatus, ExecutionTicket, ProcessIdentity
+from autplay.domain.resource_execution import (
+    ExecutionState,
+    ExecutionStatus,
+    ExecutionTicket,
+    ProcessIdentity,
+)
 from autplay.domain.vault import OpaqueStorageKey, VaultLimits
+from autplay.entrypoints.resource_composition import ResourceIoRuntime
 from autplay.runtime.resource_io_deadline import IoStopped
+from autplay.runtime.settings import StreamSettings
 from autplay.runtime.vault_io import VaultIoCoordinator
-from sqlalchemy import func, select
+from pydantic import SecretStr
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
-from .test_resource_admission_runtime import AdmissionHarness, admission, fence, present
+from .test_resource_admission_runtime import AdmissionHarness, admission, fence, play, present
 from .test_resource_upload_process import Upload, append
 
 __all__ = ["admission"]
@@ -59,6 +69,73 @@ def assert_closed(harness: AdmissionHarness, coordinator: VaultIoCoordinator) ->
     assert not coordinator.supervisor.snapshot()
     with harness.sessions() as session:
         assert session.scalar(select(func.count()).select_from(ResourceIoPermitRow)) == 0
+
+
+@pytest.mark.parametrize(
+    ("phase", "held_attempts"),
+    [("open_io", 1), ("prepare_execution", 1), ("start_execution", 1), ("open_io", 2)],
+)
+def test_playback_start_retries_a_rolled_back_lock_timeout_once(
+    admission: AdmissionHarness, monkeypatch: pytest.MonkeyPatch, phase: str, held_attempts: int
+) -> None:
+    admission.budget()
+    actor = admission.actor()
+    variant_id = admission.variant(actor)
+    with admission.sessions() as session:
+        recording_id = present(session.get(AudioVariantRow, variant_id)).recording_id
+    active = fence(admission.service.acquire(actor, play()))
+    admission.service.attach(actor, active, 0, recording_id, None)
+
+    runtime = ResourceIoRuntime(
+        StreamSettings(
+            database_url=SecretStr(admission.engine.url.render_as_string(hide_password=False)),
+            auth_signing_secret=SecretStr("synthetic-playback-signing-secret-at-least-32"),
+        )
+    )
+    original: Callable[..., object] = getattr(runtime.service, phase)
+    calls = 0
+
+    def contended(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls > held_attempts:
+            return original(*args, **kwargs)
+        with admission.engine.begin() as locker:
+            locker.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"), {"key": RESOURCE_ADMISSION_LOCK}
+            )
+            try:
+                original(*args, **kwargs)
+            except DBAPIError as error:
+                assert getattr(error.orig, "sqlstate", None) == "55P03"
+                raise
+            pytest.fail("the held admission lock did not time out")
+
+    monkeypatch.setattr(runtime.service, phase, contended)
+
+    async def scenario() -> None:
+        runtime.start()
+        try:
+            opening = runtime.coordinator.open(
+                actor, active, resource_type="PLAY_INSTANCE", target_id=variant_id
+            )
+            if held_attempts == 2:
+                with pytest.raises(DBAPIError):
+                    await opening
+            else:
+                io = await opening
+                assert io.registered.state == ExecutionState.RUNNING
+                with admission.sessions() as session:
+                    assert (
+                        session.scalar(select(func.count()).select_from(ResourceIoPermitRow)) == 1
+                    )
+                io.finish()
+        finally:
+            assert not await runtime.shutdown()
+
+    asyncio.run(scenario())
+    assert calls == 2
+    assert_closed(admission, runtime.coordinator)
 
 
 def test_coordinator_owns_real_upload_transaction_and_confirmed_cleanup(

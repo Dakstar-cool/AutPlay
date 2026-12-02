@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -11,6 +12,8 @@ from queue import Empty, Queue
 from time import monotonic
 from typing import cast
 from uuid import UUID, uuid4
+
+from sqlalchemy.exc import DBAPIError
 
 from autplay.adapters.child_process import provider_child_launch
 from autplay.adapters.filesystem.vault_process import (
@@ -36,6 +39,8 @@ from autplay.domain.resource_execution import (
     ProcessIdentity,
 )
 from autplay.runtime.resource_io_deadline import IoStopped, ResourceIoDeadline
+
+_LOG = logging.getLogger(__name__)
 
 
 def _launch(target: Callable[[], None], name: str) -> None:
@@ -102,6 +107,7 @@ class VaultIoSession:
         self.deadline = ResourceIoDeadline(monotonic())
         self._coordinator, self._actor = coordinator, actor
         self._fence, self._resource_type, self._target_id = fence, resource_type, target_id
+        self._playback_start_retry = resource_type == "PLAY_INSTANCE"
         self._tree_factory, self._launch = tree_factory, launch
         self._permit: IoPermit | None = None
         self._child: RetainedVaultProcess | None = None
@@ -197,11 +203,32 @@ class VaultIoSession:
     def _start(self) -> None:
         _launch(self._control, "vault-io-control")
 
+    def _startup_transaction[T](self, phase: str, action: Callable[[], T]) -> T:
+        self.deadline.check()
+        try:
+            return action()
+        except DBAPIError as error:
+            if (
+                not self._playback_start_retry
+                or error.connection_invalidated
+                or getattr(error.orig, "sqlstate", None) != "55P03"
+            ):
+                raise
+            # The lock error aborted this transaction. A lost connection or an
+            # unknown commit outcome still goes through retained reconciliation.
+            self._playback_start_retry = False
+        _LOG.info("playback_start_lock_retry", extra={"component": phase})
+        self._stop.wait(0.05)
+        self.deadline.check()
+        return action()
+
     def _prepare(self) -> None:
         service = self._coordinator.service
-        self.deadline.check()
-        self._permit = service.open_io(
-            self._actor, self._fence, self._target_id, resource_type=self._resource_type
+        self._permit = self._startup_transaction(
+            "open_io",
+            lambda: service.open_io(
+                self._actor, self._fence, self._target_id, resource_type=self._resource_type
+            ),
         )
         self.deadline.check()
         ticket = ExecutionTicket(
@@ -220,7 +247,9 @@ class VaultIoSession:
         self._child = self._coordinator.supervisor.retain(
             ticket, self.deadline, tree_factory=self._tree_factory, launch=self._launch
         )
-        service.prepare_execution(self._actor, ticket)
+        self._startup_transaction(
+            "prepare_execution", lambda: service.prepare_execution(self._actor, ticket)
+        )
         self.deadline.check()
         self._worker_started = True
         try:
@@ -275,8 +304,11 @@ class VaultIoSession:
             operation_renew_at = monotonic() + 10
             while not self.deadline.stopped():
                 if self._identity.done() and not self._registered.done():
-                    registered = self._coordinator.service.start_execution(
-                        self._actor, self.child.ticket, self._identity.result()
+                    registered = self._startup_transaction(
+                        "start_execution",
+                        lambda: self._coordinator.service.start_execution(
+                            self._actor, self.child.ticket, self._identity.result()
+                        ),
                     )
                     self.deadline.check()
                     self.child.allow_go(registered)
