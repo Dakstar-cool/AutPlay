@@ -41,6 +41,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
@@ -336,18 +337,18 @@ class OfflineLibraryScreenTest {
         val firstOpen = java.util.concurrent.atomic.AtomicBoolean(true)
         val failures = java.util.concurrent.atomic.AtomicInteger()
         val reads = java.util.concurrent.atomic.AtomicInteger()
-        val bytes = app.autplay.playback.fixtureBytes()
+        val bytes = app.autplay.playback.fixtureBytes("physical-lock")
         try {
             fixture.vaultServer(object : okhttp3.mockwebserver.Dispatcher() {
                 override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
                     if (request.getHeader("Authorization") != "Bearer " + "a".repeat(64)) {
                         return okhttp3.mockwebserver.MockResponse().setResponseCode(401)
                     }
-                    val audio = app.autplay.playback.audioResponse(request, bytes)
-                    if (request.method == "HEAD") return audio
+                    if (request.method == "HEAD") return app.autplay.playback.audioResponse(request, bytes)
                     if (firstOpen.compareAndSet(true, false)) {
-                        // This GET starts real playback before its socket drops midway through the WAV.
-                        return audio.throttleBody(32_768, 400, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        // The first GET advertises the complete range but drops its socket before the fifth second of audio.
+                        return app.autplay.playback.audioResponse(request, bytes, maxBodyBytes = 128_000)
+                            .throttleBody(32_768, 400, java.util.concurrent.TimeUnit.MILLISECONDS)
                             .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
                     }
                     if (!available.get()) {
@@ -355,7 +356,7 @@ class OfflineLibraryScreenTest {
                         return okhttp3.mockwebserver.MockResponse().setResponseCode(503)
                     }
                     reads.incrementAndGet()
-                    return audio
+                    return app.autplay.playback.audioResponse(request, bytes)
                 }
             })
             val settings = applicationNonSecretSettingsStore(context)
@@ -386,15 +387,39 @@ class OfflineLibraryScreenTest {
             ) }
             scenario = ActivityScenario.launch(MainActivity::class.java)
             openLibrary()
-            tapLibraryTitle(track.value, title)
-            waitForNavigation(defaultStrings.getString(R.string.nav_home)).performClick()
+            fixture.connect()
+            val resolved = app.autplay.playback.AndroidPlaybackSourceResolver.production(context, fixture.database)
+                .resolve(track, System.currentTimeMillis())
+            val sourceType = (resolved as? app.autplay.playback.AndroidSourceResolution.Available)?.value?.source
+            check(sourceType == app.autplay.playback.SelectedAudioSource.VAULT_STREAM) {
+                "Expected authorized Vault source, got $sourceType / ${(resolved as? app.autplay.playback.AndroidSourceResolution.Unavailable)?.reason}"
+            }
+            val row = hasTestTag("library-track-${track.value}") and hasClickAction()
+            scrollLibraryTo(row)
+            composeRule.onNode(row).performSemanticsAction(SemanticsActions.OnClick)
             val queue = fixture.database.queueDao()
-            fixture.await("playing authorized Vault audio before its transport drops") {
+            try {
+                composeRule.waitUntil(15_000) { runBlocking { queue.activeSnapshotOnce()?.currentEntryId != null } }
+            } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                val visibleText = composeRule.onAllNodes(
+                    SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true,
+                ).fetchSemanticsNodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
+                throw AssertionError("The Vault row did not start a queue. Visible labels: $visibleText", timeout)
+            }
+            composeRule.waitUntil(10_000) { !firstOpen.get() }
+            waitForNavigation(defaultStrings.getString(R.string.nav_home)).performClick()
+            composeRule.waitUntil(15_000) {
                 PlaybackRuntimeState.state.value.isPlaying && PlaybackRuntimeState.state.value.localUserTrackRefId == track.value
             }
-            fixture.await("Vault queue and failing audio request", timeoutMs = 25_000) { failures.get() > 0 && queue.activeSnapshotOnce() != null }
+            // The seek is outside the first response and forces a ranged reopen of the same queue entry.
+            fixture.main { requireNotNull(fixture.controller).seekTo(25_000) }
+            composeRule.waitUntil(25_000) { failures.get() > 0 }
             val original = requireNotNull(queue.activeSnapshotOnce())
-            val unlockedAt = physicalPlaybackLockCycle { available.set(true) }
+            android.util.Log.i("AutPlayLockProbe", "Vault queue, authorized audio and transport loss verified")
+            val unlockedAt = if (InstrumentationRegistry.getArguments().getString("physicalVaultPreflight") == "true") {
+                available.set(true)
+                null
+            } else physicalPlaybackLockCycle { available.set(true) }
             composeRule.waitUntil(15_000) {
                 val current = PlaybackRuntimeState.state.value
                 reads.get() > 0 && current.isPlaying && current.localUserTrackRefId == track.value
@@ -407,12 +432,16 @@ class OfflineLibraryScreenTest {
             composeRule.onNode(pause).assertIsDisplayed()
             composeRule.onNode(like).assertIsDisplayed()
             composeRule.onNode(artist).assertIsDisplayed()
-            recordPhysicalControlsReady("Vault", unlockedAt)
+            if (unlockedAt != null) recordPhysicalControlsReady("Vault", unlockedAt)
             composeRule.onNode(pause).performClick()
             composeRule.waitUntil(10_000) { !PlaybackRuntimeState.state.value.isPlaying }
-            composeRule.onNode(like).performClick()
-            fixture.await("like persisted for the original Vault track") {
-                fixture.database.libraryDao().preference(track.value)?.preference == "LIKED"
+            // Pausing switches from the playing hero to the home start panel for the same track.
+            val pausedLike = hasContentDescription(defaultStrings.getString(R.string.action_like)) and
+                hasAnyAncestor(hasTestTag("home-product-list")) and isEnabled()
+            composeRule.waitUntil(10_000) { composeRule.onAllNodes(pausedLike).fetchSemanticsNodes().isNotEmpty() }
+            composeRule.onNode(pausedLike).assertIsDisplayed().performClick()
+            composeRule.waitUntil(10_000) {
+                runBlocking { fixture.database.libraryDao().preference(track.value)?.preference == "LIKED" }
             }
             composeRule.onNode(artist).assertIsDisplayed().performClick()
             composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("artist-header").fetchSemanticsNodes().isNotEmpty() }
@@ -653,7 +682,8 @@ class OfflineLibraryScreenTest {
         }
         val audio = requireNotNull(resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, metadata))
         waveSamples += audio
-        val fixture = Uri.parse("content://${instrumentation.context.packageName}.readable/audio/process-home")
+        val sampleName = if (physicalPlaybackProbeEnabled()) "physical-lock" else "process-home"
+        val fixture = Uri.parse("content://${instrumentation.context.packageName}.readable/audio/$sampleName")
         requireNotNull(resolver.openInputStream(fixture)).use { input ->
             requireNotNull(resolver.openOutputStream(audio)).use { output -> input.copyTo(output) }
         }
@@ -870,7 +900,7 @@ class OfflineLibraryScreenTest {
         org.junit.Assert.assertNull(queue.activeSnapshotOnce())
 
         composeRule.onNodeWithText(strings.getString(R.string.action_dismiss_error)).performClick()
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        waitForNavigation(strings.getString(R.string.nav_home)).performClick()
         val start = hasTestTag("home-my-wave") and isEnabled()
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(start).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNode(start).performClick()
@@ -891,7 +921,7 @@ class OfflineLibraryScreenTest {
         org.junit.Assert.assertEquals(selected.queueSnapshotId, queue.activeSnapshotOnce()?.queueSnapshotId)
         org.junit.Assert.assertEquals(playable.value, PlaybackRuntimeState.state.value.localUserTrackRefId)
         composeRule.onNodeWithText(strings.getString(R.string.action_dismiss_error)).performClick()
-        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        waitForNavigation(strings.getString(R.string.nav_home)).performClick()
         composeRule.onNodeWithTag("home-product-list").performScrollToNode(start)
         composeRule.onNode(start).performClick()
         composeRule.waitUntil(20_000) {

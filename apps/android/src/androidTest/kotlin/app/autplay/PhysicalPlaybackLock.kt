@@ -46,7 +46,13 @@ internal fun physicalPlaybackLockCycle(whileLocked: () -> Unit = {}): Long {
         keyEvent("KEYCODE_WAKEUP")
     }
     Log.i("AutPlayLockProbe", "Wake sent; unlock the phone normally if prompted")
-    awaitState("Physical unlock did not complete in 90 seconds.", 90_000) {
+    var lastWakeAt = SystemClock.elapsedRealtime()
+    awaitState("Physical unlock did not complete in five minutes.", 300_000) {
+        val now = SystemClock.elapsedRealtime()
+        if (!power.isInteractive && now - lastWakeAt >= 30_000) {
+            keyEvent("KEYCODE_WAKEUP")
+            lastWakeAt = now
+        }
         power.isInteractive && !keyguard.isKeyguardLocked
     }
     val unlockedAt = SystemClock.elapsedRealtime()

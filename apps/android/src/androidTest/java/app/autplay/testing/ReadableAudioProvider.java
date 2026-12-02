@@ -51,7 +51,20 @@ public final class ReadableAudioProvider extends ContentProvider {
     @Override public int delete(Uri uri, String selection, String[] selectionArgs) { return 0; }
     @Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) { return 0; }
 
-    private File selected(Uri uri) {
+    private synchronized File selected(Uri uri) {
+        if ("physical-lock".equals(uri.getLastPathSegment())) {
+            // Leave playing time for the five-minute unlock window after the Vault range seek.
+            File physical = new File(getContext().getCacheDir(), "physical-lock-360s.wav");
+            int samples = 8_000 * 360;
+            if (physical.length() != 44L + samples * 2L) {
+                try (FileOutputStream stream = new FileOutputStream(physical)) {
+                    stream.write(wav(true, samples));
+                } catch (IOException error) {
+                    throw new IllegalStateException("LOCK_TEST_AUDIO_CREATE_FAILED", error);
+                }
+            }
+            return physical;
+        }
         if ("short".equals(uri.getLastPathSegment())) return shortAudio;
         return "tone".equals(uri.getLastPathSegment()) ? tone : audio;
     }

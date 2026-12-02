@@ -256,14 +256,14 @@ class PlaybackNetworkRecoveryTest {
     }
 }
 
-internal fun fixtureBytes(): ByteArray {
+internal fun fixtureBytes(sampleName: String = "tone"): ByteArray {
     val instrumentation = InstrumentationRegistry.getInstrumentation()
     return instrumentation.targetContext.contentResolver.openInputStream(
-        Uri.parse("content://${instrumentation.context.packageName}.readable/audio/tone"),
+        Uri.parse("content://${instrumentation.context.packageName}.readable/audio/$sampleName"),
     )!!.use { it.readBytes() }
 }
 
-internal fun audioResponse(request: RecordedRequest, bytes: ByteArray): MockResponse {
+internal fun audioResponse(request: RecordedRequest, bytes: ByteArray, maxBodyBytes: Int = Int.MAX_VALUE): MockResponse {
     val response = MockResponse().setHeader("Content-Type", "audio/wav").setHeader("Accept-Ranges", "bytes")
     if (request.method == "HEAD") return response.setHeader("Content-Length", bytes.size)
     val range = request.getHeader("Range")?.removePrefix("bytes=")
@@ -273,5 +273,6 @@ internal fun audioResponse(request: RecordedRequest, bytes: ByteArray): MockResp
     if (range != null) {
         response.setResponseCode(206).setHeader("Content-Range", "bytes $start-$end/${bytes.size}")
     }
-    return response.setBody(Buffer().write(bytes, start, end - start + 1))
+    val promised = end - start + 1
+    return response.setBody(Buffer().write(bytes, start, minOf(promised, maxBodyBytes))).setHeader("Content-Length", promised)
 }

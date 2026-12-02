@@ -2,11 +2,13 @@ package app.autplay.ui.playlist
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.rememberOverscrollEffect
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -22,8 +24,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
@@ -48,6 +52,8 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -67,7 +73,6 @@ import app.autplay.application.library.CorePlaylistOrderEntry
 import app.autplay.ui.AutPlayArtwork
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
-import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.CatalogDownloadAction
 import app.autplay.ui.CollectionDetailHeader
@@ -79,6 +84,7 @@ import kotlinx.coroutines.flow.collect
 private const val PLAYLIST_ROW = "playlist-row"
 private const val ROWS_START_AT = 1
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PlaylistDetailScreen(
     detail: CorePlaylistDetail,
@@ -90,7 +96,16 @@ internal fun PlaylistDetailScreen(
     val playlistId = detail.localPlaylistId
     var editing by rememberSaveable(playlistId) { mutableStateOf(false) }
     BackHandler(enabled = editing) { editing = false }
-    val listState = rememberLazyListState()
+    val cacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.75f, behindFraction = 0.25f) }
+    val listState = rememberLazyListState(cacheWindow = cacheWindow)
+    val playLabel = stringResource(R.string.action_play)
+    val editor = if (editing) {
+        val handle = painterResource(R.drawable.ic_autplay_drag)
+        val remove = painterResource(R.drawable.ic_autplay_close)
+        val handleLabel = stringResource(R.string.playlist_drag_entry)
+        val removeLabel = stringResource(R.string.action_remove)
+        remember(handle, remove, handleLabel, removeLabel) { PlaylistEditorControls(handle, remove, handleLabel, removeLabel) }
+    } else null
     val dragState = remember(listState) { PlaylistDragState(listState) }
     val text = localizedPlaylistText()
     val hidden = removals?.hiddenEntries(playlistId).orEmpty()
@@ -180,6 +195,7 @@ internal fun PlaylistDetailScreen(
     Box(Modifier.padding(top = top, bottom = bottom).fillMaxWidth()) {
         LazyColumn(
             state = listState,
+            overscrollEffect = if (editing) null else rememberOverscrollEffect(),
             modifier = Modifier.fillMaxWidth().testTag("collection-details").then(touch),
             contentPadding = PaddingValues(start = AutPlayTokens.dimensions.screenPadding,
                 end = AutPlayTokens.dimensions.screenPadding, top = 12.dp, bottom = 72.dp),
@@ -211,7 +227,7 @@ internal fun PlaylistDetailScreen(
                 Box(if (dragging) Modifier.zIndex(1f) else Modifier) {
                     PlaylistTrackRow(
                         modifier = if (dragging) Modifier.graphicsLayer { translationY = dragState.translation(id) } else Modifier,
-                        entry = entry, row = row, position = index + 1, editing = editing,
+                        entry = entry, row = row, position = index + 1, editor = editor, playLabel = playLabel,
                         text = text, play = { actions.playEntry(id) },
                         remove = removals?.let { { it.request(playlistId, id) } },
                         drag = dragState,
@@ -245,13 +261,16 @@ internal fun PlaylistDetailScreen(
     }
 }
 
+private class PlaylistEditorControls(val handle: Painter, val remove: Painter, val handleLabel: String, val removeLabel: String)
+
 @Composable
 private fun PlaylistTrackRow(
     modifier: Modifier,
     entry: CorePlaylistOrderEntry,
     row: CorePlaylistDetailEntry?,
     position: Int,
-    editing: Boolean,
+    editor: PlaylistEditorControls?,
+    playLabel: String,
     text: ManualPlaylistText,
     play: () -> Unit,
     remove: (() -> Unit)?,
@@ -263,16 +282,15 @@ private fun PlaylistTrackRow(
     val title = if (row == null) null else row.title ?: stringResource(R.string.player_nothing_playing)
     val artist = if (row == null) null else row.artistName ?: stringResource(R.string.library_unknown_artist)
     val trackId = row?.localUserTrackRefId?.takeIf { row.hasArtwork }
-    val playLabel = stringResource(R.string.action_play)
     val playInteraction = if (row != null && !entry.unavailable) {
         Modifier.clickable(role = Role.Button, onClickLabel = playLabel, onClick = play)
     } else Modifier
     Row(modifier.fillMaxWidth().testTag("playlist-entry-${entry.localPlaylistEntryId}")
         .background(AutPlayTokens.colors.raisedSurface, MaterialTheme.shapes.medium)
-        .then(if (editing) Modifier else playInteraction)
+        .then(if (editor != null) Modifier else playInteraction)
         .heightIn(min = 60.dp).padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).then(if (editing) playInteraction else Modifier),
+        Row(Modifier.weight(1f).then(if (editor != null) playInteraction else Modifier),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(position.toString(), Modifier.width(44.dp), style = MaterialTheme.typography.labelLarge,
                 color = AutPlayTokens.colors.mutedText)
@@ -291,14 +309,13 @@ private fun PlaylistTrackRow(
                 } else Box(Modifier.height(40.dp))
             }
         }
-        if (!editing) row?.durationMs?.let { duration ->
+        if (editor == null) row?.durationMs?.let { duration ->
             Text(formatDuration(duration), Modifier.padding(start = 4.dp),
                 style = MaterialTheme.typography.labelMedium, color = AutPlayTokens.colors.mutedText)
         }
-        if (editing) {
+        if (editor != null) {
             val id = entry.localPlaylistEntryId
             if (reorderEnabled) {
-                val handleLabel = stringResource(R.string.playlist_drag_entry)
                 Box(Modifier.size(48.dp).pointerInput(drag, id) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -306,20 +323,19 @@ private fun PlaylistTrackRow(
                     }
                 }
                     .testTag("playlist-drag-$id").semantics {
-                        contentDescription = handleLabel
+                        contentDescription = editor.handleLabel
                         customActions = listOfNotNull(
                             moveUp?.let { move -> CustomAccessibilityAction(text.moveUp) { move(); true } },
                             moveDown?.let { move -> CustomAccessibilityAction(text.moveDown) { move(); true } },
                         )
                     }, contentAlignment = Alignment.Center) {
-                    AutPlayPlatformIcon(AutPlayIcon.Drag, null, Modifier.size(24.dp))
+                    Icon(editor.handle, null, Modifier.size(24.dp))
                 }
             }
             if (remove != null) {
-                val removeLabel = stringResource(R.string.action_remove)
                 Box(Modifier.size(48.dp).testTag("playlist-remove-$id")
                     .clickable(role = Role.Button, onClick = remove), contentAlignment = Alignment.Center) {
-                    AutPlayPlatformIcon(AutPlayIcon.Close, removeLabel, Modifier.size(24.dp))
+                    Icon(editor.remove, editor.removeLabel, Modifier.size(24.dp))
                 }
             }
         }
