@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 import httpx2
 import pytest
 from autplay.adapters import jamendo
+from autplay.adapters.media.tools import FfprobeInspector
 from autplay.application.manual_discovery import ManualDiscoveryService
 from autplay.domain.discovery import (
     DiscoveryCandidate,
@@ -177,6 +178,7 @@ def test_mislabeled_mp3_attachment_requires_exact_length_and_media_probe(
 
     class Response(BytesIO):
         status = 200
+        headers: Message
 
     response = Response(b"ID3" + 1_497 * b"x")
     response.headers = headers
@@ -191,7 +193,7 @@ def test_mislabeled_mp3_attachment_requires_exact_length_and_media_probe(
             raise MediaValidationError()
         return SimpleNamespace(codec="mp3", container="mp3")
 
-    monkeypatch.setattr(jamendo.FfprobeInspector, "inspect", inspect)
+    monkeypatch.setattr(FfprobeInspector, "inspect", inspect)
     if expected_error is None:
         assert provider.acquire(_candidate(), destination, max_bytes=2048) == 1_500
         assert inspected == [destination]
@@ -245,7 +247,7 @@ def test_download_proxy_only_fetches_the_authorized_storage_url(
         assert options["trust_env"] is False
         return actual_client(transport=httpx2.MockTransport(handle), follow_redirects=False)
 
-    monkeypatch.setattr(jamendo.httpx2, "Client", proxy_client)
+    monkeypatch.setattr(httpx2, "Client", proxy_client)
     adapter = jamendo.JamendoProvider("test_client", download_proxy="socks5://proxy.example:1080")
     output = tmp_path / "source.mp3"
     if redirect:
