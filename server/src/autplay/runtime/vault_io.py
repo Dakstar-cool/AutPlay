@@ -14,6 +14,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from autplay.adapters.child_process import provider_child_launch
 from autplay.adapters.filesystem.vault_process import (
@@ -207,17 +208,19 @@ class VaultIoSession:
         self.deadline.check()
         try:
             return action()
-        except DBAPIError as error:
-            if (
-                not self._playback_start_retry
-                or error.connection_invalidated
-                or getattr(error.orig, "sqlstate", None) != "55P03"
-            ):
+        except (DBAPIError, PoolTimeout) as error:
+            if not self._playback_start_retry:
                 raise
-            # The lock error aborted this transaction. A lost connection or an
-            # unknown commit outcome still goes through retained reconciliation.
+            if isinstance(error, DBAPIError):
+                if error.connection_invalidated or getattr(error.orig, "sqlstate", None) != "55P03":
+                    raise
+                event = "playback_start_lock_retry"
+            else:
+                event = "playback_start_pool_retry"
+            # Pool checkout failed before SQL ran, or PostgreSQL aborted the
+            # transaction. Unknown outcomes still use retained reconciliation.
             self._playback_start_retry = False
-        _LOG.info("playback_start_lock_retry", extra={"component": phase})
+        _LOG.info(event, extra={"component": phase})
         self._stop.wait(0.05)
         self.deadline.check()
         return action()

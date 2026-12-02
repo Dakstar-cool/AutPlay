@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
 from uuid import UUID, uuid4
@@ -38,6 +39,7 @@ from autplay.runtime.vault_io import VaultIoCoordinator
 from pydantic import SecretStr
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from .test_resource_admission_runtime import AdmissionHarness, admission, fence, play, present
 from .test_resource_upload_process import Upload, append
@@ -72,11 +74,22 @@ def assert_closed(harness: AdmissionHarness, coordinator: VaultIoCoordinator) ->
 
 
 @pytest.mark.parametrize(
-    ("phase", "held_attempts"),
-    [("open_io", 1), ("prepare_execution", 1), ("start_execution", 1), ("open_io", 2)],
+    ("phase", "held_attempts", "hold_pool"),
+    [
+        ("open_io", 1, False),
+        ("prepare_execution", 1, False),
+        ("start_execution", 1, False),
+        ("open_io", 2, False),
+        ("open_io", 1, True),
+        ("open_io", 2, True),
+    ],
 )
-def test_playback_start_retries_a_rolled_back_lock_timeout_once(
-    admission: AdmissionHarness, monkeypatch: pytest.MonkeyPatch, phase: str, held_attempts: int
+def test_playback_start_retries_a_transient_database_wait_once(
+    admission: AdmissionHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    held_attempts: int,
+    hold_pool: bool,
 ) -> None:
     admission.budget()
     actor = admission.actor()
@@ -100,6 +113,11 @@ def test_playback_start_retries_a_rolled_back_lock_timeout_once(
         calls += 1
         if calls > held_attempts:
             return original(*args, **kwargs)
+        if hold_pool:
+            with ExitStack() as held:
+                for _ in range(4):
+                    held.enter_context(runtime.engine.connect())
+                return original(*args, **kwargs)
         with admission.engine.begin() as locker:
             locker.execute(
                 text("SELECT pg_advisory_xact_lock(:key)"), {"key": RESOURCE_ADMISSION_LOCK}
@@ -120,7 +138,7 @@ def test_playback_start_retries_a_rolled_back_lock_timeout_once(
                 actor, active, resource_type="PLAY_INSTANCE", target_id=variant_id
             )
             if held_attempts == 2:
-                with pytest.raises(DBAPIError):
+                with pytest.raises(PoolTimeout if hold_pool else DBAPIError):
                     await opening
             else:
                 io = await opening
