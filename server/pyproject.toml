@@ -25,8 +25,8 @@ dependencies = [
     "sqlalchemy==2.0.57",
     "urllib3==2.8.0",
     "uvicorn==0.51.0",
-    # uv.lock pins the graph; yt-dlp's pin extra requires vulnerable urllib3 2.7.0.
-    "yt-dlp[default]==2026.8.19",
+    # The server shares its HTTP dependency constraints with the extractor.
+    "yt-dlp[default]==2026.11.23",
     "httpx2[socks]==2.12.0",
     "webauthn==3.0.0",
     "ytmusicapi==1.12.4",

@@ -4,6 +4,10 @@ The base Compose file runs exactly one PostgreSQL 18 service with pgvector and p
 
 `compose.runtime.yaml` adds the `runtime` profile: one-shot Alembic migration and a one-shot Vault initializer followed by separate API, CPU-worker, and direct-stream processes built from the same non-root CPU image whose base is digest-pinned. Serializing the first Vault mount prevents concurrent Docker volume copy-up while keeping every long-running process non-root. The worker image pins FFmpeg/FFprobe and Chromaprint/fpcalc, but the isolated stream process imports no worker or media-tool code and receives the Vault volume read-only. API and worker share the same writable Vault volume so staging and final publication remain in one filesystem atomicity domain. Healthchecks and ingest require no GPU or external Internet access. Both published ports default to loopback-only. The root allowlist `.dockerignore` limits the build context to the server lock, package source, and migration inputs so workspace secrets and caches are never uploaded to the builder.
 
+Set `AUTPLAY_STREAM_CPUS` before deploying the runtime profile to size the direct-stream
+service for the host. The default is 0.75 CPU. Keep the stream CPU quota in the resource
+measurement record alongside concurrency and transfer limits.
+
 Before parsing the runtime overlay, set `AUTPLAY_RUNTIME_AUTH_SECRET_FILE` and
 `AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE` to two different local files outside the
 repository, each containing at least 32 random characters. The second key is dedicated to PA2

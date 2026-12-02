@@ -35,6 +35,8 @@ def create_resource_control_engine(settings: RuntimeSettings) -> Engine:
 
     These local process bounds do not substitute for measured global admission.
     The HTTP monotonic deadline also applies when the network/database cannot stop.
+    Stream startup and lease renewal share the four connections. Allow more time
+    for a connection to return during concurrent playback starts.
     """
     return create_engine(
         settings.database_url.get_secret_value(),
@@ -43,7 +45,7 @@ def create_resource_control_engine(settings: RuntimeSettings) -> Engine:
         pool_pre_ping=True,
         pool_size=4,
         max_overflow=0,
-        pool_timeout=0.25,
+        pool_timeout=0.75 if isinstance(settings, StreamSettings) else 0.25,
         pool_recycle=1800,
         connect_args={
             "connect_timeout": 2,
