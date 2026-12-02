@@ -177,15 +177,16 @@ def verify_audio(receipt: Receipt) -> None:
         raise ReceiptError("receipt_changed_during_validation")
 
 
-def save(path: Path, value: dict[str, Any]) -> None:
+def save(path: Path, value: dict[str, Any], *, durable: bool = True) -> None:
     temporary = path.with_suffix(".tmp")
     with temporary.open("w", encoding="utf-8") as handle:
         json.dump(value, handle, sort_keys=True)
-        handle.flush()
-        os.fsync(handle.fileno())
+        if durable:
+            handle.flush()
+            os.fsync(handle.fileno())
     temporary.replace(path)
-    if sys.platform == "win32":
-        return  # Directory fsync is unavailable; the file and atomic replace are durable.
+    if not durable or sys.platform == "win32":
+        return
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)
@@ -976,7 +977,10 @@ def main() -> int:
     ready_at: dict[str, float] = {}
     once_submitted: set[str] = set()
     once_keys: list[str] | None = None
-    next_scan = next_summary = scan_seconds = 0.0
+    selected: list[str] = []
+    refresh_selection = True
+    logged_status: dict[str, Any] | None = None
+    next_scan = next_summary = next_status_log = scan_seconds = 0.0
     invalid = 0
     while not stopping or in_flight:
         if monitor is not None and monitor.done():
@@ -986,7 +990,10 @@ def main() -> int:
         if playlist_task is not None and playlist_task.done():
             playlist_task.result()
         now = time.monotonic()
-        for key, updated in completed_work(in_flight).items():
+        completed = completed_work(in_flight)
+        if completed:
+            refresh_selection = True
+        for key, updated in completed.items():
             # Persist each result immediately. A slow sibling cannot delay playback
             # publication, checkpoint durability, or an already finished import.
             unchanged = checkpoints[key] == updated
@@ -1014,7 +1021,12 @@ def main() -> int:
                         invalid += 1
             scan_seconds = time.monotonic() - scan_started
             next_scan = time.monotonic() + 2.0
-        active = select_work(receipts, checkpoints, args.max_active)
+            # The next scan also picks up metadata retries whose delay expired.
+            refresh_selection = True
+        if refresh_selection:
+            selected = select_work(receipts, checkpoints, args.max_active)
+            refresh_selection = False
+        active = selected
         if args.once:
             if once_keys is None:
                 once_keys = active
@@ -1042,8 +1054,7 @@ def main() -> int:
         if args.once and once_keys is not None and set(once_keys) <= once_submitted:
             stopping = True
         if now >= next_summary or stopping:
-            summary = {
-                "observed_at": time.time(),
+            status = {
                 "receipts": len(receipts),
                 "invalid_receipts": invalid,
                 "waiting": sum(key not in checkpoints for key in receipts),
@@ -1055,11 +1066,15 @@ def main() -> int:
                         if v["state"] == "PUBLISHED"
                     )
                 ),
-                "scan_seconds": round(scan_seconds, 3),
                 "in_flight": len(in_flight),
             }
-            save(args.state / "status.json", summary)
-            print(json.dumps(summary), flush=True)
+            summary = {"observed_at": time.time(), "scan_seconds": round(scan_seconds, 3), **status}
+            # This snapshot is regenerated from the durable checkpoints on startup.
+            save(args.state / "status.json", summary, durable=False)
+            if stopping or status != logged_status or now >= next_status_log:
+                print(json.dumps(summary), flush=True)
+                logged_status = status
+                next_status_log = now + 30.0
             next_summary = now + 2.0
         if in_flight:
             wait(tuple(in_flight.values()), timeout=0.25, return_when=FIRST_COMPLETED)

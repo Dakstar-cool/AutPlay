@@ -21,6 +21,21 @@ sys.modules[_SPEC.name] = bridge
 _SPEC.loader.exec_module(bridge)
 
 
+def test_observation_snapshot_replaces_output_without_fsync(tmp_path, monkeypatch):
+    flush = Mock()
+    monkeypatch.setattr(bridge.os, "fsync", flush)
+    path = tmp_path / "status.json"
+
+    bridge.save(path, {"waiting": 1})
+    assert flush.called
+
+    flush.reset_mock()
+    bridge.save(path, {"waiting": 0}, durable=False)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"waiting": 0}
+    assert not path.with_suffix(".tmp").exists()
+    flush.assert_not_called()
+
+
 @pytest.mark.parametrize(("enabled", "import_claimed"), [(False, False), (True, False), (True, True)])
 def test_popular_releases_use_an_owner_scoped_lane_and_pause_before_claiming(
     tmp_path, monkeypatch, enabled, import_claimed,
