@@ -55,6 +55,19 @@ Microsoft URL and verify SHA-256
 catalog does not expose that exact release. Dependabot may propose monthly action updates, but
 proposals still require exact-pin review and the affected gates.
 
+### Sona music provider updates
+
+Dependabot checks the server's locked yt-dlp, EJS, certifi and bgutil plugin plus the
+Compose image for the token service once a week. It groups available updates into
+one pull request. The server CI checks the frozen dependency graph. The Compose
+gate checks that the token service image has a digest and matches the Python
+plugin's release version.
+
+To qualify a provider update for Sona, run an approved track through the
+isolated Internet acquisition worker on the target network. Record the provider
+exit, the sealed handoff, the committed Vault object and matching SHA-256. Ship
+the reviewed lockfile and image digest in the verified server release.
+
 ## Validation state
 
 - YAML syntax, full-SHA action references and read-only workflow permissions: PASS.
