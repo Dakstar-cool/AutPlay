@@ -4,11 +4,22 @@
 
 | Workflow | Trigger | Gate or artifact |
 | --- | --- | --- |
-| `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Canonical Linux server/database gate with disposable PostgreSQL cleanup |
-| `ci-android.yml` | Pull request, `master`, manual | Canonical Linux Android host gate and seven-day APK/test evidence |
+| `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across three parallel jobs, each with disposable PostgreSQL cleanup |
+| `ci-android.yml` | Pull request, `master`, manual | Android lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
 | `ci-android-connected.yml` | Manual, twice-weekly schedule | Android API 26 lifecycle, WorkManager, Room and process-death checks with seven-day test evidence |
 | `ci-gpu-static.yml` | GPU/server-path pull request/`master`, manual | Isolated GPU lock/lint/format/type/unit checks on a CPU runner |
 | `release-candidate.yml` | Version tag or manual selection of an existing tag | Unsigned APK, CPU Docker image archive, commit/artifact-bound release-audit package and SHA-256 manifest retained for 14 days |
+
+`Server / Linux` requires all three server jobs to pass. The `core` job runs contract/release
+tests and server static checks once, then runs the server cases outside the `device` and `sync`
+groups. Each server job runs its cases serially against its own disposable PostgreSQL instance and
+reports its 25 slowest test phases. The acquisition, GPU and Sona training suites have dedicated
+workflows.
+
+The local Linux checks remain available as `bash scripts/check.sh` for the full check,
+`bash scripts/check.sh --server-only` for the full server suite, and
+`bash scripts/check.sh --android-only` for Android host checks. The release-candidate bundle
+runs the full check on the verified tag before building the bundle.
 
 Normal CI and candidate delivery use only `contents: read`. Checkout credentials are not persisted.
 Manual candidate delivery checks out the named existing tag, verifies that it resolves to the

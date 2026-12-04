@@ -18,7 +18,6 @@ jobs:
   android-host:
     name: Android host / Linux
     runs-on: ubuntu-24.04
-    # The canonical host gate includes the complete D1/B1 PostgreSQL suite.
     timeout-minutes: 120
     env:
       MICROSOFT_JDK_URL: https://aka.ms/download-jdk/microsoft-jdk-17.0.20-linux-x64.tar.gz
@@ -57,19 +56,6 @@ jobs:
             gradle/wrapper/gradle-wrapper.properties
             apps/android/build.gradle.kts
 
-      - name: Install pinned uv and Python
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.12.3"
-          python-version: "3.14.7"
-          enable-cache: true
-          cache-dependency-glob: |
-            uv.lock
-            server/uv.lock
-            gpu/uv.lock
-            gpu/training/uv.lock
-            tools/local_music_acquisition/uv.lock
-
       - name: Install pinned Android SDK packages
         shell: bash
         run: |
@@ -85,16 +71,8 @@ jobs:
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk_root" "$sdk_root" \
             >> "$GITHUB_ENV"
 
-      - name: Install pinned Playwright browsers
-        run: |
-          uv run --project server --frozen playwright install --with-deps chromium
-          uv run --project tools/local_music_acquisition --frozen playwright install --with-deps firefox
-
-      - name: Install pinned ffmpeg and ffprobe
-        run: bash scripts/install-ci-ffmpeg.sh
-
-      - name: Run canonical Android host gate
-        run: bash scripts/check.sh
+      - name: Run Android host checks
+        run: bash scripts/check.sh --android-only
 
       - name: Upload short-lived Android build evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
