@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass
+from time import time
 from typing import cast
 from uuid import UUID
 
@@ -20,8 +21,9 @@ from autplay.adapters.postgresql.readiness import ReadinessResult
 from autplay.entrypoints.api import create_app
 from autplay.entrypoints.composition import build_public_access_service
 from autplay.entrypoints.privacy_deletion import DeletionEvidenceRuntime
+from autplay.runtime.api_metrics_peers import METRICS_HEADER, METRICS_PATH, metrics_window_proof
 from autplay.runtime.http import MAX_REQUEST_BODY_BYTES, MAX_REQUEST_BODY_FRAMES
-from autplay.runtime.metrics import RuntimeMetrics
+from autplay.runtime.metrics import RuntimeMetrics, api_window_points
 from autplay.runtime.settings import ApiSettings
 
 DATABASE_URL = "postgresql+psycopg://runtime:runtime@127.0.0.1:1/autplay"
@@ -100,6 +102,27 @@ def test_api_history_has_p95_errors_gaps_and_bounded_retention(
     assert all(point.requests == 0 for point in metrics.api_history())
     rendered, _ = metrics.render()
     assert b'status_code="503"' in rendered
+
+
+def test_internal_window_auth_and_histogram_merge() -> None:
+    primary = RuntimeMetrics()
+    mobile = RuntimeMetrics()
+    primary.observe_http(method="GET", route="/api/v1/test", status_code=200, duration_seconds=0.1)
+    mobile.observe_http(method="GET", route="/api/v1/test", status_code=503, duration_seconds=0.5)
+    point = api_window_points((*primary.api_window_buckets(), *mobile.api_window_buckets()))[-1]
+    assert (point.requests, point.server_errors, point.p95_ms) == (2, 1, 500.0)
+    app = create_app(
+        _settings(),
+        metrics=primary,
+        readiness_probe=StaticProbe(ReadinessResult(ready=True, component="postgresql")),
+    )
+    with TestClient(app) as client:
+        assert client.get(METRICS_PATH).status_code == 404
+        proof = metrics_window_proof(AUTH_SECRET.encode(), int(time()) // 60)
+        response = client.get(METRICS_PATH, headers={METRICS_HEADER: proof})
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert sum(response.json()[0]["counts"]) == 1
 
 
 def test_public_access_composition_uses_the_dedicated_source_hmac_secret() -> None:

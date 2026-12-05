@@ -33,6 +33,7 @@ from autplay.domain.web_admin import (
     WebAdminError,
     WebSessionCredentials,
 )
+from autplay.runtime.api_metrics_peers import ApiMetricsPeers
 from autplay.runtime.metrics import RuntimeMetrics
 from autplay.runtime.web_security import (
     WebCookieProfile,
@@ -256,6 +257,7 @@ def create_admin_web_router(
     backups: BackupControlService | None = None,
     vault_low_disk_bytes: int = 0,
     metrics: RuntimeMetrics | None = None,
+    metrics_peers: ApiMetricsPeers | None = None,
 ) -> APIRouter:
     if len(source_secret) < 32:
         raise ValueError("admin Web source secret must be at least 32 bytes")
@@ -481,6 +483,11 @@ def create_admin_web_router(
             request.query_params.get("lang"), request.headers.get("accept-language")
         )
         health_only = request.query_params.get("fragment") == "health"
+        missing_metrics_peers = 0
+        if metrics_peers is not None:
+            traffic, missing_metrics_peers = metrics_peers.read()
+        else:
+            traffic = metrics.api_history() if metrics is not None else ()
         backup_at = None
         backup_error = False
         if backups is not None and actor.role is AccountRole.OWNER:
@@ -511,9 +518,9 @@ def create_admin_web_router(
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
                 normalize_operation_id=str(uuid4()),
                 download_operation_id=str(uuid4()),
-                api_traffic=api_traffic_context(metrics.api_history(), locale=locale)
-                if metrics
-                else None,
+                api_traffic=api_traffic_context(traffic, locale=locale),
+                api_traffic_missing_peers=missing_metrics_peers,
+                api_traffic_combined=metrics_peers is not None,
                 **dashboard_context(
                     dashboard_value,
                     actor,

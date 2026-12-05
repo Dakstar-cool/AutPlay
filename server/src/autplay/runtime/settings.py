@@ -84,6 +84,7 @@ _API_ENV_FIELDS: Final = {
     "native_recommendation_capture_enabled": "NATIVE_RECOMMENDATION_CAPTURE_ENABLED",
     "direct_vault_upload_enabled": "DIRECT_VAULT_UPLOAD_ENABLED",
     "admin_web_origin": "ADMIN_WEB_ORIGIN",
+    "admin_api_metrics_peers": "ADMIN_API_METRICS_PEERS",
     "admin_web_source_hmac_secret": "ADMIN_WEB_SOURCE_HMAC_SECRET",
     "admin_web_csrf_hmac_secret": "ADMIN_WEB_CSRF_HMAC_SECRET",
     "admin_backup_targets_json": "ADMIN_BACKUP_TARGETS_JSON",
@@ -360,6 +361,7 @@ class ApiSettings(_ExplicitSettings):
     # writer only when an operator opts in explicitly.
     direct_vault_upload_enabled: bool = False
     admin_web_origin: str | None = Field(default=None, min_length=1, max_length=2048)
+    admin_api_metrics_peers: str | None = Field(default=None, min_length=1, max_length=280)
     admin_web_source_hmac_secret: SecretStr | None = Field(
         default=None, repr=False, min_length=32, max_length=4_096
     )

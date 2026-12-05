@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from math import ceil, isfinite
@@ -22,6 +23,14 @@ class ApiMetricPoint:
     requests: int
     server_errors: int
     p95_ms: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class ApiWindowBucket:
+    minute: int
+    errors: int
+    counts: tuple[int, ...]
+    maximum_seconds: float
 
 
 @dataclass(slots=True)
@@ -122,21 +131,21 @@ class RuntimeMetrics:
 
     def api_history(self) -> tuple[ApiMetricPoint, ...]:
         """Return 30 minute buckets from the same API observations as Prometheus."""
+        return api_window_points(self.api_window_buckets())
+
+    def api_window_buckets(self) -> tuple[ApiWindowBucket, ...]:
         current = int(time()) // 60
-        points = []
         with self._api_history_lock:
-            for minute in range(current - _API_WINDOW_MINUTES + 1, current + 1):
-                started_at = datetime.fromtimestamp(minute * 60, UTC)
-                sample = self._api_minutes[minute % _API_WINDOW_MINUTES]
-                if sample is None or sample.minute != minute:
-                    points.append(ApiMetricPoint(started_at, 0, 0, None))
-                    continue
-                points.append(
-                    ApiMetricPoint(
-                        started_at, sample.requests, sample.server_errors, sample.p95_ms()
-                    )
+            return tuple(
+                ApiWindowBucket(
+                    sample.minute,
+                    sample.server_errors,
+                    tuple(sample.buckets),
+                    sample.maximum_seconds,
                 )
-        return tuple(points)
+                for sample in self._api_minutes
+                if sample is not None and current - _API_WINDOW_MINUTES < sample.minute <= current
+            )
 
     def set_readiness(self, component: str, *, ready: bool) -> None:
         """Publish the last readiness state of one required component."""
@@ -161,4 +170,26 @@ class RuntimeMetrics:
         return generate_latest(self.registry), CONTENT_TYPE_LATEST
 
 
-__all__ = ("ApiMetricPoint", "RuntimeMetrics")
+def api_window_points(buckets: Iterable[ApiWindowBucket]) -> tuple[ApiMetricPoint, ...]:
+    """Merge aligned histograms before estimating percentiles across API processes."""
+    current = int(time()) // 60
+    samples: dict[int, _ApiMinute] = {}
+    for bucket in buckets:
+        sample = samples.setdefault(bucket.minute, _ApiMinute(bucket.minute))
+        sample.buckets = [a + b for a, b in zip(sample.buckets, bucket.counts, strict=True)]
+        sample.requests += sum(bucket.counts)
+        sample.server_errors += bucket.errors
+        sample.maximum_seconds = max(sample.maximum_seconds, bucket.maximum_seconds)
+    points = []
+    for minute in range(current - _API_WINDOW_MINUTES + 1, current + 1):
+        started = datetime.fromtimestamp(minute * 60, UTC)
+        sample = samples.get(minute)
+        points.append(
+            ApiMetricPoint(started, sample.requests, sample.server_errors, sample.p95_ms())
+            if sample is not None
+            else ApiMetricPoint(started, 0, 0, None)
+        )
+    return tuple(points)
+
+
+__all__ = ("ApiMetricPoint", "ApiWindowBucket", "RuntimeMetrics", "api_window_points")

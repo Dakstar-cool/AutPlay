@@ -9,6 +9,7 @@ import logging
 import sys
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -16,7 +17,7 @@ import uvicorn
 from fastapi import APIRouter, FastAPI, Request
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.artist_onboarding import ArtistOnboarding
@@ -171,6 +172,12 @@ from autplay.entrypoints.wave_http import WaveBroadcaster, create_wave_router
 from autplay.entrypoints.wave_share_http import create_wave_share_router
 from autplay.entrypoints.web_passkey_http import create_web_passkey_router
 from autplay.ports.music_discovery import MusicDiscoveryHttp
+from autplay.runtime.api_metrics_peers import (
+    METRICS_HEADER,
+    METRICS_PATH,
+    ApiMetricsPeers,
+    valid_metrics_window_proof,
+)
 from autplay.runtime.http import (
     RequestRuntimeMiddleware,
     error_response,
@@ -229,6 +236,7 @@ def create_app(
         resource_io = resource_runtime.coordinator
     resolved_settings = settings or load_api_settings()
     runtime_metrics = metrics or RuntimeMetrics()
+    metrics_secret = resolved_settings.auth_signing_secret.get_secret_value().encode()
     engine = create_runtime_engine(resolved_settings)
     deletion_evidence = DeletionEvidenceRuntime(resolved_settings, engine)
     probe = readiness_probe or PostgreSQLReadinessProbe(engine)
@@ -825,6 +833,13 @@ def create_app(
                 backups=backups,
                 vault_low_disk_bytes=resolved_settings.vault_low_disk_bytes,
                 metrics=runtime_metrics,
+                metrics_peers=(
+                    ApiMetricsPeers.from_config(
+                        resolved_settings.admin_api_metrics_peers, metrics_secret
+                    )
+                    if resolved_settings.admin_api_metrics_peers is not None
+                    else None
+                ),
             )
         )
 
@@ -869,6 +884,15 @@ def create_app(
     async def prometheus_metrics() -> Response:
         content, content_type = runtime_metrics.render()
         return Response(content=content, headers={"Content-Type": content_type})
+
+    @app.get(METRICS_PATH, include_in_schema=False)
+    async def api_metrics_window(request: Request) -> Response:
+        headers = {"Cache-Control": "no-store"}
+        if not valid_metrics_window_proof(metrics_secret, request.headers.get(METRICS_HEADER, "")):
+            return Response(status_code=404, headers=headers)
+        return JSONResponse(
+            [asdict(bucket) for bucket in runtime_metrics.api_window_buckets()], headers=headers
+        )
 
     return app
 

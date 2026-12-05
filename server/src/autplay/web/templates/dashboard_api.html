@@ -12,7 +12,8 @@
 {% if api_traffic|default(none) %}
 <section data-api-traffic aria-labelledby="api-traffic-title">
   <div class="section-heading"><h2 id="api-traffic-title">{{ t('api_traffic_title') }}</h2></div>
-  <p class="page-summary">{{ t('api_traffic_window') }}</p>
+  <p class="page-summary">{{ t('api_traffic_combined_window' if api_traffic_combined|default(false) else 'api_traffic_window') }}</p>
+  {% if api_traffic_missing_peers|default(0) %}<p class="notice" role="status">{{ t('api_traffic_missing_peers') }}</p>{% endif %}
   {% if api_traffic.requests %}
   <div class="api-chart-grid">
     <figure class="section-card">
@@ -39,6 +40,6 @@
       </table>
     </div>
   </details>
-  {% else %}<p class="empty">{{ t('api_traffic_empty') }}</p>{% endif %}
+  {% elif not api_traffic_missing_peers|default(0) %}<p class="empty">{{ t('api_traffic_empty') }}</p>{% endif %}
 </section>
 {% endif %}

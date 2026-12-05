@@ -619,6 +619,8 @@
   "user_action_stale": "The account changed after this form was opened. Open its card again before confirming.",
   "api_traffic_title": "API performance",
   "api_traffic_window": "Last 30 minutes from this API process. Each bar represents one minute with requests.",
+  "api_traffic_combined_window": "Last 30 minutes across the configured API services. Each bar represents one minute with requests.",
+  "api_traffic_missing_peers": "Some API monitoring sources are unavailable. The metrics include only the sources that responded.",
   "api_latency_p95": "Latency p95",
   "api_server_errors": "5xx errors",
   "api_error_window_total": "Total over 30 minutes",
