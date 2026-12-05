@@ -114,12 +114,14 @@ class RuntimeMetrics:
         route: str,
         status_code: int,
         duration_seconds: float,
+        api_request: bool | None = None,
     ) -> None:
         """Record one request using only bounded, low-cardinality labels."""
 
         self._http_requests.labels(method, route, str(status_code)).inc()
         self._http_duration.labels(method, route).observe(duration_seconds)
-        if route.startswith("/api/v1/") and isfinite(duration_seconds) and duration_seconds >= 0:
+        in_api_window = route.startswith("/api/v1/") if api_request is None else api_request
+        if in_api_window and isfinite(duration_seconds) and duration_seconds >= 0:
             minute = int(time()) // 60
             slot = minute % _API_WINDOW_MINUTES
             with self._api_history_lock:

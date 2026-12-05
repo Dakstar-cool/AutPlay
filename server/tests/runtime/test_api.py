@@ -118,11 +118,13 @@ def test_internal_window_auth_and_histogram_merge() -> None:
     )
     with TestClient(app) as client:
         assert client.get(METRICS_PATH).status_code == 404
+        assert client.get("/api/v1/account/devices").status_code == 401
+        assert client.get("/api/v1/unmatched-test-route").status_code == 404
         proof = metrics_window_proof(AUTH_SECRET.encode(), int(time()) // 60)
         response = client.get(METRICS_PATH, headers={METRICS_HEADER: proof})
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
-        assert sum(response.json()[0]["counts"]) == 1
+        assert sum(sum(row["counts"]) for row in response.json()) == 2
 
 
 def test_public_access_composition_uses_the_dedicated_source_hmac_secret() -> None:
