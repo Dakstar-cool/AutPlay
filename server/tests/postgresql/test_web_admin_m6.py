@@ -10,6 +10,12 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
+from psycopg import Connection
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session, sessionmaker
+from starlette.testclient import TestClient
+
 from autplay.adapters.postgresql.admin_commands import SqlAlchemyAdminCommandRepository
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
 from autplay.adapters.postgresql.web_admin_uow import SqlAlchemyWebAdminUnitOfWorkFactory
@@ -19,11 +25,6 @@ from autplay.domain.web_admin import WebAdminError, WebSessionCredentials
 from autplay.entrypoints.admin_web_http import create_admin_web_router
 from autplay.runtime.web_security import canonical_form_request_hash, source_rate_key
 from autplay.web.renderer import AdminTemplateRenderer
-from fastapi import FastAPI
-from psycopg import Connection
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import Session, sessionmaker
-from starlette.testclient import TestClient
 
 NOW = datetime(2026, 8, 21, 12, 0, tzinfo=UTC)
 
@@ -60,6 +61,29 @@ def _seed_owner(connection: Connection[object]) -> tuple[UUID, UUID]:
     )
     connection.commit()
     return UUID(str(cast(tuple[object, ...], user)[0])), server_id
+
+
+def test_invitation_login_ignores_expired_browser_sessions(
+    web_service: WebAdminService, database_connection: Connection[object]
+) -> None:
+    user_id, _ = _seed_owner(database_connection)
+
+    def login(now: datetime) -> WebSessionCredentials:
+        invitation = web_service.issue_invitation(user_id, now=now)
+        challenge = web_service.begin_login(now=now)
+        return web_service.login(challenge, invitation.bearer, b"l" * 32, now=now)
+
+    for _ in range(8):
+        login(NOW)
+    with pytest.raises(WebAdminError, match="browser_invitation_unavailable"):
+        login(NOW)
+
+    later = NOW + timedelta(minutes=31)
+    credentials = login(later)
+    assert web_service.authenticate_safe_get(credentials.bearer, now=later).actor.user_id == user_id
+    assert database_connection.execute(
+        "SELECT count(*) FROM account.web_session WHERE revoked_at IS NULL"
+    ).fetchone() == (9,)
 
 
 def test_login_rotation_second_rotation_and_logout_receipt_are_atomic(

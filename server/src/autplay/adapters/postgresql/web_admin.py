@@ -250,7 +250,12 @@ class SqlAlchemyWebAdminRepository:
             return None
         active_sessions = self._session.scalars(
             select(WebSessionRow.web_session_id)
-            .where(WebSessionRow.user_id == invitation.user_id, WebSessionRow.revoked_at.is_(None))
+            .where(
+                WebSessionRow.user_id == invitation.user_id,
+                WebSessionRow.revoked_at.is_(None),
+                WebSessionRow.idle_expires_at > now,
+                WebSessionRow.absolute_expires_at > now,
+            )
             .order_by(WebSessionRow.web_session_id)
             .with_for_update()
         ).all()
