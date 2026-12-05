@@ -17,11 +17,13 @@ from sqlalchemy.orm import Session, sessionmaker
 from starlette.testclient import TestClient
 
 from autplay.adapters.postgresql.admin_commands import SqlAlchemyAdminCommandRepository
+from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
 from autplay.adapters.postgresql.web_admin_uow import SqlAlchemyWebAdminUnitOfWorkFactory
 from autplay.application.admin_commands import AdminCommandService
 from autplay.application.web_admin import WebAdminService
 from autplay.domain.web_admin import WebAdminError, WebSessionCredentials
+from autplay.entrypoints.admin_users_http import create_admin_users_router
 from autplay.entrypoints.admin_web_http import create_admin_web_router
 from autplay.runtime.web_security import canonical_form_request_hash, source_rate_key
 from autplay.web.renderer import AdminTemplateRenderer
@@ -84,6 +86,68 @@ def test_invitation_login_ignores_expired_browser_sessions(
     assert database_connection.execute(
         "SELECT count(*) FROM account.web_session WHERE revoked_at IS NULL"
     ).fetchone() == (9,)
+
+
+def test_admin_pages_read_fresh_session_during_authority_write_locks(
+    database_connection: Connection[object], database_url: str
+) -> None:
+    user_id, server_id = _seed_owner(database_connection)
+    engine = create_engine(database_url, connect_args={"options": "-c lock_timeout=500"})
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    web = WebAdminService(SqlAlchemyWebAdminUnitOfWorkFactory(sessions))
+    commands = AdminCommandService(SqlAlchemyAdminCommandRepository(sessions))
+    origin = "https://admin.test"
+    app = FastAPI()
+    app.include_router(
+        create_admin_users_router(
+            web=web,
+            directory=SqlAlchemyAdminUsers(sessions),
+            commands=commands,
+            renderer=AdminTemplateRenderer(),
+            origin=origin,
+        )
+    )
+    app.include_router(
+        create_admin_web_router(
+            web=web,
+            views=SqlAlchemyAdminViewService(sessions),
+            commands=commands,
+            renderer=AdminTemplateRenderer(),
+            origin=origin,
+            source_secret=b"m6-http-source-secret-is-distinct",
+        )
+    )
+    try:
+        token = web.login(web.begin_login(), web.issue_invitation(user_id).bearer, b"l" * 32)
+        earlier = datetime.now(UTC) - timedelta(minutes=6)
+        stale = web.login(
+            web.begin_login(now=earlier),
+            web.issue_invitation(user_id, now=earlier).bearer,
+            b"s" * 32,
+            now=earlier,
+        )
+        with TestClient(app, base_url=origin, follow_redirects=False) as client:
+            client.cookies.set("__Host-autplay_admin", token.bearer.decode())
+            with database_connection.transaction():
+                database_connection.execute(
+                    "SELECT 1 FROM account.server_instance WHERE server_instance_id=%s FOR UPDATE",
+                    (server_id,),
+                )
+                database_connection.execute(
+                    "SELECT 1 FROM account.user_account WHERE user_id=%s FOR UPDATE", (user_id,)
+                )
+                for path in ("/admin/", "/admin/jobs", "/admin/users", f"/admin/users/{user_id}"):
+                    assert client.get(path).status_code == 200
+                client.cookies.set("__Host-autplay_admin", stale.bearer.decode())
+                unavailable = client.get("/admin/jobs")
+                assert unavailable.status_code == 503
+                assert unavailable.headers["Retry-After"] == "3"
+                assert "database_unavailable" in unavailable.text
+            web.revoke_browser_session_local(user_id, token.actor.web_session_id, uuid4())
+            client.cookies.set("__Host-autplay_admin", token.bearer.decode())
+            assert client.get("/admin/users").status_code == 303
+    finally:
+        engine.dispose()
 
 
 def test_login_rotation_second_rotation_and_logout_receipt_are_atomic(

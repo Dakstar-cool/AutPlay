@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import Select, func, literal, select, union_all
+from sqlalchemy import Select, func, literal, select, text, union_all
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.models import DeviceRow, UserAccountRow, UserSessionRow
@@ -47,10 +47,40 @@ def _device(row: DeviceRow) -> ManagedDevice:
     )
 
 
-def _authorize(actor: WebActor, repository: SqlAlchemyResourcePolicyRepository) -> datetime:
+def _authorize(actor: WebActor, session: Session) -> datetime:
     if actor.role is not AccountRole.OWNER:
         raise WebAdminError("forbidden")
-    return repository.lock_actor(actor, None, mutation=False)
+    session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+    now = func.statement_timestamp()
+    observed_at = session.scalar(
+        select(now)
+        .select_from(WebSessionRow)
+        .join(UserAccountRow, UserAccountRow.user_id == WebSessionRow.user_id)
+        .where(
+            WebSessionRow.web_session_id == actor.web_session_id,
+            WebSessionRow.user_id == actor.user_id,
+            WebSessionRow.server_instance_id == actor.server_instance_id,
+            WebSessionRow.token_generation == actor.token_generation,
+            WebSessionRow.revoked_at.is_(None),
+            WebSessionRow.idle_expires_at > now,
+            WebSessionRow.absolute_expires_at > now,
+            UserAccountRow.role == "OWNER",
+            UserAccountRow.status == "ACTIVE",
+            UserAccountRow.deleted_at.is_(None),
+        )
+    )
+    if not isinstance(observed_at, datetime):
+        raise WebAdminError("authentication_required")
+    owners = session.scalars(
+        select(UserAccountRow.user_id).where(
+            UserAccountRow.role == "OWNER",
+            UserAccountRow.status == "ACTIVE",
+            UserAccountRow.deleted_at.is_(None),
+        )
+    ).all()
+    if owners != [actor.user_id]:
+        raise WebAdminError("forbidden")
+    return observed_at
 
 
 class SqlAlchemyAdminUsers:
@@ -61,7 +91,7 @@ class SqlAlchemyAdminUsers:
         self, actor: WebActor, after: UUID | None = None, *, identity: str = ""
     ) -> ManagedAccountPage:
         with self._sessions.begin() as session:
-            _authorize(actor, SqlAlchemyResourcePolicyRepository(session))
+            _authorize(actor, session)
             query = _accounts()
             if identity:
                 try:
@@ -92,7 +122,7 @@ class SqlAlchemyAdminUsers:
     ) -> ManagedAccountDetails:
         with self._sessions.begin() as session:
             repository = SqlAlchemyResourcePolicyRepository(session)
-            now = _authorize(actor, repository)
+            now = _authorize(actor, session)
             match = session.execute(
                 _accounts().where(UserAccountRow.user_id == target)
             ).one_or_none()
@@ -125,7 +155,7 @@ class SqlAlchemyAdminUsers:
 
     def device(self, actor: WebActor, account: UUID, device: UUID) -> ManagedDevice:
         with self._sessions.begin() as session:
-            _authorize(actor, SqlAlchemyResourcePolicyRepository(session))
+            _authorize(actor, session)
             row = session.scalar(
                 select(DeviceRow).where(DeviceRow.user_id == account, DeviceRow.device_id == device)
             )

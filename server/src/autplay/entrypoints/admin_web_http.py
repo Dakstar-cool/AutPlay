@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
@@ -475,6 +475,8 @@ def create_admin_web_router(
             )
             actor = authenticated.actor
             dashboard_value = views.dashboard(actor)
+        except OperationalError:
+            return error("database_unavailable", 503, retry_after=3)
         except WebAdminError:
             value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
             cookies.clear_session(value)
@@ -1262,6 +1264,8 @@ def create_admin_web_router(
                 request.cookies.get(cookies.session_name, "").encode()
             )
             actor = authenticated.actor
+        except OperationalError:
+            return error("database_unavailable", 503, retry_after=3)
         except WebAdminError:
             value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
             cookies.clear_session(value)
@@ -1317,6 +1321,8 @@ def create_admin_web_router(
                         page_value, surface, locale=locale, session_filters=session_filters
                     )
                     template = "table.html"
+        except OperationalError:
+            return error("database_unavailable", 503, retry_after=3)
         except ValueError, WebAdminError:
             return error("admin_surface_unavailable", 404)
         value = response(
@@ -1343,6 +1349,10 @@ def create_admin_web_router(
         try:
             web.authenticate_safe_get(
                 request.cookies.get(cookies.session_name, "").encode(), head=True
+            )
+        except OperationalError:
+            return apply_admin_security_headers(
+                Response(status_code=503, headers={"Retry-After": "3"})
             )
         except WebAdminError:
             value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
