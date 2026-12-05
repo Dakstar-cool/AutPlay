@@ -192,6 +192,8 @@ def test_dashboard_names_all_bounded_health_components() -> None:
         "component_postgresql",
         "component_worker",
         "component_vault",
+        "component_job_queue",
+        "component_backup",
     ]
     html = AdminTemplateRenderer().render(
         "dashboard.html", locale="en", context=_base("dashboard", "en") | context

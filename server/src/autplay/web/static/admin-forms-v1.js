@@ -1,5 +1,29 @@
 "use strict";
 
+function applyAdminTheme(theme) {
+  const light = theme === "light";
+  document.documentElement.dataset.adminTheme = light ? "light" : "dark";
+  const button = document.querySelector("[data-theme-toggle]");
+  if (button instanceof HTMLButtonElement) {
+    button.setAttribute("aria-pressed", String(light));
+    button.hidden = false;
+  }
+}
+
+function restoreAdminTheme() {
+  let theme = "dark";
+  try { theme = localStorage.getItem("autplay.admin.theme") || theme; } catch (_) { /* Optional preference. */ }
+  applyAdminTheme(theme);
+}
+
+restoreAdminTheme();
+document.addEventListener("click", (event) => {
+  if (!(event.target instanceof Element) || !event.target.closest("[data-theme-toggle]")) return;
+  const theme = document.documentElement.dataset.adminTheme === "light" ? "dark" : "light";
+  applyAdminTheme(theme);
+  try { localStorage.setItem("autplay.admin.theme", theme); } catch (_) { /* Optional preference. */ }
+});
+
 function syncBackupScheduleControls(root) {
   const mode = root.querySelector("#backup-schedule-mode");
   const automatic = root.querySelector("[data-backup-automatic-schedule]");
@@ -52,6 +76,7 @@ document.addEventListener("submit", async (event) => {
     if (!response.headers.get("content-type")?.startsWith("text/html")) throw new Error("ADMIN_ACTION_FAILED");
     const result = new DOMParser().parseFromString(await response.text(), "text/html");
     document.replaceChild(document.importNode(result.documentElement, true), document.documentElement);
+    restoreAdminTheme();
     syncBackupScheduleControls(document);
     document.getElementById("main")?.focus();
   } catch {

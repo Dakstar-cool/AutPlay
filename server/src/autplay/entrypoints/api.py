@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 
+from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.artist_onboarding import ArtistOnboarding
 from autplay.adapters.postgresql.media_source import SystemElapsedClock
 from autplay.adapters.postgresql.media_source_runtime import MediaSourceDatabaseRuntime
@@ -26,6 +27,7 @@ from autplay.adapters.postgresql.readiness import (
     ReadinessProbe,
     ReadinessResult,
 )
+from autplay.adapters.postgresql.resource_policy import SqlAlchemyResourcePolicyUnitOfWorkFactory
 from autplay.adapters.postgresql.runtime_database import create_runtime_engine
 from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
@@ -45,6 +47,7 @@ from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.playlist_shares import PlaylistShares
 from autplay.application.profile_pairing import ProfilePairingService
 from autplay.application.public_access import PublicAccessService
+from autplay.application.resource_policy import ResourcePolicyService
 from autplay.application.social import SocialService
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.track_metadata import TrackMetadataService
@@ -56,6 +59,7 @@ from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.entrypoints.account_deletion_http import create_account_deletion_router
 from autplay.entrypoints.account_recovery_http import create_account_recovery_router
 from autplay.entrypoints.acquisition_control_http import create_acquisition_control_router
+from autplay.entrypoints.admin_users_http import create_admin_users_router
 from autplay.entrypoints.admin_web_http import (
     AdminCommandsHttp,
     AdminViewsHttp,
@@ -153,6 +157,7 @@ from autplay.entrypoints.recommendation_http import (
 )
 from autplay.entrypoints.resource_admission_http import create_resource_admission_router
 from autplay.entrypoints.resource_composition import ResourceIoRuntime
+from autplay.entrypoints.resource_policy_web_http import create_resource_policy_web_router
 from autplay.entrypoints.self_device_pairing_http import create_self_device_pairing_router
 from autplay.entrypoints.social_http import create_social_router
 from autplay.entrypoints.sync_binding_v2_http import (
@@ -760,12 +765,46 @@ def create_app(
                     discovery=discovery,
                 )
             )
+        admin_sessions = sessionmaker(engine, expire_on_commit=False)
+        admin_commands = build_admin_command_service(engine)
+        app.include_router(
+            create_admin_users_router(
+                web=web,
+                directory=SqlAlchemyAdminUsers(admin_sessions),
+                commands=admin_commands,
+                renderer=admin_renderer or AdminTemplateRenderer(),
+                origin=origin,
+                acquisition_enabled=acquisition is not None,
+                discovery_enabled=discovery is not None,
+                discovery_automation_enabled=(
+                    discovery is not None and resolved_settings.discovery_automation_enabled
+                ),
+                passkeys_enabled=passkeys is not None,
+                quotas_enabled=resource_io is not None,
+            )
+        )
+        if resource_io is not None:
+            app.include_router(
+                create_resource_policy_web_router(
+                    web=web,
+                    policy=ResourcePolicyService(
+                        SqlAlchemyResourcePolicyUnitOfWorkFactory(admin_sessions)
+                    ),
+                    renderer=admin_renderer or AdminTemplateRenderer(),
+                    origin=origin,
+                    passkeys_enabled=passkeys is not None,
+                    discovery_enabled=discovery is not None,
+                    discovery_automation_enabled=(
+                        discovery is not None and resolved_settings.discovery_automation_enabled
+                    ),
+                )
+            )
         app.include_router(
             create_admin_web_router(
                 web=web,
                 views=admin_view_service
                 or build_admin_view_service(engine, vault_root=resolved_settings.vault_root),
-                commands=admin_command_service or build_admin_command_service(engine),
+                commands=admin_command_service or admin_commands,
                 renderer=admin_renderer or AdminTemplateRenderer(),
                 origin=origin,
                 mobile_api_origin=resolved_settings.profile_api_origin,
@@ -781,6 +820,11 @@ def create_app(
                     DeviceAdmissionWebAdapter(pairing) if pairing is not None else None
                 ),
                 passkeys_enabled=passkeys is not None,
+                users_enabled=True,
+                quotas_enabled=resource_io is not None,
+                backups=backups,
+                vault_low_disk_bytes=resolved_settings.vault_low_disk_bytes,
+                metrics=runtime_metrics,
             )
         )
 

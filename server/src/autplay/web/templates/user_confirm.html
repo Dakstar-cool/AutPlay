@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% set labels = {'disable': 'user_disable_account', 'suspend': 'user_suspend_account', 'restore': 'user_restore_account', 'revoke': 'revoke_access'} %}
+{% set consequences = {'disable': 'user_disable_consequence', 'suspend': 'user_suspend_consequence', 'restore': 'user_restore_consequence', 'revoke': 'user_revoke_device_consequence'} %}
+{% block content %}
+<section class="auth-card danger-zone" aria-labelledby="confirm-title">
+  <h1 id="confirm-title">{{ t(labels[action]) }}</h1>
+  <dl class="facts">
+    <div><dt>{{ t('users_identity') }}</dt><dd><code>{{ account.label }}</code></dd></div>
+    {% if device %}<div><dt>{{ t('name') }}</dt><dd>{{ device.name }}</dd></div>{% endif %}
+  </dl>
+  <p>{{ t(consequences[action]) }}</p>
+  {% if action == 'disable' %}<p>{{ t('user_disable_social_consequence') }}</p>{% endif %}
+  <form method="post" action="{{ action_path }}?lang={{ locale }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="operation_id" value="{{ operation_id }}">
+    {% if action in ('suspend', 'restore') %}<input type="hidden" name="account_version" value="{{ account.version }}">{% endif %}
+    <button{% if action != 'restore' %} class="danger"{% endif %} type="submit">{{ t('user_confirm_change') }}</button>
+    <a class="button secondary" href="/admin/users/{{ account.user_id }}?lang={{ locale }}">{{ t('cancel') }}</a>
+  </form>
+</section>
+{% endblock %}

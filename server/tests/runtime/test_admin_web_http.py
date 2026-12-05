@@ -8,6 +8,9 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import FastAPI
+from starlette.testclient import TestClient
+
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import LoginChallenge
 from autplay.domain.admin_commands import AdminCommand
@@ -35,8 +38,6 @@ from autplay.entrypoints.admin_web_http import (
     create_admin_web_router,
 )
 from autplay.web.renderer import AdminTemplateRenderer
-from fastapi import FastAPI
-from starlette.testclient import TestClient
 
 
 class _Renderer:
@@ -912,8 +913,18 @@ def test_health_fragment_has_identical_authentication_and_cookie_rotation() -> N
     web.rotate = True
     fragment = client.get("/admin/?lang=ru&fragment=health")
     assert fragment.status_code == 200
-    assert fragment.text.count('data-component="') == 4
+    assert fragment.text.count('data-component="') == 6
+    assert 'data-component="component_job_queue"' in fragment.text
+    assert 'data-component="component_backup"' in fragment.text
     assert "<html" not in fragment.text
     assert "rotated" in fragment.headers["set-cookie"]
     assert fragment.headers["cache-control"] == "no-store"
     assert "content-security-policy" in fragment.headers
+    web.actor = replace(web.actor, role=AccountRole.ADMIN)
+    web.rotate = False
+    client.cookies.clear()
+    client.cookies.set("__Host-autplay_admin", "session")
+    admin = client.get("/admin/?lang=ru&fragment=health")
+    assert admin.status_code == 200
+    assert 'data-component="component_job_queue"' in admin.text
+    assert 'data-component="component_backup"' not in admin.text

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+
 from autplay.application.backup_control import (
     BackupControlService,
     BackupSnapshot,
@@ -98,6 +100,36 @@ def test_owner_configures_weekly_automatic_schedule(tmp_path: Path) -> None:
     assert persisted["schedule_mode"] == "automatic"
     assert persisted["schedule_weekday"] == 7
     assert persisted["schedule_hour"] == 3
+
+
+def test_last_success_survives_next_request_and_failed_agent_status(tmp_path: Path) -> None:
+    service = BackupControlService(tmp_path / "control", _targets())
+    actor = _actor()
+    policy = service.configure(
+        actor,
+        target_id="workstation-usb-e",
+        max_backup_bytes=140 * 1024**3,
+        warning_percent=90,
+        expected_revision=0,
+    )
+    assert service.last_successful_backup_at(actor) is None
+    completed = "2026-09-20T18:06:29Z"
+    path = service.root / "status.json"
+    status = {
+        "state": "COMPLETED",
+        "backup_id": "admin-target-20260920T180629Z",
+        "target_id": policy.target_id,
+        "bytes_written": 100,
+        "updated_at": completed,
+    }
+    path.write_text(json.dumps(status), encoding="utf-8")
+    assert service.last_successful_backup_at(actor) == datetime.fromisoformat(completed)
+    service.request(actor, uuid4(), policy.revision)
+    assert service.snapshot(actor).status.state == "REQUESTED"
+    path.write_text(json.dumps({**status, "state": "FAILED"}), encoding="utf-8")
+    assert service.last_successful_backup_at(actor) == datetime.fromisoformat(completed)
+    with pytest.raises(WebAdminError, match="forbidden"):
+        service.last_successful_backup_at(_actor(AccountRole.ADMIN))
 
 
 @pytest.mark.parametrize(

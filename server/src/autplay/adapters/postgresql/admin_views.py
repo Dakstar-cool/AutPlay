@@ -33,6 +33,7 @@ from autplay.domain.admin_views import (
     AdminImportItem,
     AdminInvitationItem,
     AdminJobItem,
+    AdminJobQueue,
     AdminPage,
     AdminReviewItem,
     AdminSessionFilters,
@@ -41,6 +42,7 @@ from autplay.domain.admin_views import (
     AdminVaultStatus,
     AdminWorkerHealth,
 )
+from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor, WebAdminError
 
 from .admin_vault_issues import vault_issue_groups
@@ -61,6 +63,12 @@ class PostgreSqlAdminViews:
                 "Unavailable", False, 0, False, postgresql_ready=True, vault_status="UNKNOWN"
             )
         vault = self._vault_status(actor)
+        queue = select(func.min(JobRow.created_at), func.statement_timestamp()).where(
+            JobRow.state.in_(("QUEUED", "RETRY_WAIT"))
+        )
+        if actor.role is not AccountRole.OWNER:
+            queue = queue.where(JobRow.user_id == actor.user_id)
+        oldest_queued_at, observed_at = self._session.execute(queue).one()
         vault_status = (
             "DEGRADED"
             if (
@@ -119,6 +127,7 @@ class PostgreSqlAdminViews:
             vault_status=vault_status,
             worker=worker,
             vault=vault,
+            queue=AdminJobQueue(oldest_queued_at, observed_at),
         )
 
     def confirmation_target(

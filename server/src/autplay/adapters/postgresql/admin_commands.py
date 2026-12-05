@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.models import (
@@ -17,6 +17,8 @@ from autplay.adapters.postgresql.models import (
 from autplay.adapters.postgresql.models.profile_pairing import (
     EnrollmentInvitationRow,
     ServerInstanceRow,
+    TrustedDeviceKeyRow,
+    TrustedDeviceReenrollmentChallengeRow,
 )
 from autplay.adapters.postgresql.models.web_admin import WebSessionRow, WebTerminalReceiptRow
 from autplay.adapters.postgresql.resource_limits import (
@@ -24,9 +26,21 @@ from autplay.adapters.postgresql.resource_limits import (
     terminate_resource_authority,
     terminate_retired_session,
 )
-from autplay.domain.admin_commands import AdminCommand
+from autplay.domain.admin_commands import (
+    MANAGED_ACCOUNT_DISABLED,
+    MANAGED_ACCOUNT_RESTORED,
+    MANAGED_ACCOUNT_SUSPENDED,
+    MANAGED_DEVICE_REVOKED,
+    AdminCommand,
+)
 from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebAdminError
+
+_ACCOUNT_TRANSITIONS = {
+    MANAGED_ACCOUNT_DISABLED: ({"ACTIVE", "DISABLED"}, "DISABLED"),
+    MANAGED_ACCOUNT_SUSPENDED: ({"ACTIVE"}, "SUSPENDED"),
+    MANAGED_ACCOUNT_RESTORED: ({"SUSPENDED"}, "ACTIVE"),
+}
 
 
 class SqlAlchemyAdminCommandRepository:
@@ -36,13 +50,27 @@ class SqlAlchemyAdminCommandRepository:
         self._sessions = sessions
 
     def execute(self, command: AdminCommand, *, action: str, target_type: str) -> dict[str, object]:
+        transition = _ACCOUNT_TRANSITIONS.get(action)
+        managed = transition is not None or action == MANAGED_DEVICE_REVOKED
+        if managed != (command.managed_user_id is not None):
+            raise WebAdminError("forbidden")
+        subject_id = command.managed_user_id or command.actor.user_id
         with self._sessions.begin() as session:
             # Lock order: server instance, admission, account, browser session, target, receipt.
             instance = session.get(
                 ServerInstanceRow, command.actor.server_instance_id, with_for_update=True
             )
             lock_resource_admission(session)
-            account = session.get(UserAccountRow, command.actor.user_id, with_for_update=True)
+            accounts = {
+                row.user_id: row
+                for row in session.scalars(
+                    select(UserAccountRow)
+                    .where(UserAccountRow.user_id.in_({command.actor.user_id, subject_id}))
+                    .order_by(UserAccountRow.user_id)
+                    .with_for_update()
+                )
+            }
+            account = accounts.get(command.actor.user_id)
             web = session.get(WebSessionRow, command.actor.web_session_id, with_for_update=True)
             now = session.scalar(select(func.clock_timestamp()))
             if not isinstance(now, datetime):
@@ -63,6 +91,15 @@ class SqlAlchemyAdminCommandRepository:
                 or web.token_issued_at <= now - timedelta(minutes=15)
             ):
                 raise WebAdminError("authentication_required")
+            subject = accounts.get(subject_id)
+            if managed and (
+                command.actor.role is not AccountRole.OWNER
+                or account.role != AccountRole.OWNER.value
+                or subject is None
+                or subject.role == AccountRole.OWNER.value
+                or subject.deleted_at is not None
+            ):
+                raise WebAdminError("forbidden")
 
             receipt = session.get(WebTerminalReceiptRow, command.operation_id, with_for_update=True)
             if receipt is not None:
@@ -80,18 +117,46 @@ class SqlAlchemyAdminCommandRepository:
                     raise WebAdminError("operation_conflict")
                 return _result(command.operation_id, receipt.outcome, receipt.terminal_at)
 
-            target = self._lock_target(session, command, target_type)
-            already_terminal = _terminal(target, now)
-            terminal_at = _terminal_at(target, now)
+            target_status = None
+            if transition is not None:
+                if (
+                    subject is None
+                    or subject.user_id != command.target_id
+                    or target_type != "USER_ACCOUNT"
+                ):
+                    raise WebAdminError("forbidden")
+                allowed, target_status = transition
+                if subject.status not in allowed:
+                    raise WebAdminError("forbidden")
+                if action != MANAGED_ACCOUNT_DISABLED and (
+                    subject.row_version != command.expected_account_version
+                ):
+                    raise WebAdminError("operation_conflict")
+                target: TargetRow = subject
+            else:
+                target = self._lock_target(session, command, target_type, subject_id)
+            if (
+                managed
+                and isinstance(target, DeviceRow)
+                and subject is not None
+                and subject.status != "ACTIVE"
+            ):
+                raise WebAdminError("forbidden")
+            already_terminal = _terminal(target, now, target_status)
+            terminal_at = _terminal_at(target, now, target_status)
             if not already_terminal:
                 if isinstance(target, EnrollmentInvitationRow):
                     target.cancelled_at = now
                 elif isinstance(target, DeviceRow):
                     target.revoked_at = now
+                    if managed and target.public_key_thumbprint_sha256 is not None:
+                        _remove_managed_device_trust(
+                            session, subject_id, target.public_key_thumbprint_sha256, now
+                        )
                     for row in session.scalars(
                         select(UserSessionRow)
                         .where(
-                            UserSessionRow.user_id == command.actor.user_id,
+                            UserSessionRow.user_id == subject_id,
                             UserSessionRow.device_id == command.target_id,
                             UserSessionRow.revoked_at.is_(None),
                         )
@@ -100,10 +165,19 @@ class SqlAlchemyAdminCommandRepository:
                         row.revoked_at = now
                     terminate_resource_authority(
                         session,
-                        command.actor.user_id,
+                        subject_id,
                         now,
                         device_id=command.target_id,
                     )
+                elif isinstance(target, UserAccountRow):
+                    assert target_status is not None
+                    target.status = target_status
+                    target.updated_at = now
+                    if target_status != "ACTIVE":
+                        _revoke_account_sessions(
+                            session, subject_id, command.actor.server_instance_id, now
+                        )
+                        terminate_resource_authority(session, subject_id, now)
                 else:
                     target.revoked_at = now
                     terminate_retired_session(session, target, now)
@@ -143,7 +217,9 @@ class SqlAlchemyAdminCommandRepository:
             )
             return _result(command.operation_id, outcome, terminal_at)
 
-    def _lock_target(self, session: Session, command: AdminCommand, target_type: str) -> TargetRow:
+    def _lock_target(
+        self, session: Session, command: AdminCommand, target_type: str, subject_id: UUID
+    ) -> TargetRow:
         if target_type == "ENROLLMENT_INVITATION":
             invitation = session.scalar(
                 select(EnrollmentInvitationRow)
@@ -160,7 +236,7 @@ class SqlAlchemyAdminCommandRepository:
                 select(DeviceRow)
                 .where(
                     DeviceRow.device_id == command.target_id,
-                    DeviceRow.user_id == command.actor.user_id,
+                    DeviceRow.user_id == subject_id,
                 )
                 .with_for_update()
             )
@@ -180,16 +256,58 @@ class SqlAlchemyAdminCommandRepository:
         raise WebAdminError("forbidden")
 
 
-type TargetRow = EnrollmentInvitationRow | DeviceRow | UserSessionRow
+type TargetRow = EnrollmentInvitationRow | DeviceRow | UserSessionRow | UserAccountRow
 
 
-def _terminal(row: TargetRow, now: datetime) -> bool:
+def _remove_managed_device_trust(
+    session: Session, user_id: UUID, thumbprint: bytes, now: datetime
+) -> None:
+    trust = session.get(TrustedDeviceKeyRow, (user_id, thumbprint), with_for_update=True)
+    if trust is not None and trust.removed_at is None:
+        trust.removed_at = now
+        trust.revision += 1
+    challenge = TrustedDeviceReenrollmentChallengeRow
+    session.execute(
+        update(challenge)
+        .where(
+            challenge.user_id == user_id,
+            challenge.device_key_thumbprint_sha256 == thumbprint,
+            challenge.consumed_at.is_(None),
+        )
+        .values(consumed_at=now)
+    )
+
+
+def _revoke_account_sessions(
+    session: Session, user_id: UUID, server_id: UUID, now: datetime
+) -> None:
+    session.execute(
+        update(UserSessionRow)
+        .where(UserSessionRow.user_id == user_id, UserSessionRow.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    session.execute(
+        update(WebSessionRow)
+        .where(
+            WebSessionRow.user_id == user_id,
+            WebSessionRow.server_instance_id == server_id,
+            WebSessionRow.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+
+
+def _terminal(row: TargetRow, now: datetime, target_status: str | None) -> bool:
+    if isinstance(row, UserAccountRow):
+        return row.status == target_status
     if isinstance(row, EnrollmentInvitationRow):
         return row.cancelled_at is not None or row.consumed_at is not None or row.expires_at <= now
     return row.revoked_at is not None
 
 
-def _terminal_at(row: TargetRow, now: datetime) -> datetime:
+def _terminal_at(row: TargetRow, now: datetime, target_status: str | None) -> datetime:
+    if isinstance(row, UserAccountRow):
+        return row.updated_at if row.status == target_status else now
     if isinstance(row, EnrollmentInvitationRow):
         return (
             row.cancelled_at

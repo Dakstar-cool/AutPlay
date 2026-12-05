@@ -2,10 +2,53 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from math import ceil, isfinite
+from threading import Lock
+from time import time
 
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram
 from prometheus_client.exposition import generate_latest
+
+_API_WINDOW_MINUTES = 30
+_BUCKETS = Histogram.DEFAULT_BUCKETS
+
+
+@dataclass(frozen=True, slots=True)
+class ApiMetricPoint:
+    started_at: datetime
+    requests: int
+    server_errors: int
+    p95_ms: float | None
+
+
+@dataclass(slots=True)
+class _ApiMinute:
+    minute: int
+    requests: int = 0
+    server_errors: int = 0
+    buckets: list[int] = field(default_factory=lambda: [0] * len(_BUCKETS))
+    maximum_seconds: float = 0.0
+
+    def observe(self, status_code: int, duration_seconds: float) -> None:
+        self.requests += 1
+        self.server_errors += int(500 <= status_code < 600)
+        self.buckets[bisect_left(_BUCKETS, duration_seconds)] += 1
+        self.maximum_seconds = max(self.maximum_seconds, duration_seconds)
+
+    def p95_ms(self) -> float | None:
+        rank = ceil(self.requests * 0.95)
+        lower = 0.0
+        cumulative = 0
+        for upper, count in zip(_BUCKETS, self.buckets, strict=True):
+            if count and cumulative + count >= rank:
+                ceiling = min(upper, self.maximum_seconds)
+                return 1000 * (lower + (ceiling - lower) * (rank - cumulative) / count)
+            cumulative += count
+            lower = upper
+        return None
 
 
 @dataclass(slots=True)
@@ -18,6 +61,10 @@ class RuntimeMetrics:
     _readiness: Gauge = field(init=False, repr=False)
     _wave_timing: Histogram = field(init=False, repr=False)
     _wave_failures: Counter = field(init=False, repr=False)
+    _api_minutes: list[_ApiMinute | None] = field(
+        default_factory=lambda: [None] * _API_WINDOW_MINUTES, init=False, repr=False
+    )
+    _api_history_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._http_requests = Counter(
@@ -63,6 +110,33 @@ class RuntimeMetrics:
 
         self._http_requests.labels(method, route, str(status_code)).inc()
         self._http_duration.labels(method, route).observe(duration_seconds)
+        if route.startswith("/api/v1/") and isfinite(duration_seconds) and duration_seconds >= 0:
+            minute = int(time()) // 60
+            slot = minute % _API_WINDOW_MINUTES
+            with self._api_history_lock:
+                sample = self._api_minutes[slot]
+                if sample is None or sample.minute != minute:
+                    sample = _ApiMinute(minute)
+                    self._api_minutes[slot] = sample
+                sample.observe(status_code, duration_seconds)
+
+    def api_history(self) -> tuple[ApiMetricPoint, ...]:
+        """Return 30 minute buckets from the same API observations as Prometheus."""
+        current = int(time()) // 60
+        points = []
+        with self._api_history_lock:
+            for minute in range(current - _API_WINDOW_MINUTES + 1, current + 1):
+                started_at = datetime.fromtimestamp(minute * 60, UTC)
+                sample = self._api_minutes[minute % _API_WINDOW_MINUTES]
+                if sample is None or sample.minute != minute:
+                    points.append(ApiMetricPoint(started_at, 0, 0, None))
+                    continue
+                points.append(
+                    ApiMetricPoint(
+                        started_at, sample.requests, sample.server_errors, sample.p95_ms()
+                    )
+                )
+        return tuple(points)
 
     def set_readiness(self, component: str, *, ready: bool) -> None:
         """Publish the last readiness state of one required component."""
@@ -87,4 +161,4 @@ class RuntimeMetrics:
         return generate_latest(self.registry), CONTENT_TYPE_LATEST
 
 
-__all__ = ("RuntimeMetrics",)
+__all__ = ("ApiMetricPoint", "RuntimeMetrics")

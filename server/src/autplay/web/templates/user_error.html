@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="auth-card" aria-labelledby="user-error-title">
+  <h1 id="user-error-title">{{ t('user_identity_unavailable') }}</h1>
+  <p>{{ t(error_key) }}</p>
+  <a class="button secondary" href="/admin/users?lang={{ locale }}">{{ t('nav_users') }}</a>
+</section>
+{% endblock %}

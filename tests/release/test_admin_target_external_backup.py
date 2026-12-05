@@ -356,3 +356,31 @@ def test_remote_control_missing_status_is_an_idle_noop(
     )
 
     assert reporter.request_is_pending() is False
+
+
+def test_remote_reporter_preserves_completion_across_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    old_success = "2026-09-20T18:06:29Z"
+    new_success = "2026-09-21T18:06:29Z"
+    documents = {
+        "status.json": {"state": "COMPLETED", "backup_id": "previous", "updated_at": old_success}
+    }
+    reporter = tool.RemoteControlReporter("operator@example", "/srv/backup-control", "usb", "test")
+    monkeypatch.setattr(reporter, "_read_optional_document", documents.get)
+    monkeypatch.setattr(reporter, "_write_document", documents.__setitem__)
+    monkeypatch.setattr(tool, "_utc_now", lambda: new_success)
+    fields = dict(
+        bytes_written=100,
+        available_bytes=1024**3,
+        max_backup_bytes=1024**3,
+        warning_percent=90,
+        message_code=None,
+    )
+    reporter.update("RUNNING", **fields)
+    previous_marker = documents["last-success.json"]
+    assert tool.datetime.fromisoformat(previous_marker["completed_at"]) == tool.datetime.fromisoformat(
+        old_success
+    )
+    reporter.update("FAILED", **fields)
+    assert documents["last-success.json"] == previous_marker
+    reporter.update("COMPLETED", **fields)
+    assert documents["last-success.json"]["completed_at"] == new_success

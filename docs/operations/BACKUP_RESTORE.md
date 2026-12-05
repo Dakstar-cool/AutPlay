@@ -63,6 +63,11 @@ raises the Web alert at the configured threshold and terminates the stream befor
 On any failure it attempts to restore the exact prior runtime; `--leave-stopped` is reserved for an
 immediately following isolated restore/deployment window.
 
+Once the generation is published, the agent stores its completion time in `last-success.json`
+in the same spool. The Admin overview reads this timestamp independently of the current attempt,
+so a queued, running, or failed backup leaves the previous completion visible. Upgrade the
+storage agent alongside Admin Web to record future completions this way.
+
 Every run creates a new timestamped generation with exclusive-create semantics. The agent refuses
 to start when either its `.incomplete` directory or final directory already exists and never
 truncates a prior generation. An interrupted streamed dump or tar is deliberately not resumable:
