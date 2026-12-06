@@ -150,6 +150,8 @@ class InternetMetadataDiscoveryUiTest {
         } }
         waitTag("source-actions-song")
         compose.onNodeWithContentDescription(context.getString(R.string.music_add_download)).performClick()
+        waitTag("download-target-vault-phone")
+        compose.onNodeWithTag("download-target-vault-phone").performClick()
         assertEquals(listOf(WorkRequest(BINDING.serverProfileId.value, "search", "song", true)), work.requests.toList())
         status.value = InternetMusicWorkStatus(listOf(WorkInfo.State.RUNNING))
         waitTag("source-progress-song")

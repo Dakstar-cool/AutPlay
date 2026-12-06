@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.ui.HomeSwipeTargets
+import app.autplay.ui.ShareTrackDialog
 import app.autplay.ui.queue.QueueEditorUiActions
 import app.autplay.ui.queue.QueueEditorUiState
 
@@ -42,6 +43,7 @@ internal data class NowPlayingRouteActions(
     val playlistActions: ManualPlaylistActions = ManualPlaylistActions(),
     val openArtist: (String) -> Unit = {},
     val chooseArtists: (() -> Unit)? = null,
+    val openFallbackArtist: (() -> Unit)? = null,
     val toggleRoomPlayback: (() -> Unit)? = null,
 )
 
@@ -62,13 +64,15 @@ internal fun NowPlayingRouteRenderer(
     serverConnection: PlayerServerConnection = PlayerServerConnection.Offline,
     transferId: String? = null,
     onOpenHistory: (() -> Unit)? = null,
-    onOpenWaveRoom: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
 ) {
     val network = LocalContext.current.getSystemService(android.net.ConnectivityManager::class.java)
     val online by remember(network) { app.autplay.networkAvailability(network) }
         .collectAsState(initial = network.activeNetwork != null)
     var playlistTrack by rememberSaveable { mutableStateOf<String?>(null) }
     playlistTrack?.let { AddTrackToPlaylistDialog(it, actions.playlists, actions.playlistActions, { playlistTrack = null }) }
+    var shareTrack by rememberSaveable { mutableStateOf<String?>(null) }
+    shareTrack?.let { ShareTrackDialog(it) { shareTrack = null } }
     val context = LocalContext.current
     val permission = app.autplay.playback.phoneAudioReadPermission
     var requestedEntry by rememberSaveable { mutableStateOf<String?>(null) }
@@ -89,11 +93,13 @@ internal fun NowPlayingRouteRenderer(
         }) else null,
         artists = actions.artists,
         onAddToPlaylist = state.localTrackRefId?.let { { playlistTrack = it } },
+        onShareTrack = state.localTrackRefId?.let { { shareTrack = it } },
         onOpenArtist = actions.openArtist,
         onChooseArtists = actions.chooseArtists,
+        onOpenFallbackArtist = actions.openFallbackArtist,
         onTogglePlayPause = actions.togglePlayPause,
         onToggleRoomPlayback = actions.toggleRoomPlayback,
-        onOpenWaveRoom = onOpenWaveRoom,
+        onOpenSettings = onOpenSettings,
         onToggleShuffle = actions.toggleShuffle,
         onCycleRepeat = actions.cycleRepeat,
         onPrevious = onPrevious,

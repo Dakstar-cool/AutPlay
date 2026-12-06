@@ -61,6 +61,7 @@ internal data class ProfilePairingUiState(
     val accountLabel: String? = null,
     val deviceLabel: String? = null,
     val pendingSyncCount: Int = 0,
+    val syncAttentionCount: Int = 0,
     val devices: List<app.autplay.application.profilepairing.DeviceSummary> = emptyList(),
     val sessions: List<String> = emptyList(),
     /** Runtime-owned trust gate; no enrollment bearer entry is rendered before trust confirmation. */
@@ -221,12 +222,7 @@ internal fun ProfilePairingScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         if (showHero) PersonalServerHero(state)
-        state.portableAccount?.let { account ->
-            if (!account.bound || account.status.publicId != null) PortableAccountCard(account, actions.portableAccount)
-            else OutlinedButton(onClick = { pendingConfirmation = ProfileRemoteAction.LOGOUT_CURRENT }) {
-                Text(stringResource(R.string.account_sign_out))
-            }
-        }
+        state.portableAccount?.let { account -> PortableAccountCard(account, actions.portableAccount) }
         state.selfPairing?.let { SelfPairingCard(it, actions.selfPairing) }
         state.accountRecovery?.let { AccountRecoveryCard(it, actions.accountRecovery) }
         state.accountDeletion?.let { AccountDeletionCard(it, actions.accountDeletion) }
@@ -884,6 +880,8 @@ private fun ConnectedProfile(
                 state.pendingSyncCount,
             ),
         )
+    }
+    if (state.pendingSyncCount > 0 || state.syncAttentionCount > 0) {
         Button(onClick = actions.openSync) { Text(stringResource(R.string.profile_open_sync)) }
     }
     if (state.devices.isNotEmpty()) {

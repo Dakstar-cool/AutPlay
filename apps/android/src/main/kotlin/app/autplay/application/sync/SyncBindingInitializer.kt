@@ -59,6 +59,12 @@ class SyncBindingInitializer(
         ).also { database.syncDao().upsertCursor(it) }
     }
 
+    /** Manual retry releases interrupted events in the active lineage with their original wire identity. */
+    suspend fun retryInterruptedEvents(binding: ClientEventBinding) {
+        val cursor = ensure(binding)
+        database.journalDao().requeueInterruptedSync(cursor.journalLineageId)
+    }
+
     /** Requests a fresh owner snapshot while preserving the incremental cursor until cutover. */
     suspend fun requestFullSnapshot(binding: ClientEventBinding): SyncCursorEntity =
         database.withWriteTransaction {

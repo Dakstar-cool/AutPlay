@@ -55,6 +55,7 @@ class FakeRecommendations:
         self.source_key = source_key
         self.request_id = uuid4()
         self.replay_unavailable = False
+        self.last_query: RecommendationQuery | None = None
 
     def recommend(
         self,
@@ -65,6 +66,7 @@ class FakeRecommendations:
     ) -> RecommendationResponse:
         if pipeline_key != "cpu-baseline" or pipeline_version is not None:
             raise ReplayInputUnavailable
+        self.last_query = query
         return self._response(query)
 
     def exact_replay(self, user_id: UUID, request_id: UUID) -> RecommendationResponse:
@@ -174,6 +176,26 @@ def test_recommendation_and_home_dtos_are_model_independent_and_lowercase_surfac
     assert not ({"tensor", "cuda", "semantic_id", "probability"} & set(body["items"][0]))
     assert home.status_code == 200
     assert home.json()["sections"][0]["items"][0]["source_rank"] == 1
+
+
+def test_recommendation_continuation_parses_and_validates_recording_exclusions() -> None:
+    service = FakeRecommendations()
+    recording = uuid4()
+    with _client(service) as client:
+        response = client.post(
+            "/api/v1/recommendations",
+            headers={"Authorization": "Bearer good"},
+            json={"exclude_recording_ids": [str(recording), str(recording)]},
+        )
+        invalid = client.post(
+            "/api/v1/recommendations",
+            headers={"Authorization": "Bearer good"},
+            json={"exclude_recording_ids": ["invalid-id"]},
+        )
+    assert response.status_code == 200
+    assert service.last_query is not None
+    assert service.last_query.excluded_recording_ids == (recording,)
+    assert invalid.status_code == 422
 
 
 def test_swapping_candidate_generator_preserves_public_dto_shape() -> None:

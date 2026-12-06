@@ -212,6 +212,7 @@ private fun platformIconResource(icon: AutPlayIcon): Int = when (icon) {
     AutPlayIcon.Home -> R.drawable.ic_autplay_home
     AutPlayIcon.Search -> R.drawable.ic_autplay_search
     AutPlayIcon.Library -> R.drawable.ic_autplay_library
+    AutPlayIcon.Album -> R.drawable.ic_autplay_album
     AutPlayIcon.Playlist, AutPlayIcon.History -> R.drawable.ic_autplay_list
     AutPlayIcon.Download -> R.drawable.ic_autplay_download
     AutPlayIcon.Downloaded -> R.drawable.ic_autplay_downloaded
@@ -236,10 +237,16 @@ private fun platformIconResource(icon: AutPlayIcon): Int = when (icon) {
     AutPlayIcon.Favorite -> R.drawable.ic_autplay_favorite
     AutPlayIcon.FavoriteFilled -> R.drawable.ic_autplay_favorite_filled
     AutPlayIcon.HeartOff -> R.drawable.ic_autplay_heart_off
+    AutPlayIcon.HeartOffFilled -> R.drawable.ic_autplay_heart_off_filled
     AutPlayIcon.ThumbUp -> R.drawable.ic_autplay_thumb_up
     AutPlayIcon.ThumbDown -> R.drawable.ic_autplay_thumb_down
     AutPlayIcon.Timer -> R.drawable.ic_autplay_timer
     AutPlayIcon.Sun -> R.drawable.ic_autplay_sun
     AutPlayIcon.Moon -> R.drawable.ic_autplay_moon
     AutPlayIcon.ChevronDown -> R.drawable.ic_autplay_chevron_down
+    AutPlayIcon.Edit -> R.drawable.ic_autplay_edit
+    AutPlayIcon.Share -> R.drawable.ic_autplay_share
+    AutPlayIcon.Drag -> R.drawable.ic_autplay_drag
+    AutPlayIcon.Close -> R.drawable.ic_autplay_close
+    AutPlayIcon.Delete -> R.drawable.ic_autplay_delete
 }

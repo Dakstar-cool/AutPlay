@@ -17,28 +17,38 @@ def test_musicbrainz_complete_edition_wins_and_vault_depends_on_owner() -> None:
     first, other, edition = uuid4(), uuid4(), uuid4()
     owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
     cache = Mock(spec=CatalogPageCache)
+    positions = [(first, 1, 1), (other, 1, 2), (first, 2, 1)]
     cache.read.return_value = {
         "items": [
             {
                 "recording_id": str(identity),
-                "disc_number": 2,
+                "disc_number": disc,
                 "track_number": pos,
                 "title": "Repeated",
                 "artist": "Artist",
                 "duration_ms": None,
             }
-            for pos, identity in enumerate((first, other, first), 1)
+            for identity, disc, pos in positions
         ]
     }
-    cache.available_recordings.return_value = {str(first): "playable"}
+    cache.available_recordings.side_effect = [
+        {str(first): "playable"},
+        {str(first): "playable", str(other): "playable"},
+    ]
     external = Mock(side_effect=AssertionError("unexpected secondary lookup"))
     service = MusicDiscoveryService(Mock(), cache, external, True)
     album = service.album_tracklist(owner, edition, None, "", "", None)
     assert album["source"] == "musicbrainz"
+    assert album["id"] == str(edition)
+    assert [(row["disc"], row["position"]) for row in album["tracks"]] == [
+        (disc, str(pos)) for _, disc, pos in positions
+    ]
     assert [row["in_vault"] for row in album["tracks"]] == [True, False, True]
     cache.available_recordings.assert_called_once_with(
         owner.user_id, [str(first), str(other), str(first)]
     )
+    reopened = service.album_tracklist(owner, edition, None, "", "", None)
+    assert [row["in_vault"] for row in reopened["tracks"]] == [True, True, True]
     external.assert_not_called()
 
 

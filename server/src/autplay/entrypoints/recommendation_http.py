@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 
 from autplay.domain.auth import Principal
 from autplay.domain.recommendations import (
+    MAX_RECOMMENDATION_EXCLUSIONS,
     HomeFeed,
     OfflinePack,
     RankedRecommendation,
@@ -40,6 +41,12 @@ class RecommendationRequestBody(BaseModel):
     pipeline_key: SafeKey = "cpu-baseline"
     pipeline_version: SafeKey | None = None
     shadow: bool = False
+
+
+class RankedRecommendationRequestBody(RecommendationRequestBody):
+    exclude_recording_ids: list[UUID] = Field(
+        default_factory=list, max_length=MAX_RECOMMENDATION_EXCLUSIONS
+    )
 
 
 class OfflinePackRequestBody(RecommendationRequestBody):
@@ -95,11 +102,16 @@ def create_recommendation_router(
     router = APIRouter(dependencies=[Depends(authenticated)])
 
     @router.post("/recommendations", response_model=None)
-    def recommend(request: Request, body: RecommendationRequestBody) -> JSONResponse:
+    def recommend(request: Request, body: RankedRecommendationRequestBody) -> JSONResponse:
         principal = _principal(request)
         try:
             response = service.recommend(
-                _query(principal, body, RecommendationSurface.RECOMMENDATIONS),
+                _query(
+                    principal,
+                    body,
+                    RecommendationSurface.RECOMMENDATIONS,
+                    excluded_recording_ids=tuple(body.exclude_recording_ids),
+                ),
                 pipeline_key=body.pipeline_key,
                 pipeline_version=body.pipeline_version,
             )
@@ -194,6 +206,8 @@ def _query(
     principal: Principal,
     body: RecommendationRequestBody,
     surface: RecommendationSurface,
+    *,
+    excluded_recording_ids: tuple[UUID, ...] = (),
 ) -> RecommendationQuery:
     try:
         return RecommendationQuery(
@@ -204,6 +218,7 @@ def _query(
             exploration=body.exploration,
             seed=body.seed,
             shadow=body.shadow,
+            excluded_recording_ids=excluded_recording_ids,
         )
     except ValueError:
         raise ApiError(

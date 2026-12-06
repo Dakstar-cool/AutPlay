@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_screen_title">Настройки</string>
     <string name="settings_account_devices">Аккаунт и устройства</string>
     <string name="settings_sound_playback">Звук и воспроизведение</string>
     <string name="settings_phone_music">Музыка на телефоне</string>
@@ -15,10 +16,17 @@
     <string name="admission_account_conflict">Администратор одобрил другой аккаунт. Ваш аккаунт на телефоне сохранён. Отмените заявку, затем подключите свой аккаунт с паролем или выйдите из него, чтобы использовать аккаунт сервера.</string>
     <string name="account_sign_out">Выйти из аккаунта</string>
     <string name="account_sign_in">Войти в аккаунт</string>
-    <string name="account_sign_out_explanation">Вы выйдете на этом телефоне. Аккаунт и данные сохранятся. Для повторного входа потребуется пароль.</string>
-    <string name="account_session_failed">Не удалось выполнить действие. Проверьте пароль и завершите или отмените подключение. Аккаунт с данными нельзя удалить здесь.</string>
-    <string name="account_remove_empty_local">Удалить пустой локальный аккаунт</string>
-    <string name="account_remove_empty_explanation">Удалить новый аккаунт с этого телефона без возможности отмены. Это доступно только для аккаунта, который не подключался к серверу и не содержит музыку, плейлисты или историю. Подтвердите его паролем.</string>
+    <string name="account_sign_out_explanation">Вы вернётесь на экран входа на этом телефоне. Медиатека и история сохранятся.</string>
+    <string name="account_show_password">Показать пароль</string>
+    <string name="account_hide_password">Скрыть пароль</string>
+    <string name="account_sign_in_offline">Открыть сохранённый аккаунт офлайн</string>
+    <string name="account_sign_in_server">Войти через сервер</string>
+    <string name="account_sign_in_hint">Выберите сервер, на котором сохранён аккаунт, или отсканируйте его QR-код.</string>
+    <string name="account_qr_invalid">В этом QR-коде нет адреса сервера. Отсканируйте QR-код подключения к серверу.</string>
+    <string name="account_sign_in_mismatch">В этой установке сохранён другой аккаунт. Введите его ID или подключите другой аккаунт в отдельной установке.</string>
+    <string name="account_setup_sign_in">Настроить вход по паролю</string>
+    <string name="account_setup_sign_in_hint">Задайте пароль для этого серверного аккаунта, чтобы входить с тем же ID на другом устройстве.</string>
+    <string name="account_sign_out_failed">Не удалось выйти. Завершите или отмените текущее подключение и попробуйте снова.</string>
     <string name="nav_profile_settings">Профиль и настройки</string>
     <string name="action_open_profile_settings">Открыть профиль и настройки</string>
     <string name="settings_profile_summary">Статистика и друзья</string>
@@ -35,4 +43,7 @@
     <string name="home_recent_additions">Недавно добавлены</string>
     <string name="home_full_history">Вся история</string>
     <string name="home_downloaded_tracks">Скачано на устройство</string>
+    <string name="account_offline_password_invalid">Неверный пароль сохранённого аккаунта.</string>
+    <string name="account_sign_in_check_credentials">Проверьте ID и пароль. Если аккаунт подключён по QR с другого телефона, сначала настройте на нём вход по паролю.</string>
+    <string name="account_sign_out_setup_hint">Если хотите вернуться по ID и паролю, настройте вход по паролю перед выходом.</string>
 </resources>

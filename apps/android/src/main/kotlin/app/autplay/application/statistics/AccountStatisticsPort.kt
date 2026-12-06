@@ -40,7 +40,7 @@ class OkHttpAccountStatisticsPort(
     private val sessions = RefreshingSessionCredentials(apiBaseUrl, credentials, this.client, m5Rotation = rotation)
 
     override suspend fun load(profile: ServerProfileId, expectedAccountId: String): OwnerProfileStatistics =
-        decodeAccountStatistics(request(profile, "/social/profile-statistics/owner"), expectedAccountId)
+        decodeAccountStatistics(request(profile, "/social/profile-statistics/owner?ranking=plays"), expectedAccountId)
 
     internal suspend fun loadSonaVariationSkips(profile: ServerProfileId, expectedAccountId: String): SonaVariationSkipReport =
         decodeSonaVariationSkips(request(profile, "/privacy/shared-training/sona-variation-skips"), expectedAccountId)
@@ -75,7 +75,10 @@ class OkHttpAccountStatisticsPort(
 internal fun decodeAccountStatistics(bytes: ByteArray, expectedAccountId: String): OwnerProfileStatistics {
     val root = statisticsDocument(bytes)
     // Older owner caches can contain this field. Discard it before displaying or persisting totals.
-    require(root.keys - "variation_skips" == setOf("schema_version", "account_id", "through_ms", "listened_ms", "top_genres", "top_tracks", "top_artists"))
+    require(root.keys - setOf("variation_skips", "ranking") ==
+        setOf("schema_version", "account_id", "through_ms", "listened_ms", "top_genres", "top_tracks", "top_artists"))
+    val byPlayCount = "ranking" in root
+    if (byPlayCount) require(root.text("ranking") == "plays")
     require(root.number("schema_version") == 1L && root.text("account_id") == expectedAccountId) { "ACCOUNT_STATISTICS_IDENTITY_CHANGED" }
     fun rows(name: String): List<JsonObject> = (root[name] as? JsonArray ?: error("ACCOUNT_STATISTICS_INVALID")).also {
         require(it.size <= 5)
@@ -83,8 +86,10 @@ internal fun decodeAccountStatistics(bytes: ByteArray, expectedAccountId: String
     return OwnerProfileStatistics(
         throughMs = root.number("through_ms"), listenedMs = root.number("listened_ms"),
         topGenres = rows("top_genres").map { row ->
-            require(row.keys == setOf("genre", "listened_ms"))
-            OwnerTopGenre(row.text("genre", 100), row.number("listened_ms"))
+            val fields = setOf("genre", "listened_ms")
+            require(row.keys == if (byPlayCount) fields + "play_session_count" else fields)
+            OwnerTopGenre(row.text("genre", 100), row.number("listened_ms"),
+                if (byPlayCount) row.number("play_session_count") else null)
         },
         topTracks = rows("top_tracks").map { row ->
             require(row.keys == setOf("identity_key", "title", "artist_name", "play_session_count", "listened_ms"))
@@ -96,6 +101,7 @@ internal fun decodeAccountStatistics(bytes: ByteArray, expectedAccountId: String
             OwnerTopArtist(row.nullableText("artist_name"), row.number("play_session_count"), row.number("listened_ms"))
         },
         accountId = expectedAccountId,
+        byPlayCount = byPlayCount,
     )
 }
 
@@ -105,9 +111,11 @@ internal fun encodeAccountStatistics(snapshot: OwnerProfileStatistics): String =
     put("account_id", requireNotNull(snapshot.accountId))
     put("through_ms", snapshot.throughMs)
     put("listened_ms", snapshot.listenedMs)
+    if (snapshot.byPlayCount) put("ranking", "plays")
     put("top_genres", buildJsonArray {
         snapshot.topGenres.forEach { genre -> add(buildJsonObject {
             put("genre", genre.genre); put("listened_ms", genre.listenedMs)
+            if (snapshot.byPlayCount) put("play_session_count", requireNotNull(genre.playSessionCount))
         }) }
     })
     put("top_tracks", buildJsonArray {

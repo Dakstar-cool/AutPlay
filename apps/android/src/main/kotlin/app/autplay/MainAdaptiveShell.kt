@@ -2,7 +2,12 @@ package app.autplay
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.ui.AutPlayAdaptiveShell
 import app.autplay.ui.CoreProductDetailScreen
@@ -13,6 +18,7 @@ import app.autplay.ui.HomeScreenUiState
 import app.autplay.ui.LibraryScreenUiState
 import app.autplay.ui.SearchScreenUiState
 import app.autplay.ui.UiDestination
+import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
 import app.autplay.ui.core.ListAnchor
 import app.autplay.ui.player.NowPlayingRouteActions
@@ -20,6 +26,8 @@ import app.autplay.ui.player.NowPlayingRouteRenderer
 import app.autplay.ui.player.PlayerServerConnection
 import app.autplay.ui.player.PlaybackMiniPlayer
 import app.autplay.ui.player.PlaybackPreferenceUiState
+import app.autplay.ui.player.rememberArtworkRouteTint
+import app.autplay.ui.rememberTrackOrArtistArtworkBitmap
 import app.autplay.ui.queue.QueueEditorPanel
 import app.autplay.ui.queue.QueueEditorUiState
 import app.autplay.ui.history.HistoryScreen
@@ -91,6 +99,21 @@ internal fun MainAdaptiveShell(
     state: MainAdaptiveShellState,
     actions: MainAdaptiveShellActions,
 ) {
+    val detail = state.selectedDetail.takeIf { state.destination == UiDestination.Library && state.hasVisibleCoreDetail }
+    val artistTitle = when (detail?.kind) {
+        DetailKind.Artist -> state.coreDetailState.artist?.summary?.name ?: detail.label
+        DetailKind.CatalogArtistTracks -> detail.label
+        else -> null
+    }
+    var artistCollapsed by remember(detail?.kind, detail?.stableId) { mutableStateOf(false) }
+    val backdropTint = if (state.destination != UiDestination.Home && state.destination != UiDestination.NowPlaying) {
+        val artwork = if (state.playerState.mediaId != null) {
+            rememberTrackOrArtistArtworkBitmap(
+                state.currentTrackRefId, state.playerState.artist, state.nowPlayingActions.artists.firstOrNull(),
+            )
+        } else null
+        rememberArtworkRouteTint(artwork)
+    } else null
     val trackDownloads = androidx.compose.runtime.remember(state.legacyState.downloads) {
         state.legacyState.downloads.asReversed().associateBy { it.localUserTrackRefId }
     }
@@ -99,6 +122,12 @@ internal fun MainAdaptiveShell(
         app.autplay.ui.downloads.LocalTrackDownloads provides trackDownloads) {
     AutPlayAdaptiveShell(
         selectedDestination = state.destination,
+        backdropTint = backdropTint,
+        artistDetailTitle = artistTitle,
+        artistDetailCollapsed = artistCollapsed,
+        libraryConnectionLabel = if (detail == null && state.libraryState.localMode) {
+            stringResource(R.string.settings_account_local_summary)
+        } else null,
         activeArtistDownloadCount = state.activeArtistDownloads.size,
         playerReturnDestination = state.previousDestination ?: UiDestination.Home,
         onDestinationSelected = actions.navigate,
@@ -126,7 +155,11 @@ internal fun MainAdaptiveShell(
                     likeEnabled = state.currentTrackRefId != null,
                     onLike = { state.currentTrackRefId?.let(actions.likeTrack) },
                     onDismiss = actions.dismissMiniPlayer,
-                    onChooseArtists = state.nowPlayingActions.chooseArtists.takeIf { state.nowPlayingActions.artists.size > 1 },
+                    onChooseArtists = state.nowPlayingActions.artists.singleOrNull()?.let { artist ->
+                        { state.nowPlayingActions.openArtist(artist.key.artistId.value) }
+                    } ?: if (state.nowPlayingActions.artists.isEmpty()) state.nowPlayingActions.openFallbackArtist
+                        else state.nowPlayingActions.chooseArtists,
+                    artworkArtist = state.nowPlayingActions.artists.firstOrNull(),
                     onPrevious = state.nowPlayingActions.previous,
                     onNext = state.nowPlayingActions.next,
                 )
@@ -151,6 +184,7 @@ internal fun MainAdaptiveShell(
                     onRepairAccess = actions.repairAccess,
                     onOpenReview = actions.openReview,
                     onOpenDetail = actions.openDetail,
+                    onArtistCollapsed = { artistCollapsed = it },
                 )
             } else {
                 QueueEditorPanel(state.queueState, state.nowPlayingActions.queue)
@@ -178,6 +212,7 @@ internal fun MainAdaptiveShell(
                 onPreviousTrack = { actions.skipHomeTrack(false) },
                 onNextTrack = { actions.skipHomeTrack(true) },
                 homeSwipeTargets = state.homeSwipeTargets,
+                onArtistCollapsed = { artistCollapsed = it },
             )
             UiDestination.NowPlaying -> NowPlayingRouteRenderer(
                 serverConnection = state.playerConnection,
@@ -199,7 +234,7 @@ internal fun MainAdaptiveShell(
                 stopAfterCurrentTrackActive = state.stopAfterCurrentTrackActive,
                 queueState = state.queueState,
                 onOpenHistory = { actions.navigate(UiDestination.History) },
-                onOpenWaveRoom = { actions.navigate(UiDestination.WaveRooms) },
+                onOpenSettings = { actions.navigate(UiDestination.Settings) },
                 actions = state.nowPlayingActions,
                 modifier = Modifier.padding(contentPadding),
             )

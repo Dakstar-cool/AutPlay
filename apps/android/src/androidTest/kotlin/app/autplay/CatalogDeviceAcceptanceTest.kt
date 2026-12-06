@@ -116,9 +116,18 @@ class CatalogDeviceAcceptanceTest {
     private fun tapTag(tag: String) = node(hasTestTag(tag)).performClick()
     private fun action(label: Int) = node(hasText(strings.getString(label)) and hasClickAction()).performClick()
     private fun library() = node(androidx.compose.ui.test.hasContentDescription(strings.getString(R.string.nav_library)) and hasClickAction()).performClick()
+    private fun librarySection(tab: String) {
+        val overview = compose.onNodeWithTag("library-overview-list")
+        if (overview.isDisplayed()) {
+            overview.performScrollToKey("sections")
+            node(hasTestTag("library-overview-$tab")).assertIsDisplayed().performTouchInput { click() }
+        } else {
+            node(hasTestTag("library-sections")).performScrollToNode(hasTestTag("library-tab-$tab"))
+            tapTag("library-tab-$tab")
+        }
+    }
     private fun tile(tab: String, id: String) {
-        node(hasTestTag("library-sections")).performScrollToNode(hasTestTag("library-tab-$tab"))
-        tapTag("library-tab-$tab")
+        librarySection(tab)
         tapTag(id)
     }
     private suspend fun playlist() = db.playlistDao().activePlaylistsForProfile(value("profile"), 20).first().single { it.name == playlistName }
@@ -476,6 +485,7 @@ class CatalogDeviceAcceptanceTest {
             ActivityScenario.launch(MainActivity::class.java).use { screen ->
                 screen.onActivity { it.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                 library()
+                librarySection("Tracks")
                 tapTag("library-track-$track")
                 compose.waitUntil(15_000) { PlaybackRuntimeState.state.value.localUserTrackRefId == track }
                 tapTag("persistent-mini-player")

@@ -10,9 +10,6 @@ import java.util.Locale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
 /** Explicit local snapshot reads. Playback, Room invalidation and day rollover never refresh it. */
@@ -32,7 +29,8 @@ class ProfileStatisticsRepository(
                 metadataGenres(row.payloadJson).forEach { genre ->
                     val key = genre.lowercase(Locale.ROOT)
                     val previous = genres[key]
-                    genres[key] = OwnerTopGenre(previous?.genre ?: genre, (previous?.listenedMs ?: 0) + row.listenedMs)
+                    genres[key] = OwnerTopGenre(previous?.genre ?: genre, (previous?.listenedMs ?: 0) + row.listenedMs,
+                        (previous?.playSessionCount ?: 0) + row.playSessionCount)
                 }
             }
             page.lastOrNull()?.let { afterTrackId = it.localTrackRefId }
@@ -40,13 +38,14 @@ class ProfileStatisticsRepository(
         OwnerProfileStatistics(
             throughMs = through,
             listenedMs = dao.ownerListenedMs(owner, through),
-            topGenres = genres.values.sortedWith(compareByDescending<OwnerTopGenre> { it.listenedMs }.thenBy { it.genre }).take(5),
+            topGenres = genres.values.sortedWith(genrePlayRanking).take(5),
             topTracks = dao.ownerTopTracksSnapshot(owner, through, 5).map {
                 OwnerTopTrack(it.identityKey, it.title, it.artistName, it.playSessionCount, it.listenedMs)
             },
             topArtists = dao.ownerTopArtistsSnapshot(owner, through, 5).map {
                 OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs)
             },
+            byPlayCount = true,
         )
     }
 
@@ -61,15 +60,8 @@ class ProfileStatisticsRepository(
 /** Only real, bounded metadata genres participate; malformed/unknown data stays unavailable. */
 internal fun metadataGenres(payload: String): List<String> {
     if (payload.length > 140_000) return emptyList()
-    val metadata = runCatching { TrackMetadata.decode(Json.parseToJsonElement(payload).jsonObject) }.getOrNull()
-        ?: return emptyList()
-    val values = metadata.fields["genres"] as? JsonArray ?: return emptyList()
-    if (values.size > 12) return emptyList()
-    return values.mapNotNull { value ->
-        (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {
-            it.length in 1..100 && it.none { character -> character.code < 32 }
-        }
-    }.distinctBy { it.lowercase(Locale.ROOT) }
+    return runCatching { TrackMetadata.decode(Json.parseToJsonElement(payload).jsonObject).genres() }
+        .getOrDefault(emptyList())
 }
 
 /** Calendar-day windows include the current local day and are capped at the injected current time. */
@@ -107,6 +99,7 @@ data class OwnerProfileStatistics(
     val topArtists: List<OwnerTopArtist>,
     /** Null for standalone device history; present only for a checked server account response. */
     val accountId: String? = null,
+    val byPlayCount: Boolean = false,
 ) {
     init {
         require(listenedMs >= 0)
@@ -114,7 +107,10 @@ data class OwnerProfileStatistics(
     }
 }
 
-data class OwnerTopGenre(val genre: String, val listenedMs: Long)
+data class OwnerTopGenre(val genre: String, val listenedMs: Long, val playSessionCount: Long? = null)
+
+internal val genrePlayRanking = compareByDescending<OwnerTopGenre> { it.playSessionCount }
+    .thenByDescending { it.listenedMs }.thenBy { it.genre }
 
 data class OwnerTopTrack(
     /** Used only for stable in-memory rendering; never leaves the owner device. */

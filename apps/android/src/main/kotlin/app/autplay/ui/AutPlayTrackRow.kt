@@ -51,6 +51,8 @@ internal fun AutPlayTrackRow(
     emphasizeDetail: Boolean = false,
     showPlayIcon: Boolean = true,
     artistLinks: (@Composable () -> Unit)? = null,
+    artworkArtist: app.autplay.application.artist.ArtistSummary? = null,
+    artworkArtistMbid: String? = null,
     actions: (@Composable () -> Unit)? = null,
 ) {
     Surface(
@@ -68,7 +70,8 @@ internal fun AutPlayTrackRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = 48.dp, trackId = trackId)
+            val artwork = rememberTrackOrArtistArtworkBitmap(trackId, artist, artworkArtist, artworkArtistMbid)
+            AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = 48.dp, painter = rememberArtworkPainter(artwork))
             Column(Modifier.weight(1f)) {
                 Text(musicDisplayTitle(title), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     fontWeight = if (selected) FontWeight.Bold else null,

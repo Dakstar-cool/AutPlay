@@ -34,10 +34,16 @@ internal fun rememberLibraryBrowseState(
     lastImportedTitle: String?,
     error: Boolean,
     favorites: List<CollectionPreferenceEvent>,
+    overviewVisible: Boolean,
 ): LibraryScreenUiState {
     val section = state.librarySection
     val sort = state.librarySort
     val filter = state.libraryFilter
+    val mostListenedArtists = if (overviewVisible && section == LibrarySection.Overview) {
+        key(library, profile) {
+            remember { library.mostListenedArtists(profile) }.collectAsState(initial = null).value
+        }
+    } else null
     val visibleTracks = if (section == LibrarySection.Tracks && filter == LibraryFilter.Removed) {
         val entries by key(library, profile) {
             remember { library.removedLibraryEntries(profile) }.collectAsState(initial = emptyList())
@@ -48,7 +54,7 @@ internal fun rememberLibraryBrowseState(
     } else tracks
     return remember(profile, visibleTracks, section, sort, filter, selectedTrackRefId, playlists, releases,
         repositorySnapshot.artists, repositorySnapshot.artistBrowseStatus, reviewCount, importing,
-        lastImportedTitle, error, favorites) {
+        lastImportedTitle, error, favorites, mostListenedArtists) {
         buildLibraryScreenUiState(
             localMode = profile == null,
             tracks = visibleTracks,
@@ -69,6 +75,7 @@ internal fun rememberLibraryBrowseState(
             importingLocalTrack = importing,
             lastImportedTitle = lastImportedTitle,
             error = error,
+            mostListenedArtists = mostListenedArtists,
         ).withSavedCollections(favorites)
     }
 }

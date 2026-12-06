@@ -34,7 +34,16 @@ data class PlaybackPresentationState(
     /** Explicit dismissal survives queue/status refresh until a new user play request. */
     val miniPlayerDismissed: Boolean = false,
     val repeatOnce: Boolean = false,
+    /** Media3 still intends to play while it buffers or retries the current item. */
+    val playWhenReady: Boolean = false,
+    val vaultNetworkUnavailable: Boolean = false,
 )
+
+val PlaybackPresentationState.hasPlayIntent: Boolean
+    get() = playbackStatus != PlaybackStatus.Ended && (playWhenReady || isPlaying)
+
+val PlaybackPresentationState.canTogglePlayPause: Boolean
+    get() = controls is PlaybackControlGate.Allowed || (hasPlayIntent && dismissEnabled)
 
 val PlaybackPresentationState.canSeek: Boolean
     get() = seekEnabled && isSeekable && durationMs != null && !isLive

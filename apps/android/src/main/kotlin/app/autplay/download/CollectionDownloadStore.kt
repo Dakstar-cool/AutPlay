@@ -3,6 +3,7 @@ package app.autplay.download
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import java.util.UUID
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
@@ -14,33 +15,74 @@ internal class CollectionDownloadStore(context: Context) {
 
     fun operation(key: String): String? = prefs.getString(key, null)
     fun begin(key: String, operation: String, refs: Set<String>, missing: Int,
-        artistTitle: String? = null, artistFromCatalog: Boolean? = null) {
+        artistTitle: String? = null, artistFromCatalog: Boolean? = null, preserveOrder: Boolean = false,
+        vaultStage: Boolean = false) {
         val previous = this.operation(key)
         prefs.edit(commit = true) {
             if (previous != null && previous != operation) {
-                for (field in listOf("requested", "missing", "device", "saved", "unavailable", "artistTitle", "artistFromCatalog")) remove("$previous:$field")
+                for (field in listOf("requested", "requestedOrder", "missing", "device", "saved", "unavailable", "vault_stage", "phone_requested", "uploads_requested", "artistTitle", "artistFromCatalog", "artistPhase")) remove("$previous:$field")
             }
             putString(key, operation)
             putStringSet("$operation:requested", refs)
+            if (preserveOrder) putString("$operation:requestedOrder", refs.joinToString("\n"))
             putInt("$operation:missing", missing)
+            putBoolean("$operation:vault_stage", vaultStage)
             if (artistTitle != null) putString("$operation:artistTitle", artistTitle.take(300))
             if (artistFromCatalog != null) putBoolean("$operation:artistFromCatalog", artistFromCatalog)
         }
     }
 
     fun requested(operation: String): Set<String> = prefs.getStringSet("$operation:requested", emptySet()).orEmpty()
-    fun missing(operation: String) = prefs.getInt("$operation:missing", 0)
+    fun requestedInOrder(operation: String): List<String> =
+        prefs.getString("$operation:requestedOrder", null)?.let { if (it.isEmpty()) emptyList() else it.lines() }
+            ?: requested(operation).toList()
 
-    fun finish(operation: String, refs: Set<String>, saved: Int, unavailable: Int) = prefs.edit(commit = true) {
+    fun missing(operation: String) = prefs.getInt("$operation:missing", 0)
+    fun vaultStage(operation: String) = prefs.getBoolean("$operation:vault_stage", false)
+    fun uploadsRequested(operation: String): Set<String> = prefs.getStringSet("$operation:uploads_requested", emptySet()).orEmpty()
+    fun rememberUploadRequest(operation: String, audioId: String) = prefs.edit(commit = true) {
+        putStringSet("$operation:uploads_requested", uploadsRequested(operation) + audioId)
+    }
+
+    fun artistPhase(operation: String): String? = prefs.getString("$operation:artistPhase", null)
+
+    fun setArtistPhase(operation: String, phase: String?) = prefs.edit(commit = true) {
+        if (phase == null) remove("$operation:artistPhase") else putString("$operation:artistPhase", phase)
+    }
+
+    fun phoneOperation(vaultOperation: String): String =
+        UUID.nameUUIDFromBytes("collection-phone:$vaultOperation".toByteArray()).toString()
+
+    fun phoneRequested(vaultOperation: String): Boolean = prefs.getBoolean("$vaultOperation:phone_requested", false)
+
+    fun setPhoneRequested(vaultOperation: String, requested: Boolean) = prefs.edit(commit = true) {
+        if (requested) putBoolean("$vaultOperation:phone_requested", true)
+        else remove("$vaultOperation:phone_requested")
+    }
+
+    fun phoneChanges(vaultOperation: String) = callbackFlow {
+        val operation = phoneOperation(vaultOperation)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
+            if (changed == "$operation:saved" || changed == "$operation:device" || changed == "$operation:unavailable" ||
+                changed == "$vaultOperation:phone_requested") trySend(Unit)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(Unit)
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.conflate()
+
+    fun finish(operation: String, refs: Set<String>, saved: Int, unavailable: Int, vaultStage: Boolean = false) = prefs.edit(commit = true) {
         putStringSet("$operation:device", refs)
         putInt("$operation:saved", saved)
         putInt("$operation:unavailable", unavailable)
+        putBoolean("$operation:vault_stage", vaultStage)
     }
 
     fun result(operation: String): DownloadBatchResult? {
         if (!prefs.contains("$operation:saved")) return null
         return DownloadBatchResult(prefs.getStringSet("$operation:device", emptySet()).orEmpty(),
-            prefs.getInt("$operation:saved", 0), prefs.getInt("$operation:unavailable", 0))
+            prefs.getInt("$operation:saved", 0), prefs.getInt("$operation:unavailable", 0),
+            prefs.getBoolean("$operation:vault_stage", false))
     }
 
     fun pendingArtists(profile: String, user: String) = callbackFlow {
@@ -50,9 +92,11 @@ internal class CollectionDownloadStore(context: Context) {
             trySend(values.mapNotNull { (key, value) ->
                 if (!key.startsWith(prefix) || !key.endsWith(":false")) return@mapNotNull null
                 val operation = value as? String ?: return@mapNotNull null
-                if ("$operation:saved" in values) return@mapNotNull null
+                val phase = values["$operation:artistPhase"]
+                if ("$operation:saved" in values || phase == "cancelled") return@mapNotNull null
                 ArtistDownloadTarget(operation, key.removePrefix(prefix).removeSuffix(":false"),
-                    values["$operation:artistTitle"] as? String, values["$operation:artistFromCatalog"] as? Boolean)
+                    values["$operation:artistTitle"] as? String, values["$operation:artistFromCatalog"] as? Boolean,
+                    paused = phase == "paused")
             }.sortedBy { it.operationId })
         }
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> publish() }
@@ -63,7 +107,8 @@ internal class CollectionDownloadStore(context: Context) {
 
     fun changes(key: String) = callbackFlow {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
-            if (changed == key || changed == "${operation(key)}:saved") trySend(Unit)
+            val operation = operation(key)
+            if (changed == key || changed == "$operation:saved" || changed == "$operation:artistPhase") trySend(Unit)
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         trySend(Unit)
@@ -76,6 +121,7 @@ internal data class ArtistDownloadTarget(
     val artistId: String,
     val title: String?,
     val fromCatalog: Boolean?,
+    val paused: Boolean,
 )
 
-internal data class DownloadBatchResult(val refs: Set<String>, val saved: Int, val unavailable: Int)
+internal data class DownloadBatchResult(val refs: Set<String>, val saved: Int, val unavailable: Int, val vaultStage: Boolean = false)

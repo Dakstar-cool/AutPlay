@@ -272,9 +272,18 @@ class SqlAlchemyResourceAdmissionRepository:
         policy = self._policy()
         if policy.global_playbacks is None or policy.global_transfers is None:
             return 0
+        # The admission lock excludes new waiters while this transaction advances the queue.
+        # Completing or renewing I/O often has no eligible demand to schedule.
+        waiting_kinds = set(
+            self._s.scalars(select(ResourceAdmissionRow.kind).where(self.waiting(now)).distinct())
+        )
         changed = 0
-        for kind in (ResourceKind.PLAYBACK, ResourceKind.TRANSFER):
-            global_limit = self.server_limit(kind)
+        for kind, global_limit in (
+            (ResourceKind.PLAYBACK, policy.global_playbacks),
+            (ResourceKind.TRANSFER, policy.global_transfers),
+        ):
+            if kind.value not in waiting_kinds:
+                continue
             used = (
                 self._s.scalar(
                     select(func.count())
@@ -358,7 +367,6 @@ class SqlAlchemyResourceAdmissionRepository:
                 operation.waiting_until = operation.terminal_at = operation.claimed_at = None
                 operation.updated_at = now
                 self.save(operation)
-                # _policy() refreshes the same ORM instance; flush each grant before another lookup.
                 policy.grant_sequence += 1
                 cursor = self._s.get(
                     ResourceGrantCursorRow, (operation.authority.user_id, kind.value)

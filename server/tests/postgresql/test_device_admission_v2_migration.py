@@ -275,13 +275,19 @@ def test_each_table_independently_prevents_all_downgrade_removal(
     rows = database_connection.execute(f"SELECT * FROM account.{retained} ORDER BY 1").fetchall()
     assert rows
     before = snapshot_schema(database_connection)
+    versions = database_connection.execute(
+        "SELECT version_num FROM alembic_version ORDER BY version_num"
+    ).fetchall()
+    assert versions
     database_connection.commit()
     with pytest.raises(DBAPIError, match="refusing to discard admission v2 evidence"):
         database_harness.downgrade(database_name, "0070_device_portable_contract_v2")
     assert snapshot_schema(database_connection) == before
-    assert database_connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-        "0082_wave_invitation_push",
-        "0083_wave_shares",
+    assert (
+        database_connection.execute(
+            "SELECT version_num FROM alembic_version ORDER BY version_num"
+        ).fetchall()
+        == versions
     )
     assert (
         database_connection.execute(f"SELECT * FROM account.{retained} ORDER BY 1").fetchall()

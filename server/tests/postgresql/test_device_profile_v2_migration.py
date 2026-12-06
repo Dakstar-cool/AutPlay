@@ -176,13 +176,19 @@ def test_downgrade_refuses_either_table_before_any_schema_removal(
         )
         profile.service.session_rotate(signed(rotation, key, ROTATE_DOMAIN))
     before = snapshot_schema(database_connection)
+    versions = database_connection.execute(
+        "SELECT version_num FROM alembic_version ORDER BY version_num"
+    ).fetchall()
+    assert versions
     database_connection.commit()
     with pytest.raises(DBAPIError, match="refusing to discard device profile v2 evidence"):
         database_harness.downgrade(database_name, "0068_device_capability_revision")
     assert snapshot_schema(database_connection) == before
-    assert database_connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-        "0082_wave_invitation_push",
-        "0083_wave_shares",
+    assert (
+        database_connection.execute(
+            "SELECT version_num FROM alembic_version ORDER BY version_num"
+        ).fetchall()
+        == versions
     )
 
 

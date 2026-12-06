@@ -137,6 +137,9 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
     private fun nameKey(name: String): String =
         Normalizer.normalize(name, Normalizer.Form.NFKC).trim().replace(SPACES, " ").lowercase(Locale.ROOT)
 
+    private fun isUnresolvedArtistName(name: String): Boolean =
+        isPlaceholderArtist(name) || nameKey(name) == "unknown"
+
     private fun likedArtistKey(profile: ServerProfileId, name: String): ArtistKey {
         val id = UUID.nameUUIDFromBytes("library-liked-artist:${profile.artistStorageScope}:$name".toByteArray())
         return ArtistKey(profile, ArtistId(id.toString()))
@@ -149,12 +152,18 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
         return combine(catalog, dao.libraryTracksWithoutArtistCredit(profile.artistStorageScope, personal)) { rows, tracks ->
             val catalogNames = rows.flatMap { row ->
                 val names = if (row.identityStatus == "PROVISIONAL") displayArtists(row.name) else listOf(artistDisplayName(row.name))
-                names.map { name -> Triple(name, row, names.size == 1) }
+                names.filterNot { name ->
+                    row.identityStatus == "PROVISIONAL" && isUnresolvedArtistName(name) &&
+                        row.countryCode.isNullOrBlank() && row.disambiguation.isNullOrBlank() &&
+                        (row.artistType == null || row.artistType == "UNKNOWN")
+                }.map { name -> Triple(name, row, names.size == 1) }
             }.groupBy { nameKey(it.first) }
             val tags = tracks.flatMap { row ->
-                val names = trackNames(row.nameInput, row.artist, row.title, row.hasTitle, row.hasArtist, row.cleanSourceTitle, row.cleanSourceArtist)
+                val names = trackNames(row.nameInput, row.artist, row.title, row.hasTitle, row.hasArtist,
+                    row.cleanSourceTitle, row.cleanSourceArtist,
+                    projectedSourceTitle = row.projectedSourceTitle, displayOnly = true)
                 val track = row.copy(title = names.title, artist = names.artist)
-                displayArtists(track.artist.orEmpty()).map { it to track }
+                displayArtists(track.artist.orEmpty()).filterNot(::isUnresolvedArtistName).map { it to track }
             }
                 .groupBy { nameKey(it.first) }
             val result = mutableListOf<ArtistGroup>()

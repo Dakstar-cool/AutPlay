@@ -3,19 +3,62 @@ package app.autplay.ui.settings
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import app.autplay.CheckForAndroidUpdate
+import app.autplay.LocalCheckForAndroidUpdate
+import app.autplay.R
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.ui.AutPlayTheme
 import app.autplay.ui.UiDestination
+import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
 class SettingsNavigationTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun aboutChecksForUpdatesAndReportsTheResult() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val firstResult = CompletableDeferred<Result<Boolean>>()
+        var attempts = 0
+        val check: CheckForAndroidUpdate = {
+            when (++attempts) {
+                1 -> firstResult.await()
+                2 -> Result.failure(IOException("offline"))
+                else -> Result.success(true)
+            }
+        }
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalCheckForAndroidUpdate provides check) {
+                    SettingsProductScreen(NonSecretSettings(), {}, {}, {}, {}, {}, {},
+                        onNavigate = {}, page = UiDestination.SettingsAbout)
+                }
+            }
+        }
+
+        fun label(res: Int) = compose.onNodeWithText(context.getString(res))
+        val button = label(R.string.android_update_check)
+        button.performClick()
+        button.assertIsNotEnabled()
+        label(R.string.android_update_checking).assertIsDisplayed()
+        compose.runOnIdle { firstResult.complete(Result.success(false)) }
+        label(R.string.android_update_current).assertIsDisplayed()
+
+        button.performClick()
+        label(R.string.android_update_check_failed).assertIsDisplayed()
+        label(R.string.android_update_current).assertDoesNotExist()
+
+        button.performClick()
+        label(R.string.android_update_check_failed).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(3, attempts) }
+    }
 
     @Test fun diagnosticsChecksAccountAccessAndOffersAccountSetupInLocalMode() {
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext

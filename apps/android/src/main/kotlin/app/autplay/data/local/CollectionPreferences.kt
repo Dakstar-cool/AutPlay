@@ -10,7 +10,6 @@ import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.artist.displayArtists
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import app.autplay.application.library.albumKey
 import java.util.Locale
 
 /** An append records both the preference change and its local ordering, including unlikes. */
@@ -83,11 +82,5 @@ internal suspend fun AutPlayDatabase.preferCollections(owner: String, profile: S
         if (row.kind == "credit") displayArtists(row.target).any { ("artist" to "tag:${it.lowercase(Locale.ROOT)}") in liked }
         else (row.kind to row.target) in liked
     }.mapTo(hashSetOf()) { it.ref }
-    if (liked.any { (kind, target) -> kind == "album" && target.startsWith("tag-album:") }) {
-        ids.chunked(500).forEach { page ->
-            val rows = catalogProjectionDao().taggedAlbumTracks(profile, page, false, false).first()
-            rows.filter { ("album" to it.albumKey()) in liked }.mapTo(boosted) { it.trackId }
-        }
-    }
     return ids.withIndex().sortedBy { it.index - if (it.value in boosted) 2 else 0 }.map { it.value }
 }

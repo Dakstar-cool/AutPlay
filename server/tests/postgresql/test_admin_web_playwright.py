@@ -13,23 +13,34 @@ set and manifest under ``docs/implementation/evidence/m6-admin-web``.
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import pytest
 import uvicorn
 from autplay.adapters.postgresql.admin_commands import SqlAlchemyAdminCommandRepository
+from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
+from autplay.adapters.postgresql.models import DeviceRow, UserAccountRow, UserSessionRow
+from autplay.adapters.postgresql.models.jobs import JobRow
+from autplay.adapters.postgresql.models.public_id import PublicIdRegistrationRow
 from autplay.adapters.postgresql.web_admin_uow import SqlAlchemyWebAdminUnitOfWorkFactory
 from autplay.application.admin_commands import AdminCommandService
+from autplay.application.backup_control import BackupControlService, BackupTarget
 from autplay.application.web_admin import WebAdminService
+from autplay.entrypoints.admin_users_http import create_admin_users_router
 from autplay.entrypoints.admin_web_http import create_admin_web_router
+from autplay.runtime.http import RequestRuntimeMiddleware
+from autplay.runtime.metrics import RuntimeMetrics
 from autplay.web.renderer import AdminTemplateRenderer
 from fastapi import FastAPI
-from playwright.sync_api import Browser, Page, sync_playwright
+from fastapi.responses import Response
+from playwright.sync_api import Browser, Page, expect, sync_playwright
 from psycopg import Connection
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -117,7 +128,10 @@ def _screenshot(page: Page, name: str) -> str:
 
 
 def test_admin_ssr_browser_qualification_real_postgresql(
-    database_connection: Connection[Any], database_url: str
+    database_connection: Connection[Any],
+    database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise real login and each read surface across accessibility display modes."""
 
@@ -125,6 +139,34 @@ def test_admin_ssr_browser_qualification_real_postgresql(
     user_id = _seed_owner(database_connection, now)
     engine = create_engine(database_url, pool_pre_ping=True)
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+    example_id, device_id, session_id = uuid4(), uuid4(), uuid4()
+    with sessions.begin() as session:
+        session.add(UserAccountRow(user_id=example_id, display_name="Browser example", role="USER"))
+        session.flush()
+        session.add(PublicIdRegistrationRow(user_id=example_id, public_id="nightwave"))
+        session.add(
+            DeviceRow(
+                device_id=device_id,
+                user_id=example_id,
+                device_name="Pixel 9",
+                platform="ANDROID",
+                app_version="1",
+                last_seen_at=now,
+            )
+        )
+        session.flush()
+        session.add(
+            UserSessionRow(
+                session_id=session_id,
+                user_id=example_id,
+                device_id=device_id,
+                refresh_token_hash=session_id.bytes * 2,
+                issued_at=now,
+                expires_at=now + timedelta(days=1),
+                last_rotated_at=now,
+                session_mode="LEGACY",
+            )
+        )
     web = WebAdminService(
         SqlAlchemyWebAdminUnitOfWorkFactory(sessions),
         csrf_secret=b"m6-browser-qualification-csrf-secret-long",
@@ -133,14 +175,42 @@ def test_admin_ssr_browser_qualification_real_postgresql(
     port = _free_loopback_port()
     base_url = f"http://127.0.0.1:{port}"
     app = FastAPI()
+    metrics = RuntimeMetrics()
+    metric_clock = now.timestamp() - 12 * 60
+    monkeypatch.setattr("autplay.runtime.metrics.time", lambda: metric_clock)
+    app.add_middleware(RequestRuntimeMiddleware, metrics=metrics)
+
+    @app.get("/api/v1/test-traffic")
+    def test_traffic(fail: bool = False) -> Response:
+        threading.Event().wait(0.02)
+        return Response(status_code=503 if fail else 204)
+
+    commands = AdminCommandService(SqlAlchemyAdminCommandRepository(sessions))
+    renderer = AdminTemplateRenderer()
+    backups = BackupControlService(
+        tmp_path / "backup-control", (BackupTarget("usb", "USB", "mounted"),)
+    )
+    app.include_router(
+        create_admin_users_router(
+            web=web,
+            directory=SqlAlchemyAdminUsers(sessions),
+            commands=commands,
+            renderer=renderer,
+            origin=base_url,
+        )
+    )
     app.include_router(
         create_admin_web_router(
             web=web,
-            views=SqlAlchemyAdminViewService(sessions),
-            commands=AdminCommandService(SqlAlchemyAdminCommandRepository(sessions)),
-            renderer=AdminTemplateRenderer(),
+            views=SqlAlchemyAdminViewService(sessions, vault_root=tmp_path),
+            commands=commands,
+            renderer=renderer,
             origin=base_url,
             source_secret=b"m6-browser-qualification-source-secret-long",
+            users_enabled=True,
+            backups=backups,
+            vault_low_disk_bytes=shutil.disk_usage(tmp_path).total + 1,
+            metrics=metrics,
         )
     )
     server = uvicorn.Server(
@@ -179,7 +249,105 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             _assert_semantics(page, require_table=False)
             assert page.locator("html").get_attribute("lang") == "en"
             assert page.content().find(invitation.bearer.decode()) == -1
+            queue = page.locator('[data-component="component_job_queue"]')
+            backup = page.locator('[data-component="component_backup"]')
+            vault = page.locator('[data-component="component_vault"]')
+            assert queue.get_by_text("Empty", exact=True).is_visible()
+            assert backup.get_by_text("No successful backup has been reported yet.").is_visible()
+            assert page.get_by_text("No requests have been recorded in this window.").is_visible()
+            assert page.request.get(f"{base_url}/api/v1/test-traffic").status == 204
+            metric_clock += 5 * 60
+            assert page.request.get(f"{base_url}/api/v1/test-traffic?fail=1").status == 503
+            metric_clock += 7 * 60
+            assert page.request.get(f"{base_url}/api/v1/test-traffic").status == 204
+            oldest_created_at = now - timedelta(hours=3, minutes=15)
+            with sessions.begin() as session:
+                session.add_all(
+                    [
+                        JobRow(
+                            job_type="vault.ingest",
+                            schema_version=1,
+                            user_id=user_id,
+                            state="QUEUED",
+                            created_at=now,
+                        ),
+                        JobRow(
+                            job_type="library.import",
+                            schema_version=1,
+                            user_id=example_id,
+                            state="RETRY_WAIT",
+                            created_at=oldest_created_at,
+                        ),
+                        JobRow(
+                            job_type="vault.ingest",
+                            schema_version=1,
+                            user_id=user_id,
+                            state="COMPLETED",
+                            created_at=now - timedelta(days=1),
+                            completed_at=now,
+                        ),
+                    ]
+                )
+            successful_at = now - timedelta(hours=5)
+            (backups.root / "last-success.json").write_text(
+                json.dumps({"schema_version": 1, "completed_at": successful_at.isoformat()}),
+                encoding="utf-8",
+            )
+            expect(queue.locator(".health-value")).to_contain_text("3 h", timeout=25_000)
+            expect(backup.locator("time")).to_have_attribute("datetime", successful_at.isoformat())
+            expect(vault.locator(".health-warning")).to_contain_text("below the configured reserve")
+            expect(vault).to_have_attribute("data-tone", "warn")
+            expect(page.locator("[data-api-errors]")).to_have_text("1")
+            expect(page.locator("[data-api-p95]")).to_contain_text("ms")
+            expect(page.locator(".api-chart-latency rect")).to_have_count(3)
             screenshots.append(_screenshot(page, "desktop-dashboard-en.png"))
+            page.goto(f"{base_url}/admin/?lang=ru", wait_until="networkidle")
+            assert backup.get_by_text("Последний успешный бэкап").is_visible()
+            screenshots.append(_screenshot(page, "desktop-dashboard-ru.png"))
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            screenshots.append(_screenshot(page, "mobile-dashboard-ru.png"))
+            page.set_viewport_size({"width": 1440, "height": 1000})
+            page.goto(f"{base_url}/admin/?lang=en", wait_until="networkidle")
+
+            theme = page.get_by_role("button", name="Light theme")
+            theme.click()
+            assert page.locator("html").get_attribute("data-admin-theme") == "light"
+            page.get_by_role("navigation").get_by_role("link", name="Users").click()
+            _assert_semantics(page, require_table=True)
+            assert theme.get_attribute("aria-pressed") == "true"
+            page.get_by_label("Login / ID").fill("@Nightwave")
+            page.get_by_role("button", name="Find account").click()
+            page.wait_for_url("**/admin/users?lang=en&q=%40Nightwave")
+            page.get_by_role("link", name="@nightwave").click()
+            assert page.get_by_role("heading", name="@nightwave").is_visible()
+            assert page.get_by_role("region", name="Devices").get_by_text("Pixel 9").is_visible()
+            assert page.get_by_role("region", name="Sessions").get_by_text("Pixel 9").is_visible()
+            assert page.get_by_text("1 / 5", exact=True).is_visible()
+            screenshots.append(_screenshot(page, "desktop-user-en-light.png"))
+            theme.click()
+            page.goto(f"{base_url}/admin/users/{example_id}?lang=ru", wait_until="networkidle")
+            screenshots.append(_screenshot(page, "desktop-user-ru.png"))
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            screenshots.append(_screenshot(page, "mobile-user-ru.png"))
+            page.set_viewport_size({"width": 1440, "height": 1000})
+            page.goto(f"{base_url}/admin/users/{example_id}?lang=en", wait_until="networkidle")
+            page.get_by_role("link", name="Suspend account").click()
+            page.get_by_role("button", name="Confirm").click()
+            page.wait_for_url(f"{base_url}/admin/users/{example_id}?lang=en")
+            expect(page.get_by_role("link", name="Restore access")).to_be_visible()
+            screenshots.append(_screenshot(page, "desktop-suspended-account-en.png"))
+            page.get_by_role("link", name="Restore access").click()
+            page.get_by_role("button", name="Confirm").click()
+            page.wait_for_url(f"{base_url}/admin/users/{example_id}?lang=en")
+            expect(page.get_by_role("link", name="Suspend account")).to_be_visible()
+            page.get_by_role("link", name="Disable account").click()
+            assert page.get_by_text("@nightwave", exact=True).is_visible()
+            assert page.get_by_text("Disabling also removes friendships", exact=False).is_visible()
+            page.get_by_role("button", name="Confirm").click()
+            page.wait_for_url(f"{base_url}/admin/users/{example_id}?lang=en")
+            assert page.get_by_role("link", name="Disable account").count() == 0
 
             for surface in _SURFACES:
                 response = page.goto(
@@ -188,7 +356,9 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                 assert response is not None and response.status == 200
                 for header in _SECURITY_HEADERS:
                     assert header in response.headers
-                _assert_semantics(page, require_table=surface not in {"vault", "recovery"})
+                _assert_semantics(page, require_table=surface not in {"vault", "recovery", "jobs"})
+                if surface == "jobs":
+                    assert page.locator(".job-list article").count() >= 1
                 assert page.content().find(invitation.bearer.decode()) == -1
                 if surface in {"vault", "jobs", "review", "diagnostics", "recovery"}:
                     screenshots.append(_screenshot(page, f"desktop-{surface}-en.png"))
@@ -219,6 +389,9 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             "en_ru_desktop_tablet_mobile",
             "keyboard_focus_200_percent_zoom_reduced_motion_light_dark",
             "security_headers_and_secret_non_leakage",
+            "owner_user_directory_limits_theme_and_disable_confirmation",
+            "live_backup_vault_and_oldest_queued_job",
+            "live_api_histograms_and_reversible_account_suspension",
         ]
         (_EVIDENCE / "qualification.json").write_text(
             json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"

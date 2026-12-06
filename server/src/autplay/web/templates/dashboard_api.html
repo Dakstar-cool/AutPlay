@@ -1,0 +1,45 @@
+{% macro chart(points, peak, color) -%}
+<div class="api-chart {{ color }}" aria-hidden="true">
+  <span class="api-chart-peak">{{ peak }}</span>
+  <svg viewBox="0 0 360 86" preserveAspectRatio="none" focusable="false">
+    <path d="M0 5H360 M0 45H360 M0 85H360" vector-effect="non-scaling-stroke" />
+    {% for bar in points %}<rect x="{{ bar.x }}" y="{{ 85 - bar.height }}" width="9" height="{{ bar.height }}" />{% endfor %}
+  </svg>
+  <div class="api-chart-time"><span>{{ t('api_chart_start') }}</span><span>{{ t('api_chart_now') }}</span></div>
+</div>
+{%- endmacro %}
+
+{% if api_traffic|default(none) %}
+<section data-api-traffic aria-labelledby="api-traffic-title">
+  <div class="section-heading"><h2 id="api-traffic-title">{{ t('api_traffic_title') }}</h2></div>
+  <p class="page-summary">{{ t('api_traffic_combined_window' if api_traffic_combined|default(false) else 'api_traffic_window') }}</p>
+  {% if api_traffic_missing_peers|default(0) %}<p class="notice" role="status">{{ t('api_traffic_missing_peers') }}</p>{% endif %}
+  {% if api_traffic.requests %}
+  <div class="api-chart-grid">
+    <figure class="section-card">
+      <figcaption>{{ t('api_latency_p95') }}</figcaption>
+      <p class="api-chart-value" data-api-p95>{{ api_traffic.latest_p95 }}</p>
+      <p class="api-chart-time">{{ local_time(api_traffic.latest_at) }}</p>
+      {{ chart(api_traffic.latency_columns, api_traffic.latency_peak, 'api-chart-latency') }}
+    </figure>
+    <figure class="section-card">
+      <figcaption>{{ t('api_server_errors') }}</figcaption>
+      <p class="api-chart-value" data-api-errors>{{ api_traffic.errors }}</p>
+      <p class="api-chart-time">{{ t('api_error_window_total') }}</p>
+      {{ chart(api_traffic.error_columns, api_traffic.error_peak, 'api-chart-errors') }}
+    </figure>
+  </div>
+  <details class="api-chart-details">
+    <summary>{{ t('api_traffic_details') }}</summary>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="{{ t('api_traffic_details') }}">
+      <table>
+        <thead><tr><th scope="col">{{ t('time') }}</th><th scope="col">{{ t('api_traffic_requests') }}</th><th scope="col">{{ t('api_latency_p95') }}</th><th scope="col">{{ t('api_server_errors') }}</th></tr></thead>
+        <tbody>{% for point in api_traffic.rows %}
+          <tr><td data-label="{{ t('time') }}">{{ local_time(point.started_at) }}</td><td data-label="{{ t('api_traffic_requests') }}">{{ point.requests }}</td><td data-label="{{ t('api_latency_p95') }}">{{ point.p95 }}</td><td data-label="{{ t('api_server_errors') }}">{{ point.errors }}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+  </details>
+  {% elif not api_traffic_missing_peers|default(0) %}<p class="empty">{{ t('api_traffic_empty') }}</p>{% endif %}
+</section>
+{% endif %}

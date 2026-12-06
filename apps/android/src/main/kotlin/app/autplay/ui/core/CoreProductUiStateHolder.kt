@@ -70,4 +70,5 @@ public fun rememberCoreProductUiState(bindingKey: String?): CoreProductUiState =
     saver = CoreProductUiState.Saver,
 ) { CoreProductUiState(CoreProductSavedState(
     scopes = automaticSearchScopes(bindingKey),
+    librarySection = LibrarySection.Overview,
 )) }

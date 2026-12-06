@@ -13,12 +13,14 @@ from pathlib import Path
 from uuid import UUID
 
 from .orchestrator import PlaylistDownloadError
-from .queue import queue_status, retry_unsuccessful, verify_downloads
+from .queue import catalogue_pass_receipts, queue_status, retry_unsuccessful, verify_downloads
 from .queue_store import exclusive_lock, read_json, sync_directory, write_json
 
 _COUNTS = ("pending", "running", "retry", "downloaded", "not_found", "failed", "needs_review")
 _PROVIDERS = frozenset({"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex"})
 _PROVIDER_COUNTS = ("requests", "downloaded", "misses", "failures", "deferred")
+_CATALOGUE_LAUNCH_FAILURE_LIMIT = 3
+_CATALOGUE_LAUNCH_RETRY_SECONDS = 60
 
 
 class AcquisitionAgent:
@@ -80,6 +82,8 @@ class AcquisitionAgent:
         )
         for request in requests:
             self._handle_request(request)
+        if self.active_id is None:
+            self._resume_catalogue_work()
         if self.active_id is not None:
             self._publish(self.active_id)
         self._write_control_json(
@@ -89,6 +93,7 @@ class AcquisitionAgent:
                 "last_seen_unix": time.time(),
                 "active_queue": str(self.active_id) if self.active_id is not None else None,
                 "sources": self.enabled_sources,
+                "catalogue_version": 1,
             },
         )
 
@@ -122,7 +127,12 @@ class AcquisitionAgent:
             if action == "submit":
                 if self.active_id is not None:
                     return
-                self._start(queue_id, value)
+                try:
+                    self._start(queue_id, value)
+                except OSError:
+                    if self.active_id is not None or not self._is_catalogue(queue_id):
+                        raise
+                    self._finish_catalogue_pass(queue_id, False)
             elif action == "configure":
                 if self.active_id == queue_id:
                     return
@@ -141,6 +151,11 @@ class AcquisitionAgent:
                     raise ValueError("invalid action request")
                 if action == "run" and self.active_id is not None and self.active_id != queue_id:
                     return
+                if action in {"pause", "resume"} and self._is_catalogue(queue_id):
+                    if not (self.queues / str(queue_id)).is_dir():
+                        return
+                    if action == "resume" and self.active_id not in {None, queue_id}:
+                        return
                 if self.active_id == queue_id and action in {"retry", "retry_not_found", "verify"}:
                     return
                 self._action(queue_id, action)
@@ -175,6 +190,10 @@ class AcquisitionAgent:
         queue.mkdir(parents=True, exist_ok=True, mode=0o700)
         if queue.is_symlink():
             raise ValueError("queue invalid")
+        environment = self.launcher_environment
+        if self._is_catalogue(queue_id):
+            environment = {k: v for k, v in environment.items() if k != "ACQUISITION_EXPAND_SOURCE"}
+            environment["ACQUISITION_CATALOGUE_QUEUE_ID"] = str(queue_id)
         self.process = subprocess.Popen(
             [
                 str(self.launcher),
@@ -192,14 +211,15 @@ class AcquisitionAgent:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
-            env=self.launcher_environment,
+            env=environment,
         )
         self.active_id = queue_id
         self._publish(queue_id, state="running")
 
     def _action(self, queue_id: UUID, action: str) -> None:
         queue = self.queues / str(queue_id)
-        if not (queue / "queue.json").is_file():
+        catalogue = self._is_catalogue(queue_id)
+        if not (queue / "queue.json").is_file() and not (catalogue and action == "pause"):
             raise ValueError("queue missing")
         if action == "run":
             if self.active_id is not None:
@@ -210,6 +230,8 @@ class AcquisitionAgent:
         elif action == "resume":
             (queue / "pause").unlink(missing_ok=True)
             sync_directory(queue)
+            if catalogue and self.active_id is None:
+                self._start(queue_id, self._configuration(queue_id))
         elif action in {"retry", "retry_not_found"}:
             retry_unsuccessful(queue, include_not_found=action == "retry_not_found")
         elif action == "verify":
@@ -223,6 +245,10 @@ class AcquisitionAgent:
             "yt_dlp_concurrency": status.get("yt_dlp_concurrency"),
             "soundcloud_concurrency": status.get("soundcloud_concurrency"),
         }
+
+    def _is_catalogue(self, queue_id: UUID) -> bool:
+        status = read_json(self.control / "status" / f"{queue_id}.json", max_bytes=16_384)
+        return status.get("catalogue") is True
 
     def _configure(self, queue_id: UUID, value: dict[str, object]) -> None:
         status_path = self.control / "status" / f"{queue_id}.json"
@@ -287,6 +313,95 @@ class AcquisitionAgent:
             status["last_error"] = last_error
         self._write_control_json(status_path, status)
 
+    def _catalogue_result(self, queue_id: UUID) -> Path:
+        return self.control / "catalogue-results" / f"{queue_id}.json"
+
+    def _complete_catalogue(self, queue_id: UUID) -> None:
+        path = self._catalogue_result(queue_id)
+        if path.parent.is_symlink() or path.parent.is_junction() or not path.parent.is_dir():
+            raise ValueError("catalogue results directory invalid")
+        queue = self.queues / str(queue_id)
+        receipts = (
+            catalogue_pass_receipts(queue, output=self.output)
+            if (queue / "queue.json").is_file()
+            else {}
+        )
+        self._write_control_json(
+            path, {"schema_version": 1, "finished_unix": time.time(), "receipts": receipts}
+        )
+
+    def _resume_catalogue_work(self) -> None:
+        now = time.time()
+        for path in sorted((self.control / "status").glob("*.json")):
+            try:
+                queue_id = UUID(path.stem)
+                if str(queue_id) != path.stem:
+                    continue
+                status = read_json(path, max_bytes=16_384)
+                queue = self.queues / str(queue_id)
+                if (
+                    status.get("catalogue") is not True
+                    or not (self.control / "handled" / path.name).is_file()
+                    or self._catalogue_result(queue_id).exists()
+                    or (queue / "pause").exists()
+                    or status.get("catalogue_restart_at", 0) > now
+                ):
+                    continue
+                if (queue / "queue.json").is_file():
+                    summary = queue_status(queue)
+                    if summary["state"] == "finished":
+                        self._complete_catalogue(queue_id)
+                        self._publish(queue_id, clear_error=True)
+                        continue
+                    if (
+                        not summary["pending"]
+                        and not summary["running"]
+                        and summary["next_retry_unix"] > now
+                    ):
+                        continue
+                try:
+                    self._start(queue_id, self._configuration(queue_id))
+                except OSError:
+                    if self.active_id is not None:
+                        raise
+                    self._finish_catalogue_pass(queue_id, False)
+                return
+            except (OSError, ValueError, TypeError, PlaylistDownloadError):
+                # Leave the spool intact for recovery after a transient local failure.
+                if self.active_id is not None:
+                    return
+                continue
+
+    def _finish_catalogue_pass(self, queue_id: UUID, successful: bool) -> None:
+        queue = self.queues / str(queue_id)
+        if self._stopping or (queue / "pause").exists():
+            self._publish(queue_id)
+            return
+        summary = queue_status(queue) if (queue / "queue.json").is_file() else None
+        if summary is not None and summary["state"] == "finished":
+            self._complete_catalogue(queue_id)
+            self._publish(queue_id, state="finished", clear_error=True)
+            return
+        if successful and summary is not None:
+            self._publish(queue_id, state="queued", clear_error=True)
+            return
+        path = self.control / "status" / f"{queue_id}.json"
+        status = read_json(path, max_bytes=16_384)
+        failures = status.get("catalogue_launch_failures", 0) + 1
+        status.update(
+            catalogue_launch_failures=failures,
+            catalogue_restart_at=time.time() + _CATALOGUE_LAUNCH_RETRY_SECONDS,
+        )
+        self._write_control_json(path, status)
+        exhausted = failures >= _CATALOGUE_LAUNCH_FAILURE_LIMIT
+        if exhausted:
+            self._complete_catalogue(queue_id)
+        self._publish(
+            queue_id,
+            state="failed" if exhausted else "queued",
+            last_error="acquisition_run_failed",
+        )
+
     def _finish_active(self) -> None:
         process, queue_id = self.process, self.active_id
         if process is None or queue_id is None:
@@ -302,6 +417,9 @@ class AcquisitionAgent:
         self.process = None
         self.active_id = None
         successful_pass = result in {0, 1, 75}
+        if self._is_catalogue(queue_id):
+            self._finish_catalogue_pass(queue_id, successful_pass)
+            return
         self._publish(
             queue_id,
             state=None if successful_pass else "failed",

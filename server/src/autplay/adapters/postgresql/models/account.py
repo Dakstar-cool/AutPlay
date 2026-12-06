@@ -102,8 +102,12 @@ class UserAccountRow(Base):
             name="ck_user_account_role",
         ),
         CheckConstraint(
-            "status IN ('ACTIVE', 'DISABLED', 'DELETION_PENDING')",
+            "status IN ('ACTIVE', 'DISABLED', 'DELETION_PENDING', 'SUSPENDED')",
             name="ck_user_account_status",
+        ),
+        CheckConstraint(
+            "status <> 'SUSPENDED' OR (deleted_at IS NULL AND role <> 'OWNER')",
+            name="ck_user_account_suspension",
         ),
         {"schema": "account"},
     )

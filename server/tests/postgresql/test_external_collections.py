@@ -8,11 +8,14 @@ from autplay.adapters.postgresql.models import (
     CollectionImportRow,
     LibraryEntryRow,
     PlaylistEntryRow,
+    PlaylistRow,
+    SyncEventRow,
     UserTrackPreferenceRow,
+    UserTrackRefRow,
 )
 from autplay.application.external_collections import ExternalCollections
 from autplay.domain.external_collections import CollectionError, CollectionLink
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from .test_sync_runtime import _principal
@@ -63,6 +66,14 @@ def test_preview_confirm_replay_and_owner_edits(database_url: str) -> None:
         assert not session.scalars(select(LibraryEntryRow)).all()
         assert not session.scalar(
             text("SELECT count(*) FROM jobs.job WHERE job_type LIKE 'music.playlist.%'")
+        )
+        assert (
+            session.scalar(
+                text("""SELECT count(*) FROM jobs.job
+            WHERE job_type='music.collection.track' AND user_id=:owner AND priority=2"""),
+                {"owner": owner},
+            )
+            == 1
         )
     repeat = uuid4()
     assert preview(repeat)["collection_id"] == first["collection_id"]
@@ -116,6 +127,357 @@ def test_preview_confirm_replay_and_owner_edits(database_url: str) -> None:
             select(PlaylistEntryRow).where(PlaylistEntryRow.removed_at.is_(None))
         ).all()
         assert len(active_entries) == 2
+    engine.dispose()
+
+
+def test_yandex_shared_favorites_reconcile_full_count_and_confirm(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    listed, liked = 4327, 4393
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        assert provider == "yandex" and token is None
+        if path == "/users/7/likes/tracks":
+            return {"result": {"library": {"tracks": [{"id": str(i)} for i in range(liked)]}}}
+        assert path.startswith("/playlist/lk.")
+        return {
+            "result": {
+                "title": "Favorites",
+                "kind": 3,
+                "owner": {"uid": 7},
+                "trackCount": listed,
+                "tracks": [
+                    {
+                        "track": {
+                            "id": str(i),
+                            "title": f"Track {i}",
+                            "artists": [{"name": "Artist"}],
+                        }
+                    }
+                    for i in range(listed)
+                ],
+            }
+        }
+
+    def details(ids: list[str], token: str | None) -> list[dict[str, Any]]:
+        assert len(ids) == liked - listed
+        return [
+            {"id": key, "title": f"Track {key}", "artists": [{"name": "Artist"}]} for key in ids
+        ]
+
+    service = ExternalCollections(sessions, CollectionReader(fetch, yandex_details=details))
+    with sessions.begin() as session:
+        owner = _principal(session, "Favorites").user_id
+    operation = uuid4()
+    link = f"https://music.yandex.ru/playlists/lk.{uuid4()}"
+    preview = service.start(owner, operation, link, favorites=True, new_copy=False)
+    assert preview["complete"]
+    assert preview["read"] == preview["expected"] == preview["likes_count"] == liked
+    saved = service.confirm(owner, operation, preview["revision"])
+    assert saved["state"] == "SAVED" and saved["complete"]
+    repeated = service.confirm(owner, operation, preview["revision"])
+    assert repeated["import_job_id"] == saved["import_job_id"]
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(UserTrackPreferenceRow)) == liked
+        assert session.scalar(select(func.count()).select_from(PlaylistEntryRow)) == 0
+        assert (
+            session.scalar(
+                text("""SELECT count(*) FROM jobs.job
+            WHERE job_type='music.collection.track' AND user_id=:owner AND priority=2"""),
+                {"owner": owner},
+            )
+            == liked
+        )
+    engine.dispose()
+
+
+def test_yandex_forms_save_before_the_review_report_is_available(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import cast
+
+    from autplay.application.auth import AuthService
+    from autplay.application.imports import ImportService
+    from autplay.domain.auth import InvalidAccessTokenError, Principal
+    from autplay.domain.external_collections import CollectionPage
+    from autplay.entrypoints.api import create_app
+    from autplay.runtime.http import ApiError
+    from autplay.runtime.settings import ApiSettings
+    from pydantic import SecretStr
+    from starlette.testclient import TestClient
+
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine)
+    with sessions.begin() as session:
+        owner, other = _principal(session, "Import owner"), _principal(session, "Other")
+
+    class Auth:
+        def authenticate_access(self, token: str) -> Principal:
+            if token == "owner":
+                return owner
+            if token == "other":
+                return other
+            raise InvalidAccessTokenError()
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        assert provider == "yandex" and token is None
+        if path == "/users/7/likes/tracks":
+            raise CollectionError("source_access_required", 403)
+        assert path in {"/users/test/playlists/3", "/users/test/playlists/8"}
+        favorites = path.endswith("/3")
+        return {
+            "result": {
+                "title": "Favorites" if favorites else "Tren",
+                "kind": 3 if favorites else 8,
+                "owner": {"uid": 7},
+                "trackCount": 3,
+                "tracks": [
+                    {"track": {"id": key, "title": key, "artists": [{"name": "Artist"}]}}
+                    for key in (["first", "second"] if favorites else ["third", "first", "third"])
+                ],
+            }
+        }
+
+    reader, read_page = CollectionReader(fetch), CollectionReader.page
+
+    def from_fixture(
+        self: CollectionReader,
+        link: CollectionLink,
+        favorites: bool,
+        cursor: str | None,
+        token: str | None = None,
+    ) -> CollectionPage:
+        return read_page(reader, link, favorites, cursor, token)
+
+    def report_unavailable(*args: object, **kwargs: object) -> None:
+        raise ApiError("runtime_unavailable", "Fixture report outage.", 503, retryable=True)
+
+    monkeypatch.setattr(CollectionReader, "page", from_fixture)
+    settings = ApiSettings(
+        database_url=SecretStr(database_url),
+        auth_signing_secret=SecretStr("runtime-test-signing-secret-at-least-32-bytes"),
+        public_access_source_hmac_secret=SecretStr("fixture-source-secret-at-least-32-bytes"),
+    )
+    base = "/api/v1/collection-imports"
+    headers = {"Authorization": "Bearer owner"}
+    with TestClient(create_app(settings, auth_service=cast(AuthService, Auth()))) as client:
+        for favorites, kind, expected in (
+            (True, 3, ["first", "second"]),
+            (False, 8, ["third", "first", "third"]),
+        ):
+            operation = uuid4()
+            operation_url = f"{base}/{operation}"
+            body = {
+                "operation_id": str(operation),
+                "url": f"https://music.yandex.ru/users/test/playlists/{kind}",
+                "favorites": favorites,
+            }
+            preview_response = client.post(base, json=body, headers=headers)
+            assert preview_response.status_code == 200
+            preview = preview_response.json()
+            assert preview["state"] == "PREVIEW"
+            assert preview["read"] == len(expected) and preview["expected"] == 3
+            assert preview["complete"] is not favorites and preview["likes_count"] is None
+            assert [entry["track_id"] for entry in preview["entries"]] == expected
+
+            command = {"revision": preview["revision"]}
+            with monkeypatch.context() as outage:
+                outage.setattr(ImportService, "report", report_unavailable)
+                result = client.post(operation_url + "/confirm", json=command, headers=headers)
+                assert result.status_code == 200
+                saved = result.json()
+                assert saved["state"] == "SAVED"
+                report_url = f"/api/v1/imports/{saved['import_job_id']}"
+                assert client.get(report_url, headers=headers).status_code == 503
+            assert client.get(operation_url, headers=headers).json() == saved
+            assert client.post(base, json=body, headers=headers).json() == saved
+            assert (
+                client.post(operation_url + "/confirm", json=command, headers=headers).json()
+                == saved
+            )
+            report = client.get(report_url, params={"limit": 1}, headers=headers)
+            assert report.status_code == 200
+            review = report.json()
+            assert review["progress_total"] == len(expected)
+            assert review["entries"][0]["source_row_key"] == "00000000"
+            next_page = client.get(
+                report_url, params={"after": review["next_after"]}, headers=headers
+            )
+            assert [entry["source_row_key"] for entry in next_page.json()["entries"]] == [
+                f"{index:08d}" for index in range(1, len(expected))
+            ]
+            assert (
+                client.get(report_url, headers={"Authorization": "Bearer other"}).status_code == 404
+            )
+
+    with sessions() as session:
+        assert session.scalars(select(PlaylistRow.name)).all() == ["Tren"]
+        assert session.scalars(
+            select(UserTrackRefRow.raw_title)
+            .join(
+                PlaylistEntryRow,
+                PlaylistEntryRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
+            )
+            .order_by(PlaylistEntryRow.position_key)
+        ).all() == ["third", "first", "third"]
+        assert session.scalars(select(UserTrackPreferenceRow.preference)).all() == [
+            "LIKED",
+            "LIKED",
+        ]
+        assert session.scalar(text("SELECT count(*) FROM library.listening_event")) == 0
+        for aggregate, count in (
+            ("PLAYLIST", 1),
+            ("PLAYLIST_ENTRY", 3),
+            ("USER_TRACK_PREFERENCE", 2),
+        ):
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(SyncEventRow)
+                    .where(
+                        SyncEventRow.user_id == owner.user_id,
+                        SyncEventRow.aggregate_type == aggregate,
+                    )
+                )
+                == count
+            )
+        assert (
+            session.scalar(
+                text(
+                    "SELECT count(*) FROM jobs.job "
+                    "WHERE job_type='music.collection.track' AND priority=2"
+                )
+            )
+            == 3
+        )
+    engine.dispose()
+
+
+def test_yandex_likes_restore_missing_metadata_without_recreating_track(database_url: str) -> None:
+    from datetime import timedelta
+    from unittest.mock import Mock
+
+    from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
+    from autplay.application.playlist_vault import COLLECTION_TRACK, PlaylistVaultHandler
+
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    with sessions.begin() as session:
+        owner = _principal(session, "Restore favorites").user_id
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        if path.endswith("/likes/tracks"):
+            return {"result": {"library": {"tracks": [{"id": "17"}]}}}
+        return {"result": {"title": "Favorites", "kind": 3, "owner": {"uid": 7}, "tracks": []}}
+
+    details: list[dict[str, Any]] = []
+    service = ExternalCollections(
+        sessions, CollectionReader(fetch, yandex_details=lambda *_: details)
+    )
+    link = f"https://music.yandex.ru/playlists/lk.{uuid4()}"
+
+    def save() -> None:
+        operation = uuid4()
+        preview = service.start(owner, operation, link, favorites=True, new_copy=False)
+        service.confirm(owner, operation, preview["revision"])
+
+    save()
+    with sessions() as session:
+        ref = session.scalars(select(UserTrackRefRow).where(UserTrackRefRow.user_id == owner)).one()
+        assert ref.raw_title is None
+        identity = ref.user_track_ref_id
+    details.append({"id": "17", "title": "Recovered", "artists": [{"name": "Artist"}]})
+    save()
+    with sessions() as session:
+        ref = session.scalars(select(UserTrackRefRow).where(UserTrackRefRow.user_id == owner)).one()
+        assert (ref.user_track_ref_id, ref.raw_title, ref.raw_artist) == (
+            identity,
+            "Recovered",
+            "Artist",
+        )
+        preference = session.get(UserTrackPreferenceRow, identity)
+        assert preference is not None and preference.preference == "LIKED"
+        assert (
+            session.scalar(
+                text("""SELECT count(*) FROM sync.sync_event WHERE aggregate_id=:ref
+            AND payload->>'title'='Recovered' AND server_row_version=:version"""),
+                {"ref": identity, "version": ref.row_version},
+            )
+            == 1
+        )
+    with sessions.begin() as session:
+        (lease,) = PostgresJobRepository(session).claim(
+            worker_id="collection-test",
+            supported=(COLLECTION_TRACK,),
+            lease_interval=timedelta(minutes=1),
+            limit=1,
+        )
+    search, acquire = Mock(return_value=[]), Mock()
+    handler = PlaylistVaultHandler(sessions, search, acquire)
+    handler(Mock(), lease)
+    search.assert_called_once_with("Artist Recovered")
+    with sessions.begin() as session:
+        session.get_one(UserTrackPreferenceRow, identity).preference = "NEUTRAL"
+    handler(Mock(), lease)
+    search.assert_called_once()
+    acquire.assert_not_called()
+    engine.dispose()
+
+
+def test_yandex_playlist_relinks_only_compatible_owner_vault_audio(database_url: str) -> None:
+    from .test_track_metadata import setup
+    from .test_track_metadata_acquisition import publish_audio
+
+    engine, sessions, owner, ref, _ = setup(database_url)
+    with sessions.begin() as session:
+        other = _principal(session, "Other account")
+        track = session.get_one(UserTrackRefRow, ref)
+        title, artist = track.raw_title, track.raw_artist
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        items = [
+            {"id": "122", "title": title, "artists": [{"name": artist}], "durationMs": 180000},
+            {"id": "123", "title": title, "artists": [{"name": artist}], "durationMs": 190000},
+            {
+                "id": "124",
+                "title": title,
+                "artists": [{"name": artist}],
+                "durationMs": 180000,
+                "version": "Live",
+            },
+        ]
+        return {
+            "result": {
+                "title": "Training",
+                "trackCount": 3,
+                "tracks": [{"track": t} for t in items],
+            }
+        }
+
+    service = ExternalCollections(sessions, CollectionReader(fetch))
+    link = "https://music.yandex.ru/users/test/playlists/8"
+
+    def save(user: UUID, *, favorites: bool = False) -> dict[str, Any]:
+        operation = uuid4()
+        preview = service.start(user, operation, link, favorites=favorites, new_copy=False)
+        return service.confirm(user, operation, preview["revision"])
+
+    original = save(owner.user_id)
+    assert original["playable"] == 0
+    publish_audio(sessions, owner, ref)
+    with sessions.begin() as session:
+        session.execute(
+            text("""UPDATE catalog.recording SET duration_ms=180000
+            WHERE recording_id=(SELECT recording_id FROM library.user_track_ref
+                                WHERE user_track_ref_id=:ref)"""),
+            {"ref": ref},
+        )
+    recovered = save(owner.user_id)
+    assert recovered["playable"] == 1 and recovered["collection_id"] == original["collection_id"]
+    assert save(other.user_id)["playable"] == 0
+    favorites = save(owner.user_id, favorites=True)
+    assert favorites["playable"] == 1
+    assert save(other.user_id, favorites=True)["playable"] == 0
     engine.dispose()
 
 

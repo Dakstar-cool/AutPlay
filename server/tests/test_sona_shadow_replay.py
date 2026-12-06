@@ -195,7 +195,9 @@ class _FailingInference:
 class _Snapshots:
     snapshot: RecommendationInputSnapshot | None = _baseline()
 
-    def capture(self, user_id: UUID, *, retained_until: datetime) -> RecommendationInputSnapshot:
+    def capture(
+        self, user_id: UUID, *, retained_until: datetime, include_short_term_interest: bool = False
+    ) -> RecommendationInputSnapshot:
         del user_id, retained_until
         raise AssertionError("shadow replay must not capture current state")
 

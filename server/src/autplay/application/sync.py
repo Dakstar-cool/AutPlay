@@ -53,6 +53,7 @@ from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.application.metadata_projection import metadata_view
 from autplay.domain.auth import Principal
+from autplay.domain.recommendations import FAVORITES_PLAYBACK_SOURCE
 
 _MAX_PAYLOAD_BYTES: Final = 262_144
 _MAX_BATCH: Final = 100
@@ -641,6 +642,20 @@ class SyncService:
             feedback = _enum(payload, "explicit_feedback", {"NONE", "LIKE", "DISLIKE"})
             if origin == "RECOMMENDED" and attribution is None:
                 raise ValueError("recommendation required")
+            # The journal occurrence is when playback closed. Newer clients send its start too.
+            occurred_at = event["occurred_at"]
+            started_at = occurred_at
+            started_ms = payload.get("started_at_ms")
+            if payload.get("playback_source") == FAVORITES_PLAYBACK_SOURCE and (
+                origin != "ORGANIC" or attribution is not None or started_ms is None
+            ):
+                raise ValueError("invalid Favorites playback source")
+            if started_ms is not None:
+                if type(started_ms) is not int or not 0 <= started_ms <= int(
+                    occurred_at.timestamp() * 1000
+                ):
+                    raise ValueError("started_at_ms")
+                started_at = datetime.fromtimestamp(started_ms / 1000, UTC)
             played = _nonnegative_bounded(payload, "played_ms", 604_800_000)
             duration = _nullable_range(payload, "track_duration_ms", 1, 604_800_000)
             ratio = payload.get("completion_ratio")
@@ -650,14 +665,16 @@ class SyncService:
                 raise ValueError("excluded")
         except KeyError, TypeError, ValueError, SyncError, _ProjectionConflict:
             return _rejected(event, "REQUEST_VALIDATION_FAILED", request_id)
-        session.add(
-            ListeningEventRow(
-                listening_event_id=event["event_id"],
+        event_id = event["event_id"]
+        inserted = session.scalar(
+            pg_insert(ListeningEventRow)
+            .values(
+                listening_event_id=event_id,
                 user_id=principal.user_id,
                 device_id=principal.device_id,
                 user_track_ref_id=ref.user_track_ref_id,
                 recording_id=recording,
-                started_at=event["occurred_at"],
+                started_at=started_at,
                 played_ms=played,
                 track_duration_ms=duration,
                 completion_ratio=ratio,
@@ -668,7 +685,28 @@ class SyncService:
                 excluded_from_taste=payload["excluded_from_taste"],
                 created_at=_now(),
             )
+            .on_conflict_do_nothing(index_elements=[ListeningEventRow.listening_event_id])
+            .returning(ListeningEventRow.listening_event_id)
         )
+        if inserted is None:
+            # Portable account sync can save the same playback before its native journal arrives.
+            existing = session.get(ListeningEventRow, event_id)
+            if (
+                existing is None
+                or existing.user_id != principal.user_id
+                or existing.played_ms != played
+                or abs(existing.started_at - started_at) >= timedelta(milliseconds=1)
+            ):
+                return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
+            if existing.user_track_ref_id != ref.user_track_ref_id:
+                existing_ref = session.get(UserTrackRefRow, existing.user_track_ref_id)
+                if (
+                    existing_ref is None
+                    or ref.recording_id is None
+                    or existing_ref.recording_id != ref.recording_id
+                ):
+                    return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
+                payload = {**payload, "server_user_track_ref_id": str(existing.user_track_ref_id)}
         session.add(
             SyncEventRow(
                 event_id=event["event_id"],

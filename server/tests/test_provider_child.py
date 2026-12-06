@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from autplay.adapters.child_process import provider_child_launch
+from autplay.adapters.filesystem import provider_child
 from autplay.adapters.filesystem.provider_child import (
     PROVIDER_READ_BYTES,
     ProviderChildError,
@@ -250,6 +251,37 @@ def test_downloader_output_is_read_with_a_hard_memory_bound(
     assert reads == [PROVIDER_READ_BYTES, 1025]
     assert (tmp_path / "audio.media").stat().st_size == PROVIDER_READ_BYTES
     assert process.killed and process.stdout.closed
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_youtube_retries_a_refused_player_for_the_same_recording_before_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    attempts: list[tuple[list[str], Path, float]] = []
+
+    def download(arguments: list[str], output: Path, maximum: int, deadline: float) -> Path:
+        attempts.append((arguments, output, deadline))
+        assert maximum == 10_000
+        if len(attempts) == 1:
+            output.write_bytes(b"partial audio" if partial else b"")
+            raise ProviderChildError("provider_challenge_unresolved")
+        return output
+
+    monkeypatch.setattr(provider_child, "_download_youtube_audio", download)
+    if partial:
+        with pytest.raises(ProviderChildError, match="provider_challenge_unresolved"):
+            download_youtube("abcdefghijk", tmp_path, 10_000, released_performance=True)
+        assert len(attempts) == 1
+        assert attempts[0][1].read_bytes() == b"partial audio"
+        return
+    result = download_youtube("abcdefghijk", tmp_path, 10_000, released_performance=True)
+
+    first, second = attempts
+    assert first[0][-3:] == ["abcdefghijk", "--released-performance", "--default-clients"]
+    assert second[0] == first[0][:-1]
+    assert first[1].stat().st_size == 0
+    assert result == second[1] == tmp_path / "audio-fallback.media"
+    assert first[2] == second[2]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="actual Windows provider tree integration")

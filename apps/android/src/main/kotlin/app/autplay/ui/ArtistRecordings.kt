@@ -11,6 +11,7 @@ import app.autplay.AutPlayRuntime
 import app.autplay.application.artist.ArtistLocalTarget
 import app.autplay.application.importing.LEGACY_PROFILE_ID
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.data.local.dao.ArtistPlaybackRef
 import app.autplay.networkAvailability
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.Dispatchers
@@ -30,13 +31,18 @@ internal data class ArtistRecording(
 ) {
     val catalogPerformers: List<Pair<String, String>> get() =
         card?.performerLinks().orEmpty()
-    val title = card?.title ?: local?.let { appearance ->
+    val title: String? = card?.title ?: local?.let { appearance ->
         val mainArtist = appearance.performers.firstOrNull()?.name
         if (mainArtist == null) appearance.title else
             app.autplay.application.artist.trackNames(appearance.title, mainArtist, hasArtist = true).title
     }
-    val displayKey get() = local?.displayKey ?: key
+    val displayKey: String get() = local?.displayKey ?: key
 }
+
+// Prefer the public count for a recording, then its local count. Unknown counts come last.
+private val artistRecordingOrder = compareByDescending<ArtistRecording> { it.count }
+    .thenBy(nullsLast(String.CASE_INSENSITIVE_ORDER)) { it.title }
+    .thenBy { it.key }
 
 internal fun artistRecordings(state: CoreProductDetailUiState): List<ArtistRecording> {
     val publicCards = state.publicRecordings.filter { it.entityType == "recording" && it.recordingId == it.entityId }
@@ -56,45 +62,69 @@ internal fun artistRecordings(state: CoreProductDetailUiState): List<ArtistRecor
     for ((mbid, card) in publicCards) {
         rows.putIfAbsent(mbid, ArtistRecording(mbid, null, card, state.publicCounts[mbid], guest(card)))
     }
-    return rows.values.sortedWith(compareByDescending<ArtistRecording> { it.count }
-        .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title.orEmpty() }.thenBy { it.key })
+    return rows.values.sortedWith(artistRecordingOrder)
+}
+
+internal fun artistPlaybackTrackIds(
+    rankedRows: List<ArtistRecording>,
+    available: List<ArtistPlaybackRef>,
+    publicCounts: Map<String, Long>,
+): List<String> {
+    val availableById = available.associateBy { it.trackId }
+    val availableByMbid = available.filter { it.mbid != null }
+        .sortedByDescending { it.trackId }.associateBy { it.mbid }
+    val shown = rankedRows.mapTo(hashSetOf()) { it.key }
+    // Some ranked recordings already have audio in the library but have no loaded catalogue card.
+    val extra = publicCounts.mapNotNull { (mbid, count) ->
+        if (mbid !in shown && mbid in availableByMbid) ArtistRecording(mbid, null, null, count, false) else null
+    }
+    val rows = if (extra.isEmpty()) rankedRows else (rankedRows + extra).sortedWith(artistRecordingOrder)
+    return rows.mapNotNull { row ->
+        val localId = (row.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId
+        availableById[localId] ?: availableByMbid[row.key]
+    }.distinctBy { it.mbid ?: it.trackId }.map { it.trackId }
 }
 
 @Composable
-internal fun rememberArtistPlaybackTracks(context: Context, binding: ClientEventBinding?, state: CoreProductDetailUiState,
-    rankingLoading: Boolean): List<String> {
+internal fun rememberArtistPlaybackTracks(context: Context, binding: ClientEventBinding?, state: CoreProductDetailUiState): List<String> {
     val network = remember(context) { context.getSystemService(ConnectivityManager::class.java) }
     val online by remember(network) { networkAvailability(network) }.collectAsState(initial = network.activeNetwork != null)
-    if (online && rankingLoading && state.publicCounts.isEmpty() && state.ranking.isEmpty()) return emptyList()
     val profile = binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID
-    val rows = remember(state.artistAppearances, state.libraryRecordings, state.publicRecordings, state.publicCounts, state.ranking, state.artistMbid) {
-        artistRecordings(state)
+    val rows = rememberArtistRecordings(state)
+    val refs = remember(rows) {
+        rows.mapNotNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }
+            .distinct().sorted().chunked(400)
     }
-    return key(profile, state.target?.stableId, rows, state.publicCounts, state.ranking, online) {
+    val knownMbids = remember(rows, state.publicCounts) {
+        (state.publicCounts.keys + rows.filterNot { it.key.startsWith("library:") }.map { it.key })
+            .sorted().chunked(400)
+    }
+    val vault = binding != null && online
+    val available = key(profile, state.target?.stableId, refs, knownMbids, vault) {
         remember {
-            val refs = rows.mapNotNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }.distinct().chunked(400)
-            val knownMbids = (state.publicCounts.keys + rows.filterNot { it.key.startsWith("library:") }.map { it.key }).chunked(400)
             val dao = AutPlayRuntime.database(context).searchDao()
             val sources = List(maxOf(refs.size, knownMbids.size)) { i ->
-                dao.artistPlaybackRefs(profile, refs.getOrElse(i) { emptyList() }, knownMbids.getOrElse(i) { emptyList() }, binding != null && online)
+                dao.artistPlaybackRefs(profile, refs.getOrElse(i) { emptyList() }, knownMbids.getOrElse(i) { emptyList() }, vault)
             }
-            if (sources.isEmpty()) flowOf(emptyList()) else combine(sources) { pages ->
-                val available = pages.flatMap { it }
-                val ids = available.mapTo(hashSetOf()) { it.trackId }
-                val byMbid = available.filter { it.mbid != null }.associateBy { it.mbid }
-                val candidates = rows.mapNotNull { row ->
-                    val ref = (row.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId?.takeIf(ids::contains)
-                        ?: byMbid[row.key]?.trackId ?: return@mapNotNull null
-                    ref to (state.publicCounts[row.key] ?: state.ranking[row.displayKey])
-                }
-                val ranked = state.publicCounts.mapNotNull { (mbid, count) -> byMbid[mbid]?.trackId?.let { it to count } }
-                val mbids = available.associate { it.trackId to it.mbid }
-                (candidates + ranked).sortedByDescending { it.second }
-                    .distinctBy { mbids[it.first] ?: it.first }.map { it.first }
-            }.flowOn(Dispatchers.Default)
+            if (sources.isEmpty()) flowOf(emptyList())
+            else combine(sources) { pages -> pages.flatMap { it } }.flowOn(Dispatchers.Default)
         }.collectAsState(initial = emptyList()).value
     }
+    return remember(rows, available, state.publicCounts) { artistPlaybackTrackIds(rows, available, state.publicCounts) }
 }
+
+@Composable
+internal fun rememberArtistRecordings(state: CoreProductDetailUiState): List<ArtistRecording> =
+    remember(state.artistAppearances, state.libraryRecordings, state.publicRecordings, state.publicCounts, state.ranking, state.artistMbid) {
+        artistRecordings(state)
+    }
+
+internal fun rankedArtistCards(
+    cards: List<InternetMetadataDiscoveryCard>,
+    publicCounts: Map<String, Long>,
+): List<InternetMetadataDiscoveryCard> =
+    artistRecordings(CoreProductDetailUiState(null, publicRecordings = cards, publicCounts = publicCounts))
+        .mapNotNull { it.card }
 
 internal fun InternetMetadataDiscoveryCard.performerLinks(): List<Pair<String, String>> =
         (rawPayload["artist_members"] as? JsonArray).orEmpty().mapNotNull { value ->

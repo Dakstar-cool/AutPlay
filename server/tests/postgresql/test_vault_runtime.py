@@ -23,6 +23,7 @@ from autplay.application.vault_reconciliation import ReconcileMode
 from autplay.domain.vault import (
     AudioTechnicalMetadata,
     ChromaprintEvidence,
+    NonTrackLabelError,
     OpaqueStorageKey,
     Sha256Digest,
     VaultLimits,
@@ -31,6 +32,55 @@ from autplay.entrypoints.vault_reconciliation import build_vault_reconciliation_
 from psycopg import Connection, Cursor
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.orm import Session, sessionmaker
+
+
+@pytest.mark.usefixtures("internal_io_budget")
+@pytest.mark.parametrize(
+    ("title", "version"),
+    [("Sweet Dreams Reaction (FOOW)", None), ("Sweet Dreams", "Teaser")],
+)
+def test_vault_rejects_editorial_media_before_preparing_publication(
+    database_connection: Connection[Any],
+    database_url: str,
+    tmp_path: Path,
+    title: str,
+    version: str | None,
+) -> None:
+    payload = b"reaction upload fixture"
+    digest = Sha256Digest(hashlib.sha256(payload).digest())
+    recording, uploads = _seed_processing_uploads(
+        database_connection, count=1, expected_size=len(payload), declared_sha256=digest.value
+    )
+    database_connection.execute(
+        "UPDATE catalog.recording SET title=%s, version_text=%s WHERE recording_id=%s",
+        (title, version, recording),
+    )
+    database_connection.commit()
+    upload_id, _, staging_key = uploads[0]
+    key = OpaqueStorageKey(staging_key)
+    storage = FilesystemVaultStorage(
+        tmp_path, limits=VaultLimits(max_object_bytes=1024, max_chunk_bytes=1024)
+    )
+    storage.create_staging(key)
+    storage.write_chunk(key, offset=0, payload=payload, payload_sha256=digest)
+    ingest = IngestSession(upload_id, recording, key, len(payload), digest.value)
+    engine = create_engine(database_url)
+    repository = TransactionalIngestRepository(
+        SqlAlchemyVaultUnitOfWorkFactory(sessionmaker(engine, class_=Session))
+    )
+    try:
+        with pytest.raises(NonTrackLabelError):
+            repository.prepare_commit(
+                ingest,
+                storage.verify_staging(key),
+                AudioTechnicalMetadata("flac", "flac", 48_000, 2, 1_000, None, 16),
+                ChromaprintEvidence("chromaprint", "1.6.1", 1_000, b"fixture-fingerprint"),
+            )
+        count = database_connection.execute("SELECT count(*) FROM vault.vault_object").fetchone()
+        assert count == (0,)
+        assert storage.inventory().object_keys == ()
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.usefixtures("internal_io_budget")

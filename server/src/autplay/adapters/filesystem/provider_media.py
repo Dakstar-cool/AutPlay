@@ -228,7 +228,9 @@ def classify_download_error(error: BaseException) -> str:
     return "provider_download_failed"
 
 
-def options(*, require_token_provider: bool = False) -> dict[str, Any]:
+def options(
+    *, require_token_provider: bool = False, default_clients: bool = False
+) -> dict[str, Any]:
     # Use the pinned parser and its one pinned PO-token plugin without loading
     # operator config, remote components, credentials, or provider commands.
     parsed = importlib.import_module("yt_dlp").parse_options(
@@ -268,9 +270,10 @@ def options(*, require_token_provider: bool = False) -> dict[str, Any]:
     token_url = po_token_url(required=require_token_provider)
     if token_url is not None:
         params["extractor_args"] = {
-            "youtube": {"player_client": ["mweb"]},
             "youtubepot-bgutilhttp": {"base_url": [token_url]},
         }
+        if not default_clients:
+            params["extractor_args"]["youtube"] = {"player_client": ["mweb"]}
     return params
 
 
@@ -428,14 +431,21 @@ def validated_ffmpeg() -> str:
 
 
 def main() -> int:
-    released_performance = sys.argv[2:] == ["--released-performance"]
-    if (len(sys.argv) != 2 and not released_performance) or re.fullmatch(
-        r"[A-Za-z0-9_-]{11}", sys.argv[1]
-    ) is None:
+    flags = sys.argv[2:]
+    released_performance = "--released-performance" in flags
+    default_clients = "--default-clients" in flags
+    if (
+        len(sys.argv) < 2
+        or len(flags) != len(set(flags))
+        or set(flags) - {"--released-performance", "--default-clients"}
+        or re.fullmatch(r"[A-Za-z0-9_-]{11}", sys.argv[1]) is None
+    ):
         return 2
     ytdlp = importlib.import_module("yt_dlp")
     try:
-        with ytdlp.YoutubeDL(options(require_token_provider=True)) as ydl:
+        with ytdlp.YoutubeDL(
+            options(require_token_provider=True, default_clients=default_clients)
+        ) as ydl:
             try:
                 catalog_seconds = (
                     current_song_duration(sys.argv[1], released_performance=True)

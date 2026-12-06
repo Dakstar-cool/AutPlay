@@ -69,9 +69,22 @@ OWNER_AUDIO = """
           AND vr.verified_at IS NOT NULL)
 """
 
+
 # A catalog download confirms the owner's choice of audio for this public recording.
 # A free-form source search by itself does not establish that association.
-OWNER_CATALOG_DOWNLOAD = f"""
+def owner_catalog_download(owner_sql: str, mbids_sql: str) -> str:
+    return f"""
+    WITH operator_matches AS MATERIALIZED (
+        SELECT op.user_id, item.mbid, (item.download->>'operator_ref')::uuid AS ref_id
+        FROM discovery.catalog_download op
+        CROSS JOIN LATERAL jsonb_each(
+          CASE WHEN jsonb_typeof(op.document->'recordings') = 'object'
+            THEN op.document->'recordings' ELSE '{{}}'::jsonb END
+        ) AS item(mbid, download)
+        WHERE op.user_id={owner_sql} AND item.mbid=ANY({mbids_sql})
+          AND item.download->>'state'='vault'
+          AND pg_input_is_valid(item.download->>'operator_ref', 'uuid')
+    )
     SELECT a.user_id, ctx.card->>'recording_mbid' AS mbid, own.recording_id, own.audio_variant_id
     FROM discovery.internet_acquisition a
       JOIN discovery.internet_search_context sc USING (user_id, search_id)
@@ -79,13 +92,30 @@ OWNER_CATALOG_DOWNLOAD = f"""
       JOIN library.user_track_ref source ON source.user_track_ref_id=a.user_track_ref_id
         AND source.user_id=a.user_id AND source.deleted_at IS NULL
       JOIN ({OWNER_AUDIO}) own ON own.user_id=a.user_id AND own.recording_id=source.recording_id
-    WHERE a.state='READY' AND EXISTS (
+    WHERE a.user_id={owner_sql} AND ctx.card->>'recording_mbid'=ANY({mbids_sql})
+      AND a.state='READY' AND EXISTS (
         SELECT FROM discovery.catalog_download op WHERE op.user_id=a.user_id
           AND op.document->'recordings'->(ctx.card->>'recording_mbid')->>'acquisition'
             = a.acquisition_id::text)
-"""
+    UNION ALL
+    SELECT match.user_id, match.mbid, own.recording_id, own.audio_variant_id
+    FROM operator_matches match
+      JOIN library.user_track_ref source ON source.user_track_ref_id=match.ref_id
+        AND source.user_id=match.user_id AND source.deleted_at IS NULL
+        AND source.resolution_status='RESOLVED'
+      JOIN library.library_entry entry ON entry.user_track_ref_id=source.user_track_ref_id
+        AND entry.user_id=match.user_id AND entry.removed_at IS NULL
+        AND entry.availability_status='VAULT'
+      JOIN LATERAL (
+        SELECT recording_id, audio_variant_id FROM ({OWNER_AUDIO}) own
+        WHERE own.user_id=match.user_id AND own.recording_id=source.recording_id
+        LIMIT 1
+      ) own ON true
+    """
 
-ACCOUNT_CATALOG = f"""
+
+def account_catalog(download_sql: str) -> str:
+    return f"""
     SELECT u.user_id, u.user_track_ref_id, published.recording_id, published.audio_variant_id
     FROM library.user_track_ref u
     JOIN library.user_track_ref_external_reference link USING (user_track_ref_id)
@@ -107,8 +137,9 @@ ACCOUNT_CATALOG = f"""
          WHERE own.user_id=u.user_id AND own.recording_id=x.recording_id
         UNION SELECT recording_id, audio_variant_id FROM ({PUBLISHED_AUDIO}) pub
           WHERE pub.recording_id=x.recording_id
-        UNION SELECT recording_id, audio_variant_id FROM ({OWNER_CATALOG_DOWNLOAD}) download
-          WHERE download.user_id=u.user_id AND download.mbid=x.external_id
+        UNION SELECT recording_id, audio_variant_id
+          FROM ({download_sql}) download
+          WHERE download.mbid=x.external_id
             AND (x.recording_id IS NULL OR x.recording_id=download.recording_id)
     ) playable ON true
     WHERE u.deleted_at IS NULL AND (u.recording_id IS NULL OR u.recording_id=playable.recording_id)
@@ -127,6 +158,9 @@ ACCOUNT_CATALOG = f"""
     ) a ON true
     WHERE u.deleted_at IS NULL AND u.recording_id IS NULL
 """
+
+
+ACCOUNT_CATALOG = account_catalog(owner_catalog_download("u.user_id", "ARRAY[x.external_id]"))
 
 
 def enable_bridge_catalog(session: Session) -> int:
@@ -330,26 +364,38 @@ def published_playback_handles(session: Session, owner: UUID) -> dict[UUID, dict
 
 
 def playlist_catalog_handles(session: Session, owner: UUID) -> dict[UUID, dict[str, Any]]:
-    """Resolution hints for saved MBIDs, scoped to currently authorized audio."""
+    """Resolution hints for saved tracks, scoped to currently authorized audio."""
     rows = session.execute(
         text(f"""
-        SELECT u.user_track_ref_id, x.external_id, visible.recording_id
-        FROM library.user_track_ref u
-          JOIN library.user_track_ref_external_reference link USING(user_track_ref_id)
-        JOIN identity.external_reference x USING(external_reference_id)
-        JOIN identity.source_provider sp USING(provider_id)
-        LEFT JOIN LATERAL (SELECT recording_id FROM ({ACCOUNT_CATALOG}) a
-            WHERE a.user_id=u.user_id AND a.user_track_ref_id=u.user_track_ref_id
-            ORDER BY recording_id, audio_variant_id LIMIT 1) visible
-              ON true
-        WHERE u.user_id=:owner AND u.deleted_at IS NULL AND u.recording_id IS NULL
-          AND link.relation_role='IMPORT_EVIDENCE' AND x.deleted_at IS NULL
-          AND x.external_entity_type='RECORDING' AND sp.provider_key='musicbrainz'
-            AND sp.deleted_at IS NULL
+        WITH handles AS MATERIALIZED (
+            SELECT u.user_track_ref_id, x.external_id AS mbid
+            FROM library.user_track_ref u
+            JOIN library.user_track_ref_external_reference link USING(user_track_ref_id)
+            JOIN identity.external_reference x USING(external_reference_id)
+            JOIN identity.source_provider sp USING(provider_id)
+            WHERE u.user_id=:owner AND u.deleted_at IS NULL AND u.recording_id IS NULL
+              AND link.relation_role='IMPORT_EVIDENCE' AND x.deleted_at IS NULL
+              AND x.external_entity_type='RECORDING' AND sp.provider_key='musicbrainz'
+              AND sp.deleted_at IS NULL
+            UNION ALL
+            SELECT u.user_track_ref_id, NULL
+            FROM playlist.imported_track_reference i
+            JOIN library.user_track_ref u USING(user_track_ref_id)
+            WHERE u.user_id=:owner AND u.deleted_at IS NULL AND u.recording_id IS NULL
+        ), visible AS (
+            SELECT DISTINCT ON (a.user_track_ref_id) a.user_track_ref_id, a.recording_id
+            FROM ({ACCOUNT_CATALOG}) a
+            WHERE a.user_id=:owner
+              AND a.user_track_ref_id IN (SELECT user_track_ref_id FROM handles)
+            ORDER BY a.user_track_ref_id, a.recording_id, a.audio_variant_id
+        )
+        SELECT DISTINCT ON (h.user_track_ref_id) h.user_track_ref_id, h.mbid, v.recording_id
+        FROM handles h LEFT JOIN visible v USING(user_track_ref_id)
+        ORDER BY h.user_track_ref_id,h.mbid NULLS LAST
     """),
         {"owner": owner},
     )
-    handles = {
+    return {
         ref: {
             "catalogue_recording_mbid": mbid,
             "recording_id": str(recording) if recording else None,
@@ -357,62 +403,41 @@ def playlist_catalog_handles(session: Session, owner: UUID) -> dict[UUID, dict[s
         }
         for ref, mbid, recording in rows
     }
-    imported = session.execute(
-        text(f"""
-        SELECT u.user_track_ref_id, visible.recording_id
-        FROM playlist.imported_track_reference i
-        JOIN library.user_track_ref u USING(user_track_ref_id)
-        LEFT JOIN LATERAL (SELECT recording_id FROM ({ACCOUNT_CATALOG}) a
-            WHERE a.user_id=u.user_id AND a.user_track_ref_id=u.user_track_ref_id
-            ORDER BY recording_id, audio_variant_id LIMIT 1) visible ON true
-        WHERE u.user_id=:owner AND u.deleted_at IS NULL AND u.recording_id IS NULL
-    """),
-        {"owner": owner},
-    )
-    for ref, recording in imported:
-        handles.setdefault(
-            ref,
-            {
-                "catalogue_recording_mbid": None,
-                "recording_id": str(recording) if recording else None,
-                "resolution_status": "RESOLVED" if recording else "CATALOG_ONLY",
-            },
-        )
-    return handles
 
 
 def refresh_playlist_catalog_handles(session: Session, owner: UUID) -> None:
     from autplay.application.sync import _acquire_sync_owner_publish_lock
 
-    handles = playlist_catalog_handles(session, owner)
-    if not handles:
+    if not playlist_catalog_handles(session, owner):
         return
     _acquire_sync_owner_publish_lock(session, owner)
-    for identity, state in playlist_catalog_handles(session, owner).items():
-        latest = session.scalar(
-            text("""
-            SELECT payload FROM sync.sync_event WHERE user_id=:owner AND aggregate_id=:id
-                AND aggregate_type='USER_TRACK_REF' AND payload ? 'catalogue_recording_mbid'
-            ORDER BY server_sequence DESC LIMIT 1
+    handles = playlist_catalog_handles(session, owner)
+    session.execute(
+        text("""
+          WITH incoming AS MATERIALIZED (
+            SELECT * FROM jsonb_to_recordset(CAST(:handles AS jsonb)) AS h(id uuid,payload jsonb)
+          ), latest AS (
+            SELECT DISTINCT ON (e.aggregate_id) e.aggregate_id,e.payload
+            FROM sync.sync_event e JOIN incoming i ON i.id=e.aggregate_id
+            WHERE e.user_id=:owner AND e.aggregate_type='USER_TRACK_REF'
+              AND e.payload ? 'catalogue_recording_mbid'
+            ORDER BY e.aggregate_id,e.server_sequence DESC
+          ), updated AS (
+            UPDATE library.user_track_ref u SET row_version=u.row_version+1,updated_at=now()
+            FROM incoming i LEFT JOIN latest l ON l.aggregate_id=i.id
+            WHERE u.user_track_ref_id=i.id AND u.user_id=:owner
+              AND (l.payload IS NULL OR NOT l.payload @> i.payload)
+            RETURNING u.user_track_ref_id,u.row_version,i.payload
+          )
+          INSERT INTO sync.sync_event(user_id,event_type,schema_version,aggregate_type,aggregate_id,
+              server_row_version,operation,payload)
+          SELECT :owner,'USER_TRACK_REF_PATCHED',1,'USER_TRACK_REF',user_track_ref_id,
+                 row_version,'UPSERT',payload FROM updated ORDER BY user_track_ref_id
         """),
-            {"owner": owner, "id": identity},
-        )
-        if latest is not None and all(latest.get(key) == value for key, value in state.items()):
-            continue
-        version = session.scalar(
-            text("""
-            UPDATE library.user_track_ref SET row_version=row_version+1, updated_at=now()
-            WHERE user_track_ref_id=:id AND user_id=:owner RETURNING row_version
-        """),
-            {"id": identity, "owner": owner},
-        )
-
-        session.execute(
-            text("""
-            INSERT INTO
-              sync.sync_event(user_id,event_type,schema_version,aggregate_type,aggregate_id,
-                server_row_version,operation,payload) VALUES (:owner,'USER_TRACK_REF_PATCHED',1,
-                'USER_TRACK_REF',:id,:version,'UPSERT',CAST(:payload AS jsonb))
-        """),
-            {"owner": owner, "id": identity, "version": version, "payload": json.dumps(state)},
-        )
+        {
+            "owner": owner,
+            "handles": json.dumps(
+                [{"id": str(key), "payload": state} for key, state in handles.items()]
+            ),
+        },
+    )

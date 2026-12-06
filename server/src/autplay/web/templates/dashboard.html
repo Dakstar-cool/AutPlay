@@ -1,11 +1,20 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon %}
-{% block head %}<script src="/admin/static/dashboard-health-v1.js?v=1" defer></script>{% endblock %}
+{% block head %}<script src="/admin/static/dashboard-health-v1.js?v=4" defer></script>{% endblock %}
 {% block content %}
 <header class="page-heading">
   <div><h1>{{ t("dashboard_title") }}</h1><p class="page-summary">{{ t("dashboard_intro") }}</p></div>
+  {% if mobile_api_origin|default(none) %}<a class="button secondary" href="/admin/connection-requests?lang={{ locale }}#connection-setup-title">{{ t("connection_setup_title") }}</a>{% endif %}
 </header>
 <dl class="identity dashboard-identity"><div><dt>{{ t("server_label") }}</dt><dd>{{ server_label }}</dd></div><div><dt>{{ t("current_account") }}</dt><dd>{{ t('role_' ~ account_label|lower) if account_label in ('OWNER', 'ADMIN') else account_label }}</dd></div><div><dt>{{ t("role") }}</dt><dd>{{ t('role_' ~ role|lower) if role in ('OWNER', 'ADMIN') else role }}</dd></div></dl>
+<section class="dashboard-services" aria-labelledby="health-title">
+  <div class="section-heading"><h2 id="health-title">{{ t("server_services") }}</h2><a href="/admin/vault?lang={{ locale }}">{{ t("vault_details") }}</a></div>
+  <p class="notice" role="status" data-health-stale hidden>{{ t('dashboard_refresh_stale') }}</p>
+  <div class="status-grid" data-health-refresh="/admin/?lang={{ locale }}&amp;fragment=health" data-stale-label="{{ t('worker_no_signal') }}" data-stale-detail="{{ t('worker_refresh_failed') }}">
+    {% include "dashboard_health.html" %}
+  </div>
+</section>
+{% include 'dashboard_api.html' %}
 <section id="music-operations" aria-labelledby="operations-title">
   <h2 id="operations-title">{{ t("music_operations") }}</h2>
   <div class="section-grid">
@@ -48,6 +57,7 @@
       <ul>
         <li><a href="/admin/acquisition?lang={{ locale }}#acquisition-upload-title">{{ t("acquisition_upload_title") }}</a></li>
         <li><a href="/admin/acquisition?lang={{ locale }}#acquisition-group-title">{{ t("acquisition_group_title") }}</a></li>
+        {% if discovery_enabled|default(false) %}<li><a href="/admin/acquisition?lang={{ locale }}#acquisition-lookup-title">{{ t("acquisition_lookup_title") }}</a></li>{% endif %}
         <li><a href="/admin/acquisition?lang={{ locale }}#acquisition-dashboard-title">{{ t("nav_acquisition") }}</a></li>
       </ul>
     </article>
@@ -56,17 +66,12 @@
       <h3>{{ t("library_checks") }}</h3>
       <ul>
         <li><a href="/admin/jobs?lang={{ locale }}">{{ t("recent_jobs") }}</a></li>
+        <li><a href="/admin/imports?lang={{ locale }}">{{ t("imports_title") }}</a></li>
         <li><a href="/admin/review?lang={{ locale }}">{{ t("nav_review") }}</a></li>
         <li><a href="/admin/vault?lang={{ locale }}">{{ t("nav_vault") }}</a></li>
         {% if can_download|default(false) %}<li><a href="/admin/acquisition?lang={{ locale }}#preservation">{{ t("mpw_scan") }}</a></li>{% endif %}
       </ul>
     </article>
-  </div>
-</section>
-<section aria-labelledby="health-title">
-  <h2 id="health-title">{{ t("status") }}</h2>
-  <div class="status-grid" data-health-refresh="/admin/?lang={{ locale }}&amp;fragment=health" data-stale-label="{{ t('worker_no_signal') }}" data-stale-detail="{{ t('worker_refresh_failed') }}">
-    {% include "dashboard_health.html" %}
   </div>
 </section>
 <section aria-labelledby="next-action-title">

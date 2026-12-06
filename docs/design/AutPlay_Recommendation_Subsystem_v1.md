@@ -158,6 +158,20 @@ Every served request records the request schema/canonicalization version, resolv
 component versions/config hashes, seed, interaction watermark, catalog/availability snapshot and
 the final ranked items. Versions alone are insufficient after user history or catalog mutation.
 
+A continuation may send `exclude_recording_ids` to `POST /api/v1/recommendations` with up to
+10,000 recording UUIDs from the current queue, including entries that already played. Exclusions
+remove candidates before ranking while the full snapshot still supplies taste signals. The
+canonical request retains the sorted unique IDs for replay and omits the field when the list is
+empty.
+
+Android personal Wave chooses the longest cooldown of seven, three or one day that leaves half of
+the eligible distinct song families available, up to 20. The shortest ordinary cooldown is one
+day. A favorite may return after six hours in every tenth queue position. Ranked batches require a
+top-fifth candidate and qualified playback evidence from the past 30 days. Substantial organic
+or search listens on two days, or adjacent substantial replays, supply that evidence. Library-only batches
+require a local like as well. Tracks already in the current queue stay ineligible across all
+cooldowns and favorite slots.
+
 Two guarantees are distinct:
 
 1. Exact response replay returns the persisted request/items within the declared retention window.

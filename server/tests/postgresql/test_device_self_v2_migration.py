@@ -126,6 +126,10 @@ def test_any_retained_v2_stage_blocks_downgrade_before_any_drop(
 ) -> None:
     self_v2.through(stage)
     before = snapshot_schema(database_connection)
+    versions = database_connection.execute(
+        "SELECT version_num FROM alembic_version ORDER BY version_num"
+    ).fetchall()
+    assert versions
     rows = database_connection.execute(
         "SELECT to_jsonb(s) FROM account.self_device_pairing s ORDER BY ceremony_id"
     ).fetchall()
@@ -148,9 +152,11 @@ def test_any_retained_v2_stage_blocks_downgrade_before_any_drop(
         ).fetchall()
         == commands
     )
-    assert database_connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-        "0082_wave_invitation_push",
-        "0083_wave_shares",
+    assert (
+        database_connection.execute(
+            "SELECT version_num FROM alembic_version ORDER BY version_num"
+        ).fetchall()
+        == versions
     )
 
 
@@ -502,11 +508,17 @@ def test_downgrade_preflight_catches_partial_legacy_labelled_fields_in_each_tabl
     database_connection.execute(f"UPDATE account.{partial_table} SET source_platform='ANDROID'")
     database_connection.commit()
     before = snapshot_schema(database_connection)
+    versions = database_connection.execute(
+        "SELECT version_num FROM alembic_version ORDER BY version_num"
+    ).fetchall()
+    assert versions
     database_connection.commit()
     with pytest.raises(DBAPIError, match="Refusing to discard retained SELF v2 evidence"):
         database_harness.downgrade(database_name, "0071_device_admission_v2")
     assert snapshot_schema(database_connection) == before
-    assert database_connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-        "0082_wave_invitation_push",
-        "0083_wave_shares",
+    assert (
+        database_connection.execute(
+            "SELECT version_num FROM alembic_version ORDER BY version_num"
+        ).fetchall()
+        == versions
     )

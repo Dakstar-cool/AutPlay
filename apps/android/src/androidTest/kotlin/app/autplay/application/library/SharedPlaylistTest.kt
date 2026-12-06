@@ -10,6 +10,10 @@ import app.autplay.domain.*
 import java.net.URL
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.runner.RunWith
@@ -66,6 +70,29 @@ class SharedPlaylistTest {
         assertEquals(listOf("Second", "First", "Second"), detail.entries.map { it.title })
     }
 
+    @Test fun trackPublicationCapturesOneOwnedTrack() = runBlocking {
+        val id = LocalId.random()
+        val title = "A".repeat(119) + "🎵 finale"
+        LocalLibraryCommandRepository(db).add(AddLocalTrackCommand(recipient, id, LocalId.random(),
+            LocalId.random(), title, "Artist", 1))
+        val serverRef = LocalId.random().value
+        val ref = checkNotNull(db.libraryDao().trackRef(id.value))
+        db.libraryDao().upsertTrackRef(ref.copy(serverUserTrackRefId = serverRef, rawDurationMs = 42_000))
+
+        val publication = trackPublication(db, id.value, recipient.serverProfileId.value, "Untitled")
+        assertEquals("A".repeat(119), publication.getValue("name").jsonPrimitive.content)
+        val track = publication.getValue("tracks").jsonArray.single().jsonObject
+        assertEquals(serverRef, track.getValue("ref").jsonPrimitive.content)
+        assertEquals(title, track.getValue("title").jsonPrimitive.content)
+        assertEquals("Artist", track.getValue("artist").jsonPrimitive.content)
+        assertEquals(42_000, track.getValue("duration_ms").jsonPrimitive.int)
+        assertEquals(0, publication.getValue("entries").jsonArray.single().jsonPrimitive.int)
+        assertNull(db.playlistDao().playlist(id.value))
+        assertTrue(runCatching {
+            trackPublication(db, id.value, binding().serverProfileId.value, "Untitled")
+        }.isFailure)
+    }
+
     /** Run against the disposable API through an explicitly supplied adb reverse port. */
     @Test fun publishEditDeleteAndOpenOnFreshProfile() = runBlocking {
         val port = InstrumentationRegistry.getArguments().getString("playlistShareQaPort")?.toIntOrNull()
@@ -93,6 +120,15 @@ class SharedPlaylistTest {
         }
         suspend fun share() = api.publishPlaylist(playlistPublication(db, source.value, sender.serverProfileId.value))
         fun download(link: String) = SharedPlaylist.decode(URL("$link/file").readBytes())
+        val singleLink = api.publishPlaylist(trackPublication(db, tracks[1].value, sender.serverProfileId.value, "Untitled"))
+        val single = api.openPlaylistLink(singleLink)
+        assertEquals("Second", single.name)
+        assertEquals(listOf(0), single.entries)
+        assertEquals("Second", single.tracks.single().title)
+        val singleCopy = repository.saveImportedPlaylist(recipient, LocalId.random(), single, 4)
+        assertEquals("Second", CoreProductRepository(db).playlistDetail(singleCopy.value,
+            recipient.serverProfileId.value)!!.entries.single().title)
+
         val original = share()
         assertEquals(original, share())
         val before = download(original)

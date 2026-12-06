@@ -1,4 +1,9 @@
 version: 2
+multi-ecosystem-groups:
+  sona-music-provider:
+    schedule:
+      interval: weekly
+
 updates:
   - package-ecosystem: github-actions
     directory: /
@@ -7,3 +12,20 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: ci
+
+  - package-ecosystem: uv
+    directory: /server
+    multi-ecosystem-group: sona-music-provider
+    allow:
+      - dependency-type: all
+    patterns:
+      - yt-dlp
+      - yt-dlp-ejs
+      - certifi
+      - bgutil-ytdlp-pot-provider
+
+  - package-ecosystem: docker-compose
+    directory: /deploy/compose
+    multi-ecosystem-group: sona-music-provider
+    patterns:
+      - brainicism/bgutil-ytdlp-pot-provider

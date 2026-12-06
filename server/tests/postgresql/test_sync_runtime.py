@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -23,9 +24,16 @@ from autplay.adapters.postgresql.models import (
     UserInteractionEventRow,
     UserTrackRefRow,
 )
+from autplay.application.music_library import MusicLibraryService
 from autplay.application.sync import SyncError, SyncService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.profile_pairing import public_spki
+from autplay.domain.recommendations import (
+    FAVORITES_PLAYBACK_SOURCE,
+    RecommendationQuery,
+    RecommendationSurface,
+)
+from autplay.entrypoints.composition import build_recommendation_service
 from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
@@ -453,13 +461,19 @@ def test_v1_bind_and_push_complete_when_bind_waits_for_the_push_cursor(
             engine.dispose()
 
 
-def test_projected_track_ids_replay_and_remain_owner_scoped(database_url: str) -> None:
+@pytest.mark.parametrize(
+    "existing_copy", [None, "portable", "different_playback", "different_time", "foreign"]
+)
+def test_projected_track_ids_replay_and_remain_owner_scoped(
+    database_url: str, existing_copy: str | None
+) -> None:
     from autplay.adapters.postgresql.models import ListeningEventRow, UserTrackPreferenceRow
 
     engine = create_engine(database_url)
     try:
         with Session(engine) as session:
             owner, other = _principal(session, "owner"), _principal(session, "other")
+            peer = _additional_device(session, owner, "second device")
             ref_id, foreign_id = uuid4(), uuid4()
             for principal, ref in ((owner, ref_id), (other, foreign_id)):
                 session.add(
@@ -510,16 +524,55 @@ def test_projected_track_ids_replay_and_remain_owner_scoped(database_url: str) -
                 "excluded_from_taste": False,
             },
         )
+        occurred_at = datetime.fromisoformat(str(listening["occurred_at"]))
+        started = occurred_at
+        if existing_copy is not None:
+            started = occurred_at - timedelta(minutes=5)
+            assert isinstance(listening["payload"], dict)
+            listening["payload"]["started_at_ms"] = int(started.timestamp() * 1000)
         for event in (listening, preference):
             event["server_profile_id"] = profile
             _rehash(event)
+        listening_id = UUID(str(listening["event_id"]))
+        if existing_copy is not None:
+            copy_owner = other if existing_copy == "foreign" else owner
+            with Session(engine) as session:
+                session.add(
+                    ListeningEventRow(
+                        listening_event_id=listening_id,
+                        user_id=copy_owner.user_id,
+                        device_id=copy_owner.device_id,
+                        user_track_ref_id=foreign_id if existing_copy == "foreign" else ref_id,
+                        started_at=(
+                            started - timedelta(seconds=5)
+                            if existing_copy == "different_time"
+                            else started
+                        ).replace(microsecond=started.microsecond // 1000 * 1000),
+                        played_ms=200 if existing_copy == "different_playback" else 100,
+                        track_duration_ms=1000,
+                    )
+                )
+                session.commit()
         pushed = service.push(owner, {**body, "events": [listening, preference]}, uuid4())
-        assert [ack["outcome"] for ack in pushed["acks"]] == ["APPLIED", "APPLIED"]
+        first_outcome = "APPLIED" if existing_copy in {None, "portable"} else "REJECTED"
+        assert [ack["outcome"] for ack in pushed["acks"]] == [first_outcome, "APPLIED"]
+        assert pushed["acknowledged_through_device_sequence"] == 2
+        if first_outcome == "REJECTED":
+            assert pushed["acks"][0]["error"]["code"] == "EVENT_HASH_MISMATCH"
         replay = service.push(owner, {**body, "events": [listening, preference]}, uuid4())
         assert [ack["outcome"] for ack in replay["acks"]] == ["DUPLICATE", "DUPLICATE"]
+        peer_body = _bind(service, peer, uuid4())
+        published = service.pull(peer, peer_body)["events"]
+        assert [item["event_type"] for item in published] == (
+            ["LISTENING_EVENT_RECORDED", "USER_TRACK_PREFERENCE_SET"]
+            if first_outcome == "APPLIED"
+            else ["USER_TRACK_PREFERENCE_SET"]
+        )
         with Session(engine) as session:
-            row = session.get(ListeningEventRow, UUID(str(listening["event_id"])))
-            assert row is not None and row.user_track_ref_id == ref_id
+            row = session.get(ListeningEventRow, listening_id)
+            assert row is not None
+            assert row.user_track_ref_id == (foreign_id if existing_copy == "foreign" else ref_id)
+            assert row.played_ms == (200 if existing_copy == "different_playback" else 100)
             stored_preference = session.get(UserTrackPreferenceRow, ref_id)
             assert stored_preference is not None and stored_preference.preference == "LIKED"
         assert isinstance(listening["payload"], dict)
@@ -578,6 +631,123 @@ def _recommendation_fixture(session: Session, user_id: UUID) -> tuple[UUID, UUID
         {"request": request_id, "recording": recording_id},
     )
     return request_id, recording_id
+
+
+def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_url: str) -> None:
+    engine = create_engine(database_url)
+    now = datetime.now(UTC)
+    try:
+        with Session(engine) as session:
+            owner, other = (
+                _principal(session, "favorites-owner"),
+                _principal(session, "favorites-other"),
+            )
+            ref_id = uuid4()
+            recordings: dict[UUID, UUID] = {}
+            for principal, ref in ((owner, ref_id), (other, uuid4())):
+                session.add(
+                    UserTrackRefRow(
+                        user_track_ref_id=ref,
+                        user_id=principal.user_id,
+                        raw_title="Track",
+                        raw_artist="Artist",
+                    )
+                )
+                session.flush()
+                session.add(
+                    LibraryEntryRow(
+                        user_id=principal.user_id,
+                        user_track_ref_id=ref,
+                        source="LOCAL",
+                        availability_status="LOCAL",
+                    )
+                )
+                session.flush()
+                recording = MusicLibraryService.prepare_in_transaction(
+                    session, principal.user_id, ref
+                )
+                session.execute(
+                    text(
+                        "UPDATE catalog.recording SET identity_status = 'ACTIVE' "
+                        "WHERE recording_id = :id"
+                    ),
+                    {"id": recording},
+                )
+                recordings[principal.user_id] = recording
+            session.commit()
+        recording_id = recordings[owner.user_id]
+
+        sync = SyncService(engine, cursor_secret=b"test-only-sync-secret-with-32-bytes")
+        body = _bind(sync, owner, uuid4())
+        recommendations = build_recommendation_service(engine)
+        query = RecommendationQuery(owner.user_id, RecommendationSurface.RECOMMENDATIONS, limit=1)
+
+        def push(sequence: int, hours_ago: int, **fields: object) -> str:
+            event = _event(
+                owner,
+                uuid4(),
+                sequence,
+                "LISTENING_EVENT_RECORDED",
+                "LISTENING_EVENT",
+                {
+                    "interaction_type": "LISTENING_EVENT_RECORDED",
+                    "local_user_track_ref_id": str(ref_id),
+                    "server_user_track_ref_id": str(ref_id),
+                    "recording_id": str(recording_id),
+                    "played_ms": 100,
+                    "track_duration_ms": 1000,
+                    "completion_ratio": 0.1,
+                    "explicit_feedback": "NONE",
+                    "context": "GENERAL",
+                    "excluded_from_taste": False,
+                    "event_origin": "ORGANIC",
+                    "recommendation": None,
+                    "started_at_ms": int((now - timedelta(hours=hours_ago)).timestamp() * 1000),
+                    **fields,
+                },
+            )
+            event["server_profile_id"] = body["server_profile_id"]
+            _rehash(event)
+            response = sync.push(owner, {**body, "events": [event]}, uuid4())
+            return cast(str, response["acks"][0]["outcome"])
+
+        def boost(query: RecommendationQuery) -> list[float]:
+            return [
+                contribution.raw_score
+                for item in recommendations.recommend(query).items
+                for contribution in item.contributions
+                if contribution.source_key == "short_term_interest"
+            ]
+
+        assert push(1, 73, playback_source=FAVORITES_PLAYBACK_SOURCE) == "APPLIED"
+        assert push(2, 0) == "APPLIED"
+        assert boost(query) == []
+        assert push(3, 48, playback_source=FAVORITES_PLAYBACK_SOURCE) == "APPLIED"
+        assert boost(query) == pytest.approx([0.075], abs=0.0001)
+        assert push(4, 1, playback_source=FAVORITES_PLAYBACK_SOURCE) == "APPLIED"
+        assert (
+            push(5, 0, playback_source=FAVORITES_PLAYBACK_SOURCE, excluded_from_taste=True)
+            == "APPLIED"
+        )
+        assert push(6, -1, playback_source=FAVORITES_PLAYBACK_SOURCE) == "REJECTED"
+        assert boost(query) == pytest.approx([0.29375], abs=0.0001)
+        assert boost(replace(query, user_id=other.user_id)) == []
+        assert boost(replace(query, surface=RecommendationSurface.OFFLINE_PACK)) == []
+
+        response = recommendations.recommend(query)
+        assert response.request.pipeline.version == "4"
+        assert "RECENT_FAVORITES_PLAY" in response.items[0].reason_codes
+        replay = recommendations.algorithmic_replay(
+            owner.user_id, response.request.recommendation_request_id
+        )
+        assert replay.items == response.items
+        previous = recommendations.recommend(query, pipeline_version="3")
+        assert "RECENT_FAVORITES_PLAY" not in previous.items[0].reason_codes
+        assert response.items[0].score - previous.items[0].score == pytest.approx(
+            0.29375, abs=0.0001
+        )
+    finally:
+        engine.dispose()
 
 
 def test_push_exactly_once_conflict_delete_and_owner_isolation(database_url: str) -> None:

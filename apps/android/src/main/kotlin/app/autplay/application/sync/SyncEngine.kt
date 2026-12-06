@@ -347,25 +347,32 @@ class SyncCoordinator(
     /** Unknown schema/type survives as deferred evidence; known event application is idempotent. */
     private suspend fun applyEvents(binding: ClientEventBinding, events: List<RemoteEvent>) {
         require(events.size <= PULL_BATCH_LIMIT)
+        val profile = binding.serverProfileId.value
+        val sync = database.syncDao()
+        val appliedIds = mutableListOf<String>()
         var previous = 0L
         events.forEach { event ->
             if (event.sequence > 0) {
                 // Server sequences are global; events filtered for this owner may legitimately gap.
                 require(event.sequence > previous) { "SERVER_SEQUENCE_NOT_ASCENDING" }
                 previous = event.sequence
+                // Deferred events must be replayed once a client supports them.
+                if (sync.isServerEventApplied(profile, event.eventId)) return@forEach
             }
+            check(applyProjection(binding, event)) { "PROJECTION_INCOMPLETE" }
             // Snapshot IDs identify aggregates. A track and its preference can have the same ID.
-            if (event.sequence > 0 && database.syncDao().isServerEventKnown(binding.serverProfileId.value, event.eventId)) return@forEach
-            if (isProjectionSupported(event)) {
-                check(applyProjection(binding, event)) { "PROJECTION_INCOMPLETE" }
-                if (event.sequence > 0) database.syncDao().markApplied(AppliedServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, nowMs()))
-            } else {
-                database.syncDao().defer(DeferredServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, event.eventType, event.schemaVersion, event.payloadJson, nowMs(), "UNKNOWN_EVENT_VERSION"))
+            if (event.sequence > 0) {
+                sync.markApplied(AppliedServerEventEntity(profile, event.eventId, event.sequence, nowMs()))
+                appliedIds += event.eventId
             }
         }
+        if (appliedIds.isNotEmpty()) sync.clearDeferred(profile, appliedIds)
     }
 
-    private fun isProjectionSupported(event: RemoteEvent): Boolean = event.schemaVersion == 1 && KNOWN_EVENT_TYPES.contains(event.eventType)
+    private fun isProjectionSupported(event: RemoteEvent): Boolean = event.schemaVersion == 1 && (
+        event.eventType in KNOWN_EVENT_TYPES || (event.eventType == COLLECTION_PROJECTED &&
+            event.operation == "UPSERT" && event.aggregateType in COLLECTION_AGGREGATES)
+        )
 
     /** Only CLEAN rows accept a remote projection. DIRTY rows retain local intent and get a conflict. */
     private suspend fun applyProjection(binding: ClientEventBinding, event: RemoteEvent): Boolean {
@@ -374,7 +381,9 @@ class SyncCoordinator(
             database.syncDao().insertInteractionFact(app.autplay.data.local.entity.RecommendationInteractionFactEntity(binding.serverProfileId.value, event.eventId, event.eventType, event.payloadJson, nowMs()))
             return true
         }
-        if (event.eventType == "USER_TRACK_PREFERENCE_SET" || event.eventType == "PORTABLE_TRACK_PREFERENCE_PROJECTED") {
+        if (event.eventType == "USER_TRACK_PREFERENCE_SET" || event.eventType == "PORTABLE_TRACK_PREFERENCE_PROJECTED" ||
+            (event.eventType == COLLECTION_PROJECTED && event.aggregateType == "USER_TRACK_PREFERENCE")
+        ) {
             return applyPreferenceProjection(binding, event)
         }
         if (event.eventType == "LISTENING_EVENT_RECORDED") return applyListeningProjection(binding, event)
@@ -794,7 +803,8 @@ class SyncCoordinator(
     }
     private suspend fun applyListeningProjection(binding: ClientEventBinding, event: RemoteEvent): Boolean {
         val profile = binding.serverProfileId.value
-        if (database.historyDao().event(profile, event.eventId) != null) return true
+        if (database.historyDao().event(profile, event.eventId) != null ||
+            database.syncDao().isServerEventApplied(profile, event.eventId)) return true
         val library = database.libraryDao()
         val serverRef = payloadString(event.payloadJson, "server_user_track_ref_id")
         val track = serverRef?.let { library.trackRefByServerId(profile, it)?.localUserTrackRefId }
@@ -856,6 +866,8 @@ class SyncCoordinator(
         const val MAX_ARTIST_CREDIT_NAMES = 1_000
         const val MAX_OWNER_RECORDING_PAGE = 100
         val OWNER_SCOPE_PATTERN = Regex("^[a-f0-9]{64}$")
+        const val COLLECTION_PROJECTED = "EXTERNAL_COLLECTION_PROJECTED"
+        val COLLECTION_AGGREGATES = setOf("USER_TRACK_REF", "LIBRARY_ENTRY", "USER_TRACK_PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY")
         val CATALOG_ARTIST_EVENT_TYPES = setOf("CATALOG_EDITION_TRACK_UPSERTED", "CATALOG_ARTIST_UPSERTED", "CATALOG_ARTIST_CREDIT_UPSERTED", "CATALOG_RECORDING_CREDIT_LINK_UPSERTED", "CATALOG_RELEASE_CREDIT_LINK_UPSERTED")
         val KNOWN_EVENT_TYPES = setOf("USER_TRACK_REF_CREATED", "USER_TRACK_REF_PATCHED", "LIBRARY_ENTRY_UPSERTED", "USER_TRACK_PREFERENCE_SET", "PORTABLE_TRACK_PREFERENCE_PROJECTED", "PLAYLIST_CREATED", "PLAYLIST_METADATA_PATCHED", "PLAYLIST_ENTRY_UPSERTED", "PLAYLIST_ENTRY_MOVED", "AGGREGATE_DELETED", "AGGREGATE_REDIRECT", "LISTENING_EVENT_RECORDED", "RECOMMENDATION_IMPRESSION_RECORDED", "RECOMMENDATION_FEEDBACK_RECORDED") + CATALOG_ARTIST_EVENT_TYPES
     }

@@ -152,6 +152,15 @@ Sona is unreachable. A release-group cover can illustrate a card with no exact c
 An explicit edition selection still requires exact edition artwork. The audio metadata
 worker can reuse a stored cover immediately for a confirmed edition.
 
+For older imports, add `--legacy-covers audit` to the artwork backfill command to count
+the current Vault track references by cover provenance without writing to the database
+or contacting providers. `--legacy-covers replace` searches for replacements for embedded
+and unattributed artwork. It preserves existing catalog and native provider covers, manual
+selections, and locked artwork. The script publishes a replacement only after corroborating
+the title, performer, duration and release against current catalog rules. It records the
+previous image digest in the new revision. Original audio objects stay immutable.
+Run the normal backfill for tracks with missing artwork.
+
 For a residual cohort, use `scripts/vault_artwork_recovery.py` with the same database and cache
 options, a new `--cohort NAME`, and `--mode audit`. The immutable manifest records each
 initial reason and recording reference. The `deezer` mode repeats direct searches with a

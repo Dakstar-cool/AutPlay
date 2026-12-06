@@ -1,6 +1,9 @@
 package app.autplay.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -12,6 +15,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import android.util.LruCache
 import app.autplay.artistCatalogCacheKey
+import app.autplay.tryCatalogCache
 import app.autplay.AutPlayRuntime
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
@@ -46,7 +50,8 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
     onOpenCatalog: ((DetailTarget) -> Unit)? = null,
     artistVisits: LruCache<CatalogArtistVisitKey, CatalogArtistVisit>? = null,
     artistOverview: app.autplay.ArtistOverview? = null, overviewLoading: Boolean = false,
-    onPlayHeardTrack: ((String) -> Unit)? = null, initialTitle: String? = null) {
+    onPlayHeardTrack: ((String) -> Unit)? = null, initialTitle: String? = null,
+    artistHeaderIncludesDownload: Boolean = false, artistPublicCounts: Map<String, Long> = emptyMap()) {
     val context = LocalContext.current
     val settings by remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
     val profile = if (session != null) session.binding?.serverProfileId else settings?.activeServerProfileId
@@ -134,9 +139,11 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
         }
         loading = true
         try {
-            val cached = cache?.catalogPage(profile.value, key) ?: expectedTarget?.takeIf {
-                it.entity == InternetMetadataDiscoveryEntity.ARTIST
-            }?.let { cache?.catalogPage(profile.value, "${user.value}:${it.entity}:${it.entityId}:$releases:$expectedOffset") }
+            val cached = tryCatalogCache {
+                cache?.catalogPage(profile.value, key) ?: expectedTarget?.takeIf {
+                    it.entity == InternetMetadataDiscoveryEntity.ARTIST
+                }?.let { cache?.catalogPage(profile.value, "${user.value}:${it.entity}:${it.entityId}:$releases:$expectedOffset") }
+            }
             if (cached != null) {
                 val decoded = withContext(Dispatchers.Default) {
                     runCatching { InternetMetadataDiscoveryCodec.decode(cached.document) }.getOrNull()
@@ -158,8 +165,11 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             if (currentScope == scope && target == expectedTarget && offset == expectedOffset) {
                 val now = System.currentTimeMillis()
                 show(response, now)
-                cache?.putCatalogPage(app.autplay.data.local.entity.CatalogPage(profile.value, key, response.rawPayload.toString(), now))
-                cache?.trimCatalogPages(profile.value)
+                loading = false
+                tryCatalogCache {
+                    cache?.putCatalogPage(app.autplay.data.local.entity.CatalogPage(profile.value, key, response.rawPayload.toString(), now))
+                    cache?.trimCatalogPages(profile.value)
+                }
             }
         } catch (error: CancellationException) { throw error
         } catch (error: Exception) {
@@ -245,25 +255,18 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             }
         }
     }
+    val artistPage = initialTarget?.entity == InternetMetadataDiscoveryEntity.ARTIST && target == initialTarget
+    val albumTiles = remember(artistOverview, artistPage) {
+        if (!artistPage || artistOverview == null) emptyList() else artistAlbums(emptyList(),
+            artistOverview.latest.items + artistOverview.releases.items)
+    }
     Column(Modifier.fillMaxWidth().testTag("internet-metadata-discovery"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (heardTracks.isNotEmpty() && onPlayHeardTrack != null) {
-            AutPlaySectionHeader(stringResource(R.string.detail_artist_popular))
-            var heardLimit by rememberSaveable(scope.user, scope.profile, target?.entityId) { mutableIntStateOf(5) }
-            heardTracks.take(heardLimit).forEach { heard ->
-                val card = artistCards[heard.mbid]
-                AutPlayTrackRow(heard.title ?: card?.title ?: stringResource(R.string.detail_artist_recording),
-                    heard.artist ?: card?.artist, heard.trackId, { onPlayHeardTrack(heard.trackId) })
-            }
-            if (heardTracks.size > heardLimit) TextButton(onClick = { heardLimit += 25 }) {
-                Text(stringResource(R.string.music_catalogue_more))
-            }
-        }
         Text(stringResource(R.string.music_catalogue_title), style = MaterialTheme.typography.titleLarge)
         Text(stringResource(R.string.music_catalogue_metadata_only), style = MaterialTheme.typography.bodySmall)
         if (target != null && target != initialTarget) TextButton(modifier = Modifier.testTag("catalogue-back"), onClick = {
             target = parentArtist ?: initialTarget; releases = parentArtist != null; parentArtist = null; offset = 0; cards = emptyList(); page = null; selected = null; admitted = null
         }) { Text(stringResource(R.string.music_catalogue_back)) }
-        if (session == null) target?.let { subject ->
+        if (session == null) target?.takeUnless { it == initialTarget && artistHeaderIncludesDownload }?.let { subject ->
             CatalogDownloadAction(if (subject.entity == InternetMetadataDiscoveryEntity.ARTIST) "artist" else "release",
                 subject.entityId, initialTitle.takeIf { subject == initialTarget })
         }
@@ -280,7 +283,15 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             val count = page?.rawPayload?.get("vault_count")?.jsonPrimitive?.intOrNull
             if (count != null) Text(stringResource(R.string.catalogue_vault_count, count, page?.totalCount ?: 0))
         }
-        if (initialTarget?.entity == InternetMetadataDiscoveryEntity.ARTIST && target == initialTarget) {
+        if (artistPage && !releases && onOpenCatalog != null && artistOverview?.latestComplete == true) {
+            val today = java.time.LocalDate.now().toString()
+            albumTiles.firstOrNull { it.date != null && it.date <= today }?.let { latest ->
+                AutPlaySectionHeader(stringResource(R.string.catalog_latest_release))
+                ArtistAlbumCover(latest, emptyMap(), Modifier.width(ArtistAlbumPreviewWidth), onOpenCatalog, "latest")
+            }
+        }
+        if (artistPage) {
+            AutPlaySectionHeader(stringResource(if (releases) R.string.library_section_albums else R.string.catalog_popular_tracks))
             TextButton(onClick = {
                 releases = !releases
                 offset = 0
@@ -294,9 +305,23 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             val cover = rememberCatalogCover(target?.entityId)
             if (cover != null) AutPlayArtwork(scope.query, size = 124.dp, painter = cover)
         }
-        val visibleCards = if (releases && target?.entity == InternetMetadataDiscoveryEntity.ARTIST)
-            cards.sortedWith(compareByDescending<InternetMetadataDiscoveryCard> { it.releaseDate }.thenBy { it.title }) else cards
+        val visibleCards = remember(cards, releases, target, artistPage, artistPublicCounts) {
+            when {
+                releases && target?.entity == InternetMetadataDiscoveryEntity.ARTIST ->
+                    cards.sortedWith(compareByDescending<InternetMetadataDiscoveryCard> { it.releaseDate }.thenBy { it.title })
+                artistPage -> rankedArtistCards(cards, artistPublicCounts)
+                else -> cards
+            }
+        }
         visibleCards.forEach { card ->
+            val browse = card.browseTarget
+            val detail = browse?.let {
+                DetailTarget(if (it.entity == InternetMetadataDiscoveryEntity.ARTIST)
+                    DetailKind.CatalogArtistTracks else DetailKind.CatalogRelease, it.entityId, card.title)
+            }
+            val openDetail = if (detail != null && onOpenCatalog != null) {
+                { onOpenCatalog(detail) }
+            } else null
             var visible by remember(card.id) { mutableStateOf(false) }
             Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier.fillMaxWidth().onVisibilityChanged(minFractionVisible = 0.01f) { visible = it }
@@ -307,7 +332,8 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                         val photo = if (visible) rememberCatalogCover(card.entityId, portrait = kind == InternetMetadataDiscoveryEntity.ARTIST) else null
                         AutPlayArtwork(card.title, size = 72.dp, painter = photo)
                     }
-                    Text(card.title, style = MaterialTheme.typography.titleMedium)
+                    Text(card.title, style = MaterialTheme.typography.titleMedium,
+                        modifier = openDetail?.let { Modifier.clickable(enabled = !loading, onClick = it) } ?: Modifier)
                     val partners = card.performerLinks().distinctBy { it.first }
                     if (partners.size > 1 && onOpenCatalog != null) {
                         ArtistCreditLine(partners.map { (id, name) ->
@@ -324,11 +350,10 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                         Text(stringResource(R.string.catalogue_in_vault), style = MaterialTheme.typography.bodySmall)
                     }
                     card.recordingTitle?.takeIf { it != card.title }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    card.browseTarget?.let { browse ->
+                    browse?.let {
                         TextButton(modifier = Modifier.testTag("catalogue-browse-${card.id}"), enabled = !loading, onClick = {
-                            if (onOpenCatalog != null) {
-                                onOpenCatalog(DetailTarget(if (browse.entity == InternetMetadataDiscoveryEntity.ARTIST)
-                                    DetailKind.CatalogArtistTracks else DetailKind.CatalogRelease, browse.entityId, card.title))
+                            if (openDetail != null) {
+                                openDetail()
                                 return@TextButton
                             }
                             parentArtist = target?.takeIf { it.entity == InternetMetadataDiscoveryEntity.ARTIST }; releases = false
@@ -361,6 +386,27 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                     fullArtistList = true
                 } else if (nextOffset != null) offset = nextOffset
             }) { Text(stringResource(R.string.music_catalogue_more)) }
+        }
+        if (artistPage && !releases && albumTiles.isNotEmpty() && onOpenCatalog != null) {
+            AutPlaySectionHeader(stringResource(R.string.library_section_albums))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(albumTiles.take(4), key = { it.key }) {
+                    ArtistAlbumCover(it, emptyMap(), Modifier.width(ArtistAlbumPreviewWidth), onOpenCatalog)
+                }
+            }
+        }
+        if (heardTracks.isNotEmpty() && onPlayHeardTrack != null) {
+            AutPlaySectionHeader(stringResource(R.string.detail_artist_popular))
+            var heardLimit by rememberSaveable(scope.user, scope.profile, target?.entityId) { mutableIntStateOf(5) }
+            heardTracks.take(heardLimit).forEach { heard ->
+                val card = artistCards[heard.mbid]
+                AutPlayTrackRow(heard.title ?: card?.title ?: stringResource(R.string.detail_artist_recording),
+                    heard.artist ?: card?.artist, heard.trackId, { onPlayHeardTrack(heard.trackId) },
+                    artworkArtistMbid = initialTarget?.entityId.takeIf { artistPage })
+            }
+            if (heardTracks.size > heardLimit) TextButton(onClick = { heardLimit += 25 }) {
+                Text(stringResource(R.string.music_catalogue_more))
+            }
         }
         if (contextLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (contextError != null) {

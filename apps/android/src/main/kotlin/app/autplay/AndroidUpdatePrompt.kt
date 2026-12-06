@@ -1,9 +1,9 @@
 package app.autplay
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,21 +14,21 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import app.autplay.data.network.readCancellable
 import app.autplay.ui.AutPlayDialog
 import java.time.LocalDate
 import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -44,6 +44,8 @@ import okhttp3.Request
 
 private const val REPOSITORY = "Dakstar-cool/AutPlay"
 private const val MAX_RELEASE_BYTES = 512L * 1024L
+internal const val ANDROID_UPDATE_CHECK_INTERVAL_MS = 5 * 60 * 1000L
+private const val DISMISSED_RELEASE = "dismissed_release"
 private val stableVersion = Regex("""v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})""")
 private val installedVersionPattern = Regex("""v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[A-Za-z0-9.-]{1,40})?""")
 private val sha256Digest = Regex("sha256:[0-9a-f]{64}")
@@ -51,11 +53,13 @@ private val sha256Digest = Regex("sha256:[0-9a-f]{64}")
 internal data class AndroidRelease(val version: String, val apkUrl: String, val apkBytes: Long, val apkSha256: String)
 
 internal fun androidUpdateFromLatestRelease(document: JsonObject, installedVersion: String): AndroidRelease? {
-    if ((document["draft"] as? JsonPrimitive)?.booleanOrNull != false ||
-        (document["prerelease"] as? JsonPrimitive)?.booleanOrNull != false) return null
-    val tag = (document["tag_name"] as? JsonPrimitive)?.contentOrNull ?: return null
-    val latest = stableVersion.matchEntire(tag) ?: return null
-    val installed = installedVersionPattern.matchEntire(installedVersion) ?: return null
+    require(
+        (document["draft"] as? JsonPrimitive)?.booleanOrNull == false &&
+            (document["prerelease"] as? JsonPrimitive)?.booleanOrNull == false,
+    )
+    val tag = requireNotNull((document["tag_name"] as? JsonPrimitive)?.contentOrNull)
+    val latest = requireNotNull(stableVersion.matchEntire(tag))
+    val installed = requireNotNull(installedVersionPattern.matchEntire(installedVersion))
     val comparison = (1..3).firstNotNullOfOrNull { index ->
         latest.groupValues[index].toInt().compareTo(installed.groupValues[index].toInt()).takeIf { it != 0 }
     } ?: 0
@@ -63,79 +67,98 @@ internal fun androidUpdateFromLatestRelease(document: JsonObject, installedVersi
     val version = tag.removePrefix("v")
     val name = "autplay-$version-production.apk"
     val expectedUrl = "https://github.com/$REPOSITORY/releases/download/$tag/$name"
-    val installer = (document["assets"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }.singleOrNull { asset ->
-        (asset["name"] as? JsonPrimitive)?.contentOrNull == name &&
-            (asset["state"] as? JsonPrimitive)?.contentOrNull == "uploaded" &&
-            (asset["browser_download_url"] as? JsonPrimitive)?.contentOrNull == expectedUrl
-    } ?: return null
-    val bytes = (installer["size"] as? JsonPrimitive)?.longOrNull ?: return null
-    val digest = (installer["digest"] as? JsonPrimitive)?.contentOrNull ?: return null
-    if (bytes !in 1..MAX_UPDATE_APK_BYTES || !sha256Digest.matches(digest)) return null
+    val installer = requireNotNull(
+        (document["assets"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }.singleOrNull { asset ->
+            (asset["name"] as? JsonPrimitive)?.contentOrNull == name &&
+                (asset["state"] as? JsonPrimitive)?.contentOrNull == "uploaded" &&
+                (asset["browser_download_url"] as? JsonPrimitive)?.contentOrNull == expectedUrl
+        },
+    )
+    val bytes = requireNotNull((installer["size"] as? JsonPrimitive)?.longOrNull)
+    val digest = requireNotNull((installer["digest"] as? JsonPrimitive)?.contentOrNull)
+    require(bytes in 1..MAX_UPDATE_APK_BYTES && sha256Digest.matches(digest))
     return AndroidRelease(version, expectedUrl, bytes, digest.removePrefix("sha256:"))
 }
 
-private object DailyAndroidUpdate {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+internal class AndroidUpdateChecks(private val elapsedRealtime: () -> Long) {
     private val mutex = Mutex()
+    private var lastAttemptAt: Long? = null
+    private var lastResult: Result<AndroidRelease?> = Result.success(null)
+
+    suspend fun check(force: Boolean, fetch: suspend () -> AndroidRelease?): Result<AndroidRelease?> = mutex.withLock {
+        val lastAttempt = lastAttemptAt
+        if (!force && lastAttempt != null && elapsedRealtime() - lastAttempt < ANDROID_UPDATE_CHECK_INTERVAL_MS) {
+            return@withLock lastResult
+        }
+        lastResult = try {
+            Result.success(fetch())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Result.failure(failure)
+        }
+        lastAttemptAt = elapsedRealtime()
+        lastResult
+    }
+}
+
+private object GithubAndroidUpdate {
+    private val checks = AndroidUpdateChecks(SystemClock::elapsedRealtime)
     private val client = OkHttpClient.Builder()
         .followRedirects(false)
         .callTimeout(8, TimeUnit.SECONDS)
         .build()
-    private var offer: AndroidRelease? = null
-
-    // The synchronous commit result determines whether this check has been recorded.
-    @SuppressLint("UseKtx")
-    suspend fun check(context: Context): AndroidRelease? = scope.async {
-        mutex.withLock {
-            val today = LocalDate.now().toString()
-            val prefs = context.getSharedPreferences("android-update-check", Context.MODE_PRIVATE)
-            if (prefs.getString("last_check_day", null) == today) return@withLock offer
-
-            offer = null
-            if (!prefs.edit().putString("last_check_day", today).commit()) return@withLock null
+    suspend fun check(context: Context, force: Boolean = false): Result<AndroidRelease?> =
+        checks.check(force) {
             @Suppress("DEPRECATION")
-            val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName
-                ?: return@withLock null
+            val installed = requireNotNull(context.packageManager.getPackageInfo(context.packageName, 0).versionName)
             val request = Request.Builder().url("https://api.github.com/repos/$REPOSITORY/releases/latest")
                 .header("Accept", "application/vnd.github+json").build()
-            offer = runCatching {
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val body = response.peekBody(MAX_RELEASE_BYTES + 1L).bytes()
-                    if (body.size > MAX_RELEASE_BYTES) return@use null
-                    val document = Json.parseToJsonElement(body.decodeToString()) as? JsonObject ?: return@use null
-                    androidUpdateFromLatestRelease(document, installed)
-                }
-            }.getOrNull()
-            offer
+            client.newCall(request).readCancellable { response ->
+                check(response.isSuccessful)
+                val body = response.peekBody(MAX_RELEASE_BYTES + 1L).bytes()
+                check(body.size <= MAX_RELEASE_BYTES)
+                val document = requireNotNull(Json.parseToJsonElement(body.decodeToString()) as? JsonObject)
+                androidUpdateFromLatestRelease(document, installed)
+            }
         }
-    }.await()
-
-    suspend fun dismiss(version: String) = mutex.withLock {
-        if (offer?.version == version) offer = null
-    }
 }
 
+internal typealias CheckForAndroidUpdate = suspend () -> Result<Boolean>
+internal val LocalCheckForAndroidUpdate = staticCompositionLocalOf<CheckForAndroidUpdate?> { null }
+
+private fun AndroidRelease.dismissalKey(): String = "${LocalDate.now()}/$version"
+
 @Composable
-internal fun AndroidUpdatePrompt() {
+internal fun rememberAndroidUpdatePrompt(): CheckForAndroidUpdate? {
     val context = LocalContext.current
-    if (context.packageName != "app.autplay" || context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) return
+    if (context.packageName != "app.autplay" || context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) return null
+    val appContext = context.applicationContext
+    val prefs = remember(appContext) { appContext.getSharedPreferences("android-update-check", Context.MODE_PRIVATE) }
     val lifecycleOwner = LocalLifecycleOwner.current
     var release by remember { mutableStateOf<AndroidRelease?>(null) }
     var downloading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<Int?>(null) }
     var permissionOffer by remember { mutableStateOf<AndroidRelease?>(null) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    LaunchedEffect(lifecycleOwner, context.applicationContext) {
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(lifecycleOwner, appContext) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            release = DailyAndroidUpdate.check(context.applicationContext)
+            if (release == null) {
+                val available = GithubAndroidUpdate.check(appContext).getOrNull()
+                if (release == null && available != null &&
+                    prefs.getString(DISMISSED_RELEASE, null) != available.dismissalKey()
+                ) {
+                    release = available
+                    error = null
+                }
+            }
         }
     }
     fun dismiss() {
         if (downloading) return
         val current = release ?: return
+        prefs.edit { putString(DISMISSED_RELEASE, current.dismissalKey()) }
         release = null
-        scope.launch { DailyAndroidUpdate.dismiss(current.version) }
     }
     fun install(available: AndroidRelease) {
         if (downloading) return
@@ -184,6 +207,17 @@ internal fun AndroidUpdatePrompt() {
             }
         },
     )
+    return remember<CheckForAndroidUpdate>(appContext) {
+        {
+            GithubAndroidUpdate.check(appContext, force = true).map { available ->
+                if (available != null) {
+                    release = available
+                    error = null
+                }
+                available != null
+            }
+        }
+    }
 }
 
 @Composable

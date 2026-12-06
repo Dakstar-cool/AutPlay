@@ -1,14 +1,15 @@
 package app.autplay
 
 import android.content.Context
-import app.autplay.application.download.DownloadIntentRepository
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.CoreTrackDetail
 import app.autplay.application.library.CoreLibraryEntrySummary
+import app.autplay.application.library.LibraryCollectionWave
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.playback.ArtistPlayback
+import app.autplay.application.playback.FAVORITES_PLAYBACK_SOURCE
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.recommendation.PersonalWaveQueue
@@ -27,9 +28,10 @@ import app.autplay.application.search.VaultSearchProjector
 import app.autplay.application.search.VaultSearchResult
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.domain.LocalId
-import app.autplay.download.DownloadStorageClass
+import app.autplay.download.CollectionDownloadStore
 import app.autplay.playback.PlaybackCommand
 import app.autplay.playback.PlaybackSessionOwner
+import app.autplay.playback.PlaybackUnavailableReason
 import app.autplay.ui.core.CoreProductUiState
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
@@ -38,9 +40,15 @@ import app.autplay.ui.core.SearchResultStore
 import app.autplay.ui.core.SearchScope
 import app.autplay.ui.core.automaticSearchScopes
 import app.autplay.ui.core.SingleFlightActionGate
+import app.autplay.work.CatalogDownloadWorker
 import androidx.media3.common.util.UnstableApi
+import androidx.work.WorkManager
+import androidx.work.await
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 internal data class CoreCommandActions(
@@ -49,6 +57,7 @@ internal data class CoreCommandActions(
     val startRecommendation: (String) -> Unit,
     val startTrack: (String, String, String, String?) -> Unit,
     val startMyWave: (HomeWheelMix?) -> Unit,
+    val startLibraryWave: () -> Unit,
     val startSearchTrack: (String) -> Unit,
     val startVaultSearchTrack: (String, Set<String>) -> Unit,
     val startArtistTracks: (ArtistPlayback, List<String>) -> Unit,
@@ -56,11 +65,12 @@ internal data class CoreCommandActions(
     val startPlaylistEntry: (String) -> Unit,
     val updateLibraryMembership: (String, Boolean) -> Unit,
     val likeTrack: (String) -> Unit,
-    val downloadTrack: (String) -> Unit,
+    val downloadTrack: (String, Boolean) -> Unit,
 )
 
 @UnstableApi
 internal fun buildCoreCommandActions(
+    context: Context,
     scope: CoroutineScope,
     binding: () -> ClientEventBinding?,
     activeHomeFeed: () -> HomeFeed?,
@@ -72,12 +82,15 @@ internal fun buildCoreCommandActions(
     reportError: (String) -> Unit,
     playbackRepository: PlaybackPersistenceRepository,
     playbackOwner: PlaybackSessionOwner,
+    playbackSelection: AtomicLong,
+    unavailablePlaybackSource: suspend (LocalId) -> PlaybackUnavailableReason?,
     searchResultStore: SearchResultStore<LocalTrackSearchResult>,
     vaultSearchResultStore: SearchResultStore<VaultSearchResult>,
     prepareVaultQueue: suspend (ClientEventBinding, List<VaultSearchResult>) -> List<Pair<String, String>>,
     searchSessionId: () -> String?,
     setSearchSessionId: (String) -> Unit,
     playlistDetail: () -> CorePlaylistDetail?,
+    hiddenPlaylistEntries: (String) -> Set<String>,
     libraryEntries: () -> List<CoreLibraryEntrySummary>,
     setLibraryError: (Boolean) -> Unit,
     selectedDetail: () -> DetailTarget?,
@@ -86,12 +99,12 @@ internal fun buildCoreCommandActions(
     setTrackDetail: (CoreTrackDetail?) -> Unit,
     bindingContextKey: () -> String,
     setLoadedDetailContextKey: (String) -> Unit,
-    downloadRepository: DownloadIntentRepository,
     myWaveVaultAvailable: () -> Boolean,
     myWaveAllowed: () -> Boolean,
     myWaveCurrentBinding: () -> ClientEventBinding?,
     myWaveScope: CoroutineScope,
     personalWaveQueue: PersonalWaveQueue,
+    libraryCollectionWave: LibraryCollectionWave,
     fetchWave: suspend (ClientEventBinding, PersonalWaveSession) -> ServerRecommendationResult,
     preparingDownload: (String, Boolean) -> Unit = { _, _ -> },
 ): CoreCommandActions {
@@ -104,25 +117,65 @@ internal fun buildCoreCommandActions(
         return presentationId to item
     }
 
-    fun playCollection(queueType: String, collectionId: String, rows: List<Pair<String, String>>, entryId: String) {
-        val selected = rows.indexOfFirst { it.first == entryId }
-        if (selected < 0) return
+    suspend fun startSelectedQueue(
+        entries: List<NewPlaybackQueueEntry>,
+        selected: NewPlaybackQueueEntry,
+        queueType: String,
+        sourceContextId: String?,
+        owner: ClientEventBinding?,
+        request: Long,
+        startsFromFavorites: Boolean = false,
+    ) {
+        if (playbackSelection.get() != request || binding() != owner) return
+        val reason = unavailablePlaybackSource(selected.trackRefId)
+        if (playbackSelection.get() != request || binding() != owner) return
+        when (reason) {
+            PlaybackUnavailableReason.NO_AUDIO_SOURCE,
+            PlaybackUnavailableReason.LOCAL_MISSING_AND_VAULT_UNAVAILABLE,
+            PlaybackUnavailableReason.LOCAL_PERMISSION_REVOKED_AND_VAULT_UNAVAILABLE,
+            PlaybackUnavailableReason.LOCAL_UNREADABLE_AND_VAULT_UNAVAILABLE -> {
+                reportError(PlaybackUnavailableReason.NO_AUDIO_SOURCE.name)
+                return
+            }
+            else -> Unit
+        }
+        val snapshot = LocalId.random()
+        playbackRepository.activateQueue(
+            snapshotId = snapshot,
+            entries = entries,
+            queueType = queueType,
+            sourceContextId = sourceContextId,
+            serverProfileId = owner?.serverProfileId?.value,
+            listeningContext = "GENERAL",
+            nowMs = System.currentTimeMillis(),
+            startEntryId = selected.queueEntryId,
+            startsFromFavorites = startsFromFavorites,
+        )
+        playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
+    }
+
+    fun playCollection(queueType: String, collectionId: String, entryId: String, loadRows: suspend () -> List<Pair<String, String>>) {
         val actionKey = "play:$queueType:$collectionId:$entryId"
         if (!actionGate.begin(actionKey)) return
-        val profileId = binding()?.serverProfileId?.value
+        val owner = binding()
+        val request = playbackSelection.incrementAndGet()
         scope.launch {
             try {
                 runCatching {
-                    val entries = rows.map { (_, trackId) ->
-                        NewPlaybackQueueEntry(queueEntryId = LocalId.random(), trackRefId = LocalId(trackId),
-                            sourceOrigin = queueType, sourceAudioPolicy = "LOCAL_THEN_VAULT")
+                    val rows = loadRows()
+                    val selected = rows.indexOfFirst { it.first == entryId }
+                    check(selected >= 0)
+                    val entries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        rows.map { (_, trackId) ->
+                            NewPlaybackQueueEntry(queueEntryId = LocalId.random(), trackRefId = LocalId(trackId),
+                                sourceOrigin = queueType, sourceAudioPolicy = "LOCAL_THEN_VAULT")
+                        }
                     }
-                    val snapshot = LocalId.random()
-                    playbackRepository.activateQueue(snapshotId = snapshot, entries = entries, queueType = queueType,
-                        sourceContextId = collectionId, serverProfileId = profileId, listeningContext = "GENERAL",
-                        nowMs = System.currentTimeMillis(), startEntryId = entries[selected].queueEntryId)
-                    playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
-                }.onFailure { reportError("PLAYBACK_UNAVAILABLE") }
+                    startSelectedQueue(entries, entries[selected], queueType, collectionId, owner, request)
+                }.onFailure {
+                    if (it is CancellationException) throw it
+                    if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
+                }
             } finally {
                 actionGate.complete(actionKey)
             }
@@ -194,6 +247,7 @@ internal fun buildCoreCommandActions(
             val impression = presentationResults[key] ?: return@play
             val actionKey = "play:recommendation:$key"
             if (!actionGate.begin(actionKey)) return@play
+            playbackSelection.incrementAndGet()
             myWaveScope.launch {
                 try {
                     val snapshotId = recommendationRepository.activatePresentedPlayback(
@@ -213,33 +267,54 @@ internal fun buildCoreCommandActions(
                 }
             }
         },
-        startTrack = { trackRefId, sourceOrigin, queueType, sourceContextId ->
+        startTrack = startTrack@{ trackRefId, sourceOrigin, queueType, sourceContextId ->
             val actionKey = "play:$sourceOrigin:$trackRefId"
-            if (actionGate.begin(actionKey)) scope.launch {
+            if (!actionGate.begin(actionKey)) return@startTrack
+            val owner = binding()
+            val request = playbackSelection.incrementAndGet()
+            scope.launch {
                 try {
                     runCatching {
-                        val snapshotId = LocalId.random()
                         val trackIds = continuationTrackIds(trackRefId, queueType, libraryEntries())
                         val entries = trackIds.map { id ->
                             NewPlaybackQueueEntry(
                                 queueEntryId = LocalId.random(),
                                 trackRefId = LocalId(id),
-                                sourceOrigin = sourceOrigin,
+                                sourceOrigin = if (sourceOrigin == FAVORITES_PLAYBACK_SOURCE) "LIBRARY" else sourceOrigin,
                                 sourceAudioPolicy = "LOCAL_THEN_VAULT",
                             )
                         }
-                        playbackRepository.activateQueue(
-                            snapshotId = snapshotId,
-                            entries = entries,
-                            queueType = queueType,
-                            sourceContextId = sourceContextId,
-                            serverProfileId = binding()?.serverProfileId?.value,
-                            listeningContext = "GENERAL",
-                            nowMs = System.currentTimeMillis(),
-                            startEntryId = entries.first { it.trackRefId.value == trackRefId }.queueEntryId,
-                        )
-                        playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshotId))
-                    }.onFailure { reportError("PLAYBACK_UNAVAILABLE") }
+                        startSelectedQueue(entries, entries.first { it.trackRefId.value == trackRefId },
+                            queueType, sourceContextId, owner, request, startsFromFavorites = sourceOrigin == FAVORITES_PLAYBACK_SOURCE)
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
+                    }
+                } finally {
+                    actionGate.complete(actionKey)
+                }
+            }
+        },
+        startLibraryWave = libraryWave@{
+            if (!myWaveAllowed()) return@libraryWave
+            val actionKey = "play:library-wave"
+            if (!actionGate.begin(actionKey)) return@libraryWave
+            val owner = binding()
+            val request = playbackSelection.incrementAndGet()
+            fun stillActive(): Boolean = binding() == owner && playbackSelection.get() == request && myWaveAllowed()
+            scope.launch {
+                try {
+                    val replacement = coreProductRepository.ordinaryPlaybackReplacementGuard(owner?.serverProfileId?.value)
+                        ?: return@launch
+                    val snapshot = libraryCollectionWave.start(owner, replacement, myWaveVaultAvailable(), ::stillActive)
+                    if (stillActive()) {
+                        if (snapshot == null) reportError("LIBRARY_WAVE_EMPTY")
+                        else playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (stillActive()) reportError("PLAYBACK_UNAVAILABLE")
                 } finally {
                     actionGate.complete(actionKey)
                 }
@@ -249,6 +324,7 @@ internal fun buildCoreCommandActions(
             if (!myWaveAllowed()) return@myWave
             val actionKey = "play:my-wave"
             if (!actionGate.begin(actionKey)) return@myWave
+            playbackSelection.incrementAndGet()
             val ownerBinding = myWaveCurrentBinding()
             val profileId = ownerBinding?.serverProfileId?.value
             myWaveScope.launch {
@@ -286,6 +362,8 @@ internal fun buildCoreCommandActions(
             val sessionId = searchSessionId() ?: LocalId.random().value.also(setSearchSessionId)
             val actionKey = "search-play:$sessionId:$trackRefId"
             if (!actionGate.begin(actionKey)) return@searchPlay
+            val owner = binding()
+            val request = playbackSelection.incrementAndGet()
             val entries = orderedResults.map { result ->
                 result.localUserTrackRefId to NewPlaybackQueueEntry(
                     queueEntryId = LocalId.random(),
@@ -294,23 +372,15 @@ internal fun buildCoreCommandActions(
                     sourceAudioPolicy = "LOCAL_THEN_VAULT",
                 )
             }
-            val startEntryId = entries.first { it.first == trackRefId }.second.queueEntryId
+            val selected = entries.first { it.first == trackRefId }.second
             scope.launch {
                 try {
                     runCatching {
-                        val snapshotId = LocalId.random()
-                        playbackRepository.activateQueue(
-                            snapshotId = snapshotId,
-                            entries = entries.map { it.second },
-                            queueType = "SEARCH",
-                            sourceContextId = sessionId,
-                            serverProfileId = binding()?.serverProfileId?.value,
-                            listeningContext = "GENERAL",
-                            nowMs = System.currentTimeMillis(),
-                            startEntryId = startEntryId,
-                        )
-                        playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshotId))
-                    }.onFailure { reportError("PLAYBACK_UNAVAILABLE") }
+                        startSelectedQueue(entries.map { it.second }, selected, "SEARCH", sessionId, owner, request)
+                    }.onFailure {
+                        if (it is CancellationException) throw it
+                        if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
+                    }
                 } finally {
                     actionGate.complete(actionKey)
                 }
@@ -329,6 +399,7 @@ internal fun buildCoreCommandActions(
             val sessionId = searchSessionId() ?: LocalId.random().value.also(setSearchSessionId)
             val actionKey = "vault-search-play:$sessionId:$id"
             if (!actionGate.begin(actionKey)) return@vaultPlay
+            val request = playbackSelection.incrementAndGet()
             scope.launch {
                 try {
                     val queue = if (selected.localUserTrackRefId in offlineIds) {
@@ -336,9 +407,9 @@ internal fun buildCoreCommandActions(
                     } else {
                         prepareVaultQueue(owner, queueRows)
                     }
-                    if (binding() == owner && searchSessionId() == sessionId) {
+                    if (playbackSelection.get() == request && binding() == owner && searchSessionId() == sessionId) {
                         check(queue.any { it.first == id })
-                        playCollection("SEARCH", sessionId, queue, id)
+                        playCollection("SEARCH", sessionId, id) { queue }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -351,17 +422,23 @@ internal fun buildCoreCommandActions(
         },
         startArtistTracks = { artist, tracks ->
             tracks.firstOrNull()?.let { first ->
-                playCollection("LIBRARY", artist.source(), tracks.map { it to it }, first)
+                playCollection("LIBRARY", artist.source(), first) { tracks.map { it to it } }
             }
         },
         startReleaseEntry = { detail, entryId ->
             val rows = detail.tracks.mapNotNull { row -> row.localUserTrackRefId?.let { row.localReleaseTrackId to it } }
-            playCollection("LIBRARY", detail.localReleaseId, rows, entryId)
+            if (rows.any { it.first == entryId }) playCollection("LIBRARY", detail.localReleaseId, entryId) { rows }
         },
         startPlaylistEntry = { entryId ->
             playlistDetail()?.let { detail ->
-                val rows = detail.entries.filterNot { it.unavailable }.map { it.localPlaylistEntryId to it.localUserTrackRefId }
-                playCollection("PLAYLIST", detail.localPlaylistId, rows, entryId)
+                val profile = binding()?.serverProfileId?.value
+                val hidden = hiddenPlaylistEntries(detail.localPlaylistId)
+                playCollection("PLAYLIST", detail.localPlaylistId, entryId) {
+                    coreProductRepository.playlistOrder(detail.localPlaylistId, profile).mapNotNull { entry ->
+                        if (entry.unavailable || entry.localPlaylistEntryId in hidden) null
+                        else entry.localPlaylistEntryId to entry.localUserTrackRefId
+                    }
+                }
             }
         },
         updateLibraryMembership = membership@{ trackRefId, restoreRemoved ->
@@ -431,21 +508,39 @@ internal fun buildCoreCommandActions(
                 }
             }
         },
-        downloadTrack = download@{ trackRefId ->
+        downloadTrack = download@{ trackRefId, alsoOnPhone ->
             val activeBinding = binding() ?: return@download
             val actionKey = "download:$trackRefId"
             if (!actionGate.begin(actionKey)) return@download
             preparingDownload(trackRefId, true)
             scope.launch {
                 try {
-                    runCatching {
-                        downloadRepository.requestPreferredVaultDownload(
-                            trackRefId = LocalId(trackRefId),
-                            profileId = activeBinding.serverProfileId,
-                            storageClass = DownloadStorageClass.USER_DOWNLOAD,
-                            nowMs = System.currentTimeMillis(),
-                        )
-                    }.onFailure { reportError("DOWNLOAD_UNAVAILABLE") }
+                    val profile = activeBinding.serverProfileId.value
+                    val user = activeBinding.userId.value
+                    val store = CollectionDownloadStore(context)
+                    val target = "$profile:$user:library_track:$trackRefId:false"
+                    val previous = store.operation(target)
+                    val result = previous?.let(store::result)
+                    if (previous != null && result?.saved == 1) {
+                        if (alsoOnPhone) {
+                            store.setPhoneRequested(previous, true)
+                            CatalogDownloadWorker.enqueuePhone(context, profile, user, previous, catalogue = false).await()
+                        }
+                    } else {
+                        val operation = previous?.takeIf { result == null } ?: UUID.randomUUID().toString()
+                        store.begin(target, operation, setOf(trackRefId), 0, vaultStage = true)
+                        store.setPhoneRequested(operation, alsoOnPhone)
+                        CatalogDownloadWorker.enqueue(context, profile, user, operation, "library_track", trackRefId,
+                            alternatives = false, start = true, vaultStage = true).await()
+                        val name = CatalogDownloadWorker.workName(operation, true)
+                        WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(name)
+                            .first { jobs -> jobs.isNotEmpty() && jobs.all { it.state.isFinished } }
+                        if (store.result(operation)?.saved != 1) reportError("DOWNLOAD_UNAVAILABLE")
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    reportError("DOWNLOAD_UNAVAILABLE")
                 } finally {
                     preparingDownload(trackRefId, false)
                     actionGate.complete(actionKey)

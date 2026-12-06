@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-server_only=0
+scope=all
 python_environment_root=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --server-only)
-      server_only=1
+    --server-only|--android-only)
+      if [[ $scope != all && $scope != "${1#--}" ]]; then
+        echo "Choose one bootstrap scope" >&2
+        exit 2
+      fi
+      scope="${1#--}"
       shift
       ;;
     --python-environment-root)
@@ -18,7 +22,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     *)
-      echo "usage: bash scripts/bootstrap.sh [--server-only] [--python-environment-root PATH]" >&2
+      echo "usage: bash scripts/bootstrap.sh [--server-only|--android-only] [--python-environment-root PATH]" >&2
       exit 2
       ;;
   esac
@@ -58,24 +62,28 @@ sync_uv_project() {
   )
 }
 
-uv_version="$(uv --version)"
-if [[ ! "$uv_version" =~ ^uv\ 0\.12\.3([[:space:]]|$) ]]; then
-  echo "AutPlay requires uv 0.12.3; observed: $uv_version" >&2
-  exit 1
+if [[ $scope != android-only ]]; then
+  uv_version="$(uv --version)"
+  if [[ ! "$uv_version" =~ ^uv\ 0\.12\.3([[:space:]]|$) ]]; then
+    echo "AutPlay requires uv 0.12.3; observed: $uv_version" >&2
+    exit 1
+  fi
+
+  uv python install 3.14.7
+  sync_uv_project "" "root" "AutPlay contract tooling"
+  sync_uv_project "server" "server" "AutPlay server"
 fi
 
-uv python install 3.14.7
-sync_uv_project "" "root" "AutPlay contract tooling"
-sync_uv_project "server" "server" "AutPlay server"
-
-if [[ $server_only -eq 0 ]]; then
+if [[ $scope == all ]]; then
   sync_uv_project "gpu" "gpu" "AutPlay GPU worker"
   sync_uv_project "gpu/training" "training" "AutPlay Sona training"
   sync_uv_project \
     "tools/local_music_acquisition" \
     "acquisition" \
     "AutPlay acquisition"
+fi
 
+if [[ $scope != server-only ]]; then
   : "${JAVA_HOME:?JAVA_HOME must point to the pinned JDK 17}"
   : "${ANDROID_HOME:?ANDROID_HOME must point to an SDK with platform 36.1 and Build Tools 36.1.0}"
   java_version="$("$JAVA_HOME/bin/java" -version 2>&1)"
@@ -95,5 +103,8 @@ if [[ $server_only -eq 0 ]]; then
     echo "Gradle wrapper or pinned JDK resolution failed" >&2
     exit 1
   fi
+fi
+
+if [[ $scope == all ]]; then
   docker compose -f deploy/compose/compose.yaml config --quiet
 fi

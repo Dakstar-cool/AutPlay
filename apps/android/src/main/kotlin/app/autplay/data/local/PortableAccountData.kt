@@ -55,6 +55,7 @@ data class PortableLocalListeningRow(val eventId: String, val materializedEventI
 
 data class PortableLocalPreferenceRow(val id: String, val trackKey: String, val title: String?, val artist: String?,
     val preference: String, val rating: Int?, val excluded: Boolean, val updatedAtMs: Long)
+data class PortableTrackIdentity(val localId: String, val serverId: String)
 data class PortableLocalEntryRow(val id: String, val recordId: String, val playlistId: String, val trackKey: String, val title: String?,
     val artist: String?, val positionKey: String, val deleted: Boolean, val updatedAtMs: Long)
 
@@ -72,8 +73,8 @@ interface PortableAccountDao {
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND record_id IN (SELECT record_id FROM portable_listening_alias WHERE account_id=:account AND event_id IN (:events))")
     suspend fun listeningMatches(account: String, events: List<String>): List<PortableAccountRecordEntity>
     @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account") suspend fun latestRevision(account: String): Long
-    @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account")
-    fun observeRevision(account: String): kotlinx.coroutines.flow.Flow<Long>
+    @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account AND kind='LISTENING'")
+    fun observeListeningRevision(account: String): kotlinx.coroutines.flow.Flow<Long>
     @Query("""SELECT EXISTS(SELECT 1 FROM portable_account_record WHERE account_id=:account)
         OR EXISTS(SELECT 1 FROM portable_account_statistics WHERE account_id=:account)
         OR EXISTS(SELECT 1 FROM portable_account_scope WHERE account_id=:account AND profile_id!='legacy-unscoped')
@@ -91,6 +92,13 @@ interface PortableAccountDao {
     @Query("DELETE FROM portable_account_record WHERE account_id=:account AND record_id IN (:records)") suspend fun removeMergedCopies(account: String, records: List<String>)
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND revision>:after ORDER BY revision,record_id LIMIT :limit")
     suspend fun uploadPage(account: String, after: Long, limit: Int): List<PortableAccountRecordEntity>
+    @Query("""SELECT u.local_user_track_ref_id AS localId,
+        coalesce(u.server_recording_id,u.server_user_track_ref_id) AS serverId
+        FROM user_track_ref u JOIN portable_account_scope s ON s.profile_id=u.server_profile_id
+        WHERE s.account_id=:account AND u.server_profile_id=:profile AND u.deleted_at_ms IS NULL
+        AND u.local_user_track_ref_id IN (:keys)
+        AND coalesce(u.server_recording_id,u.server_user_track_ref_id) IS NOT NULL""")
+    suspend fun uploadTrackIdentities(account: String, profile: String, keys: List<String>): List<PortableTrackIdentity>
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND kind=:kind AND record_id>:after ORDER BY record_id LIMIT :limit")
     suspend fun kindPage(account: String, kind: String, after: String, limit: Int): List<PortableAccountRecordEntity>
     @Query("SELECT * FROM portable_account_cursor WHERE account_id=:account AND profile_id=:profile AND source=:source")
@@ -100,18 +108,50 @@ interface PortableAccountDao {
     suspend fun cursors(account: String, profile: String): List<PortableAccountCursorEntity>
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND kind='LISTENING' ORDER BY record_id")
     fun observeListening(account: String): kotlinx.coroutines.flow.Flow<List<PortableAccountRecordEntity>>
-    @Query("""SELECT e.listening_event_id AS eventId,o.materialized_event_id AS materializedEventId,
-        coalesce(u.server_recording_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,
+    @Query("""
+        WITH retained AS (
+            SELECT server_profile_id,listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,
+                track_duration_ms,excluded_from_taste,event_origin,context,created_at_ms
+            FROM listening_event WHERE server_profile_id=:profile AND listening_event_id>:after
+            UNION ALL
+            SELECT server_profile_id,listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,
+                track_duration_ms,excluded_from_taste,event_origin,context,created_at_ms
+            FROM portable_listening_pending WHERE server_profile_id=:profile AND listening_event_id>:after
+        ), sources AS (
+            SELECT * FROM retained
+            UNION ALL
+            SELECT :profile,o.local_change_id,json_extract(o.payload_json,'$.local_user_track_ref_id'),
+                json_extract(o.payload_json,'$.started_at_ms'),json_extract(o.payload_json,'$.played_ms'),
+                json_extract(o.payload_json,'$.track_duration_ms'),json_extract(o.payload_json,'$.excluded_from_taste'),
+                json_extract(o.payload_json,'$.event_origin'),json_extract(o.payload_json,'$.context'),o.occurred_at_ms
+            FROM local_mutation_outbox o
+            WHERE o.event_type='LISTENING_EVENT_RECORDED' AND o.local_change_id>:after AND o.occurred_at_ms>=:since
+              AND o.materialization_state=CASE WHEN :profile='legacy-unscoped' THEN 'UNMATERIALIZED' ELSE 'MATERIALIZED' END
+              AND NOT EXISTS (SELECT 1 FROM retained r WHERE r.listening_event_id=o.local_change_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM portable_account_scope s JOIN portable_listening_alias a ON a.account_id=s.account_id
+                  WHERE s.profile_id=:profile AND a.event_id IN (o.local_change_id,o.materialized_event_id)
+              )
+        )
+        SELECT e.listening_event_id AS eventId,o.materialized_event_id AS materializedEventId,
+        coalesce(u.server_recording_id,u.server_user_track_ref_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,
         u.raw_title AS title,u.raw_artist AS artist,m.payload_json AS metadata,
         e.started_at_ms AS startedAtMs,e.played_ms AS playedMs,e.track_duration_ms AS durationMs,
         e.excluded_from_taste AS excluded,e.event_origin AS origin,e.context AS context,e.created_at_ms AS updatedAtMs
-        FROM listening_event e JOIN user_track_ref u ON u.local_user_track_ref_id=e.local_user_track_ref_id
+        FROM sources e JOIN user_track_ref u ON u.local_user_track_ref_id=e.local_user_track_ref_id
         LEFT JOIN local_mutation_outbox o ON o.local_change_id=e.listening_event_id
         LEFT JOIN track_metadata_projection m ON m.local_user_track_ref_id=u.local_user_track_ref_id AND m.server_profile_id=u.server_profile_id
         WHERE e.server_profile_id=:profile AND u.server_profile_id=:profile AND e.created_at_ms>=:since AND e.listening_event_id>:after
         ORDER BY e.listening_event_id LIMIT :limit""")
     suspend fun localListeningPage(profile: String, since: Long, after: String, limit: Int): List<PortableLocalListeningRow>
-    @Query("""SELECT p.local_user_track_ref_id AS id,coalesce(u.server_recording_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,
+    @Query("DELETE FROM portable_listening_pending WHERE server_profile_id=:profile AND listening_event_id IN (:ids)")
+    suspend fun removeCapturedListens(profile: String, ids: List<String>)
+    @Query("UPDATE portable_listening_pending SET server_profile_id=:profile WHERE server_profile_id='legacy-unscoped' AND listening_event_id=:id")
+    suspend fun movePendingListen(id: String, profile: String)
+    // A projected track's local ID is derived from its server reference. Sending it as
+    // a new portable key would create another reference every time the preference is pulled.
+    @Query("""SELECT p.local_user_track_ref_id AS id,
+        coalesce(u.server_recording_id,u.server_user_track_ref_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,
         u.raw_title AS title,u.raw_artist AS artist,p.preference,p.rating,p.excluded_from_taste AS excluded,p.updated_at_ms AS updatedAtMs
         FROM user_track_preference p JOIN user_track_ref u ON u.local_user_track_ref_id=p.local_user_track_ref_id
         WHERE p.server_profile_id=:profile AND u.server_profile_id=:profile AND p.updated_at_ms>=:since
@@ -120,7 +160,8 @@ interface PortableAccountDao {
     @Query("SELECT * FROM playlist WHERE server_profile_id=:profile AND created_at_ms>=:since AND local_playlist_id>:after ORDER BY local_playlist_id LIMIT :limit")
     suspend fun localPlaylistPage(profile: String, since: Long, after: String, limit: Int): List<PlaylistEntity>
     @Query("""SELECT e.local_playlist_entry_id AS id,coalesce(e.server_playlist_entry_id,e.local_playlist_entry_id) AS recordId,coalesce(p.server_playlist_id,p.local_playlist_id) AS playlistId,
-        coalesce(u.server_recording_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,u.raw_title AS title,u.raw_artist AS artist,
+        coalesce(u.server_recording_id,u.server_user_track_ref_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,
+        u.raw_title AS title,u.raw_artist AS artist,
         e.position_key AS positionKey,(e.removed_at_ms IS NOT NULL) AS deleted,coalesce(e.removed_at_ms,e.added_at_ms) AS updatedAtMs
         FROM playlist_entry e JOIN playlist p ON p.local_playlist_id=e.local_playlist_id
         JOIN user_track_ref u ON u.local_user_track_ref_id=e.local_user_track_ref_id

@@ -226,7 +226,7 @@ services:
       start_period: 5s
     restart: unless-stopped
     mem_limit: 384m
-    cpus: 0.75
+    cpus: "${AUTPLAY_STREAM_CPUS:-0.75}"
 
   ml-gpu:
     image: autplay-gpu-worker:p12-local

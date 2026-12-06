@@ -1,6 +1,19 @@
 {% extends "base.html" %}
 {% block content %}
-<header class="page-heading"><div><h1>{{ t(page_title_key) }}</h1><p class="page-summary">{{ t(page_intro_key) }}</p></div></header>
+<header class="page-heading"><div><h1>{{ t(page_title_key) }}</h1><p class="page-summary">{{ t(page_intro_key) }}</p></div>
+  {% if import_history|default(false) and (can_download or discovery_enabled) %}
+  <div class="jobs-controls" aria-label="{{ t('music_operations') }}">
+    {% if discovery_enabled %}
+      {% if can_download %}<a class="button secondary" href="/admin/acquisition?lang={{ locale }}#acquisition-lookup-title">{{ t('acquisition_lookup_title') }}</a>
+      {% else %}<a class="button secondary" href="/admin/discovery?lang={{ locale }}">{{ t('nav_discovery') }}</a>{% endif %}
+    {% endif %}
+    {% if can_download %}
+    <a class="button secondary" href="/admin/acquisition?lang={{ locale }}#acquisition-track-title">{{ t('acquisition_track_title') }}</a>
+    <a class="button secondary" href="/admin/acquisition?lang={{ locale }}#acquisition-upload-title">{{ t('acquisition_upload_title') }}</a>
+    {% endif %}
+  </div>
+  {% endif %}
+</header>
 {% if notice_key %}<p class="notice" role="note">{{ t(notice_key) }}</p>{% endif %}
 {% if session_filters %}
 <form method="get" action="/admin/sessions" class="session-filters" aria-label="{{ t('session_filters') }}">

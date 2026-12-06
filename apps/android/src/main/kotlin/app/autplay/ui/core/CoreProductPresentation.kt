@@ -2,6 +2,7 @@ package app.autplay.ui.core
 
 import android.text.format.DateUtils
 import app.autplay.application.artist.ArtistSummary
+import app.autplay.application.artist.artistSearchKey
 import app.autplay.application.download.DownloadIntentPresentation
 import app.autplay.application.library.CoreHomePlaylistSummary
 import app.autplay.application.library.CoreHomeTrackSummary
@@ -9,6 +10,7 @@ import app.autplay.application.library.CoreLibraryEntrySummary
 import app.autplay.application.library.CoreLocalAudioSummary
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.library.CoreResumeQueueSummary
+import app.autplay.application.statistics.OwnerTopArtist
 import app.autplay.ui.CoreCollectionUiItem
 import app.autplay.ui.CoreArtistUiItem
 import app.autplay.ui.CoreTrackUiItem
@@ -19,6 +21,8 @@ import app.autplay.ui.HomeReleaseUiItem
 import app.autplay.ui.HomeScreenUiState
 import app.autplay.ui.HomeTrackUiItem
 import app.autplay.ui.LibraryScreenUiState
+import app.autplay.ui.LibraryOverviewArtistUiItem
+import app.autplay.ui.LibraryOverviewUiState
 import app.autplay.ui.ArtistBrowseUiState
 
 internal fun buildLibraryTrackSummaries(
@@ -148,9 +152,20 @@ internal fun buildLibraryScreenUiState(
     importingLocalTrack: Boolean = false,
     lastImportedTitle: String? = null,
     error: Boolean,
+    mostListenedArtists: List<OwnerTopArtist>? = null,
 ): LibraryScreenUiState {
     val effectiveFilter = filter.browseFilter()
-    val visibleTracks = filterAndSortTracks(tracks, effectiveFilter, sort).map { item ->
+    val uiArtists = artists.map { artist ->
+        CoreArtistUiItem(
+            id = artist.key.artistId.value,
+            name = artist.name,
+            portraitTrackIds = artist.portraitTrackIds,
+            portraitArtistIds = artist.portraitArtistIds,
+            subtitle = listOfNotNull(artist.disambiguation, artist.countryCode)
+                .filter(String::isNotBlank).joinToString(" · ").ifBlank { null },
+        )
+    }
+    fun trackRow(item: CoreTrackSummary): CoreTrackUiItem =
         CoreTrackUiItem(
             id = item.stableId,
             title = item.title,
@@ -161,23 +176,25 @@ internal fun buildLibraryScreenUiState(
             loved = item.loved,
             canRemove = item.canRemove,
         )
-    }
+    val overview = if (section == LibrarySection.Overview) {
+        val loved = tracks.filter(CoreTrackSummary::loved)
+        val artistsByName = uiArtists.groupBy { artistSearchKey(it.name) }
+        LibraryOverviewUiState(
+            likedCount = loved.size,
+            likedPreview = loved.take(3).map(::trackRow),
+            mostListenedArtists = mostListenedArtists?.mapNotNull { item ->
+                val name = item.artistName?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+                LibraryOverviewArtistUiItem(name, item.listenedMs, artistsByName[artistSearchKey(name)]?.singleOrNull())
+            },
+        )
+    } else null
     return LibraryScreenUiState(
         localMode = localMode,
-        tracks = visibleTracks,
+        tracks = if (overview == null) filterAndSortTracks(tracks, effectiveFilter, sort).map(::trackRow) else emptyList(),
         section = section.browseSection(),
         sort = sort,
         filter = effectiveFilter,
-        artists = artists.map { artist ->
-            CoreArtistUiItem(
-                id = artist.key.artistId.value,
-                name = artist.name,
-                portraitTrackIds = artist.portraitTrackIds,
-                portraitArtistIds = artist.portraitArtistIds,
-                subtitle = listOfNotNull(artist.disambiguation, artist.countryCode)
-                    .filter(String::isNotBlank).joinToString(" · ").ifBlank { null },
-            )
-        },
+        artists = uiArtists,
         artistBrowseState = artistBrowseState,
         playlists = playlists.map { CoreCollectionUiItem(it.stableId, it.title, it.description, artworkTrackId = it.artworkTrackId) },
         albums = releases.map { CoreCollectionUiItem(it.stableId, it.title, it.artistName, it.ownedTrackCount, it.artworkTrackId, it.mbid, it.releaseDateText) },
@@ -185,5 +202,6 @@ internal fun buildLibraryScreenUiState(
         importingLocalTrack = importingLocalTrack,
         lastImportedTitle = lastImportedTitle,
         error = error,
+        overview = overview ?: LibraryOverviewUiState(),
     )
 }

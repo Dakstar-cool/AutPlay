@@ -23,6 +23,7 @@ from autplay.ports.jobs import EnqueueJob
 PLAYLIST_TRACK = JobKey("music.playlist.track", 1)
 PLAYLIST_ARTIST = JobKey("music.playlist.artist", 1)
 PLAYLIST_PLAN = JobKey("music.playlist.plan", 1)
+COLLECTION_TRACK = JobKey("music.collection.track", 1)
 ARTIST_LIMIT = 5
 
 
@@ -55,6 +56,33 @@ def enqueue_playlist_track(
                 idempotency_key="plan",
             )
         )
+
+
+def enqueue_collection_tracks(session: Session, owner: UUID, import_job: UUID) -> None:
+    """Queue every distinct named track in one transaction, including large favorites imports."""
+    session.execute(
+        text("""
+            INSERT INTO jobs.job (job_type,schema_version,user_id,priority,
+                                  idempotency_scope,idempotency_key,payload)
+            SELECT DISTINCT :kind,:version,u.user_id,2,
+                   'collection-vault:'||u.user_id::text,u.user_track_ref_id::text,
+                   jsonb_build_object('ref',u.user_track_ref_id)
+            FROM importing.import_entry e
+            JOIN importing.import_job j USING(import_job_id)
+            JOIN library.user_track_ref u USING(user_track_ref_id)
+            WHERE e.import_job_id=:import_job AND j.user_id=:owner AND u.user_id=:owner
+              AND u.deleted_at IS NULL AND nullif(btrim(u.raw_title),'') IS NOT NULL
+              AND nullif(btrim(u.raw_artist),'') IS NOT NULL
+            ON CONFLICT (idempotency_scope,idempotency_key)
+                WHERE idempotency_key IS NOT NULL DO NOTHING
+        """),
+        {
+            "kind": COLLECTION_TRACK.job_type,
+            "version": COLLECTION_TRACK.schema_version,
+            "owner": owner,
+            "import_job": import_job,
+        },
+    )
 
 
 def catalog_match(
@@ -158,6 +186,29 @@ _MEMBERS = """
       AND p.deleted_at IS NULL AND e.removed_at IS NULL AND u.deleted_at IS NULL
 """
 
+_COLLECTION_MEMBER = """
+    SELECT u.user_track_ref_id AS ref,u.raw_artist AS artist,u.raw_title AS title,
+           u.raw_duration_ms AS duration,coalesce(u.recording_id,i.source_recording_id) AS recording
+    FROM library.user_track_ref u JOIN account.user_account a USING(user_id)
+    LEFT JOIN playlist.imported_track_reference i USING(user_track_ref_id)
+    WHERE u.user_id=:owner AND u.deleted_at IS NULL AND a.status='ACTIVE' AND a.deleted_at IS NULL
+      AND EXISTS (
+        SELECT FROM importing.import_entry e JOIN importing.collection_import c USING(import_job_id)
+        WHERE e.user_track_ref_id=u.user_track_ref_id AND c.owner=u.user_id AND c.state='SAVED'
+          AND ((c.action='FAVORITES' AND EXISTS (
+              SELECT FROM library.user_track_preference pref JOIN library.library_entry l
+                USING(user_track_ref_id)
+              WHERE pref.user_track_ref_id=u.user_track_ref_id AND pref.preference='LIKED'
+                AND l.user_id=u.user_id AND l.removed_at IS NULL
+          )) OR (c.action='PLAYLIST' AND EXISTS (
+              SELECT FROM playlist.playlist p JOIN playlist.playlist_entry pe USING(playlist_id)
+              WHERE p.playlist_id=c.collection_id AND p.owner_user_id=u.user_id
+                AND p.deleted_at IS NULL AND pe.removed_at IS NULL
+                AND pe.user_track_ref_id=u.user_track_ref_id
+          )))
+    )
+"""
+
 
 def plan_artists(session: Session, owner: UUID, playlist: UUID) -> None:
     scope = f"playlist-vault:{playlist}"
@@ -231,16 +282,21 @@ class PlaylistVaultHandler:
 
     def __call__(self, context: JobExecutionContext, lease: JobLease) -> None:
         owner = lease.user_id
-        playlist_id = lease.payload.get("playlist")
-        if owner is None or not isinstance(playlist_id, str):
+        if owner is None:
             raise TerminalJobError("playlist_catalog_invalid_job")
-        params = {"playlist": UUID(playlist_id), "owner": owner}
+        params = {"owner": owner}
+        membership = _COLLECTION_MEMBER if lease.key == COLLECTION_TRACK else _MEMBERS
+        if lease.key != COLLECTION_TRACK:
+            playlist_id = lease.payload.get("playlist")
+            if not isinstance(playlist_id, str):
+                raise TerminalJobError("playlist_catalog_invalid_job")
+            params["playlist"] = UUID(playlist_id)
         if lease.key == PLAYLIST_PLAN:
             with self.sessions.begin() as session:
                 plan_artists(session, owner, params["playlist"])
             return
         ref = None
-        if lease.key == PLAYLIST_TRACK:
+        if lease.key in {PLAYLIST_TRACK, COLLECTION_TRACK}:
             ref_id = lease.payload.get("ref")
             if not isinstance(ref_id, str):
                 raise TerminalJobError("playlist_catalog_missing_ref")
@@ -249,7 +305,7 @@ class PlaylistVaultHandler:
             if ref:
                 member = (
                     session.execute(
-                        text(_MEMBERS + " AND u.user_track_ref_id=:ref"), dict(params, ref=ref)
+                        text(membership + " AND u.user_track_ref_id=:ref"), dict(params, ref=ref)
                     )
                     .mappings()
                     .first()
@@ -329,7 +385,7 @@ class PlaylistVaultHandler:
                 # Guard deletion/account changes during the download and keep verified share
                 # evidence.
                 current_member = session.execute(
-                    text(_MEMBERS + " AND u.user_track_ref_id=:ref"), dict(params, ref=ref)
+                    text(membership + " AND u.user_track_ref_id=:ref"), dict(params, ref=ref)
                 ).first()
                 if current_member and current_member.recording is None:
                     session.execute(

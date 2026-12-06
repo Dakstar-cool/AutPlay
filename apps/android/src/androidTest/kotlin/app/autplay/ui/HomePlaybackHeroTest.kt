@@ -95,12 +95,10 @@ class HomePlaybackHeroTest {
         val cover = composeRule.onNodeWithTag("home-cover-0").getUnclippedBoundsInRoot()
         val title = composeRule.onNodeWithTag("home-track-title").getUnclippedBoundsInRoot()
         val artistBounds = artist.getUnclippedBoundsInRoot()
-        val avatar = composeRule.onNodeWithTag("hero-artist-avatar")
-        assertTrue(avatar.getUnclippedBoundsInRoot().bottom <= cover.top)
-        assertTrue(artistBounds.bottom <= cover.top)
-        assertTrue(cover.bottom <= title.top)
+        composeRule.onNodeWithTag("hero-artist-avatar", useUnmergedTree = true).assertDoesNotExist()
+        assertTrue(cover.bottom <= artistBounds.top)
+        assertTrue(artistBounds.bottom <= title.top)
         artist.performClick()
-        avatar.performClick()
         composeRule.onNodeWithTag("home-track-title")
             .performTouchInput { click(center) }
         composeRule.onNodeWithTag("home-playback-hero").assertIsDisplayed()
@@ -115,7 +113,7 @@ class HomePlaybackHeroTest {
             .assertIsDisplayed().performClick()
 
         composeRule.runOnIdle {
-            assertEquals(2, artistOpens)
+            assertEquals(1, artistOpens)
             assertEquals(60_000f, checkNotNull(sought).toFloat(), 1_000f)
             assertEquals(1, toggles)
             assertEquals("track", likedTrack)

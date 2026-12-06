@@ -189,6 +189,7 @@ S1C_INDEXES = frozenset(
 S1C_TRIGGERS = frozenset(
     {
         "trg_social_account_retire",
+        "trg_social_account_delete",
         "trg_social_retire_device_push",
         "trg_social_retire_account_push",
     }

@@ -22,7 +22,12 @@ from autplay.domain.title_edits import (
     joined_title_matches,
     session_label,
 )
-from autplay.domain.track_names import performance_title, strip_source_site, strip_video_credit
+from autplay.domain.track_names import (
+    performance_title,
+    strip_source_site,
+    strip_title_notices,
+    strip_video_credit,
+)
 
 MetadataValue = str | int | list[str] | None
 MetadataFields = dict[str, MetadataValue]
@@ -193,6 +198,7 @@ def lookup_title(value: str, artist: str = "") -> str:
     pieces = re.split(r"\s+[-\u2013\u2014]\s+", result, maxsplit=1)
     if len(pieces) == 2 and artist and normalized(pieces[0]) == normalized(artist):
         result = pieces[1]
+    result = strip_title_notices(result)
 
     def bracket(match: re.Match[str]) -> str:
         return " " if normalized(match.group(1)) in _TITLE_NOISE else match.group(0)
@@ -720,6 +726,9 @@ def parse_album_group(raw: object) -> AlbumGroupV1:
             "track_number": raw["track_number"],
         }
     )
+    title = _bounded_text(values["album"])
+    if not strip_source_site(title):
+        raise ValueError("metadata_album_group_invalid")
     evidence = raw["evidence"]
     if not isinstance(evidence, dict) or set(evidence) != {
         "source",
@@ -750,7 +759,7 @@ def parse_album_group(raw: object) -> AlbumGroupV1:
         key,
         provider,
         identity,
-        _bounded_text(values["album"]),
+        title,
         _bounded_text(values["album_artist"]) if values["album_artist"] is not None else None,
         cast(str | None, values["release_date"]),
         cast(int | None, values["disc_number"]),

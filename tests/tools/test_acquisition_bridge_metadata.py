@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -18,6 +19,56 @@ assert _SPEC and _SPEC.loader
 bridge = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = bridge
 _SPEC.loader.exec_module(bridge)
+
+
+def test_observation_snapshot_replaces_output_without_fsync(tmp_path, monkeypatch):
+    flush = Mock()
+    monkeypatch.setattr(bridge.os, "fsync", flush)
+    path = tmp_path / "status.json"
+
+    bridge.save(path, {"waiting": 1})
+    assert flush.called
+
+    flush.reset_mock()
+    bridge.save(path, {"waiting": 0}, durable=False)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"waiting": 0}
+    assert not path.with_suffix(".tmp").exists()
+    flush.assert_not_called()
+
+
+@pytest.mark.parametrize(("enabled", "import_claimed"), [(False, False), (True, False), (True, True)])
+def test_popular_releases_use_an_owner_scoped_lane_and_pause_before_claiming(
+    tmp_path, monkeypatch, enabled, import_claimed,
+):
+    from autplay.application.playlist_vault import COLLECTION_TRACK, PLAYLIST_TRACK
+    from autplay.application.popular_releases import POPULAR_RELEASE_JOB
+    from autplay.entrypoints import worker_cpu
+
+    backend = SimpleNamespace(sessions=MagicMock(), owner=uuid4(), authorize=Mock())
+    backend.sessions.return_value.__enter__.return_value.scalar.return_value = True
+    config = tmp_path / "releases.toml"
+    config.write_text("[popular_releases]\nauto_download=" + str(enabled).lower())
+    workers = {}
+
+    def build(**kwargs):
+        worker = Mock()
+        worker.run_once.return_value.outcome.value = (
+            "COMPLETED" if import_claimed and COLLECTION_TRACK in kwargs["handlers"] else "IDLE"
+        )
+        for key in kwargs["handlers"]:
+            workers[key] = (worker, kwargs["uow_factory"])
+        return worker
+
+    monkeypatch.setattr(worker_cpu, "build_cpu_worker", build)
+    monkeypatch.setattr(bridge, "PlaylistCatalogPublisher", Mock(return_value=Mock()))
+    stop = Mock()
+    stop.is_set.side_effect = [False, True]
+    bridge.playlist_worker(backend, tmp_path, stop, Mock(), config)
+    release_worker, release_uow = workers[POPULAR_RELEASE_JOB]
+    assert release_uow._claim_owner == backend.owner
+    assert release_worker.run_once.call_count == int(enabled and not import_claimed)
+    assert workers[COLLECTION_TRACK][0] is workers[PLAYLIST_TRACK][0]
+    assert workers[PLAYLIST_TRACK][0] is not release_worker
 
 
 def evidence(album="Native Album"):

@@ -1,4 +1,5 @@
-from autplay.domain.track_names import project_names, search_label, track_names
+from autplay.domain.track_metadata import lookup_title
+from autplay.domain.track_names import project_names, search_label, strip_title_notices, track_names
 
 
 def test_filename_suffix_needs_independent_evidence() -> None:
@@ -104,6 +105,123 @@ def test_provisional_titles_can_be_cleaned_without_an_audio_extension() -> None:
     for literal in ("AC/DC", "artifact_001", "I AM ___", "Live @DOM_2011", "Official Video"):
         assert track_names(literal, None)[0] == literal
     assert track_names("Singer - Song", "Different singer")[0] == "Singer - Song"
+
+
+def test_premiere_notice_is_removed_from_source_titles_and_lookup() -> None:
+    for raw, title in (
+        ("Song [" + "официальная премьера трека".upper() + "!] (Acoustic)", "Song (Acoustic)"),
+        ("Song (Live) — официальная премьера трека", "Song (Live)"),
+        ("Song официальная премьера трека!", "Song"),
+        ("Официальная премьера трека", "Официальная премьера трека"),
+    ):
+        assert track_names(raw, None)[0] == title
+        assert lookup_title(raw) == title
+    assert track_names("Artist - Song (официальная премьера трека).mp3", None) == (
+        "Song",
+        "Artist",
+    )
+
+
+def test_publication_and_promotion_notices_are_removed_from_source_titles_and_lookup() -> None:
+    premieres = (
+        "Премьера трека",
+        "Премьера песни",
+        "Премьера сингла",
+        "Премьера клипа",
+        "Официальная премьера",
+        "Official Track Premiere",
+    )
+    other_notices = (
+        "Официальное аудио",
+        "Официальный видеоклип",
+        "Лирик-видео",
+        "Текст песни",
+        "Видео с текстом",  # noqa: RUF001
+        "Новый трек",
+        "Новая песня",
+        "Новинка 2026",
+        "New Song",
+        "Официальный клип",
+        "Official Music Video",
+        "Official Audio",
+    )
+    cases = [
+        (raw, "Song (Live)")
+        for notice in premieres + other_notices
+        for raw in (f"Song [{notice}] (Live)", f"Song (Live) — {notice}")
+    ]
+    cases.extend((f"Song {notice}", "Song") for notice in premieres)
+    cases.append(("Song — Новый трек | Official Track Premiere (Live)", "Song (Live)"))
+    cases.extend(
+        (title, title)
+        for title in (
+            "Премьера",
+            "Официальная премьера трека - Song",
+            "Очень новая песня",
+            "Я пишу текст песни",
+            "Song (Remix 2026)",
+        )
+    )
+    for raw, title in cases:
+        assert track_names(raw, None)[0] == title
+        assert lookup_title(raw) == title
+
+
+def test_audited_publication_notices_are_cleaned_for_lookup_and_display() -> None:
+    cases = (
+        ("Курорт (Премьера клипа, 2020)", "Курорт"),
+        ("Мен таулума | Премьера трека 2026", "Мен таулума"),
+        ("Выпуская дым | 2019 Премьера", "Выпуская дым"),
+        ("Привет, родня (Премьера трека 2023!!)", "Привет, родня"),
+        ("Лететь как птица (Премьера)", "Лететь как птица"),
+        ("Suffer (Music Video)", "Suffer"),
+        ("Fighter (Official HD Video)", "Fighter"),
+        ("Sapés comme jamais (Clip officiel)", "Sapés comme jamais"),
+        ("Chichinya (Official Visualiser)", "Chichinya"),
+        ("Bailar Contigo (Video Oficial)", "Bailar Contigo"),
+        ("We Are The Hearts (Lyrics) [CC]", "We Are The Hearts"),
+        ("Моё молчание (Lyric video 2024)", "Моё молчание"),
+        ("Firefly [NCS Release]", "Firefly"),
+        ("Firework (OUT NOW)", "Firework"),
+        ("Smile (Calvin Logue Edit) [FREE DOWNLOAD]", "Smile (Calvin Logue Edit)"),
+    )
+    for raw, title in cases:
+        assert track_names(raw, None)[0] == title
+        assert strip_title_notices(raw) == title
+    assert track_names("Artist - Video", "Artist") == ("Video", "Artist")
+    assert track_names("Artist - Video.flac", "Artist") == ("Video", "Artist")
+    assert lookup_title("Курорт (Премьера клипа, 2020) (Live)") == "Курорт (Live)"
+
+
+def test_display_cleans_versions_and_excerpts_without_losing_download_evidence() -> None:
+    cases = (
+        ("Song (Original Mix / Visualizer) [Preview]", "Song"),
+        ("Zombie (No Need To Argue - Full Album)", "Zombie"),
+        ("Прочь от всех (альбом «Прочь от всех», 2016)", "Прочь от всех"),
+        ("Song (Album Version (Explicit)) - Song with Lyrics", "Song"),
+        ("Снег (Live Music Video 2023) | Official Snippet", "Снег"),
+        ("Song [Full HD Remastered] (Single 2026)", "Song"),
+        ("Song (Official Epic Cover) [Teaser]", "Song"),
+        ("Song (Video Edit) [Full Album]", "Song"),
+        ("Smile (Calvin Logue Edit) [FREE DOWNLOAD]", "Smile"),
+        ("Премьера", "Премьера"),
+        ("Preview", "Preview"),
+        ("Live and Let Die", "Live and Let Die"),
+        ("Song [Subtitled] (Live)", "Song [Subtitled]"),
+    )
+    for raw, title in cases:
+        assert strip_title_notices(raw, display_only=True) == title
+        assert strip_title_notices(title, display_only=True) == title
+
+    raw = "Курорт (Премьера трека, 2020) (Live) [Official Snippet]"
+    proof = {"source": "SOURCE_NATIVE", "source_id": "download", "locked": False}
+    current = {"fields": {"title": raw}, "provenance": {"title": proof}}
+    projected = project_names(current, "01.mp3", "Artist")
+    stored = projected["fields"]["title"]
+    assert stored == "Курорт (Live) [Official Snippet]"
+    assert strip_title_notices(stored, display_only=True) == "Курорт"
+    assert projected["name_originals_v1"]["title"]["value"] == raw
+    assert lookup_title(stored) == stored
 
 
 def test_source_cleanup_is_repeatable_and_respects_manual_and_catalog_titles() -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -19,15 +20,22 @@ from typing import Any
 
 from .download_index import DownloadIndex
 from .edge_silence import trim_download_edges
-from .models import AcquiredArtifact, PlaylistItem, ProviderFailure
+from .matching import candidate_matches
+from .models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMiss
 from .normalization import normalize_items
 from .orchestrator import DownloadSession, PlaylistDownloadError
-from .playlist import MAX_IMPORT_BYTES, normalize_numbered_collection, parse_playlist
+from .playlist import (
+    CATALOGUE_HEADER,
+    MAX_IMPORT_BYTES,
+    normalize_numbered_collection,
+    parse_playlist,
+)
 from .provider_cache import CachedProvider, ProviderMissCache
 from .providers.base import AcquisitionProvider
 from .queue_store import (
     audio_receipt,
     exclusive_lock,
+    inspect_receipt,
     make_directory,
     read_json,
     sync_directory,
@@ -42,6 +50,8 @@ def _key(item: PlaylistItem) -> str:
         " ".join(unicodedata.normalize("NFKC", field or "").casefold().split())
         for field in (item.artist, item.title, item.album)
     ]
+    if item.catalogue_id is not None:
+        identity += [item.catalogue_id, str(item.expected_duration_seconds)]
     return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
 
 
@@ -63,14 +73,20 @@ def enqueue(
 ) -> dict[str, Any]:
     with input_file.open("rb") as handle:
         payload = handle.read(MAX_IMPORT_BYTES + 1)
-    if normalize:
+    if normalize and not payload.startswith((CATALOGUE_HEADER + "\n").encode()):
         payload, _stats = normalize_numbered_collection(payload)
     parsed = parse_playlist(payload)
-    rows, changes = normalize_items(parsed.rows, catalog_path=normalization_catalog)
+    changes: list[dict[str, Any]]
+    if parsed.rows[0].catalogue_id is not None:
+        rows, changes = parsed.rows, []
+    else:
+        rows, changes = normalize_items(parsed.rows, catalog_path=normalization_catalog)
     jobs = {_key(item): asdict(item) for item in rows if item.error_code is None}
     for item_data in jobs.values():
         if item_data.get("expected_duration_seconds") is None:
             item_data.pop("expected_duration_seconds", None)
+        if item_data.get("catalogue_id") is None:
+            item_data.pop("catalogue_id", None)
     if not jobs:
         raise PlaylistDownloadError("queue_has_no_valid_tracks")
     root, output = _directory(root), _directory(output)
@@ -154,6 +170,43 @@ def queue_status(root: Path) -> dict[str, Any]:
     }
 
 
+def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[str, dict[str, Any]]:
+    document = _load(root)
+    output = output if output is not None else Path(document["output"])
+    result = {}
+    for key, raw in document["jobs"].items():
+        item = PlaylistItem(**raw)
+        if item.catalogue_id is None or _state(root, key)["state"] != "downloaded":
+            continue
+        # The file/Vault bridge verifies the exact bytes independently before publication.
+        try:
+            receipt = inspect_receipt(output / "tracks" / key, key)
+        except (OSError, ValueError, PlaylistDownloadError):
+            continue
+        evidence = receipt.get("source_metadata")
+        fields = evidence.get("fields") if isinstance(evidence, dict) else None
+        if not isinstance(fields, dict):
+            continue
+        if not all(isinstance(fields.get(name), str) for name in ("title", "artist")):
+            continue
+        measured = receipt.get("source_duration_seconds", receipt.get("duration_seconds"))
+        if (
+            not isinstance(measured, (int, float))
+            or isinstance(measured, bool)
+            or not math.isfinite(measured)
+            or measured <= 0
+        ):
+            continue
+        result[item.catalogue_id] = {
+            "sha256": receipt["sha256"],
+            "provider": receipt["provider"],
+            "title": fields["title"],
+            "artist": fields["artist"],
+            "duration_ms": round(measured * 1000),
+        }
+    return result
+
+
 class _VerifiedProvider:
     def __init__(self, provider: AcquisitionProvider, max_bytes: int) -> None:
         self.provider = provider
@@ -178,6 +231,22 @@ class _VerifiedProvider:
                 f"sha256:{str(receipt['sha256'])[:12]}"
             ):
                 raise PlaylistDownloadError("queue_provider_artifact_mismatch")
+            evidence = bounded_source_metadata(artifact.source_metadata, provider=self.name)
+            if item.catalogue_id is not None:
+                fields = evidence.get("fields") if evidence is not None else None
+                duration = receipt["duration_seconds"]
+                if (
+                    not isinstance(fields, dict)
+                    or not candidate_matches(
+                        {"track": fields.get("title"), "artist": fields.get("artist")},
+                        artist=item.artist,
+                        title=item.title,
+                    )
+                    or item.expected_duration_seconds is None
+                    or not isinstance(duration, (int, float))
+                    or abs(duration - item.expected_duration_seconds) > 2
+                ):
+                    raise ProviderMiss(self.name, "exact_match_not_found")
             path = directory / str(receipt["filename"])
             if trim_download_edges(path, self.max_bytes):
                 source_receipt = receipt
@@ -194,7 +263,6 @@ class _VerifiedProvider:
                     "identity_version": artifact.identity_version,
                 }
             )
-            evidence = bounded_source_metadata(artifact.source_metadata, provider=self.name)
             if evidence is not None:
                 receipt["source_metadata"] = evidence
             write_json(output_directory / "receipt.json", receipt)

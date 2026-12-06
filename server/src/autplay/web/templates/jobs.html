@@ -7,6 +7,7 @@
     <p class="page-summary">{{ t(page_intro_key) }}</p>
   </div>
   <div class="jobs-controls" aria-label="{{ t('job_controls') }}">
+    <a class="button secondary compact-button" href="/admin/imports?lang={{ locale }}">{{ t("imports_title") }}</a>
     {% if live %}<span class="live-indicator"><span aria-hidden="true"></span>{{ t("live_short") }}</span>{% endif %}
     <a class="button secondary compact-button" href="{{ refresh_url }}">{{ t("refresh_now") }}</a>
     <a class="button secondary compact-button" href="{{ live_toggle_url }}">{{ t("stop_live_refresh") if live else t("start_live_refresh") }}</a>

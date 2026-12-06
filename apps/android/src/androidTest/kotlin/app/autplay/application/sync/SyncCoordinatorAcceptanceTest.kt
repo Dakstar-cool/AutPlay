@@ -30,7 +30,10 @@ import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.ServerId
 import app.autplay.domain.UserId
+import app.autplay.application.server.RemoteHistoryEntry
+import app.autplay.application.server.RemoteHistoryPage
 import java.io.IOException
+import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.launch
@@ -117,6 +120,41 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals("DEAD_LETTER", db.journalDao().event(unrelated.eventId)?.state)
     }
 
+    @Test fun manualRetryRestoresInterruptedSequenceWithoutChangingWireIdentity() = runBlocking {
+        seed(profile, "cursor-a")
+        val first = pending(411).copy(state = "DEAD_LETTER", attemptCount = 8, lastErrorCode = "NETWORK_UNAVAILABLE")
+        val later = pending(412).copy(nextAttemptAtMs = 20_000, lastErrorCode = "DEVICE_SEQUENCE_GAP")
+        val rejected = pending(413).copy(state = "DEAD_LETTER", lastErrorCode = "REQUEST_VALIDATION_FAILED")
+        val otherBinding = binding.copy(
+            deviceId = DeviceId("44444444-4444-4444-8444-444444444445"),
+            serverProfileId = otherProfile,
+            journalEpoch = LocalId("55555555-5555-4555-8555-555555555556"),
+        )
+        seedSecondDevice(db, otherBinding, 1)
+        val other = pending(4).copy(
+            journalLineageId = requireNotNull(db.syncDao().cursor(otherProfile.value)).journalLineageId,
+            deviceId = otherBinding.deviceId.value,
+            serverProfileId = otherProfile.value,
+            state = "DEAD_LETTER",
+            lastErrorCode = "NETWORK_UNAVAILABLE",
+        )
+        listOf(first, later, rejected, other).forEach { db.journalDao().insert(it) }
+
+        SyncBindingInitializer(db).retryInterruptedEvents(binding)
+
+        val recovered = db.journalDao().nextPending(first.journalLineageId, 10, 100)
+        assertEquals(listOf(first.eventId, later.eventId), recovered.map { it.eventId })
+        recovered.zip(listOf(first, later)).forEach { (saved, original) ->
+            assertEquals(original.deviceSequence, saved.deviceSequence)
+            assertEquals(original.payloadJson, saved.payloadJson)
+            org.junit.Assert.assertArrayEquals(original.requestHash, saved.requestHash)
+            assertEquals(0, saved.attemptCount)
+            assertNull(saved.lastErrorCode)
+        }
+        assertEquals("DEAD_LETTER", db.journalDao().event(rejected.eventId)?.state)
+        assertEquals("DEAD_LETTER", db.journalDao().event(other.eventId)?.state)
+    }
+
     @Test fun failedBindingPreservesDeadLettersAndNeverPushes() = runBlocking {
         seed(profile, "cursor-a")
         val event = pending(1).copy(state = "DEAD_LETTER", lastErrorCode = "JOURNAL_RESET_REQUIRED")
@@ -148,6 +186,49 @@ class SyncCoordinatorAcceptanceTest {
         coordinator.run(binding)
         assertEquals("cursor-a", db.syncDao().cursor(profile.value)?.opaqueCursor)
         assertNotNull(db.syncDao().runtimeStatus(profile.value))
+    }
+
+    @Test fun collectionImportAppliesPreviouslyDeferredEvents() = runBlocking {
+        seed(profile, "before-import")
+        val track = UUID.randomUUID().toString()
+        val playlist = UUID.randomUUID().toString()
+        val entry = UUID.randomUUID().toString()
+        fun projected(sequence: Long, type: String, id: String, payload: String) = RemoteEvent(
+            UUID.randomUUID().toString(), sequence, "EXTERNAL_COLLECTION_PROJECTED", 1, payload, type, id, 1,
+        )
+        val events = listOf(
+            projected(1, "USER_TRACK_REF", track, """{"title":"Imported track","artist":"Artist"}"""),
+            projected(2, "LIBRARY_ENTRY", UUID.randomUUID().toString(),
+                """{"server_user_track_ref_id":"$track","source":"IMPORT","availability_status":"PENDING","personal_save":true}"""),
+            projected(3, "USER_TRACK_PREFERENCE", track,
+                """{"server_user_track_ref_id":"$track","preference":"LIKED","excluded_from_taste":true}"""),
+            projected(4, "PLAYLIST", playlist, """{"name":"Imported playlist"}"""),
+            projected(5, "PLAYLIST_ENTRY", entry,
+                """{"server_playlist_id":"$playlist","server_user_track_ref_id":"$track","position_key":"00000000:$entry"}"""),
+        )
+        val unsupported = events.map { it.copy(schemaVersion = 2) }
+        val beforeUpgrade = SyncCoordinator(db, FakeTransport(pull = PullPage("after-import", false, unsupported)))
+        assertEquals(SyncRunOutcome.RETRY, beforeUpgrade.runForWorker(binding))
+        assertEquals("before-import", db.syncDao().cursor(profile.value)?.opaqueCursor)
+
+        val replay = SyncCoordinator(db, FakeTransport(pull = PullPage("after-import", false, events)))
+        assertTrue(replay.run(binding))
+        assertTrue(replay.run(binding))
+        assertEquals("after-import", db.syncDao().cursor(profile.value)?.opaqueCursor)
+        assertTrue(events.all { db.syncDao().isServerEventApplied(profile.value, it.eventId) })
+        assertEquals(0, db.syncDao().clearDeferred(profile.value, events.map { it.eventId }))
+
+        val imported = requireNotNull(db.libraryDao().trackRefByServerId(profile.value, track))
+        assertEquals("Imported track", imported.rawTitle)
+        assertEquals("PENDING", db.libraryDao().entryForTrack(imported.localUserTrackRefId)?.availabilityStatus)
+        val like = requireNotNull(db.libraryDao().preference(imported.localUserTrackRefId))
+        assertEquals("LIKED", like.preference)
+        assertTrue(like.excludedFromTaste)
+        val saved = requireNotNull(db.playlistDao().playlistByServerId(profile.value, playlist))
+        assertEquals("Imported playlist", saved.name)
+        val member = db.playlistDao().activeEntryList(saved.localPlaylistId, 10).single()
+        assertEquals(imported.localUserTrackRefId, member.localUserTrackRefId)
+        assertEquals("00000000:$entry", member.positionKey)
     }
 
     @Test fun invalidCursorPreservesPendingJournalAndRequestsReset() = runBlocking {
@@ -327,7 +408,7 @@ class SyncCoordinatorAcceptanceTest {
         // committed only after the second/final bootstrap page has applied atomically.
         assertEquals("final-cursor", db.syncDao().cursor(profile.value)?.opaqueCursor)
         assertEquals("PENDING", db.journalDao().event(pending.eventId)?.state)
-        assertFalse(db.syncDao().isServerEventKnown(profile.value, server))
+        assertFalse(db.syncDao().isServerEventApplied(profile.value, server))
     }
 
     @Test fun expiredBootstrapSnapshotRestartsWithoutLosingLocalJournal() = runBlocking {
@@ -439,10 +520,31 @@ class SyncCoordinatorAcceptanceTest {
             "USER_TRACK_PREFERENCE", other, 1)
         val remote = FakeTransport(pull = PullPage("current", false, listOf(portable), 2), bootstrapPages = listOf(snapshot))
         assertTrue(SyncCoordinator(db, remote).run(binding))
-        val favorites = db.libraryDao().browseLibrary(profile.value, Int.MAX_VALUE).first().filter { it.loved }
-        assertEquals(setOf("From account", "Portable favorite"), favorites.map { it.title }.toSet())
-        assertTrue(favorites.none { it.onDevice })
-        assertEquals(2, db.syncDao().cursor(profile.value)?.personalLibraryVersion)
+        val library = app.autplay.application.library.CoreProductRepository(db)
+        val updates = kotlinx.coroutines.channels.Channel<List<app.autplay.application.library.CoreLibraryEntrySummary>>(
+            kotlinx.coroutines.channels.Channel.UNLIMITED,
+        )
+        val collector = launch { library.libraryEntries(profile.value, ownerUserId = binding.userId.value).collect { updates.send(it) } }
+        try {
+            val favorites = kotlinx.coroutines.withTimeout(5_000) { updates.receive().filter { it.loved } }
+            assertEquals(setOf("From account", "Portable favorite"), favorites.map { it.title }.toSet())
+            assertTrue(favorites.none { it.onDevice })
+            assertEquals(2, db.syncDao().cursor(profile.value)?.personalLibraryVersion)
+
+            val removeLike = RemoteEvent("16161616-1616-4616-8616-161616161616", 2, "USER_TRACK_PREFERENCE_SET", 1,
+                """{"server_user_track_ref_id":"$ref","preference":"NEUTRAL"}""", "USER_TRACK_PREFERENCE", ref, 2)
+            assertTrue(SyncCoordinator(db, FakeTransport(pull = PullPage("after-unlike", false, listOf(removeLike), 2))).run(binding))
+            val afterSync = kotlinx.coroutines.withTimeout(5_000) {
+                var currentlyLiked: List<String?>
+                do {
+                    currentlyLiked = updates.receive().filter { it.loved }.map { it.title }
+                } while ("From account" in currentlyLiked)
+                currentlyLiked
+            }
+            assertEquals(listOf("Portable favorite"), afterSync)
+        } finally {
+            collector.cancelAndJoin()
+        }
     }
 
     @Test fun catalogArtistReplayAndStaleVersionCannotReplaceNewerIdentity() = runBlocking {
@@ -876,6 +978,96 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals(null, db.libraryDao().trackRefByServerId(profile.value, serverId))
         assertEquals(0, LocalTrackSearchRepository(db).search("Rollback", profile.value).size)
     }
+
+    @Test fun savedListeningRecoveryClearsOnlyConfirmedRejections() = runBlocking {
+        seed(profile, "cursor-a")
+        val verifiedByTrack = rejectedListening(411)
+        val verifiedByRecording = rejectedListening(412)
+        val wrongTime = rejectedListening(413)
+        val wrongLength = rejectedListening(414)
+        val wrongTrack = rejectedListening(415)
+        val absent = rejectedListening(416)
+        val otherCode = rejectedListening(417).copy(lastErrorCode = "REQUEST_VALIDATION_FAILED")
+        val otherBinding = ClientEventBinding(
+            UserId("33333333-3333-4333-8333-333333333334"),
+            DeviceId("44444444-4444-4444-8444-444444444445"),
+            otherProfile,
+            LocalId("55555555-5555-4555-8555-555555555556"),
+        )
+        seedSecondDevice(db, otherBinding, 1)
+        val otherAccount = rejectedListening(418).copy(
+            journalLineageId = requireNotNull(db.syncDao().cursor(otherProfile.value)).journalLineageId,
+            userId = otherBinding.userId.value,
+            deviceId = otherBinding.deviceId.value,
+            serverProfileId = otherProfile.value,
+        )
+        val unrelated = pending(419).copy(state = "DEAD_LETTER", lastErrorCode = "EVENT_HASH_MISMATCH")
+        val untouched = listOf(wrongTime, wrongLength, wrongTrack, absent, otherCode, otherAccount, unrelated)
+        (untouched + verifiedByTrack + verifiedByRecording).forEach { db.journalDao().insert(it) }
+        val checkedCursors = mutableListOf<String?>()
+        val recovery = ListeningSyncRecovery(db, { limit, cursor ->
+            assertEquals(100, limit)
+            checkedCursors.add(cursor)
+            if (cursor == null) RemoteHistoryPage(listOf(
+                historyFact(verifiedByTrack).copy(recordingId = null),
+                historyFact(wrongLength).copy(playedMs = 10),
+                historyFact(otherCode),
+                historyFact(otherAccount),
+                historyFact(unrelated),
+            ), "next")
+            else RemoteHistoryPage(listOf(
+                historyFact(wrongTime).copy(startedAt = Instant.ofEpochMilli(3_000)),
+                historyFact(wrongTrack).copy(userTrackRefId = "different", recordingId = null),
+                historyFact(verifiedByRecording).copy(userTrackRefId = "redirected"),
+            ), null)
+        }, checkBinding = {}, nowMs = { 7_000L })
+
+        recovery.reconcile(binding)
+
+        assertEquals(listOf(null, "next"), checkedCursors)
+        for (verified in listOf(verifiedByTrack, verifiedByRecording)) {
+            val actual = requireNotNull(db.journalDao().event(verified.eventId))
+            assertEquals("ACKED", actual.state)
+            assertEquals(7_000L, actual.ackedAtMs)
+            assertEquals(verified.payloadJson, actual.payloadJson)
+            assertTrue(verified.requestHash.contentEquals(actual.requestHash))
+        }
+        for (original in untouched) {
+            val actual = requireNotNull(db.journalDao().event(original.eventId))
+            assertEquals("DEAD_LETTER", actual.state)
+            assertEquals(original.lastErrorCode, actual.lastErrorCode)
+        }
+        assertEquals("cursor-a", db.syncDao().cursor(profile.value)?.opaqueCursor)
+    }
+
+    @Test fun savedListeningRecoveryRechecksBindingAfterHistoryRead() = runBlocking {
+        seed(profile, "cursor-a")
+        val verified = rejectedListening(411)
+        db.journalDao().insert(verified)
+        var active = true
+        val recovery = ListeningSyncRecovery(db, { _, _ ->
+            active = false
+            RemoteHistoryPage(listOf(historyFact(verified)), null)
+        }, checkBinding = { check(active) { "PROFILE_CHANGED" } })
+
+        assertEquals("PROFILE_CHANGED", runCatching { recovery.reconcile(binding) }.exceptionOrNull()?.message)
+        assertEquals("DEAD_LETTER", db.journalDao().event(verified.eventId)?.state)
+    }
+
+    private fun rejectedListening(sequence: Long): OfflineJournalEventEntity {
+        val event = pending(sequence)
+        return event.copy(
+            state = "DEAD_LETTER",
+            eventType = "LISTENING_EVENT_RECORDED",
+            aggregateType = "LISTENING_EVENT",
+            aggregateLocalId = event.eventId,
+            payloadJson = """{"started_at_ms":2000,"played_ms":1234,"server_user_track_ref_id":"track","recording_id":"recording"}""",
+            lastErrorCode = "EVENT_HASH_MISMATCH",
+        )
+    }
+
+    private fun historyFact(event: OfflineJournalEventEntity) =
+        RemoteHistoryEntry(event.eventId, "track", "recording", 1234, "ORGANIC", Instant.ofEpochMilli(2_000))
 
     private suspend fun seed(id: ServerProfileId, cursor: String) {
         val lineage = JournalLineageEntity("77777777-7777-4777-8777-777777777777", binding.userId.value, binding.deviceId.value, binding.journalEpoch!!.value, 1, 1)

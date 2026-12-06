@@ -144,6 +144,28 @@ class PlaybackPresentationPolicyTest {
         assertEquals(0, port.totalLocalCalls)
     }
 
+    @Test
+    fun bufferingPlayIntentCanBePausedWhileSourceRecovers() {
+        val port = FakePlaybackCommandPort(sourceAvailable = false).apply { hasPlayIntent = true }
+        val buffering = PlaybackPresentationState(
+            mediaId = port.mediaId,
+            playbackStatus = PlaybackStatus.Buffering,
+            playWhenReady = true,
+            context = ordinary,
+            controls = PlaybackControlGate.Locked(PlaybackControlLockReason.SOURCE_UNAVAILABLE),
+            dismissEnabled = true,
+        )
+
+        assertTrue(buffering.hasPlayIntent)
+        assertTrue(buffering.canTogglePlayPause)
+        assertFalse(buffering.copy(playWhenReady = false).canTogglePlayPause)
+        assertFalse(PlaybackCommandBoundary.togglePlayPause(port, ActiveQueueContext.Loading))
+        assertFalse(PlaybackCommandBoundary.togglePlayPause(port, ordinary.copy(queueType = "WAVE")))
+        assertTrue(PlaybackCommandBoundary.togglePlayPause(port, ordinary))
+        assertEquals(1, port.pauseCalls)
+        assertEquals(0, port.playCalls)
+    }
+
     private fun seekableState(
         mediaId: String = "entry-1",
         durationMs: Long = 1_000,
@@ -186,7 +208,7 @@ class PlaybackPresentationPolicyTest {
         override val sourceAvailable: Boolean = true,
     ) : PlaybackCommandPort {
         override val mediaId: String = "entry-1"
-        override var isPlaying: Boolean = false
+        override var hasPlayIntent: Boolean = false
         override var shuffleModeEnabled: Boolean = false
             set(value) {
                 field = value
@@ -210,12 +232,12 @@ class PlaybackPresentationPolicyTest {
 
         override fun play() {
             playCalls += 1
-            isPlaying = true
+            hasPlayIntent = true
         }
 
         override fun pause() {
             pauseCalls += 1
-            isPlaying = false
+            hasPlayIntent = false
         }
     }
 }

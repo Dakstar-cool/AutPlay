@@ -30,12 +30,20 @@ def test_yandex_reconciles_like_ids_preserving_aliases_and_unavailable_rows() ->
             }
         }
 
-    page = CollectionReader(fetch).page(
+    def details(ids: list[str], token: str | None) -> list[dict[str, Any]]:
+        assert ids == [str(i) for i in range(4316, 4382)] and token is None
+        return [
+            {"id": "0", "title": "Unrelated"},
+            {"id": "4381", "title": "Recovered", "artists": [{"name": "Actual artist"}]},
+        ]
+
+    page = CollectionReader(fetch, yandex_details=details).page(
         parse_collection_link("https://music.yandex.ru/users/example/likes"), True, None
     )
     assert (page.expected, page.likes_count, len(page.tracks)) == (4316, 4382, 4382)
     assert page.tracks[0].unavailable and page.tracks[0].aliases == ("verified-later",)
-    assert sum(t.title is None and t.track_id is not None for t in page.tracks) == 66
+    assert sum(t.title is None and t.track_id is not None for t in page.tracks) == 65
+    assert (page.tracks[-1].title, page.tracks[-1].artist) == ("Recovered", "Actual artist")
 
 
 def test_spotify_walks_owned_playlist_offsets_and_retains_nontrack_positions() -> None:

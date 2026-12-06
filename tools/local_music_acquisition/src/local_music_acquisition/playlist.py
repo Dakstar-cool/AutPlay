@@ -10,6 +10,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from uuid import UUID
 
 from .models import PlaylistItem
 
@@ -19,6 +20,7 @@ MAX_ROW_BYTES = 64 * 1024
 MAX_FIELD_CHARS = 4_000
 _NUMBERED_LINE = re.compile(r"^\s*[1-9][0-9]{0,6}[.)]\s+(?P<track>.+?)\s*$")
 _SECTION_MARKER = re.compile(r"^={3,}.*={3,}$")
+CATALOGUE_HEADER = "recording_mbid\tartist\ttitle\talbum\tduration_ms"
 
 
 class PlaylistParseError(ValueError):
@@ -61,8 +63,11 @@ def parse_playlist(payload: bytes) -> ParsedPlaylist:
     """Parse artist<TAB>title[<TAB>album] or artist - title with row isolation."""
 
     text, encoding = _decode(payload)
+    lines = text.splitlines()
+    if lines and lines[0] == CATALOGUE_HEADER:
+        return _parse_catalogue(lines[1:], encoding)
     rows: list[PlaylistItem] = []
-    for number, raw_line in enumerate(text.splitlines(), start=1):
+    for number, raw_line in enumerate(lines, start=1):
         line = raw_line.strip()
         if not line:
             continue
@@ -101,6 +106,42 @@ def parse_playlist(payload: bytes) -> ParsedPlaylist:
         raise PlaylistParseError("import.row_limit_exceeded")
     if not rows:
         raise PlaylistParseError("import.txt_empty")
+    return ParsedPlaylist(encoding, tuple(rows))
+
+
+def _parse_catalogue(lines: list[str], encoding: str) -> ParsedPlaylist:
+    if encoding not in {"utf-8-sig", "utf-8"} or not 1 <= len(lines) <= MAX_IMPORT_ROWS:
+        raise PlaylistParseError("import.catalogue_invalid")
+    rows = []
+    seen = set()
+    for number, line in enumerate(lines, 2):
+        try:
+            recording, artist, title, album, duration = line.split("\t")
+            if (
+                str(UUID(recording)) != recording
+                or recording in seen
+                or not re.fullmatch(r"[1-9][0-9]{0,6}", duration)
+                or int(duration) > 20 * 60 * 1000
+                or not artist.strip()
+                or not title.strip()
+                or any(len(field) > 1000 or not field.isprintable() for field in (artist, title))
+                or len(album) > 1000
+                or (album and not album.isprintable())
+            ):
+                raise ValueError
+        except ValueError as error:
+            raise PlaylistParseError("import.catalogue_invalid") from error
+        seen.add(recording)
+        rows.append(
+            PlaylistItem(
+                number,
+                artist,
+                title,
+                album or None,
+                expected_duration_seconds=int(duration) / 1000,
+                catalogue_id=recording,
+            )
+        )
     return ParsedPlaylist(encoding, tuple(rows))
 
 

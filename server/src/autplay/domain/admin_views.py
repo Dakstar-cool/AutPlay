@@ -34,6 +34,12 @@ class AdminWorkerHealth:
 
 
 @dataclass(frozen=True, slots=True)
+class AdminJobQueue:
+    oldest_created_at: datetime | None
+    observed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class AdminDashboard:
     label: str
     api_ready: bool
@@ -45,6 +51,7 @@ class AdminDashboard:
     vault_status: str = "UNKNOWN"
     worker: AdminWorkerHealth | None = None
     vault: AdminVaultStatus | None = None
+    queue: AdminJobQueue | None = None
 
 
 @dataclass(frozen=True, slots=True)

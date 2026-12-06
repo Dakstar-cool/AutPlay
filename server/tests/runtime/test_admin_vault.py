@@ -174,9 +174,28 @@ def test_dashboard_distinguishes_failed_upload_history_from_integrity_errors() -
         locale="en",
     )
     assert isinstance(context["health"], tuple)
-    vault = context["health"][-1]
+    vault = next(item for item in context["health"] if item["label"] == "component_vault")
     assert vault["detail"] == "vault_upload_attention_detail"
     assert {item["label"] for item in vault["metrics"]} == {
         "uploads_quarantined",
         "vault_uploads_failed",
     }
+
+
+@pytest.mark.parametrize(("extra_reserve", "warns"), [(0, False), (1, True)])
+def test_dashboard_vault_warning_matches_the_upload_reserve(
+    extra_reserve: int, warns: bool
+) -> None:
+    from autplay.domain.admin_views import AdminDashboard
+
+    actor = WebActor(uuid4(), uuid4(), uuid4(), AccountRole.OWNER, 0)
+    storage = _vault()
+    assert storage.disk is not None
+    dashboard = AdminDashboard("Test", True, 1, False, vault_status="HEALTHY", vault=storage)
+    context = dashboard_context(
+        dashboard, actor, locale="en", vault_low_disk_bytes=storage.disk.free_bytes + extra_reserve
+    )
+    assert isinstance(context["health"], tuple)
+    card = next(item for item in context["health"] if item["label"] == "component_vault")
+    assert (card["warning"] is not None) is warns
+    assert card["tone"] == ("warn" if warns else "good")

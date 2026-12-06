@@ -4,6 +4,7 @@ import android.net.Uri
 import android.text.format.Formatter
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.compose.runtime.mutableStateOf
@@ -11,6 +12,7 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -34,6 +36,7 @@ import app.autplay.application.download.DownloadIntentPresentation
 import app.autplay.download.MediaDownloadComponents
 import app.autplay.saveUiScreenshot
 import app.autplay.ui.AutPlayTheme
+import app.autplay.ui.CatalogDownloadAction
 import app.autplay.ui.CoreProductDetailScreen
 import app.autplay.ui.CoreProductDetailUiState
 import app.autplay.application.library.*
@@ -56,6 +59,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Rule
 import org.junit.Test
 
@@ -68,6 +72,9 @@ class LiveDownloadProgressTest {
     @Test fun playlistDownloadsDistinctTracksAndShowsSavedAfterTheLastByte() = verifyTransfer(true, "playlist")
     @Test fun localAlbumDownloadsAllTracksUsingTheHeaderButton() = verifyTransfer(true, "library_release")
     @Test fun catalogAlbumShowsSavedOnlyAfterDeviceFilesAreAvailableOffline() = verifyTransfer(true, "release")
+    @Test fun artistVaultOnlyLeavesThePhoneUntouched() = verifyTransfer(true, "artist_vault_only")
+    @Test fun artistCanSaveInVaultAndOnThePhone() = verifyTransfer(true, "artist_phone")
+    @Test fun playlistVaultOnlyLeavesThePhoneUntouched() = verifyTransfer(true, "playlist_vault_only")
 
     private fun verifyTransfer(knownLength: Boolean, collection: String? = null) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -112,13 +119,21 @@ class LiveDownloadProgressTest {
         val readyId = UUID.randomUUID().toString()
         val profile = ServerProfileId(UUID.randomUUID().toString())
         val db = AutPlayRuntime.database(context)
-        val members = if (collection == "playlist") listOf(readyId, id, id) else listOf(readyId, id)
+        val members = if (collection?.startsWith("playlist") == true) listOf(readyId, id, id) else listOf(readyId, id)
         fun title(ref: String) = if (ref == readyId) "Overture" else "Bad News"
-        val server = if (collection == "release") MockWebServer().apply {
+        val artist = collection?.startsWith("artist_") == true
+        val vaultOnly = collection?.endsWith("_vault_only") == true
+        val deviceLists = AtomicInteger()
+        val server = if (collection != null) MockWebServer().apply {
             dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.requestUrl!!.encodedPath
+                    if (path.endsWith("/playback-variant")) {
+                        val ref = path.substringBeforeLast('/').substringAfterLast('/')
+                        return MockResponse().setBody("""{"audio_variant_id":"$ref"}""")
+                    }
                     if (path.endsWith("/device-files")) {
+                        deviceLists.incrementAndGet()
                         val files = members.distinct().joinToString(",") { ref ->
                             """{"user_track_ref_id":"$ref","audio_variant_id":"$ref","row_version":1,"recording_id":"$ref","title":"Overture","artist":"Apashe","resolution_status":"RESOLVED"}"""
                         }
@@ -159,7 +174,8 @@ class LiveDownloadProgressTest {
             }
             compose.setContent { AutPlayTheme { Surface(Modifier.fillMaxSize()) {
                 if (visible.value) when (collection) {
-                    "playlist" -> CoreProductDetailScreen(CoreProductDetailUiState(target = null, playlist = CorePlaylistDetail(
+                    "artist_phone", "artist_vault_only" -> Column { CatalogDownloadAction("artist", id, "Apashe") }
+                    "playlist", "playlist_vault_only" -> CoreProductDetailScreen(CoreProductDetailUiState(target = null, playlist = CorePlaylistDetail(
                         id, "Вечером", null, "MANUAL", members.mapIndexed { i, ref -> CorePlaylistDetailEntry(
                             "entry-$i", ref, title(ref), "Apashe", null, false) })))
                     "library_release", "release" -> CoreProductDetailScreen(CoreProductDetailUiState(target = null, release = CoreReleaseDetail(
@@ -176,9 +192,22 @@ class LiveDownloadProgressTest {
                     .setMimeType(MimeTypes.AUDIO_MPEG).build())
                 manager.resumeDownloads()
             } else {
-                val button = hasTestTag("download-$collection-$id")
+                val kind = when (collection) {
+                    "artist_phone", "artist_vault_only" -> "artist"
+                    "playlist_vault_only" -> "playlist"
+                    else -> collection
+                }
+                val button = hasTestTag("download-$kind-$id")
                 waitFor(button and SemanticsMatcher.keyNotDefined(SemanticsProperties.Disabled))
                 compose.onNode(button).performClick()
+                val target = if (vaultOnly) "download-target-vault" else "download-target-vault-phone"
+                compose.onNode(hasTestTag(target)).performClick()
+                waitFor(hasTestTag("download-saved-$id"))
+                if (vaultOnly) {
+                    org.junit.Assert.assertEquals(0, deviceLists.get())
+                    org.junit.Assert.assertTrue(runBlocking { db.localAudioDao().downloadIntentsForTrack(id, 10).isEmpty() })
+                    return
+                }
             }
             assertProgress(0)
             compose.runOnIdle { visible.value = false }
@@ -189,7 +218,8 @@ class LiveDownloadProgressTest {
             if (collection != null) {
                 saveUiScreenshot("$collection-download-progress")
                 gates[1].countDown()
-                waitFor(hasTestTag("download-saved-$id"))
+                waitFor(hasText(context.getString(app.autplay.R.string.catalog_download_artist_phone_count, 2, 2)))
+                org.junit.Assert.assertEquals(if (artist || collection == "release") 1 else 0, deviceLists.get())
                 saveUiScreenshot("$collection-download-saved")
                 org.junit.Assert.assertEquals(1, runBlocking { db.localAudioDao().downloadIntentsForTrack(id, 10).size })
                 org.junit.Assert.assertTrue(runBlocking { db.localAudioDao().downloadIntentsForTrack(readyId, 10).isEmpty() })

@@ -4,6 +4,7 @@
     <string name="metadata_title_field">Title</string>
     <string name="metadata_artist">Artist</string>
     <string name="metadata_composer">Composer</string>
+    <string name="metadata_genres_value">Genres: %1$s</string>
     <string name="metadata_album_artist">Album artist</string>
     <string name="metadata_release_date">Edition release date</string>
     <string name="metadata_first_release">First release</string>

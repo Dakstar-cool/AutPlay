@@ -1,0 +1,18 @@
+x-catalogue-acquisition: &catalogue-acquisition
+  group_add:
+    - "${AUTPLAY_RUNTIME_ACQUISITION_SHARED_GID:?set the operator agent shared group ID}"
+  environment:
+    AUTPLAY_CATALOGUE_ACQUISITION_CONTROL_ROOT: /var/lib/autplay/acquisition-control
+    AUTPLAY_CATALOGUE_ACQUISITION_OWNER_ID: "${AUTPLAY_RUNTIME_CATALOGUE_ACQUISITION_OWNER_ID:?set the Vault bridge owner UUID}"
+  volumes:
+    - type: bind
+      source: "${AUTPLAY_RUNTIME_ACQUISITION_CONTROL_ROOT:?set the existing agent spool}"
+      target: /var/lib/autplay/acquisition-control
+      bind:
+        create_host_path: false
+
+services:
+  api:
+    <<: *catalogue-acquisition
+  mobile-api:
+    <<: *catalogue-acquisition

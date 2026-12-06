@@ -60,6 +60,41 @@ class WaveRecordingVersionsTest {
         assertEquals(listOf("0", "1", "2", "3", "4"), selectSongs(tracks, emptyList(), wave = false))
     }
 
+    @Test fun waveUsesTheLongestCooldownWithEnoughDistinctSongs() {
+        val now = 30 * WAVE_DAY_MS
+        val tracks = (1..5).map { WaveRecordingRow("$it", "Song $it", "Artist", null, null) }
+
+        fun pick(agesInDays: List<Double>): List<String> {
+            val recent = tracks.zip(agesInDays).map { (track, age) ->
+                track to now - (age * WAVE_DAY_MS).toLong()
+            }
+            return selectSongs(tracks, emptyList(), wave = true,
+                repeatPolicy = WaveRepeatPolicy(recent, emptySet(), now, 0))
+        }
+
+        assertEquals(listOf("1", "2", "3"), pick(listOf(8.0, 7.0, 9.0, 4.0, 2.0)))
+        assertEquals(listOf("1", "2", "3"), pick(listOf(8.0, 4.0, 3.0, 2.0, 0.1)))
+        assertEquals(listOf("1", "2", "3"), pick(listOf(4.0, 2.0, 1.0, 0.5, 0.1)))
+        assertTrue(pick(List(tracks.size) { 0.5 }).isEmpty())
+    }
+
+    @Test fun waveFavoritesKeepTheirSlotsAcrossBatchesAndRespectHardExclusions() {
+        val now = 30 * WAVE_DAY_MS
+        fun song(id: String) = WaveRecordingRow(id, "Song $id", "Artist $id", null, null)
+        val ordinary = (1..12).map { song("$it") }
+        val favorites = listOf("favorite1", "favorite2", "tooSoon", "queued").map(::song)
+        val queuedAlias = favorites.last().copy(refId = "queued-other-copy")
+        val recent = favorites.map {
+            it to now - if (it.refId == "tooSoon") WAVE_DAY_MS / 8 else WAVE_DAY_MS / 4
+        }
+        val policy = WaveRepeatPolicy(recent, favorites.mapTo(hashSetOf()) { it.refId }, now, queueSize = 8)
+        val selected = selectSongs(favorites + ordinary, listOf(queuedAlias), wave = true, repeatPolicy = policy)
+
+        assertEquals("favorite1", selected[1])
+        assertEquals("favorite2", selected[11])
+        assertEquals(2, selected.count { it in policy.favorites })
+    }
+
     @Test fun retitledVersionsShareCooldownAndOneSlotRegardlessOfCredit() {
         val original = WaveRecordingRow("a", "Day", "Singer", null, null, recordingMbid = "recording")
         val mix = WaveRecordingRow("b", "Night", "DJ", null, null, recordingMbid = "mix",

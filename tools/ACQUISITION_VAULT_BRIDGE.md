@@ -14,6 +14,9 @@ python acquisition_vault_bridge.py --root /music --state /checkpoints --owner OW
 ```
 
 Android playlist imports enqueue catalog requests after the recipient syncs the playlist.
+Confirmed external playlist and favorites imports queue one request per named track as part of
+saving the collection. A track shared by multiple imports for the same account has one request.
+This work uses the playlist lane, which runs before daily popular-release downloads.
 The continuous bridge processes these requests in one background lane when Internet music
 and the shared server catalog are enabled. The bridge uses the configured Internet music
 provider, including its runtime and token provider, and stages pending audio under

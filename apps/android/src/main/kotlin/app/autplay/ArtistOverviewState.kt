@@ -1,6 +1,7 @@
 package app.autplay
 
 import android.content.Context
+import android.database.SQLException
 import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -18,6 +19,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
 data class ArtistOverview(
@@ -48,6 +50,13 @@ internal fun decodeArtistOverview(artist: String, json: JsonObject, saved: Artis
 
 internal data class ArtistOverviewState(val page: ArtistOverview?, val loading: Boolean)
 
+// Catalogue requests can continue when sync or a library query occupies the local database.
+internal suspend fun <T> tryCatalogCache(access: suspend () -> T): T? = try {
+    withTimeoutOrNull(1_500L) { access() }
+} catch (_: SQLException) {
+    null
+}
+
 @Composable
 internal fun rememberArtistOverview(context: Context, binding: ClientEventBinding?, artist: String?): ArtistOverviewState {
     val recent = remember(binding) { LruCache<String, Pair<Long, ArtistOverview>>(8) }
@@ -62,7 +71,7 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
         val key = "${binding.userId.value}:ARTIST-OVERVIEW-1:$artist"
         val dao = AutPlayRuntime.database(context).catalogProjectionDao()
         try {
-            val cached = saved ?: dao.catalogPage(profile, key)?.let { row ->
+            val cached = saved ?: tryCatalogCache { dao.catalogPage(profile, key) }?.let { row ->
                 withContext(Dispatchers.Default) {
                     runCatching { row.observedAtMs to decodeArtistOverview(artist, Json.parseToJsonElement(row.document).jsonObject) }.getOrNull()
                 }
@@ -108,8 +117,10 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
                 val (page, document) = updated
                 val now = System.currentTimeMillis()
                 publish(now, page)
-                dao.putCatalogPage(CatalogPage(profile, key, document, now))
-                dao.trimCatalogPages(profile)
+                tryCatalogCache {
+                    dao.putCatalogPage(CatalogPage(profile, key, document, now))
+                    dao.trimCatalogPages(profile)
+                }
                 if (!page.refreshing) {
                     delay(3_600_000L)
                     retryDelay = 15_000L

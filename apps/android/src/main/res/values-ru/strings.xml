@@ -72,9 +72,16 @@
     <string name="library_add_local_success">Трек «%1$s» добавлен в локальную коллекцию</string>
     <string name="library_empty_body">Выберите папку с музыкой или добавьте локальный трек.</string>
     <string name="library_unknown_artist">Неизвестный исполнитель</string>
+    <string name="library_untitled_track">Название недоступно</string>
     <string name="library_on_device">С устройства</string>
     <string name="library_on_device_empty">Пока нет аудиофайлов с этого устройства</string>
     <string name="library_favorites_shortcut">Избранное</string>
+    <string name="library_liked_title">Мне нравится</string>
+    <string name="library_collection_wave">Моя волна по коллекции</string>
+    <string name="library_wave_empty">В коллекции пока нет доступных треков для волны.</string>
+    <string name="library_most_listened_artists">Любимые исполнители</string>
+    <string name="library_most_listened_artists_empty">Исполнители появятся после прослушивания музыки.</string>
+    <string name="library_downloaded_section">Скачанное</string>
     <string name="library_favorites_empty">В избранном пока нет треков</string>
     <string name="library_sort_label">Сортировка</string>
     <string name="library_section_tracks">Треки</string>
@@ -141,6 +148,7 @@
     <string name="player_preparing">Готовим трек к воспроизведению…</string>
     <string name="player_unknown_artist">Неизвестный исполнитель</string>
     <string name="player_buffering">Буферизация</string>
+    <string name="player_vault_network_unavailable">Нет связи с Vault для воспроизведения этого трека.</string>
     <string name="player_timeline_unknown">Шкала времени недоступна</string>
     <string name="player_timeline_live">Прямая трансляция или неизвестная длительность</string>
     <string name="player_timeline_locked_wave">Позицию воспроизведения контролирует ведущий комнаты.</string>
@@ -191,6 +199,15 @@
     <string name="history_played_duration">Время прослушивания: %1$s</string>
     <string name="history_taste_excluded">Исключено из профиля вкуса</string>
     <string name="history_load_more">Загрузить более ранние</string>
+    <plurals name="history_recent_limit">
+        <item quantity="one">До %1$d последнего прослушивания</item>
+        <item quantity="few">До %1$d последних прослушиваний</item>
+        <item quantity="many">До %1$d последних прослушиваний</item>
+        <item quantity="other">До %1$d последних прослушиваний</item>
+    </plurals>
+    <string name="about_secret_frequency">Секретная частота найдена</string>
+    <string name="about_secret_frequency_caption">Вы поймали волну разработчиков.</string>
+    <string name="about_open_github">AutPlay на GitHub</string>
     <string name="history_loading_more">Загрузка…</string>
     <string name="import_job_state">Состояние задачи: %1$s</string>
     <string name="import_pause">Приостановить импорт</string>

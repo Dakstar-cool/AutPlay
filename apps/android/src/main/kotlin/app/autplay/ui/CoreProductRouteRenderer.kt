@@ -43,6 +43,7 @@ internal data class CoreProductRouteActions(
     val changeLibraryFilter: (LibraryFilter) -> Unit,
     val openCollection: (LibrarySection, String) -> Unit,
     val openDetail: (DetailTarget) -> Unit,
+    val openSearchArtist: (String) -> Unit = { openDetail(DetailTarget(DetailKind.Artist, it)) },
     val openReview: () -> Unit,
     val changeLibraryAnchor: (ListAnchor) -> Unit,
     val playTrack: (String) -> Unit,
@@ -56,6 +57,7 @@ internal data class CoreProductRouteActions(
     val changeSearchKind: (LibrarySearchKind) -> Unit = {},
     val playWheelMix: (HomeWheelMix) -> Unit = {},
     val startMyWave: () -> Unit = {},
+    val startLibraryWave: () -> Unit = {},
     val myWaveAllowed: Boolean = true,
     val searchPersonal: ((LibrarySection, LibraryFilter, String) -> kotlinx.coroutines.flow.Flow<LibraryScreenUiState>)? = null,
     val openHeroArtist: (() -> Unit)? = null,
@@ -64,6 +66,7 @@ internal data class CoreProductRouteActions(
     val observeHomeTimeline: (Boolean) -> Unit = {},
     val openHistory: (() -> Unit)? = null,
     val heroArtists: List<ArtistSummary> = emptyList(),
+    val playFavorite: (String) -> Unit = playTrack,
 )
 
 @Composable
@@ -87,6 +90,7 @@ internal fun CoreProductRouteRenderer(
     onPreviousTrack: () -> Unit = {},
     onNextTrack: () -> Unit = {},
     homeSwipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
+    onArtistCollapsed: (Boolean) -> Unit = {},
 ) {
     when (destination) {
         UiDestination.Home -> HomeProductScreen(
@@ -129,7 +133,7 @@ internal fun CoreProductRouteRenderer(
             onQueryChange = actions.changeQuery,
             onSearchKindChange = actions.changeSearchKind,
             onOpenCatalog = actions.openDetail,
-            onOpenArtist = { actions.openDetail(DetailTarget(DetailKind.Artist, it)) },
+            onOpenArtist = actions.openSearchArtist,
             onSearch = actions.submitSearch,
             onPlay = actions.playSearchResult,
             onPlayVault = actions.playVaultSearchResult,
@@ -161,6 +165,7 @@ internal fun CoreProductRouteRenderer(
                 onDownload = actions.downloadTrack,
                 onRepairAccess = actions.repairAccess,
                 onOpenReview = actions.openReview,
+                onArtistCollapsed = onArtistCollapsed,
                 onOpenDetail = { target ->
                     if (target.kind == DetailKind.Track) actions.playTrack(target.stableId)
                     else actions.openDetail(target)
@@ -174,7 +179,9 @@ internal fun CoreProductRouteRenderer(
                 }),
                 contentPadding = contentPadding,
                 onAddLocal = actions.addLocal,
-                onSelect = actions.playTrack,
+                onSelect = if (libraryState.section == LibrarySection.Tracks && libraryState.filter == LibraryFilter.Loved) {
+                    actions.playFavorite
+                } else actions.playTrack,
                 onRemoveOrRestore = actions.removeOrRestore,
                 onLike = actions.likeTrack,
                 onSectionChange = actions.changeLibrarySection,
@@ -185,6 +192,8 @@ internal fun CoreProductRouteRenderer(
                 listAnchor = libraryListAnchor,
                 onListAnchorChange = actions.changeLibraryAnchor,
                 onOpenDownloads = actions.openOffline,
+                onStartLibraryWave = actions.startLibraryWave,
+                libraryWaveAllowed = actions.myWaveAllowed,
                 onPlayNext = actions.playNext,
                 onAddToQueue = actions.addToQueue,
                 onDownload = actions.downloadTrack,

@@ -1,5 +1,6 @@
 package app.autplay.application.portableaccount
 
+import androidx.room3.withReadTransaction
 import androidx.room3.withWriteTransaction
 import app.autplay.data.local.*
 import java.nio.ByteBuffer
@@ -7,6 +8,8 @@ import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.*
+
+data class PortableUploadPage(val records: List<PortableDataRecord>, val throughRevision: Long)
 
 /** Durable normalized metadata, isolated by the proven stable root account UUID. */
 class PortableAccountDataRepository(private val database: AutPlayDatabase) {
@@ -41,8 +44,6 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         PortableAccountDataCodec.uuid(accountId)
         return dao.observeListening(accountId)
     }
-
-    fun observeRevision(accountId: String): Flow<Long> = dao.observeRevision(PortableAccountDataCodec.uuid(accountId))
 
     suspend fun scopes(accountId: String): List<PortableAccountScopeEntity> = dao.scopes(PortableAccountDataCodec.uuid(accountId))
 
@@ -129,13 +130,33 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
             else -> error("ACCOUNT_DATA_INVALID")
         }
         page.mapNotNull { it.second }.forEach { upsert(accountId, it) }
+        if (kind == "LISTENING" && page.isNotEmpty()) dao.removeCapturedListens(scope.profileId, page.map { it.first })
         val complete = page.size < 32
         dao.putCursor(state.copy(cursorId = page.lastOrNull()?.first ?: state.cursorId, complete = complete))
         complete
     }
 
-    suspend fun uploadPage(accountId: String, profileId: String): List<PortableAccountRecordEntity> =
-        dao.uploadPage(accountId, cursor(accountId, profileId, UPLOAD).uploadedRevision, 32)
+    suspend fun uploadPage(accountId: String, profileId: String): PortableUploadPage? = database.withReadTransaction {
+        val rows = dao.uploadPage(accountId, cursor(accountId, profileId, UPLOAD).uploadedRevision, 32)
+        val through = rows.lastOrNull()?.revision ?: return@withReadTransaction null
+        val records = rows.map(::decode)
+        val preferenceKeys = records.filter { it.kind == "PREFERENCE" }.map(::trackKey)
+        // Previous versions may already have staged a profile-local ID for upload.
+        val identities = if (preferenceKeys.isEmpty()) emptyMap() else
+            dao.uploadTrackIdentities(accountId, profileId, preferenceKeys).associate { it.localId to it.serverId }
+        val normalized = LinkedHashMap<String, PortableDataRecord>()
+        for (record in records) {
+            val serverId = if (record.kind == "PREFERENCE") identities[trackKey(record)] else null
+            val outgoing = if (serverId == null) record else PortableAccountDataCodec.checked(
+                stableId(accountId, "preference:v1:$serverId"), record.kind,
+                JsonObject(record.document + ("track_key" to JsonPrimitive(serverId))),
+            )
+            normalized.merge(outgoing.recordId, outgoing, PortableAccountDataCodec::merge)
+        }
+        PortableUploadPage(normalized.values.toList(), through)
+    }
+
+    private fun trackKey(record: PortableDataRecord): String = record.document.getValue("track_key").jsonPrimitive.content
 
     suspend fun acknowledgeUpload(accountId: String, profileId: String, revision: Long): Unit = database.withWriteTransaction {
         val state = cursor(accountId, profileId, UPLOAD)

@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from math import ceil
+from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 
@@ -68,18 +69,23 @@ def retry_delay(value: str) -> int:
         return 60
 
 
-def read_metadata(provider: str, path: str, token: str | None) -> Any:
+def read_metadata(
+    provider: str, path: str, token: str | None, *, form: dict[str, list[str]] | None = None
+) -> Any:
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = ("Bearer " if provider == "spotify" else "OAuth ") + token
     try:
-        with requests.get(
-            ORIGINS[provider] + path,
-            headers=headers,
-            timeout=(4, 12),
-            allow_redirects=False,
-            stream=True,
-        ) as response:
+        url = ORIGINS[provider] + path
+        if form is None:
+            result = requests.get(
+                url, headers=headers, timeout=(4, 12), allow_redirects=False, stream=True
+            )
+        else:
+            result = requests.post(
+                url, data=form, headers=headers, timeout=(4, 12), allow_redirects=False, stream=True
+            )
+        with result as response:
             if (
                 provider == "soundcloud"
                 and path.startswith("/resolve?")
@@ -191,9 +197,24 @@ def yandex_track(
     )
 
 
+def _read_yandex_details(ids: list[str], token: str | None) -> list[dict[str, Any]]:
+    result = document(read_metadata("yandex", "/tracks", token, form={"track-ids": ids})).get(
+        "result"
+    )
+    if not isinstance(result, list):
+        raise CollectionError("invalid_source_response", 502)
+    return [item for item in result if isinstance(item, dict)]
+
+
 class CollectionReader:
-    def __init__(self, fetch: Callable[[str, str, str | None], Any] = read_metadata) -> None:
+    def __init__(
+        self,
+        fetch: Callable[[str, str, str | None], Any] = read_metadata,
+        *,
+        yandex_details: Callable[[list[str], str | None], list[dict[str, Any]]] | None = None,
+    ) -> None:
         self.fetch = fetch
+        self.yandex_details = yandex_details or _read_yandex_details
 
     def check_spotify_access(self, link: CollectionLink, token: str, revision: str | None) -> None:
         if link.kind == "LIKES":
@@ -255,7 +276,13 @@ class CollectionReader:
         if favorites and str(playlist.get("kind")) == "3":
             owner_id = identifier((playlist.get("owner") or {}).get("uid") or playlist.get("uid"))
             if owner_id:
-                marks = read(f"/users/{owner_id}/likes/tracks")["library"]["tracks"]
+                try:
+                    marks = read(f"/users/{owner_id}/likes/tracks")["library"]["tracks"]
+                except CollectionError as error:
+                    if link.key == "me" or error.status not in {403, 404}:
+                        raise
+                    # A shared playlist can be readable with its owner's likes inventory private.
+                    return page
                 by_id = {identifier(m["id"]): m for m in marks}
                 known = {t.track_id for t in tracks}
                 page.tracks = [
@@ -270,7 +297,55 @@ class CollectionReader:
                     yandex_track(m) for k, m in by_id.items() if k and k not in known
                 )
                 page.likes_count = len(marks)
+                page.tracks = self._hydrate_yandex_likes(page.tracks, token)
         return page
+
+    def _hydrate_yandex_likes(
+        self, tracks: list[SourceTrack], token: str | None
+    ) -> list[SourceTrack]:
+        ids = list(
+            dict.fromkeys(
+                t.track_id for t in tracks if t.track_id and (not t.title or not t.artist)
+            )
+        )
+        details: dict[str, SourceTrack] = {}
+        deadline = monotonic() + 6
+        for offset in range(0, len(ids), 100):
+            if monotonic() >= deadline:
+                break
+            batch = ids[offset : offset + 100]
+            try:
+                returned = self.yandex_details(batch, token)
+            except CollectionError:
+                # The inventory is still authoritative when a supplementary lookup fails.
+                break
+            requested = set(batch)
+            for item in returned:
+                track = yandex_track(item)
+                if track.track_id and track.track_id in requested:
+                    details[track.track_id] = track
+        hydrated = []
+        for track in tracks:
+            detail = details.get(track.track_id) if track.track_id else None
+            if detail is not None and (not track.title or not track.artist):
+                track = replace(
+                    track,
+                    title=track.title or detail.title,
+                    artist=track.artist or detail.artist,
+                    duration_ms=track.duration_ms or detail.duration_ms,
+                    album=track.album or detail.album,
+                    album_id=track.album_id or detail.album_id,
+                    album_artist=track.album_artist or detail.album_artist,
+                    disc=track.disc or detail.disc,
+                    number=track.number or detail.number,
+                    version=track.version or detail.version,
+                    explicit=track.explicit if track.explicit is not None else detail.explicit,
+                    isrc=track.isrc or detail.isrc,
+                    unavailable=track.unavailable or detail.unavailable,
+                    aliases=tuple(dict.fromkeys((*track.aliases, *detail.aliases))),
+                )
+            hydrated.append(track)
+        return hydrated
 
     def _spotify_playlist(self, link: CollectionLink, token: str) -> dict[str, Any]:
         header = document(

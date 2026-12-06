@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any, cast
 
@@ -99,6 +101,23 @@ def test_optional_discogs_file_only_reaches_the_two_api_services(tmp_path: Path)
         assert mounts == (previous | {name} if expected else previous)
         path = definition.get("environment", {}).get("AUTPLAY_DISCOGS_TOKEN_FILE")
         assert path == (f"/run/secrets/{name}" if expected else None)
+
+
+def test_music_token_service_matches_the_locked_plugin(tmp_path: Path) -> None:
+    config = cast(dict[str, Any], _config(tmp_path))
+    image = config["services"]["music-po-token"]["image"]
+    match = re.fullmatch(
+        r"brainicism/bgutil-ytdlp-pot-provider:([^@]+)@sha256:[0-9a-f]{64}",
+        image,
+    )
+    assert match, "Pin the music token service by release version and digest"
+
+    with (REPOSITORY_ROOT / "server" / "uv.lock").open("rb") as stream:
+        packages = tomllib.load(stream)["package"]
+    (plugin,) = (package for package in packages if package["name"] == "bgutil-ytdlp-pot-provider")
+    assert plugin["version"] == match.group(1), (
+        "Update the token service and Python plugin together"
+    )
 
 
 def test_public_edge_is_the_only_non_loopback_listener(tmp_path: Path) -> None:

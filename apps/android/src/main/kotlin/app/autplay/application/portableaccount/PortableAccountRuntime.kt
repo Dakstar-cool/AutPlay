@@ -284,17 +284,24 @@ class PortableAccountRuntime(
         refreshState()
     }
 
-    /** Ends the server session and locks the saved local identity without discarding its data. */
-    suspend fun signOut(login: String, password: CharArray): Boolean = command {
-        require(store.verify(login, password)) { "ACCOUNT_AUTHENTICATION_FAILED" }
-        require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
-        val current = settings.settings.first()
-        require(current.m5AdmissionCheckpoint == null && current.m5PendingExchangeCheckpoint == null) { "FIRST_BIND_CEREMONY_BUSY" }
-        if (current.m5Binding != null) confirmLifecycleInternal(RuntimeLifecycleAction.LOGOUT_CURRENT, login, password)
-        require(settings.settings.first().activeServerProfileId == null) { "ACCOUNT_EXIT_UNAVAILABLE" }
-        settings.mutate { it.copy(accountSignedOut = true) }
-        pairing.cancel()
-        refreshState()
+    /** Close this installation and retain the saved identity and its data for a later sign-in. */
+    suspend fun signOut(): Boolean = command {
+        require(gate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) { "FIRST_BIND_CEREMONY_BUSY" }
+        try {
+            require(!credentials.hasPortableAccountPendingEnrollment() &&
+                !credentials.hasPublicAccessPendingRegistration() && !credentials.hasSelfDevicePairingPendingRecipient() &&
+                !credentials.hasAccountRecoveryPendingRecipient()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
+            val current = settings.settings.first()
+            val owner = store.ownership()
+            if (current.activeServerProfileId != null && owner != null) {
+                beforeDisconnect(current.activeServerProfileId, owner)
+            }
+            check(pairing.signOutOnDevice(current.activeServerProfileId, current.m5Binding?.bindingCommitId)) {
+                "ACCOUNT_CONTEXT_CHANGED"
+            }
+        } finally {
+            gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+        }
     }
 
     suspend fun removeEmptyLocalAccount(login: String, password: CharArray): Boolean = command {

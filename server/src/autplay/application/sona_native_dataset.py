@@ -59,6 +59,7 @@ from autplay.domain.recommendations import (
     RecommendationQuery,
     RecommendationSnapshotRef,
     RecommendationSurface,
+    decode_recommendation_exclusions,
 )
 from autplay.domain.sona import (
     SONA_MAX_CANDIDATES,
@@ -184,6 +185,9 @@ def decode_native_capture(
         schema_version=_integer(raw["schema_version"]),
         canonicalization_version=_integer(raw["canonicalization_version"]),
         shadow=raw["shadow"],
+        excluded_recording_ids=decode_recommendation_exclusions(
+            raw.get("exclude_recording_ids", [])
+        ),
     )
     _require(query.user_id == row.owner_user_id and query.shadow is False, "INVALID_REQUEST_OWNER")
     _require(query.surface.value == doc["surface"], "SURFACE_MISMATCH")

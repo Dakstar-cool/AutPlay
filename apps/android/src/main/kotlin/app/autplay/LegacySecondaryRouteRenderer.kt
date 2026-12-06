@@ -115,7 +115,8 @@ internal fun LegacySecondaryRouteRenderer(
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (state.destination != UiDestination.Profile && state.destination != UiDestination.WaveRooms &&
+        if (state.destination != UiDestination.Profile && state.destination != UiDestination.Statistics &&
+            state.destination != UiDestination.WaveRooms &&
             !state.destination.isSettingsDestination) {
             Text(text = stringResource(state.destination.labelRes), style = MaterialTheme.typography.headlineSmall)
         }
@@ -196,6 +197,7 @@ internal fun LegacySecondaryRouteRenderer(
                 actions = actions.serverFeatures,
             )
             "Profile" -> UserProfileScreen(state, actions)
+            "Statistics" -> app.autplay.ui.statistics.OwnerProfileStatisticsCard(state.ownerStatisticsState, actions.refreshOwnerStatistics)
             "SettingsAccount" -> ProfileFrontendScreen(state.profilePairing, actions.profilePairing, showHero = false)
             "Settings" -> SettingsFrontendScreen(
                 page = state.destination,

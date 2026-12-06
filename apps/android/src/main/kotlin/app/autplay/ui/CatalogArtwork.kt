@@ -8,11 +8,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.LocalContext
 import app.autplay.AutPlayRuntime
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.artist.musicSearchKey
 import app.autplay.application.server.CatalogArtworkPending
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.application.library.TrackMetadataRepository
+import app.autplay.rememberArtistRanking
 import kotlinx.serialization.json.*
 import java.io.File
 import java.util.UUID
@@ -155,7 +157,42 @@ private fun decodeCover(bytes: ByteArray): Bitmap? {
 }
 
 @Composable
-internal fun rememberLibraryPortrait(name: String, tracks: List<String>, artists: List<String> = emptyList()): Painter? {
+internal fun rememberArtistPortrait(name: String, tracks: List<String>, artists: List<String>, mbid: String? = null): Painter? =
+    rememberArtworkPainter(rememberLibraryPortraitBitmap(name, tracks, artists) ?: rememberCatalogBitmap(mbid, portrait = true))
+
+@Composable
+internal fun rememberPlaybackArtistPortrait(name: String, artist: ArtistSummary?, trackId: String?): Painter? {
+    val tracks = remember(trackId, artist) { listOfNotNull(trackId) + artist?.portraitTrackIds.orEmpty() }
+    val library = rememberLibraryPortraitBitmap(name, tracks, artist?.portraitArtistIds.orEmpty())
+    if (library != null) return rememberArtworkPainter(library)
+    if (artist == null) return null
+    val settings = artworkSettings() ?: return null
+    val user = settings.activeUserId ?: return null
+    val device = settings.deviceId ?: return null
+    val profile = settings.activeServerProfileId?.takeIf { it == artist.key.profileId } ?: return null
+    val identity = rememberArtistRanking(
+        LocalContext.current, ClientEventBinding(user, device, profile), artist.key.artistId.value, artist,
+    )
+    return rememberCatalogCover(identity.artistMbid, portrait = true)
+}
+
+@Composable
+internal fun rememberTrackOrArtistArtworkBitmap(
+    trackId: String?,
+    artistName: String?,
+    artist: ArtistSummary? = null,
+    artistMbid: String? = null,
+    releaseMbid: String? = null,
+): Bitmap? {
+    (rememberTrackArtworkBitmap(trackId) ?: rememberCatalogBitmap(releaseMbid))?.let { return it }
+    val name = (artist?.name ?: artistName)?.takeIf { it.isNotBlank() } ?: return null
+    val trackIds = remember(trackId, artist) { listOfNotNull(trackId) + artist?.portraitTrackIds.orEmpty() }
+    return rememberLibraryPortraitBitmap(name, trackIds, artist?.portraitArtistIds.orEmpty())
+        ?: rememberCatalogBitmap(artistMbid, portrait = true)
+}
+
+@Composable
+private fun rememberLibraryPortraitBitmap(name: String, tracks: List<String>, artists: List<String>): Bitmap? {
     if (tracks.isEmpty() && artists.isEmpty()) return null
     val context = LocalContext.current
     val settings = artworkSettings()
@@ -191,7 +228,7 @@ internal fun rememberLibraryPortrait(name: String, tracks: List<String>, artists
     val byProvider = portraits.groupBy { it.second.first }
     if (byProvider.values.any { group -> group.map { it.second.second }.distinct().size > 1 }) return null
     val (ref, _, sha) = byProvider.values.maxBy { it.size }.first()
-    return rememberArtworkPainter(rememberMetadataBitmap(profile.value, sha, ref, ClientEventBinding(user, device, profile)))
+    return rememberMetadataBitmap(profile.value, sha, ref, ClientEventBinding(user, device, profile))
 }
 
 private val downloadLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }

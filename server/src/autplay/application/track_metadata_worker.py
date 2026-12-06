@@ -42,6 +42,7 @@ from autplay.domain.track_metadata import (
     native_album_group_for,
     parse_source_metadata,
 )
+from autplay.domain.track_names import strip_source_site
 from autplay.domain.vault import MediaValidationError
 from autplay.domain.web_artwork import archived_editions
 from autplay.ports.track_metadata import MetadataByteWork, MetadataProviderError
@@ -262,11 +263,14 @@ class TrackMetadataHandler:
                 and not artist_proof.locked
             ):
                 actual_artist = ""
+            album = str(effective.get("album", query.album) or "")
+            if not edition_locked and not strip_source_site(album):
+                album = ""
             query = replace(
                 query,
                 title=str(effective.get("title", query.title) or ""),
                 artist=str(actual_artist or ""),
-                album=str(effective.get("album", query.album) or "") or None,
+                album=album or None,
                 recording_mbid=str(effective.get("mb_recording_id") or "") or None,
                 release_mbid=str(effective.get("mb_release_id") or "") or None,
                 release_date=str(effective.get("release_date") or "") or None,

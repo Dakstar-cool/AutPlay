@@ -74,7 +74,7 @@ internal fun rememberArtistCatalogPages(
         try {
             while (true) {
                 val key = artistCatalogCacheKey(binding.userId.value, artistMbid, editions, offset)
-                val saved = dao.catalogPage(profile, key)
+                val saved = tryCatalogCache { dao.catalogPage(profile, key) }
                 val cached = saved?.let { row -> withContext(Dispatchers.Default) {
                     runCatching { InternetMetadataDiscoveryCodec.decode(row.document) }.getOrNull()
                 } }?.takeIf { it.offset == offset && it.limit == 25 }
@@ -93,8 +93,10 @@ internal fun rememberArtistCatalogPages(
                         val response = if (editions) server.discoveryArtistReleases(artistMbid, offset = offset)
                             else server.discoveryArtistTracks(artistMbid, offset = offset)
                         check(response.offset == offset && response.limit == 25)
-                        dao.putCatalogPage(CatalogPage(profile, key, response.rawPayload.toString(), System.currentTimeMillis()))
-                        dao.trimCatalogPages(profile)
+                        tryCatalogCache {
+                            dao.putCatalogPage(CatalogPage(profile, key, response.rawPayload.toString(), System.currentTimeMillis()))
+                            dao.trimCatalogPages(profile)
+                        }
                         response
                     } catch (cancelled: CancellationException) {
                         throw cancelled
