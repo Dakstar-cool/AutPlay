@@ -605,6 +605,9 @@ class OfflineLibraryScreenTest {
         composeRule.onNodeWithTag("player-repeat").performClick()
         composeRule.onNodeWithContentDescription(strings.getString(R.string.player_repeat_once)).performClick()
         composeRule.onNodeWithContentDescription(strings.getString(R.string.player_repeat_one)).assertIsDisplayed()
+        runBlocking { ServicePlaybackSessionOwner(context).dispatch(PlaybackCommand.SetRepeatMode("ALL")) }
+        val repeatAll = hasContentDescription(strings.getString(R.string.player_repeat_all))
+        composeRule.waitUntil(5_000) { composeRule.onAllNodes(repeatAll).fetchSemanticsNodes().isNotEmpty() }
         val collapse = composeRule.onNodeWithContentDescription(strings.getString(R.string.player_collapse))
         collapse.performClick()
         awaitTrack(last, "На рассвете", false, previous, next)
