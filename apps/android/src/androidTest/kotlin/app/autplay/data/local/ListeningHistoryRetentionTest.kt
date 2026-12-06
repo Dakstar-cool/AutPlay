@@ -143,6 +143,12 @@ class ListeningHistoryRetentionTest {
             helper.createDatabase(22).use { connection ->
                 seedTrack(connection, firstTrack, "Song", "Artist", "Rock")
                 addListens(connection, 1, 100)
+                connection.execSQL("INSERT INTO portable_account_scope(profile_id, account_id) VALUES('$profile', '$account')")
+                connection.execSQL("""
+                    INSERT INTO portable_listening_pending (server_profile_id, listening_event_id, local_user_track_ref_id,
+                        started_at_ms, played_ms, excluded_from_taste, event_origin, context, created_at_ms)
+                    VALUES ('$profile', '$firstEvent', '$firstTrack', 1, 1000, 0, 'ORGANIC', 'GENERAL', 1)
+                """.trimIndent())
                 connection.execSQL("""
                     INSERT INTO applied_server_event VALUES ('$profile', 'existing-local-marker', 0, 1),
                         ('$profile', '$firstEvent', 19, 1)
@@ -156,6 +162,7 @@ class ListeningHistoryRetentionTest {
                 addListens(connection, 101, 103)
                 assertEquals(100L, connection.number("SELECT count(*) FROM listening_event"))
                 assertEquals(3L, connection.number("SELECT play_session_count FROM listening_track_totals"))
+                assertEquals(3L, connection.number("SELECT count(*) FROM portable_listening_pending"))
                 assertEquals(3L, connection.number("SELECT count(*) FROM applied_server_event WHERE server_sequence IS NULL"))
                 assertEquals(1L, connection.number("SELECT count(*) FROM applied_server_event WHERE server_event_id = '$secondEvent'"))
                 assertEquals(19L, connection.number("SELECT server_sequence FROM applied_server_event WHERE server_event_id = '$firstEvent'"))
