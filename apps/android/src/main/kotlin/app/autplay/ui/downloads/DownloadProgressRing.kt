@@ -3,6 +3,7 @@ package app.autplay.ui.downloads
 import android.text.format.Formatter
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
+import app.autplay.ui.rememberInterfaceAnimationsEnabled
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
@@ -102,7 +103,8 @@ internal fun DownloadProgressRing(
     }
     val track = MaterialTheme.colorScheme.outlineVariant
     val target = (fraction ?: 0.0).toFloat().coerceIn(0f, 1f)
-    val animated = animateFloatAsState(target, tween(if (running) 400 else 0, easing = LinearEasing), label = "Download progress")
+    val duration = if (running && rememberInterfaceAnimationsEnabled()) 400 else 0
+    val animated = animateFloatAsState(target, tween(duration, easing = LinearEasing), label = "Download progress")
     val semantics = if (fraction != null) Modifier.progressSemantics(target) else Modifier
     Box(ringModifier.then(semantics), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {

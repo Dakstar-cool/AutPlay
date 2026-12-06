@@ -74,13 +74,16 @@ class OkHttpSyncTransport(
         val root = execute(binding.serverProfileId, "/sync/push", body).jsonObject
         return root["acks"]!!.jsonArray.map { item -> item.jsonObject.let { value ->
             val error = value["error"]?.jsonObject
+            val conflict = value["conflict"] as? JsonObject
             SyncAck(value["event_id"]!!.jsonPrimitive.content, value["outcome"]!!.jsonPrimitive.content,
                 error?.get("code")?.jsonPrimitive?.content, error?.get("retry_after_ms")?.jsonPrimitive?.longOrNull,
                 error?.get("retryable")?.jsonPrimitive?.boolean ?: false, value["original_outcome"]?.jsonPrimitive?.contentOrNull,
                 value["aggregate_type"]?.jsonPrimitive?.contentOrNull, value["aggregate_local_id"]?.jsonPrimitive?.contentOrNull,
                 value["aggregate_server_id"]?.jsonPrimitive?.contentOrNull, value["server_row_version"]?.jsonPrimitive?.longOrNull,
                 value["redirect"]?.jsonObject?.get("alias_server_id")?.jsonPrimitive?.contentOrNull,
-                value["redirect"]?.jsonObject?.get("canonical_server_id")?.jsonPrimitive?.contentOrNull)
+                value["redirect"]?.jsonObject?.get("canonical_server_id")?.jsonPrimitive?.contentOrNull,
+                (conflict?.get("server_snapshot") as? JsonObject)?.toString(),
+            )
         } }
     }
 

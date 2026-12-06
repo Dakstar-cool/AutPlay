@@ -631,4 +631,13 @@
     <string name="device_disconnect_explanation">Revoke access for the selected installation?</string>
     <string name="device_other_installations">Other installations (%1$d)</string>
     <string name="device_session_count">%1$s (%2$d)</string>
+    <string name="sync_playlist_conflicts">Playlist order conflicts</string>
+    <string name="sync_playlist_conflict_item">%1$s · %2$s</string>
+    <string name="sync_playlist_conflict_title">Choose playlist order</string>
+    <string name="sync_playlist_conflict_local">This device</string>
+    <string name="sync_playlist_conflict_server">Server</string>
+    <string name="sync_playlist_conflict_save">Save selected version</string>
+    <string name="sync_playlist_conflict_before">Position %1$d · before %2$s</string>
+    <string name="sync_playlist_conflict_end">Position %1$d · end of playlist</string>
+    <string name="sync_playlist_conflict_retry">The version could not be saved. Close this window and reopen the conflict after syncing.</string>
 </resources>

@@ -46,4 +46,5 @@
     <string name="account_offline_password_invalid">The offline password is incorrect.</string>
     <string name="account_sign_in_check_credentials">Check your ID and password. For an account connected by phone QR, set up password sign-in on the connected phone first.</string>
     <string name="account_sign_out_setup_hint">Set up password sign-in before leaving if you plan to sign back in with your ID and password.</string>
+    <string name="settings_interface_animations">Interface animations</string>
 </resources>

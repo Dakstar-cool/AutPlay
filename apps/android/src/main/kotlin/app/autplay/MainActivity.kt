@@ -429,7 +429,7 @@ internal fun AutPlayBootstrap(
             val guestRuntime = remember(context) { AutPlayRuntime.guestRoomRuntime(context) }
             val guestState by guestRuntime.state.collectAsState()
             if (guestState.stage != GuestRoomStage.IDLE) {
-                AutPlayTheme(appearanceFrom(settings)) {
+                AutPlayTheme(appearanceFrom(settings), interfaceAnimationsEnabled = settings.interfaceAnimationsEnabled) {
                     Surface(modifier = Modifier.fillMaxSize()) {
                         GuestRoomFrontendScreen(guestRuntime)
                     }
@@ -1187,6 +1187,11 @@ private fun OfflineLibraryScreen(
     val homeRecentlyAdded = repositorySnapshot.recentlyAdded
     val homeRecentlyPlayed = repositorySnapshot.recentlyPlayed
     val homeActiveQueue = repositorySnapshot.activeQueue
+    val playlistOrderConflicts by remember(activeProfileId, destination, sliceRepository) {
+        if (activeProfileId != null && destination == UiDestination.SyncStatus) {
+            sliceRepository.observePlaylistOrderConflicts(activeProfileId)
+        } else kotlinx.coroutines.flow.flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
     val syncStatus = repositorySnapshot.syncStatus
     val waveLibrarySyncing = binding != null && syncStatus.lastErrorCode == null &&
         syncStatus.bootstrapState in setOf("NOT_STARTED", "BOOTSTRAPPING", "RESET_REQUIRED")
@@ -2160,6 +2165,7 @@ private fun OfflineLibraryScreen(
         downloads = downloads,
         isProfileBound = binding != null,
         syncStatus = syncStatus,
+        playlistOrderConflicts = playlistOrderConflicts,
         waveCoordinator = waveCoordinator,
         serverUiState = serverUiState,
         selectedTrackLabel = libraryEntries.firstOrNull { it.localUserTrackRefId == selectedTrackRefId }?.let { entry ->
@@ -2232,6 +2238,10 @@ private fun OfflineLibraryScreen(
         sliceRepository = sliceRepository,
         chooseTrackDownload = chooseTrackDownload,
         syncScheduler = syncScheduler,
+        resolvePlaylistOrder = { expected, choice ->
+            val owner = binding
+            owner != null && sliceRepository.resolvePlaylistOrder(owner, expected, choice)
+        },
         resolveServerRecordingId = { trackRefId ->
             coreProductRepository.serverRecordingId(trackRefId, activeProfileId)
         },

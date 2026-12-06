@@ -63,9 +63,37 @@ internal object ListeningHistoryRetentionMigration : Migration(21, 22) {
         val compacted = "listening_event_id IN (SELECT listening_event_id FROM compacted_listens)"
         connection.execSQL(accumulateListens(compacted))
         connection.execSQL(queuePortableListens(compacted))
-        connection.execSQL(rememberAppliedListens(compacted))
+        // Schema 22 still requires a numeric sequence. Distinct local markers are
+        // converted to NULL by 22→23, while positive server sequences stay intact.
+        connection.execSQL(rememberAppliedListens(compacted, "-rowid"))
         connection.execSQL("DELETE FROM listening_event WHERE $compacted")
         connection.execSQL("DROP TABLE compacted_listens")
+    }
+}
+
+internal object ListeningHistorySequenceMigration : Migration(22, 23) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("DROP TRIGGER IF EXISTS listening_history_after_insert")
+        connection.execSQL("DROP TRIGGER IF EXISTS listening_history_after_move")
+        connection.execSQL("""
+            CREATE TABLE applied_server_event_new (
+                server_profile_id TEXT NOT NULL, server_event_id TEXT NOT NULL,
+                server_sequence INTEGER, applied_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(server_profile_id, server_event_id)
+            )
+        """.trimIndent())
+        connection.execSQL("""
+            INSERT INTO applied_server_event_new (server_profile_id, server_event_id, server_sequence, applied_at_ms)
+            SELECT server_profile_id, server_event_id,
+                CASE WHEN server_sequence > 0 THEN server_sequence END, applied_at_ms
+            FROM applied_server_event
+        """.trimIndent())
+        connection.execSQL("DROP TABLE applied_server_event")
+        connection.execSQL("ALTER TABLE applied_server_event_new RENAME TO applied_server_event")
+        connection.execSQL("""
+            CREATE UNIQUE INDEX index_applied_server_event_server_profile_id_server_sequence
+            ON applied_server_event (server_profile_id, server_sequence)
+        """.trimIndent())
         installHistoryRetention(connection)
     }
 }
@@ -112,7 +140,7 @@ private fun accumulateListens(where: String) = """
 """
 
 private fun queuePortableListens(where: String) = """
-    INSERT OR IGNORE INTO portable_listening_pending (
+    INSERT INTO portable_listening_pending (
         server_profile_id, listening_event_id, local_user_track_ref_id, started_at_ms, played_ms,
         track_duration_ms, excluded_from_taste, event_origin, context, created_at_ms
     )
@@ -127,11 +155,14 @@ private fun queuePortableListens(where: String) = """
                 WHERE a.account_id = s.account_id AND a.event_id = listening_event.listening_event_id
             )
       )
+    ON CONFLICT(server_profile_id, listening_event_id) DO NOTHING
 """
 
-// Keep the existing sync idempotency record, which contains no track or playback payload.
-private fun rememberAppliedListens(where: String) = """
-    INSERT OR IGNORE INTO applied_server_event(server_profile_id, server_event_id, server_sequence, applied_at_ms)
-    SELECT server_profile_id, listening_event_id, 0, created_at_ms FROM listening_event WHERE ($where)
+// Local listens do not have a server sequence. Use an explicit UPSERT action so
+// the conflict policy of the outer Room insert cannot make an existing marker fatal.
+private fun rememberAppliedListens(where: String, sequence: String = "NULL") = """
+    INSERT INTO applied_server_event(server_profile_id, server_event_id, server_sequence, applied_at_ms)
+    SELECT server_profile_id, listening_event_id, $sequence, created_at_ms FROM listening_event WHERE ($where)
       AND server_profile_id <> 'legacy-unscoped'
+    ON CONFLICT(server_profile_id, server_event_id) DO NOTHING
 """

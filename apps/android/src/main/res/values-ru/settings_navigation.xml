@@ -46,4 +46,5 @@
     <string name="account_offline_password_invalid">Неверный пароль сохранённого аккаунта.</string>
     <string name="account_sign_in_check_credentials">Проверьте ID и пароль. Если аккаунт подключён по QR с другого телефона, сначала настройте на нём вход по паролю.</string>
     <string name="account_sign_out_setup_hint">Если хотите вернуться по ID и паролю, настройте вход по паролю перед выходом.</string>
+    <string name="settings_interface_animations">Анимация интерфейса</string>
 </resources>

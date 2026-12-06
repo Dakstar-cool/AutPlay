@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -26,6 +27,7 @@ import app.autplay.localizedAppContext
 import app.autplay.ui.AppLanguage
 import app.autplay.ui.AutPlayTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -58,6 +60,9 @@ class AppearanceSettingsTest {
             }
         }
         fun label(language: AppLanguage, resource: Int) = localizedAppContext(context, language).getString(resource)
+        compose.onNodeWithContentDescription(label(AppLanguage.English, R.string.settings_interface_animations))
+            .performScrollTo().performClick()
+        compose.runOnIdle { assertFalse(latest.interfaceAnimationsEnabled) }
         compose.onNodeWithTag("settings-theme-toggle").performScrollTo().performClick()
         compose.runOnIdle { assertEquals("LIGHT", latest.appearanceMode) }
         compose.onNodeWithTag("settings-language-RU").performScrollTo().performClick()
@@ -75,6 +80,7 @@ class AppearanceSettingsTest {
             assertEquals("EN", latest.appLanguage)
             assertEquals("BLUE", latest.accentPalette)
             assertTrue(latest.downloadOnMeteredNetwork)
+            assertFalse(latest.interfaceAnimationsEnabled)
         }
     }
 }

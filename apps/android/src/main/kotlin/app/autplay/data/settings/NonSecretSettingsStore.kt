@@ -55,6 +55,7 @@ data class NonSecretSettings(
     val downloadOnMeteredNetwork: Boolean = false,
     val appLanguage: String = "EN",
     val appearanceMode: String = "DARK",
+    val interfaceAnimationsEnabled: Boolean = true,
     val accentPalette: String = "CORAL",
     /** Device-local presentation preference; never exported or synced. */
     val developerMode: Boolean = false,
@@ -187,6 +188,7 @@ class DataStoreNonSecretSettingsStore(
         preferences[APP_LANGUAGE] = settings.appLanguage
         preferences[DEVELOPER_MODE] = settings.developerMode
         preferences[APPEARANCE_MODE] = settings.appearanceMode
+        preferences[INTERFACE_ANIMATIONS] = settings.interfaceAnimationsEnabled
         preferences[ACCENT_PALETTE] = settings.accentPalette
         preferences[SMOOTH_TRACK_TRANSITIONS] = settings.smoothTrackTransitions
         preferences[REPLAY_GAIN_MODE] = settings.playbackAudio.replayGainMode
@@ -264,6 +266,7 @@ class DataStoreNonSecretSettingsStore(
         appLanguage = preferences[APP_LANGUAGE] ?: "EN",
         developerMode = preferences[DEVELOPER_MODE] ?: false,
         appearanceMode = preferences[APPEARANCE_MODE] ?: "DARK",
+        interfaceAnimationsEnabled = preferences[INTERFACE_ANIMATIONS] ?: true,
         accentPalette = preferences[ACCENT_PALETTE] ?: "CORAL",
         smoothTrackTransitions = preferences[SMOOTH_TRACK_TRANSITIONS] ?: false,
         playbackAudio = PlaybackAudioSettings(
@@ -402,6 +405,7 @@ class DataStoreNonSecretSettingsStore(
         val APP_LANGUAGE = stringPreferencesKey("app_language")
         val DEVELOPER_MODE = booleanPreferencesKey("developer_mode")
         val APPEARANCE_MODE = stringPreferencesKey("appearance_mode")
+        val INTERFACE_ANIMATIONS = booleanPreferencesKey("interface_animations_enabled")
         val ACCENT_PALETTE = stringPreferencesKey("accent_palette")
         val SMOOTH_TRACK_TRANSITIONS = booleanPreferencesKey("smooth_track_transitions")
         val REPLAY_GAIN_MODE = stringPreferencesKey("replay_gain_mode")

@@ -745,6 +745,18 @@ interface PlaylistDao {
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertPlaylist(row: PlaylistEntity)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertEntry(row: PlaylistEntryEntity)
     @Query("SELECT * FROM playlist_entry WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL ORDER BY active_position_key ASC LIMIT :limit") fun activeEntries(playlistId: String, limit: Int): Flow<List<PlaylistEntryEntity>>
+    @Query("""
+        SELECT * FROM playlist_entry
+        WHERE local_playlist_id = :playlistId AND local_playlist_entry_id != :entryId
+            AND active_position_key >= :position
+        ORDER BY active_position_key LIMIT 1
+    """)
+    suspend fun nextEntryAtPosition(playlistId: String, entryId: String, position: String): PlaylistEntryEntity?
+    @Query("""
+        SELECT COUNT(*) + 1 FROM playlist_entry
+        WHERE local_playlist_id = :playlistId AND local_playlist_entry_id != :entryId AND active_position_key < :position
+    """)
+    suspend fun positionInPlaylist(playlistId: String, entryId: String, position: String): Int
     @Query("UPDATE playlist_entry SET position_key = :positionKey, active_position_key = :positionKey WHERE local_playlist_entry_id = :entryId AND removed_at_ms IS NULL") suspend fun moveEntry(entryId: String, positionKey: String): Int
     @Query("SELECT count(*) FROM playlist_entry WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL") suspend fun activeEntryCount(playlistId: String): Int
     @Query("""
@@ -1323,6 +1335,13 @@ interface JournalDao {
     @Query("SELECT count(*) FROM offline_journal_event WHERE journal_lineage_id = :lineageId AND state = 'DEAD_LETTER'")
     fun observeDeadLetterCount(lineageId: String): Flow<Int>
 
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM offline_journal_event
+        WHERE server_profile_id = :profile AND aggregate_type = 'PLAYLIST_ENTRY'
+            AND aggregate_local_id = :entryId AND state IN ('PENDING', 'SENDING'))
+    """)
+    suspend fun hasPendingPlaylistEntryChange(profile: String, entryId: String): Boolean
+
     @Query("SELECT * FROM offline_journal_event WHERE event_id = :eventId")
     suspend fun event(eventId: String): OfflineJournalEventEntity?
 
@@ -1332,6 +1351,16 @@ interface JournalDao {
     @Query("SELECT count(*) FROM offline_journal_event WHERE journal_lineage_id = :lineageId")
     suspend fun eventCountForLineage(lineageId: String): Int
 }
+
+// Older Android versions recorded moved entries without the remote row version.
+private const val LEGACY_PLAYLIST_ORDER = """
+    server_profile_id = :profile AND aggregate_type = 'PLAYLIST_ENTRY' AND status = 'OPEN'
+    AND reason_code IN ('STALE_VERSION', 'POLICY_REVIEW')
+    AND (server_event_id IS NOT NULL OR local_event_id IN (
+        SELECT event_id FROM offline_journal_event WHERE server_profile_id = :profile
+        AND event_type = 'PLAYLIST_ENTRY_MOVED'
+    ))
+"""
 
 @Dao
 interface SyncDao {
@@ -1355,6 +1384,39 @@ interface SyncDao {
     @Upsert suspend fun upsertTombstone(row: TombstoneEntity)
     @Query("SELECT * FROM tombstone WHERE server_profile_id = :profileId AND aggregate_type = :aggregateType AND aggregate_server_id = :serverId LIMIT 1") suspend fun tombstoneByServerId(profileId: String, aggregateType: String, serverId: String): TombstoneEntity?
     @Upsert suspend fun upsertConflict(row: SyncConflictEntity)
+    @Query("SELECT * FROM sync_conflict WHERE server_profile_id = :profile AND sync_conflict_id = :id")
+    suspend fun conflict(profile: String, id: String): SyncConflictEntity?
+    @Query("""
+        SELECT c.* FROM sync_conflict c
+        JOIN playlist_entry e ON e.local_playlist_entry_id = c.aggregate_local_id AND e.server_profile_id = c.server_profile_id
+        JOIN playlist p ON p.local_playlist_id = e.local_playlist_id AND p.server_profile_id = e.server_profile_id
+        WHERE c.server_profile_id = :profile AND c.status = 'OPEN' AND c.reason_code = 'PLAYLIST_ORDER'
+            AND e.removed_at_ms IS NULL AND e.sync_state = 'DIRTY' AND p.deleted_at_ms IS NULL
+        ORDER BY c.created_at_ms DESC, c.sync_conflict_id LIMIT 40
+    """)
+    fun observePlaylistOrderConflicts(profile: String): Flow<List<SyncConflictEntity>>
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM sync_conflict WHERE server_profile_id = :profile
+        AND aggregate_type = 'PLAYLIST_ENTRY' AND aggregate_local_id = :entryId AND status = 'OPEN'
+        AND reason_code IN ('DELETE_VS_EDIT', 'EDIT_VS_DELETE', 'ID_COLLISION', 'REDIRECT_COLLISION'))
+    """)
+    suspend fun hasBlockingPlaylistConflict(profile: String, entryId: String): Boolean
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM sync_conflict WHERE
+    """ + LEGACY_PLAYLIST_ORDER + """
+        AND (:entryId IS NULL OR aggregate_local_id = :entryId)
+        AND aggregate_local_id IN (
+            SELECT e.local_playlist_entry_id FROM playlist_entry e
+            JOIN playlist p ON p.local_playlist_id = e.local_playlist_id
+            WHERE e.server_profile_id = :profile AND e.removed_at_ms IS NULL AND e.sync_state = 'DIRTY'
+            AND p.server_profile_id = :profile AND p.deleted_at_ms IS NULL
+        ))
+    """)
+    suspend fun hasLegacyPlaylistOrderConflict(profile: String, entryId: String? = null): Boolean
+    @Query("""
+        UPDATE sync_conflict SET status = 'SUPERSEDED', resolved_at_ms = :now WHERE
+    """ + LEGACY_PLAYLIST_ORDER + " AND aggregate_local_id = :entryId")
+    suspend fun supersedeLegacyPlaylistOrderConflicts(profile: String, entryId: String, now: Long): Int
     @Query("SELECT count(*) FROM sync_conflict WHERE server_profile_id = :profileId AND status = 'OPEN'") fun observeOpenConflictCount(profileId: String): Flow<Int>
     @Query("DELETE FROM tombstone WHERE server_profile_id = :profileId AND server_acked = 1 AND retain_until_ms <= :nowMs") suspend fun compactTombstones(profileId: String, nowMs: Long): Int
 }

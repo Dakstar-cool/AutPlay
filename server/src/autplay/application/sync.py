@@ -773,7 +773,24 @@ class SyncService:
                     )
                 session.flush()
         except _ProjectionConflict:
-            return _conflict(event)
+            conflict = _conflict(event)
+            if event["event_type"] == "PLAYLIST_ENTRY_MOVED":
+                conflicting_entry = session.scalar(
+                    select(PlaylistEntryRow)
+                    .join(PlaylistRow, PlaylistRow.playlist_id == PlaylistEntryRow.playlist_id)
+                    .where(
+                        PlaylistEntryRow.playlist_entry_id == event["aggregate_id"],
+                        PlaylistEntryRow.removed_at.is_(None),
+                        PlaylistRow.owner_user_id == principal.user_id,
+                        PlaylistRow.deleted_at.is_(None),
+                    )
+                )
+                if conflicting_entry is not None:
+                    conflict["conflict"]["server_snapshot"] = {
+                        "position_key": conflicting_entry.position_key,
+                        "server_row_version": conflicting_entry.row_version,
+                    }
+            return conflict
         except KeyError, TypeError, ValueError:
             return _rejected(event, "REQUEST_VALIDATION_FAILED", request_id)
         version = int(getattr(row, "row_version", 1))

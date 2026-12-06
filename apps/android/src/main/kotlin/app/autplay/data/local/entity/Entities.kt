@@ -854,7 +854,7 @@ data class TrackSearchContentEntity(@PrimaryKey(autoGenerate = true) @ColumnInfo
 data class TrackSearchFtsEntity(@PrimaryKey @ColumnInfo(name = "rowid") val rowId: Long, val title: String, val artist: String, val album: String, val aliases: String, val transliterations: String)
 
 @Entity(tableName = "applied_server_event", primaryKeys = ["server_profile_id", "server_event_id"], indices = [Index(value = ["server_profile_id", "server_sequence"], unique = true)])
-data class AppliedServerEventEntity(@ColumnInfo(name = "server_profile_id") val serverProfileId: String, @ColumnInfo(name = "server_event_id") val serverEventId: String, @ColumnInfo(name = "server_sequence") val serverSequence: Long, @ColumnInfo(name = "applied_at_ms") val appliedAtMs: Long)
+data class AppliedServerEventEntity(@ColumnInfo(name = "server_profile_id") val serverProfileId: String, @ColumnInfo(name = "server_event_id") val serverEventId: String, @ColumnInfo(name = "server_sequence") val serverSequence: Long?, @ColumnInfo(name = "applied_at_ms") val appliedAtMs: Long)
 
 @Entity(tableName = "deferred_server_event", primaryKeys = ["server_profile_id", "server_event_id"], indices = [Index(value = ["server_profile_id", "server_sequence"], unique = true)])
 data class DeferredServerEventEntity(@ColumnInfo(name = "server_profile_id") val serverProfileId: String, @ColumnInfo(name = "server_event_id") val serverEventId: String, @ColumnInfo(name = "server_sequence") val serverSequence: Long, @ColumnInfo(name = "event_type") val eventType: String, @ColumnInfo(name = "schema_version") val schemaVersion: Int, @ColumnInfo(name = "payload_json") val payloadJson: String, @ColumnInfo(name = "deferred_at_ms") val deferredAtMs: Long, @ColumnInfo(name = "reason_code") val reasonCode: String)

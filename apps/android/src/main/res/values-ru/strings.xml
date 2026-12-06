@@ -651,4 +651,13 @@
     <string name="device_disconnect_explanation">Отозвать доступ у выбранной установки приложения?</string>
     <string name="device_other_installations">Другие установки (%1$d)</string>
     <string name="device_session_count">%1$s (%2$d)</string>
+    <string name="sync_playlist_conflicts">Конфликты порядка в плейлистах</string>
+    <string name="sync_playlist_conflict_item">%1$s · %2$s</string>
+    <string name="sync_playlist_conflict_title">Выберите порядок треков</string>
+    <string name="sync_playlist_conflict_local">На этом устройстве</string>
+    <string name="sync_playlist_conflict_server">На сервере</string>
+    <string name="sync_playlist_conflict_save">Сохранить выбранную версию</string>
+    <string name="sync_playlist_conflict_before">Позиция %1$d · перед треком «%2$s»</string>
+    <string name="sync_playlist_conflict_end">Позиция %1$d · конец плейлиста</string>
+    <string name="sync_playlist_conflict_retry">Не удалось сохранить версию. Закройте окно и откройте конфликт снова после синхронизации.</string>
 </resources>

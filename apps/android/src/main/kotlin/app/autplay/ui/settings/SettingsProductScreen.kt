@@ -117,6 +117,11 @@ internal fun SettingsProductScreen(
                     )
                 }
             }
+            SettingsSwitchRow(
+                label = stringResource(R.string.settings_interface_animations),
+                checked = settings.interfaceAnimationsEnabled,
+                onCheckedChange = { enabled -> onUpdate { it.copy(interfaceAnimationsEnabled = enabled) } },
+            )
         }
         UiDestination.SettingsPlayback -> SettingsPageSurface {
             SettingsSwitchRow(

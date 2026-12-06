@@ -53,7 +53,7 @@ import app.autplay.ui.ArtistAvatar
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.formatDuration
 import app.autplay.ui.rememberPlaybackArtistPortrait
-import app.autplay.ui.rememberSystemAnimationsEnabled
+import app.autplay.ui.rememberInterfaceAnimationsEnabled
 import kotlin.math.roundToInt
 
 @Composable
@@ -134,7 +134,7 @@ internal fun ArtistCreditAvatar(artist: ArtistSummary, modifier: Modifier = Modi
 internal fun MarqueeTrackTitle(
     title: String,
     modifier: Modifier = Modifier,
-    animations: Boolean = rememberSystemAnimationsEnabled(),
+    animations: Boolean = rememberInterfaceAnimationsEnabled(),
     style: TextStyle = MaterialTheme.typography.titleLarge,
     color: Color = MaterialTheme.colorScheme.onSurface,
 ) {

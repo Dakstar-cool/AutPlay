@@ -1866,7 +1866,7 @@ def test_playlist_move_rebalances_and_publishes_exact_remote_order(
 
         def move_to_end(
             actor: Principal, binding: dict[str, Any], sequence: int, base: int | None
-        ) -> str:
+        ) -> dict[str, Any]:
             edit = _event(
                 actor,
                 uuid4(),
@@ -1878,15 +1878,18 @@ def test_playlist_move_rebalances_and_publishes_exact_remote_order(
             )
             edit["aggregate_local_id"] = str(entry_ids[2])
             _rehash(edit)
-            outcome = service.push(actor, {**binding, "events": [edit]}, uuid4())["acks"][0][
-                "outcome"
-            ]
-            assert isinstance(outcome, str)
-            return outcome
+            ack = service.push(actor, {**binding, "events": [edit]}, uuid4())["acks"][0]
+            assert isinstance(ack, dict)
+            return ack
 
-        assert move_to_end(receiver, receiver_body, 1, None) == "CONFLICT"
-        assert move_to_end(receiver, receiver_body, 2, 3) == "APPLIED"
-        assert move_to_end(owner, body, 7, None) == "CONFLICT"
+        stale = move_to_end(receiver, receiver_body, 1, None)
+        assert stale["outcome"] == "CONFLICT"
+        assert stale["conflict"]["server_snapshot"] == {
+            "position_key": latest_positions[str(entry_ids[2])],
+            "server_row_version": 3,
+        }
+        assert move_to_end(receiver, receiver_body, 2, 3)["outcome"] == "APPLIED"
+        assert move_to_end(owner, body, 7, None)["outcome"] == "CONFLICT"
     finally:
         engine.dispose()
 

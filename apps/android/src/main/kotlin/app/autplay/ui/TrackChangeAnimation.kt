@@ -13,7 +13,7 @@ internal data class TrackDisplayInfo(val id: String?, val title: String, val art
 internal fun TrackChangeAnimation(
     track: TrackDisplayInfo,
     modifier: Modifier = Modifier,
-    animationsEnabled: Boolean = rememberSystemAnimationsEnabled(),
+    animationsEnabled: Boolean = rememberInterfaceAnimationsEnabled(),
     content: @Composable (TrackDisplayInfo) -> Unit,
 ) {
     Crossfade(

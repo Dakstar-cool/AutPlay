@@ -120,6 +120,52 @@ class ListeningHistoryRetentionTest {
         Unit
     }
 
+    @Test fun migratedBoundProfileCanEvictMoreThanOneListenWithoutCrashing() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val name = "bound-history-retention-${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(instrumentation, context.getDatabasePath(name),
+            BundledSQLiteDriver(), AutPlayDatabase::class)
+        val profile = "90000000-0000-4000-8000-000000000001"
+        val firstEvent = "10000000-0000-4000-8000-000000000001"
+        val secondEvent = "10000000-0000-4000-8000-000000000002"
+        fun addListens(connection: SQLiteConnection, start: Int, end: Int) {
+            connection.execSQL("""
+                WITH RECURSIVE n(i) AS (VALUES($start) UNION ALL SELECT i+1 FROM n WHERE i<$end)
+                INSERT OR ABORT INTO listening_event (listening_event_id, local_user_track_ref_id, started_at_ms,
+                    played_ms, event_origin, context, explicit_feedback, excluded_from_taste, sync_state,
+                    created_at_ms, server_profile_id)
+                SELECT printf('10000000-0000-4000-8000-%012d', i), '$firstTrack', i,
+                    1000, 'ORGANIC', 'GENERAL', 'NONE', 0, 'DIRTY', i, '$profile' FROM n
+            """.trimIndent())
+        }
+        try {
+            helper.createDatabase(22).use { connection ->
+                seedTrack(connection, firstTrack, "Song", "Artist", "Rock")
+                addListens(connection, 1, 100)
+                connection.execSQL("""
+                    INSERT INTO applied_server_event VALUES ('$profile', 'existing-local-marker', 0, 1),
+                        ('$profile', '$firstEvent', 19, 1)
+                """.trimIndent())
+                connection.execSQL("""
+                    CREATE TRIGGER listening_history_after_insert AFTER INSERT ON listening_event
+                    BEGIN SELECT RAISE(ABORT, 'stale retention trigger'); END
+                """.trimIndent())
+            }
+            helper.runMigrationsAndValidate(23, listOf(AutPlayDatabase.MIGRATION_22_23)).use { connection ->
+                addListens(connection, 101, 103)
+                assertEquals(100L, connection.number("SELECT count(*) FROM listening_event"))
+                assertEquals(3L, connection.number("SELECT play_session_count FROM listening_track_totals"))
+                assertEquals(3L, connection.number("SELECT count(*) FROM applied_server_event WHERE server_sequence IS NULL"))
+                assertEquals(1L, connection.number("SELECT count(*) FROM applied_server_event WHERE server_event_id = '$secondEvent'"))
+                assertEquals(19L, connection.number("SELECT server_sequence FROM applied_server_event WHERE server_event_id = '$firstEvent'"))
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
     private fun seedTrack(connection: SQLiteConnection, track: String, title: String, artist: String, genre: String) {
         connection.execSQL("""
             INSERT INTO user_track_ref (local_user_track_ref_id,resolution_status,raw_title,raw_artist,sync_state,

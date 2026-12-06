@@ -96,7 +96,7 @@ import app.autplay.ui.AutPlayArtworkPlaceholder
 import app.autplay.ui.trackPreferenceTint
 import app.autplay.ui.rememberArtworkPainter
 import app.autplay.ui.rememberTrackOrArtistArtworkBitmap
-import app.autplay.ui.rememberSystemAnimationsEnabled
+import app.autplay.ui.rememberInterfaceAnimationsEnabled
 import app.autplay.ui.HomeSwipeTargets
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
@@ -140,7 +140,7 @@ public fun PlaybackMiniPlayer(
         onDispose { onObservingChanged(false) }
     }
     val dismissMotion = rememberPlayerCollapseMotion()
-    val animations = rememberSystemAnimationsEnabled()
+    val animations = rememberInterfaceAnimationsEnabled()
     val dismiss = onDismiss.takeIf { state.dismissEnabled }
     val miniColors = AutPlayTokens.colors.miniPlayerScheme
     Surface(
@@ -291,7 +291,7 @@ public fun NowPlayingScreen(
     val artworkPainter = rememberArtworkPainter(artwork)
     val backdrop = rememberPlayerArtworkBackdrop(artwork)
     val collapseMotion = rememberPlayerCollapseMotion()
-    val animations = rememberSystemAnimationsEnabled()
+    val animations = rememberInterfaceAnimationsEnabled()
     val contentScroll = rememberScrollState()
     var collapseInputCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var collapseHeaderBounds by remember { mutableStateOf(Rect.Zero) }

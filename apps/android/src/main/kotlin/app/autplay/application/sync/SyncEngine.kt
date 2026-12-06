@@ -61,7 +61,7 @@ data class SyncStatus(
 }
 
 /** Transport values deliberately retain unknown event strings for safe deferred persistence. */
-data class SyncAck(val eventId: String, val outcome: String, val errorCode: String? = null, val retryAfterMs: Long? = null, val retryable: Boolean = false, val originalOutcome: String? = null, val aggregateType: String? = null, val aggregateLocalId: String? = null, val aggregateServerId: String? = null, val serverRowVersion: Long? = null, val redirectAliasServerId: String? = null, val redirectCanonicalServerId: String? = null)
+data class SyncAck(val eventId: String, val outcome: String, val errorCode: String? = null, val retryAfterMs: Long? = null, val retryable: Boolean = false, val originalOutcome: String? = null, val aggregateType: String? = null, val aggregateLocalId: String? = null, val aggregateServerId: String? = null, val serverRowVersion: Long? = null, val redirectAliasServerId: String? = null, val redirectCanonicalServerId: String? = null, val conflictServerSnapshot: String? = null)
 data class RemoteEvent(val eventId: String, val sequence: Long, val eventType: String, val schemaVersion: Int, val payloadJson: String, val aggregateType: String = "UNKNOWN", val aggregateServerId: String? = null, val serverRowVersion: Long? = null, val operation: String = "UPSERT", val tombstoneId: String? = null, val retainUntilMs: Long? = null, val redirectServerId: String? = null, val publishedAtMs: Long? = null)
 data class PullPage(val nextCursor: String, val hasMore: Boolean, val events: List<RemoteEvent>, val personalLibraryVersion: Int = 0)
 data class BootstrapPage(val snapshotId: String, val nextPageToken: String?, val snapshotCursor: String?, val hasMore: Boolean, val events: List<RemoteEvent>, val personalLibraryVersion: Int = 0)
@@ -222,7 +222,15 @@ class SyncCoordinator(
                     "CONFLICT" -> {
                         // A conflict is recoverable user intent, not a dead letter and never retried blindly.
                         journal.finishAttempt(cursor.journalLineageId, event.eventId, lease, "CONFLICT", null, ack.errorCode ?: "POLICY_REVIEW")
-                        database.syncDao().upsertConflict(SyncConflictEntity(conflictId(binding.serverProfileId.value, event.eventId), binding.serverProfileId.value, event.aggregateType, event.aggregateLocalId, event.eventId, null, ack.errorCode ?: "POLICY_REVIEW", null, null, "OPEN", null, nowMs(), null))
+                        val profile = binding.serverProfileId.value
+                        val recordedOrder = event.eventType == "PLAYLIST_ENTRY_MOVED" && ack.aggregateServerId != null &&
+                            storePlaylistOrderConflict(profile, event.aggregateLocalId, ack.aggregateServerId,
+                                RemotePlaylistPosition.decode(ack.conflictServerSnapshot), event.eventId, null)
+                        if (!recordedOrder) {
+                            database.syncDao().upsertConflict(SyncConflictEntity(conflictId(profile, event.eventId),
+                                profile, event.aggregateType, event.aggregateLocalId, event.eventId, null,
+                                ack.errorCode ?: "POLICY_REVIEW", null, null, "OPEN", null, nowMs(), null))
+                        }
                     }
                     "REJECTED" -> if (!ack.retryable) {
                         journal.finishAttempt(cursor.journalLineageId, event.eventId, lease, "DEAD_LETTER", null, ack.errorCode)
@@ -413,12 +421,53 @@ class SyncCoordinator(
         }
         val local = localIdFor(binding.serverProfileId.value, event.aggregateType, serverId) ?: adoptServerAggregate(binding, event) ?: return false
         val dirty = isDirty(event.aggregateType, local)
+        if (event.aggregateType == "PLAYLIST_ENTRY" && event.operation == "UPSERT") {
+            val current = database.playlistDao().entry(local)?.serverRowVersion
+            val incoming = event.serverRowVersion
+            if (current != null && incoming != null) {
+                if (incoming < current) return true
+                if (dirty && incoming == current &&
+                    (event.sequence != 0L || !database.syncDao().hasLegacyPlaylistOrderConflict(profile, local))
+                ) return true
+            }
+            if (dirty && storePlaylistOrderConflict(profile, local, serverId,
+                    RemotePlaylistPosition.decode(event.payloadJson, incoming), null, event.eventId)
+            ) return true
+        }
         if (dirty) {
             database.syncDao().upsertConflict(SyncConflictEntity(conflictId(profile, event.eventId), profile, event.aggregateType, local, null, event.eventId, if (event.operation == "DELETE") "DELETE_VS_EDIT" else "STALE_VERSION", null, event.payloadJson, "OPEN", null, nowMs(), null))
             return true
         }
         if (event.operation == "UPSERT" && !applyPayloadProjection(event.aggregateType, local, event.payloadJson)) return false
         updateCleanVersion(event.aggregateType, local, event.serverRowVersion)
+        return true
+    }
+
+    private suspend fun storePlaylistOrderConflict(
+        profile: String,
+        entryId: String,
+        serverId: String,
+        position: RemotePlaylistPosition?,
+        localEventId: String?,
+        serverEventId: String?,
+    ): Boolean {
+        position ?: return false
+        val row = database.playlistDao().entry(entryId) ?: return false
+        if (row.serverProfileId != profile || row.serverPlaylistEntryId != serverId ||
+            row.removedAtMs != null || row.syncState != "DIRTY"
+        ) return false
+        val id = conflictId(profile, "playlist-order:$entryId")
+        val dao = database.syncDao()
+        val previous = dao.conflict(profile, id)
+        val oldPosition = RemotePlaylistPosition.decode(previous?.serverSnapshotJson)
+        if (oldPosition != null && (oldPosition.version > position.version ||
+                (oldPosition.version == position.version && previous?.status == "OPEN"))
+        ) return true
+        if (row.serverRowVersion?.let { position.version < it } == true) return true
+        val now = nowMs()
+        dao.upsertConflict(SyncConflictEntity(id, profile, "PLAYLIST_ENTRY", entryId, localEventId, serverEventId,
+            "PLAYLIST_ORDER", null, position.encode(), "OPEN", null, now, null))
+        dao.supersedeLegacyPlaylistOrderConflicts(profile, entryId, now)
         return true
     }
 
@@ -597,7 +646,15 @@ class SyncCoordinator(
             "USER_TRACK_REF" -> database.libraryDao().trackRef(local)?.let { database.libraryDao().upsertTrackRef(it.copy(serverUserTrackRefId = server ?: it.serverUserTrackRefId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
             "LIBRARY_ENTRY" -> database.libraryDao().entry(local)?.let { database.libraryDao().upsertEntry(it.copy(serverLibraryEntryId = server ?: it.serverLibraryEntryId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
             "PLAYLIST" -> database.playlistDao().playlist(local)?.let { database.playlistDao().upsertPlaylist(it.copy(serverPlaylistId = server ?: it.serverPlaylistId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
-            "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { database.playlistDao().upsertEntry(it.copy(serverPlaylistEntryId = server ?: it.serverPlaylistEntryId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
+            "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { row ->
+                val version = listOfNotNull(row.serverRowVersion, ack.serverRowVersion).maxOrNull()
+                database.playlistDao().upsertEntry(row.copy(
+                    serverPlaylistEntryId = server ?: row.serverPlaylistEntryId,
+                    serverRowVersion = version,
+                    syncState = if (row.lastLocalSequence == event.deviceSequence) "CLEAN" else row.syncState,
+                    serverProfileId = binding.serverProfileId.value,
+                ))
+            }
         }
         if (ack.redirectAliasServerId != null && ack.redirectCanonicalServerId != null) {
             database.syncDao().upsertRedirect(AggregateRedirectEntity(binding.serverProfileId.value, type, local, ack.redirectAliasServerId, local, ack.redirectCanonicalServerId, 0, nowMs()))

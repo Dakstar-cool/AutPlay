@@ -1,5 +1,6 @@
 package app.autplay.application.library
 
+import androidx.room3.withReadTransaction
 import androidx.room3.withWriteTransaction
 import app.autplay.application.importing.ContentUriInspection
 import app.autplay.application.importing.ContentUriStatus
@@ -7,6 +8,9 @@ import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.P04ClientEventHashInput
 import app.autplay.application.sync.P04ClientEventHasher
 import app.autplay.application.sync.P07PayloadCodec
+import app.autplay.application.sync.PlaylistOrderChoice
+import app.autplay.application.sync.PlaylistOrderConflict
+import app.autplay.application.sync.RemotePlaylistPosition
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.JournalLineageEntity
 import app.autplay.data.local.entity.LibraryEntryEntity
@@ -21,6 +25,7 @@ import app.autplay.data.local.entity.PlaylistEntryEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.application.search.refreshTrackSearch
+import app.autplay.data.local.entity.SyncConflictEntity
 import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
@@ -33,6 +38,7 @@ import app.autplay.domain.library.PlaylistPositionKeys
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -76,7 +82,7 @@ class LibraryVerticalSliceRepository(
             markMaterializedDomain(source.eventType, source.aggregateType, source.aggregateLocalId, source.payloadJson, sequence, binding.serverProfileId.value)
             if (source.eventType == "LISTENING_EVENT_RECORDED") {
                 database.syncDao().markApplied(app.autplay.data.local.entity.AppliedServerEventEntity(
-                    binding.serverProfileId.value, eventId.value, 0, now,
+                    binding.serverProfileId.value, eventId.value, null, now,
                 ))
             }
             check(database.journalDao().linkOutboxMaterialized(source.localChangeId, eventId.value, now) == 1) { "OUTBOX_LINK_RACE" }
@@ -358,6 +364,90 @@ class LibraryVerticalSliceRepository(
                     syncState = sync(bound), lastLocalSequence = sequence))
             }
         }.also { scheduleSync(binding, it) }
+
+    internal fun observePlaylistOrderConflicts(profile: String): Flow<List<PlaylistOrderConflict>> =
+        database.syncDao().observePlaylistOrderConflicts(profile).map { conflicts ->
+            database.withReadTransaction { conflicts.mapNotNull { playlistOrderPreview(it) } }
+        }
+
+    private suspend fun playlistOrderPreview(conflict: SyncConflictEntity): PlaylistOrderConflict? {
+        val remote = RemotePlaylistPosition.decode(conflict.serverSnapshotJson) ?: return null
+        val dao = database.playlistDao()
+        val entry = dao.entry(conflict.aggregateLocalId) ?: return null
+        val playlist = dao.playlist(entry.localPlaylistId) ?: return null
+        val local = entry.activePositionKey ?: return null
+        if (entry.serverProfileId != conflict.serverProfileId || entry.serverPlaylistEntryId == null ||
+            playlist.serverProfileId != conflict.serverProfileId || playlist.deletedAtMs != null ||
+            entry.syncState != "DIRTY" || entry.serverRowVersion?.let { it > remote.version } == true ||
+            database.syncDao().hasBlockingPlaylistConflict(conflict.serverProfileId, entry.localPlaylistEntryId)
+        ) return null
+        val localNext = dao.nextEntryAtPosition(entry.localPlaylistId, entry.localPlaylistEntryId, local)
+        val serverNext = dao.nextEntryAtPosition(entry.localPlaylistId, entry.localPlaylistEntryId, remote.key)
+        suspend fun title(trackRefId: String?): String? = trackRefId?.let {
+            database.libraryDao().trackRef(it)?.rawTitle?.takeIf(String::isNotBlank)
+        }
+        return PlaylistOrderConflict(
+            conflict.syncConflictId, playlist.name, title(entry.localUserTrackRefId), local, remote,
+            dao.positionInPlaylist(entry.localPlaylistId, entry.localPlaylistEntryId, local),
+            dao.positionInPlaylist(entry.localPlaylistId, entry.localPlaylistEntryId, remote.key),
+            localNext?.localPlaylistEntryId, title(localNext?.localUserTrackRefId),
+            serverNext?.localPlaylistEntryId, title(serverNext?.localUserTrackRefId),
+        )
+    }
+
+    internal suspend fun resolvePlaylistOrder(
+        binding: ClientEventBinding,
+        expected: PlaylistOrderConflict,
+        choice: PlaylistOrderChoice,
+        now: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val profile = binding.serverProfileId.value
+        var queued: SliceMutationResult? = null
+        val resolved = database.withWriteTransaction {
+            val conflicts = database.syncDao()
+            val conflict = conflicts.conflict(profile, expected.id) ?: return@withWriteTransaction false
+            if (conflict.reasonCode != "PLAYLIST_ORDER" || conflict.status != "OPEN" ||
+                playlistOrderPreview(conflict) != expected
+            ) return@withWriteTransaction false
+            val dao = database.playlistDao()
+            val entryId = conflict.aggregateLocalId
+            val row = dao.entry(entryId) ?: return@withWriteTransaction false
+            if (database.journalDao().hasPendingPlaylistEntryChange(profile, entryId)) {
+                return@withWriteTransaction false
+            }
+            val remote = expected.remotePosition
+            when (choice) {
+                PlaylistOrderChoice.Server -> {
+                    val next = dao.nextEntryAtPosition(row.localPlaylistId, entryId, remote.key)
+                    if (next?.activePositionKey == remote.key) return@withWriteTransaction false
+                    dao.upsertEntry(row.copy(positionKey = remote.key, activePositionKey = remote.key,
+                        serverRowVersion = remote.version, syncState = "CLEAN"))
+                }
+                PlaylistOrderChoice.Local -> {
+                    val next = expected.localNextId?.let { dao.entry(it) }
+                    val before = next?.serverPlaylistEntryId
+                    if (expected.localNextId != null && (before == null || next.serverProfileId != profile)) {
+                        return@withWriteTransaction false
+                    }
+                    val payload = JsonObject(mapOf("before_playlist_entry_id" to JsonPrimitive(before))).toString()
+                    // Journal a new move with the version the user reviewed. The original intent stays immutable.
+                    dao.upsertEntry(row.copy(serverRowVersion = remote.version))
+                    queued = writeMutation(binding, idFactory(), "PLAYLIST_ENTRY_MOVED", "PLAYLIST_ENTRY",
+                        LocalId(entryId), now, { payload }) { sequence, _ ->
+                        dao.upsertEntry(row.copy(serverRowVersion = remote.version, lastLocalSequence = sequence))
+                    }
+                }
+            }
+            val resolution = if (choice == PlaylistOrderChoice.Local) "LOCAL_WON_EXPLICIT" else "SERVER_WON_EXPLICIT"
+            conflicts.supersedeLegacyPlaylistOrderConflicts(profile, entryId, now)
+            conflicts.upsertConflict(conflict.copy(status = "RESOLVED",
+                resolutionJson = JsonObject(mapOf("resolution_state" to JsonPrimitive(resolution))).toString(),
+                resolvedAtMs = now))
+            true
+        }
+        queued?.let { scheduleSync(binding, it) }
+        return resolved
+    }
 
     private suspend fun beforeEntry(playlistId: String, profile: String, id: LocalId): PlaylistEntryEntity {
         val entry = database.playlistDao().entry(id.value) ?: missing()

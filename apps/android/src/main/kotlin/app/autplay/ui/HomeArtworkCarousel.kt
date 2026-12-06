@@ -44,7 +44,7 @@ internal fun HomeArtworkCarousel(
     onOpen: () -> Unit,
     onPrevious: () -> Unit,
     onNext: () -> Unit,
-    animations: Boolean = rememberSystemAnimationsEnabled(),
+    animations: Boolean = rememberInterfaceAnimationsEnabled(),
     trackId: String? = null,
     compactCover: Boolean = false,
     artworkPainter: androidx.compose.ui.graphics.painter.Painter? = null,

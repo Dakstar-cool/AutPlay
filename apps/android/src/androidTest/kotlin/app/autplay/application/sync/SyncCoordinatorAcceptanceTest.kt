@@ -18,6 +18,7 @@ import app.autplay.data.security.SessionRequiredException
 import app.autplay.application.library.AddLocalTrackCommand
 import app.autplay.application.library.AddLocalTrackResult
 import app.autplay.application.library.LocalLibraryCommandRepository
+import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.artist.ArtistId
 import app.autplay.application.artist.ArtistKey
 import app.autplay.application.artist.ArtistCreditId
@@ -950,6 +951,63 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals("null", repaired.rawArtist)
         assertEquals(1L, repaired.serverRowVersion)
         assertEquals(null, db.searchDao().contentForTrack(repaired.localUserTrackRefId)?.album)
+    }
+
+    @Test fun playlistConflictKeepsTheChosenVersionWithoutReplayingStaleIntent() = runBlocking {
+        seed(profile, "before")
+        val playlistId = UUID.randomUUID().toString()
+        val trackId = UUID.randomUUID().toString()
+        val entryId = UUID.randomUUID().toString()
+        val otherEntryId = UUID.randomUUID().toString()
+        fun event(sequence: Long, type: String, kind: String, id: String, payload: String, version: Long = 1) =
+            RemoteEvent(UUID.randomUUID().toString(), sequence, type, 1, payload, kind, id, version)
+        fun position(key: String) =
+            """{"server_playlist_id":"$playlistId","server_user_track_ref_id":"$trackId","position_key":"$key"}"""
+        val original = listOf(
+            event(1, "USER_TRACK_REF_CREATED", "USER_TRACK_REF", trackId, """{"title":"Track"}"""),
+            event(2, "PLAYLIST_CREATED", "PLAYLIST", playlistId, """{"name":"Playlist"}"""),
+            event(3, "PLAYLIST_ENTRY_UPSERTED", "PLAYLIST_ENTRY", entryId, position("00000000:$entryId")),
+            event(4, "PLAYLIST_ENTRY_UPSERTED", "PLAYLIST_ENTRY", otherEntryId, position("00000001:$otherEntryId")),
+        )
+        assertTrue(SyncCoordinator(db, FakeTransport(pull = PullPage("original", false, original))).run(binding))
+        val repository = LibraryVerticalSliceRepository(db)
+        val local = requireNotNull(db.playlistDao().entryByServerId(profile.value, entryId))
+        val localId = LocalId(local.localPlaylistEntryId)
+        val neighbour = requireNotNull(db.playlistDao().entryByServerId(profile.value, otherEntryId))
+
+        suspend fun conflict(sequence: Long, version: Long, key: String, localAnchor: LocalId?): PlaylistOrderConflict {
+            val move = LocalId.random()
+            repository.reorderPlaylistEntry(binding, localId, localAnchor, move, 10)
+            val ack = SyncAck(move.value, "CONFLICT", "STALE_VERSION", aggregateType = "PLAYLIST_ENTRY",
+                aggregateLocalId = localId.value, aggregateServerId = entryId)
+            val remote = event(sequence, "PLAYLIST_ENTRY_MOVED", "PLAYLIST_ENTRY", entryId, position(key), version)
+            assertTrue(SyncCoordinator(db, FakeTransport(pull = PullPage("remote-$sequence", false, listOf(remote)),
+                acks = listOf(ack))).run(binding))
+            assertEquals("CONFLICT", db.journalDao().event(move.value)?.state)
+            return repository.observePlaylistOrderConflicts(profile.value).first().single()
+        }
+
+        val remoteKey = "00000000:$entryId"
+        val first = conflict(5, 2, remoteKey, null)
+        assertEquals(neighbour.localPlaylistEntryId, first.serverNextId)
+        assertEquals(null, first.localNextId)
+        assertFalse(repository.resolvePlaylistOrder(binding.copy(serverProfileId = otherProfile), first, PlaylistOrderChoice.Server))
+        assertTrue(repository.resolvePlaylistOrder(binding, first, PlaylistOrderChoice.Server))
+        assertEquals(remoteKey, db.playlistDao().entry(localId.value)?.activePositionKey)
+        assertEquals("CLEAN", db.playlistDao().entry(localId.value)?.syncState)
+        assertFalse(repository.resolvePlaylistOrder(binding, first, PlaylistOrderChoice.Local))
+
+        val second = conflict(6, 3, "00000002:$entryId", LocalId(neighbour.localPlaylistEntryId))
+        assertEquals(neighbour.localPlaylistEntryId, second.localNextId)
+        assertEquals(null, second.serverNextId)
+        assertTrue(repository.resolvePlaylistOrder(binding, second, PlaylistOrderChoice.Local))
+        val cursor = requireNotNull(db.syncDao().cursor(profile.value))
+        val newMove = db.journalDao().nextPending(cursor.journalLineageId, Long.MAX_VALUE, 10).single()
+        assertEquals(3L, newMove.baseServerRowVersion)
+        assertEquals("PLAYLIST_ENTRY_MOVED", newMove.eventType)
+        assertTrue(newMove.payloadJson.contains(otherEntryId))
+        assertEquals(second.localPosition, db.playlistDao().entry(localId.value)?.activePositionKey)
+        assertTrue(repository.observePlaylistOrderConflicts(profile.value).first().isEmpty())
     }
 
     @Test fun playlistDescriptionCanBeClearedWithoutClearingMissingFields() = runBlocking {

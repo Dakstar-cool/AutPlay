@@ -1,5 +1,7 @@
 package app.autplay
 
+import app.autplay.application.sync.PlaylistOrderChoice
+import app.autplay.application.sync.PlaylistOrderConflict
 import app.autplay.ui.profilepairing.AccountRecoveryActions
 import app.autplay.ui.profilepairing.AccountDeletionActions
 
@@ -579,6 +581,7 @@ internal fun buildLegacySecondaryRouteActions(
     sliceRepository: LibraryVerticalSliceRepository,
     chooseTrackDownload: (String) -> Unit,
     syncScheduler: DeferredWorkScheduler,
+    resolvePlaylistOrder: suspend (PlaylistOrderConflict, PlaylistOrderChoice) -> Boolean,
     resolveServerRecordingId: suspend (String) -> String?,
     playbackActions: PlaybackInteractionRouter,
     reportError: (String) -> Unit,
@@ -627,12 +630,19 @@ internal fun buildLegacySecondaryRouteActions(
         val entry = libraryEntries().firstOrNull { it.localUserTrackRefId == selectedTrackRefId() }
         entry?.let { chooseTrackDownload(it.localUserTrackRefId) }
     },
+    resolvePlaylistOrder = resolvePlaylistOrder,
     retrySync = {
         binding()?.let { activeBinding ->
             scope.launch {
                 try {
                     // A manual retry must replace a worker waiting in exponential backoff.
-                    SyncBindingInitializer(AutPlayRuntime.database(context)).retryInterruptedEvents(activeBinding)
+                    val database = AutPlayRuntime.database(context)
+                    val initializer = SyncBindingInitializer(database)
+                    initializer.retryInterruptedEvents(activeBinding)
+                    if (database.syncDao().hasLegacyPlaylistOrderConflict(activeBinding.serverProfileId.value)) {
+                        val cursor = database.syncDao().cursor(activeBinding.serverProfileId.value)
+                        if (cursor?.bootstrapState == "READY") initializer.requestFullSnapshot(activeBinding)
+                    }
                     syncScheduler.reconcile(syncWorkRequest(activeBinding))
                     AutPlayRuntime.reconcileListeningSync(context, activeBinding)
                 } catch (error: CancellationException) {
