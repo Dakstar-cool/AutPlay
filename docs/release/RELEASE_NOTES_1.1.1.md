@@ -1,4 +1,4 @@
-# AutPlay 1.0.27
+# AutPlay 1.1.1
 
 На Android откройте **«Моя музыка»** и нажмите **«Моя волна по коллекции»**, чтобы услышать подборку из собственной библиотеки. В том же разделе видны избранные треки, их общее число и исполнители, которых вы слушали дольше всего.
 
@@ -24,6 +24,6 @@
 
 ## Установка и обновление
 
-- **Android 8.0 и новее.** Установите APK поверх предыдущего подписанного выпуска. [Скачать AutPlay для Android](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.27/autplay-1.0.27-production.apk)
-- **Mac с Apple Silicon и macOS 13 или новее.** Откройте DMG и перенесите AutPlay в «Программы». [Скачать Mac Community](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.27/autplay-1.0.27-macos-arm64.dmg)
-- **Sona для Linux x86-64.** Перед обновлением сохраните резервную копию. Сервер распространяется отдельным образом Docker. [Порядок обновления](https://github.com/Dakstar-cool/AutPlay/blob/v1.0.27/docs/operations/DEPLOYMENT.md) · [Серверный пакет Sona](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.27/autplay-server-v1.0.27.docker.tar.gz)
+- **Android 8.0 и новее.** Установите APK поверх предыдущего подписанного выпуска. [Скачать AutPlay для Android](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.1/autplay-1.1.1-production.apk)
+- **Mac с Apple Silicon и macOS 13 или новее.** Откройте DMG и перенесите AutPlay в «Программы». [Скачать Mac Community](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.1/autplay-1.1.1-macos-arm64.dmg)
+- **Sona для Linux x86-64.** Перед обновлением сохраните резервную копию. Сервер распространяется отдельным образом Docker. [Порядок обновления](https://github.com/Dakstar-cool/AutPlay/blob/v1.1.1/docs/operations/DEPLOYMENT.md) · [Серверный пакет Sona](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.1/autplay-server-v1.1.1.docker.tar.gz)

@@ -64,7 +64,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 50
-        versionName = "1.0.27"
+        versionName = "1.1.1"
         releaseVersionCodeOverride?.let { versionCode = it }
         releaseVersionNameOverride?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

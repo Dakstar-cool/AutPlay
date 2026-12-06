@@ -5,7 +5,7 @@
 
 Слушайте свою музыку офлайн и собирайте плейлисты в AutPlay. На Android откройте **«Моя музыка»**, чтобы включить волну по своей коллекции или найти трек в избранном. Личный сервер **Sona** добавляет импорт плейлистов по ссылке, потоковое воспроизведение из Vault и комнаты для совместного прослушивания.
 
-**[Скачать для Android][apk]** · **[Скачать для Mac][dmg]** · [Пакет Sona для Linux][sona] · [Что нового в 1.0.27][notes]
+**[Скачать для Android][apk]** · **[Скачать для Mac][dmg]** · [Пакет Sona для Linux][sona] · [Что нового в 1.1.1][notes]
 
 Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · Sona для Linux x86-64.
 
@@ -88,10 +88,10 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 
 [Настройка окружения](docs/operations/FULL_PROJECT_SETUP.md) · [Архитектура](docs/design/AutPlay%20System%20Architecture%20v1.md) · [Развёртывание Sona](docs/operations/DEPLOYMENT.md) · [Резервные копии](docs/operations/BACKUP_RESTORE.md) · [CI и выпуск](docs/operations/CI_RELEASE.md) · [Сообщить об ошибке](https://github.com/Dakstar-cool/AutPlay/issues)
 
-[apk]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.27/autplay-1.0.27-production.apk
-[dmg]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.27/autplay-1.0.27-macos-arm64.dmg
-[sona]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.27/autplay-server-v1.0.27.docker.tar.gz
-[notes]: docs/release/RELEASE_NOTES_1.0.27.md
+[apk]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.1/autplay-1.1.1-production.apk
+[dmg]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.1/autplay-1.1.1-macos-arm64.dmg
+[sona]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.1/autplay-server-v1.1.1.docker.tar.gz
+[notes]: docs/release/RELEASE_NOTES_1.1.1.md
 [import]: docs/operations/EXTERNAL_MUSIC_IMPORT.md
 [accounts]: docs/operations/GET_STARTED_1.0.17.md#account
 [rooms]: docs/development/WAVE_ROOMS.md
