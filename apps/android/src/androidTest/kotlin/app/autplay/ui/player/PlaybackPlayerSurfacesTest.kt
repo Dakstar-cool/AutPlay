@@ -572,7 +572,7 @@ class PlaybackPlayerSurfacesTest {
     }
 
     @Test
-    fun playerHeaderAddsAndSharesCurrentTrackWithSeparateActions() {
+    fun playerMetadataSharesAndAddsCurrentTrackWithSeparateActions() {
         var addRequests = 0
         var shareRequests = 0
         composeRule.setContent {
@@ -604,7 +604,9 @@ class PlaybackPlayerSurfacesTest {
         val addBounds = add.getUnclippedBoundsInRoot()
         val shareBounds = share.getUnclippedBoundsInRoot()
         assertEquals(addBounds.top, shareBounds.top)
-        assertTrue(shareBounds.left >= addBounds.right)
+        assertTrue(addBounds.left >= shareBounds.right)
+        val metadata = composeRule.onNodeWithTag("player-track-title").getUnclippedBoundsInRoot()
+        assertTrue(metadata.right <= shareBounds.left && metadata.top < shareBounds.bottom)
         add.performClick()
         share.performClick()
         composeRule.runOnIdle {
@@ -782,9 +784,9 @@ class PlaybackPlayerSurfacesTest {
         }
         assertTrue(!hasSelectedFill(dislike))
         assertTrue(!hasSelectedFill(like))
-        dislike.performClick().assertIsSelected()
+        dislike.performSemanticsAction(SemanticsActions.OnClick).assertIsSelected()
         assertTrue(hasSelectedFill(dislike))
-        like.performClick().assertIsSelected()
+        like.performSemanticsAction(SemanticsActions.OnClick).assertIsSelected()
         assertTrue(hasSelectedFill(like))
         assertTrue(!hasSelectedFill(dislike))
         dislike.assertIsNotSelected()

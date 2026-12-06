@@ -66,7 +66,7 @@ public object AutPlayTokens {
 }
 
 private val LocalAutPlaySemanticColors = staticCompositionLocalOf {
-    val scheme = autPlayColorScheme(true, AutPlayAccent.Coral)
+    val scheme = autPlayAndroidColorScheme(true, AutPlayAccent.Coral)
     semanticColors(scheme, true, AutPlayAccent.Coral)
 }
 private val LocalAutPlayDimensions = staticCompositionLocalOf { AutPlayDimensions() }
@@ -84,7 +84,7 @@ public fun AutPlayTheme(
         AutPlayThemeMode.Light -> false
         AutPlayThemeMode.Dark -> true
     }
-    val scheme = remember(dark, appearance.accent) { autPlayColorScheme(dark, appearance.accent) }
+    val scheme = remember(dark, appearance.accent) { autPlayAndroidColorScheme(dark, appearance.accent) }
     val semantic = remember(scheme) { semanticColors(scheme, dark, appearance.accent) }
     AutPlaySystemBarIconAppearance(
         useDarkStatusBarIcons = !dark,
@@ -128,6 +128,43 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+internal fun autPlayAndroidColorScheme(dark: Boolean, accent: AutPlayAccent): ColorScheme {
+    val scheme = autPlayColorScheme(dark, accent)
+    return if (dark) scheme.copy(
+        background = Color(0xFF19191D),
+        onBackground = Color(0xFFF8EFDF),
+        surface = Color(0xFF222226),
+        onSurface = Color(0xFFF8EFDF),
+        onSurfaceVariant = Color(0xFFBDB1A5),
+        surfaceVariant = Color(0xFF322D30),
+        surfaceDim = Color(0xFF19191D),
+        surfaceBright = Color(0xFF393438),
+        surfaceContainerLowest = Color(0xFF151418),
+        surfaceContainerLow = Color(0xFF201F23),
+        surfaceContainer = Color(0xFF272529),
+        surfaceContainerHigh = Color(0xFF2C2A2D),
+        surfaceContainerHighest = Color(0xFF393438),
+        outline = Color(0xFF9D9086),
+        outlineVariant = Color(0xFF4A4243),
+    ) else scheme.copy(
+        background = Color(0xFFF5F0E9),
+        onBackground = Color(0xFF231C1B),
+        surface = Color(0xFFFFFAF4),
+        onSurface = Color(0xFF231C1B),
+        onSurfaceVariant = Color(0xFF695D58),
+        surfaceVariant = Color(0xFFE9DFD6),
+        surfaceDim = Color(0xFFE5D9CC),
+        surfaceBright = Color(0xFFFFFAF4),
+        surfaceContainerLowest = Color(0xFFFFFCF8),
+        surfaceContainerLow = Color(0xFFF8F2EA),
+        surfaceContainer = Color(0xFFF1E9E0),
+        surfaceContainerHigh = Color(0xFFEEE6DC),
+        surfaceContainerHighest = Color(0xFFE8DED4),
+        outline = Color(0xFF81736B),
+        outlineVariant = Color(0xFFDED3C7),
+    )
+}
+
 private fun semanticColors(scheme: ColorScheme, dark: Boolean, accent: AutPlayAccent) = AutPlaySemanticColors(
     raisedSurface = scheme.surfaceContainer,
     border = scheme.outlineVariant,
@@ -135,7 +172,7 @@ private fun semanticColors(scheme: ColorScheme, dark: Boolean, accent: AutPlayAc
     softAccent = scheme.primaryContainer,
     glassSurface = scheme.surfaceContainerHigh,
     glassBorder = scheme.outlineVariant,
-    miniPlayerScheme = if (dark) scheme else autPlayColorScheme(true, accent),
+    miniPlayerScheme = if (dark) scheme else autPlayAndroidColorScheme(true, accent),
     timerAccent = if (dark) AutPlayAccent.Violet.darkPrimary else AutPlayAccent.Violet.lightPrimary,
     success = scheme.tertiary,
     info = scheme.secondary,

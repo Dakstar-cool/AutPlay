@@ -484,7 +484,7 @@ data class GuestWaveQueueProjectionEntity(
     @ColumnInfo(name = "ready") val ready: Boolean,
 )
 
-@Entity(tableName = "listening_event", foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["started_at_ms"]), Index(value = ["sync_state", "created_at_ms"]), Index(value = ["local_user_track_ref_id"]), Index(value = ["server_profile_id"])])
+@Entity(tableName = "listening_event", foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["started_at_ms"]), Index(value = ["sync_state", "created_at_ms"]), Index(value = ["local_user_track_ref_id"]), Index(value = ["server_profile_id"]), Index(value = ["server_profile_id", "started_at_ms", "listening_event_id"])])
 data class ListeningEventEntity(
     @PrimaryKey @ColumnInfo(name = "listening_event_id") val listeningEventId: String,
     @ColumnInfo(name = "local_user_track_ref_id") val localUserTrackRefId: String,

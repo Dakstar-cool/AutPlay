@@ -36,9 +36,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 enum class LocalSliceErrorCode { NOT_FOUND, REMOVED, INVALID_URI_STATE, TOO_MANY_ENTRIES }
 class LocalSliceException(val code: LocalSliceErrorCode) : IllegalStateException(code.name)
@@ -72,6 +74,11 @@ class LibraryVerticalSliceRepository(
             val sequence = database.journalDao().allocateSequence(lineage.lineageId)
             database.journalDao().insert(journal(lineage, binding, eventId, source.eventType, source.aggregateType, LocalId(source.aggregateLocalId), sequence, source.payloadJson, source.occurredAtMs, observedVersion(source.aggregateType, source.aggregateLocalId)))
             markMaterializedDomain(source.eventType, source.aggregateType, source.aggregateLocalId, source.payloadJson, sequence, binding.serverProfileId.value)
+            if (source.eventType == "LISTENING_EVENT_RECORDED") {
+                database.syncDao().markApplied(app.autplay.data.local.entity.AppliedServerEventEntity(
+                    binding.serverProfileId.value, eventId.value, 0, now,
+                ))
+            }
             check(database.journalDao().linkOutboxMaterialized(source.localChangeId, eventId.value, now) == 1) { "OUTBOX_LINK_RACE" }
             SliceMutationResult(eventId, true, sequence)
         }
@@ -555,8 +562,27 @@ class LibraryVerticalSliceRepository(
                 database.playlistDao().upsertEntry(entry.copy(syncState = "DIRTY", lastLocalSequence = sequence, serverProfileId = profileId))
             }
             "LISTENING_EVENT_RECORDED" to "LISTENING_EVENT" -> {
-                val event = database.historyDao().event(aggregateId) ?: missing()
-                database.historyDao().upsert(event.copy(syncState = "DIRTY", serverProfileId = profileId))
+                val history = database.historyDao()
+                val event = history.event(aggregateId)
+                if (event != null) {
+                    history.upsert(event.copy(syncState = "DIRTY", serverProfileId = profileId))
+                } else {
+                    // The immutable outbox is still available after the recent history row has been folded.
+                    val source = database.journalDao().outbox(aggregateId)
+                    if (source != null) {
+                        val played = parsed.getValue("played_ms").jsonPrimitive.long
+                        if (played > 0) {
+                            val track = parsed.getValue("local_user_track_ref_id").jsonPrimitive.content
+                            val recording = parsed["recording_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            check(history.removeCompactedStandaloneListen(track, recording, played) == 1)
+                            history.removeEmptyStandaloneTotals(track, recording)
+                            history.addCompactedListen(profileId, track, recording, played, parsed.getValue("started_at_ms").jsonPrimitive.long)
+                        }
+                        database.portableAccountDao().movePendingListen(aggregateId, profileId)
+                    } else {
+                        check(database.syncDao().isServerEventApplied(profileId, aggregateId))
+                    }
+                }
             }
             else -> error("OUTBOX_UNSUPPORTED_EVENT")
         }

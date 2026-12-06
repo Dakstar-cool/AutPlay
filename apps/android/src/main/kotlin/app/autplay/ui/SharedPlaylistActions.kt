@@ -10,6 +10,9 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -110,7 +113,8 @@ private fun SharePublicationDialog(
 }
 
 @Composable
-internal fun LibraryImportAction() {
+@OptIn(ExperimentalMaterial3Api::class)
+internal fun LibraryImportAction(importing: Boolean, onAddAudio: () -> Unit, onChooseFolder: () -> Unit, onOpenHistory: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settings by remember(context) { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
@@ -130,16 +134,28 @@ internal fun LibraryImportAction() {
             uri = selected.toString()
         }
     }
-    OutlinedButton(onClick = { choosingSource = true }, modifier = Modifier.testTag("library-import")) {
-        Text(stringResource(R.string.library_import))
+    Button(onClick = { choosingSource = true }, modifier = Modifier.testTag("library-import")) {
+        Text(stringResource(R.string.library_add_music))
     }
     var externalLink by rememberSaveable(recipient) { mutableStateOf<String?>(null) }
     var favorites by rememberSaveable(recipient) { mutableStateOf(false) }
-    if (choosingSource) AutPlayDialog(
+    if (choosingSource) ModalBottomSheet(
         onDismissRequest = { choosingSource = false },
-        title = { Text(stringResource(R.string.library_import)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.library_add_music), style = MaterialTheme.typography.headlineSmall)
+                Text(stringResource(R.string.settings_phone_music), style = MaterialTheme.typography.titleMedium)
+                OutlinedButton(onClick = { choosingSource = false; onAddAudio() },
+                    enabled = !importing, modifier = Modifier.fillMaxWidth().testTag("library-import-audio")) {
+                    Text(stringResource(if (importing) R.string.library_adding_local else R.string.library_add_local))
+                }
+                OutlinedButton(onClick = { choosingSource = false; onChooseFolder() }, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.settings_choose_folder))
+                }
+                Text(stringResource(R.string.library_import), style = MaterialTheme.typography.titleMedium)
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = recipient != null,
@@ -167,12 +183,11 @@ internal fun LibraryImportAction() {
                     },
                 ) { Text(stringResource(R.string.ext_favorites)) }
                 if (settings != null && recipient == null) Text(stringResource(R.string.playlist_import_needs_account))
+                TextButton(onClick = { choosingSource = false; onOpenHistory() }) {
+                    Text(stringResource(R.string.nav_import_review))
+                }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { choosingSource = false }) { Text(stringResource(android.R.string.cancel)) }
-        },
-    )
+    }
     if (recipient != null) externalLink?.let { initial ->
         ExternalCollectionDialog(recipient, initial, favorites) { externalLink = null }
     }

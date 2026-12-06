@@ -38,8 +38,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -127,6 +129,7 @@ public fun CoreProductDetailScreen(
     onRepairAccess: () -> Unit = {},
     onOpenReview: () -> Unit = {},
     onOpenDetail: (DetailTarget) -> Unit = {},
+    onArtistCollapsed: (Boolean) -> Unit = {},
 ) {
     var addTrackToPlaylistId by remember { mutableStateOf<String?>(null) }
     var trackLimit by rememberSaveable(state.target?.stableId) { androidx.compose.runtime.mutableIntStateOf(25) }
@@ -196,6 +199,19 @@ public fun CoreProductDetailScreen(
         return@SaveableStateProvider
     }
     val listState = key(state.target?.kind, state.target?.stableId) { rememberLazyListState() }
+    val artistPage = state.target?.kind in setOf(DetailKind.Artist, DetailKind.CatalogArtistTracks)
+    val collapseDistance = with(LocalDensity.current) { 176.dp.toPx() }
+    val reportArtistCollapsed by rememberUpdatedState(onArtistCollapsed)
+    if (artistPage) {
+        LaunchedEffect(listState, collapseDistance) {
+            snapshotFlow {
+                listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset >= collapseDistance
+            }.collect { reportArtistCollapsed(it) }
+        }
+    }
+    val artistArtworkAlpha = {
+        (1f - listState.firstVisibleItemScrollOffset / collapseDistance).coerceIn(0f, 1f)
+    }
     if (state.target?.kind == DetailKind.Artist && state.artist != null && state.serverOverview == null && (state.moreArtistAlbums || state.moreArtistRecordings)) {
         LaunchedEffect(listState) {
             snapshotFlow {
@@ -232,23 +248,24 @@ public fun CoreProductDetailScreen(
                 }
                 albumTracklistItems(state.albumTracklist, emptyMap(), state.target.label.orEmpty(), albumCover, {}, {})
             }
-            state.target?.kind == DetailKind.CatalogRelease || state.target?.kind == DetailKind.CatalogArtistTracks -> item {
+            state.target?.kind == DetailKind.CatalogRelease || state.target?.kind == DetailKind.CatalogArtistTracks -> {
                 val target = requireNotNull(state.target)
                 val release = target.kind == DetailKind.CatalogRelease
-                if (release && state.albumTracklist != null) {
+                if (release && state.albumTracklist != null) item {
                     OutlinedButton(onClick = { showCatalogueActions = false }) { Text(stringResource(R.string.catalog_edition_tracks)) }
                 }
-                if (!release && !target.label.isNullOrBlank()) {
+                if (!release && !target.label.isNullOrBlank()) item(key = "artist-header") {
                     val controls = @Composable { ArtistPlaybackControls(state, target.stableId, target.label) }
                     val overview = state.serverOverview
                     if (overview != null || state.overviewLoading) {
                         ArtistHeader(target.label, artistMbid = target.stableId,
                             trackCount = overview?.tracks?.totalCount?.takeUnless { overview.tracks.truncated },
                             releaseId = overview?.latest?.items?.firstOrNull()?.releaseId
-                                ?: overview?.releases?.items?.firstOrNull()?.releaseId, controls = controls)
-                    } else CatalogArtistHeader(target.label, target.stableId, controls)
-                } else CollectionLike(state)
-                InternetMetadataDiscoverySection(target.stableId,
+                                ?: overview?.releases?.items?.firstOrNull()?.releaseId,
+                            artworkAlpha = artistArtworkAlpha, controls = controls)
+                    } else CatalogArtistHeader(target.label, target.stableId, artistArtworkAlpha, controls)
+                } else item { CollectionLike(state) }
+                item { InternetMetadataDiscoverySection(target.stableId,
                     if (release) LibrarySearchKind.Album else LibrarySearchKind.Artist, 1,
                     onPlaylistTrack = { addTrackToPlaylistId = it },
                     onOpenCatalog = onOpenDetail, artistVisits = catalogVisits,
@@ -257,7 +274,7 @@ public fun CoreProductDetailScreen(
                     artistPublicCounts = state.publicCounts,
                     artistHeaderIncludesDownload = !release && !target.label.isNullOrBlank(),
                     initialTitle = target.label, initialTarget = InternetMetadataBrowseTarget(
-                        if (release) InternetMetadataDiscoveryEntity.RELEASE else InternetMetadataDiscoveryEntity.ARTIST, target.stableId))
+                        if (release) InternetMetadataDiscoveryEntity.RELEASE else InternetMetadataDiscoveryEntity.ARTIST, target.stableId)) }
             }
             state.loading -> item {
                 AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.detail_loading))
@@ -492,7 +509,7 @@ public fun CoreProductDetailScreen(
                     return@LazyColumn
                 }
                 val first = tracks.firstNotNullOfOrNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }
-                item {
+                item(key = "artist-header") {
                     val album = albums.firstOrNull { state.albumArtwork[it.localId] != null }
                         ?: albums.firstOrNull { it.mbid != null }
                     ArtistHeader(detail.summary.name, detail.summary.disambiguation,
@@ -500,16 +517,10 @@ public fun CoreProductDetailScreen(
                         artistMbid = state.artistMbid,
                         artistCredits = detail.summary.portraitArtistIds,
                         artistTracks = tracks.mapNotNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId },
-                        releaseId = album?.mbid, trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings }) {
+                        releaseId = album?.mbid, trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings },
+                        artworkAlpha = artistArtworkAlpha) {
                         ArtistPlaybackControls(state, detail.summary.key.artistId.value, detail.summary.name, detail.summary, state.artistMbid)
                     }
-                }
-                val today = java.time.LocalDate.now().toString()
-                albums.firstOrNull { it.date != null && it.date <= today }?.takeUnless {
-                    (state.moreArtistAlbums && state.serverOverview?.latestComplete != true) || state.albumsLoading || state.albumsIncomplete
-                }?.let { latest ->
-                    item { DetailSectionHeading(stringResource(R.string.catalog_latest_release)) }
-                    item { ArtistAlbumCover(latest, state.albumArtwork, Modifier.width(ArtistAlbumPreviewWidth), onOpenDetail, "latest") }
                 }
                 if (state.recordingsLoading && tracks.isEmpty()) {
                     item { AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.detail_loading)) }
@@ -525,6 +536,13 @@ public fun CoreProductDetailScreen(
                             }
                         }
                     }
+                }
+                val today = java.time.LocalDate.now().toString()
+                albums.firstOrNull { it.date != null && it.date <= today }?.takeUnless {
+                    (state.moreArtistAlbums && state.serverOverview?.latestComplete != true) || state.albumsLoading || state.albumsIncomplete
+                }?.let { latest ->
+                    item { DetailSectionHeading(stringResource(R.string.catalog_latest_release)) }
+                    item { ArtistAlbumCover(latest, state.albumArtwork, Modifier.width(ArtistAlbumPreviewWidth), onOpenDetail, "latest") }
                 }
                 if (albums.isNotEmpty() || state.albumsIncomplete || state.moreArtistAlbums) {
                     item { CollectionListHeading(stringResource(R.string.library_section_albums)) { openList(DetailKind.ArtistAlbums) } }

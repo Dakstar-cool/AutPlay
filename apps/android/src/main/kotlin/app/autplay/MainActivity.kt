@@ -1103,7 +1103,7 @@ private fun OfflineLibraryScreen(
     val statisticsOwner = rememberStatisticsOwner(binding, settings, settingsStore, portableAccountUi, destination)
     val ownerStatisticsState by key(statisticsOwner) { statisticsOwner.state.collectAsState() }
     LaunchedEffect(destination, statisticsOwner) {
-        if (destination == UiDestination.Profile) statisticsOwner.refresh()
+        if (destination == UiDestination.Statistics) statisticsOwner.refresh()
     }
     val historyRepository = remember(context) { HistoryRepository(AutPlayRuntime.database(context)) }
     val historyAccountId = binding?.userId?.value
@@ -1116,7 +1116,8 @@ private fun OfflineLibraryScreen(
         historyRepository.observeWindow(activeProfileId, historyAccountId, historyWindowSize)
             .catch { historyState = historyState.copy(loading = false, loadingMore = false, error = true) }
             .collect { page ->
-                historyState = HistoryUiState(items = page.items, loading = false, nextCursor = page.nextCursor)
+                historyState = HistoryUiState(items = page.items, loading = false,
+                    nextCursor = page.nextCursor.takeIf { historyWindowSize < HistoryRepository.MAX_PAGE_SIZE })
             }
     }
     LaunchedEffect(destination, socialRuntime) {
@@ -2039,7 +2040,8 @@ private fun OfflineLibraryScreen(
         loadMore = {
             if (!historyState.loadingMore && historyState.nextCursor != null) {
                 historyState = historyState.copy(loadingMore = true, error = false)
-                historyWindowSize += HistoryRepository.DEFAULT_PAGE_SIZE
+                historyWindowSize = (historyWindowSize + HistoryRepository.DEFAULT_PAGE_SIZE)
+                    .coerceAtMost(HistoryRepository.MAX_PAGE_SIZE)
             }
         },
         play = { event ->
@@ -2516,7 +2518,7 @@ private fun rememberStatisticsOwner(binding: ClientEventBinding?, settings: NonS
     }
     LaunchedEffect(statisticsOwner, statisticsAccountId, activeProfileId, destination) {
         val account = statisticsAccountId ?: return@LaunchedEffect
-        if (destination != UiDestination.Profile || activeProfileId != null) return@LaunchedEffect
+        if (destination != UiDestination.Statistics || activeProfileId != null) return@LaunchedEffect
         AutPlayRuntime.database(context).portableAccountDao().observeListeningRevision(account)
             .distinctUntilChanged().drop(1).collectLatest {
                 delay(750L)
@@ -2826,6 +2828,7 @@ private fun legacyView(destination: UiDestination): String = when (destination) 
     UiDestination.SyncStatus -> "Sync"
     UiDestination.ServerFeatures -> "Server"
     UiDestination.Profile -> "Profile"
+    UiDestination.Statistics -> "Statistics"
     UiDestination.SettingsAccount -> "SettingsAccount"
     UiDestination.Settings, UiDestination.PrivacyAndData, UiDestination.SettingsPlayback,
     UiDestination.SettingsMusic, UiDestination.SettingsDownloads, UiDestination.SettingsAppearance,

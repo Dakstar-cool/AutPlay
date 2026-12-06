@@ -130,7 +130,7 @@ class CatalogArtistScreenTest {
         } finally { file.delete() }
     }
 
-    @Test fun artistActionsSitBelowTheCoverAndHeardTracksFollowTheAlbums() {
+    @Test fun artistActionsOverlayTheCoverAndPopularTracksComeFirst() {
         val id = UUID.randomUUID().toString()
         val profile = ServerProfileId(UUID.randomUUID().toString())
         val artist = ArtistSummary(ArtistKey(profile, ArtistId(id)), "Example Artist", null, null, null, null, null)
@@ -143,28 +143,34 @@ class CatalogArtistScreenTest {
                 ArtistLocalTarget.Release(album), releaseDate = "2024"),
         )
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        var collapsed = false
         compose.setContent { AutPlayTheme {
             CoreProductDetailScreen(CoreProductDetailUiState(
                 DetailTarget(DetailKind.Artist, id), artist = ArtistDetail(artist, emptyList()),
                 artistAppearances = tracks, collectionLiked = false, artistPlaybackTracks = listOf("local-track"),
-            ))
+            ), onArtistCollapsed = { collapsed = it })
         } }
         val details = compose.onNodeWithTag("collection-details")
         val banner = compose.onNodeWithTag("artist-banner").getUnclippedBoundsInRoot()
-        val title = compose.onNodeWithText("Example Artist").getUnclippedBoundsInRoot()
+        val title = compose.onNode(hasText("Example Artist") and hasAnyAncestor(hasTestTag("artist-header")))
+            .getUnclippedBoundsInRoot()
         val play = compose.onNodeWithTag("collection-listen").getUnclippedBoundsInRoot()
         val like = compose.onNodeWithTag("collection-like").getUnclippedBoundsInRoot()
-        org.junit.Assert.assertTrue(banner.bottom <= title.top && title.bottom <= play.top)
+        org.junit.Assert.assertTrue(banner.top < title.top && title.bottom <= play.top && play.bottom <= banner.bottom)
         assertEquals(play.top, like.top)
         val download = hasContentDescription(context.getString(R.string.catalog_download_artist), substring = true)
         compose.waitUntil(5_000) { compose.onAllNodes(download).fetchSemanticsNodes().size == 1 }
         org.junit.Assert.assertTrue(compose.onNode(download).getUnclippedBoundsInRoot().top >= title.bottom)
-        val sections = listOf(R.string.catalog_latest_release, R.string.catalog_popular_tracks,
+        app.autplay.saveUiScreenshot("m52-artist-test")
+        val sections = listOf(R.string.catalog_popular_tracks, R.string.catalog_latest_release,
             R.string.library_section_albums, R.string.detail_artist_popular)
         for ((index, section) in sections.withIndex()) {
             details.performScrollToIndex(index * 2 + 1)
             compose.onNodeWithText(context.getString(section)).assertIsDisplayed()
         }
+        compose.runOnIdle { org.junit.Assert.assertTrue(collapsed) }
+        details.performScrollToIndex(0)
+        compose.runOnIdle { org.junit.Assert.assertFalse(collapsed) }
     }
 
     @Test fun artworkUsesThePortraitWhenTheTrackCoverIsMissing() {

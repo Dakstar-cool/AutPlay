@@ -5,6 +5,7 @@ import app.autplay.application.importing.LEGACY_PROFILE_ID
 import app.autplay.application.library.decoded
 import app.autplay.application.library.names
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.RETAINED_LISTENING_EVENTS
 import app.autplay.data.local.dao.AccountHistoryPresentationRow
 import app.autplay.data.local.dao.HistoryPresentationRow
 import kotlinx.coroutines.flow.Flow
@@ -41,7 +42,7 @@ class HistoryRepository(private val database: AutPlayDatabase) {
 
     /** Re-read the requested window when aliases or records change so pages share one ordering. */
     fun observeWindow(profileId: String?, accountId: String?, size: Int): Flow<HistoryPage> {
-        require(size in 1 until Int.MAX_VALUE)
+        require(size in 1..MAX_PAGE_SIZE)
         return database.invalidationTracker.createFlow(
             "listening_event", "user_track_ref", "track_metadata_projection", "local_mutation_outbox",
             "portable_account_record", "portable_listening_alias", "portable_account_scope",
@@ -120,6 +121,6 @@ class HistoryRepository(private val database: AutPlayDatabase) {
 
     companion object {
         const val DEFAULT_PAGE_SIZE: Int = 25
-        const val MAX_PAGE_SIZE: Int = 100
+        const val MAX_PAGE_SIZE: Int = RETAINED_LISTENING_EVENTS
     }
 }

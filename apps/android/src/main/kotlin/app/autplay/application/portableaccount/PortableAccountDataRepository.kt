@@ -130,6 +130,7 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
             else -> error("ACCOUNT_DATA_INVALID")
         }
         page.mapNotNull { it.second }.forEach { upsert(accountId, it) }
+        if (kind == "LISTENING" && page.isNotEmpty()) dao.removeCapturedListens(scope.profileId, page.map { it.first })
         val complete = page.size < 32
         dao.putCursor(state.copy(cursorId = page.lastOrNull()?.first ?: state.cursorId, complete = complete))
         complete

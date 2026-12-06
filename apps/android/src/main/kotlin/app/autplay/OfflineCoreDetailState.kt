@@ -210,7 +210,8 @@ internal class OfflineCoreDetailState(
                 }
                 val firstPage = playlist
                 val current = if (opening && firstPage != null && firstPage.order.size == firstPage.totalEntries) firstPage
-                else repository.playlistBrowse(target.stableId, profileId, completeOrder = true, viewport = playlistViewport.value)
+                else repository.playlistBrowse(target.stableId, profileId, completeOrder = true,
+                    viewport = playlistViewport.value, previewRows = if (opening) firstPage?.rowsById.orEmpty() else emptyMap())
                 present(current)
                 if (current == null) {
                     reportError("DETAIL_UNAVAILABLE")

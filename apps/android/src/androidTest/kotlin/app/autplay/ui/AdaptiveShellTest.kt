@@ -134,7 +134,6 @@ class AdaptiveShellTest {
                                 onTogglePlayPause = {}, onToggleShuffle = {}, onCycleRepeat = {},
                                 onSeekBegin = {}, onSeekUpdate = {}, onSeekCommit = {},
                                 onLike = {}, onDislike = {}, feedbackEnabled = false, onObservingChanged = {},
-                                onOpenWaveRoom = { navigation.navigate(UiDestination.WaveRooms) },
                                 onOpenSettings = { navigation.navigate(UiDestination.Settings) },
                             )
                         } else {
@@ -169,14 +168,7 @@ class AdaptiveShellTest {
         composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
         back.performClick()
         composeRule.onNodeWithText("open-player").performClick()
-        val playerTogether = composeRule.onNodeWithTag("player-listen-together").assertIsDisplayed()
-        val playerPosition = playerTogether.fetchSemanticsNode().boundsInRoot
-        val playerMenu = settings.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        assertTrue(playerPosition.right < playerMenu.left)
-        assertEquals(playerPosition.center.y, playerMenu.center.y, 1f)
-        playerTogether.performClick()
-        composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
-        back.performClick()
+        composeRule.onNodeWithTag("player-listen-together").assertDoesNotExist()
         settings.performClick()
         composeRule.onNodeWithText("route:settings").assertIsDisplayed()
     }

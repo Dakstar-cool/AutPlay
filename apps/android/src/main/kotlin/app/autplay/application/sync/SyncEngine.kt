@@ -803,7 +803,8 @@ class SyncCoordinator(
     }
     private suspend fun applyListeningProjection(binding: ClientEventBinding, event: RemoteEvent): Boolean {
         val profile = binding.serverProfileId.value
-        if (database.historyDao().event(profile, event.eventId) != null) return true
+        if (database.historyDao().event(profile, event.eventId) != null ||
+            database.syncDao().isServerEventApplied(profile, event.eventId)) return true
         val library = database.libraryDao()
         val serverRef = payloadString(event.payloadJson, "server_user_track_ref_id")
         val track = serverRef?.let { library.trackRefByServerId(profile, it)?.localUserTrackRefId }

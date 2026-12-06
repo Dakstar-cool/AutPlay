@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -76,7 +77,8 @@ private fun transferShare(activeIds: Set<String>, total: Int): Double? {
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? = null, tracks: List<String?>? = null,
-    libraryArtist: app.autplay.application.artist.ArtistSummary? = null, artistMbid: String? = null) {
+    libraryArtist: app.autplay.application.artist.ArtistSummary? = null, artistMbid: String? = null,
+    compact: Boolean = false, foreground: Color = MaterialTheme.colorScheme.onSurface) {
     val context = LocalContext.current
     val settings by remember(context) { applicationNonSecretSettingsStore(context).settings }.collectAsStateWithLifecycle(initialValue = null)
     val profile = settings?.activeServerProfileId?.value
@@ -98,12 +100,14 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             AutPlayPlatformIcon(if (saved) AutPlayIcon.Downloaded else AutPlayIcon.Download,
                 if (saved) stringResource(R.string.music_saved_offline) else "$title · ${stringResource(R.string.music_need_server)}",
-                Modifier.size(26.dp), tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+                Modifier.size(26.dp), tint = if (compact) foreground.copy(alpha = if (saved) 1f else .55f)
+                    else if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
         }
-        if (kind == "artist") Text(stringResource(R.string.music_need_server), style = MaterialTheme.typography.bodySmall)
+        if (kind == "artist" && !compact) Text(stringResource(R.string.music_need_server), style = MaterialTheme.typography.bodySmall)
         return
     }
-    val scope = if (kind == "artist") "full-discography" else kind
+    val artistDownload = kind == "artist"
+    val scope = if (artistDownload) "full-discography" else kind
     key(profile, user, scope, id) {
         val target = "$profile:$user:$scope:$id:false"
         val catalogTarget = artistMbid?.takeIf { kind == "artist" && it != id }
@@ -135,7 +139,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         val requested = remember(tracks) { tracks?.filterNotNull()?.toSet() }
         val missing = tracks?.count { it == null } ?: 0
         val refs = requested ?: result?.refs.orEmpty()
-        val device = key(refs) {
+        val device = if (artistDownload) null else key(refs) {
             remember { deviceBatch(AutPlayRuntime.database(context), profile, refs) }
                 .collectAsStateWithLifecycle(initialValue = null).value
         }
@@ -169,6 +173,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         val caption = when {
             phase == "paused" -> stringResource(R.string.download_state_paused)
             failed -> stringResource(R.string.download_retry_inline)
+            complete && artistDownload -> stringResource(R.string.download_saved_count, ready, total)
             partial && total == 0 -> stringResource(R.string.music_internet_empty)
             partial && requested != null && ready == 0 && result.refs.isEmpty() && result.unavailable > 0 ->
                 stringResource(R.string.download_no_vault_audio)
@@ -216,17 +221,22 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
                     when {
-                        busy -> DownloadProgressRing(fraction, Modifier.size(40.dp))
+                        busy -> DownloadProgressRing(fraction, Modifier.size(40.dp),
+                            tint = if (compact) foreground else MaterialTheme.colorScheme.primary)
                         complete -> AutPlayPlatformIcon(AutPlayIcon.Downloaded, null,
-                            Modifier.size(28.dp).testTag("download-saved-$id"), tint = MaterialTheme.colorScheme.primary)
+                            Modifier.size(28.dp).testTag("download-saved-$id"),
+                            tint = if (compact) foreground else MaterialTheme.colorScheme.primary)
                         else -> AutPlayPlatformIcon(AutPlayIcon.Download, null, Modifier.size(26.dp),
-                            tint = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline)
+                            tint = if (enabled) foreground else if (compact) foreground.copy(alpha = .55f)
+                                else MaterialTheme.colorScheme.outline)
                     }
                 }
                 if (vaultMode || caption != null || estimate != null) Column {
-                    if (vaultMode) Text(stringResource(R.string.catalog_download_artist_vault_label), style = MaterialTheme.typography.labelSmall)
-                    if (caption != null) Text(caption, style = MaterialTheme.typography.labelSmall)
-                    if (estimate != null) Text(estimate, style = MaterialTheme.typography.labelSmall)
+                    val captionColor = if (compact) foreground else Color.Unspecified
+                    if (vaultMode) Text(stringResource(R.string.catalog_download_artist_vault_label),
+                        style = MaterialTheme.typography.labelSmall, color = captionColor)
+                    if (caption != null) Text(caption, style = MaterialTheme.typography.labelSmall, color = captionColor)
+                    if (estimate != null) Text(estimate, style = MaterialTheme.typography.labelSmall, color = captionColor)
                 }
             }
             if (failed) work.outputData.getString("error")?.let { CatalogueErrorText(it) }

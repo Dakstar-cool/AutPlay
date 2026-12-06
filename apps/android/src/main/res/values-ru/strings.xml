@@ -199,6 +199,15 @@
     <string name="history_played_duration">Время прослушивания: %1$s</string>
     <string name="history_taste_excluded">Исключено из профиля вкуса</string>
     <string name="history_load_more">Загрузить более ранние</string>
+    <plurals name="history_recent_limit">
+        <item quantity="one">До %1$d последнего прослушивания</item>
+        <item quantity="few">До %1$d последних прослушиваний</item>
+        <item quantity="many">До %1$d последних прослушиваний</item>
+        <item quantity="other">До %1$d последних прослушиваний</item>
+    </plurals>
+    <string name="about_secret_frequency">Секретная частота найдена</string>
+    <string name="about_secret_frequency_caption">Вы поймали волну разработчиков.</string>
+    <string name="about_open_github">AutPlay на GitHub</string>
     <string name="history_loading_more">Загрузка…</string>
     <string name="import_job_state">Состояние задачи: %1$s</string>
     <string name="import_pause">Приостановить импорт</string>

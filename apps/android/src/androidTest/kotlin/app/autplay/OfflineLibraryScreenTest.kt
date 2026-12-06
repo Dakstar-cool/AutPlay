@@ -85,7 +85,7 @@ import app.autplay.playback.PlaybackCommand
 import app.autplay.playback.PlaybackRuntimeState
 import app.autplay.playback.ServicePlaybackSessionOwner
 import app.autplay.ui.theme.AutPlayAccent
-import app.autplay.ui.theme.autPlayColorScheme
+import app.autplay.ui.autPlayAndroidColorScheme
 import app.autplay.ui.AppLanguage
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
@@ -1312,7 +1312,7 @@ class OfflineLibraryScreenTest {
                 val b = background.luminance() + .05f
                 return maxOf(a, b) / minOf(a, b)
             }
-            val scheme = autPlayColorScheme(!light, AutPlayAccent.Coral)
+            val scheme = autPlayAndroidColorScheme(!light, AutPlayAccent.Coral)
             org.junit.Assert.assertTrue("$label header: $header", contrast(scheme.onSurface, header) >= 4.5f)
             org.junit.Assert.assertTrue("$label controls: $footer", contrast(scheme.onSurfaceVariant, footer) >= 4.5f)
             composeRule.onNodeWithTag("player-transport-controls").assertIsDisplayed()
@@ -1327,7 +1327,7 @@ class OfflineLibraryScreenTest {
         checkBackdrop(true, "player-warm-light") { it.red - it.blue > .1f }
         next.performClick()
         awaitPlayback(noCover)
-        checkBackdrop(true, "player-no-cover") { it == autPlayColorScheme(false, AutPlayAccent.Coral).background }
+        checkBackdrop(true, "player-no-cover") { it == autPlayAndroidColorScheme(false, AutPlayAccent.Coral).background }
         Unit
     }
 

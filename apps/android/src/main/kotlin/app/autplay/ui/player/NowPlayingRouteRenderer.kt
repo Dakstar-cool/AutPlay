@@ -64,7 +64,6 @@ internal fun NowPlayingRouteRenderer(
     serverConnection: PlayerServerConnection = PlayerServerConnection.Offline,
     transferId: String? = null,
     onOpenHistory: (() -> Unit)? = null,
-    onOpenWaveRoom: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
 ) {
     val network = LocalContext.current.getSystemService(android.net.ConnectivityManager::class.java)
@@ -100,7 +99,6 @@ internal fun NowPlayingRouteRenderer(
         onOpenFallbackArtist = actions.openFallbackArtist,
         onTogglePlayPause = actions.togglePlayPause,
         onToggleRoomPlayback = actions.toggleRoomPlayback,
-        onOpenWaveRoom = onOpenWaveRoom,
         onOpenSettings = onOpenSettings,
         onToggleShuffle = actions.toggleShuffle,
         onCycleRepeat = actions.cycleRepeat,

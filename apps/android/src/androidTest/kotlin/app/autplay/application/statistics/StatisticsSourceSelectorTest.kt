@@ -63,7 +63,7 @@ class StatisticsSourceSelectorTest {
                 fun assertOwnerRequest() {
                     val request = requireNotNull(server.takeRequest(5, TimeUnit.SECONDS))
                     assertEquals("GET", request.method)
-                    assertEquals("/api/v1/social/profile-statistics/owner", request.path)
+                    assertEquals("/api/v1/social/profile-statistics/owner?ranking=plays", request.path)
                     assertEquals("Bearer synthetic-statistics-access", request.getHeader("Authorization"))
                 }
                 // Reproduce the former UI's account-only branch through the preserved public API.

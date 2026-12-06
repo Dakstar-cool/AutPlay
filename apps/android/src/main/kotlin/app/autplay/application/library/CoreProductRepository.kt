@@ -408,6 +408,7 @@ class CoreProductRepository(
         profileId: String?,
         completeOrder: Boolean,
         viewport: PlaylistViewport = PlaylistViewport(),
+        previewRows: Map<String, CorePlaylistDetailEntry> = emptyMap(),
     ): CorePlaylistDetail? = database.withReadTransaction {
         val profile = effectiveProfile(profileId)
         val dao = database.playlistDao()
@@ -418,7 +419,12 @@ class CoreProductRepository(
             .map { CorePlaylistOrderEntry(it.entryId, it.trackRefId, it.unavailable) }
         val count = if (completeOrder || order.size < PLAYLIST_PAGE_SIZE) order.size else dao.activeEntryCount(localPlaylistId)
         val resolved = if (completeOrder) viewport.aroundAnchor(order).pages(order.size).flatMap { order.page(it) } else order
-        val rows = resolvePlaylistRows(resolved, profile)
+        val loaded = resolvePlaylistRows(resolved.filter { it.localPlaylistEntryId !in previewRows }, profile)
+            .associateBy { it.localPlaylistEntryId }
+        val rows = resolved.map { entry ->
+            val row = previewRows[entry.localPlaylistEntryId] ?: loaded.getValue(entry.localPlaylistEntryId)
+            row.copy(unavailable = entry.unavailable)
+        }
         CorePlaylistDetail(
             localPlaylistId, playlist.name, playlist.description, playlist.playlistType, rows,
             artworkTrackId = if (completeOrder) dao.firstArtworkTrack(localPlaylistId, profile)

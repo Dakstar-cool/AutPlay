@@ -56,7 +56,7 @@ internal fun HomeArtworkCarousel(
     val openLabel = stringResource(R.string.home_hero_open_player)
     val unknownTitle = stringResource(R.string.player_nothing_playing)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val artworkSize = if (compactCover) (maxWidth * 0.30f).coerceIn(88.dp, 132.dp) else (maxWidth * 0.62f).coerceAtMost(208.dp)
+        val artworkSize = if (compactCover) (maxWidth * 0.36f).coerceIn(90.dp, 148.dp) else (maxWidth * 0.62f).coerceAtMost(208.dp)
         val widthPixels = with(LocalDensity.current) { maxWidth.toPx() }
         SideEffect { motion.width = widthPixels }
         Box(

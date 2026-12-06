@@ -70,10 +70,18 @@ internal const val LIBRARY_MEMBERSHIP = """
     )
 """
 
+private const val TRACK_LISTENS = """
+    (SELECT server_profile_id, local_user_track_ref_id, started_at_ms, 1 AS plays
+     FROM listening_event WHERE played_ms > 0
+     UNION ALL
+     SELECT server_profile_id, local_user_track_ref_id, last_started_at_ms, play_session_count
+     FROM listening_track_totals WHERE play_session_count > 0)
+"""
+
 @Dao
 interface CatalogProjectionDao {
-    @Query("""SELECT local_user_track_ref_id AS trackId, count(*) AS plays FROM listening_event
-        WHERE server_profile_id = :profileId AND local_user_track_ref_id IN (:trackIds) AND played_ms > 0
+    @Query("SELECT local_user_track_ref_id AS trackId, sum(plays) AS plays FROM " + TRACK_LISTENS + """
+        WHERE server_profile_id = :profileId AND local_user_track_ref_id IN (:trackIds)
         GROUP BY local_user_track_ref_id""")
     suspend fun trackListenCounts(profileId: String, trackIds: List<String>): List<TrackListenCount>
 
@@ -268,9 +276,10 @@ interface CatalogProjectionDao {
                   AND u.deleted_at_ms IS NULL)
         ), counted AS (
             SELECT owned.*, CASE WHEN kind = 'RECORDING' THEN (
-                SELECT COUNT(*) FROM user_track_ref u JOIN listening_event e ON e.local_user_track_ref_id = u.local_user_track_ref_id
+                SELECT coalesce(sum(e.plays), 0) FROM user_track_ref u JOIN """ + TRACK_LISTENS + """ e
+                  ON e.local_user_track_ref_id = u.local_user_track_ref_id
                 WHERE u.server_profile_id = :profileId AND u.server_recording_id = owned.subjectId
-                  AND e.server_profile_id = :profileId AND e.played_ms > 0
+                  AND e.server_profile_id = :profileId
             ) ELSE 0 END AS plays FROM owned
         ), ranked AS (
             SELECT counted.*, ROW_NUMBER() OVER (PARTITION BY kind ORDER BY plays DESC, subjectId) AS sectionPosition
@@ -1029,7 +1038,9 @@ interface HistoryDao {
                   AND a.event_id IN (e.listening_event_id, o.materialized_event_id)
             )
         )
-        SELECT * FROM history
+        SELECT * FROM (
+            SELECT * FROM history ORDER BY startedAtMs DESC, listeningEventId DESC LIMIT 100
+        )
         WHERE :beforeStartedAtMs IS NULL OR startedAtMs < :beforeStartedAtMs
             OR (startedAtMs = :beforeStartedAtMs AND listeningEventId < :beforeEventId)
         ORDER BY startedAtMs DESC, listeningEventId DESC
@@ -1043,12 +1054,35 @@ interface HistoryDao {
         limit: Int,
     ): List<AccountHistoryPresentationRow>
 
+    @Query("""
+        UPDATE listening_track_totals SET play_session_count=play_session_count-1, listened_ms=listened_ms-:playedMs
+        WHERE server_profile_id='legacy-unscoped' AND local_user_track_ref_id=:track AND server_recording_key=:recording
+          AND play_session_count>0 AND listened_ms>=:playedMs
+    """)
+    suspend fun removeCompactedStandaloneListen(track: String, recording: String, playedMs: Long): Int
+
+    @Query("""
+        DELETE FROM listening_track_totals WHERE server_profile_id='legacy-unscoped' AND local_user_track_ref_id=:track
+          AND server_recording_key=:recording AND play_session_count=0
+    """)
+    suspend fun removeEmptyStandaloneTotals(track: String, recording: String)
+
+    @Query("""
+        INSERT INTO listening_track_totals (server_profile_id, local_user_track_ref_id, server_recording_key,
+            play_session_count, listened_ms, last_started_at_ms)
+        VALUES (:profile, :track, :recording, 1, :playedMs, :startedAtMs)
+        ON CONFLICT(server_profile_id, local_user_track_ref_id, server_recording_key) DO UPDATE SET
+            play_session_count=play_session_count+1, listened_ms=listened_ms+excluded.listened_ms,
+            last_started_at_ms=max(last_started_at_ms, excluded.last_started_at_ms)
+    """)
+    suspend fun addCompactedListen(profile: String, track: String, recording: String, playedMs: Long, startedAtMs: Long)
+
     /** Includes every retained playback outcome, even when its track is removed from the library. */
-    @Query("SELECT COALESCE(SUM(played_ms), 0) FROM listening_event WHERE server_profile_id = :profileId AND started_at_ms <= :throughInclusiveMs AND played_ms > 0")
+    @Query(OWNER_LISTENS + "SELECT COALESCE(SUM(played_ms), 0) FROM owner_listens")
     suspend fun ownerListenedMs(profileId: String, throughInclusiveMs: Long): Long
 
     @Query(
-        """
+        OWNER_LISTENS + """
         SELECT CASE
                    WHEN u.server_recording_id IS NOT NULL THEN 'server:' || u.server_recording_id
                    WHEN e.server_recording_id IS NOT NULL THEN 'server:' || e.server_recording_id
@@ -1057,14 +1091,13 @@ interface HistoryDao {
                END AS identity_key,
                MAX(NULLIF(TRIM(u.raw_title), '')) AS title,
                MAX(NULLIF(TRIM(u.raw_artist), '')) AS artist_name,
-               COUNT(*) AS play_session_count,
+               SUM(e.plays) AS play_session_count,
                SUM(e.played_ms) AS listened_ms
-        FROM listening_event e
+        FROM owner_listens e
         JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
                              AND u.server_profile_id = e.server_profile_id
-        WHERE e.server_profile_id = :profileId AND e.started_at_ms <= :throughInclusiveMs AND e.played_ms > 0
         GROUP BY identity_key
-        ORDER BY listened_ms DESC, play_session_count DESC, identity_key ASC
+        ORDER BY play_session_count DESC, listened_ms DESC, identity_key ASC
         LIMIT :limit
         """,
     )
@@ -1078,13 +1111,13 @@ interface HistoryDao {
 
     /** Page by stable track identity, not event count; no archive horizon or top-track cutoff. */
     @Query(
-        """
-        SELECT e.local_user_track_ref_id AS local_track_ref_id, SUM(e.played_ms) AS listened_ms, m.payload_json
-        FROM listening_event e
+        OWNER_LISTENS + """
+        SELECT e.local_user_track_ref_id AS local_track_ref_id, SUM(e.played_ms) AS listened_ms,
+               SUM(e.plays) AS play_session_count, m.payload_json
+        FROM owner_listens e
         JOIN track_metadata_projection m ON m.local_user_track_ref_id = e.local_user_track_ref_id
                                         AND m.server_profile_id = e.server_profile_id
-        WHERE e.server_profile_id = :profileId AND e.started_at_ms <= :throughInclusiveMs AND e.played_ms > 0
-          AND e.local_user_track_ref_id > :afterTrackId
+        WHERE e.local_user_track_ref_id > :afterTrackId
         GROUP BY e.local_user_track_ref_id
         ORDER BY e.local_user_track_ref_id ASC
         LIMIT :limit
@@ -1094,15 +1127,26 @@ interface HistoryDao {
 
 }
 
-private const val OWNER_TOP_ARTISTS = """
-    SELECT TRIM(u.raw_artist) AS artist_name, COUNT(*) AS play_session_count, SUM(e.played_ms) AS listened_ms
-    FROM listening_event e
+private const val OWNER_LISTENS = """
+    WITH owner_listens AS (
+        SELECT server_profile_id, local_user_track_ref_id, server_recording_id, 1 AS plays, played_ms
+        FROM listening_event
+        WHERE server_profile_id = :profileId AND started_at_ms <= :throughInclusiveMs AND played_ms > 0
+        UNION ALL
+        SELECT server_profile_id, local_user_track_ref_id, nullif(server_recording_key, ''), play_session_count, listened_ms
+        FROM listening_track_totals
+        WHERE server_profile_id = :profileId AND last_started_at_ms <= :throughInclusiveMs AND play_session_count > 0
+    )
+"""
+
+private const val OWNER_TOP_ARTISTS = OWNER_LISTENS + """
+    SELECT TRIM(u.raw_artist) AS artist_name, SUM(e.plays) AS play_session_count, SUM(e.played_ms) AS listened_ms
+    FROM owner_listens e
     JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
                          AND u.server_profile_id = e.server_profile_id
-    WHERE e.server_profile_id = :profileId AND e.started_at_ms <= :throughInclusiveMs AND e.played_ms > 0
-      AND NULLIF(TRIM(u.raw_artist), '') IS NOT NULL
+    WHERE NULLIF(TRIM(u.raw_artist), '') IS NOT NULL
     GROUP BY TRIM(u.raw_artist)
-    ORDER BY listened_ms DESC, play_session_count DESC, artist_name ASC
+    ORDER BY play_session_count DESC, listened_ms DESC, artist_name ASC
     LIMIT :limit
 """
 
@@ -1136,6 +1180,7 @@ data class HistoryPresentationRow(
 data class OwnerGenreSourceProjection(
     @androidx.room3.ColumnInfo(name = "local_track_ref_id") val localTrackRefId: String,
     @androidx.room3.ColumnInfo(name = "listened_ms") val listenedMs: Long,
+    @androidx.room3.ColumnInfo(name = "play_session_count") val playSessionCount: Long,
     @androidx.room3.ColumnInfo(name = "payload_json") val payloadJson: String,
 )
 
@@ -1418,12 +1463,9 @@ interface RecommendationPackDao {
          AND preference_track.local_user_track_ref_id = e.aggregate_local_id
          AND preference_track.server_profile_id = e.server_profile_id
          AND preference_track.deleted_at_ms IS NULL
-        LEFT JOIN listening_event listening
-          ON e.event_type = 'LISTENING_EVENT_RECORDED'
-         AND listening.listening_event_id = e.aggregate_local_id
-         AND listening.server_profile_id = e.server_profile_id
         LEFT JOIN user_track_ref listening_track
-          ON listening_track.local_user_track_ref_id = listening.local_user_track_ref_id
+          ON e.event_type = 'LISTENING_EVENT_RECORDED'
+         AND listening_track.local_user_track_ref_id = json_extract(e.payload_json, '$.local_user_track_ref_id')
          AND listening_track.server_profile_id = e.server_profile_id
          AND listening_track.deleted_at_ms IS NULL
         WHERE e.server_profile_id = :profileId
@@ -1642,12 +1684,12 @@ interface SearchDao {
         CASE WHEN json_type(m.payload_json,'$.fields.artist') IS NULL THEN coalesce(u.raw_artist, r.display_artist)
             ELSE json_extract(m.payload_json,'$.fields.artist') END AS artist,
         max(e.started_at_ms) AS lastPlayedMs
-        FROM listening_event e JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+        FROM """ + TRACK_LISTENS + """ e JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
             AND u.server_profile_id = e.server_profile_id AND u.deleted_at_ms IS NULL
         LEFT JOIN recording_projection r ON r.local_recording_id = u.local_recording_id AND r.is_deleted = 0
         LEFT JOIN track_metadata_projection m ON m.server_profile_id = u.server_profile_id
             AND m.local_user_track_ref_id = u.local_user_track_ref_id
-        WHERE e.server_profile_id = :profile AND e.played_ms > 0
+        WHERE e.server_profile_id = :profile
             AND (json_extract(m.payload_json, '$.fields.mb_recording_id') IN (:mbids)
                 OR (:artistId IS NOT NULL AND EXISTS (
                     SELECT 1 FROM catalog_artist_credit_link l

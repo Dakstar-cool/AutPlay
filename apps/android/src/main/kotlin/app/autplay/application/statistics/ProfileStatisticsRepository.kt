@@ -29,7 +29,8 @@ class ProfileStatisticsRepository(
                 metadataGenres(row.payloadJson).forEach { genre ->
                     val key = genre.lowercase(Locale.ROOT)
                     val previous = genres[key]
-                    genres[key] = OwnerTopGenre(previous?.genre ?: genre, (previous?.listenedMs ?: 0) + row.listenedMs)
+                    genres[key] = OwnerTopGenre(previous?.genre ?: genre, (previous?.listenedMs ?: 0) + row.listenedMs,
+                        (previous?.playSessionCount ?: 0) + row.playSessionCount)
                 }
             }
             page.lastOrNull()?.let { afterTrackId = it.localTrackRefId }
@@ -37,13 +38,14 @@ class ProfileStatisticsRepository(
         OwnerProfileStatistics(
             throughMs = through,
             listenedMs = dao.ownerListenedMs(owner, through),
-            topGenres = genres.values.sortedWith(compareByDescending<OwnerTopGenre> { it.listenedMs }.thenBy { it.genre }).take(5),
+            topGenres = genres.values.sortedWith(genrePlayRanking).take(5),
             topTracks = dao.ownerTopTracksSnapshot(owner, through, 5).map {
                 OwnerTopTrack(it.identityKey, it.title, it.artistName, it.playSessionCount, it.listenedMs)
             },
             topArtists = dao.ownerTopArtistsSnapshot(owner, through, 5).map {
                 OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs)
             },
+            byPlayCount = true,
         )
     }
 
@@ -97,6 +99,7 @@ data class OwnerProfileStatistics(
     val topArtists: List<OwnerTopArtist>,
     /** Null for standalone device history; present only for a checked server account response. */
     val accountId: String? = null,
+    val byPlayCount: Boolean = false,
 ) {
     init {
         require(listenedMs >= 0)
@@ -104,7 +107,10 @@ data class OwnerProfileStatistics(
     }
 }
 
-data class OwnerTopGenre(val genre: String, val listenedMs: Long)
+data class OwnerTopGenre(val genre: String, val listenedMs: Long, val playSessionCount: Long? = null)
+
+internal val genrePlayRanking = compareByDescending<OwnerTopGenre> { it.playSessionCount }
+    .thenByDescending { it.listenedMs }.thenBy { it.genre }
 
 data class OwnerTopTrack(
     /** Used only for stable in-memory rendering; never leaves the owner device. */

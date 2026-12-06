@@ -66,6 +66,7 @@ internal fun PlaybackTrackMetadata(
     trackId: String?,
     onOpenTitle: (() -> Unit)? = null,
     titleTestTag: String = "$testTagPrefix-track-title",
+    actions: (@Composable () -> Unit)? = null,
 ) {
     val name = artist?.takeIf { it.isNotBlank() } ?: if (artists.isNotEmpty()) {
         artists.joinToString(", ") { it.name }
@@ -91,6 +92,7 @@ internal fun PlaybackTrackMetadata(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        actions?.invoke()
     }
 }
 

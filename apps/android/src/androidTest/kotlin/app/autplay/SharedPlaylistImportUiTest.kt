@@ -70,9 +70,13 @@ class SharedPlaylistImportUiTest {
                     return node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
                 }
                 if (!runCatching { compose.waitUntil(4_000) { selectFromPicker(filename) } }.isSuccess) {
-                    check(selectFromPicker("Show roots") || selectFromPicker("Показать корни") ||
-                        selectFromPicker("Открыть меню навигации"))
-                    compose.waitUntil(5_000) { selectFromPicker("Downloads") || selectFromPicker("Загрузки") }
+                    compose.waitUntil(5_000) {
+                        selectFromPicker("Show roots") || selectFromPicker("Показать корневые папки") ||
+                            selectFromPicker("Показать корни") || selectFromPicker("Открыть меню навигации")
+                    }
+                    compose.waitUntil(5_000) {
+                        selectFromPicker("Downloads") || selectFromPicker("Скачанные") || selectFromPicker("Загрузки")
+                    }
                     compose.waitUntil(8_000) { selectFromPicker(filename) }
                 }
                 compose.waitUntil(10_000) { compose.onAllNodesWithText(name).fetchSemanticsNodes().isNotEmpty() }

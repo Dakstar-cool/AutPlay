@@ -90,6 +90,7 @@ internal fun CoreProductRouteRenderer(
     onPreviousTrack: () -> Unit = {},
     onNextTrack: () -> Unit = {},
     homeSwipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
+    onArtistCollapsed: (Boolean) -> Unit = {},
 ) {
     when (destination) {
         UiDestination.Home -> HomeProductScreen(
@@ -164,6 +165,7 @@ internal fun CoreProductRouteRenderer(
                 onDownload = actions.downloadTrack,
                 onRepairAccess = actions.repairAccess,
                 onOpenReview = actions.openReview,
+                onArtistCollapsed = onArtistCollapsed,
                 onOpenDetail = { target ->
                     if (target.kind == DetailKind.Track) actions.playTrack(target.stableId)
                     else actions.openDetail(target)

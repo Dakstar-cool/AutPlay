@@ -100,7 +100,6 @@ import app.autplay.ui.rememberSystemAnimationsEnabled
 import app.autplay.ui.HomeSwipeTargets
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
-import app.autplay.ui.UiDestination
 import app.autplay.ui.queue.QueueEditorPanel
 import app.autplay.ui.queue.QueueEditorUiActions
 import app.autplay.ui.queue.QueueEditorUiState
@@ -251,7 +250,6 @@ public fun NowPlayingScreen(
     onOpenHistory: (() -> Unit)? = null,
     transferId: String? = null,
     onToggleRoomPlayback: (() -> Unit)? = null,
-    onOpenWaveRoom: (() -> Unit)? = null,
     onShareTrack: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
     onOpenFallbackArtist: (() -> Unit)? = null,
@@ -285,7 +283,7 @@ public fun NowPlayingScreen(
                 AutPlayStateSurface(kind, stringResource(if (kind == AutPlayStateKind.Loading)
                     R.string.player_preparing else R.string.player_nothing_playing))
             }
-            PlayerTopBar(collapse, onOpenWaveRoom, onOpenSettings, Modifier.align(Alignment.TopStart))
+            PlayerTopBar(collapse, onOpenSettings, Modifier.align(Alignment.TopStart))
         }
         return
     }
@@ -373,23 +371,12 @@ public fun NowPlayingScreen(
             Column(Modifier.fillMaxSize()) {
                 PlayerTopBar(
                     onCollapse = collapse?.let { action -> { collapseMotion.collapse(animations, action) } },
-                    onOpenWaveRoom = onOpenWaveRoom,
                     onOpenSettings = onOpenSettings,
                     modifier = Modifier.background(backdrop.header)
                         .onGloballyPositioned { collapseHeaderBounds = it.boundsInRoot() },
                 ) {
                     IconButton(onClick = { sheet = PlayerSheet.Queue }, modifier = Modifier.testTag("player-open-queue")) {
                         AutPlayPlatformIcon(AutPlayIcon.Playlist, stringResource(R.string.queue_editor_title))
-                    }
-                    if (onAddToPlaylist != null) {
-                        IconButton(onClick = onAddToPlaylist, modifier = Modifier.testTag("player-add-to-playlist")) {
-                            Icon(painterResource(R.drawable.ic_autplay_add), stringResource(R.string.playlist_add_selected))
-                        }
-                    }
-                    if (onShareTrack != null) {
-                        IconButton(onClick = onShareTrack, modifier = Modifier.testTag("player-share-track")) {
-                            Icon(painterResource(R.drawable.ic_autplay_share), stringResource(R.string.track_share))
-                        }
                     }
                 }
                 val wash = remember(backdrop) { Brush.verticalGradient(listOf(backdrop.header, backdrop.surface)) }
@@ -433,6 +420,20 @@ public fun NowPlayingScreen(
                                 testTagPrefix = "player",
                                 onOpenArtists = openArtists.takeIf { artists.isNotEmpty() || onOpenFallbackArtist != null },
                                 trackId = state.localTrackRefId,
+                                actions = if (onShareTrack == null && onAddToPlaylist == null) null else ({
+                                    Row {
+                                        if (onShareTrack != null) {
+                                            IconButton(onClick = onShareTrack, modifier = Modifier.testTag("player-share-track")) {
+                                                Icon(painterResource(R.drawable.ic_autplay_share), stringResource(R.string.track_share))
+                                            }
+                                        }
+                                        if (onAddToPlaylist != null) {
+                                            IconButton(onClick = onAddToPlaylist, modifier = Modifier.testTag("player-add-to-playlist")) {
+                                                Icon(painterResource(R.drawable.ic_autplay_add), stringResource(R.string.playlist_add_selected))
+                                            }
+                                        }
+                                    }
+                                }),
                             )
                             PlaybackTimeline(state, onSeekBegin, onSeekUpdate) { onSeekCommit() }
                             DirectControlMessage(state)
@@ -470,7 +471,6 @@ public fun NowPlayingScreen(
 @Composable
 private fun PlayerTopBar(
     onCollapse: (() -> Unit)?,
-    onOpenWaveRoom: (() -> Unit)?,
     onOpenSettings: (() -> Unit)?,
     modifier: Modifier = Modifier,
     actions: @Composable RowScope.() -> Unit = {},
@@ -479,12 +479,6 @@ private fun PlayerTopBar(
         modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag("player-collapse-header"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (onOpenWaveRoom != null) {
-            AutPlayIconButton(
-                UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onOpenWaveRoom,
-                modifier = Modifier.testTag("player-listen-together"),
-            )
-        }
         IconButton(onClick = { onCollapse?.invoke() }, enabled = onCollapse != null) {
             Icon(painterResource(R.drawable.ic_autplay_expand), stringResource(R.string.player_collapse))
         }
@@ -494,7 +488,7 @@ private fun PlayerTopBar(
         )
         actions()
         if (onOpenSettings != null) {
-            AutPlayIconButton(UiDestination.Settings.icon, R.string.action_open_profile_settings, onOpenSettings)
+            AutPlayIconButton(AutPlayIcon.Settings, R.string.action_open_profile_settings, onOpenSettings)
         }
     }
 }

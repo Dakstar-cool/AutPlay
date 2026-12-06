@@ -108,17 +108,46 @@ interface PortableAccountDao {
     suspend fun cursors(account: String, profile: String): List<PortableAccountCursorEntity>
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND kind='LISTENING' ORDER BY record_id")
     fun observeListening(account: String): kotlinx.coroutines.flow.Flow<List<PortableAccountRecordEntity>>
-    @Query("""SELECT e.listening_event_id AS eventId,o.materialized_event_id AS materializedEventId,
+    @Query("""
+        WITH retained AS (
+            SELECT server_profile_id,listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,
+                track_duration_ms,excluded_from_taste,event_origin,context,created_at_ms
+            FROM listening_event WHERE server_profile_id=:profile AND listening_event_id>:after
+            UNION ALL
+            SELECT server_profile_id,listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,
+                track_duration_ms,excluded_from_taste,event_origin,context,created_at_ms
+            FROM portable_listening_pending WHERE server_profile_id=:profile AND listening_event_id>:after
+        ), sources AS (
+            SELECT * FROM retained
+            UNION ALL
+            SELECT :profile,o.local_change_id,json_extract(o.payload_json,'$.local_user_track_ref_id'),
+                json_extract(o.payload_json,'$.started_at_ms'),json_extract(o.payload_json,'$.played_ms'),
+                json_extract(o.payload_json,'$.track_duration_ms'),json_extract(o.payload_json,'$.excluded_from_taste'),
+                json_extract(o.payload_json,'$.event_origin'),json_extract(o.payload_json,'$.context'),o.occurred_at_ms
+            FROM local_mutation_outbox o
+            WHERE o.event_type='LISTENING_EVENT_RECORDED' AND o.local_change_id>:after AND o.occurred_at_ms>=:since
+              AND o.materialization_state=CASE WHEN :profile='legacy-unscoped' THEN 'UNMATERIALIZED' ELSE 'MATERIALIZED' END
+              AND NOT EXISTS (SELECT 1 FROM retained r WHERE r.listening_event_id=o.local_change_id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM portable_account_scope s JOIN portable_listening_alias a ON a.account_id=s.account_id
+                  WHERE s.profile_id=:profile AND a.event_id IN (o.local_change_id,o.materialized_event_id)
+              )
+        )
+        SELECT e.listening_event_id AS eventId,o.materialized_event_id AS materializedEventId,
         coalesce(u.server_recording_id,u.server_user_track_ref_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,
         u.raw_title AS title,u.raw_artist AS artist,m.payload_json AS metadata,
         e.started_at_ms AS startedAtMs,e.played_ms AS playedMs,e.track_duration_ms AS durationMs,
         e.excluded_from_taste AS excluded,e.event_origin AS origin,e.context AS context,e.created_at_ms AS updatedAtMs
-        FROM listening_event e JOIN user_track_ref u ON u.local_user_track_ref_id=e.local_user_track_ref_id
+        FROM sources e JOIN user_track_ref u ON u.local_user_track_ref_id=e.local_user_track_ref_id
         LEFT JOIN local_mutation_outbox o ON o.local_change_id=e.listening_event_id
         LEFT JOIN track_metadata_projection m ON m.local_user_track_ref_id=u.local_user_track_ref_id AND m.server_profile_id=u.server_profile_id
         WHERE e.server_profile_id=:profile AND u.server_profile_id=:profile AND e.created_at_ms>=:since AND e.listening_event_id>:after
         ORDER BY e.listening_event_id LIMIT :limit""")
     suspend fun localListeningPage(profile: String, since: Long, after: String, limit: Int): List<PortableLocalListeningRow>
+    @Query("DELETE FROM portable_listening_pending WHERE server_profile_id=:profile AND listening_event_id IN (:ids)")
+    suspend fun removeCapturedListens(profile: String, ids: List<String>)
+    @Query("UPDATE portable_listening_pending SET server_profile_id=:profile WHERE server_profile_id='legacy-unscoped' AND listening_event_id=:id")
+    suspend fun movePendingListen(id: String, profile: String)
     // A projected track's local ID is derived from its server reference. Sending it as
     // a new portable key would create another reference every time the preference is pulled.
     @Query("""SELECT p.local_user_track_ref_id AS id,

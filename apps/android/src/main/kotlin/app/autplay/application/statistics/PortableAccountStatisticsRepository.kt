@@ -131,15 +131,16 @@ internal class PortableStatisticsAccumulator(private val accountId: String, priv
             }.distinctBy { it.lowercase(Locale.ROOT) }.forEach { genre ->
                 val key = genre.lowercase(Locale.ROOT)
                 val previous = genres[key]
-                genres[key] = OwnerTopGenre(previous?.genre ?: genre, Math.addExact(previous?.listenedMs ?: 0, played))
+                genres[key] = OwnerTopGenre(previous?.genre ?: genre, Math.addExact(previous?.listenedMs ?: 0, played),
+                    (previous?.playSessionCount ?: 0) + 1)
             }
         }
         return OwnerProfileStatistics(throughMs = through, listenedMs = listened,
-            topGenres = genres.values.sortedWith(compareByDescending<OwnerTopGenre> { it.listenedMs }.thenBy { it.genre }).take(5),
+            topGenres = genres.values.sortedWith(genrePlayRanking).take(5),
             topTracks = tracks.map { (key, value) -> OwnerTopTrack(key, value.title, value.artist, value.count, value.played) }
-                .sortedWith(compareByDescending<OwnerTopTrack> { it.listenedMs }.thenByDescending { it.playSessionCount }.thenBy { it.identityKey }).take(5),
-            topArtists = artists.values.sortedWith(compareByDescending<OwnerTopArtist> { it.listenedMs }.thenByDescending { it.playSessionCount }.thenBy { it.artistName }).take(5),
-            accountId = accountId)
+                .sortedWith(compareByDescending<OwnerTopTrack> { it.playSessionCount }.thenByDescending { it.listenedMs }.thenBy { it.identityKey }).take(5),
+            topArtists = artists.values.sortedWith(compareByDescending<OwnerTopArtist> { it.playSessionCount }.thenByDescending { it.listenedMs }.thenBy { it.artistName }).take(5),
+            accountId = accountId, byPlayCount = true)
     }
 }
 

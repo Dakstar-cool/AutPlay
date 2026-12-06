@@ -195,6 +195,13 @@
     <string name="history_played_duration">Played %1$s</string>
     <string name="history_taste_excluded">Excluded from Taste Profile</string>
     <string name="history_load_more">Load earlier listens</string>
+    <plurals name="history_recent_limit">
+        <item quantity="one">Up to %1$d recent listen</item>
+        <item quantity="other">Up to %1$d recent listens</item>
+    </plurals>
+    <string name="about_secret_frequency">Secret frequency found</string>
+    <string name="about_secret_frequency_caption">You tuned into the developers’ wave.</string>
+    <string name="about_open_github">AutPlay on GitHub</string>
     <string name="history_loading_more">Loading…</string>
     <string name="import_job_state">Job state: %1$s</string>
     <string name="import_pause">Pause import</string>

@@ -288,7 +288,7 @@ public fun HomeProductScreen(
         currentTrackRefId = currentTrackRefId,
         currentTrackLiked = currentTrackLiked,
     )
-    val showArtwork = heroState.hasActivePlayback && heroState.isPlaying
+    val showArtwork = heroState.hasActivePlayback && (heroState.isPlaying || heroState.playPauseEnabled)
     val myWaveTitle = stringResource(R.string.home_my_wave)
     val namedWaveTitle = heroState.waveGenre?.let(::homeWaveGenreLabel)?.let { stringResource(it) }
         ?: heroState.queueArtist?.let { stringResource(R.string.artist_popular_playing, it) }
@@ -335,7 +335,7 @@ public fun HomeProductScreen(
                         onPrevious = onPreviousTrack,
                         onNext = onNextTrack,
                         artists = heroArtists,
-                        waveTitle = namedWaveTitle ?: myWaveTitle.takeIf { heroState.isPersonalWave },
+                        waveTitle = namedWaveTitle ?: myWaveTitle,
                         onReturnToMyWave = returnToMyWave,
                         returnToMyWaveEnabled = myWaveAllowed,
                     )
@@ -716,6 +716,15 @@ public fun LibraryProductScreen(
     Column(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding() + 4.dp)) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LibraryImportAction(state.importingLocalTrack, onAddLocal, onRepairAccess, onOpenReview)
+            AutPlayIconButton(AutPlayIcon.Download, R.string.nav_downloads, onOpenDownloads,
+                modifier = Modifier.testTag("library-top-downloads"))
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -729,7 +738,8 @@ public fun LibraryProductScreen(
                     query = it.take(200)
                 },
                 singleLine = true,
-                label = { Text(stringResource(R.string.personal_library_search)) },
+                placeholder = { Text(stringResource(R.string.personal_library_search)) },
+                leadingIcon = { AutPlayPlatformIcon(AutPlayIcon.Search, null) },
                 modifier = Modifier.weight(1f).testTag("personal-library-search"),
                 trailingIcon = if (query.isEmpty()) null else { {
                     androidx.compose.material3.TextButton(onClick = { query = "" }) {
@@ -737,8 +747,6 @@ public fun LibraryProductScreen(
                     }
                 } },
             )
-            LibraryImportAction()
-            if (overview) LibraryAddLocalAction(state.importingLocalTrack, onAddLocal)
         }
         if (overview) {
             LibraryOverview(

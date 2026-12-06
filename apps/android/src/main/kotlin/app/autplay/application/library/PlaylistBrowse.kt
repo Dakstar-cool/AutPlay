@@ -7,8 +7,8 @@ data class CorePlaylistOrderEntry(
     val unavailable: Boolean,
 )
 
-internal const val PLAYLIST_PAGE_SIZE = 64
-private const val PLAYLIST_PREFETCH_ROWS = 20
+internal const val PLAYLIST_PAGE_SIZE = 100
+private const val LARGE_PLAYLIST_THRESHOLD = 300
 
 internal data class PlaylistViewport(
     val anchorId: String? = null,
@@ -25,9 +25,11 @@ internal data class PlaylistViewport(
     fun pages(orderSize: Int): IntRange {
         if (orderSize == 0) return IntRange.EMPTY
         val lastEntry = orderSize - 1
-        val start = (firstIndex - PLAYLIST_PREFETCH_ROWS).coerceIn(0, lastEntry) / PLAYLIST_PAGE_SIZE
-        val end = (lastIndex + PLAYLIST_PREFETCH_ROWS).coerceIn(0, lastEntry) / PLAYLIST_PAGE_SIZE
-        return start..maxOf(start, end)
+        val lastPage = lastEntry / PLAYLIST_PAGE_SIZE
+        if (orderSize <= LARGE_PLAYLIST_THRESHOLD) return 0..lastPage
+        val firstVisible = firstIndex.coerceIn(0, lastEntry) / PLAYLIST_PAGE_SIZE
+        val lastVisible = lastIndex.coerceIn(0, lastEntry) / PLAYLIST_PAGE_SIZE
+        return (firstVisible - 1).coerceAtLeast(0)..maxOf(firstVisible + 1, lastVisible).coerceAtMost(lastPage)
     }
 }
 

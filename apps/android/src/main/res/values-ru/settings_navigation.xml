@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_screen_title">Настройки</string>
     <string name="settings_account_devices">Аккаунт и устройства</string>
     <string name="settings_sound_playback">Звук и воспроизведение</string>
     <string name="settings_phone_music">Музыка на телефоне</string>

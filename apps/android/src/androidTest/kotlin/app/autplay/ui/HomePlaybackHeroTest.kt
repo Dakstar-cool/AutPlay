@@ -96,8 +96,8 @@ class HomePlaybackHeroTest {
         val title = composeRule.onNodeWithTag("home-track-title").getUnclippedBoundsInRoot()
         val artistBounds = artist.getUnclippedBoundsInRoot()
         composeRule.onNodeWithTag("hero-artist-avatar", useUnmergedTree = true).assertDoesNotExist()
-        assertTrue(artistBounds.bottom <= cover.top)
-        assertTrue(cover.bottom <= title.top)
+        assertTrue(cover.bottom <= artistBounds.top)
+        assertTrue(artistBounds.bottom <= title.top)
         artist.performClick()
         composeRule.onNodeWithTag("home-track-title")
             .performTouchInput { click(center) }

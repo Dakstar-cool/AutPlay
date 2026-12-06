@@ -62,6 +62,7 @@ fun OwnerProfileStatisticsCard(
         }
         val statistics = state.snapshot
         if (statistics != null) {
+            val byPlays = statistics.byPlayCount
             Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(R.string.profile_stats_listened_time), style = MaterialTheme.typography.labelLarge,
                     color = AutPlayTokens.colors.mutedText)
@@ -71,27 +72,33 @@ fun OwnerProfileStatisticsCard(
                     color = AutPlayTokens.colors.mutedText)
             }
             if (statistics.listenedMs == 0L) Text(stringResource(R.string.statistics_empty))
+            Text(stringResource(if (byPlays) R.string.profile_stats_rank_plays else R.string.profile_stats_rank_time),
+                style = MaterialTheme.typography.labelLarge, color = AutPlayTokens.colors.mutedText)
             RankingSection(stringResource(R.string.profile_stats_top_genres), statistics.topGenres.isEmpty(),
                 stringResource(R.string.profile_stats_genres_empty)) {
-                Text(stringResource(R.string.profile_stats_genres_note), style = MaterialTheme.typography.bodySmall,
+                Text(stringResource(if (byPlays) R.string.profile_stats_genres_play_note else R.string.profile_stats_genres_note),
+                    style = MaterialTheme.typography.bodySmall,
                     color = AutPlayTokens.colors.mutedText)
-                statistics.topGenres.forEachIndexed { index, genre ->
-                    RankingRow(index + 1, genre.genre, null, genre.listenedMs, statistics.topGenres.first().listenedMs)
+                statistics.topGenres.take(3).forEachIndexed { index, genre ->
+                    RankingRow(index + 1, genre.genre, null, genre.listenedMs, statistics.topGenres.first().listenedMs,
+                        genre.playSessionCount.takeIf { byPlays }, statistics.topGenres.first().playSessionCount)
                 }
             }
             RankingSection(stringResource(R.string.profile_stats_top_tracks), statistics.topTracks.isEmpty(),
                 stringResource(R.string.profile_stats_tracks_empty)) {
-                statistics.topTracks.forEachIndexed { index, track ->
+                statistics.topTracks.take(3).forEachIndexed { index, track ->
                     RankingRow(index + 1, track.title ?: stringResource(R.string.track_untitled),
                         track.artistName ?: stringResource(R.string.library_unknown_artist),
-                        track.listenedMs, statistics.topTracks.first().listenedMs)
+                        track.listenedMs, statistics.topTracks.first().listenedMs,
+                        track.playSessionCount.takeIf { byPlays }, statistics.topTracks.first().playSessionCount)
                 }
             }
             RankingSection(stringResource(R.string.profile_stats_top_artists), statistics.topArtists.isEmpty(),
                 stringResource(R.string.profile_stats_artists_empty)) {
-                statistics.topArtists.forEachIndexed { index, artist ->
+                statistics.topArtists.take(3).forEachIndexed { index, artist ->
                     RankingRow(index + 1, artist.artistName ?: stringResource(R.string.library_unknown_artist),
-                        null, artist.listenedMs, statistics.topArtists.first().listenedMs)
+                        null, artist.listenedMs, statistics.topArtists.first().listenedMs,
+                        artist.playSessionCount.takeIf { byPlays }, statistics.topArtists.first().playSessionCount)
                 }
             }
         } else if (!state.loading && !state.refreshFailed) {
@@ -133,7 +140,15 @@ private fun RankingSection(title: String, empty: Boolean, emptyText: String, con
 }
 
 @Composable
-private fun RankingRow(rank: Int, title: String, subtitle: String?, listenedMs: Long, maximumMs: Long) {
+private fun RankingRow(
+    rank: Int,
+    title: String,
+    subtitle: String?,
+    listenedMs: Long,
+    maximumMs: Long,
+    plays: Long?,
+    maximumPlays: Long?,
+) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
         Text(rank.toString(), modifier = Modifier.widthIn(min = 20.dp), style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.primary)
@@ -141,9 +156,12 @@ private fun RankingRow(rank: Int, title: String, subtitle: String?, listenedMs: 
             Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodySmall,
                 color = AutPlayTokens.colors.mutedText, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(ownerDurationText(listenedMs), style = MaterialTheme.typography.labelMedium, color = AutPlayTokens.colors.mutedText)
+            Text(plays?.let { sessionCountText(it) } ?: ownerDurationText(listenedMs),
+                style = MaterialTheme.typography.labelMedium, color = AutPlayTokens.colors.mutedText)
+            val value = plays ?: listenedMs
+            val maximum = if (plays == null) maximumMs else requireNotNull(maximumPlays)
             Box(Modifier.fillMaxWidth().height(3.dp).clip(MaterialTheme.shapes.small).background(AutPlayTokens.colors.border)) {
-                Box(Modifier.fillMaxWidth((listenedMs.toDouble() / maximumMs.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f))
+                Box(Modifier.fillMaxWidth((value.toDouble() / maximum.coerceAtLeast(1)).toFloat().coerceIn(0f, 1f))
                     .height(3.dp).background(MaterialTheme.colorScheme.primary))
             }
         }

@@ -41,6 +41,19 @@ internal fun rememberPlayerArtworkBackdrop(bitmap: Bitmap?): PlayerArtworkBackdr
 }
 
 // Keep small labels legible even for nearly white covers in dark mode or black covers in light mode.
+@Composable
+internal fun rememberArtworkRouteTint(bitmap: Bitmap?): Color {
+    val tint = rememberArtworkPalette(bitmap)?.dominant
+    val colors = MaterialTheme.colorScheme
+    val base = colors.background
+    return remember(tint, colors) {
+        readableTint(
+            tint ?: colors.primary, base, if (base.luminance() < 0.5f) .19f else .14f,
+            listOf(colors.onSurface, colors.onSurfaceVariant, colors.primary),
+        )
+    }
+}
+
 private fun readableTint(tint: Color, base: Color, strength: Float, foregrounds: List<Color>): Color {
     var alpha = strength
     while (alpha > 0.01f) {

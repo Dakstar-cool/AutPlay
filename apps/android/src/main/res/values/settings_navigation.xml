@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_screen_title">Settings</string>
     <string name="settings_account_devices">Account and devices</string>
     <string name="settings_sound_playback">Sound and playback</string>
     <string name="settings_phone_music">Music on this phone</string>
