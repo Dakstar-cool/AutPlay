@@ -342,8 +342,8 @@ internal fun rememberArtistRanking(context: android.content.Context, binding: ap
             recent.put(artist, android.os.SystemClock.elapsedRealtime() to value)
         }
         try {
-            val cached = dao.catalogPage(profile, key)
-            val previous = cached ?: dao.catalogPage(profile, "ranking:${binding.userId.value}:$artist")
+            val cached = tryCatalogCache { dao.catalogPage(profile, key) }
+            val previous = cached ?: tryCatalogCache { dao.catalogPage(profile, "ranking:${binding.userId.value}:$artist") }
             val prior = previous?.let { row -> withContext(Dispatchers.Default) {
                 runCatching {
                     val json = kotlinx.serialization.json.Json.parseToJsonElement(row.document) as kotlinx.serialization.json.JsonObject

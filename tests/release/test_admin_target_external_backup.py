@@ -377,9 +377,8 @@ def test_remote_reporter_preserves_completion_across_runs(monkeypatch: pytest.Mo
     )
     reporter.update("RUNNING", **fields)
     previous_marker = documents["last-success.json"]
-    assert tool.datetime.fromisoformat(previous_marker["completed_at"]) == tool.datetime.fromisoformat(
-        old_success
-    )
+    recorded_success = tool.datetime.fromisoformat(previous_marker["completed_at"])
+    assert recorded_success == tool.datetime.fromisoformat(old_success)
     reporter.update("FAILED", **fields)
     assert documents["last-success.json"] == previous_marker
     reporter.update("COMPLETED", **fields)

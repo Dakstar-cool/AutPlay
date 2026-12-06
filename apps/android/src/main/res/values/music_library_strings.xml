@@ -54,6 +54,14 @@
     <string name="catalogue_vault_count">In Vault %1$d of %2$d</string>
     <string name="catalogue_in_vault">In Vault</string>
     <string name="catalog_download_artist">Load discography into Vault</string>
+    <string name="catalog_download_artist_vault_label">Vault</string>
+    <string name="catalog_download_destination">Where should this be saved?</string>
+    <string name="catalog_download_artist_vault_only">Vault only</string>
+    <string name="catalog_download_artist_vault_and_phone">Vault and phone</string>
+    <string name="catalog_download_artist_phone">Save to phone</string>
+    <string name="catalog_download_artist_phone_after_vault">Phone download starts when the Vault is ready</string>
+    <string name="catalog_download_artist_phone_working">Downloading to phone</string>
+    <string name="catalog_download_artist_phone_count">On phone: %1$d of %2$d</string>
     <string name="catalog_download_release">Download album</string>
     <string name="catalog_download_track">Download track</string>
     <string name="catalog_download_vault_complete">Vault download complete</string>
@@ -67,6 +75,11 @@
     <string name="download_partial">Saved %1$d of %2$d · Retry</string>
     <string name="download_no_vault_audio">No Vault audio available for these tracks</string>
     <string name="download_saved_count">Saved %1$d of %2$d</string>
+    <string name="download_wait_under_minute">Under a minute remaining</string>
+    <string name="download_wait_range">%1$d–%2$d min</string>
+    <string name="download_wait_remaining">Approx. %1$s remaining</string>
+    <string name="download_wait_sources">Source search · approx. %1$s remaining</string>
+    <string name="download_wait_sources_under_minute">Source search · under a minute remaining</string>
     <string name="download_retry_inline">Download failed · Retry</string>
     <string name="download_bytes_of">%1$s of %2$s</string>
     <string name="download_catalog_found">Searching the catalog · Tracks found: %1$d</string>

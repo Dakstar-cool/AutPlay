@@ -53,7 +53,7 @@ class ApiMetricsPeers:
 
     def read(self) -> tuple[tuple[ApiMetricPoint, ...], int]:
         proof = metrics_window_proof(self.secret, int(time()) // 60)
-        buckets = []
+        buckets: list[ApiWindowBucket] = []
         missing = 0
         for host, port in self.addresses:
             connection = HTTPConnection(host, port, timeout=1.0)

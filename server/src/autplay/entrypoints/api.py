@@ -450,6 +450,16 @@ def create_app(
     internet_sources = InternetMusicService(
         sessionmaker(engine, class_=Session, expire_on_commit=False), uploads
     )
+    catalogue_acquisition = (
+        AcquisitionControlService(
+            resolved_settings.catalogue_acquisition_control_root,
+            catalogue_owner=resolved_settings.catalogue_acquisition_owner_id,
+        )
+        if music_discovery
+        and catalogue_context
+        and resolved_settings.catalogue_acquisition_control_root is not None
+        else None
+    )
     api_router.include_router(
         create_music_router(
             internet_sources,
@@ -466,6 +476,7 @@ def create_app(
                 catalogue_context,
                 internet_sources,
                 bulk_slots=catalog_bulk_slots(),
+                catalogue_acquisition=catalogue_acquisition,
             )
             if music_discovery and catalogue_context
             else None,

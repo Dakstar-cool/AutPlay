@@ -101,6 +101,9 @@ internal fun DownloadsScreen(
                         else -> stringResource(if (download.running) R.string.music_downloading else R.string.download_state_queued)
                     }
                     Text(label, style = MaterialTheme.typography.bodyMedium)
+                    val estimate = collectionWaitLabel(download.target.operationId,
+                        progress?.waitSample(download.waitReason).takeUnless { download.target.paused })
+                    if (estimate != null) Text(estimate, style = MaterialTheme.typography.bodyMedium)
                     val fraction = progress?.savedFraction
                     if (fraction != null) androidx.compose.material3.LinearProgressIndicator(progress = { fraction.toFloat() }, modifier = Modifier.fillMaxWidth())
                     else if (!download.target.paused) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())

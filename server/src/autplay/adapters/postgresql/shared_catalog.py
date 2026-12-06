@@ -69,9 +69,22 @@ OWNER_AUDIO = """
           AND vr.verified_at IS NOT NULL)
 """
 
+
 # A catalog download confirms the owner's choice of audio for this public recording.
 # A free-form source search by itself does not establish that association.
-OWNER_CATALOG_DOWNLOAD = f"""
+def owner_catalog_download(owner_sql: str, mbids_sql: str) -> str:
+    return f"""
+    WITH operator_matches AS MATERIALIZED (
+        SELECT op.user_id, item.mbid, (item.download->>'operator_ref')::uuid AS ref_id
+        FROM discovery.catalog_download op
+        CROSS JOIN LATERAL jsonb_each(
+          CASE WHEN jsonb_typeof(op.document->'recordings') = 'object'
+            THEN op.document->'recordings' ELSE '{{}}'::jsonb END
+        ) AS item(mbid, download)
+        WHERE op.user_id={owner_sql} AND item.mbid=ANY({mbids_sql})
+          AND item.download->>'state'='vault'
+          AND pg_input_is_valid(item.download->>'operator_ref', 'uuid')
+    )
     SELECT a.user_id, ctx.card->>'recording_mbid' AS mbid, own.recording_id, own.audio_variant_id
     FROM discovery.internet_acquisition a
       JOIN discovery.internet_search_context sc USING (user_id, search_id)
@@ -79,13 +92,30 @@ OWNER_CATALOG_DOWNLOAD = f"""
       JOIN library.user_track_ref source ON source.user_track_ref_id=a.user_track_ref_id
         AND source.user_id=a.user_id AND source.deleted_at IS NULL
       JOIN ({OWNER_AUDIO}) own ON own.user_id=a.user_id AND own.recording_id=source.recording_id
-    WHERE a.state='READY' AND EXISTS (
+    WHERE a.user_id={owner_sql} AND ctx.card->>'recording_mbid'=ANY({mbids_sql})
+      AND a.state='READY' AND EXISTS (
         SELECT FROM discovery.catalog_download op WHERE op.user_id=a.user_id
           AND op.document->'recordings'->(ctx.card->>'recording_mbid')->>'acquisition'
             = a.acquisition_id::text)
-"""
+    UNION ALL
+    SELECT match.user_id, match.mbid, own.recording_id, own.audio_variant_id
+    FROM operator_matches match
+      JOIN library.user_track_ref source ON source.user_track_ref_id=match.ref_id
+        AND source.user_id=match.user_id AND source.deleted_at IS NULL
+        AND source.resolution_status='RESOLVED'
+      JOIN library.library_entry entry ON entry.user_track_ref_id=source.user_track_ref_id
+        AND entry.user_id=match.user_id AND entry.removed_at IS NULL
+        AND entry.availability_status='VAULT'
+      JOIN LATERAL (
+        SELECT recording_id, audio_variant_id FROM ({OWNER_AUDIO}) own
+        WHERE own.user_id=match.user_id AND own.recording_id=source.recording_id
+        LIMIT 1
+      ) own ON true
+    """
 
-ACCOUNT_CATALOG = f"""
+
+def account_catalog(download_sql: str) -> str:
+    return f"""
     SELECT u.user_id, u.user_track_ref_id, published.recording_id, published.audio_variant_id
     FROM library.user_track_ref u
     JOIN library.user_track_ref_external_reference link USING (user_track_ref_id)
@@ -107,8 +137,9 @@ ACCOUNT_CATALOG = f"""
          WHERE own.user_id=u.user_id AND own.recording_id=x.recording_id
         UNION SELECT recording_id, audio_variant_id FROM ({PUBLISHED_AUDIO}) pub
           WHERE pub.recording_id=x.recording_id
-        UNION SELECT recording_id, audio_variant_id FROM ({OWNER_CATALOG_DOWNLOAD}) download
-          WHERE download.user_id=u.user_id AND download.mbid=x.external_id
+        UNION SELECT recording_id, audio_variant_id
+          FROM ({download_sql}) download
+          WHERE download.mbid=x.external_id
             AND (x.recording_id IS NULL OR x.recording_id=download.recording_id)
     ) playable ON true
     WHERE u.deleted_at IS NULL AND (u.recording_id IS NULL OR u.recording_id=playable.recording_id)
@@ -127,6 +158,9 @@ ACCOUNT_CATALOG = f"""
     ) a ON true
     WHERE u.deleted_at IS NULL AND u.recording_id IS NULL
 """
+
+
+ACCOUNT_CATALOG = account_catalog(owner_catalog_download("u.user_id", "ARRAY[x.external_id]"))
 
 
 def enable_bridge_catalog(session: Session) -> int:

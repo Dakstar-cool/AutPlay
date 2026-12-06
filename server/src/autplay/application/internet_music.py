@@ -223,15 +223,18 @@ class InternetMusicService:
             if previous is None:
                 return None
             result = self._search_view(previous)
-            failed = set(
-                session.scalars(
-                    select(InternetAcquisitionRow.candidate_id).where(
-                        InternetAcquisitionRow.user_id == principal.user_id,
-                        InternetAcquisitionRow.search_id == previous.search_id,
-                        InternetAcquisitionRow.state == "FAILED",
-                    )
+            acquisitions = session.scalars(
+                select(InternetAcquisitionRow).where(
+                    InternetAcquisitionRow.user_id == principal.user_id,
+                    InternetAcquisitionRow.search_id == previous.search_id,
                 )
             )
+            # A provider or ingest job can fail while the acquisition is still in progress.
+            failed = {
+                row.candidate_id
+                for row in acquisitions
+                if self._status_view(session, row)["state"] == "FAILED"
+            }
             excluded_ids = failed | excluded
             result["candidates"] = [
                 item for item in result["candidates"] if item["candidate_id"] not in excluded_ids

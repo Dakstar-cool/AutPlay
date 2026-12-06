@@ -6,6 +6,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -14,6 +15,7 @@ from local_music_acquisition.models import AcquiredArtifact, ProviderFailure, Pr
 from local_music_acquisition.orchestrator import DownloadSession, PlaylistDownloadError
 from local_music_acquisition.queue_cli import main as queue_main
 from local_music_acquisition.queue_store import exclusive_lock, read_json, write_json
+from local_music_acquisition.source_metadata import native_metadata
 
 
 class Provider:
@@ -64,6 +66,42 @@ def test_resume_deduplicates_rows_and_verifies_real_audio(tmp_path: Path, audio:
     assert len(list(output.glob("tracks/*/*/*.wav"))) == 1
     assert "Artist" not in json.dumps(second)
     assert str(tmp_path) not in json.dumps(second)
+
+
+def test_catalogue_job_rejects_mismatched_download_before_publishing(tmp_path, audio):
+    recording = str(uuid4())
+    root, output = setup_queue(
+        tmp_path,
+        (
+            "recording_mbid\tartist\ttitle\talbum\tduration_ms\n"
+            f"{recording}\tArtist\tTrack\t\t12000\n"
+        ),
+    )
+    first, second = Provider(audio), Provider(audio)
+    first.name = "jamendo"
+    first.source_metadata = native_metadata(
+        first.name, "11", {"title": "Other", "artist": "Artist"}
+    )
+    second.name = "soundcloud"
+    second.source_metadata = native_metadata(
+        second.name, "12", {"title": "Track", "artist": "Artist"}
+    )
+    assert queue.run_queue(root, providers=(first, second))["downloaded"] == 1
+    assert first.calls == second.calls == 1
+    expected = {
+        "provider": "soundcloud",
+        "sha256": hashlib.sha256(audio).hexdigest(),
+        "title": "Track",
+        "artist": "Artist",
+        "duration_ms": 12000,
+    }
+    assert queue.catalogue_pass_receipts(root)[recording] == expected
+    manifest_path = root / "queue.json"
+    manifest = read_json(manifest_path)
+    manifest["output"] = str(tmp_path / "container-output")
+    write_json(manifest_path, manifest)
+    assert queue.catalogue_pass_receipts(root, output=output)[recording] == expected
+    assert next((output / "tracks").glob("*/soundcloud/track.wav")).read_bytes() == audio
 
 
 def test_native_evidence_survives_atomic_receipt_restart_without_redownload(tmp_path, audio):

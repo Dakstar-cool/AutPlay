@@ -4,9 +4,6 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
-from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import sessionmaker
-
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
 from autplay.application.admin_views import AdminViewService
 from autplay.domain.admin_views import (
@@ -20,6 +17,8 @@ from autplay.domain.web_admin import WebActor, WebAdminError
 from autplay.web.presentation import dashboard_context
 from autplay.web.renderer import AdminTemplateRenderer, read_static_asset
 from autplay.web.vault import vault_context
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import sessionmaker
 
 from .test_admin_web_http import _client, _Views
 

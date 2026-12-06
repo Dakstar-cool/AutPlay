@@ -8,9 +8,6 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
-from starlette.testclient import TestClient
-
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import LoginChallenge
 from autplay.domain.admin_commands import AdminCommand
@@ -38,6 +35,8 @@ from autplay.entrypoints.admin_web_http import (
     create_admin_web_router,
 )
 from autplay.web.renderer import AdminTemplateRenderer
+from fastapi import FastAPI
+from starlette.testclient import TestClient
 
 
 class _Renderer:

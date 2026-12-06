@@ -545,18 +545,25 @@ public fun SearchProductScreen(
         item(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
         if (state.kind == LibrarySearchKind.Artist) {
             if (state.query.isNotBlank() && (state.searched || state.vaultSearched)) {
+                val internetActive = internetRequest > 0 && internetQuery == state.query
+                if (internetActive) item(key = "search:artist-catalogue") {
+                    InternetMusicSearchSection(internetQuery, internetRequest, state.kind,
+                        onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog)
+                }
                 items(state.artistMatches, key = { "artist:${it.id}" }) { artist ->
                     ArtistCard(artist) { onOpenArtist(artist.id) }
                 }
-                if (state.artistMatches.isEmpty()) item { Text(stringResource(R.string.search_empty)) }
-                if (state.vaultAvailable) item {
-                    OutlinedButton(onClick = { internetQuery = state.query; internetRequest++ }) {
+                if (state.artistMatches.isEmpty() && !internetActive) item {
+                    Text(stringResource(R.string.search_empty))
+                }
+                if (state.vaultAvailable && !internetActive) item {
+                    OutlinedButton(onClick = {
+                        internetQuery = state.query
+                        internetRequest++
+                        listState.requestScrollToItem(0)
+                    }) {
                         Text(stringResource(R.string.music_search_internet))
                     }
-                }
-                if (internetRequest > 0 && internetQuery == state.query) item {
-                    InternetMusicSearchSection(internetQuery, internetRequest, state.kind,
-                        onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog)
                 }
             }
             return@LazyColumn

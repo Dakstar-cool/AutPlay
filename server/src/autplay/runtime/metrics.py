@@ -185,10 +185,15 @@ def api_window_points(buckets: Iterable[ApiWindowBucket]) -> tuple[ApiMetricPoin
     points = []
     for minute in range(current - _API_WINDOW_MINUTES + 1, current + 1):
         started = datetime.fromtimestamp(minute * 60, UTC)
-        sample = samples.get(minute)
+        sample_at_minute = samples.get(minute)
         points.append(
-            ApiMetricPoint(started, sample.requests, sample.server_errors, sample.p95_ms())
-            if sample is not None
+            ApiMetricPoint(
+                started,
+                sample_at_minute.requests,
+                sample_at_minute.server_errors,
+                sample_at_minute.p95_ms(),
+            )
+            if sample_at_minute is not None
             else ApiMetricPoint(started, 0, 0, None)
         )
     return tuple(points)

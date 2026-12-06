@@ -32,12 +32,28 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
         val kind = inputData.getString("kind") ?: return Result.failure()
         val id = inputData.getString("id") ?: return Result.failure()
         val start = inputData.getBoolean("start", false)
+        val vaultStage = kind == "artist" || inputData.getBoolean("vaultStage", false)
         var advances = 0
         var lastProgress: CatalogDownloadProgress? = null
         return try {
             val binding = ClientEventBinding(user, device, profile)
-            if (kind == "playlist" || kind == "library_release") return downloadLibrary(binding, operation)
+            val localCollection = kind in setOf("playlist", "library_release", "library_track")
+            if (localCollection && !vaultStage) return downloadLibrary(binding, operation)
+            if (kind == "library_phone") {
+                val vault = batches.result(id) ?: return Result.failure()
+                val ordered = batches.requestedInOrder(id).filter { it in vault.refs }
+                return downloadLibrary(binding, operation, ordered, vault.unavailable)
+            }
             val server = AutPlayRuntime.serverFeatures(applicationContext, binding)
+            if (localCollection) return saveLibraryToVault(binding, server, operation)
+            if (kind == "catalog_phone") {
+                checkBinding(binding)
+                val summary = CatalogDownloadProgress.from(server.catalogDownload(id, "status"))
+                if (summary?.phase != "complete") {
+                    return Result.failure(workDataOf("error" to "catalog_download_incomplete"))
+                }
+                return downloadFiles(binding, server, id, summary.unavailable, resultOperation = operation)
+            }
             if (kind == "library_artist") return Result.failure()
             var state = try {
                 server.catalogDownload(operation, "status")
@@ -77,8 +93,11 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                     "complete" -> {
                         if (start) {
                             val summary = requireNotNull(progress)
-                            val result = if (kind == "artist") {
-                                batches.finish(operation, emptySet(), summary.saved, summary.unavailable)
+                            val result = if (vaultStage) {
+                                batches.finish(operation, emptySet(), summary.saved, summary.unavailable, vaultStage = true)
+                                if (summary.saved > 0 && batches.phoneRequested(operation)) {
+                                    enqueuePhone(applicationContext, profile.value, user.value, operation, catalogue = true).await()
+                                }
                                 Result.success()
                             } else downloadFiles(binding, server, operation, summary.unavailable)
                             AutPlayRuntime.database(applicationContext).catalogProjectionDao()
@@ -142,10 +161,70 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             active.deviceId == binding.deviceId) { "DOWNLOAD_PROFILE_MISMATCH" }
     }
 
-    private suspend fun downloadLibrary(binding: ClientEventBinding, operation: String): Result {
+    private suspend fun saveLibraryToVault(
+        binding: ClientEventBinding,
+        server: ServerFeatureRepository,
+        operation: String,
+    ): Result {
+        val database = AutPlayRuntime.database(applicationContext)
+        val manager = WorkManager.getInstance(applicationContext)
+        val profile = binding.serverProfileId.value
+        val requested = batches.requestedInOrder(operation)
+        val saved = linkedSetOf<String>()
+        var waiting = 0
+        val alreadyRequested = batches.uploadsRequested(operation)
+        for (page in requested.chunked(500)) {
+            val owned = database.libraryDao().trackRefs(page, page.size)
+                .filter { it.serverProfileId == profile && it.deletedAtMs == null }
+                .associateBy { it.localUserTrackRefId }
+            for (ref in page.mapNotNull(owned::get)) {
+                checkBinding(binding)
+                val inVault = ref.serverUserTrackRefId?.let { id ->
+                    try {
+                        server.playbackVariantId(id) != null
+                    } catch (failure: ServerFeatureHttpException) {
+                        if (failure.status != 404 && failure.status != 410) throw failure
+                        false
+                    }
+                } ?: false
+                if (inVault) {
+                    saved += ref.localUserTrackRefId
+                    continue
+                }
+                val audio = database.localAudioDao().statesForPlayback(ref.localUserTrackRefId, 20).firstOrNull {
+                    it.status == "AVAILABLE" && (it.persistedUriPermission || it.contentUri.startsWith("content://media/"))
+                } ?: continue
+                val name = PhoneVaultUploadWork.name(audio.localAudioStateId, profile)
+                val work = manager.getWorkInfosForUniqueWorkFlow(name).first()
+                if (work.any { !it.state.isFinished }) {
+                    batches.rememberUploadRequest(operation, audio.localAudioStateId)
+                    waiting++
+                } else if (audio.localAudioStateId !in alreadyRequested) {
+                    PhoneVaultUploadWork.enqueue(applicationContext, audio.localAudioStateId, profile, binding.userId.value).await()
+                    batches.rememberUploadRequest(operation, audio.localAudioStateId)
+                    waiting++
+                }
+            }
+        }
+        val total = requested.size + batches.missing(operation)
+        setProgress(CatalogDownloadProgress("downloading", total, waiting, saved.size,
+            (total - saved.size - waiting).coerceAtLeast(0)).asData())
+        if (waiting > 0 && runAttemptCount < 60) return Result.retry()
+        batches.finish(operation, saved, saved.size, total - saved.size, vaultStage = true)
+        if (saved.isNotEmpty() && batches.phoneRequested(operation)) {
+            enqueuePhone(applicationContext, profile, binding.userId.value, operation, catalogue = false).await()
+        }
+        return Result.success()
+    }
+
+    private suspend fun downloadLibrary(
+        binding: ClientEventBinding,
+        operation: String,
+        requested: List<String> = batches.requestedInOrder(operation),
+        initialUnavailable: Int = batches.missing(operation),
+    ): Result {
         val db = AutPlayRuntime.database(applicationContext)
         val repository = DownloadIntentRepository(applicationContext, db)
-        val requested = batches.requestedInOrder(operation)
         val admitted = mutableSetOf<String>()
         val profile = binding.serverProfileId.value
         for (page in requested.chunked(500)) {
@@ -171,11 +250,17 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                 admitted += ref
             }
         }
-        batches.finish(operation, admitted, 0, requested.size - admitted.size + batches.missing(operation))
+        batches.finish(operation, admitted, 0, initialUnavailable + requested.size - admitted.size)
         return Result.success()
     }
 
-    private suspend fun downloadFiles(binding: ClientEventBinding, server: ServerFeatureRepository, operation: String, serverUnavailable: Int): Result {
+    private suspend fun downloadFiles(
+        binding: ClientEventBinding,
+        server: ServerFeatureRepository,
+        operation: String,
+        serverUnavailable: Int,
+        resultOperation: String = operation,
+    ): Result {
         val db = AutPlayRuntime.database(applicationContext)
         val downloads = DownloadIntentRepository(applicationContext, db)
         var offset = 0
@@ -197,7 +282,7 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             }
             offset = page.nextOffset ?: break
         } while (true)
-        batches.finish(operation, refs, 0, unavailable + serverUnavailable)
+        batches.finish(resultOperation, refs, 0, unavailable + serverUnavailable)
         return Result.success(workDataOf("submitted" to submitted, "unavailable" to unavailable))
     }
 
@@ -209,10 +294,17 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             .setInputData(data)
             .setBackoffCriteria(BackoffPolicy.LINEAR, Duration.ofSeconds(30))
 
+        internal fun enqueuePhone(context: Context, profile: String, user: String, vaultOperation: String, catalogue: Boolean): Operation {
+            val operation = CollectionDownloadStore(context).phoneOperation(vaultOperation)
+            val kind = if (catalogue) "catalog_phone" else "library_phone"
+            return enqueue(context, profile, user, operation, kind, vaultOperation, alternatives = false, start = true)
+        }
+
         fun enqueue(context: Context, profile: String, user: String, operation: String, kind: String, id: String,
-                    alternatives: Boolean, start: Boolean, resolveArtist: app.autplay.application.artist.ArtistSummary? = null): Operation {
+                    alternatives: Boolean, start: Boolean, resolveArtist: app.autplay.application.artist.ArtistSummary? = null,
+                    vaultStage: Boolean = false): Operation {
             val work = request(workDataOf("profile" to profile, "user" to user, "operation" to operation,
-                "kind" to kind, "id" to id, "alternatives" to alternatives, "start" to start,
+                "kind" to kind, "id" to id, "alternatives" to alternatives, "start" to start, "vaultStage" to vaultStage,
                 "artist_name" to resolveArtist?.name, "country" to resolveArtist?.countryCode, "note" to resolveArtist?.disambiguation)).build()
             return WorkManager.getInstance(context).enqueueUniqueWork(workName(operation, start), ExistingWorkPolicy.KEEP, work)
         }

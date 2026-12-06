@@ -11,12 +11,6 @@ from typing import cast
 from uuid import UUID
 
 import pytest
-from fastapi import FastAPI
-from pydantic import SecretStr
-from sqlalchemy import create_engine
-from starlette.testclient import TestClient
-from starlette.types import Message, Scope
-
 from autplay.adapters.postgresql.readiness import ReadinessResult
 from autplay.entrypoints.api import create_app
 from autplay.entrypoints.composition import build_public_access_service
@@ -25,6 +19,11 @@ from autplay.runtime.api_metrics_peers import METRICS_HEADER, METRICS_PATH, metr
 from autplay.runtime.http import MAX_REQUEST_BODY_BYTES, MAX_REQUEST_BODY_FRAMES
 from autplay.runtime.metrics import RuntimeMetrics, api_window_points
 from autplay.runtime.settings import ApiSettings
+from fastapi import FastAPI
+from pydantic import SecretStr
+from sqlalchemy import create_engine
+from starlette.testclient import TestClient
+from starlette.types import Message, Scope
 
 DATABASE_URL = "postgresql+psycopg://runtime:runtime@127.0.0.1:1/autplay"
 AUTH_SECRET = "runtime-test-signing-secret-at-least-32-bytes"

@@ -229,6 +229,27 @@ its current work. Use **Run pass** to continue pending work after a cooldown,
 and **Resume** to remove a pause before running it. Downloaded files remain
 outside the AutPlay library and Vault until a separate import.
 
+### Optional discography sources for the personal Vault
+
+For a deployment with `api` and `mobile-api`, add `compose.catalogue-acquisition.yaml`
+after the overlay that defines both services. Use the same private spool and shared
+group as the updated acquisition agent. Set `AUTPLAY_RUNTIME_CATALOGUE_ACQUISITION_OWNER_ID`
+to the existing Vault bridge owner's UUID. Its read-only acquisition root must already
+include the agent's output directory.
+
+Catalogue download actions submit exact MusicBrainz recording identities with
+artist, title, edition and expected duration to the agent. The agent uses every source
+enabled in its existing operator policy, in its configured order. Sona checks the returned
+recording evidence and the owner's playable Vault entry before counting a file as saved.
+The agent resumes due catalogue retries from the durable queue, including after a restart.
+Sona waits for the completed source pass and then sends unresolved tracks through the native
+Internet lookup. Other accounts use the native path. Older agents retain the existing
+download path until they advertise `catalogue_version`.
+
+Update the agent package, queue launcher and downloader image before enabling the overlay.
+The operator retains the existing controls for provider enablement and credential files.
+Yandex requires its configured token. The API receives access to the private spool only.
+
 ### Optional Admin backup control
 
 `compose.backup-control.yaml` adds the owner-only `/admin/recovery` control page without granting

@@ -10,12 +10,6 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import FastAPI
-from psycopg import Connection
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import Session, sessionmaker
-from starlette.testclient import TestClient
-
 from autplay.adapters.postgresql.admin_commands import SqlAlchemyAdminCommandRepository
 from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
@@ -27,6 +21,11 @@ from autplay.entrypoints.admin_users_http import create_admin_users_router
 from autplay.entrypoints.admin_web_http import create_admin_web_router
 from autplay.runtime.web_security import canonical_form_request_hash, source_rate_key
 from autplay.web.renderer import AdminTemplateRenderer
+from fastapi import FastAPI
+from psycopg import Connection
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session, sessionmaker
+from starlette.testclient import TestClient
 
 NOW = datetime(2026, 8, 21, 12, 0, tzinfo=UTC)
 

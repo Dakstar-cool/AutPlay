@@ -1,7 +1,6 @@
 package app.autplay
 
 import android.content.Context
-import app.autplay.application.download.DownloadIntentRepository
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
@@ -29,7 +28,7 @@ import app.autplay.application.search.VaultSearchProjector
 import app.autplay.application.search.VaultSearchResult
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.domain.LocalId
-import app.autplay.download.DownloadStorageClass
+import app.autplay.download.CollectionDownloadStore
 import app.autplay.playback.PlaybackCommand
 import app.autplay.playback.PlaybackSessionOwner
 import app.autplay.playback.PlaybackUnavailableReason
@@ -41,10 +40,15 @@ import app.autplay.ui.core.SearchResultStore
 import app.autplay.ui.core.SearchScope
 import app.autplay.ui.core.automaticSearchScopes
 import app.autplay.ui.core.SingleFlightActionGate
+import app.autplay.work.CatalogDownloadWorker
 import androidx.media3.common.util.UnstableApi
+import androidx.work.WorkManager
+import androidx.work.await
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 internal data class CoreCommandActions(
@@ -61,11 +65,12 @@ internal data class CoreCommandActions(
     val startPlaylistEntry: (String) -> Unit,
     val updateLibraryMembership: (String, Boolean) -> Unit,
     val likeTrack: (String) -> Unit,
-    val downloadTrack: (String) -> Unit,
+    val downloadTrack: (String, Boolean) -> Unit,
 )
 
 @UnstableApi
 internal fun buildCoreCommandActions(
+    context: Context,
     scope: CoroutineScope,
     binding: () -> ClientEventBinding?,
     activeHomeFeed: () -> HomeFeed?,
@@ -94,7 +99,6 @@ internal fun buildCoreCommandActions(
     setTrackDetail: (CoreTrackDetail?) -> Unit,
     bindingContextKey: () -> String,
     setLoadedDetailContextKey: (String) -> Unit,
-    downloadRepository: DownloadIntentRepository,
     myWaveVaultAvailable: () -> Boolean,
     myWaveAllowed: () -> Boolean,
     myWaveCurrentBinding: () -> ClientEventBinding?,
@@ -504,21 +508,39 @@ internal fun buildCoreCommandActions(
                 }
             }
         },
-        downloadTrack = download@{ trackRefId ->
+        downloadTrack = download@{ trackRefId, alsoOnPhone ->
             val activeBinding = binding() ?: return@download
             val actionKey = "download:$trackRefId"
             if (!actionGate.begin(actionKey)) return@download
             preparingDownload(trackRefId, true)
             scope.launch {
                 try {
-                    runCatching {
-                        downloadRepository.requestPreferredVaultDownload(
-                            trackRefId = LocalId(trackRefId),
-                            profileId = activeBinding.serverProfileId,
-                            storageClass = DownloadStorageClass.USER_DOWNLOAD,
-                            nowMs = System.currentTimeMillis(),
-                        )
-                    }.onFailure { reportError("DOWNLOAD_UNAVAILABLE") }
+                    val profile = activeBinding.serverProfileId.value
+                    val user = activeBinding.userId.value
+                    val store = CollectionDownloadStore(context)
+                    val target = "$profile:$user:library_track:$trackRefId:false"
+                    val previous = store.operation(target)
+                    val result = previous?.let(store::result)
+                    if (previous != null && result?.saved == 1) {
+                        if (alsoOnPhone) {
+                            store.setPhoneRequested(previous, true)
+                            CatalogDownloadWorker.enqueuePhone(context, profile, user, previous, catalogue = false).await()
+                        }
+                    } else {
+                        val operation = previous?.takeIf { result == null } ?: UUID.randomUUID().toString()
+                        store.begin(target, operation, setOf(trackRefId), 0, vaultStage = true)
+                        store.setPhoneRequested(operation, alsoOnPhone)
+                        CatalogDownloadWorker.enqueue(context, profile, user, operation, "library_track", trackRefId,
+                            alternatives = false, start = true, vaultStage = true).await()
+                        val name = CatalogDownloadWorker.workName(operation, true)
+                        WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(name)
+                            .first { jobs -> jobs.isNotEmpty() && jobs.all { it.state.isFinished } }
+                        if (store.result(operation)?.saved != 1) reportError("DOWNLOAD_UNAVAILABLE")
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    reportError("DOWNLOAD_UNAVAILABLE")
                 } finally {
                     preparingDownload(trackRefId, false)
                     actionGate.complete(actionKey)

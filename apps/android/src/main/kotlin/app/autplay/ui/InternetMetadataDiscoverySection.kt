@@ -1,5 +1,6 @@
 package app.autplay.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -14,6 +15,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import android.util.LruCache
 import app.autplay.artistCatalogCacheKey
+import app.autplay.tryCatalogCache
 import app.autplay.AutPlayRuntime
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
@@ -137,9 +139,11 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
         }
         loading = true
         try {
-            val cached = cache?.catalogPage(profile.value, key) ?: expectedTarget?.takeIf {
-                it.entity == InternetMetadataDiscoveryEntity.ARTIST
-            }?.let { cache?.catalogPage(profile.value, "${user.value}:${it.entity}:${it.entityId}:$releases:$expectedOffset") }
+            val cached = tryCatalogCache {
+                cache?.catalogPage(profile.value, key) ?: expectedTarget?.takeIf {
+                    it.entity == InternetMetadataDiscoveryEntity.ARTIST
+                }?.let { cache?.catalogPage(profile.value, "${user.value}:${it.entity}:${it.entityId}:$releases:$expectedOffset") }
+            }
             if (cached != null) {
                 val decoded = withContext(Dispatchers.Default) {
                     runCatching { InternetMetadataDiscoveryCodec.decode(cached.document) }.getOrNull()
@@ -161,8 +165,11 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             if (currentScope == scope && target == expectedTarget && offset == expectedOffset) {
                 val now = System.currentTimeMillis()
                 show(response, now)
-                cache?.putCatalogPage(app.autplay.data.local.entity.CatalogPage(profile.value, key, response.rawPayload.toString(), now))
-                cache?.trimCatalogPages(profile.value)
+                loading = false
+                tryCatalogCache {
+                    cache?.putCatalogPage(app.autplay.data.local.entity.CatalogPage(profile.value, key, response.rawPayload.toString(), now))
+                    cache?.trimCatalogPages(profile.value)
+                }
             }
         } catch (error: CancellationException) { throw error
         } catch (error: Exception) {
@@ -307,6 +314,14 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             }
         }
         visibleCards.forEach { card ->
+            val browse = card.browseTarget
+            val detail = browse?.let {
+                DetailTarget(if (it.entity == InternetMetadataDiscoveryEntity.ARTIST)
+                    DetailKind.CatalogArtistTracks else DetailKind.CatalogRelease, it.entityId, card.title)
+            }
+            val openDetail = if (detail != null && onOpenCatalog != null) {
+                { onOpenCatalog(detail) }
+            } else null
             var visible by remember(card.id) { mutableStateOf(false) }
             Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer,
                 modifier = Modifier.fillMaxWidth().onVisibilityChanged(minFractionVisible = 0.01f) { visible = it }
@@ -317,7 +332,8 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                         val photo = if (visible) rememberCatalogCover(card.entityId, portrait = kind == InternetMetadataDiscoveryEntity.ARTIST) else null
                         AutPlayArtwork(card.title, size = 72.dp, painter = photo)
                     }
-                    Text(card.title, style = MaterialTheme.typography.titleMedium)
+                    Text(card.title, style = MaterialTheme.typography.titleMedium,
+                        modifier = openDetail?.let { Modifier.clickable(enabled = !loading, onClick = it) } ?: Modifier)
                     val partners = card.performerLinks().distinctBy { it.first }
                     if (partners.size > 1 && onOpenCatalog != null) {
                         ArtistCreditLine(partners.map { (id, name) ->
@@ -334,11 +350,10 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                         Text(stringResource(R.string.catalogue_in_vault), style = MaterialTheme.typography.bodySmall)
                     }
                     card.recordingTitle?.takeIf { it != card.title }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    card.browseTarget?.let { browse ->
+                    browse?.let {
                         TextButton(modifier = Modifier.testTag("catalogue-browse-${card.id}"), enabled = !loading, onClick = {
-                            if (onOpenCatalog != null) {
-                                onOpenCatalog(DetailTarget(if (browse.entity == InternetMetadataDiscoveryEntity.ARTIST)
-                                    DetailKind.CatalogArtistTracks else DetailKind.CatalogRelease, browse.entityId, card.title))
+                            if (openDetail != null) {
+                                openDetail()
                                 return@TextButton
                             }
                             parentArtist = target?.takeIf { it.entity == InternetMetadataDiscoveryEntity.ARTIST }; releases = false

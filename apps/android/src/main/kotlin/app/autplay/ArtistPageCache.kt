@@ -5,6 +5,7 @@ import app.autplay.application.artist.ArtistCatalogPort
 import app.autplay.application.artist.ArtistDetail
 import app.autplay.application.artist.ArtistKey
 import app.autplay.application.artist.ArtistLocalTarget
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.sync.ClientEventBinding
@@ -49,6 +50,10 @@ internal class ArtistPageCache(changes: Flow<Unit>? = null) {
     fun close() { invalidation?.cancel() }
 
     fun page(owner: ClientEventBinding?, key: ArtistKey): CachedArtistPage? = pages[CacheKey(owner, key)]
+
+    fun rememberSearchResult(owner: ClientEventBinding?, summary: ArtistSummary) {
+        pages.putIfAbsent(CacheKey(owner, summary.key), CachedArtistPage(ArtistDetail(summary, emptyList())))
+    }
 
     suspend fun load(
         repository: CoreProductRepository,

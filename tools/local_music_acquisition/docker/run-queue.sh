@@ -29,10 +29,16 @@ done
 test -f "$playlist"
 test -f "$ACQUISITION_SECCOMP"
 mkdir -p -- "$queue" "$music"
+queue_target=/queue
+if [[ -n "${ACQUISITION_CATALOGUE_QUEUE_ID:-}" ]]; then
+    [[ "$ACQUISITION_CATALOGUE_QUEUE_ID" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+    [[ "${queue##*/}" == "$ACQUISITION_CATALOGUE_QUEUE_ID" ]]
+    queue_target="/queue-$ACQUISITION_CATALOGUE_QUEUE_ID"
+fi
 mounts=(--mount "type=bind,src=$playlist,dst=/input/playlist.txt,readonly"
-        --mount "type=bind,src=$queue,dst=/queue"
+        --mount "type=bind,src=$queue,dst=$queue_target"
         --mount "type=bind,src=$music,dst=/music")
-options=(--output-dir /music --queue-dir /queue --normalize-numbered --workers "$workers"
+options=(--output-dir /music --queue-dir "$queue_target" --normalize-numbered --workers "$workers"
          --index-recheck-seconds "$index_recheck")
 if [[ -n "${ACQUISITION_EXPAND_SOURCE:-}" ]]; then
     source_queue=$(realpath -e -- "$ACQUISITION_EXPAND_SOURCE")

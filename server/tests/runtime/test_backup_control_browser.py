@@ -7,16 +7,15 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
-from playwright.sync_api import Page, sync_playwright
-
 from autplay.application.backup_control import BackupControlService, parse_backup_targets
 from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import AuthenticatedWebSession, WebActor, WebAdminError
 from autplay.entrypoints.admin_web_http import WebAdminHttp
 from autplay.entrypoints.backup_control_http import create_backup_control_router
 from autplay.web.renderer import AdminTemplateRenderer
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from playwright.sync_api import Page, sync_playwright
 
 
 class _Web:

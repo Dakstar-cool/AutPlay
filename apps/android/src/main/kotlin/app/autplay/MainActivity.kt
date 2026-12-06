@@ -169,8 +169,6 @@ import app.autplay.ui.player.PlaybackPreferenceUiState
 import app.autplay.ui.player.playerServerConnection
 import app.autplay.ui.history.HistoryUiActions
 import app.autplay.ui.history.HistoryUiState
-import app.autplay.ui.downloads.DownloadsUiActions
-import app.autplay.ui.downloads.controlArtistDownload
 import app.autplay.ui.playlist.ManualPlaylistUi
 import app.autplay.ui.playlist.PendingPlaylistRemovals
 import app.autplay.ui.queue.QueueEditorUiActions
@@ -225,7 +223,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import java.util.concurrent.ConcurrentHashMap
 
@@ -1184,7 +1181,6 @@ private fun OfflineLibraryScreen(
     val libraryReleases = repositorySnapshot.releases
     val historyCount = repositorySnapshot.historyCount
     val downloads = repositorySnapshot.downloads
-    var pendingDownloadIntentId by remember { mutableStateOf<String?>(null) }
     val localAudioStates = repositorySnapshot.localAudio
     val downloadedTrackIds = repositorySnapshot.downloadedTrackIds
     val homeRecentlyAdded = repositorySnapshot.recentlyAdded
@@ -1505,6 +1501,7 @@ private fun OfflineLibraryScreen(
         return vaultSearchProjector.playbackRows(owner.serverProfileId.value, rows, granted)
     }
     val coreCommandActions = buildCoreCommandActions(
+        context = context,
         scope = scope,
         binding = { currentMyWaveBinding },
         activeHomeFeed = { activeHomeFeed },
@@ -1540,7 +1537,6 @@ private fun OfflineLibraryScreen(
         setTrackDetail = { coreDetailState.track = it },
         bindingContextKey = { detailContextKey },
         setLoadedDetailContextKey = { coreDetailState.loadedContextKey = it },
-        downloadRepository = downloadRepository,
         myWaveVaultAvailable = { currentMyWaveBinding != null && myWaveNetworkAvailable(context) },
         myWaveAllowed = { currentMyWaveAllowed() },
         myWaveCurrentBinding = { currentMyWaveBinding },
@@ -1550,6 +1546,11 @@ private fun OfflineLibraryScreen(
             app.autplay.application.library.LibraryCollectionWave(AutPlayRuntime.database(context))
         },
         fetchWave = { owner, wave -> AutPlayRuntime.serverFeatures(context, owner).recommendations(wave = wave) },
+    )
+    val chooseTrackDownload = app.autplay.ui.rememberTrackDownloadPicker(
+        detailOwnerKey,
+        canPick = { trackId -> binding != null && trackId !in preparingDownloads },
+        onSelect = coreCommandActions.downloadTrack,
     )
     val manualPlaylistActions = playlistMutationActions.copy(
         playEntry = coreCommandActions.startPlaylistEntry,
@@ -1774,38 +1775,8 @@ private fun OfflineLibraryScreen(
                 artist.countryCode in setOf(null, "RU") && artist.artistType in setOf(null, "GROUP", "UNKNOWN") } == true
     }
     val artistSection = coreProductState.selectedDetail?.kind
-    val overviewState = rememberArtistOverview(context, binding, catalogArtist ?: publicArtistId)
+    val overviewState = rememberArtistOverview(context, binding, publicArtistId)
     val overview = overviewState.page
-    val catalogArtistName = coreProductState.selectedDetail?.label
-    LaunchedEffect(binding, catalogArtist, catalogArtistName, overview?.libraryArtistId) {
-        val owner = binding ?: return@LaunchedEffect
-        val mbid = catalogArtist ?: return@LaunchedEffect
-        val profile = owner.serverProfileId
-        val localId = overview?.libraryArtistId
-        if (localId != null) {
-            val key = app.autplay.application.artist.ArtistKey(profile, app.autplay.application.artist.ArtistId(localId))
-            val local = artistCatalogPort.detail(key, 1, 1)
-            if (local != null) {
-                coreProductState.selectDetail(DetailTarget(DetailKind.Artist, local.summary.key.artistId.value))
-                return@LaunchedEffect
-            }
-        }
-        val name = catalogArtistName?.takeIf(String::isNotBlank) ?: return@LaunchedEffect
-        val search = app.autplay.application.artist.musicSearchKey(name)
-        artistCatalogPort.search(profile, name).map { rows ->
-            rows.singleOrNull { app.autplay.application.artist.musicSearchKey(it.name) == search }
-        }.distinctUntilChangedBy { it?.key }.collectLatest { local ->
-            if (local == null) return@collectLatest
-            val result = try {
-                AutPlayRuntime.serverFeatures(context, owner).artistRanking(local.key.artistId.value,
-                    local.name, local.countryCode, local.disambiguation)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-              catch (_: Exception) { return@collectLatest }
-            if ((result["artist_mbid"] as? kotlinx.serialization.json.JsonPrimitive)?.content == mbid) {
-                coreProductState.selectDetail(DetailTarget(DetailKind.Artist, local.key.artistId.value))
-            }
-        }
-    }
     val onArtistOverview = artistSection == DetailKind.Artist
     val publicEditions = overview?.releases?.takeIf { onArtistOverview && !it.truncated }
     val publicRecordings = overview?.tracks?.takeIf { (onArtistOverview || catalogArtist != null) && !it.truncated }
@@ -1977,6 +1948,12 @@ private fun OfflineLibraryScreen(
         changeQuery = searchCommandActions.changeQuery,
         changeSearchKind = searchCommandActions.changeKind,
         submitSearch = searchCommandActions.submit,
+        openSearchArtist = { id ->
+            artistMatches.firstOrNull { it.key.artistId.value == id }?.let {
+                AutPlayRuntime.artistPages(context).rememberSearchResult(binding, it)
+            }
+            openCoreDetail(DetailTarget(DetailKind.Artist, id))
+        },
         moreVaultResults = { scope.launch { vaultPager.more() } },
         playSearchResult = coreCommandActions.startSearchTrack,
         playlistVaultTarget = { id ->
@@ -2017,7 +1994,7 @@ private fun OfflineLibraryScreen(
             coreCommandActions.startTrack(it, app.autplay.application.playback.FAVORITES_PLAYBACK_SOURCE, "LIBRARY", null)
         },
         playPlaylistEntry = coreCommandActions.startPlaylistEntry,
-        downloadTrack = coreCommandActions.downloadTrack,
+        downloadTrack = chooseTrackDownload,
         repairAccess = { activityLaunchers.chooseLibraryRoot.launch(null) },
         playNext = { queueControls.addTrack(it, true) },
         addToQueue = { queueControls.addTrack(it, false) },
@@ -2038,7 +2015,7 @@ private fun OfflineLibraryScreen(
         binding = { binding },
         reportError = { stableError = it },
         queueActions = queueControls.actions,
-        downloadTrack = coreCommandActions.downloadTrack,
+        downloadTrack = chooseTrackDownload,
     ).copy(
         phoneAudioRetryEntry = playbackState.queueEntryId.takeIf {
             playbackState.unavailableReason in setOf(
@@ -2078,70 +2055,11 @@ private fun OfflineLibraryScreen(
     val activeArtistDownloads = app.autplay.ui.downloads.rememberActiveArtistDownloads(
         context, binding?.serverProfileId?.value, binding?.userId?.value, repositorySnapshot.artists,
     )
-    var pendingArtistCommands by remember(binding?.serverProfileId, binding?.userId) { mutableStateOf(emptySet<String>()) }
-    var failedArtistCommands by remember(binding?.serverProfileId, binding?.userId) { mutableStateOf(emptySet<String>()) }
-    val downloadsActions = DownloadsUiActions(
-        allowMetered = { scope.launch { settingsStore.mutate { it.copy(downloadOnMeteredNetwork = true) } } },
-        pendingArtistCommands = pendingArtistCommands,
-        failedArtistCommands = failedArtistCommands,
-        controlArtist = { target, command ->
-            if (binding != null && target.operationId !in pendingArtistCommands) {
-                pendingArtistCommands += target.operationId
-                failedArtistCommands -= target.operationId
-                scope.launch {
-                    try {
-                        controlArtistDownload(context, binding, target, command)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        failedArtistCommands += target.operationId
-                    } finally {
-                        pendingArtistCommands -= target.operationId
-                    }
-                }
-            }
-        },
-        play = { download ->
-            coreCommandActions.startTrack(
-                download.localUserTrackRefId,
-                "ORGANIC",
-                "LIBRARY",
-                download.stableId,
-            )
-        },
-        cancel = { download ->
-            if (pendingDownloadIntentId == null) {
-                pendingDownloadIntentId = download.stableId
-                scope.launch {
-                    runCatching {
-                        downloadRepository.cancel(
-                            download.stableId,
-                            activeProfileId,
-                            System.currentTimeMillis(),
-                        )
-                    }.onFailure { stableError = "DOWNLOAD_CANCEL_UNAVAILABLE" }
-                    pendingDownloadIntentId = null
-                }
-            }
-        },
-        retry = { download ->
-            if (pendingDownloadIntentId == null) {
-                pendingDownloadIntentId = download.stableId
-                scope.launch {
-                    runCatching {
-                        downloadRepository.retry(
-                            download.stableId,
-                            activeProfileId,
-                            System.currentTimeMillis(),
-                        )
-                    }.onFailure { stableError = "DOWNLOAD_RETRY_UNAVAILABLE" }
-                    pendingDownloadIntentId = null
-                }
-            }
-        },
-        downloadSelected = {
-            selectedTrackRefId?.let(coreCommandActions.downloadTrack)
-        },
+    val (pendingDownloadIntentId, downloadsActions) = rememberDownloadsRouteActions(
+        context, binding, scope, settingsStore, downloadRepository,
+        startTrack = coreCommandActions.startTrack,
+        downloadSelected = { selectedTrackRefId?.let(chooseTrackDownload) },
+        reportError = { stableError = it },
     )
     val currentTrackPreference = displayedTrackRefId?.let { trackRefId ->
         key(coreProductRepository, activeProfileId, trackRefId) {
@@ -2310,7 +2228,7 @@ private fun OfflineLibraryScreen(
         libraryEntries = { libraryEntries },
         selectedTrackRefId = { selectedTrackRefId },
         sliceRepository = sliceRepository,
-        downloadRepository = downloadRepository,
+        chooseTrackDownload = chooseTrackDownload,
         syncScheduler = syncScheduler,
         resolveServerRecordingId = { trackRefId ->
             coreProductRepository.serverRecordingId(trackRefId, activeProfileId)
@@ -2482,7 +2400,7 @@ private fun OfflineLibraryScreen(
             playPlaylistEntry = coreCommandActions.startPlaylistEntry,
             removeOrRestore = { coreCommandActions.updateLibraryMembership(it, false) },
             likeTrack = coreCommandActions.likeTrack,
-            downloadTrack = coreCommandActions.downloadTrack,
+            downloadTrack = chooseTrackDownload,
             repairAccess = { activityLaunchers.chooseLibraryRoot.launch(null) },
             openReview = { navigation.navigate(UiDestination.ImportReview) },
             openDetail = ::openCoreDetail,

@@ -18,6 +18,7 @@ from ipaddress import IPv4Address, ip_address, ip_network
 from pathlib import Path
 from typing import Any, ClassVar, Final, Self
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -90,6 +91,8 @@ _API_ENV_FIELDS: Final = {
     "admin_backup_targets_json": "ADMIN_BACKUP_TARGETS_JSON",
     "admin_backup_control_root": "ADMIN_BACKUP_CONTROL_ROOT",
     "admin_acquisition_control_root": "ADMIN_ACQUISITION_CONTROL_ROOT",
+    "catalogue_acquisition_control_root": "CATALOGUE_ACQUISITION_CONTROL_ROOT",
+    "catalogue_acquisition_owner_id": "CATALOGUE_ACQUISITION_OWNER_ID",
     "jamendo_enabled": "JAMENDO_ENABLED",
     "discovery_automation_enabled": "DISCOVERY_AUTOMATION_ENABLED",
     "jamendo_client_id": "JAMENDO_CLIENT_ID",
@@ -371,6 +374,8 @@ class ApiSettings(_ExplicitSettings):
     admin_backup_targets_json: str | None = Field(default=None, min_length=2, max_length=32_768)
     admin_backup_control_root: Path | None = None
     admin_acquisition_control_root: Path | None = None
+    catalogue_acquisition_control_root: Path | None = None
+    catalogue_acquisition_owner_id: UUID | None = None
     jamendo_enabled: bool = False
     discovery_automation_enabled: bool = False
     jamendo_client_id: SecretStr | None = Field(
@@ -493,6 +498,13 @@ class ApiSettings(_ExplicitSettings):
             not self.admin_web_enabled or not self.admin_acquisition_control_root.is_absolute()
         ):
             raise ValueError("Admin acquisition control requires enabled Web and absolute root")
+        catalogue_root = self.catalogue_acquisition_control_root
+        if (catalogue_root is None) != (self.catalogue_acquisition_owner_id is None) or (
+            catalogue_root is not None and not catalogue_root.is_absolute()
+        ):
+            raise ValueError(
+                "Catalogue acquisition requires an absolute control root and its owner"
+            )
         if self.jamendo_enabled:
             if not self.admin_web_enabled:
                 raise ValueError("Jamendo manual discovery requires admin Web")

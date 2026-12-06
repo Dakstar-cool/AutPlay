@@ -23,13 +23,6 @@ from uuid import UUID, uuid4
 
 import pytest
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import Response
-from playwright.sync_api import Browser, Page, expect, sync_playwright
-from psycopg import Connection
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
-
 from autplay.adapters.postgresql.admin_commands import SqlAlchemyAdminCommandRepository
 from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
@@ -45,6 +38,12 @@ from autplay.entrypoints.admin_web_http import create_admin_web_router
 from autplay.runtime.http import RequestRuntimeMiddleware
 from autplay.runtime.metrics import RuntimeMetrics
 from autplay.web.renderer import AdminTemplateRenderer
+from fastapi import FastAPI
+from fastapi.responses import Response
+from playwright.sync_api import Browser, Page, expect, sync_playwright
+from psycopg import Connection
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
 
 _ROOT = Path(__file__).resolve().parents[3]
 _EVIDENCE = _ROOT / "docs" / "implementation" / "evidence" / "m6-admin-web"

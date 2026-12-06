@@ -6,7 +6,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-
 from autplay.application.backup_control import (
     BackupControlService,
     BackupSnapshot,
