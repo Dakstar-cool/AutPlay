@@ -3,13 +3,44 @@ package app.autplay.application.library
 import androidx.room3.withWriteTransaction
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.CatalogEditionTrack
 import app.autplay.data.local.entity.UserTrackRefEntity
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
 
 class TrackMetadataProjectionTest {
+    @Test fun coverUsesUnambiguousOwnedEditionWhenTrackHasNoMetadata() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "catalog-edition-cover.db"
+        context.deleteDatabase(name)
+        val db = AutPlayDatabase.open(context, name)
+        try {
+            db.libraryDao().upsertTrackRef(UserTrackRefEntity("track", "server-track", null, "recording", "RESOLVED",
+                "Title", "Artist", null, null, null, "CLEAN", 1, 1, 1, 1, null, "profile"))
+            val edition = CatalogEditionTrack(
+                "profile", "edition-track", "edition", "recording", "group", "edition-mbid",
+                "Album", "Artist", "ALBUM", null, 1, 1, null, "Title", "Artist", null,
+                deleted = false, version = 1, sequence = 1,
+            )
+            val catalog = db.catalogProjectionDao()
+            catalog.putEditionTrack(edition)
+            catalog.putEditionTrack(edition.copy(profile = "another-profile", releaseMbid = "foreign-mbid"))
+            val covers = db.trackMetadataDao().coverSource("profile", "track")
+            assertEquals("edition-mbid", covers.first()?.releaseMbid)
+
+            catalog.putEditionTrack(edition.copy(trackId = "second-track", releaseMbid = "different-mbid", deleted = true))
+            assertEquals("edition-mbid", covers.first()?.releaseMbid)
+            catalog.putEditionTrack(edition.copy(trackId = "second-track", releaseMbid = "different-mbid"))
+            assertNull(covers.first()?.releaseMbid)
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun currentTrackReadsThroughMetadataAndArtworkCacheOnce() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "playback-metadata-cache.db"

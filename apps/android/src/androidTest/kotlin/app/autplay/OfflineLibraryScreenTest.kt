@@ -176,7 +176,7 @@ class OfflineLibraryScreenTest {
 
     @Test
     @SdkSuppress(minSdkVersion = 29)
-    fun libraryOverviewRanksArtistsByDurationAndSharesTheLiveFavoriteFilter(): Unit = runBlocking {
+    fun libraryOverviewRanksArtistsByPlayCountAndShowsWholeHours(): Unit = runBlocking {
         val short = importPlayableSample("Short play", artist = "Multiple Sessions")
         val long = importPlayableSample("Long play", artist = "More Listening")
         val database = AutPlayRuntime.database(context)
@@ -185,7 +185,7 @@ class OfflineLibraryScreenTest {
         repeat(2) {
             library.recordListening(null, LocalId.random(), short, 20_000, 180_000, false, "ORGANIC", now = now)
         }
-        library.recordListening(null, LocalId.random(), long, 180_000, 180_000, false, "ORGANIC", now = now)
+        library.recordListening(null, LocalId.random(), long, 7_200_000, 7_200_000, false, "ORGANIC", now = now)
         library.setPlaybackPreference(null, long, LocalId.random(), "LIKED", null, now)
         val strings = localizedAppContext(context, AppLanguage.Russian)
         scenario = ActivityScenario.launch(MainActivity::class.java)
@@ -205,7 +205,11 @@ class OfflineLibraryScreenTest {
         val more = composeRule.onNode(hasText("More Listening") and hasAnyAncestor(artistSection), useUnmergedTree = true)
         val multiple = composeRule.onNode(hasText("Multiple Sessions") and hasAnyAncestor(artistSection), useUnmergedTree = true)
         composeRule.waitUntil(10_000) { more.isDisplayed() && multiple.isDisplayed() }
-        org.junit.Assert.assertTrue(more.getUnclippedBoundsInRoot().left < multiple.getUnclippedBoundsInRoot().left)
+        org.junit.Assert.assertTrue(multiple.getUnclippedBoundsInRoot().left < more.getUnclippedBoundsInRoot().left)
+        for (hours in listOf(1, 2)) {
+            val label = strings.resources.getQuantityString(R.plurals.library_artist_listened_hours, hours, hours)
+            composeRule.onNode(hasText(label) and hasAnyAncestor(artistSection), useUnmergedTree = true).assertIsDisplayed()
+        }
 
         overview.performScrollToNode(hasTestTag("library-liked-preview"))
         favorites.performClick()
@@ -239,6 +243,20 @@ class OfflineLibraryScreenTest {
             database.libraryDao().upsertEntry(saved.copy(personalSave = false))
         }
         library.setPlaybackPreference(null, liked, LocalId.random(), "LIKED", null, now)
+        val vaultOnly = LocalId.random()
+        val likedRef = requireNotNull(database.libraryDao().trackRef(liked.value))
+        database.libraryDao().upsertTrackRef(likedRef.copy(
+            localUserTrackRefId = vaultOnly.value,
+            serverUserTrackRefId = LocalId.random().value,
+            localRecordingId = null,
+            serverRecordingId = LocalId.random().value,
+            rawTitle = "Vault only",
+            resolutionStatus = "RESOLVED",
+        ))
+        library.setPlaybackPreference(null, vaultOnly, LocalId.random(), "LIKED", null, now)
+        val sampled = database.libraryDao().collectionWaveCandidates(likedRef.serverProfileId, vaultAvailable = true, limit = 2)
+        org.junit.Assert.assertEquals(listOf(liked.value, vaultOnly.value), sampled.map { it.trackRefId })
+        org.junit.Assert.assertEquals(listOf(true, false), sampled.map { it.localAudio })
         val strings = localizedAppContext(context, AppLanguage.Russian)
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForNavigation(strings.getString(R.string.nav_library)).performClick()

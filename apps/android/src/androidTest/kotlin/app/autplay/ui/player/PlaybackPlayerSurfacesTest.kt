@@ -252,7 +252,12 @@ class PlaybackPlayerSurfacesTest {
         composeRule.setContent { AutPlayTheme {
             PlaybackMiniPlayer(state.value, { calls += "open" }, { calls += "toggle" }, {},
                 likeEnabled = true, onLike = { calls += "like" }, onDismiss = { calls += "dismiss" },
-                onPrevious = { calls += "previous" }, onNext = { calls += "next" })
+                onPrevious = { calls += "previous" }, onNext = { calls += "next" },
+                swipeTargets = HomeSwipeTargets(
+                    previous = HomeSwipeTarget("library-previous", "library-previous", "Previous", "Artist"),
+                    next = HomeSwipeTarget("library-next", "library-next", "Next", "Artist"),
+                ),
+            )
         } }
         val mini = composeRule.onNodeWithTag("persistent-mini-player")
         val like = composeRule.onNodeWithTag("mini-player-like")
@@ -276,6 +281,13 @@ class PlaybackPlayerSurfacesTest {
         mini.performTouchInput { swipeRight() }
         mini.performTouchInput { click(center.copy(x = width * .25f)) }
         composeRule.runOnIdle { assertEquals(listOf("next", "previous", "like", "open"), calls) }
+
+        composeRule.runOnIdle {
+            state.value = ordinaryState().copy(nextMediaId = null, previousMediaId = null)
+        }
+        mini.performTouchInput { swipeLeft() }
+        mini.performTouchInput { swipeRight() }
+        composeRule.runOnIdle { assertEquals(listOf("next", "previous", "like", "open", "next", "previous"), calls) }
     }
 
     @Test fun fullPlayerUsesActualNeighboursEvenAtLinearQueueBoundary() {

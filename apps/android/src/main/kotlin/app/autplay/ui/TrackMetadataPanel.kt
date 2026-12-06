@@ -50,10 +50,10 @@ internal fun rememberTrackArtworkBitmap(trackId: String?): android.graphics.Bitm
         }
     }
     val photo = source ?: return null
-    val sha = photo.sha ?: return rememberCatalogBitmap(photo.releaseMbid)
     val binding = if (activeSettings.activeUserId != null && activeSettings.deviceId != null && activeSettings.activeServerProfileId != null)
         app.autplay.application.sync.ClientEventBinding(activeSettings.activeUserId, activeSettings.deviceId, activeSettings.activeServerProfileId) else null
-    return rememberMetadataBitmap(profile, sha, photo.ref, binding, photo.path)
+    val cached = photo.sha?.let { rememberMetadataBitmap(profile, it, photo.ref, binding, photo.path) }
+    return cached ?: rememberCatalogBitmap(photo.releaseMbid)
 }
 
 @Composable

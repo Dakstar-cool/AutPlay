@@ -160,8 +160,15 @@ internal fun MainAdaptiveShell(
                     } ?: if (state.nowPlayingActions.artists.isEmpty()) state.nowPlayingActions.openFallbackArtist
                         else state.nowPlayingActions.chooseArtists,
                     artworkArtist = state.nowPlayingActions.artists.firstOrNull(),
-                    onPrevious = state.nowPlayingActions.previous,
-                    onNext = state.nowPlayingActions.next,
+                    onPrevious = {
+                        if (state.playerState.previousMediaId != null) state.nowPlayingActions.previous()
+                        else actions.skipHomeTrack(false)
+                    },
+                    onNext = {
+                        if (state.playerState.nextMediaId != null) state.nowPlayingActions.next()
+                        else actions.skipHomeTrack(true)
+                    },
+                    swipeTargets = state.homeSwipeTargets,
                 )
             }
         },

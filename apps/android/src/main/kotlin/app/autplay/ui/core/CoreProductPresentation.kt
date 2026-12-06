@@ -178,13 +178,15 @@ internal fun buildLibraryScreenUiState(
         )
     val overview = if (section == LibrarySection.Overview) {
         val loved = tracks.filter(CoreTrackSummary::loved)
-        val artistsByName = uiArtists.groupBy { artistSearchKey(it.name) }
+        val artistsByName = artists.groupBy { artistSearchKey(it.name) }
         LibraryOverviewUiState(
             likedCount = loved.size,
             likedPreview = loved.take(3).map(::trackRow),
             mostListenedArtists = mostListenedArtists?.mapNotNull { item ->
                 val name = item.artistName?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-                LibraryOverviewArtistUiItem(name, item.listenedMs, artistsByName[artistSearchKey(name)]?.singleOrNull())
+                LibraryOverviewArtistUiItem(
+                    name, item.listenedMs, artistsByName[artistSearchKey(name)]?.singleOrNull(), item.portraitTrackId,
+                )
             },
         )
     } else null

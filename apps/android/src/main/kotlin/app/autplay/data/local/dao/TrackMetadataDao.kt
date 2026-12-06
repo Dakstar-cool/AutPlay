@@ -33,11 +33,14 @@ interface TrackMetadataDao {
     fun portraitSources(profile: String, tracks: List<String>, artists: List<String>): Flow<List<ArtistPortraitSource>>
 
     @Query("""SELECT m.artwork_sha256 AS sha, u.server_user_track_ref_id AS ref, a.file_path AS path,
-            json_extract(m.payload_json,'$.fields.mb_release_id') AS releaseMbid
-        FROM track_metadata_projection m JOIN user_track_ref u USING(server_profile_id,local_user_track_ref_id)
+            COALESCE(CASE WHEN json_valid(m.payload_json) THEN NULLIF(json_extract(m.payload_json,'$.fields.mb_release_id'), '') END, (
+                SELECT CASE WHEN COUNT(DISTINCT e.releaseMbid) = 1 THEN MIN(e.releaseMbid) END
+                FROM catalog_edition_track e
+                WHERE e.profile = u.server_profile_id AND e.recordingId = u.server_recording_id AND e.deleted = 0
+            )) AS releaseMbid
+        FROM user_track_ref u LEFT JOIN track_metadata_projection m USING(server_profile_id,local_user_track_ref_id)
         LEFT JOIN metadata_artwork_cache a ON a.server_profile_id=m.server_profile_id AND a.sha256=m.artwork_sha256
-        WHERE m.server_profile_id=:profile AND m.local_user_track_ref_id=:track AND u.deleted_at_ms IS NULL
-          AND (m.artwork_sha256 IS NOT NULL OR json_type(m.payload_json,'$.fields.mb_release_id')='text')""")
+        WHERE u.server_profile_id=:profile AND u.local_user_track_ref_id=:track AND u.deleted_at_ms IS NULL""")
     fun coverSource(profile: String, track: String): Flow<CoverSource?>
 
     @Upsert suspend fun upsert(row: TrackMetadataEntity)

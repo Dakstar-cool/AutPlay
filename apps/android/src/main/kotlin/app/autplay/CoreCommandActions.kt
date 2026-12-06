@@ -1,6 +1,11 @@
 package app.autplay
 
 import android.content.Context
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
@@ -68,6 +73,15 @@ internal data class CoreCommandActions(
     val downloadTrack: (String, Boolean) -> Unit,
 )
 
+internal class LibraryWaveCommand(val queue: LibraryCollectionWave) {
+    var starting by mutableStateOf(false)
+}
+
+@Composable
+internal fun rememberLibraryWaveCommand(context: Context): LibraryWaveCommand = remember(context) {
+    LibraryWaveCommand(LibraryCollectionWave(AutPlayRuntime.database(context)))
+}
+
 @UnstableApi
 internal fun buildCoreCommandActions(
     context: Context,
@@ -104,7 +118,7 @@ internal fun buildCoreCommandActions(
     myWaveCurrentBinding: () -> ClientEventBinding?,
     myWaveScope: CoroutineScope,
     personalWaveQueue: PersonalWaveQueue,
-    libraryCollectionWave: LibraryCollectionWave,
+    libraryCollectionWave: LibraryWaveCommand,
     fetchWave: suspend (ClientEventBinding, PersonalWaveSession) -> ServerRecommendationResult,
     preparingDownload: (String, Boolean) -> Unit = { _, _ -> },
 ): CoreCommandActions {
@@ -303,10 +317,11 @@ internal fun buildCoreCommandActions(
             val request = playbackSelection.incrementAndGet()
             fun stillActive(): Boolean = binding() == owner && playbackSelection.get() == request && myWaveAllowed()
             scope.launch {
+                libraryCollectionWave.starting = true
                 try {
                     val replacement = coreProductRepository.ordinaryPlaybackReplacementGuard(owner?.serverProfileId?.value)
                         ?: return@launch
-                    val snapshot = libraryCollectionWave.start(owner, replacement, myWaveVaultAvailable(), ::stillActive)
+                    val snapshot = libraryCollectionWave.queue.start(owner, replacement, myWaveVaultAvailable(), ::stillActive)
                     if (stillActive()) {
                         if (snapshot == null) reportError("LIBRARY_WAVE_EMPTY")
                         else playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
@@ -316,6 +331,7 @@ internal fun buildCoreCommandActions(
                 } catch (_: Exception) {
                     if (stillActive()) reportError("PLAYBACK_UNAVAILABLE")
                 } finally {
+                    libraryCollectionWave.starting = false
                     actionGate.complete(actionKey)
                 }
             }

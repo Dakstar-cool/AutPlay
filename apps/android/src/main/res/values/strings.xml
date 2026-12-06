@@ -78,6 +78,10 @@
     <string name="library_collection_wave">My collection wave</string>
     <string name="library_wave_empty">There are no playable tracks for a wave in your collection yet.</string>
     <string name="library_most_listened_artists">Favorite artists</string>
+    <plurals name="library_artist_listened_hours">
+        <item quantity="one">%d hour</item>
+        <item quantity="other">%d hours</item>
+    </plurals>
     <string name="library_most_listened_artists_empty">Artists will appear after you listen to music.</string>
     <string name="library_downloaded_section">Downloaded</string>
     <string name="library_favorites_empty">No favorite tracks yet</string>

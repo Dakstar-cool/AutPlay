@@ -134,6 +134,7 @@ public fun PlaybackMiniPlayer(
     onNext: (() -> Unit)? = null,
     onChooseArtists: (() -> Unit)? = null,
     artworkArtist: app.autplay.application.artist.ArtistSummary? = null,
+    swipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
 ) {
     DisposableEffect(Unit) {
         onObservingChanged(true)
@@ -147,7 +148,7 @@ public fun PlaybackMiniPlayer(
         onClick = onOpen,
         modifier = Modifier.fillMaxWidth()
             .onSizeChanged { dismissMotion.travel = it.height.toFloat() }
-            .miniPlayerTrackSwipes(state, onPrevious, onNext)
+            .miniPlayerTrackSwipes(state, swipeTargets, onPrevious, onNext)
             .playerCollapseGesture(dismiss, dismissMotion, animations)
             .graphicsLayer { translationY = dismissMotion.offset }
             .testTag("persistent-mini-player"),

@@ -696,6 +696,7 @@ public fun LibraryProductScreen(
     manualPlaylistActions: ManualPlaylistActions = ManualPlaylistActions(),
     searchPersonal: ((LibrarySection, LibraryFilter, String) -> kotlinx.coroutines.flow.Flow<LibraryScreenUiState>)? = null,
     onStartLibraryWave: () -> Unit = {},
+    libraryWaveStarting: Boolean = false,
     libraryWaveAllowed: Boolean = true,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -753,6 +754,7 @@ public fun LibraryProductScreen(
                 state = state.overview,
                 contentPadding = contentPadding,
                 waveAllowed = libraryWaveAllowed,
+                waveStarting = libraryWaveStarting,
                 onStartWave = onStartLibraryWave,
                 onOpenFavorites = {
                     onSectionChange(LibrarySection.Tracks)

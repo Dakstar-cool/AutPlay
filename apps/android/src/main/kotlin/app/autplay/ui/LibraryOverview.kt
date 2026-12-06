@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -28,8 +29,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.autplay.R
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.ui.core.LibrarySection
-import app.autplay.ui.statistics.ownerDurationText
 
 public data class LibraryOverviewUiState(
     public val likedCount: Int = 0,
@@ -40,7 +41,8 @@ public data class LibraryOverviewUiState(
 public data class LibraryOverviewArtistUiItem(
     public val name: String,
     public val listenedMs: Long,
-    public val artist: CoreArtistUiItem?,
+    public val artist: ArtistSummary?,
+    public val portraitTrackId: String? = null,
 )
 
 @Composable
@@ -48,6 +50,7 @@ internal fun LibraryOverview(
     state: LibraryOverviewUiState,
     contentPadding: PaddingValues,
     waveAllowed: Boolean,
+    waveStarting: Boolean,
     onStartWave: () -> Unit,
     onOpenFavorites: () -> Unit,
     onOpenArtist: (String) -> Unit,
@@ -68,7 +71,7 @@ internal fun LibraryOverview(
         item(key = "collection-wave") {
             Surface(
                 onClick = onStartWave,
-                enabled = waveAllowed,
+                enabled = waveAllowed && !waveStarting,
                 modifier = Modifier.fillMaxWidth().testTag("library-collection-wave"),
                 shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.primaryContainer,
@@ -79,12 +82,16 @@ internal fun LibraryOverview(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    AutPlayPlatformIcon(AutPlayIcon.Wave, null, Modifier.size(32.dp))
+                    AutPlayPlatformIcon(AutPlayIcon.CollectionWave, null, Modifier.size(32.dp))
                     Text(
                         stringResource(R.string.library_collection_wave), Modifier.weight(1f),
                         style = MaterialTheme.typography.titleLarge,
                     )
-                    AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(24.dp))
+                    if (waveStarting) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    } else {
+                        AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(24.dp))
+                    }
                 }
             }
         }
@@ -177,18 +184,19 @@ private fun LibraryOverviewArtist(item: LibraryOverviewArtistUiItem, onOpenArtis
     val artist = item.artist
     val modifier = Modifier.width(112.dp)
     Column(
-        if (artist == null) modifier else modifier.clickable(role = Role.Button) { onOpenArtist(artist.id) },
+        if (artist == null) modifier else modifier.clickable(role = Role.Button) { onOpenArtist(artist.key.artistId.value) },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        val portrait = rememberArtistPortrait(item.name, artist?.portraitTrackIds.orEmpty(), artist?.portraitArtistIds.orEmpty())
+        val portrait = rememberPlaybackArtistPortrait(artist?.name ?: item.name, artist, item.portraitTrackId)
         ArtistAvatar(item.name, portrait)
         Text(
             item.name, style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center,
             maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
+        val hours = (item.listenedMs / 3_600_000L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
         Text(
-            ownerDurationText(item.listenedMs),
+            pluralStringResource(R.plurals.library_artist_listened_hours, hours, hours),
             style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText,
         )
     }

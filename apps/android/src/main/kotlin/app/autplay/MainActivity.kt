@@ -1506,6 +1506,7 @@ private fun OfflineLibraryScreen(
             AutPlayRuntime.serverFeatures(context, owner).prepareCatalogPlayback(publications)
         return vaultSearchProjector.playbackRows(owner.serverProfileId.value, rows, granted)
     }
+    val libraryWave = rememberLibraryWaveCommand(context)
     val coreCommandActions = buildCoreCommandActions(
         context = context,
         scope = scope,
@@ -1548,9 +1549,7 @@ private fun OfflineLibraryScreen(
         myWaveCurrentBinding = { currentMyWaveBinding },
         myWaveScope = myWaveScope,
         personalWaveQueue = personalWaveQueue,
-        libraryCollectionWave = remember(context) {
-            app.autplay.application.library.LibraryCollectionWave(AutPlayRuntime.database(context))
-        },
+        libraryCollectionWave = libraryWave,
         fetchWave = { owner, wave -> AutPlayRuntime.serverFeatures(context, owner).recommendations(wave = wave) },
     )
     val chooseTrackDownload = app.autplay.ui.rememberTrackDownloadPicker(
@@ -1947,6 +1946,7 @@ private fun OfflineLibraryScreen(
         playWheelMix = coreCommandActions.startMyWave,
         startMyWave = { coreCommandActions.startMyWave(null) },
         startLibraryWave = coreCommandActions.startLibraryWave,
+        libraryWaveStarting = libraryWave.starting,
         myWaveAllowed = myWaveAllowed(),
         openOffline = ::openOfflineLibrary,
         openHistory = { navigation.navigate(UiDestination.History) },

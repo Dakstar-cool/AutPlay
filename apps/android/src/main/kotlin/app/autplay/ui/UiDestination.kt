@@ -103,6 +103,7 @@ public enum class AutPlayIcon {
     Import,
     Play,
     Wave,
+    CollectionWave,
     ListeningRoom,
     Sync,
     Server,

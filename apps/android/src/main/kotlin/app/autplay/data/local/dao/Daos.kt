@@ -370,26 +370,32 @@ interface LibraryDao {
     suspend fun nextPlayableLibraryTrack(profileId: String, trackId: String, server: Boolean): String?
 
     @Query(LIBRARY_MEMBERSHIP + """
-        SELECT u.local_user_track_ref_id
-        FROM members JOIN user_track_ref u USING(local_user_track_ref_id)
-        WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM user_track_preference p
-              WHERE p.local_user_track_ref_id = u.local_user_track_ref_id AND p.server_profile_id = :profileId
-                AND (p.preference = 'DISLIKED' OR p.excluded_from_taste = 1)
-          )
-          AND (
-              EXISTS (SELECT 1 FROM local_audio_state a WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
-                  AND a.status = 'AVAILABLE' AND (a.persisted_uri_permission = 1 OR a.content_uri LIKE 'content://media/%'))
-              OR EXISTS (SELECT 1 FROM download_intent d WHERE d.local_user_track_ref_id = u.local_user_track_ref_id
-                  AND COALESCE(d.server_profile_id, 'legacy-unscoped') = :profileId AND d.state = 'COMPLETED')
-              OR (:vaultAvailable AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
-                  AND u.resolution_status = 'RESOLVED')
-          )
-        ORDER BY RANDOM()
+        , wave_sources AS (
+            SELECT u.local_user_track_ref_id AS trackRefId,
+                   (EXISTS (SELECT 1 FROM local_audio_state a WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
+                        AND a.status = 'AVAILABLE' AND (a.persisted_uri_permission = 1 OR a.content_uri LIKE 'content://media/%'))
+                    OR EXISTS (SELECT 1 FROM download_intent d WHERE d.local_user_track_ref_id = u.local_user_track_ref_id
+                        AND COALESCE(d.server_profile_id, 'legacy-unscoped') = :profileId AND d.state = 'COMPLETED')
+                   ) AS localAudio,
+                   (:vaultAvailable AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
+                       AND u.resolution_status = 'RESOLVED') AS vaultCandidate
+            FROM members JOIN user_track_ref u USING(local_user_track_ref_id)
+            WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM user_track_preference p
+                  WHERE p.local_user_track_ref_id = u.local_user_track_ref_id AND p.server_profile_id = :profileId
+                    AND (p.preference = 'DISLIKED' OR p.excluded_from_taste = 1)
+              )
+        ), ranked_wave_sources AS (
+            SELECT trackRefId, localAudio, ROW_NUMBER() OVER (PARTITION BY localAudio ORDER BY RANDOM()) AS sourceRank
+            FROM wave_sources
+            WHERE localAudio OR vaultCandidate
+        )
+        SELECT trackRefId, localAudio FROM ranked_wave_sources
+        ORDER BY CASE WHEN localAudio AND sourceRank <= 8 THEN 0 ELSE 1 END, RANDOM()
         LIMIT :limit
     """)
-    suspend fun collectionWaveCandidates(profileId: String, vaultAvailable: Boolean, limit: Int): List<String>
+    suspend fun collectionWaveCandidates(profileId: String, vaultAvailable: Boolean, limit: Int): List<CollectionWaveCandidate>
 
     @Query(
         """
@@ -1152,10 +1158,15 @@ private const val OWNER_LISTENS = """
 """
 
 private const val OWNER_TOP_ARTISTS = OWNER_LISTENS + """
-    SELECT TRIM(u.raw_artist) AS artist_name, SUM(e.plays) AS play_session_count, SUM(e.played_ms) AS listened_ms
+    SELECT TRIM(u.raw_artist) AS artist_name, SUM(e.plays) AS play_session_count, SUM(e.played_ms) AS listened_ms,
+           MIN(CASE WHEN u.server_user_track_ref_id IS NOT NULL AND u.deleted_at_ms IS NULL AND json_valid(m.payload_json) THEN
+               CASE WHEN json_type(m.payload_json, '$.catalog_artist_image_v1') = 'object'
+                    THEN e.local_user_track_ref_id END END) AS portrait_track_id
     FROM owner_listens e
     JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
                          AND u.server_profile_id = e.server_profile_id
+    LEFT JOIN track_metadata_projection m ON m.server_profile_id = u.server_profile_id
+                                         AND m.local_user_track_ref_id = u.local_user_track_ref_id
     WHERE NULLIF(TRIM(u.raw_artist), '') IS NOT NULL
     GROUP BY TRIM(u.raw_artist)
     ORDER BY play_session_count DESC, listened_ms DESC, artist_name ASC
@@ -1208,7 +1219,10 @@ data class OwnerTopArtistProjection(
     @androidx.room3.ColumnInfo(name = "artist_name") val artistName: String?,
     @androidx.room3.ColumnInfo(name = "play_session_count") val playSessionCount: Long,
     @androidx.room3.ColumnInfo(name = "listened_ms") val listenedMs: Long,
+    @androidx.room3.ColumnInfo(name = "portrait_track_id") val portraitTrackId: String?,
 )
+
+data class CollectionWaveCandidate(val trackRefId: String, val localAudio: Boolean)
 
 @Dao
 interface JournalDao {
