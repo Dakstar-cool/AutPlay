@@ -20,6 +20,7 @@ import androidx.work.WorkManager
 import app.autplay.AutPlayRuntime
 import app.autplay.R
 import app.autplay.application.library.CoreTrackDetail
+import app.autplay.application.library.MUZMO_PLACEHOLDER_ARTWORK_SHA256
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.work.TrackMetadataWork
 import kotlinx.serialization.json.*
@@ -52,7 +53,8 @@ internal fun rememberTrackArtworkBitmap(trackId: String?): android.graphics.Bitm
     val photo = source ?: return null
     val binding = if (activeSettings.activeUserId != null && activeSettings.deviceId != null && activeSettings.activeServerProfileId != null)
         app.autplay.application.sync.ClientEventBinding(activeSettings.activeUserId, activeSettings.deviceId, activeSettings.activeServerProfileId) else null
-    val cached = photo.sha?.let { rememberMetadataBitmap(profile, it, photo.ref, binding, photo.path) }
+    val cached = photo.sha?.takeUnless { it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
+        ?.let { rememberMetadataBitmap(profile, it, photo.ref, binding, photo.path) }
     return cached ?: rememberCatalogBitmap(photo.releaseMbid)
 }
 

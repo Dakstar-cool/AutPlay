@@ -186,10 +186,18 @@ public fun HomePlaybackHero(
             style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
             color = if (onOpenArtist == null) colors.onSurface else colors.primary,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val duration = playerState.durationMs?.takeIf { it > 0 && !playerState.isLive && playerState.mediaId != null }
+        val canSeek = duration != null && playerState.canSeek
+        val preview = remember(playerState.mediaId, duration, canSeek) { mutableStateOf<Long?>(null) }
+        val position = (preview.value ?: playerState.seekPreviewPositionMs ?: playerState.positionMs)
+            .coerceIn(0L, duration ?: 0L)
+        val fraction = duration?.let { position.toFloat() / it } ?: 0f
         val controls = Modifier.fillMaxWidth()
         val groupedControls = if (state.isPlaying) controls else controls.clip(CircleShape)
             .background(colors.surfaceContainerHigh.copy(alpha = .82f))
             .border(1.dp, colors.outline.copy(alpha = .32f), CircleShape)
+            .trackProgressFill(fraction, progressFillColor())
+            .testTag("home-paused-transport")
         Row(
             groupedControls, horizontalArrangement = Arrangement.spacedBy(if (state.isPlaying) 8.dp else 0.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -200,8 +208,11 @@ public fun HomePlaybackHero(
                 framed = state.isPlaying,
                 onClick = { if (state.hasActivePlayback) onTogglePlayPause() else state.trackId?.let(onPlayTrack) },
             )
-            HomeTrackTitle(title, playerState, onSeek, Modifier.weight(1f), openTarget.takeIf { hasPlaybackTarget },
-                showBackground = state.isPlaying)
+            HomeTrackTitle(
+                title, duration, position, canSeek, preview, playerState.mediaId, onSeek,
+                Modifier.weight(1f), openTarget.takeIf { hasPlaybackTarget },
+                fraction = if (state.isPlaying) fraction else 0f, showBackground = state.isPlaying,
+            )
             HeroIconButton(
                 icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                 label = stringResource(if (state.liked) R.string.action_liked else R.string.action_like),
@@ -315,15 +326,20 @@ private fun WaveSourceHeader(
 
 @Composable
 private fun HomeTrackTitle(
-    title: String, player: PlaybackPresentationState, onSeek: (Long) -> Unit, modifier: Modifier,
-    onClick: (() -> Unit)?, showBackground: Boolean,
+    title: String,
+    duration: Long?,
+    position: Long,
+    canSeek: Boolean,
+    preview: androidx.compose.runtime.MutableState<Long?>,
+    mediaId: String?,
+    onSeek: (Long) -> Unit,
+    modifier: Modifier,
+    onClick: (() -> Unit)?,
+    fraction: Float,
+    showBackground: Boolean,
 ) {
-    val duration = player.durationMs?.takeIf { it > 0 && !player.isLive && player.mediaId != null }
-    val canSeek = duration != null && player.canSeek
     val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
-    var preview by remember(player.mediaId, duration, canSeek) { mutableStateOf<Long?>(null) }
     val seek by rememberUpdatedState(onSeek)
-    val position = (preview ?: player.seekPreviewPositionMs ?: player.positionMs).coerceIn(0L, duration ?: 0L)
     fun targetAt(x: Float, width: Int, length: Long): Long {
         val fraction = (x / width).coerceIn(0f, 1f)
         return (length * (if (rtl) 1f - fraction else fraction)).toLong()
@@ -334,19 +350,19 @@ private fun HomeTrackTitle(
             progressBarRangeInfo = ProgressBarRangeInfo(position.toFloat(), 0f..duration.toFloat())
             stateDescription = description
             if (canSeek) setProgress { value -> seek(value.toLong().coerceIn(0, duration)); true }
-        }.then(if (!canSeek) Modifier else Modifier.pointerInput(player.mediaId, duration, rtl) {
+        }.then(if (!canSeek) Modifier else Modifier.pointerInput(mediaId, duration, rtl) {
             detectTapGestures { offset -> seek(targetAt(offset.x, size.width, duration)) }
-        }.pointerInput(player.mediaId, duration, rtl) {
+        }.pointerInput(mediaId, duration, rtl) {
             detectHorizontalDragGestures(
-                onDragEnd = { preview?.let(seek); preview = null },
-                onDragCancel = { preview = null },
+                onDragEnd = { preview.value?.let(seek); preview.value = null },
+                onDragCancel = { preview.value = null },
             ) { change, _ ->
-                preview = targetAt(change.position.x, size.width, duration)
+                preview.value = targetAt(change.position.x, size.width, duration)
                 change.consume()
             }
         })
     }
-    TrackProgressTitle(title, duration?.let { position.toFloat() / it } ?: 0f,
+    TrackProgressTitle(title, fraction,
         modifier.testTag("home-track-title").then(progress)
             .then(if (canSeek || onClick == null) Modifier else Modifier.clickable(onClick = onClick)),
         showBackground = showBackground)
@@ -355,16 +371,26 @@ private fun HomeTrackTitle(
 @Composable
 internal fun TrackProgressTitle(title: String, fraction: Float, modifier: Modifier = Modifier, showBackground: Boolean = true) {
     val base = MaterialTheme.colorScheme.surfaceContainerHigh
-    val fill = MaterialTheme.colorScheme.primary.copy(alpha = if (base.luminance() > .5f) .21f else .23f)
     val track = if (showBackground) modifier.clip(CircleShape).background(base) else modifier
     Box(track.heightIn(min = 52.dp)
-        .drawBehind {
-            val width = size.width * fraction.coerceIn(0f, 1f)
-            val left = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - width else 0f
-            drawRect(fill, Offset(left, 0f), Size(width, size.height))
-        }.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+        .trackProgressFill(fraction, progressFillColor())
+        .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
         Text(title, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun progressFillColor(): Color {
+    val colors = MaterialTheme.colorScheme
+    return colors.primary.copy(alpha = if (colors.surfaceContainerHigh.luminance() > .5f) .21f else .23f)
+}
+
+private fun Modifier.trackProgressFill(fraction: Float, fill: Color): Modifier = drawBehind {
+    val width = size.width * fraction.coerceIn(0f, 1f)
+    if (width > 0f) {
+        val left = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - width else 0f
+        drawRect(fill, Offset(left, 0f), Size(width, size.height))
     }
 }
 

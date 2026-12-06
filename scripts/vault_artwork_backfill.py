@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -92,7 +93,7 @@ class Collector:
     def __init__(
         self, directory, engine, workers, *,
         cached_searches=False, offline=False, yandex=False, publisher=False, archive=False,
-        replace_legacy: bool = False,
+        replace_legacy: bool = False, rejected_cover_sha: str | None = None,
     ):
         self.path, self.engine, self.workers = directory, engine, workers
         self.offline = offline
@@ -101,6 +102,7 @@ class Collector:
         self.publisher = publisher
         self.archive = archive
         self.replace_legacy = replace_legacy
+        self.rejected_cover_sha = rejected_cover_sha
         directory.mkdir(exist_ok=True, parents=True)
         self.gate = threading.Lock()
         self.locks = defaultdict(threading.Lock)
@@ -344,6 +346,13 @@ class Collector:
             prior_sha, prior_portrait = row.artwork_sha256, doc.get("catalog_artist_image_v1")
             prior_source = doc.get("artwork_source")
             fields = doc.get("fields") or {}
+            if self.rejected_cover_sha and (
+                prior_sha is not None
+                or not cover
+                or doc.get("rejected_artwork_sha256") != self.rejected_cover_sha
+                or hashlib.sha256(cover).hexdigest() == self.rejected_cover_sha
+            ):
+                return
             if self.replace_legacy and (
                 not cover
                 or prior_sha != target.sha
@@ -380,6 +389,14 @@ class Collector:
                     return
                 if not attach_images(session, row, match, cover, portrait, replace_legacy=self.replace_legacy):
                     return
+            if self.rejected_cover_sha and row.artwork_sha256:
+                row.document = {
+                    **row.document,
+                    "artwork_source": {
+                        **(row.document.get("artwork_source") or {}),
+                        "replaces_legacy_cover": self.rejected_cover_sha,
+                    },
+                }
             session.add(row)
             TrackMetadataService._publish(session, ref, row)
             new_cover = bool(row.artwork_sha256 and (not prior_sha or (
@@ -464,7 +481,7 @@ class Collector:
                             return None
 
                     cover = read_image(hit.cover) if needs_cover and not release else None
-                    portrait = read_image(hit.portrait) if not self.replace_legacy and not target.portrait else None
+                    portrait = read_image(hit.portrait) if not (self.replace_legacy or self.rejected_cover_sha or target.portrait) else None
                     if cover or portrait:
                         self.apply(target, identity, hit, cover, portrait)
                 elif not hit:
@@ -484,7 +501,9 @@ class Collector:
         groups = defaultdict(list)
         with Session(self.engine) as session:
             inventory = _INVENTORY + (" AND m.user_track_ref_id IS NULL" if missing_metadata else "")
-            for target in session.execute(text(inventory)):
+            if self.rejected_cover_sha:
+                inventory += " AND m.artwork_sha256 IS NULL AND m.document->>'rejected_artwork_sha256'=:rejected_sha"
+            for target in session.execute(text(inventory), {"rejected_sha": self.rejected_cover_sha}):
                 if self.replace_legacy and target_cover_status(target) != "eligible":
                     continue
                 identity = names(target.raw_title, target.raw_artist, target.raw_album, target.fields)
@@ -601,6 +620,7 @@ if __name__ == "__main__":
     parser.add_argument("--catalog-handles-only", action="store_true", help="Publish available images for existing account catalog references")
     parser.add_argument("--index-saved-artwork-only", action="store_true", help="Expose verified saved images to catalogue pages without network requests")
     parser.add_argument("--missing-metadata", action="store_true", help="Only index recordings without a metadata row")
+    parser.add_argument("--rejected-cover-sha", help="Fill only covers withdrawn by reject_embedded_cover.py for this digest")
     parser.add_argument(
         "--legacy-covers",
         choices=("audit", "replace"),
@@ -609,6 +629,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.legacy_covers and (args.missing_metadata or args.catalog_handles_only or args.index_saved_artwork_only):
         parser.error("--legacy-covers requires the full Vault inventory")
+    if args.rejected_cover_sha and (
+        not re.fullmatch(r"[a-f0-9]{64}", args.rejected_cover_sha)
+        or args.legacy_covers or args.missing_metadata or args.catalog_handles_only or args.index_saved_artwork_only
+    ):
+        parser.error("--rejected-cover-sha requires a SHA-256 digest and a cover collection run")
     engine = create_engine(args.database_url_file.read_text().strip(), pool_size=4)
     if args.legacy_covers == "audit":
         audit_legacy_covers(engine)
@@ -620,9 +645,9 @@ if __name__ == "__main__":
             args.cache, engine, workers,
             cached_searches=args.cached_searches, offline=args.offline,
             yandex=args.yandex, publisher=args.publisher, archive=args.archive_candidates,
-            replace_legacy=args.legacy_covers == "replace",
+            replace_legacy=args.legacy_covers == "replace", rejected_cover_sha=args.rejected_cover_sha,
         ).run(missing_metadata=args.missing_metadata)
-    if args.legacy_covers == "replace":
+    if args.legacy_covers == "replace" or args.rejected_cover_sha:
         raise SystemExit(0)
     if not args.missing_metadata and not args.index_saved_artwork_only:
         refresh_catalog_handles(engine)

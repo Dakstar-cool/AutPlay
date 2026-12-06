@@ -122,8 +122,10 @@ internal suspend fun AutPlayDatabase.projectMetadata(profile: String, track: Str
     val localArt = if (parsed.state == "LOCAL") parsed.payload["artwork_sha256"] else prior?.payload?.get("local_artwork_sha256")
         ?: if (prior?.state == "LOCAL") prior.payload["artwork_sha256"] else null
     val priorLocalArt = (prior?.payload?.get("local_artwork_sha256") as? JsonPrimitive)?.contentOrNull
-    val serverArt = server.artworkSha256?.takeUnless { parsed.state == "LOCAL" && (server.state == "LOCAL" || it == priorLocalArt) }
-    val localSha = (localArt as? JsonPrimitive)?.contentOrNull.takeUnless { selectedEdition }
+    val serverArt = server.artworkSha256?.takeUnless {
+        it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 || (parsed.state == "LOCAL" && (server.state == "LOCAL" || it == priorLocalArt))
+    }
+    val localSha = (localArt as? JsonPrimitive)?.contentOrNull?.takeUnless { selectedEdition || it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
     val catalogFallback = ((server.payload["artwork_source"] as? JsonObject)?.get("source") as? JsonPrimitive)?.contentOrNull == "PUBLIC_CATALOG"
     val art = if (catalogFallback) localSha ?: serverArt else serverArt ?: localSha
     val effective = JsonObject(server.payload + mapOf("fields" to fields, "provenance" to provenance,
@@ -137,3 +139,5 @@ internal suspend fun AutPlayDatabase.projectMetadata(profile: String, track: Str
         art, System.currentTimeMillis()))
     return true
 }
+
+internal const val MUZMO_PLACEHOLDER_ARTWORK_SHA256 = "a542514cfea99bb5179e1bef8f02792648ac4e3d77e8cf9e082dc24b2ca0ed00"

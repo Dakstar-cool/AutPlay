@@ -1,11 +1,16 @@
 """Read embedded tags and decode artwork with bounded local CPU tools."""
 
+import hashlib
 import json
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from autplay.adapters.media.tools import SubprocessExecutableRunner
-from autplay.domain.track_metadata import MetadataFields, validate_fields
+from autplay.domain.track_metadata import (
+    MUZMO_PLACEHOLDER_ARTWORK_SHA256,
+    MetadataFields,
+    validate_fields,
+)
 from autplay.domain.vault import MediaValidationError
 from autplay.ports.track_metadata import EmbeddedMetadata, MetadataProviderError, TrackLoudness
 from autplay.ports.vault import ExecutableRunner
@@ -110,7 +115,10 @@ class FfmpegMetadataReader:
             art = None
             for picture in sorted(pictures, key=_cover_priority)[:2]:
                 try:
-                    art = self._jpeg(path, int(picture["index"]))
+                    candidate = self._jpeg(path, int(picture["index"]))
+                    if hashlib.sha256(candidate).hexdigest() == MUZMO_PLACEHOLDER_ARTWORK_SHA256:
+                        continue
+                    art = candidate
                     break
                 except MetadataProviderError, MediaValidationError:
                     continue

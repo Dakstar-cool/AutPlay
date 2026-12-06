@@ -46,6 +46,10 @@ CONTRACT_VERSION = "track-metadata-v1"
 NORMALIZATION_VERSION = "lookup-v1"
 MAX_SOURCE_METADATA_BYTES = 16384
 SOURCE_FIELDS = ALL_FIELDS - {"recording_date", "label", "country"}
+# A source banner embedded in Muzmo downloads, identified from the stored image bytes.
+MUZMO_PLACEHOLDER_ARTWORK_SHA256 = (
+    "a542514cfea99bb5179e1bef8f02792648ac4e3d77e8cf9e082dc24b2ca0ed00"
+)
 
 
 def partial_date(value: str) -> str:

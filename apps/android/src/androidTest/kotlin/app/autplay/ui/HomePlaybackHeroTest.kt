@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalConfiguration
@@ -43,6 +44,7 @@ import app.autplay.ui.player.MarqueeTrackTitle
 import kotlin.math.ceil
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -119,6 +121,41 @@ class HomePlaybackHeroTest {
             assertEquals("track", likedTrack)
             assertEquals(1, playerOpens)
         }
+    }
+
+    @Test
+    fun pausedProgressFillsTheEntireClippedTransport() {
+        val position = mutableLongStateOf(0L)
+        val duration = 120_000L
+        composeRule.setContent {
+            AutPlayTheme {
+                HomePlaybackHero(
+                    state = HomePlaybackHeroUiState(
+                        trackId = "track", title = "Paused song", artist = "Artist",
+                        isPlaying = false, hasActivePlayback = true, liked = false,
+                    ),
+                    localMode = true,
+                    onOpenPlayer = {}, onPlayTrack = {}, onTogglePlayPause = {}, onLike = {},
+                    playerState = PlaybackPresentationState(
+                        mediaId = "entry", positionMs = position.longValue, durationMs = duration,
+                    ),
+                )
+            }
+        }
+        val transport = composeRule.onNodeWithTag("home-paused-transport")
+        val empty = transport.captureToImage().asAndroidBitmap()
+        val start = empty.width / 12
+        val end = empty.width - 1 - start
+        val row = empty.height / 4
+        composeRule.runOnIdle { position.longValue = duration / 4 }
+        val quarter = transport.captureToImage().asAndroidBitmap()
+        assertNotEquals(empty.getPixel(start, row), quarter.getPixel(start, row))
+        assertEquals(empty.getPixel(end, row), quarter.getPixel(end, row))
+
+        composeRule.runOnIdle { position.longValue = duration }
+        val full = transport.captureToImage().asAndroidBitmap()
+        assertNotEquals(empty.getPixel(end, row), full.getPixel(end, row))
+        assertEquals(empty.getPixel(0, 0), full.getPixel(0, 0))
     }
 
     @Test

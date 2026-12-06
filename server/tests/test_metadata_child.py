@@ -1,5 +1,6 @@
 """Bounded metadata packets, actual pipe media and stable media failures."""
 
+import hashlib
 import io
 import json
 import os
@@ -11,6 +12,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+
 from autplay.adapters.filesystem import metadata_child
 from autplay.adapters.filesystem.ingest_protocol import IngestChildSettings
 from autplay.adapters.filesystem.metadata_process import ProcessMetadataWork
@@ -140,7 +142,18 @@ def test_untagged_audio_measured_gain_and_true_peak_and_silence(tmp_path: Path) 
     assert silence.duration_ms == 1000 and silence.loudness is None
 
 
-def test_front_cover_wins_over_first_attached_picture(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reject_front_cover", [False, True])
+def test_front_cover_wins_over_first_attached_picture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reject_front_cover: bool
+) -> None:
+    front_cover = b"\xff\xd8\xfffront"
+    alternate_cover = b"\xff\xd8\xffalternate"
+    if reject_front_cover:
+        monkeypatch.setattr(
+            "autplay.adapters.media.track_metadata.MUZMO_PLACEHOLDER_ARTWORK_SHA256",
+            hashlib.sha256(front_cover).hexdigest(),
+        )
+
     class Runner:
         def run(
             self, arguments: Sequence[str], *, timeout_seconds: float, max_output_bytes: int
@@ -160,10 +173,12 @@ def test_front_cover_wins_over_first_attached_picture(tmp_path: Path) -> None:
                     )
                 ]
                 return ProcessResult(0, json.dumps({"streams": streams}).encode(), b"")
-            assert arguments[arguments.index("-map") + 1] == "0:3"
-            return ProcessResult(0, b"\xff\xd8\xff", b"")
+            stream = arguments[arguments.index("-map") + 1]
+            assert stream in ({"0:3", "0:2"} if reject_front_cover else {"0:3"})
+            return ProcessResult(0, front_cover if stream == "0:3" else alternate_cover, b"")
 
-    assert FfmpegMetadataReader(Runner()).read(tmp_path / "covers.mp3").artwork == b"\xff\xd8\xff"
+    expected = alternate_cover if reject_front_cover else front_cover
+    assert FfmpegMetadataReader(Runner()).read(tmp_path / "covers.mp3").artwork == expected
 
 
 def test_query_protocol_roundtrips_multilingual_acquisition_evidence_and_partial_dates() -> None:

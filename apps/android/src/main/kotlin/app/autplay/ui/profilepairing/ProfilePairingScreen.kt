@@ -365,6 +365,14 @@ internal fun ProfilePairingScreen(
         state.ownerProvisioning?.takeIf { it.available }?.let { owner ->
             OwnerProvisioningPanel(owner, actions)
         }
+        state.invitationManagement?.takeIf { it.canCreate }?.let { invitationManagement ->
+            InvitationManagement(
+                state = invitationManagement,
+                onCreate = actions.createInvitation,
+                onCancelCreated = actions.cancelCreatedInvitation,
+                onDismissCreated = actions.dismissCreatedInvitation,
+            )
+        }
     }
 
     if (state.pairing is PairingState.AwaitingConfirmation && state.localDataChoiceRequired && state.localDataReview == null) {
@@ -379,15 +387,6 @@ internal fun ProfilePairingScreen(
             review = review,
             onCancel = actions.cancelLocalDataReview,
             onApply = actions.applyLocalDataSelection,
-        )
-    }
-
-    state.invitationManagement?.takeIf { it.canCreate }?.let { invitationManagement ->
-        InvitationManagement(
-            state = invitationManagement,
-            onCreate = actions.createInvitation,
-            onCancelCreated = actions.cancelCreatedInvitation,
-            onDismissCreated = actions.dismissCreatedInvitation,
         )
     }
 
@@ -795,7 +794,7 @@ private fun InvitationManagement(
     val validExpiry = expiry?.takeIf { it in state.minExpiryMinutes..state.maxExpiryMinutes }
     val busy = state.creating || state.cancelling
 
-    app.autplay.ui.PreferenceSurface {
+    app.autplay.ui.PreferenceSurface(Modifier.testTag("profile-invitation-management")) {
         Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.profile_invitation_management_title), style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.profile_invitation_management_body))
