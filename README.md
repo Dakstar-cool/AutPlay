@@ -26,10 +26,6 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 
 **Android.** Главная, плеер и загрузка альбома. Нажмите на снимок, чтобы рассмотреть экран.
 
-<p align="center"><a href="assets/readme/mac-library.webp"><img src="assets/readme/mac-library.webp" width="740" alt="Mac Community. Библиотека с импортом файлов и папок, поиском и панелью текущего трека"></a></p>
-
-**Mac Community.** Библиотека и управление воспроизведением в одном окне.
-
 ## Возможности
 
 <a id="start"></a>
