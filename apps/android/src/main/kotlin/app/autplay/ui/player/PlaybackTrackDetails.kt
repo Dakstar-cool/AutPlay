@@ -66,6 +66,7 @@ internal fun PlaybackTrackMetadata(
     trackId: String?,
     onOpenTitle: (() -> Unit)? = null,
     titleTestTag: String = "$testTagPrefix-track-title",
+    modifier: Modifier = Modifier,
     actions: (@Composable () -> Unit)? = null,
 ) {
     val name = artist?.takeIf { it.isNotBlank() } ?: if (artists.isNotEmpty()) {
@@ -76,7 +77,7 @@ internal fun PlaybackTrackMetadata(
         .clickable(onClickLabel = openArtistLabel, onClick = onOpenArtists)
     val titleAction = if (onOpenTitle == null) Modifier else Modifier.clickable(onClick = onOpenTitle)
     Row(
-        Modifier.fillMaxWidth(),
+        modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

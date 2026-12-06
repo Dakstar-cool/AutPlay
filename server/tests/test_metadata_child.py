@@ -12,7 +12,6 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-
 from autplay.adapters.filesystem import metadata_child
 from autplay.adapters.filesystem.ingest_protocol import IngestChildSettings
 from autplay.adapters.filesystem.metadata_process import ProcessMetadataWork

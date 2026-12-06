@@ -1109,9 +1109,14 @@ class TrackMetadataService:
 
                 store_confirmed_edition(session, ref, row, catalog_candidate)
             sha = hashlib.sha256(artwork).hexdigest() if artwork is not None else None
-            if artwork is not None and evidence is not None and sha not in (
-                MUZMO_PLACEHOLDER_ARTWORK_SHA256,
-                row.document.get("rejected_artwork_sha256"),
+            if (
+                artwork is not None
+                and evidence is not None
+                and sha
+                not in (
+                    MUZMO_PLACEHOLDER_ARTWORK_SHA256,
+                    row.document.get("rejected_artwork_sha256"),
+                )
             ):
                 session.execute(
                     insert(MetadataArtworkRow)

@@ -26,6 +26,7 @@ import app.autplay.ui.queue.QueueEditorUiState
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.swipeDown
@@ -39,6 +40,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.painter.Painter
@@ -360,6 +362,42 @@ class PlaybackPlayerSurfacesTest {
             assertEquals(1, previousCalls)
             assertEquals(0, collapseCalls)
         }
+    }
+
+    @Test
+    fun fullPlayerSwipesFromTrackInfoAndTransportWhileTimelineSeeks() {
+        val state = androidx.compose.runtime.mutableStateOf(ordinaryState())
+        val calls = mutableListOf<String>()
+        composeRule.setContent { AutPlayTheme {
+            NowPlayingScreen(
+                state = state.value,
+                onTogglePlayPause = { calls += "toggle" }, onToggleShuffle = {}, onCycleRepeat = {},
+                onSeekBegin = {}, onSeekUpdate = {}, onSeekCommit = { calls += "seek" },
+                onLike = {}, onDislike = {}, feedbackEnabled = true, onObservingChanged = {},
+                onPrevious = { calls += "previous"; state.value = state.value.copy(mediaId = "previous-entry") },
+                onNext = { calls += "next"; state.value = state.value.copy(mediaId = "next-entry") },
+                swipeTargets = HomeSwipeTargets(
+                    previous = HomeSwipeTarget("previous", "previous", "Previous song", "Artist"),
+                    next = HomeSwipeTarget("next", "next", "Next song", "Artist"),
+                ),
+                onOpenFallbackArtist = { calls += "artist" },
+            )
+        } }
+
+        val title = composeRule.onNodeWithTag("player-track-title").getUnclippedBoundsInRoot()
+        val panel = composeRule.onNodeWithTag("now-playing-panel")
+        val panelBounds = panel.getUnclippedBoundsInRoot()
+        panel.performTouchInput {
+            val titleY = (title.top + title.height / 2 - panelBounds.top).toPx()
+            swipe(Offset((title.right - panelBounds.left - 4.dp).toPx(), titleY), Offset(width * .05f, titleY))
+        }
+        composeRule.runOnIdle { assertEquals(listOf("next"), calls) }
+        composeRule.onNodeWithTag("player-transport-controls").performTouchInput { swipeRight(startX = centerX) }
+        composeRule.runOnIdle { assertEquals(listOf("next", "previous"), calls) }
+        composeRule.onNodeWithTag("player-seek-track", useUnmergedTree = true)
+            .performTouchInput { swipeLeft() }
+        composeRule.onNodeWithTag("player-open-artist").performTouchInput { click() }
+        composeRule.runOnIdle { assertEquals(listOf("next", "previous", "seek", "artist"), calls) }
     }
 
     @Test

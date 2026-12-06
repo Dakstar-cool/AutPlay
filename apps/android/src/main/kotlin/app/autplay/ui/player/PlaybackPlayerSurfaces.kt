@@ -39,10 +39,12 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -98,6 +100,8 @@ import app.autplay.ui.rememberArtworkPainter
 import app.autplay.ui.rememberTrackOrArtistArtworkBitmap
 import app.autplay.ui.rememberInterfaceAnimationsEnabled
 import app.autplay.ui.HomeSwipeTargets
+import app.autplay.ui.homeCarouselGestures
+import app.autplay.ui.rememberHomeCarouselMotion
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
 import app.autplay.ui.queue.QueueEditorPanel
@@ -299,6 +303,9 @@ public fun NowPlayingScreen(
     var collapseCoverBounds by remember { mutableStateOf(Rect.Zero) }
     var coverOnScreen by remember { mutableStateOf(Rect.Zero) }
     var viewingArtwork by rememberSaveable { mutableStateOf(false) }
+    val trackSwipe = rememberHomeCarouselMotion(mediaId)
+    val previousAction by rememberUpdatedState(onPrevious)
+    val nextAction by rememberUpdatedState(onNext)
     var localArtistPicker by rememberSaveable(mediaId) { mutableStateOf(false) }
     val openArtists: () -> Unit = {
         when (artists.size) {
@@ -309,6 +316,10 @@ public fun NowPlayingScreen(
     }
     val collapseTargetTop = LocalPlayerCollapseTargetTop.current
     var sheet by rememberSaveable { mutableStateOf<PlayerSheet?>(null) }
+    val trackSwipeEnabled = state.controls is PlaybackControlGate.Allowed && !viewingArtwork && sheet == null && !localArtistPicker
+    LaunchedEffect(trackSwipe, trackSwipeEnabled, swipeTargets, animations) {
+        if (!trackSwipeEnabled || trackSwipe.frozenTargets?.let { it != swipeTargets } == true) trackSwipe.cancel(animations)
+    }
     val queueOpen = sheet == PlayerSheet.Queue
     if (queueOpen || sheet == PlayerSheet.Timer) {
         ModalBottomSheet(
@@ -381,6 +392,11 @@ public fun NowPlayingScreen(
                     }
                 }
                 val wash = remember(backdrop) { Brush.verticalGradient(listOf(backdrop.header, backdrop.surface)) }
+                // The artwork, metadata and buttons share track gestures. The seek bar owns its drags.
+                val trackGestures = Modifier.homeCarouselGestures(
+                    motion = trackSwipe, enabled = trackSwipeEnabled, targets = swipeTargets,
+                    animations = animations, onPrevious = { previousAction() }, onNext = { nextAction() },
+                )
                 Column(
                     modifier = Modifier.weight(1f).fillMaxWidth().background(wash),
                     verticalArrangement = Arrangement.SpaceEvenly,
@@ -388,15 +404,13 @@ public fun NowPlayingScreen(
                     PlayerBody(
                         modifier = Modifier.weight(1f, fill = false),
                         scroll = contentScroll,
+                        artworkModifier = trackGestures,
                         artwork = {
                             NowPlayingArtworkCarousel(
-                                mediaId = mediaId,
                                 title = state.title ?: stringResource(R.string.player_nothing_playing),
                                 painter = artworkPainter,
                                 targets = swipeTargets,
-                                enabled = state.controls is PlaybackControlGate.Allowed,
-                                onPrevious = onPrevious,
-                                onNext = onNext,
+                                motion = trackSwipe,
                                 animations = animations,
                                 onOpen = { viewingArtwork = true },
                                 modifier = Modifier.widthIn(max = coverWidth).onGloballyPositioned {
@@ -421,6 +435,7 @@ public fun NowPlayingScreen(
                                 testTagPrefix = "player",
                                 onOpenArtists = openArtists.takeIf { artists.isNotEmpty() || onOpenFallbackArtist != null },
                                 trackId = state.localTrackRefId,
+                                modifier = trackGestures,
                                 actions = if (onShareTrack == null && onAddToPlaylist == null) null else ({
                                     Row {
                                         if (onShareTrack != null) {
@@ -445,9 +460,11 @@ public fun NowPlayingScreen(
                         }
                     }
                     PlayerTransportControls(state, swipeTargets, onPrevious, onNext, onTogglePlayPause,
-                        preference, feedbackEnabled, onLike, onDislike, onClearPreference, onToggleRoomPlayback)
+                        preference, feedbackEnabled, onLike, onDislike, onClearPreference, onToggleRoomPlayback,
+                        modifier = trackGestures)
                     PlayerSecondaryControls(state, serverConnection, downloadState, transferId, onDownload, onToggleShuffle, onCycleRepeat,
-                        sleepTimerRemainingMinutes, stopAfterCurrentTrackActive, onTimer = { sheet = PlayerSheet.Timer })
+                        sleepTimerRemainingMinutes, stopAfterCurrentTrackActive, onTimer = { sheet = PlayerSheet.Timer },
+                        modifier = trackGestures)
                 }
             }
         }
@@ -504,6 +521,7 @@ private enum class PlayerSheet {
 private fun PlayerBody(
     modifier: Modifier,
     scroll: ScrollState,
+    artworkModifier: Modifier,
     artwork: @Composable () -> Unit,
     details: @Composable () -> Unit,
 ) {
@@ -513,7 +531,7 @@ private fun PlayerBody(
         Layout(
             modifier = Modifier.fillMaxWidth().testTag("now-playing-scroll").verticalScroll(scroll),
             content = {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { artwork() }
+                Box(artworkModifier.fillMaxWidth(), contentAlignment = Alignment.Center) { artwork() }
                 details()
             },
         ) { (art, info), bounds ->
@@ -562,9 +580,10 @@ private fun PlayerTransportControls(
     onDislike: () -> Unit,
     onClearPreference: () -> Unit,
     onToggleRoomPlayback: (() -> Unit)?,
+    modifier: Modifier,
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("player-transport-controls"),
+        modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("player-transport-controls"),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -601,8 +620,9 @@ private fun PlayerSecondaryControls(
     remainingMinutes: Int?,
     stopAfterTrack: Boolean,
     onTimer: () -> Unit,
+    modifier: Modifier,
 ) {
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+    Row(modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         PlayerModeButton(
             icon = AutPlayIcon.Repeat,
