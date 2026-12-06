@@ -5,6 +5,7 @@ name. A newer date does not automatically make a report authoritative for a diff
 
 ## Current entry points
 
+- [AutPlay 1.1.1](RELEASE_NOTES_1.1.1.md) covers the Android library, playlist editing and Sona downloads. The developer section records the Android and Sona changes that affect integration and deployment.
 - [`RELEASE_NOTES_1.0.11.md`](RELEASE_NOTES_1.0.11.md) describes the Android, Mac Community and Sona server release.
 
 - [`RELEASE_NOTES_1.0.8.md`](RELEASE_NOTES_1.0.8.md) describes the public Android 1.0.8 release,
