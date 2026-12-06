@@ -48,6 +48,10 @@
         <item quantity="other">%d items need attention</item>
     </plurals>
     <string name="home_recommendations">For you</string>
+    <string name="home_recommendation_less">Less like this</string>
+    <string name="home_recommendation_more">More like this</string>
+    <string name="home_recommendation_hint">Use the thumbs to ask for more or fewer tracks like this in your recommendations.</string>
+    <string name="home_recommendation_hint_dismiss">Got it</string>
     <string name="home_empty_releases">No relevant new releases yet</string>
 
     <string name="search_hint">Search your library</string>

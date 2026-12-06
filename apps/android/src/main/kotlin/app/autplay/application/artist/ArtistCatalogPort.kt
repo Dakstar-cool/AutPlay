@@ -76,6 +76,8 @@ data class ArtistCreditSubjectLink(
 
 data class ArtistDetail(val summary: ArtistSummary, val credits: List<ArtistCredit>)
 
+internal data class ListenedArtistPreview(val summary: ArtistSummary, val track: ArtistAppearance?)
+
 sealed interface ArtistLocalTarget {
     data class Track(val localUserTrackRefId: String) : ArtistLocalTarget
     data class Release(val localReleaseId: String) : ArtistLocalTarget
@@ -229,14 +231,52 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
     fun observeTrackArtists(profile: ServerProfileId, trackId: String): Flow<List<ArtistSummary>> =
         combine(database.catalogProjectionDao().observeTrackArtists(profile.artistStorageScope, trackId),
             artistGroups(profile, personal = false)) { credits, groups ->
-            val byCredit = credits.flatMap { row ->
-                val names = displayArtists(row.name).map(::nameKey)
-                groups.filter { row.serverArtistId in it.ids }.sortedBy { names.indexOf(nameKey(it.artist.name)) }
-            }
-            val tagged = groups.filter { group -> group.extraTracks.any { it.trackId == trackId } }
-            val raw = tagged.firstOrNull()?.extraTracks?.firstOrNull { it.trackId == trackId }?.artist
-            (byCredit.map { it.artist } + orderedPerformers(raw, tagged.map { it.artist })).distinctBy { it.key }
+            trackArtists(trackId, credits, groups)
         }.flowOn(Dispatchers.Default)
+
+    internal suspend fun listenedArtistPreviews(
+        profile: ServerProfileId,
+        trackByArtist: Map<String, String?>,
+    ): Map<String, ListenedArtistPreview> = withContext(Dispatchers.Default) {
+        val groups = artistGroups(profile, personal = false).first()
+        val byName = groups.groupBy { artistSearchKey(it.artist.name) }
+        trackByArtist.mapNotNull { (name, trackId) ->
+            val nameKeys = (listOf(name) + displayArtists(name)).map(::artistSearchKey).distinct()
+            val track = trackId?.let { database.libraryDao().trackRef(it) }
+                ?.takeIf { it.serverProfileId == profile.artistStorageScope && it.deletedAtMs == null }
+            val performers = if (track == null) emptyList() else {
+                val credits = database.catalogProjectionDao().observeTrackArtists(profile.artistStorageScope, track.localUserTrackRefId).first()
+                trackArtists(track.localUserTrackRefId, credits, groups)
+            }
+            val performer = nameKeys.firstNotNullOfOrNull { key -> performers.singleOrNull { artistSearchKey(it.name) == key } }
+                ?: performers.singleOrNull()
+            val summary = performer ?: nameKeys.firstNotNullOfOrNull { byName[it]?.singleOrNull()?.artist }
+                ?: return@mapNotNull null
+            val appearance = track?.takeIf { performer != null }?.let {
+                val metadata = database.trackMetadataDao().forTracks(profile.artistStorageScope, listOf(it.localUserTrackRefId)).firstOrNull()
+                val names = metadata?.decoded().names(it.rawTitle, it.rawArtist)
+                val listens = database.catalogProjectionDao().trackListenCounts(profile.artistStorageScope, listOf(it.localUserTrackRefId))
+                    .firstOrNull()?.plays ?: 0
+                ArtistAppearance(null, SUBJECT_RECORDING, it.serverRecordingId?.let(::ServerId),
+                    names.title, ArtistLocalTarget.Track(it.localUserTrackRefId), listenCount = listens, performers = performers)
+            }
+            name to ListenedArtistPreview(summary, appearance)
+        }.toMap()
+    }
+
+    private fun trackArtists(
+        trackId: String,
+        credits: List<ArtistProjectionEntity>,
+        groups: List<ArtistGroup>,
+    ): List<ArtistSummary> {
+        val byCredit = credits.flatMap { row ->
+            val names = displayArtists(row.name).map(::nameKey)
+            groups.filter { row.serverArtistId in it.ids }.sortedBy { names.indexOf(nameKey(it.artist.name)) }
+        }
+        val tagged = groups.filter { group -> group.extraTracks.any { it.trackId == trackId } }
+        val raw = tagged.firstOrNull()?.extraTracks?.firstOrNull { it.trackId == trackId }?.artist
+        return (byCredit.map { it.artist } + orderedPerformers(raw, tagged.map { it.artist })).distinctBy { it.key }
+    }
 
     fun search(profile: ServerProfileId, query: String, personal: Boolean = false): Flow<List<ArtistSummary>> =
         artistGroups(profile, personal).map { groups ->

@@ -107,6 +107,7 @@ public data class CoreProductDetailUiState(
     public val expandArtistCatalog: () -> Unit = {},
     public val navigationDepth: Int = 0,
     public val albumTracklist: AlbumTracklistState? = null,
+    public val retry: (() -> Unit)? = null,
 )
 
 @Composable
@@ -283,7 +284,8 @@ public fun CoreProductDetailScreen(
                 state.target != null && state.track == null && state.release == null &&
                     state.playlist == null && state.artist == null
                 ) -> item {
-                AutPlayStateSurface(AutPlayStateKind.Error, stringResource(R.string.detail_unavailable))
+                AutPlayStateSurface(AutPlayStateKind.Error, stringResource(R.string.detail_unavailable),
+                    actionLabel = stringResource(R.string.action_retry), onAction = state.retry)
             }
             state.track != null -> {
                 val detail = state.track

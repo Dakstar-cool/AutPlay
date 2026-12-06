@@ -50,6 +50,8 @@ internal fun decodeArtistOverview(artist: String, json: JsonObject, saved: Artis
 
 internal data class ArtistOverviewState(val page: ArtistOverview?, val loading: Boolean)
 
+internal const val ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS = 8_000L
+
 // Catalogue requests can continue when sync or a library query occupies the local database.
 internal suspend fun <T> tryCatalogCache(access: suspend () -> T): T? = try {
     withTimeoutOrNull(1_500L) { access() }
@@ -96,7 +98,9 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
                 val previous = state.page
                 val updated = withContext(Dispatchers.Default) {
                     val json = try {
-                        server.artistOverview(artist, previous?.baselineId)
+                        withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                            server.artistOverview(artist, previous?.baselineId)
+                        } ?: return@withContext null
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) {
                         if (error !is java.io.IOException && (error !is ServerFeatureHttpException ||

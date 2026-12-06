@@ -2,7 +2,6 @@ package app.autplay.ui.core
 
 import android.text.format.DateUtils
 import app.autplay.application.artist.ArtistSummary
-import app.autplay.application.artist.artistSearchKey
 import app.autplay.application.download.DownloadIntentPresentation
 import app.autplay.application.library.CoreHomePlaylistSummary
 import app.autplay.application.library.CoreHomeTrackSummary
@@ -153,6 +152,7 @@ internal fun buildLibraryScreenUiState(
     lastImportedTitle: String? = null,
     error: Boolean,
     mostListenedArtists: List<OwnerTopArtist>? = null,
+    listenedArtistSummaries: Map<String, ArtistSummary> = emptyMap(),
 ): LibraryScreenUiState {
     val effectiveFilter = filter.browseFilter()
     val uiArtists = artists.map { artist ->
@@ -178,14 +178,13 @@ internal fun buildLibraryScreenUiState(
         )
     val overview = if (section == LibrarySection.Overview) {
         val loved = tracks.filter(CoreTrackSummary::loved)
-        val artistsByName = artists.groupBy { artistSearchKey(it.name) }
         LibraryOverviewUiState(
             likedCount = loved.size,
             likedPreview = loved.take(3).map(::trackRow),
             mostListenedArtists = mostListenedArtists?.mapNotNull { item ->
                 val name = item.artistName?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                 LibraryOverviewArtistUiItem(
-                    name, item.listenedMs, artistsByName[artistSearchKey(name)]?.singleOrNull(), item.portraitTrackId,
+                    name, item.listenedMs, listenedArtistSummaries[name], item.portraitTrackId,
                 )
             },
         )

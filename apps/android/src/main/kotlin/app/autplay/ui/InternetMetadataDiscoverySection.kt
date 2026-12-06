@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import android.util.LruCache
+import app.autplay.ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS
 import app.autplay.artistCatalogCacheKey
 import app.autplay.tryCatalogCache
 import app.autplay.AutPlayRuntime
@@ -30,6 +31,7 @@ import kotlinx.serialization.json.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.combine
 import app.autplay.data.local.dao.HeardCatalogueTrack
 
@@ -151,13 +153,15 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                 if (decoded != null && decoded.offset == expectedOffset && decoded.limit == 25) {
                     show(decoded, cached.observedAtMs)
                     if (retry == 0 && System.currentTimeMillis() - cached.observedAtMs in 0 until 3_600_000L) return@LaunchedEffect
+                    if (expectedTarget?.entity == InternetMetadataDiscoveryEntity.ARTIST && retry == 0) loading = false
                 }
             }
             val server = session?.client ?: AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
             val response = when (expectedTarget?.entity) {
-                InternetMetadataDiscoveryEntity.ARTIST -> if (releases)
-                    server.discoveryArtistReleases(expectedTarget.entityId, offset = expectedOffset)
+                InternetMetadataDiscoveryEntity.ARTIST -> withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                    if (releases) server.discoveryArtistReleases(expectedTarget.entityId, offset = expectedOffset)
                     else server.discoveryArtistTracks(expectedTarget.entityId, offset = expectedOffset)
+                } ?: throw java.io.IOException("Artist catalogue request timed out")
                 InternetMetadataDiscoveryEntity.RELEASE -> server.discoveryReleaseTracks(expectedTarget.entityId, offset = expectedOffset)
                 else -> server.discoverMusic(scope.query, discoveryKind, offset = expectedOffset)
             }

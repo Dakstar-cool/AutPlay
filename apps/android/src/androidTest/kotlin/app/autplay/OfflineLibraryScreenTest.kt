@@ -210,6 +210,19 @@ class OfflineLibraryScreenTest {
             val label = strings.resources.getQuantityString(R.plurals.library_artist_listened_hours, hours, hours)
             composeRule.onNode(hasText(label) and hasAnyAncestor(artistSection), useUnmergedTree = true).assertIsDisplayed()
         }
+        val prepared = app.autplay.application.artist.RoomArtistCatalogPort(database)
+            .search(app.autplay.application.artist.artistScope(null), "Multiple Sessions").first().single()
+        composeRule.runOnIdle {
+            val page = requireNotNull(AutPlayRuntime.artistPages(context).page(null, prepared.key))
+            org.junit.Assert.assertTrue(page.appearances.any {
+                (it.localTarget as? app.autplay.application.artist.ArtistLocalTarget.Track)?.localUserTrackRefId == short.value
+            })
+        }
+        composeRule.onNode(hasText("Multiple Sessions") and hasAnyAncestor(artistSection)).performClick()
+        composeRule.onNodeWithTag("artist-header").assertIsDisplayed()
+        composeRule.onNodeWithTag("collection-details").performScrollToNode(hasText("Short play"))
+        androidx.test.espresso.Espresso.pressBack()
+        overview.assertIsDisplayed()
 
         overview.performScrollToNode(hasTestTag("library-liked-preview"))
         favorites.performClick()

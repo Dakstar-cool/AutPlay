@@ -59,6 +59,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -296,6 +297,14 @@ public fun HomeProductScreen(
     val resumeActiveTrack = heroState.hasActivePlayback && heroState.playPauseEnabled
     val resumeSavedTrack = !heroState.hasActivePlayback && heroState.trackId != null
     val listState = rememberLazyListState()
+    val appContext = LocalContext.current.applicationContext
+    val recommendationHintPrefs = remember(appContext) {
+        appContext.getSharedPreferences("home-education", android.content.Context.MODE_PRIVATE)
+    }
+    val recommendationHintKey = "recommendation-feedback-seen"
+    var showRecommendationHint by remember(recommendationHintPrefs) {
+        mutableStateOf(!recommendationHintPrefs.getBoolean(recommendationHintKey, false))
+    }
     val showFirstTrack = state.localMode && state.localLibraryEmpty && heroState.trackId == null && !heroState.hasActivePlayback
     Box(Modifier.fillMaxWidth().padding(contentPadding)) {
         LazyColumn(
@@ -391,24 +400,6 @@ public fun HomeProductScreen(
             HomeReleaseSection(releases = state.releases, onOpenRelease = onOpenRelease)
         }
         val recentItems = state.recentlyPlayed.ifEmpty { state.recentlyAdded }.distinctBy { it.id }.take(3)
-        val openHistory = onOpenHistory?.takeIf { !state.localMode || state.recentlyPlayed.isNotEmpty() }
-        if (recentItems.isNotEmpty() || openHistory != null) {
-            item("home:recent-heading") {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween) {
-                    if (recentItems.isNotEmpty()) {
-                        Text(stringResource(if (state.recentlyPlayed.isEmpty()) R.string.home_recent_additions else R.string.home_recent_tracks),
-                            modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    }
-                    if (openHistory != null) {
-                        androidx.compose.material3.TextButton(onClick = openHistory) { Text(stringResource(R.string.home_full_history)) }
-                    }
-                }
-            }
-            items(recentItems, key = { "home-recent:${it.id}" }) { track ->
-                AutPlayTrackRow(track.title, track.artist, track.id, { onPlayTrack(track.id) }, Modifier.testTag("home-recent"))
-            }
-        }
         if (state.recommendationError) {
             item {
                 AutPlayStateSurface(
@@ -425,6 +416,23 @@ public fun HomeProductScreen(
         }
         if (state.recommendations.isNotEmpty()) {
             item("home:recommendations-heading") { Text(stringResource(R.string.home_recommendations), style = MaterialTheme.typography.titleMedium) }
+            if (showRecommendationHint && state.recommendations.any { it.feedbackEnabled }) {
+                item("home:recommendations-hint") {
+                    AutPlayCard(modifier = Modifier.onVisibilityChanged(minFractionVisible = 0.5f) { visible ->
+                        if (visible && !recommendationHintPrefs.getBoolean(recommendationHintKey, false)) {
+                            recommendationHintPrefs.edit().putBoolean(recommendationHintKey, true).apply()
+                        }
+                    }) {
+                        Column {
+                            Text(stringResource(R.string.home_recommendation_hint), style = MaterialTheme.typography.bodyMedium)
+                            androidx.compose.material3.TextButton(onClick = {
+                                recommendationHintPrefs.edit().putBoolean(recommendationHintKey, true).apply()
+                                showRecommendationHint = false
+                            }) { Text(stringResource(R.string.home_recommendation_hint_dismiss)) }
+                        }
+                    }
+                }
+            }
         }
         items(state.recommendations, key = HomeRecommendationUiItem::id) { item ->
             AutPlayTrackRow(
@@ -436,8 +444,29 @@ public fun HomeProductScreen(
                 modifier = Modifier.testTag("home-recommendation")
                     .onVisibilityChanged(minFractionVisible = 0.01f) { onRecommendationVisible(item.id) },
             ) {
-                AutPlayIconButton(AutPlayIcon.ThumbDown, R.string.action_dislike, { onDislike(item.id) }, enabled = item.feedbackEnabled)
-                AutPlayIconButton(AutPlayIcon.ThumbUp, R.string.action_like, { onLike(item.id) }, enabled = item.feedbackEnabled)
+                val feedbackTint = AutPlayTokens.colors.mutedText
+                AutPlayIconButton(AutPlayIcon.ThumbDown, R.string.home_recommendation_less, { onDislike(item.id) },
+                    enabled = item.feedbackEnabled, tint = feedbackTint)
+                AutPlayIconButton(AutPlayIcon.ThumbUp, R.string.home_recommendation_more, { onLike(item.id) },
+                    enabled = item.feedbackEnabled, tint = feedbackTint)
+            }
+        }
+        val openHistory = onOpenHistory?.takeIf { !state.localMode || state.recentlyPlayed.isNotEmpty() }
+        if (recentItems.isNotEmpty() || openHistory != null) {
+            item("home:recent-heading") {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    if (recentItems.isNotEmpty()) {
+                        Text(stringResource(if (state.recentlyPlayed.isEmpty()) R.string.home_recent_additions else R.string.home_recent_tracks),
+                            modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    }
+                    if (openHistory != null) {
+                        androidx.compose.material3.TextButton(onClick = openHistory) { Text(stringResource(R.string.home_full_history)) }
+                    }
+                }
+            }
+            items(recentItems, key = { "home-recent:${it.id}" }) { track ->
+                AutPlayTrackRow(track.title, track.artist, track.id, { onPlayTrack(track.id) }, Modifier.testTag("home-recent"))
             }
         }
         if (state.offlineReady.isNotEmpty()) {

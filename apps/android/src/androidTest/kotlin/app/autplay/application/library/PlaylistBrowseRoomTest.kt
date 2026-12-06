@@ -3,6 +3,7 @@ package app.autplay.application.library
 import androidx.room3.withWriteTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.OfflineCoreDetailState
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.data.local.AutPlayDatabase
@@ -10,7 +11,17 @@ import app.autplay.data.local.entity.PlaylistEntity
 import app.autplay.data.local.entity.PlaylistEntryEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.domain.LocalId
+import app.autplay.ui.core.DetailKind
+import app.autplay.ui.core.DetailTarget
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
@@ -43,6 +54,37 @@ class PlaylistBrowseRoomTest {
                 })
             }
             val repository = CoreProductRepository(db)
+            val screen = OfflineCoreDetailState()
+            val row = requireNotNull(db.libraryDao().trackRef(track.value))
+            val sync = launch(start = CoroutineStart.UNDISPATCHED) {
+                var version = 1L
+                while (isActive) {
+                    db.libraryDao().upsertTrackRef(row.copy(updatedAtMs = ++version))
+                    delay(5)
+                }
+            }
+            val collection = launch(Dispatchers.Main) {
+                screen.observePlaylist(repository, DetailTarget(DetailKind.Playlist, playlist.value), null, "standalone") {
+                    fail(it)
+                }
+            }
+            try {
+                suspend fun awaitPage(expectedEntry: LocalId): CorePlaylistDetail? = withContext(Dispatchers.Main) {
+                    withTimeoutOrNull(9_000) {
+                        while (screen.playlist?.rowsById?.containsKey(expectedEntry.value) != true) delay(20)
+                        screen.playlist
+                    }
+                }
+                val visible = awaitPage(ids.first())
+                assertTrue(sync.isActive)
+                assertEquals("The first preview must open during sync", ids.first().value,
+                    visible?.entries?.first()?.localPlaylistEntryId)
+                screen.updatePlaylistViewport(ids[210].value, 210, 218)
+                assertNotNull("Scrolling must load the requested page during sync", awaitPage(ids[210]))
+            } finally {
+                sync.cancelAndJoin()
+                collection.cancelAndJoin()
+            }
             val first = checkNotNull(repository.playlistBrowse(playlist.value, null, completeOrder = false))
             assertEquals(5_200, first.totalEntries)
             assertEquals(ids.take(100).map(LocalId::value), first.entries.map { it.localPlaylistEntryId })

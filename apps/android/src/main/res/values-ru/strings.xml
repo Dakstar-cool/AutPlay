@@ -50,6 +50,10 @@
         <item quantity="other">%d объекта требуют внимания</item>
     </plurals>
     <string name="home_recommendations">Для вас</string>
+    <string name="home_recommendation_less">Меньше похожих рекомендаций</string>
+    <string name="home_recommendation_more">Больше похожих рекомендаций</string>
+    <string name="home_recommendation_hint">Нажмите на палец вверх или вниз, чтобы видеть больше или меньше похожих треков в рекомендациях.</string>
+    <string name="home_recommendation_hint_dismiss">Понятно</string>
     <string name="home_empty_releases">Пока нет подходящих новых релизов</string>
 
     <string name="search_hint">Поиск в медиатеке</string>

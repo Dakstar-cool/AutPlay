@@ -1161,7 +1161,8 @@ private const val OWNER_TOP_ARTISTS = OWNER_LISTENS + """
     SELECT TRIM(u.raw_artist) AS artist_name, SUM(e.plays) AS play_session_count, SUM(e.played_ms) AS listened_ms,
            MIN(CASE WHEN u.server_user_track_ref_id IS NOT NULL AND u.deleted_at_ms IS NULL AND json_valid(m.payload_json) THEN
                CASE WHEN json_type(m.payload_json, '$.catalog_artist_image_v1') = 'object'
-                    THEN e.local_user_track_ref_id END END) AS portrait_track_id
+                    THEN e.local_user_track_ref_id END END) AS portrait_track_id,
+           MIN(CASE WHEN u.deleted_at_ms IS NULL THEN e.local_user_track_ref_id END) AS representative_track_id
     FROM owner_listens e
     JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
                          AND u.server_profile_id = e.server_profile_id
@@ -1220,6 +1221,7 @@ data class OwnerTopArtistProjection(
     @androidx.room3.ColumnInfo(name = "play_session_count") val playSessionCount: Long,
     @androidx.room3.ColumnInfo(name = "listened_ms") val listenedMs: Long,
     @androidx.room3.ColumnInfo(name = "portrait_track_id") val portraitTrackId: String?,
+    @androidx.room3.ColumnInfo(name = "representative_track_id") val representativeTrackId: String?,
 )
 
 data class CollectionWaveCandidate(val trackRefId: String, val localAudio: Boolean)

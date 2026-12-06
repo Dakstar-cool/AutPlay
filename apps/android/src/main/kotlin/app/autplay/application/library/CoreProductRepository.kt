@@ -100,7 +100,9 @@ class CoreProductRepository(
 
     fun mostListenedArtists(profileId: String?): Flow<List<OwnerTopArtist>> =
         database.historyDao().observeOwnerTopArtists(effectiveProfile(profileId), Long.MAX_VALUE, 5)
-            .map { rows -> rows.map { OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs, it.portraitTrackId) } }
+            .map { rows -> rows.map {
+                OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs, it.portraitTrackId, it.representativeTrackId)
+            } }
             .distinctUntilChanged()
 
     /** A new personal queue cannot take authority from a group or an unknown queue type. */

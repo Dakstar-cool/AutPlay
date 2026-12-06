@@ -17,12 +17,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class CachedArtistPage(
     val artist: ArtistDetail,
     val appearances: List<ArtistAppearance> = emptyList(),
     val albums: List<CoreReleaseSummary> = emptyList(),
     val completedRevision: Long? = null,
+    val loading: Boolean = completedRevision == null,
 )
 
 /** Main-thread cache shared by the playback service and the artist screen. */
@@ -53,6 +55,13 @@ internal class ArtistPageCache(changes: Flow<Unit>? = null) {
 
     fun rememberSearchResult(owner: ClientEventBinding?, summary: ArtistSummary) {
         pages.putIfAbsent(CacheKey(owner, summary.key), CachedArtistPage(ArtistDetail(summary, emptyList())))
+    }
+
+    fun rememberListenedArtist(owner: ClientEventBinding?, preview: CachedArtistPage) {
+        val key = CacheKey(owner, preview.artist.summary.key)
+        if (pages[key]?.appearances.isNullOrEmpty() && pages[key]?.completedRevision == null) {
+            pages[key] = preview
+        }
     }
 
     suspend fun load(
@@ -92,31 +101,45 @@ internal class ArtistPageCache(changes: Flow<Unit>? = null) {
 
             try {
                 var detail: ArtistDetail? = null
-                val appearances = catalog.loadArtistPage(key, 100, 50) {
-                    detail = it
-                    if (previous?.completedRevision == null) {
-                        publish(CachedArtistPage(it, previous?.appearances.orEmpty()))
+                val completed = withTimeoutOrNull(ARTIST_PAGE_TIMEOUT_MS) {
+                    val appearances = catalog.loadArtistPage(key, 100, 50) {
+                        detail = it
+                        if (previous?.completedRevision == null) {
+                            publish(CachedArtistPage(it, pages[cacheKey]?.appearances.orEmpty()))
+                        }
                     }
-                }
-                if (appearances == null) {
-                    pages.remove(cacheKey)
-                } else {
-                    val partial = CachedArtistPage(requireNotNull(detail), appearances)
-                    if (previous?.completedRevision == null) publish(partial)
-                    val albums = withContext(Dispatchers.Default) {
-                        val tracks = appearances.mapNotNull { (it.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }.toSet()
-                        repository.artistReleases(profileId ?: "legacy-unscoped", tracks)
+                    if (appearances == null) {
+                        pages.remove(cacheKey)
+                    } else {
+                        val partial = CachedArtistPage(requireNotNull(detail), appearances)
+                        if (previous?.completedRevision == null) publish(partial)
+                        val albums = withContext(Dispatchers.Default) {
+                            val tracks = appearances.mapNotNull { (it.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }.toSet()
+                            repository.artistReleases(profileId ?: "legacy-unscoped", tracks)
+                        }
+                        val page = partial.copy(albums = albums, completedRevision = currentRevision, loading = false)
+                        request.result = page
+                        publish(page)
                     }
-                    val page = partial.copy(albums = albums, completedRevision = currentRevision)
+                    true
+                } ?: false
+                if (!completed) {
+                    val page = pages[cacheKey]?.copy(loading = false) ?: throw ArtistPageTimeout()
                     request.result = page
                     publish(page)
                 }
-                request.finished.complete(true)
+                request.finished.complete(completed || request.result != null)
                 return request.result
             } finally {
                 loading.remove(cacheKey)
                 request.finished.complete(false)
             }
         }
+    }
+
+    private class ArtistPageTimeout : Exception()
+
+    private companion object {
+        const val ARTIST_PAGE_TIMEOUT_MS = 8_000L
     }
 }

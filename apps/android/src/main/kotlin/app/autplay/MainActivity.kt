@@ -1714,6 +1714,8 @@ private fun OfflineLibraryScreen(
         selectedTrackRefId, playlists, libraryReleases, repositorySnapshot, importJob?.reviewRequiredCount ?: 0,
         libraryImportInProgress, lastImportedTitle, libraryError, favorites,
         overviewVisible = destination == UiDestination.Library,
+        artistCatalog = artistCatalogPort,
+        owner = binding,
     )
     val detailRequestIsCurrent = coreDetailState.matches(detailContextKey, coreProductState.selectedDetail)
     val presentedTrackDetail = coreDetailState.track.takeIf { detailRequestIsCurrent }
@@ -1842,6 +1844,7 @@ private fun OfflineLibraryScreen(
         target = coreProductState.selectedDetail,
         loading = presentedDetailLoading,
         error = presentedDetailError,
+        retry = coreDetailState::retry,
         track = presentedTrackDetail,
         release = presentedReleaseDetail,
         playlist = presentedPlaylistDetail,
