@@ -11,7 +11,8 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 
 ## Что нового в 1.1.1
 
-- **Библиотека Android.** В «Моей музыке» появились волна по собственной коллекции, избранные треки и рейтинг исполнителей по времени прослушивания.
+- **Интерфейс Android.** Обновлены главная, плеер и навигация в светлой и тёмной темах. В настройках звука появился пятиполосный эквалайзер с пресетами и ручной регулировкой.
+- **Библиотека Android.** В «Моей музыке» появились волна по собственной коллекции, избранные треки и рейтинг любимых исполнителей.
 - **Плейлисты.** Меняйте порядок треков перетаскиванием и отменяйте случайное удаление в течение пяти секунд. Большие списки открываются по частям, и воспроизведение можно начать сразу.
 - **Загрузки с Sona.** Выбирайте, где сохранить трек, альбом, плейлист или дискографию. Приложение показывает отдельно прогресс сохранения в Vault и скачивания на телефон.
 - **Панель администратора Sona.** Сводка показывает состояние сервера, трафик API и активные задачи. Доступ пользователя можно временно приостановить и затем восстановить.
@@ -19,12 +20,12 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 ## Интерфейс
 
 <p align="center">
-  <a href="assets/readme/android-home.webp"><img src="assets/readme/android-home.webp" width="30%" alt="Android. Главная с треком Walkways и подборками по настроению"></a>
-  <a href="assets/readme/android-player.webp"><img src="assets/readme/android-player.webp" width="30%" alt="Android. Развёрнутый плеер с обложкой All For You, оценками и таймером сна"></a>
-  <a href="assets/readme/android-album-download.webp"><img src="assets/readme/android-album-download.webp" width="30%" alt="Android. Альбом Renaissance с индикатором загрузки рядом с кнопкой воспроизведения"></a>
+  <a href="assets/readme/android-1.1.1-library.webp"><img src="assets/readme/android-1.1.1-library.webp" width="250" alt="Моя музыка на Android с волной по коллекции, избранным и любимыми исполнителями"></a>
+  <a href="assets/readme/android-1.1.1-player.webp"><img src="assets/readme/android-1.1.1-player.webp" width="250" alt="Android-плеер с обложкой и длительностью трека The Loser от Verzache"></a>
+  <a href="assets/readme/android-1.1.1-album.webp"><img src="assets/readme/android-1.1.1-album.webp" width="250" alt="Альбом echoes на Android с обложкой, исполнителем WOODJU, годом выпуска и списком треков"></a>
 </p>
 
-**Android.** Главная, плеер и загрузка альбома. Нажмите на снимок, чтобы рассмотреть экран.
+**Android 1.1.1 на Galaxy M52.** Моя музыка, плеер и карточка альбома. Нажмите на снимок, чтобы рассмотреть экран.
 
 ## Возможности
 
