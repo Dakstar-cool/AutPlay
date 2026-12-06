@@ -64,9 +64,9 @@ internal fun PlaybackTrackMetadata(
     testTagPrefix: String,
     onOpenArtists: (() -> Unit)?,
     trackId: String?,
+    modifier: Modifier = Modifier,
     onOpenTitle: (() -> Unit)? = null,
     titleTestTag: String = "$testTagPrefix-track-title",
-    modifier: Modifier = Modifier,
     actions: (@Composable () -> Unit)? = null,
 ) {
     val name = artist?.takeIf { it.isNotBlank() } ?: if (artists.isNotEmpty()) {
