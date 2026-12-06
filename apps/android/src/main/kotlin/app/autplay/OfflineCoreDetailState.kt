@@ -216,15 +216,13 @@ internal class OfflineCoreDetailState(
             loadedTarget = target
         }
         var viewportJob: Job? = null
-        // Sync can invalidate playlist metadata many times while the first page is being read.
-        // Finish that read and coalesce the pending changes before refreshing the visible rows.
-        repository.playlistChanges().conflate().collect {
+        suspend fun refresh() {
             viewportJob?.cancelAndJoin()
             try {
                 val preview = if (playlist == null) {
                     val firstPage = readPlaylistPage { repository.playlistBrowse(target.stableId, profileId, completeOrder = false) }
                     present(firstPage)
-                    if (firstPage == null) return@collect
+                    if (firstPage == null) return
                     firstPage
                 } else null
                 val current = if (preview != null && preview.order.size == preview.totalEntries) preview else readPlaylistPage {
@@ -232,7 +230,7 @@ internal class OfflineCoreDetailState(
                         viewport = playlistViewport.value, previewRows = preview?.rowsById.orEmpty())
                 }
                 present(current)
-                if (current == null) return@collect
+                if (current == null) return
                 viewportJob = launch { observePlaylistRows(repository, current, profileId, reportError, ::present) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -241,6 +239,10 @@ internal class OfflineCoreDetailState(
                 reportError("DETAIL_UNAVAILABLE")
             }
         }
+        // Opening the playlist must not wait for Room's invalidation observer to subscribe.
+        // The observer's initial event then refreshes any updates made during the first read.
+        refresh()
+        repository.playlistChanges().conflate().collect { refresh() }
     }
 
     private suspend fun readPlaylistPage(read: suspend () -> CorePlaylistDetail?): CorePlaylistDetail? {

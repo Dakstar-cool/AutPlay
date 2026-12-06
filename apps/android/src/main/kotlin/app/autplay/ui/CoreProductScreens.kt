@@ -64,6 +64,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import app.autplay.R
 import app.autplay.application.artist.TrackTitleQuery
 import app.autplay.application.search.LibrarySearchKind
@@ -420,13 +421,13 @@ public fun HomeProductScreen(
                 item("home:recommendations-hint") {
                     AutPlayCard(modifier = Modifier.onVisibilityChanged(minFractionVisible = 0.5f) { visible ->
                         if (visible && !recommendationHintPrefs.getBoolean(recommendationHintKey, false)) {
-                            recommendationHintPrefs.edit().putBoolean(recommendationHintKey, true).apply()
+                            recommendationHintPrefs.edit { putBoolean(recommendationHintKey, true) }
                         }
                     }) {
                         Column {
                             Text(stringResource(R.string.home_recommendation_hint), style = MaterialTheme.typography.bodyMedium)
                             androidx.compose.material3.TextButton(onClick = {
-                                recommendationHintPrefs.edit().putBoolean(recommendationHintKey, true).apply()
+                                recommendationHintPrefs.edit { putBoolean(recommendationHintKey, true) }
                                 showRecommendationHint = false
                             }) { Text(stringResource(R.string.home_recommendation_hint_dismiss)) }
                         }

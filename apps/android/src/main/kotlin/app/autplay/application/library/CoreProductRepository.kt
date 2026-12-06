@@ -462,7 +462,8 @@ class CoreProductRepository(
         }.associateBy { it.localRecordingId }
         val metadata = trackRefIds.chunked(MAX_IN_QUERY_BINDINGS)
             .flatMap { database.trackMetadataDao().forTracks(profile, it) }.associateBy { it.localUserTrackRefId }
-        return withContext(Dispatchers.Default) {
+        // The visible page is bounded and may be requested while full-library projections occupy Default.
+        return withContext(Dispatchers.IO) {
             val descriptions = trackRefIds.associateWith { trackId ->
                 val track = trackRefs[trackId]
                 val recording = track?.localRecordingId?.let(recordings::get)

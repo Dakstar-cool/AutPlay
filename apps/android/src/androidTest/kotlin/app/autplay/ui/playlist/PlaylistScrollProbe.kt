@@ -44,8 +44,10 @@ class PlaylistScrollProbe {
 
     @Suppress("DEPRECATION")
     @Test fun openAndFlingSyntheticPlaylists() {
+        val arguments = InstrumentationRegistry.getArguments()
         assumeTrue(context.packageName in setOf("app.autplay.qa", "app.autplay.qa.releasecheck") &&
-            InstrumentationRegistry.getArguments().getString("playlistScrollProbe") == "true")
+            arguments.getString("playlistScrollProbe") == "true")
+        val openingOnly = arguments.getString("playlistOpeningOnly") == "true"
         val settings = applicationNonSecretSettingsStore(context)
         val original = runBlocking { settings.settings.first() }
         assumeTrue(original.activeServerProfileId == null)
@@ -70,7 +72,7 @@ class PlaylistScrollProbe {
                     click(strings.getString(R.string.nav_library))
                     click(strings.getString(R.string.library_section_playlists), findTab = true)
                     for (count in counts) {
-                        repeat(3) { visit ->
+                        repeat(if (openingOnly) 1 else 3) { visit ->
                             val playlist = name(count)
                             val openButton = awaitNode(playlist, clickable = true)
                             val start = SystemClock.elapsedRealtimeNanos()
