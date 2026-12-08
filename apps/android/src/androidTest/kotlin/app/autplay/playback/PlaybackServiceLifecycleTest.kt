@@ -5,6 +5,9 @@ import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
@@ -16,6 +19,10 @@ import androidx.room3.withWriteTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.AutPlayRuntime
+import app.autplay.OfflineCoreDetailState
+import app.autplay.application.artist.RoomArtistCatalogPort
+import app.autplay.application.artist.artistScope
+import app.autplay.application.playback.ActiveQueueContextRepository
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.data.local.entity.LocalAudioStateEntity
@@ -25,6 +32,11 @@ import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
+import app.autplay.playback.presentation.PlaybackConnectionState
+import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.PlaybackPresentationAdapter
+import app.autplay.ui.core.DetailKind
+import app.autplay.ui.core.DetailTarget
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -59,6 +71,73 @@ class PlaybackServiceLifecycleTest {
             button.sessionCommand?.customAction in setOf(PlaybackNotification.ACTION_LIKE, PlaybackNotification.ACTION_DISLIKE)
         }
 
+    @Test fun backgroundPlaybackKeepsControlsAndPreloadsTheNextCurrentArtist() = runBlocking {
+        val fixture = Fixture(2)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val presentationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val artistPort = RoomArtistCatalogPort(fixture.database)
+        var adapter: PlaybackPresentationAdapter? = null
+        try {
+            fixture.start(listOf("readable", "readable")) {
+                val dao = fixture.database.libraryDao()
+                for (trackId in fixture.tracks) {
+                    val track = requireNotNull(dao.trackRef(trackId))
+                    dao.upsertTrackRef(track.copy(rawArtist = "Fixture artist $trackId"))
+                }
+            }
+            val owner = fixture.main {
+                object : LifecycleOwner {
+                    override val lifecycle = LifecycleRegistry(this)
+                }.also { it.lifecycle.currentState = Lifecycle.State.STARTED }
+            }
+            val presentation = fixture.main {
+                PlaybackPresentationAdapter(
+                    context, owner.lifecycle,
+                    ActiveQueueContextRepository.fromDatabase(fixture.database, presentationScope),
+                )
+            }.also { adapter = it }
+            val secondArtist = withTimeout(5_000) {
+                artistPort.observeTrackArtists(artistScope(null), fixture.tracks[1]).first { it.isNotEmpty() }.single()
+            }
+            fixture.await("first track ready") {
+                presentation.state.value.let {
+                    it.localTrackRefId == fixture.tracks[0] && it.isPlaying && it.controls == PlaybackControlGate.Allowed
+                }
+            }
+            fixture.main {
+                owner.lifecycle.currentState = Lifecycle.State.CREATED
+                assertEquals(PlaybackConnectionState.Connected, presentation.state.value.connection)
+                assertNull(AutPlayRuntime.artistPages(context).page(null, secondArtist.key))
+            }
+            fixture.owner.dispatch(PlaybackCommand.Next)
+            fixture.await("second track and preloaded artist while stopped") {
+                fixture.main {
+                    presentation.state.value.let { it.localTrackRefId == fixture.tracks[1] && it.isPlaying } &&
+                        AutPlayRuntime.artistPages(context).page(null, secondArtist.key)?.completedRevision != null
+                }
+            }
+            fixture.await("second track controls ready") { presentation.state.value.controls == PlaybackControlGate.Allowed }
+            fixture.main {
+                owner.lifecycle.currentState = Lifecycle.State.STARTED
+                assertEquals(PlaybackConnectionState.Connected, presentation.state.value.connection)
+                assertEquals(PlaybackControlGate.Allowed, presentation.state.value.controls)
+                val detail = OfflineCoreDetailState(AutPlayRuntime.artistPages(context))
+                detail.restoreArtist(null, "standalone", DetailTarget(DetailKind.Artist, secondArtist.key.artistId.value))
+                assertEquals(secondArtist.key, detail.artist?.summary?.key)
+                assertFalse(detail.artistContentLoading)
+                owner.lifecycle.currentState = Lifecycle.State.CREATED
+            }
+            fixture.owner.dispatch(PlaybackCommand.Pause)
+            fixture.await("UI controller released after background pause") {
+                presentation.state.value.connection == PlaybackConnectionState.Disconnected
+            }
+        } finally {
+            fixture.main { adapter?.close() }
+            presentationScope.cancel()
+            fixture.close()
+        }
+    }
+
     @Test fun wavePauseCancelsScheduledStartAndAllowsANewExplicitStart() = runBlocking {
         val fixture = Fixture()
         try {
@@ -81,7 +160,10 @@ class PlaybackServiceLifecycleTest {
         try {
             fixture.start(listOf("readable", "readable"), sourceContextId = wave.queueContext(null),
                 queueIndices = listOf(0)) {
-                fixture.database.libraryDao().upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(
+                val library = fixture.database.libraryDao()
+                val successor = requireNotNull(library.trackRef(fixture.tracks[1]))
+                library.upsertTrackRef(successor.copy(rawTitle = "Wave successor"))
+                library.upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(
                     LocalId.random().value, null, fixture.tracks[1], 1, "LOCAL", "LOCAL", "CLEAN", null, 0, null, 1,
                 ))
                 fixture.database.useWriterConnection { connection ->

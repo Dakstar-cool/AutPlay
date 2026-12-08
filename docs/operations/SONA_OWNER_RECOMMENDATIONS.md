@@ -28,3 +28,27 @@ Production data and identity statuses were not changed by that comparison.
 
 This resolves candidate eligibility only. Old source-provenance gaps remain quarantined, and real
 recommended impressions/finalized listens plus real audio embeddings are still necessary for training.
+
+## Short-term interest from Favorites
+
+Android records `playback_source=FAVORITES_MANUAL` on the finalized listening event for the track
+selected in Favorites. Replays and automatic transitions keep the ordinary library source.
+Connected `cpu-baseline:4` requests use the latest qualifying start in the owner's history. The
+score addition falls linearly from 0.30 to 0.15 at 24 hours, then to zero at 72 hours. The input
+snapshot freezes the age for replay. Offline packs retain their regular ranking.
+
+## Local checks for Sona training input
+
+Run this from the repository root with the locked server environment. The tests use generated
+accounts, captures and listening events.
+
+```powershell
+uv run --project server --frozen python -m pytest -q -c server/pyproject.toml server/tests/test_sona_native_dataset.py server/tests/test_sona_source_preflight.py server/tests/test_sona_source_planning.py
+```
+
+The native dataset fixture keeps a training example only when the entire seven-day label window
+ends before the split boundary. It verifies the millisecond on either side of that boundary and
+the boundary itself. The P11 fixture produces a frozen request with seed `-1`. Sona rejects
+that capture with `INVALID_INTEGER` before materialization. The rejection counts identify missing
+impressions, inconsistent impression lineage, unserved outcomes and explicitly excluded history
+or outcomes.

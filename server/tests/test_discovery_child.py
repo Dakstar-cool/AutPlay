@@ -149,7 +149,14 @@ def test_launcher_only_passes_explicit_provider_credential(monkeypatch: pytest.M
     monkeypatch.setenv("AUTPLAY_DATABASE_URL", "must-not-leak")
     monkeypatch.setenv("AUTPLAY_MUSIC_PROXY", "must-not-leak")
     monkeypatch.setenv("AUTPLAY_JAMENDO_CLIENT_ID", "must-not-leak")
+    monkeypatch.setenv("AUTPLAY_JAMENDO_DOWNLOAD_PROXY", "must-not-leak")
+    monkeypatch.setenv("PATH", "media-tools")
     arguments, environment = discovery_child_launch(CLIENT_ID)
     assert arguments[-1] == "autplay.adapters.filesystem.discovery_child"
     assert environment["AUTPLAY_JAMENDO_CLIENT_ID"] == CLIENT_ID
-    assert "must-not-leak" not in str(environment) and "PATH" not in environment
+    assert environment["PATH"] == "media-tools"
+    assert "must-not-leak" not in str(environment)
+
+    _, configured = discovery_child_launch(CLIENT_ID, download_proxy="socks5://proxy.example:1080")
+    assert configured["AUTPLAY_JAMENDO_DOWNLOAD_PROXY"] == "socks5://proxy.example:1080"
+    assert "must-not-leak" not in str(configured)

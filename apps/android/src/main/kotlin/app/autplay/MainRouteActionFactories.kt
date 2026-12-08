@@ -1,9 +1,16 @@
 package app.autplay
 
+import app.autplay.application.sync.PlaylistOrderChoice
+import app.autplay.application.sync.PlaylistOrderConflict
 import app.autplay.ui.profilepairing.AccountRecoveryActions
 import app.autplay.ui.profilepairing.AccountDeletionActions
 
 import android.content.Context
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import app.autplay.application.download.DownloadIntentRepository
 import app.autplay.application.importing.LocalImportReviewRepository
 import app.autplay.application.library.LibraryVerticalSliceRepository
@@ -14,12 +21,12 @@ import app.autplay.data.security.BindingAuthorityWriteGate
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.ServerFeatureStateRepository
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.entity.VaultUploadIntentEntity
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
 import app.autplay.domain.LocalId
-import app.autplay.download.DownloadStorageClass
 import app.autplay.playback.presentation.PlaybackInteractionRouter
 import app.autplay.playback.presentation.PlaybackPresentationAdapter
 import app.autplay.playback.PlaybackCommand
@@ -43,6 +50,8 @@ import app.autplay.application.publicaccess.PublicAccountRegistrationCoordinator
 import app.autplay.application.publicaccess.AccountInvitation
 import app.autplay.application.publicaccess.OwnerProvisioningCoordinator
 import app.autplay.ui.player.NowPlayingRouteActions
+import app.autplay.ui.downloads.DownloadsUiActions
+import app.autplay.ui.downloads.controlArtistDownload
 import app.autplay.ui.queue.QueueEditorUiActions
 import androidx.media3.common.util.UnstableApi
 import app.autplay.work.DeferredWorkKind
@@ -58,6 +67,75 @@ import java.util.UUID
 import app.autplay.ui.discoveryCandidateOperationKey
 import app.autplay.ui.discoveryPolicyOperationKey
 import app.autplay.ui.discoveryRunOperationKey
+
+@androidx.annotation.OptIn(UnstableApi::class)
+@Composable
+internal fun rememberDownloadsRouteActions(
+    context: Context,
+    binding: ClientEventBinding?,
+    scope: CoroutineScope,
+    settings: NonSecretSettingsStore,
+    repository: DownloadIntentRepository,
+    startTrack: (String, String, String, String?) -> Unit,
+    downloadSelected: () -> Unit,
+    reportError: (String) -> Unit,
+): Pair<String?, DownloadsUiActions> {
+    val profile = binding?.serverProfileId?.value
+    var pendingIntent by remember { mutableStateOf<String?>(null) }
+    var pendingArtists by remember(binding?.serverProfileId, binding?.userId) { mutableStateOf(emptySet<String>()) }
+    var failedArtists by remember(binding?.serverProfileId, binding?.userId) { mutableStateOf(emptySet<String>()) }
+
+    fun updateDownload(id: String, error: String, action: suspend () -> Unit) {
+        if (pendingIntent != null) return
+        pendingIntent = id
+        scope.launch {
+            try {
+                action()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                reportError(error)
+            } finally {
+                pendingIntent = null
+            }
+        }
+    }
+
+    return pendingIntent to DownloadsUiActions(
+        allowMetered = { scope.launch { settings.mutate { it.copy(downloadOnMeteredNetwork = true) } } },
+        pendingArtistCommands = pendingArtists,
+        failedArtistCommands = failedArtists,
+        controlArtist = { target, command ->
+            if (binding != null && target.operationId !in pendingArtists) {
+                pendingArtists += target.operationId
+                failedArtists -= target.operationId
+                scope.launch {
+                    try {
+                        controlArtistDownload(context, binding, target, command)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        failedArtists += target.operationId
+                    } finally {
+                        pendingArtists -= target.operationId
+                    }
+                }
+            }
+        },
+        play = { download -> startTrack(download.localUserTrackRefId, "ORGANIC", "LIBRARY", download.stableId) },
+        cancel = { download ->
+            updateDownload(download.stableId, "DOWNLOAD_CANCEL_UNAVAILABLE") {
+                repository.cancel(download.stableId, profile, System.currentTimeMillis())
+            }
+        },
+        retry = { download ->
+            updateDownload(download.stableId, "DOWNLOAD_RETRY_UNAVAILABLE") {
+                repository.retry(download.stableId, profile, System.currentTimeMillis())
+            }
+        },
+        downloadSelected = downloadSelected,
+    )
+}
 
 @UnstableApi
 internal fun buildNowPlayingRouteActions(
@@ -436,7 +514,6 @@ internal fun buildManualPlaylistActions(
     binding: () -> ClientEventBinding?,
     sliceRepository: LibraryVerticalSliceRepository,
     reportError: (String) -> Unit,
-    onChanged: () -> Unit = {},
     playEntry: (String) -> Unit = {},
 ): ManualPlaylistActions = ManualPlaylistActions(
     create = { name, description ->
@@ -445,7 +522,7 @@ internal fun buildManualPlaylistActions(
                 sliceRepository.createPlaylist(
                     binding(), LocalId.random(), LocalId.random(), name, description, System.currentTimeMillis(),
                 )
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_CREATE_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_CREATE_UNAVAILABLE") }
         }
     },
     createWithTrack = { operationId, name, description, trackId ->
@@ -453,7 +530,7 @@ internal fun buildManualPlaylistActions(
         scope.launch {
             runCatching {
                 sliceRepository.createPlaylistWithTrack(owner, LocalId(operationId), name, description, LocalId(trackId), System.currentTimeMillis())
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_CREATE_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_CREATE_UNAVAILABLE") }
         }
     },
     rename = { playlistId, name, description ->
@@ -462,14 +539,14 @@ internal fun buildManualPlaylistActions(
                 sliceRepository.updatePlaylistMetadata(
                     binding(), LocalId(playlistId), LocalId.random(), name, description, System.currentTimeMillis(),
                 )
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_UPDATE_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_UPDATE_UNAVAILABLE") }
         }
     },
     delete = { playlistId ->
         scope.launch {
             runCatching {
                 sliceRepository.deletePlaylist(binding(), LocalId(playlistId), LocalId.random(), System.currentTimeMillis())
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_DELETE_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_DELETE_UNAVAILABLE") }
         }
     },
     addTrack = { playlistId, trackRefId ->
@@ -477,16 +554,9 @@ internal fun buildManualPlaylistActions(
             runCatching {
                 sliceRepository.addPlaylistEntry(
                     binding(), LocalId(playlistId), LocalId.random(), LocalId(trackRefId), LocalId.random(), null, null,
-                    System.currentTimeMillis(),
+                    System.currentTimeMillis(), prepend = true,
                 )
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
-        }
-    },
-    removeEntry = { entryId ->
-        scope.launch {
-            runCatching {
-                sliceRepository.removePlaylistEntry(binding(), LocalId(entryId), LocalId.random(), System.currentTimeMillis())
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
         }
     },
     moveEntryBefore = { entryId, beforeEntryId ->
@@ -495,7 +565,7 @@ internal fun buildManualPlaylistActions(
                 sliceRepository.reorderPlaylistEntry(
                     binding(), LocalId(entryId), beforeEntryId?.let(::LocalId), LocalId.random(), System.currentTimeMillis(),
                 )
-            }.onSuccess { onChanged() }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
+            }.onFailure { reportError("PLAYLIST_ENTRY_UNAVAILABLE") }
         }
     },
     playEntry = playEntry,
@@ -509,8 +579,9 @@ internal fun buildLegacySecondaryRouteActions(
     libraryEntries: () -> List<CoreLibraryEntrySummary>,
     selectedTrackRefId: () -> String?,
     sliceRepository: LibraryVerticalSliceRepository,
-    downloadRepository: DownloadIntentRepository,
+    chooseTrackDownload: (String) -> Unit,
     syncScheduler: DeferredWorkScheduler,
+    resolvePlaylistOrder: suspend (PlaylistOrderConflict, PlaylistOrderChoice) -> Boolean,
     resolveServerRecordingId: suspend (String) -> String?,
     playbackActions: PlaybackInteractionRouter,
     reportError: (String) -> Unit,
@@ -557,24 +628,23 @@ internal fun buildLegacySecondaryRouteActions(
     importActions = importActions,
     downloadSelectedTrack = {
         val entry = libraryEntries().firstOrNull { it.localUserTrackRefId == selectedTrackRefId() }
-        val activeBinding = binding()
-        if (entry != null && activeBinding != null) scope.launch {
-            runCatching {
-                downloadRepository.requestPreferredVaultDownload(
-                    LocalId(entry.localUserTrackRefId),
-                    activeBinding.serverProfileId,
-                    DownloadStorageClass.USER_DOWNLOAD,
-                    System.currentTimeMillis(),
-                )
-            }.onFailure { reportError("DOWNLOAD_UNAVAILABLE") }
-        }
+        entry?.let { chooseTrackDownload(it.localUserTrackRefId) }
     },
+    resolvePlaylistOrder = resolvePlaylistOrder,
     retrySync = {
         binding()?.let { activeBinding ->
             scope.launch {
                 try {
                     // A manual retry must replace a worker waiting in exponential backoff.
+                    val database = AutPlayRuntime.database(context)
+                    val initializer = SyncBindingInitializer(database)
+                    initializer.retryInterruptedEvents(activeBinding)
+                    if (database.syncDao().hasLegacyPlaylistOrderConflict(activeBinding.serverProfileId.value)) {
+                        val cursor = database.syncDao().cursor(activeBinding.serverProfileId.value)
+                        if (cursor?.bootstrapState == "READY") initializer.requestFullSnapshot(activeBinding)
+                    }
                     syncScheduler.reconcile(syncWorkRequest(activeBinding))
+                    AutPlayRuntime.reconcileListeningSync(context, activeBinding)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {

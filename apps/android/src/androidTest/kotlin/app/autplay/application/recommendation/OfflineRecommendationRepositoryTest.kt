@@ -7,6 +7,7 @@ import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.library.projectMetadata
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.LibraryEntryEntity
+import app.autplay.data.local.entity.LocalAudioStateEntity
 import app.autplay.data.local.entity.AggregateRedirectEntity
 import app.autplay.data.local.entity.TombstoneEntity
 import app.autplay.data.local.entity.RecordingProjectionEntity
@@ -736,6 +737,40 @@ class OfflineRecommendationRepositoryTest {
     }
 
     @Test
+    fun emptyServerWavePlaysSyncedUnlikedTracksAndHonorsAccountExclusions() = runBlocking {
+        val dao = database.libraryDao()
+        val template = requireNotNull(dao.trackRef(TRACK))
+        suspend fun addRef(recording: String = LocalId.random().value, profile: String = PROFILE): String {
+            val id = LocalId.random().value
+            dao.upsertTrackRef(template.copy(
+                localUserTrackRefId = id, localRecordingId = null, serverRecordingId = recording,
+                serverUserTrackRefId = LocalId.random().value, serverProfileId = profile,
+                rawTitle = "Song $id", syncState = "CLEAN",
+            ))
+            return id
+        }
+        val first = addRef()
+        val second = addRef()
+        val blockedRecording = LocalId.random().value
+        val blocked = addRef(blockedRecording)
+        addRef(blockedRecording)
+        dao.upsertPreference(UserTrackPreferenceEntity(blocked, "DISLIKED", null, false, "CLEAN", 0, NOW, PROFILE))
+        addRef(profile = OTHER_PROFILE)
+        val removed = addRef()
+        val entry = requireNotNull(dao.entry(LIBRARY_ENTRY))
+        dao.upsertEntry(entry.copy(localLibraryEntryId = LocalId.random().value, localUserTrackRefId = removed, removedAtMs = NOW))
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val queue = PersonalWaveQueue(database)
+        assertEquals(null, queue.start(BINDING, guard, false, { true }) { _, _ -> error("Unexpected offline fetch") })
+        val id = requireNotNull(queue.start(BINDING, guard, true, { true }) { _, _ ->
+            app.autplay.application.server.ServerRecommendationResult(REQUEST, "served", emptyList())
+        })
+        val entries = database.queueDao().entries(id.value, 10)
+        assertEquals(setOf(first, second), entries.map { it.localUserTrackRefId }.toSet())
+        assertTrue(entries.all { it.sourceOrigin == "WAVE" && it.recommendationAttributionJson == null })
+    }
+
+    @Test
     fun waveUsesAnOwnedFreshPackWhenDisconnected() = runBlocking {
         val now = System.currentTimeMillis()
         OfflineRecommendationRepository(database).storeVerifiedPack(pack(expiresAtMs = now + 60_000), BINDING, now)
@@ -748,6 +783,37 @@ class OfflineRecommendationRepositoryTest {
         assertEquals(PACK, attr.getValue("offline_pack_id").jsonPrimitive.content)
         assertEquals(REQUEST, attr.getValue("recommendation_request_id").jsonPrimitive.content)
         assertEquals(0, database.journalDao().eventCount())
+    }
+
+    @Test
+    fun waveStartsFromTheLocalLibraryWhenTheOnlineRankingHasNoLocalMatches() = runBlocking {
+        database.localAudioDao().upsertState(LocalAudioStateEntity(
+            LocalId.random().value, TRACK, null, null, "content://media/audio/709", true, null,
+            null, null, null, null, null, null, null, null, 180_000, "AVAILABLE", "USER_IMPORT",
+            null, null, null, NOW, NOW,
+        ))
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        suspend fun start(usePack: Boolean): app.autplay.data.local.entity.QueueEntryEntity {
+            if (usePack) {
+                val now = System.currentTimeMillis()
+                OfflineRecommendationRepository(database).storeVerifiedPack(pack(expiresAtMs = now + 60_000), BINDING, now)
+            }
+            val previous = database.queueDao().activeSnapshotOnce()
+            val replacement = previous?.let { guard.copy(snapshotId = it.queueSnapshotId, queueType = it.queueType) } ?: guard
+            val id = requireNotNull(PersonalWaveQueue(database).start(BINDING, replacement, true, { true }) { _, _ ->
+                app.autplay.application.server.ServerRecommendationResult(REQUEST, "served", listOf(
+                    app.autplay.application.server.ServerRecommendationItem(LocalId.random().value, 1, 0.5, "BASELINE", "recommendations"),
+                ))
+            })
+            return database.queueDao().entries(id.value, 2).single()
+        }
+        val local = start(usePack = false)
+        assertEquals(TRACK, local.localUserTrackRefId)
+        assertEquals("WAVE", local.sourceOrigin)
+        val cached = start(usePack = true)
+        assertEquals(TRACK, cached.localUserTrackRefId)
+        assertEquals("RECOMMENDED", cached.sourceOrigin)
+        assertTrue(requireNotNull(cached.recommendationAttributionJson).contains(PACK))
     }
 
     @Test

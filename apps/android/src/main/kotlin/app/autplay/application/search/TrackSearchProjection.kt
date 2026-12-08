@@ -21,7 +21,7 @@ internal suspend fun AutPlayDatabase.refreshTrackSearch(trackRefId: String) {
     if (track.deletedAtMs != null) return
     val existing = searchDao().contentForTrack(trackRefId)
     val metadata = trackMetadataDao().get(track.serverProfileId, trackRefId)?.decoded()
-    val names = metadata.names(track.rawTitle, track.rawArtist)
+    val names = metadata.names(track.rawTitle, track.rawArtist, displayOnly = false)
     val originalLabel = track.rawTitle?.let(::stripSourceSite)?.takeIf { names.title != null && it != names.title &&
         (isAudioFilename(it) || trackNames(it, track.rawArtist).title != it) }
     val compact = names.title?.let { compactSpelling(musicSearchKey(sourceEditTitle(it).substringBeforeLast(" ("))) }

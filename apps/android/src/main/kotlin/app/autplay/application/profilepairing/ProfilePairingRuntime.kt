@@ -26,6 +26,7 @@ import app.autplay.data.settings.AccountRecoverySetupCheckpoint
 import app.autplay.data.settings.M5TrustEvidence
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.signedInDeviceKeyScope
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
 import app.autplay.domain.LocalId
@@ -1074,6 +1075,11 @@ class ProfilePairingRuntime(
                         activeServerProfileId = snapshot.serverProfileId,
                         activeUserId = requireNotNull(snapshot.expectedUserId),
                         deviceId = requireNotNull(snapshot.expectedDeviceId),
+                        accountSignedOut = false,
+                        signedInDeviceKeys = current.signedInDeviceKeys + (signedInDeviceKeyScope(
+                            snapshot.expectedServerInstanceId, snapshot.expectedIdentityThumbprintSha256,
+                            requireNotNull(snapshot.expectedUserId),
+                        ) to alias),
                         serverBaseUrl = snapshot.apiOrigin,
                         streamBaseUrl = snapshot.streamOrigin,
                         m5Binding = M5BindingCheckpoint(
@@ -1378,7 +1384,26 @@ class ProfilePairingRuntime(
             clearLocalLocked(profile, expectedCommit)
         }
 
-    private suspend fun clearLocalLocked(profile: ServerProfileId, expectedCommit: String?): Boolean {
+    /** Local logout is available offline and never signs out any other device. */
+    internal suspend fun signOutOnDevice(profile: ServerProfileId?, expectedCommit: String?): Boolean =
+        BindingAuthorityWriteGate.serialized {
+            val current = settings.settings.first()
+            if (current.activeServerProfileId != profile || current.m5Binding?.bindingCommitId != expectedCommit ||
+                current.m5AdmissionCheckpoint != null || current.m5PendingExchangeCheckpoint != null) return@serialized false
+            if (profile == null) {
+                settings.mutate { it.copy(accountSignedOut = true) }
+            } else if (!clearLocalLocked(profile, expectedCommit, signOut = true)) {
+                return@serialized false
+            }
+            mutableState.value = ProfilePairingRuntimeState()
+            true
+        }
+
+    private suspend fun clearLocalLocked(
+        profile: ServerProfileId,
+        expectedCommit: String?,
+        signOut: Boolean = false,
+    ): Boolean {
         val captured = settings.settings.first()
         if (expectedCommit != null && (captured.activeServerProfileId != profile || captured.m5Binding?.bindingCommitId != expectedCommit)) return false
         // Purge while the old binding is still known. The shared gate prevents an in-flight
@@ -1387,7 +1412,13 @@ class ProfilePairingRuntime(
         clearProfileCredentials(profile)
         settings.mutate { current ->
             if (current.activeServerProfileId == profile) {
+                val rememberedKey = current.m5Binding?.let { binding ->
+                    current.activeUserId?.let { account ->
+                        signedInDeviceKeyScope(binding.serverInstanceId, binding.identityThumbprintSha256, account) to binding.deviceKeyAlias
+                    }
+                }
                 current.copy(
+                    signedInDeviceKeys = rememberedKey?.let { current.signedInDeviceKeys + it } ?: current.signedInDeviceKeys,
                     activeServerProfileId = null,
                     activeUserId = null,
                     deviceId = null,
@@ -1395,6 +1426,7 @@ class ProfilePairingRuntime(
                     m5TrustEvidence = null,
                     m5LocalDataDecision = null,
                     m5PendingExchangeCheckpoint = null,
+                    accountSignedOut = current.accountSignedOut || signOut,
                 )
             } else {
                 current.copy(m5PendingExchangeCheckpoint = null)

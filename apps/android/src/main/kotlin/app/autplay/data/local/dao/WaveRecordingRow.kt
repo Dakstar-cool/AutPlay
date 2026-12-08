@@ -1,5 +1,12 @@
 package app.autplay.data.local.dao
 
+import androidx.room3.Embedded
+
+data class RecentlyPlayedWaveRecording(
+    @Embedded val recording: WaveRecordingRow,
+    val lastPlayedAtMs: Long,
+)
+
 data class VariationOutcomeRow(val refId: String, val kind: String?, val surface: String?, val plays: Long, val skips: Long)
 
 internal const val WAVE_RECORDINGS = """

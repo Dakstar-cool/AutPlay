@@ -10,18 +10,20 @@ import threading
 import urllib.parse
 from collections.abc import Iterator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import ClassVar
 
 import pytest
 
 
 @pytest.fixture
-def tool() -> ModuleType:
+def tool(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     source = str(Path(__file__).parents[1] / "src")
     sys.path.insert(0, source)
     try:
-        return importlib.import_module("local_music_acquisition.providers.hitmo")
+        module = importlib.import_module("local_music_acquisition.providers.hitmo")
+        monkeypatch.setattr(module, "_MODERN_SITES", ())
+        return module
     finally:
         sys.path.remove(source)
 
@@ -261,6 +263,80 @@ def test_explicit_empty_results_are_a_miss_not_provider_failure(
         )
     assert result["results"][0]["status"] == "exact_match_not_found"
     assert result["downloaded"] == 0
+
+
+def test_hitmo_falls_back_and_rechecks_the_primary_after_a_cooldown(
+    tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    primary = tool._SearchSite("https://primary.test", ".row", ".title", ".artist", "", "", "")
+    backup = tool._SearchSite("https://backup.test", ".row", ".title", ".artist", "", "", "")
+    clock = [1.0]
+    attempts: list[str] = []
+
+    async def process_one(*, site: object, **kwargs: object) -> dict[str, object]:
+        attempts.append(site.origin)
+        if site == primary and clock[0] == 1:
+            return {"status": "results_timeout"}
+        return {"status": "matched"}
+
+    monkeypatch.setattr(tool, "_MODERN_SITES", (primary, backup))
+    monkeypatch.setattr(tool, "_retry_site_at", {})
+    monkeypatch.setattr(tool, "_time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(tool, "_process_one", process_one)
+    state = tool._RunState(tmp_path, capture_screenshots=False)
+
+    def run() -> list[dict[str, object]]:
+        return asyncio.run(
+            tool._process_queue(
+                page=object(),
+                requests=[("Artist", "Track")],
+                state=state,
+                download_dir=tmp_path,
+                result_limit=5,
+                timeout_ms=1000,
+                max_bytes=20000,
+                should_download=False,
+                reuse_current_page=False,
+            )
+        )
+
+    assert run() == [{"status": "matched"}]
+    assert run() == [{"status": "matched"}]
+    clock[0] += tool._SITE_RECOVERY_SECONDS + 1
+    assert run() == [{"status": "matched"}]
+    assert attempts == [primary.origin, backup.origin, backup.origin, primary.origin]
+
+
+def test_hitmo_waits_for_the_trusted_download_in_a_popup(tool: ModuleType) -> None:
+    class Page:
+        def __init__(self) -> None:
+            self.listeners = {}
+
+        def on(self, name, callback) -> None:
+            self.listeners[name] = callback
+
+        def remove_listener(self, name, callback) -> None:
+            assert self.listeners.pop(name) == callback
+
+    page, popup = Page(), Page()
+    expected = SimpleNamespace(url="https://d1.hitmo.net/track.mp3")
+
+    async def click(_x, _y) -> None:
+        page.listeners["popup"](popup)
+        popup.listeners["download"](SimpleNamespace(url="https://hitmo.net.invalid/track.mp3"))
+        popup.listeners["download"](expected)
+
+    page.mouse = SimpleNamespace(click=click)
+    popups: list[Page] = []
+    result = asyncio.run(
+        tool._click_for_download(
+            page, {"x": 1, "y": 1}, 1000, popups=popups, popup_domain="hitmo.net"
+        )
+    )
+
+    assert result is expected
+    assert popups == [popup]
+    assert not page.listeners and not popup.listeners
 
 
 @pytest.mark.parametrize(

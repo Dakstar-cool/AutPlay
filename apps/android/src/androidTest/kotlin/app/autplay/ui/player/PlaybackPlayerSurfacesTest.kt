@@ -26,6 +26,7 @@ import app.autplay.ui.queue.QueueEditorUiState
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.swipeDown
@@ -39,6 +40,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.painter.Painter
@@ -99,6 +101,7 @@ class PlaybackPlayerSurfacesTest {
             val handle = thumb.getUnclippedBoundsInRoot()
             val center = handle.left + handle.width / 2
             assertEquals((rail.left + rail.width * fraction).value, center.value, 2f)
+            assertEquals((rail.top + rail.height / 2).value, (handle.top + handle.height / 2).value, .01f)
             assertEquals(12f, handle.width.value, 1f)
             assertEquals(handle.width.value, handle.height.value, 1f)
         }
@@ -108,6 +111,36 @@ class PlaybackPlayerSurfacesTest {
                     .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
             }
         }
+    }
+
+    @Test fun timelineThumbAndRailShareAPixelCenterAtFractionalDensity() {
+        composeRule.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalDensity provides Density(1.1f)) {
+                    PlaybackTimeline(ordinaryState()) {}
+                }
+            }
+        }
+        val rail = composeRule.onNodeWithTag("player-seek-track", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val thumb = composeRule.onNodeWithTag("player-seek-thumb", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertEquals((rail.top + rail.height / 2).value, (thumb.top + thumb.height / 2).value, .01f)
+    }
+
+    @Test fun miniPlayerScrollsAnOverflowingTitle() {
+        val title = "A long track title that does not fit beside the mini-player controls"
+        composeRule.mainClock.autoAdvance = false
+        composeRule.setContent {
+            AutPlayTheme {
+                Box(Modifier.width(280.dp)) {
+                    PlaybackMiniPlayer(ordinaryState().copy(title = title), {}, {}, {})
+                }
+            }
+        }
+        val label = composeRule.onNodeWithText(title, useUnmergedTree = true)
+        composeRule.mainClock.advanceTimeBy(96)
+        val atStart = label.captureToImage().asAndroidBitmap()
+        composeRule.mainClock.advanceTimeBy(800)
+        assertTrue(!atStart.sameAs(label.captureToImage().asAndroidBitmap()))
     }
 
     @Test fun artistAvatarOpensOneArtistDirectlyAndOffersPortraitsForSeveral() {
@@ -134,6 +167,48 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithTag("player-artist-avatar-$guestId", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithTag("player-artist-$guestId").performClick()
         composeRule.runOnIdle { assertEquals(guestId, opened) }
+    }
+
+    @Test fun artistAvatarUsesTheCataloguePortraitCachedForTheArtistPage() {
+        val artist = fixtureArtist("Ocean Jet")
+        val profile = artist.key.profileId
+        val user = app.autplay.domain.UserId(java.util.UUID.randomUUID().toString())
+        val settings = app.autplay.data.settings.NonSecretSettings(
+            activeServerProfileId = profile,
+            activeUserId = user,
+            deviceId = app.autplay.domain.DeviceId(java.util.UUID.randomUUID().toString()),
+        )
+        val mbid = java.util.UUID.randomUUID().toString()
+        val cacheKey = "ranking-v2:${user.value}:${artist.key.artistId.value}"
+        val dao = app.autplay.AutPlayRuntime.database(context).catalogProjectionDao()
+        val file = java.io.File(context.cacheDir, "catalog-art/artist-$mbid")
+        file.parentFile?.mkdirs()
+        val color = android.graphics.Color.rgb(12, 161, 96)
+        val bitmap = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(color)
+        file.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        bitmap.recycle()
+        kotlinx.coroutines.runBlocking {
+            dao.putCatalogPage(app.autplay.data.local.entity.CatalogPage(
+                profile.value, cacheKey, """{"artist_mbid":"$mbid"}""", System.currentTimeMillis(),
+            ))
+        }
+        try {
+            composeRule.setContent {
+                AutPlayTheme(artworkSettings = settings) {
+                    NowPlayingScreen(ordinaryState().copy(artist = artist.name),
+                        {}, {}, {}, {}, {}, {}, {}, {}, true, {}, artists = listOf(artist))
+                }
+            }
+            val avatar = composeRule.onNodeWithTag("player-primary-avatar", useUnmergedTree = true)
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                val rendered = avatar.captureToImage().asAndroidBitmap()
+                rendered.getPixel(rendered.width / 2, rendered.height / 2) == color
+            }
+        } finally {
+            kotlinx.coroutines.runBlocking { dao.deleteCatalogPage(profile.value, cacheKey) }
+            file.delete()
+        }
     }
 
     @Test fun restoringQueueShowsPreparationBeforeCurrentItemArrives() {
@@ -179,7 +254,12 @@ class PlaybackPlayerSurfacesTest {
         composeRule.setContent { AutPlayTheme {
             PlaybackMiniPlayer(state.value, { calls += "open" }, { calls += "toggle" }, {},
                 likeEnabled = true, onLike = { calls += "like" }, onDismiss = { calls += "dismiss" },
-                onPrevious = { calls += "previous" }, onNext = { calls += "next" })
+                onPrevious = { calls += "previous" }, onNext = { calls += "next" },
+                swipeTargets = HomeSwipeTargets(
+                    previous = HomeSwipeTarget("library-previous", "library-previous", "Previous", "Artist"),
+                    next = HomeSwipeTarget("library-next", "library-next", "Next", "Artist"),
+                ),
+            )
         } }
         val mini = composeRule.onNodeWithTag("persistent-mini-player")
         val like = composeRule.onNodeWithTag("mini-player-like")
@@ -203,6 +283,13 @@ class PlaybackPlayerSurfacesTest {
         mini.performTouchInput { swipeRight() }
         mini.performTouchInput { click(center.copy(x = width * .25f)) }
         composeRule.runOnIdle { assertEquals(listOf("next", "previous", "like", "open"), calls) }
+
+        composeRule.runOnIdle {
+            state.value = ordinaryState().copy(nextMediaId = null, previousMediaId = null)
+        }
+        mini.performTouchInput { swipeLeft() }
+        mini.performTouchInput { swipeRight() }
+        composeRule.runOnIdle { assertEquals(listOf("next", "previous", "like", "open", "next", "previous"), calls) }
     }
 
     @Test fun fullPlayerUsesActualNeighboursEvenAtLinearQueueBoundary() {
@@ -275,6 +362,42 @@ class PlaybackPlayerSurfacesTest {
             assertEquals(1, previousCalls)
             assertEquals(0, collapseCalls)
         }
+    }
+
+    @Test
+    fun fullPlayerSwipesFromTrackInfoAndTransportWhileTimelineSeeks() {
+        val state = androidx.compose.runtime.mutableStateOf(ordinaryState())
+        val calls = mutableListOf<String>()
+        composeRule.setContent { AutPlayTheme {
+            NowPlayingScreen(
+                state = state.value,
+                onTogglePlayPause = { calls += "toggle" }, onToggleShuffle = {}, onCycleRepeat = {},
+                onSeekBegin = {}, onSeekUpdate = {}, onSeekCommit = { calls += "seek" },
+                onLike = {}, onDislike = {}, feedbackEnabled = true, onObservingChanged = {},
+                onPrevious = { calls += "previous"; state.value = state.value.copy(mediaId = "previous-entry") },
+                onNext = { calls += "next"; state.value = state.value.copy(mediaId = "next-entry") },
+                swipeTargets = HomeSwipeTargets(
+                    previous = HomeSwipeTarget("previous", "previous", "Previous song", "Artist"),
+                    next = HomeSwipeTarget("next", "next", "Next song", "Artist"),
+                ),
+                onOpenFallbackArtist = { calls += "artist" },
+            )
+        } }
+
+        val title = composeRule.onNodeWithTag("player-track-title").getUnclippedBoundsInRoot()
+        val panel = composeRule.onNodeWithTag("now-playing-panel")
+        val panelBounds = panel.getUnclippedBoundsInRoot()
+        panel.performTouchInput {
+            val titleY = (title.top + title.height / 2 - panelBounds.top).toPx()
+            swipe(Offset((title.right - panelBounds.left - 4.dp).toPx(), titleY), Offset(width * .05f, titleY))
+        }
+        composeRule.runOnIdle { assertEquals(listOf("next"), calls) }
+        composeRule.onNodeWithTag("player-transport-controls").performTouchInput { swipeRight(startX = centerX) }
+        composeRule.runOnIdle { assertEquals(listOf("next", "previous"), calls) }
+        composeRule.onNodeWithTag("player-seek-track", useUnmergedTree = true)
+            .performTouchInput { swipeLeft() }
+        composeRule.onNodeWithTag("player-open-artist").performTouchInput { click() }
+        composeRule.runOnIdle { assertEquals(listOf("next", "previous", "seek", "artist"), calls) }
     }
 
     @Test
@@ -499,8 +622,9 @@ class PlaybackPlayerSurfacesTest {
     }
 
     @Test
-    fun playerHeaderAddsCurrentTrackWithOneTap() {
+    fun playerMetadataSharesAndAddsCurrentTrackWithSeparateActions() {
         var addRequests = 0
+        var shareRequests = 0
         composeRule.setContent {
             AutPlayTheme {
                 NowPlayingScreen(
@@ -516,15 +640,29 @@ class PlaybackPlayerSurfacesTest {
                     feedbackEnabled = true,
                     onObservingChanged = {},
                     onAddToPlaylist = { addRequests++ },
+                    onShareTrack = { shareRequests++ },
                 )
             }
         }
 
         composeRule.onNodeWithTag("player-more").assertDoesNotExist()
         composeRule.onNodeWithTag("player-recommendations").assertDoesNotExist()
-        composeRule.onNodeWithContentDescription(context.getString(R.string.playlist_add_selected))
-            .assertIsDisplayed().performClick()
-        composeRule.runOnIdle { assertEquals(1, addRequests) }
+        val add = composeRule.onNodeWithContentDescription(context.getString(R.string.playlist_add_selected))
+            .assertIsDisplayed()
+        val share = composeRule.onNodeWithContentDescription(context.getString(R.string.track_share))
+            .assertIsDisplayed()
+        val addBounds = add.getUnclippedBoundsInRoot()
+        val shareBounds = share.getUnclippedBoundsInRoot()
+        assertEquals(addBounds.top, shareBounds.top)
+        assertTrue(addBounds.left >= shareBounds.right)
+        val metadata = composeRule.onNodeWithTag("player-track-title").getUnclippedBoundsInRoot()
+        assertTrue(metadata.right <= shareBounds.left && metadata.top < shareBounds.bottom)
+        add.performClick()
+        share.performClick()
+        composeRule.runOnIdle {
+            assertEquals(1, addRequests)
+            assertEquals(1, shareRequests)
+        }
     }
 
     @Test
@@ -638,7 +776,7 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithText(context.getString(R.string.queue_editor_empty)).assertIsDisplayed()
     }
 
-    @Test fun queueOpensAtExactEntryBeyondFirstHundredAndKeepsUserScroll() {
+    @Test fun queueCentersCurrentAndKeepsUserScrollWithinWindow() {
         val currentIndex = androidx.compose.runtime.mutableIntStateOf(142)
         var openedHistory = false
         composeRule.setContent {
@@ -659,7 +797,7 @@ class PlaybackPlayerSurfacesTest {
         assertEquals((list.top + list.height / 2).value, (row.top + row.height / 2).value, 2f)
         listNode.performScrollToIndex(5)
         composeRule.runOnIdle { currentIndex.intValue++ }
-        composeRule.onNodeWithTag("queue-entry-entry-5").assertIsDisplayed()
+        composeRule.onNodeWithTag("queue-entry-entry-137").assertIsDisplayed()
         composeRule.onNodeWithText(context.getString(R.string.nav_history)).performClick()
         composeRule.runOnIdle { org.junit.Assert.assertTrue(openedHistory) }
     }
@@ -681,14 +819,26 @@ class PlaybackPlayerSurfacesTest {
         fun action(id: Int) = composeRule.onNodeWithContentDescription(context.getString(id))
         val dislike = action(R.string.action_dislike)
         val like = action(R.string.action_like)
+        fun hasSelectedFill(button: androidx.compose.ui.test.SemanticsNodeInteraction): Boolean {
+            val image = button.captureToImage().asAndroidBitmap()
+            val selectedColor = android.graphics.Color.rgb(255, 163, 163)
+            return (0 until image.height).any { y ->
+                (0 until image.width).any { x -> image.getPixel(x, y) == selectedColor }
+            }
+        }
         val transport = listOf(dislike, action(R.string.action_previous), action(R.string.action_play),
             action(R.string.action_next), like).map { it.getUnclippedBoundsInRoot() }
         for ((a, b) in transport.zipWithNext()) {
             org.junit.Assert.assertTrue(a.right <= b.left)
             assertEquals((a.top + a.height / 2).value, (b.top + b.height / 2).value, 1f)
         }
-        dislike.performClick().assertIsSelected()
-        like.performClick().assertIsSelected()
+        assertTrue(!hasSelectedFill(dislike))
+        assertTrue(!hasSelectedFill(like))
+        dislike.performSemanticsAction(SemanticsActions.OnClick).assertIsSelected()
+        assertTrue(hasSelectedFill(dislike))
+        like.performSemanticsAction(SemanticsActions.OnClick).assertIsSelected()
+        assertTrue(hasSelectedFill(like))
+        assertTrue(!hasSelectedFill(dislike))
         dislike.assertIsNotSelected()
         like.performClick().assertIsNotSelected()
         val download = composeRule.onNodeWithTag("player-download-track")

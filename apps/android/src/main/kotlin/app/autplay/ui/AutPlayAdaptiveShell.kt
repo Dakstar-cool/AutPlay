@@ -44,6 +44,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
@@ -81,6 +82,10 @@ public fun AutPlayAdaptiveShell(
     detailPane: @Composable (UiWidthClass) -> Unit = {},
     snackbarHost: @Composable () -> Unit = {},
     activeArtistDownloadCount: Int = 0,
+    backdropTint: Color? = null,
+    artistDetailTitle: String? = null,
+    artistDetailCollapsed: Boolean = false,
+    libraryConnectionLabel: String? = null,
     content: @Composable (
         destination: UiDestination,
         contentPadding: PaddingValues,
@@ -102,8 +107,12 @@ public fun AutPlayAdaptiveShell(
         }
         onDestinationSelected(target)
     }
+    val background = MaterialTheme.colorScheme.background
     Scaffold(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize().then(if (backdropTint == null) Modifier else Modifier.background(
+            Brush.verticalGradient(listOf(backdropTint, background)),
+        )),
+        containerColor = if (backdropTint == null) background else Color.Transparent,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             if (selectedDestination != UiDestination.NowPlaying) {
@@ -115,6 +124,12 @@ public fun AutPlayAdaptiveShell(
                     onSettingsClick = onSettingsClick,
                     activeArtistDownloadCount = activeArtistDownloadCount,
                     onDownloadsClick = { onDestinationSelected(UiDestination.Downloads) },
+                    titleOverride = when {
+                        artistDetailTitle != null -> artistDetailTitle.takeIf { artistDetailCollapsed }.orEmpty()
+                        selectedDestination == UiDestination.Library -> libraryConnectionLabel
+                        else -> null
+                    },
+                    containerColor = backdropTint ?: background,
                 )
             }
         },
@@ -230,6 +245,7 @@ private fun CompactShell(
 ) {
     Scaffold(
         snackbarHost = snackbarHost,
+        containerColor = Color.Transparent,
         bottomBar = {
             Column {
                 if (selectedDestination != UiDestination.Home) nowPlayingBar()
@@ -293,6 +309,7 @@ private fun RailShell(
         Scaffold(
             modifier = Modifier.weight(1f),
             snackbarHost = snackbarHost,
+            containerColor = Color.Transparent,
             bottomBar = {
                 Column {
                     if (selectedDestination != UiDestination.Home) nowPlayingBar()
@@ -328,12 +345,14 @@ private fun AutPlayTopBar(
     onSettingsClick: () -> Unit,
     activeArtistDownloadCount: Int,
     onDownloadsClick: () -> Unit,
+    titleOverride: String?,
+    containerColor: Color,
 ) {
     CenterAlignedTopAppBar(
         title = {
-            if (destination != UiDestination.Home) {
+            if (destination != UiDestination.Home && titleOverride != "") {
                 Text(
-                    stringResource(topBarTitle(destination)),
+                    titleOverride ?: stringResource(topBarTitle(destination)),
                     style = MaterialTheme.typography.titleLarge,
                     maxLines = if (destination.isSettingsDestination) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
@@ -342,12 +361,11 @@ private fun AutPlayTopBar(
         },
         navigationIcon = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (destination != UiDestination.WaveRooms) {
-                    AutPlayIconButton(
-                        UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
-                        modifier = Modifier.testTag("home-listen-together"),
-                    )
-                }
+                AutPlayIconButton(
+                    UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
+                    modifier = Modifier.testTag("home-listen-together"),
+                    enabled = destination != UiDestination.WaveRooms,
+                )
                 if (canNavigateBack && destination != UiDestination.Home) {
                     AutPlayIconButton(AutPlayIcon.Back, R.string.action_back, onNavigateBack)
                 }
@@ -362,10 +380,10 @@ private fun AutPlayTopBar(
                         modifier = Modifier.testTag("active-artist-downloads"))
                 }
             }
-            AutPlayIconButton(UiDestination.Settings.icon, R.string.action_open_profile_settings, onSettingsClick)
+            AutPlayIconButton(AutPlayIcon.Settings, R.string.action_open_profile_settings, onSettingsClick)
         },
         colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.96f),
+            containerColor = containerColor,
         ),
     )
 }
@@ -403,6 +421,7 @@ private fun topBarTitle(destination: UiDestination): Int = when (destination) {
     UiDestination.Home -> R.string.app_name
     UiDestination.Search -> R.string.nav_search
     UiDestination.Library -> R.string.library_title
+    UiDestination.Settings -> R.string.app_name
     else -> destination.labelRes
 }
 

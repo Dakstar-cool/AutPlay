@@ -1,9 +1,12 @@
 package app.autplay
 
+import java.io.IOException
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class AndroidUpdatePromptTest {
@@ -24,18 +27,46 @@ class AndroidUpdatePromptTest {
         """.trimIndent()).jsonObject
         assertEquals("1.0.20", androidUpdateFromLatestRelease(release, "1.0.19")?.version)
         assertEquals("a".repeat(64), androidUpdateFromLatestRelease(release, "1.0.19")?.apkSha256)
-        assertNull(androidUpdateFromLatestRelease(Json.parseToJsonElement(
-            release.toString().replace("sha256:", "sha1:"),
-        ).jsonObject, "1.0.19"))
+        assertThrows(IllegalArgumentException::class.java) {
+            androidUpdateFromLatestRelease(Json.parseToJsonElement(
+                release.toString().replace("sha256:", "sha1:"),
+            ).jsonObject, "1.0.19")
+        }
         assertEquals("1.0.20", androidUpdateFromLatestRelease(release, "1.0.20-rc.1")?.version)
         assertNull(androidUpdateFromLatestRelease(release, "1.0.20"))
         assertNull(androidUpdateFromLatestRelease(release, "1.0.91"))
         assertNull(androidUpdateFromLatestRelease(release, "1.1.0"))
-        assertNull(androidUpdateFromLatestRelease(Json.parseToJsonElement(
-            release.toString().replace("github.com", "example.com"),
-        ).jsonObject, "1.0.19"))
-        assertNull(androidUpdateFromLatestRelease(Json.parseToJsonElement(
-            release.toString().replace("\"prerelease\":false", "\"prerelease\":true"),
-        ).jsonObject, "1.0.19"))
+        assertThrows(IllegalArgumentException::class.java) {
+            androidUpdateFromLatestRelease(Json.parseToJsonElement(
+                release.toString().replace("github.com", "example.com"),
+            ).jsonObject, "1.0.19")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            androidUpdateFromLatestRelease(Json.parseToJsonElement(
+                release.toString().replace("\"prerelease\":false", "\"prerelease\":true"),
+            ).jsonObject, "1.0.19")
+        }
+    }
+
+    @Test fun automaticCheckCanOfferAReleasePublishedOnTheSameDay() = runBlocking {
+        var elapsed = 0L
+        val checks = AndroidUpdateChecks { elapsed }
+        val release = AndroidRelease("1.0.21", "https://github.com/installer.apk", 1000, "a".repeat(64))
+
+        assertNull(checks.check(force = false) { null }.getOrThrow())
+        elapsed = ANDROID_UPDATE_CHECK_INTERVAL_MS - 1
+        assertNull(checks.check(force = false) { error("Recent check should be reused") }.getOrThrow())
+        elapsed++
+        assertEquals(release, checks.check(force = false) { release }.getOrThrow())
+    }
+
+    @Test fun manualCheckRetriesImmediatelyAfterFailure() = runBlocking {
+        val checks = AndroidUpdateChecks { 0L }
+        val offline = IOException("offline")
+        val release = AndroidRelease("1.0.21", "https://github.com/installer.apk", 1000, "a".repeat(64))
+
+        assertEquals(offline, checks.check(force = false) { throw offline }.exceptionOrNull())
+        assertEquals(release, checks.check(force = true) { release }.getOrThrow())
+        assertEquals(release, checks.check(force = false) { error("Manual result should be reused") }.getOrThrow())
     }
 }

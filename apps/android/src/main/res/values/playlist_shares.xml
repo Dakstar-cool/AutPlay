@@ -1,7 +1,12 @@
 <resources>
+    <string name="track_share">Share track</string>
+    <string name="track_share_permanent">Anyone with the link can open this track and import it as a one-track playlist. Audio availability depends on their library.</string>
+    <string name="track_share_untitled">Untitled track</string>
+    <string name="library_import">Import</string>
+    <string name="library_add_music">Add music</string>
     <string name="playlist_share">Share playlist</string>
     <string name="playlist_share_permanent">Anyone with the link can open this version, even after you edit or delete your playlist.</string>
-    <string name="playlist_share_link">Create link</string>
+    <string name="playlist_share_link">Share</string>
     <string name="playlist_share_needs_server">Connect a server profile to create a link.</string>
     <string name="playlist_share_error">Could not create the link. Check your connection and try again.</string>
     <string name="playlist_import_file">Import playlist</string>
@@ -15,4 +20,7 @@
     <string name="playlist_copy_saved">Playlist saved</string>
     <string name="playlist_save_error">Could not save the playlist. Try again.</string>
     <string name="playlist_copy_no_audio">No audio available in your library</string>
+    <string name="playlist_drag_entry">Reorder track</string>
+    <string name="playlist_entry_removed">Track removed</string>
+    <string name="playlist_undo">Undo</string>
 </resources>

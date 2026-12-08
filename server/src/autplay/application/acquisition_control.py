@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -11,10 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from autplay.domain.auth import AccountRole
+from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.web_admin import WebActor, WebAdminError
 
 MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
+MAX_CATALOGUE_ROWS = 10_000
+_CATALOGUE_HEADER = "recording_mbid\tartist\ttitle\talbum\tduration_ms"
 _IDENTITY = re.compile(r"^[^\x00-\x1f\x7f]{1,200}$")
 _ACTIONS = frozenset({"run", "pause", "resume", "retry", "retry_not_found", "verify"})
 _COUNTS = ("pending", "running", "retry", "downloaded", "not_found", "failed", "needs_review")
@@ -48,16 +51,44 @@ class AcquisitionQueueView:
     providers: tuple[AcquisitionProviderView, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class CatalogueAcquisitionTrack:
+    recording: UUID
+    artist: str
+    title: str
+    album: str | None
+    duration_ms: int
+
+    def line(self) -> str:
+        if not (
+            self.artist.strip()
+            and self.title.strip()
+            and all(
+                len(text) <= 1000 and (not text or text.isprintable())
+                for text in (self.artist, self.title, self.album or "")
+            )
+            and 1 <= self.duration_ms <= 20 * 60 * 1000
+        ):
+            raise ValueError("catalogue_acquisition_track_invalid")
+        return "\t".join(
+            (str(self.recording), self.artist, self.title, self.album or "", str(self.duration_ms))
+        )
+
+
 class AcquisitionControlService:
     """Write bounded commands only; the API never opens Docker or provider credentials."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, catalogue_owner: UUID | None = None) -> None:
         if not root.is_absolute() or root == Path(root.anchor):
             raise ValueError("acquisition control root must be a bounded absolute path")
         if any(part.is_symlink() or part.is_junction() for part in (root, *root.parents)):
             raise ValueError("acquisition control root cannot traverse links")
         self._root = root
-        for name in ("requests", "playlists", "status"):
+        self._catalogue_owner = catalogue_owner
+        names: tuple[str, ...] = ("requests", "playlists", "status")
+        if catalogue_owner is not None:
+            names += ("catalogue-results",)
+        for name in names:
             directory = root / name
             if directory.is_symlink() or directory.is_junction():
                 raise ValueError("acquisition control directory cannot be a link")
@@ -125,36 +156,161 @@ class AcquisitionControlService:
 
     def agent_online(self, actor: WebActor) -> bool:
         self._owner(actor)
+        return self._online_agent() is not None
+
+    def _online_agent(self) -> dict[str, object] | None:
         path = self._root / "agent.json"
         if not path.is_file():
-            return False
+            return None
         try:
             document = self._read(path)
             seen = document.get("last_seen_unix")
-            return (
+            if (
                 document.get("schema_version") == 1
                 and isinstance(seen, int | float)
                 and not isinstance(seen, bool)
                 and 0 <= time.time() - seen <= 30
-            )
+            ):
+                return document
         except OSError, ValueError, TypeError:
-            return False
+            pass
+        return None
 
     def agent_sources(self, actor: WebActor) -> tuple[str, ...]:
         self._owner(actor)
-        if not self.agent_online(actor):
+        return self._agent_sources(self._online_agent())
+
+    @staticmethod
+    def _agent_sources(document: dict[str, object] | None) -> tuple[str, ...]:
+        values = document.get("sources") if document is not None else None
+        if (
+            not isinstance(values, list)
+            or not 1 <= len(values) <= len(_PROVIDERS)
+            or any(not isinstance(name, str) or name not in _PROVIDERS for name in values)
+        ):
             return ()
-        try:
-            values = self._read(self._root / "agent.json").get("sources")
+        return tuple(values)
+
+    def catalogue_available(self, actor: Principal) -> bool:
+        if actor.user_id != self._catalogue_owner or actor.role is not AccountRole.OWNER:
+            return False
+        agent = self._online_agent()
+        return bool(agent and agent.get("catalogue_version") == 1 and self._agent_sources(agent))
+
+    def submit_catalogue(
+        self,
+        actor: Principal,
+        queue: UUID,
+        tracks: list[CatalogueAcquisitionTrack],
+    ) -> bool:
+        self._require_catalogue_owner(actor)
+        if not self.catalogue_available(actor) or not 1 <= len(tracks) <= MAX_CATALOGUE_ROWS:
+            return False
+        payload = (
+            "\n".join([_CATALOGUE_HEADER, *(track.line() for track in tracks)]) + "\n"
+        ).encode()
+        if len(payload) > MAX_PLAYLIST_BYTES:
+            return False
+        playlist = self._root / "playlists" / f"{queue}.txt"
+        status = self._root / "status" / f"{queue}.json"
+        command = self._root / "requests" / f"{queue}.json"
+        if playlist.exists() or playlist.is_symlink():
             if (
-                not isinstance(values, list)
-                or not 1 <= len(values) <= len(_PROVIDERS)
-                or any(not isinstance(name, str) or name not in _PROVIDERS for name in values)
+                playlist.is_symlink()
+                or playlist.stat().st_size != len(payload)
+                or playlist.read_bytes() != payload
             ):
-                return ()
-            return tuple(values)
-        except OSError, ValueError, TypeError:
-            return ()
+                raise WebAdminError("operation_conflict")
+        else:
+            self._write_new(playlist, payload)
+        options = {"workers": 2, "yt_dlp_concurrency": 1, "soundcloud_concurrency": 1}
+        if not status.exists():
+            self._write_new(status, self._queued_status(options, catalogue=True))
+        elif self._read(status).get("catalogue") is not True:
+            raise WebAdminError("operation_conflict")
+        if not (command.exists() or (self._root / "handled" / command.name).exists()):
+            self._write_new(command, self._submit_command(queue, options))
+        return True
+
+    def catalogue_progress(self, actor: Principal, queue: UUID) -> dict[str, int] | None:
+        self._require_catalogue_owner(actor)
+        value = self._read(self._root / "status" / f"{queue}.json")
+        if value.get("catalogue") is not True or value.get("state") != "running":
+            return None
+        total = self._number(value.get("requested"), 0, MAX_CATALOGUE_ROWS)
+        processed = sum(
+            self._number(value.get(name), 0, total)
+            for name in ("downloaded", "not_found", "failed", "needs_review")
+        )
+        if not 0 <= processed < total:
+            return None
+        return {"total": total, "processed": processed}
+
+    def catalogue_receipts(
+        self,
+        actor: Principal,
+        queue: UUID,
+    ) -> tuple[float, dict[str, object]] | None:
+        self._require_catalogue_owner(actor)
+        path = self._root / "catalogue-results" / f"{queue}.json"
+        if not path.exists():
+            return None
+        result = self._read(path, max_bytes=32 * 1024**2)
+        finished = result.get("finished_unix")
+        receipts = result.get("receipts")
+        if (
+            result.get("schema_version") != 1
+            or type(finished) not in {int, float}
+            or not isinstance(finished, int | float)
+            or not math.isfinite(finished)
+            or not isinstance(receipts, dict)
+            or len(receipts) > MAX_CATALOGUE_ROWS
+        ):
+            raise ValueError("catalogue_acquisition_result_invalid")
+        return float(finished), receipts
+
+    def _require_catalogue_owner(self, actor: Principal) -> None:
+        if actor.user_id != self._catalogue_owner or actor.role is not AccountRole.OWNER:
+            raise WebAdminError("forbidden")
+
+    def control_catalogue(self, actor: Principal, request: UUID, queue: UUID, action: str) -> None:
+        self._require_catalogue_owner(actor)
+        if action not in {"pause", "resume"}:
+            raise WebAdminError("acquisition_action_invalid")
+        status = self._root / "status" / f"{queue}.json"
+        if self._read(status).get("catalogue") is not True:
+            raise WebAdminError("acquisition_queue_missing")
+        command = self._root / "requests" / f"{request}.json"
+        if not (command.exists() or (self._root / "handled" / command.name).exists()):
+            self._write_new(
+                command,
+                json.dumps(
+                    {"schema_version": 1, "action": action, "queue_id": str(queue)},
+                    separators=(",", ":"),
+                ).encode("ascii"),
+            )
+
+    @staticmethod
+    def _queued_status(options: dict[str, int], *, catalogue: bool = False) -> bytes:
+        return json.dumps(
+            {
+                "state": "queued",
+                "requested": 0,
+                **dict.fromkeys(_COUNTS, 0),
+                "paused": False,
+                **options,
+                "last_error": None,
+                **({"catalogue": True} if catalogue else {}),
+            },
+            separators=(",", ":"),
+        ).encode("ascii")
+
+    @staticmethod
+    def _submit_command(queue: UUID, options: dict[str, int]) -> bytes:
+        return json.dumps(
+            {"schema_version": 1, "action": "submit", "queue_id": str(queue), **options},
+            separators=(",", ":"),
+        ).encode("ascii")
 
     def submit(
         self,
@@ -184,36 +340,16 @@ class AcquisitionControlService:
         if playlist.exists() or command.exists():
             raise WebAdminError("operation_conflict")
         self._write_new(playlist, payload)
+        options = {
+            "workers": workers,
+            "yt_dlp_concurrency": yt_dlp_concurrency,
+            "soundcloud_concurrency": soundcloud_concurrency,
+        }
         self._write_new(
             self._root / "status" / f"{operation_id}.json",
-            json.dumps(
-                {
-                    "state": "queued",
-                    "requested": 0,
-                    **dict.fromkeys(_COUNTS, 0),
-                    "paused": False,
-                    "workers": workers,
-                    "yt_dlp_concurrency": yt_dlp_concurrency,
-                    "soundcloud_concurrency": soundcloud_concurrency,
-                    "last_error": None,
-                },
-                separators=(",", ":"),
-            ).encode("ascii"),
+            self._queued_status(options),
         )
-        self._write_new(
-            command,
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "action": "submit",
-                    "queue_id": str(operation_id),
-                    "workers": workers,
-                    "yt_dlp_concurrency": yt_dlp_concurrency,
-                    "soundcloud_concurrency": soundcloud_concurrency,
-                },
-                separators=(",", ":"),
-            ).encode("ascii"),
-        )
+        self._write_new(command, self._submit_command(operation_id, options))
 
     def submit_track(
         self,
@@ -320,8 +456,8 @@ class AcquisitionControlService:
         return value
 
     @staticmethod
-    def _read(path: Path) -> dict[str, object]:
-        if path.is_symlink() or path.stat().st_size > 16_384:
+    def _read(path: Path, *, max_bytes: int = 16_384) -> dict[str, object]:
+        if path.is_symlink() or path.stat().st_size > max_bytes:
             raise ValueError("status invalid")
         value = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(value, dict):

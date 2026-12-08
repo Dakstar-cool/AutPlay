@@ -8,8 +8,65 @@ from uuid import UUID, uuid4
 import pytest
 
 from local_music_acquisition.admin_agent import AcquisitionAgent
+from local_music_acquisition.playlist import CATALOGUE_HEADER
 from local_music_acquisition.queue import enqueue
 from local_music_acquisition.queue_store import write_json
+
+
+def test_catalogue_result_is_published_only_after_persisted_retry_finishes(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACQUISITION_ENABLE_HITMO", "1")
+    control, queues, output = (tmp_path / name for name in ("control", "queues", "music"))
+    for folder in ("status", "handled", "requests", "playlists", "catalogue-results"):
+        (control / folder).mkdir(parents=True, exist_ok=True)
+    launcher = tmp_path / "launcher.sh"
+    launcher.write_text("#!/bin/sh\n")
+    queue_id = uuid4()
+    root = queues / str(queue_id)
+    name = f"{queue_id}.json"
+    playlist = control / "playlists" / f"{queue_id}.txt"
+    playlist.write_text(f"{CATALOGUE_HEADER}\n{uuid4()}\tArtist\tSong\tAlbum\t10000\n")
+    enqueue(playlist, root, output)
+    track_key = next(iter(json.loads((root / "queue.json").read_text())["jobs"]))
+    track = root / "jobs" / f"{track_key}.json"
+    write_json(track, {"state": "retry", "attempts": 1, "next_retry": 160})
+    write_json(control / "handled" / name, {"action": "submit"})
+    status_path = control / "status" / name
+    write_json(
+        status_path,
+        {"catalogue": True, "workers": 2, "yt_dlp_concurrency": 1, "soundcloud_concurrency": 1},
+    )
+    now = 100.0
+    monkeypatch.setattr("local_music_acquisition.admin_agent.time.time", lambda: now)
+    result = control / "catalogue-results" / name
+
+    worker = AcquisitionAgent(control, queues, output, launcher)
+    worker._finish_catalogue_pass(queue_id, True)
+    assert not result.exists()
+    assert json.loads(status_path.read_text())["retry"] == 1
+
+    restarted = AcquisitionAgent(control, queues, output, launcher)
+    launches = []
+
+    def launch(_arguments, **kwargs):
+        launches.append(kwargs["env"]["ACQUISITION_CATALOGUE_QUEUE_ID"])
+        return _Process()
+
+    monkeypatch.setattr("local_music_acquisition.admin_agent.subprocess.Popen", launch)
+    restarted.tick()
+    assert not launches
+    now = 160.0
+    write_json(root / "pause", {"paused": True})
+    restarted.tick()
+    assert not launches
+    (root / "pause").unlink()
+    restarted.tick()
+    assert launches == [str(queue_id)]
+    assert not result.exists()
+    write_json(track, {"state": "not_found", "attempts": 2})
+    restarted.process.returncode = 1
+    restarted._finish_active()
+    assert json.loads(result.read_text())["receipts"] == {}
+    assert json.loads(status_path.read_text())["state"] == "finished"
 
 
 def test_agent_requires_explicit_operator_source_policy(tmp_path, monkeypatch) -> None:

@@ -23,7 +23,7 @@ from autplay.domain.artist_credits import recording_credit, single_stage_credit
 from autplay.domain.auth import Principal
 from autplay.domain.library import LibraryCommandError
 from autplay.domain.music_search import MusicSearchKind, validate_music_search
-from autplay.domain.track_names import search_label, track_names
+from autplay.domain.track_names import search_label, strip_title_notices, track_names
 
 _PUBLISHED_DETAILS = f"""
     SELECT p.*, r.title, r.version_text, a.display_name AS artist, v.duration_ms,
@@ -144,6 +144,11 @@ def search_playback_page(
                    l.source, l.availability_status, l.row_version, l.added_at,
                    coalesce((m.document->'fields') ? 'title',false) AS has_title,
                    coalesce((m.document->'fields') ? 'artist',false) AS has_artist,
+                   (NOT coalesce((m.document->'fields') ? 'title',false) OR
+                    (m.document->'provenance'->'title'->>'source'
+                        IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
+                     AND m.document->'provenance'->'title'->>'locked' IS DISTINCT FROM 'true')
+                   ) AS clean_display_title,
                    CASE WHEN u.raw_title ~*
                    '[.](mp3|flac|m4a|aac|ogg|oga|opus|wav|aif|aiff|alac|wma|aifc)$'
                           OR m.document->'provenance'->'title'->>'normalization_version'
@@ -171,7 +176,7 @@ def search_playback_page(
                        AS sort_rank,
                    -(extract(epoch FROM o.added_at)*1000000)::bigint AS sort_age,
                    ''::text AS sort_title, o.has_title, o.has_artist, o.original_label,
-                   NULL::text AS version_text
+                   NULL::text AS version_text, o.clean_display_title
             FROM owned o LEFT JOIN vault.recording_canonical_variant cv USING(recording_id)
             LEFT JOIN vault.audio_variant v USING(audio_variant_id)
             UNION ALL
@@ -180,7 +185,7 @@ def search_playback_page(
                    CASE WHEN lower(r.title)=lower(:query) THEN 3 ELSE 4 END, 0, left(r.title,96),
                    label.page_key IS NOT NULL OR r.identity_status<>'PROVISIONAL',
                    label.page_key IS NOT NULL OR r.identity_status<>'PROVISIONAL',
-                   r.title, r.version_text
+                   r.title, r.version_text, r.identity_status='PROVISIONAL'
             FROM ({PUBLISHED_AUDIO}) p JOIN catalog.recording r USING(recording_id)
             JOIN catalog.artist_credit a USING(artist_credit_id)
             {PUBLIC_LABEL_JOIN}
@@ -245,6 +250,8 @@ def search_playback_page(
             result["artist"] = fallback_artist
         if row["version_text"]:
             result["title"] = f"{result['title']} {row['version_text']}"
+        if row["clean_display_title"] and isinstance(result["title"], str):
+            result["title"] = strip_title_notices(result["title"], display_only=True)
         result["library_entry_id" if row["ref"] else "catalog_id"] = str(identity)
         result["user_track_ref_id"] = str(ref)
         result["recording_id"] = str(row["recording_id"]) if row["recording_id"] else None

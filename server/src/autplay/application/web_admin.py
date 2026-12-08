@@ -181,15 +181,18 @@ class WebAdminService:
     ) -> AuthenticatedWebSession:
         """Only a GET may rotate; a predecessor is never returned as authority after rotation."""
         now = _now(now)
+        digest = _digest(bearer)
         with self._units() as unit:
-            current = unit.web_admin.authenticate(_digest(bearer), now, False)
-            unit.commit()
-        if current is None:
+            session = unit.web_admin.read_active_session(digest, now)
+        if session is None:
             raise WebAdminError("authentication_required")
+        current, update_due = session
+        if not update_due:
+            return AuthenticatedWebSession(current, self._csrf(bearer, current.token_generation))
         next_bearer = _random()
         with self._units() as unit:
             result = unit.web_admin.rotate_if_due(
-                _digest(bearer),
+                digest,
                 current.token_generation,
                 _digest(next_bearer),
                 _digest(self._csrf(next_bearer, current.token_generation + 1)),

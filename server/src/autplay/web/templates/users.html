@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<header class="page-heading"><div><h1>{{ t('nav_users') }}</h1><p class="page-summary">{{ t('users_intro') }}</p></div></header>
+<form class="session-filters" method="get" action="/admin/users" role="search">
+  <input type="hidden" name="lang" value="{{ locale }}">
+  <div><label for="user-query">{{ t('users_identity') }}</label><input id="user-query" name="q" value="{{ identity }}" maxlength="36" autocomplete="off" spellcheck="false"></div>
+  <div class="session-filter-actions"><button type="submit">{{ t('users_find') }}</button>
+  {% if identity %}<a class="button secondary" href="/admin/users?lang={{ locale }}">{{ t('users_all') }}</a>{% endif %}</div>
+</form>
+{% if accounts.accounts %}
+<div class="table-scroll" role="region" aria-label="{{ t('nav_users') }}" tabindex="0">
+  <table>
+    <thead><tr><th scope="col">{{ t('users_identity') }}</th><th scope="col">{{ t('role') }}</th><th scope="col">{{ t('status') }}</th><th scope="col">{{ t('created') }}</th></tr></thead>
+    <tbody>{% for account in accounts.accounts %}
+      <tr>
+        <td data-label="{{ t('users_identity') }}"><a href="/admin/users/{{ account.user_id }}?lang={{ locale }}"><code>{{ account.label }}</code></a></td>
+        <td data-label="{{ t('role') }}">{{ t('role_' ~ account.role|lower) }}</td>
+        <td data-label="{{ t('status') }}"><span class="pill {% if account.status == 'ACTIVE' %}pill-good{% else %}pill-warn{% endif %}">{{ t('account_state_' ~ account.status|lower) }}</span></td>
+        <td data-label="{{ t('created') }}">{{ local_time(account.created_at) }}</td>
+      </tr>
+    {% endfor %}</tbody>
+  </table>
+</div>
+{% else %}<section class="empty"><h2>{{ t('users_no_match' if identity else 'empty_title') }}</h2></section>{% endif %}
+{% if accounts.next_after %}<nav class="pagination" aria-label="{{ t('nav_users') }}"><a href="/admin/users?lang={{ locale }}&amp;after={{ accounts.next_after }}">{{ t('next') }}</a></nav>{% endif %}
+{% endblock %}

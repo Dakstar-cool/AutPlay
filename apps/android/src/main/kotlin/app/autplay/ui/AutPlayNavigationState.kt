@@ -56,11 +56,14 @@ public class AutPlayNavigationState internal constructor(
     internal fun savedRoutes(): List<String> = stack.map(UiDestination::route) + current.route
 
     public companion object {
+        private val process = java.util.UUID.randomUUID().toString()
         public val Saver: Saver<AutPlayNavigationState, List<String>> = Saver(
-            save = { state -> state.savedRoutes() },
+            save = { state -> listOf(process) + state.savedRoutes() },
             restore = { routes ->
                 val destinations = routes.mapNotNull(UiDestination::fromRoute)
-                AutPlayNavigationState(
+                if (routes.firstOrNull() != process && destinations.any(UiDestination::isSettingsDestination)) {
+                    AutPlayNavigationState(UiDestination.Home, emptyList())
+                } else AutPlayNavigationState(
                     current = destinations.lastOrNull() ?: UiDestination.Home,
                     backStack = destinations.dropLast(1),
                 )

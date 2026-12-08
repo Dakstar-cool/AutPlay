@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
@@ -13,10 +15,13 @@ from uuid import UUID, uuid4
 import pytest
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.artist_overview import artist_overview_view, build_artist_overview
+from autplay.application.artist_portraits import RAMMSTEIN, wikidata_portrait
 from autplay.application.catalog_downloads import CatalogDownloads
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import AccountRole, Principal
+from autplay.domain.catalog_artwork import catalogue_api_url, commons_thumbnail
+from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
 from autplay.domain.music_discovery import (
     MusicDiscoveryCard,
     MusicDiscoveryEntity,
@@ -119,12 +124,135 @@ def test_discography_uses_the_next_matching_audio_if_the_first_source_disappears
         "search": str(search),
         "alternate_candidates": ["second"],
     }
-    state = {"recordings": {str(recording): item}, "poll": 0}
+    state = {"scope": {"kind": "artist"}, "recordings": {str(recording): item}, "poll": 0}
     service._download(actor, operation, state)
     assert item["state"] == "available" and "acquisition" not in item
     service._download(actor, operation, state)
-    sources.select.assert_called_once_with(actor, search, "second", recording_mbid=recording)
+    sources.select.assert_called_once_with(
+        actor, search, "second", recording_mbid=recording, bulk=True
+    )
     assert item["state"] == "vault"
+
+
+def test_discography_reports_completed_audio_while_download_queue_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    actor = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    queued, waiting = str(uuid4()), str(uuid4())
+    sources = Mock()
+    sources.select.side_effect = MusicError(
+        "music_queue_full", "Wait for a slot.", 429, retryable=True, retry_after_seconds=9
+    )
+    sources.status.return_value = {"acquisition_id": queued, "state": "READY"}
+    service = CatalogDownloads(Mock(), Mock(), Mock(), sources)
+    monkeypatch.setattr(service, "_take_turn", Mock(return_value=True))
+    prior = {
+        "phase": "downloading",
+        "scope": {"kind": "artist"},
+        "recordings": {
+            queued: {"state": "queued", "acquisition": queued},
+            waiting: {"state": "available", "search": waiting, "candidate": "next"},
+        },
+        "poll": 0,
+    }
+    row = Mock(operation_id=uuid4(), document=prior)
+    state = service._advance(Mock(), actor, row, deepcopy(prior), datetime.now(UTC))
+    assert state["recordings"][queued]["state"] == "vault"
+    assert state["recordings"][waiting]["state"] == "available"
+    assert state["wait_reason"] == "music_queue_full" and state["poll"] == 1
+    assert (
+        datetime.fromisoformat(state["retry_at"]) - datetime.fromisoformat(state["queued_at"])
+    ).total_seconds() == 9
+    sources.status.assert_called_once_with(actor, UUID(queued))
+
+
+def test_discography_waits_for_exact_operator_audio_then_falls_back_to_native_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.OWNER)
+    operation, exact, wrong = uuid4(), uuid4(), uuid4()
+    cards: dict[str, dict[str, object]] = {
+        str(recording): {
+            "state": "available",
+            "source_title": title,
+            "operator_card": CatalogueTrackCard(
+                CatalogueContextEntity.RECORDING,
+                recording,
+                recording,
+                title,
+                "Artist",
+                duration_ms=100000,
+            ).document(),
+        }
+        for recording, title in ((exact, "Song"), (wrong, "Other"))
+    }
+    control = Mock()
+    control.submit_catalogue.return_value = True
+    control.catalogue_available.return_value = True
+    control.catalogue_receipts.return_value = None
+    control.catalogue_progress.return_value = {"total": 2, "processed": 1}
+    service = CatalogDownloads(Mock(), Mock(), Mock(), Mock(), catalogue_acquisition=control)
+    state: dict[str, object] = {
+        "scope": {"kind": "artist"},
+        "phase": "downloading",
+        "recordings": cards,
+    }
+    assert service._operator_pass(owner, operation, state)
+    assert state["operator_submitted"] is True
+    assert state["source_progress"] == {"total": 2, "processed": 1}
+    control.catalogue_available.return_value = False
+    assert service._operator_pass(owner, operation, state)
+    assert all(item["state"] == "available" for item in cards.values())
+    control.catalogue_receipts.return_value = (
+        datetime.now(UTC).timestamp(),
+        {
+            recording: {
+                "title": "Song",
+                "artist": "Artist",
+                "duration_ms": 100000,
+                "sha256": "a" * 64,
+            }
+            for recording in cards
+        },
+    )
+    ready = Mock(return_value=None)
+    monkeypatch.setattr(service, "_operator_ready_ref", ready)
+    reused = Mock(return_value={})
+    monkeypatch.setattr(service, "_operator_existing_refs", reused)
+    assert service._operator_pass(owner, operation, state)
+    assert cards[str(exact)]["state"] == "available"
+    assert cards[str(wrong)]["state"] == "pending"
+    assert cards[str(wrong)]["operator_tried"] is True
+    assert [card.recording_mbid for _, card in reused.call_args.args[1]] == [exact]
+    reference = uuid4()
+    ready.return_value = reference
+    assert not service._operator_pass(owner, operation, state)
+    assert "source_progress" not in state
+    assert cards[str(exact)]["state"] == "vault"
+    assert cards[str(exact)]["operator_ref"] == str(reference)
+    control.submit_catalogue.assert_called_once()
+
+
+def test_discography_checks_each_recording_only_once_in_vault() -> None:
+    discovery = Mock()
+    sources = Mock()
+    service = CatalogDownloads(Mock(), discovery, Mock(), sources)
+    actor = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    operation = uuid4()
+    recordings = {str(uuid4()): {"state": "pending", "title": ""} for _ in range(120)}
+    ready = next(iter(recordings))
+    discovery.page_cache.available_recordings.side_effect = lambda _, keys: (
+        {ready: str(uuid4())} if ready in keys else {}
+    )
+    state = {"scope": {"kind": "artist"}, "recordings": recordings}
+    for _ in range(4):
+        service._inspect(actor, operation, state)
+    batches = [call.args[1] for call in discovery.page_cache.available_recordings.call_args_list]
+    assert [len(batch) for batch in batches] == [50, 50, 20]
+    assert [key for batch in batches for key in batch] == sorted(recordings)
+    assert recordings[ready]["state"] == "vault"
+    assert sum(item["state"] == "missing" for item in recordings.values()) == 1
+    sources.search.assert_not_called()
 
 
 def test_discography_prefers_the_official_standard_recording_and_keeps_distinct_editions() -> None:
@@ -494,7 +622,18 @@ def test_artist_portrait_uses_linked_profile_and_rejects_ambiguous_links() -> No
     owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
     artist = uuid4()
     cache = Mock(spec_set=CatalogPageCache)
-    cache.read_artwork.side_effect = lambda key, load: load()
+    credits: dict[str, dict[str, object]] = {}
+
+    def cached(key: str, load: Callable[[], object]) -> object:
+        value = load()
+        if isinstance(value, tuple):
+            image, credit = value
+            credits[key] = {"credit": credit, "image_sha256": hashlib.sha256(image).hexdigest()}
+            return image
+        return value
+
+    cache.read_artwork.side_effect = cached
+    cache.saved.side_effect = lambda key: (credits[key], datetime.now(UTC))
     relations = [{"url": {"resource": "https://www.deezer.com/artist/42"}}]
     cdn = "https://cdn-images.dzcdn.net/images/artist/" + "a" * 32 + "/500x500-000000-80-0-0.jpg"
     jpeg = bytes.fromhex("ffd8ffe0")
@@ -512,8 +651,67 @@ def test_artist_portrait_uses_linked_profile_and_rejects_ambiguous_links() -> No
 
     service = MusicDiscoveryService(lambda _: nullcontext(Provider()), cache, read)
     assert service.artist_portrait(owner, artist) == jpeg and len(calls) == 3
+    assert service.artist_portrait_credit(artist, jpeg) == {
+        "provider": "Deezer",
+        "source": "https://www.deezer.com/artist/42",
+    }
+    assert service.artist_portrait_credit(artist, b"old image") is None
     relations.append({"url": {"resource": "https://www.deezer.com/artist/43"}})
     calls.clear()
     with pytest.raises(MusicError) as failure:
         service.artist_portrait(owner, artist)
     assert failure.value.code == "catalog_cover_missing" and len(calls) == 1
+
+
+def test_commons_portrait_requires_matching_wikidata_identity_and_attribution() -> None:
+    artist = uuid4()
+    claim = {"mainsnak": {"datavalue": {"value": str(artist)}}}
+    photo = {"mainsnak": {"datavalue": {"value": "Portrait.jpg"}}}
+    image = (
+        "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Portrait.jpg/960px-Portrait.jpg"
+    )
+    links = ["https://www.wikidata.org/wiki/Q123"]
+
+    def public(url: str) -> dict[str, Any]:
+        assert catalogue_api_url(url)
+        if url.startswith("https://www.wikidata.org/"):
+            return {"entities": {"Q123": {"claims": {"P434": [claim], "P18": [photo]}}}}
+        return {
+            "query": {
+                "pages": [
+                    {
+                        "title": "File:Portrait.jpg",
+                        "imageinfo": [
+                            {
+                                "thumburl": image,
+                                "extmetadata": {
+                                    "Artist": {"value": "<a>Photographer</a>"},
+                                    "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+
+    assert commons_thumbnail(image)
+    assert not commons_thumbnail(
+        image.replace("thumb.wikimedia.org", "thumb.wikimedia.org.example.org")
+    )
+    assert wikidata_portrait(artist, links, public) == (
+        image,
+        {
+            "provider": "Wikimedia Commons",
+            "source": "https://commons.wikimedia.org/wiki/File:Portrait.jpg",
+            "author": "Photographer",
+            "license": "CC BY-SA 4.0",
+            "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+        },
+    )
+    assert wikidata_portrait(uuid4(), links, public) is None
+    rammstein = wikidata_portrait(
+        RAMMSTEIN, [], lambda _: pytest.fail("Curated photo needs no search")
+    )
+    assert rammstein is not None
+    assert commons_thumbnail(rammstein[0]) and rammstein[1]["author"] == "Tilly antoine"

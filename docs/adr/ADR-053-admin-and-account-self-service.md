@@ -14,6 +14,19 @@ local implementation; it is not production rollout or acceptance evidence.
 1. Group Admin Web into Overview, Accounts and devices, Music and transfers, and Server.
    Reuse owner-scoped application queries and command confirmation paths. Navigation never
    grants cross-account access. Show resource editors only alongside working enforcement.
+   The 2026-12-05 scope decision adds a Users directory for the bootstrap OWNER. It includes
+   every nondeleted account on this server, including independently registered accounts.
+   The directory projects public login, technical account ID, device and session state, and
+   resource usage and limits. It leaves the existing current-account surfaces and the
+   per-account quota editor's authority unchanged. OWNER can revoke another account's
+   individual device, including its trusted reenrollment, or disable that account. The disable
+   confirmation explains the existing `DISABLED` lifecycle effects on sessions, social settings
+   and Sona collection. The same browser session, Origin, CSRF, operation receipt and audit rules
+   apply. OWNER accounts are protected from these two actions.
+   OWNER may also set a non-OWNER account to `SUSPENDED` and later restore it to `ACTIVE`.
+   Suspension ends browser and device sessions and their resource authority. Durable library,
+   social settings, relationships, trusted devices and Sona data are retained. Restoration requires
+   a new sign-in, and stale confirmation forms cannot restore a later suspension.
 2. Extend ADR-031/032 with WebAuthn browser registration and login. Keep existing opaque M6
    sessions, exact Origin, synchronizer CSRF, operation IDs, rotation, and local CLI bootstrap.
    Registration requires current administrative browser authority; login requires a fresh,

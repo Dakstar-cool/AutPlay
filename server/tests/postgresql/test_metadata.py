@@ -118,4 +118,4 @@ def test_complete_mapping_definition_fingerprint() -> None:
     )
     fingerprint = hashlib.sha256("\n".join(statements).encode()).hexdigest()
 
-    assert fingerprint == "8a11f0cc1ed21fa888c93d99c1f2c88497d4bec58c26dd6981450513b7324824"
+    assert fingerprint == "b008122b87334bc14134d1a49d76176040b5b4047793df3d1e5e1cbab1d62602"

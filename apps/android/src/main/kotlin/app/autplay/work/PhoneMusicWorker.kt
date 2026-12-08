@@ -27,7 +27,7 @@ class PhoneMusicWorker(context: Context, parameters: WorkerParameters) : Corouti
                 inputData.getLong("size", 0), inputData.getString("mime") ?: "audio/mpeg")
             val id = PhoneMusicRepository(applicationContext).linkIntoLibrary(track, binding)
             if (inputData.getBoolean("upload", false) && binding != null) {
-                PhoneVaultUploadWork.enqueue(applicationContext, id, profile)
+                PhoneVaultUploadWork.enqueue(applicationContext, id, profile, binding.userId.value)
             }
             Result.success(workDataOf("audio_id" to id))
         } catch (error: CancellationException) { throw error

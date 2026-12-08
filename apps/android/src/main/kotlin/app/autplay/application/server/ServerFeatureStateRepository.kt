@@ -29,24 +29,34 @@ class ServerFeatureStateRepository(private val database: AutPlayDatabase) {
         start: RemoteImportStart,
         nowMs: Long,
     ) {
-        dao.upsertRemoteImportJob(
-            RemoteImportJobProjectionEntity(
-                serverProfileId = profileId.value,
-                importJobId = start.importJobId,
-                deliveryJobId = start.deliveryJobId,
-                state = "ACCEPTED",
-                progressCurrent = 0,
-                progressTotal = 0,
-                reviewRequiredCount = 0,
-                resolvedCount = 0,
-                noMatchCount = 0,
-                unresolvedCount = 0,
-                failedCount = 0,
-                lastErrorCode = null,
-                updatedAtMs = nowMs,
-            ),
-        )
+        dao.upsertRemoteImportJob(pendingImport(profileId, start.importJobId, start.deliveryJobId, nowMs))
     }
+
+    /** A replay of a saved collection must preserve any import report already read by the worker. */
+    internal suspend fun rememberCollectionImport(profileId: ServerProfileId, importJobId: String, nowMs: Long) {
+        dao.insertRemoteImportJobIfMissing(pendingImport(profileId, importJobId, null, nowMs))
+    }
+
+    private fun pendingImport(
+        profileId: ServerProfileId,
+        importJobId: String,
+        deliveryJobId: String?,
+        nowMs: Long,
+    ): RemoteImportJobProjectionEntity = RemoteImportJobProjectionEntity(
+        serverProfileId = profileId.value,
+        importJobId = importJobId,
+        deliveryJobId = deliveryJobId,
+        state = "ACCEPTED",
+        progressCurrent = 0,
+        progressTotal = 0,
+        reviewRequiredCount = 0,
+        resolvedCount = 0,
+        noMatchCount = 0,
+        unresolvedCount = 0,
+        failedCount = 0,
+        lastErrorCode = null,
+        updatedAtMs = nowMs,
+    )
 
     suspend fun recordImportReport(
         profileId: ServerProfileId,

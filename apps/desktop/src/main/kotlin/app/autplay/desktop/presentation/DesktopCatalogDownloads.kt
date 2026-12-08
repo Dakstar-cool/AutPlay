@@ -110,15 +110,17 @@ internal class DesktopCatalogDownloads(
                             }
                             publish(CatalogProgress(snapshot, running = true))
                             backoff = 30_000L
-                            if (++advances >= 45) { delay(30_000); advances = 0 }
-                            if (snapshot.phase == "downloading" && snapshot.counts["available"] == 0) delay(4_000)
+                            val batchPause = if (++advances >= 45) { advances = 0; 30_000L } else 0L
+                            val pollPause = if (snapshot.phase == "downloading" && snapshot.counts["available"] == 0) 4_000L else 0L
+                            delay(maxOf(batchPause, pollPause, snapshot.retryAfterSeconds * 1_000L))
                         } catch (cancelled: CancellationException) { throw cancelled }
                         catch (failure: Exception) {
                             requireOwner(lease)
                             if (!retryableMusicRequest(failure)) throw failure
                             last = null
-                            publish(CatalogProgress(state, running = true, error = true))
-                            delay(maxOf(backoff, (failure as? app.autplay.desktop.sync.DesktopSyncException)?.retryAfterMs ?: 0L))
+                            val retryAt = (failure as? app.autplay.desktop.sync.DesktopSyncException)?.retryAfterMs ?: 0L
+                            publish(CatalogProgress(state, running = true, error = retryAt <= 0))
+                            delay(retryAt.takeIf { it > 0 } ?: backoff)
                             backoff = (backoff * 2).coerceAtMost(900_000)
                         }
                     }

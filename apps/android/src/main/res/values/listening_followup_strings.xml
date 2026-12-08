@@ -26,6 +26,10 @@
     <string name="android_update_in_progress">Downloading and verifying the update…</string>
     <string name="android_update_failed">AutPlay could not download or verify this update. Try again.</string>
     <string name="android_update_permission">Allow AutPlay to install updates in Android settings.</string>
+    <string name="android_update_check">Check for updates</string>
+    <string name="android_update_checking">Checking for updates…</string>
+    <string name="android_update_current">No updates available.</string>
+    <string name="android_update_check_failed">Could not check for updates. Try again.</string>
     <string name="library_artists_added">Added</string>
     <string name="library_artists_liked">Liked</string>
     <string name="library_liked_artists_empty">No liked artists yet.</string>
@@ -33,5 +37,6 @@
     <string name="library_show_current_tracks">Show current tracks</string>
     <string name="library_removed_empty">No removed tracks.</string>
     <string name="download_artist_active">Active artist downloads</string>
+    <string name="download_artist_command_failed">Could not update the download. Try again.</string>
     <string name="wave_invite_sent">Invitation sent. Waiting for a reply.</string>
 </resources>

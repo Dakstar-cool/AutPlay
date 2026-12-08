@@ -20,6 +20,7 @@ def test_search_requires_an_available_catalog_audio_track(monkeypatch: pytest.Mo
         artists=[{"name": "Oasis"}],
         album={"name": "Definitely Maybe"},
         duration_seconds=276,
+        isExplicit=False,
     )
 
     def search(query: str, *, filter: str, limit: int) -> list[dict[str, object]]:
@@ -29,6 +30,7 @@ def test_search_requires_an_available_catalog_audio_track(monkeypatch: pytest.Mo
             song | {"videoType": "MUSIC_VIDEO_TYPE_UGC"},
             song | {"artists": []},
             song | {"album": {"name": "Live at Wembley"}},
+            song | {"title": "Sweet Dreams Reaction (FOOW)"},
             song | {"isAvailable": False},
             song | {"duration_seconds": 1201},
             song,
@@ -46,6 +48,7 @@ def test_search_requires_an_available_catalog_audio_track(monkeypatch: pytest.Mo
             rank=1,
         )
     ]
+    assert catalog.song_candidates("Oasis", include_explicit=True)[0]["explicit"] is False
     assert catalog.song_candidates("Oasis live at Wembley") == []
     # A confirmed edition may contain a released live recording or a studio track.
     live = song | {"title": "Song (Live at Wembley)"}
@@ -83,6 +86,11 @@ def test_studio_preference_precedes_result_limit_and_respects_requested_edits(
         "[muzmo.ru] Song",
         "Another Song",
         "Song (Remix)",
+        "Trap Requiem (Original Mix)",
+        "Chemical Reaction",
+        "Chemical Reaction (Remix)",
+        "Reactor",
+        "Ответная реакция",
     ]
 
     def search(query: str, **kwargs: object) -> list[dict[str, object]]:
@@ -175,6 +183,36 @@ def test_studio_and_soundtrack_titles(label: str) -> None:
     assert not track_review_reasons(180, label)
 
 
+@pytest.mark.parametrize("title", ["Reaction", "Chain Reaction", "Reaction (Remix)", "Teaser"])
+def test_short_tracks_with_ordinary_titles_remain_eligible(title: str) -> None:
+    assert not track_review_reasons(15, title)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Sweet Dreams Reaction (FOOW)",
+        '"Far Over The Misty Mountains Cold" - REACTION!',
+        "There's Something Dark [With Commentary]",
+        "What Beautiful Things [With Commentary]",
+        "Watch-along: Sweet Dreams",
+        "First Listen: Sweet Dreams",
+        "Sweet Dreams [Reaction Video]",
+        "Confession [ Album preview ]",
+        "Confession - Album Preview",
+        "Confession — Teaser",
+        "Confession (Snippet)",
+        "Sweet Dreams — реакция",
+        "Реакция на Sweet Dreams",
+        "Песня (с комментариями)",  # noqa: RUF001
+        "Review: Sweet Dreams",
+        "Sweet Dreams (Reaction!)",
+    ],
+)
+def test_editorial_labels_are_filtered_even_for_released_performances(label: str) -> None:
+    assert track_review_reasons(180, label, released_performance=True) == ("non_track_label",)
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -183,6 +221,7 @@ def test_studio_and_soundtrack_titles(label: str) -> None:
         {"musicVideoType": "MUSIC_VIDEO_TYPE_OMV"},
         {"musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"},
         {"title": "Song (Live)"},
+        {"title": "Song [With Commentary]"},
         {"lengthSeconds": "7200"},
         {"musicVideoType": None},
     ],

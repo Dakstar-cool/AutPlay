@@ -18,6 +18,8 @@ class PhoneVaultUploadWorker(context: Context, parameters: WorkerParameters) : C
         val profile = settings.activeServerProfileId ?: return Result.failure()
         if (inputData.getString("profile") != profile.value) return Result.failure()
         val user = settings.activeUserId ?: return Result.failure()
+        val requestedUser = inputData.getString("user")
+        if (settings.accountSignedOut || requestedUser != null && requestedUser != user.value) return Result.failure()
         val device = settings.deviceId ?: return Result.failure()
         return try {
             val database = AutPlayRuntime.database(applicationContext)
@@ -52,10 +54,11 @@ class PhoneVaultUploadWorker(context: Context, parameters: WorkerParameters) : C
 
 object PhoneVaultUploadWork {
     const val TAG = "phone-vault-upload"
-    fun enqueue(context: Context, audioId: String, profile: String) {
-        WorkManager.getInstance(context).enqueueUniqueWork("phone-vault-$profile-$audioId", ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<PhoneVaultUploadWorker>().addTag(TAG).setInputData(workDataOf("audio_id" to audioId, "profile" to profile))
+    internal fun name(audioId: String, profile: String): String = "phone-vault-$profile-$audioId"
+    fun enqueue(context: Context, audioId: String, profile: String, user: String): Operation =
+        WorkManager.getInstance(context).enqueueUniqueWork(name(audioId, profile), ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<PhoneVaultUploadWorker>().addTag(TAG)
+                .setInputData(workDataOf("audio_id" to audioId, "profile" to profile, "user" to user))
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.LINEAR, Duration.ofSeconds(15)).build())
-    }
 }

@@ -47,7 +47,7 @@ class TrackMetadataRepository(
             project(profile, track, getMetadata(serverId))
             cached = dao.get(profile, track)
         }
-        val sha = cached?.artworkSha256 ?: return
+        val sha = cached?.artworkSha256?.takeUnless { it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 } ?: return
         if (dao.artwork(profile, sha) == null) storeArtwork(profile, getArtwork(serverId, sha), sha)
     }
 
@@ -131,9 +131,11 @@ class TrackMetadataRepository(
                     ?.takeIf { it.matches(Regex("[0-9]{4}")) }?.let { put("release_date", it) }
             }
             val values = JsonObject(platformFields + embeddedId3Fields(context, uri))
-            val artwork = reader.embeddedPicture?.takeIf { it.size <= 4_194_304 }?.let { normalizeArtwork(it) }
+            val artwork = reader.embeddedPicture?.takeIf { it.size <= 4_194_304 && digest(it) != MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
+                ?.let { normalizeArtwork(it) }
                 ?: mediaStoreArtwork(uri)
-            val sha = artwork?.let { storeArtwork(ref.serverProfileId, it) }
+            val sha = artwork?.takeUnless { digest(it) == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
+                ?.let { storeArtwork(ref.serverProfileId, it) }
             val root = buildJsonObject {
                 put("revision", 0); put("state", "LOCAL"); put("fields", values); put("local_reader_version", 3)
                 put("provenance", buildJsonObject { values.keys.forEach { field -> put(field, buildJsonObject {

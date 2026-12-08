@@ -36,6 +36,7 @@ class AtomicRecommendationWriter(Protocol):
         *,
         retained_until: datetime,
         serve: Callable[[RecommendationInputSnapshot], RecommendationResponse],
+        include_short_term_interest: bool = False,
     ) -> RecommendationResponse: ...
 
 
@@ -166,7 +167,7 @@ class RecommendationSnapshotRepository(Protocol):
     """Create and reload immutable user/catalog input snapshots."""
 
     def capture(
-        self, user_id: UUID, *, retained_until: datetime
+        self, user_id: UUID, *, retained_until: datetime, include_short_term_interest: bool = False
     ) -> RecommendationInputSnapshot: ...
 
     def load(self, user_id: UUID, snapshot_id: UUID) -> RecommendationInputSnapshot | None: ...

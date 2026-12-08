@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final
 from urllib.parse import urlencode
 
@@ -20,7 +22,9 @@ from autplay.domain.admin_views import (
     AdminUnavailable,
     AdminVaultStatus,
 )
+from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor
+from autplay.runtime.metrics import ApiMetricPoint
 
 from .renderer import format_bytes, format_count, format_datetime
 from .vault import disk_context
@@ -50,6 +54,7 @@ _NAVIGATION: Final = (
     ("/admin/sona-collection", "nav_sona_collection", "sona-collection"),
     ("/admin/vault", "nav_vault", "vault"),
     ("/admin/jobs", "nav_jobs", "jobs"),
+    ("/admin/imports", "imports_title", "imports"),
     ("/admin/review", "nav_review", "review"),
     ("/admin/recovery", "nav_recovery", "recovery"),
     ("/admin/audit", "nav_audit", "audit"),
@@ -64,6 +69,7 @@ _NAVIGATION: Final = (
 
 _SECTIONS: Final = (
     ("dashboard", "nav_dashboard", ()),
+    ("users", "nav_users", ()),
     (
         "accounts",
         "nav_accounts",
@@ -76,7 +82,11 @@ _SECTIONS: Final = (
             "passkeys",
         ),
     ),
-    ("music", "nav_music", ("jobs", "review", "discovery", "discovery-automation", "acquisition")),
+    (
+        "music",
+        "nav_music",
+        ("jobs", "imports", "review", "discovery", "discovery-automation", "acquisition"),
+    ),
     ("server", "nav_server", ("quotas", "vault", "sona-collection", "recovery", "audit")),
 )
 
@@ -89,6 +99,7 @@ def navigation(
     discovery_automation_enabled: bool = False,
     passkeys_enabled: bool = False,
     quotas_enabled: bool = False,
+    users_enabled: bool = False,
 ) -> tuple[NavigationItem, ...]:
     """Group existing, permission-checked surfaces without introducing new authority."""
     links = {
@@ -108,6 +119,7 @@ def navigation(
             children=tuple(links[child] for child in surfaces if child in links),
         )
         for section, label, surfaces in _SECTIONS
+        if users_enabled or section != "users"
     )
 
 
@@ -124,7 +136,14 @@ def section_context(surface: str, items: tuple[NavigationItem, ...]) -> dict[str
 
 
 def dashboard_context(
-    dashboard: AdminDashboard, actor: WebActor, *, locale: str
+    dashboard: AdminDashboard,
+    actor: WebActor,
+    *,
+    locale: str,
+    backups_configured: bool = False,
+    backup_at: datetime | None = None,
+    backup_error: bool = False,
+    vault_low_disk_bytes: int = 0,
 ) -> dict[str, object]:
     def health(label: str, status: str, detail: str) -> dict[str, object]:
         normalized = status.upper()
@@ -146,6 +165,9 @@ def dashboard_context(
             "link": None,
             "valid_for": None,
             "disk": None,
+            "warning": None,
+            "value": None,
+            "link_label": None,
         }
 
     worker = health("component_worker", dashboard.worker_status, "component_worker_detail")
@@ -173,7 +195,9 @@ def dashboard_context(
             worker["detail"] = "worker_stale_detail"
     vault = health("component_vault", dashboard.vault_status, "component_vault_detail")
     vault["link"] = f"/admin/vault?lang={locale}"
-    vault["disk"] = disk_context(dashboard.vault.disk if dashboard.vault else None, locale=locale)
+    vault["link_label"] = "vault_details"
+    disk = dashboard.vault.disk if dashboard.vault else None
+    vault["disk"] = disk_context(disk, locale=locale)
     if dashboard.vault is not None:
         storage = dashboard.vault
         problems = (
@@ -206,6 +230,46 @@ def dashboard_context(
             if details
             else "vault_healthy_detail"
         )
+    if disk is not None and disk.free_bytes < vault_low_disk_bytes:
+        if vault["tone"] != "bad":
+            vault.update(status="status_degraded", tone="warn")
+        vault["warning"] = ("vault_disk_below_reserve", format_bytes(vault_low_disk_bytes, locale))
+
+    queue = health("component_job_queue", "UNKNOWN", "dashboard_queue_unavailable")
+    if dashboard.queue is not None:
+        oldest = dashboard.queue.oldest_created_at
+        if oldest is None:
+            queue.update(status="dashboard_queue_empty", tone="neutral", detail=None)
+        else:
+            seconds = (dashboard.queue.observed_at - oldest).total_seconds()
+            queue.update(
+                status="dashboard_queue_waiting",
+                tone="neutral",
+                detail=(
+                    "dashboard_queue_age"
+                    if actor.role is AccountRole.OWNER
+                    else "dashboard_own_queue_age"
+                ),
+                value=_format_queue_age(seconds, locale),
+            )
+
+    backups: tuple[dict[str, object], ...] = ()
+    if actor.role is AccountRole.OWNER:
+        backup = health("component_backup", "UNKNOWN", "dashboard_backup_not_configured")
+        if backups_configured:
+            backup.update(link=f"/admin/recovery?lang={locale}", link_label="nav_recovery")
+            if backup_at is not None:
+                backup.update(
+                    status="dashboard_backup_recorded",
+                    tone="good",
+                    detail="dashboard_backup_last_success",
+                    value=format_datetime(backup_at, locale),
+                )
+            elif backup_error:
+                backup.update(status="status_unavailable", detail="dashboard_backup_unavailable")
+            else:
+                backup.update(status="status_unknown", detail="dashboard_backup_no_success")
+        backups = (backup,)
 
     return {
         "server_label": dashboard.label,
@@ -224,6 +288,8 @@ def dashboard_context(
             ),
             worker,
             vault,
+            queue,
+            *backups,
         ),
         "facts": (
             {"label": "version", "value": dashboard.build_version},
@@ -235,6 +301,65 @@ def dashboard_context(
         ),
         "logout_current_url": f"/admin/confirm/logout-current/{actor.web_session_id}",
         "logout_all_url": f"/admin/confirm/logout-all/{actor.user_id}",
+    }
+
+
+def _format_queue_age(seconds: float, locale: str) -> str:
+    minutes = max(0, int(seconds)) // 60
+    days, minutes = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    labels = ("д", "ч", "мин") if locale == "ru" else ("d", "h", "min")
+    if days:
+        return f"{format_count(days, locale)} {labels[0]} {hours} {labels[1]}"
+    if hours:
+        return f"{hours} {labels[1]} {minutes} {labels[2]}"
+    return f"{minutes} {labels[2]}" if minutes else f"< 1 {labels[2]}"
+
+
+def api_traffic_context(
+    points: tuple[ApiMetricPoint, ...], *, locale: str
+) -> dict[str, object] | None:
+    if not points:
+        return None
+
+    def milliseconds(value: float) -> str:
+        number = f"{value:.1f}"
+        return number.replace(".", ",") + " мс" if locale == "ru" else number + " ms"
+
+    def columns(series: Sequence[int | float | None]) -> tuple[dict[str, int | float], ...]:
+        peak = max((value for value in series if value is not None), default=0) or 1
+        return tuple(
+            {"x": index * 12 + 1, "height": max(1.2, round(value / peak * 80, 2))}
+            for index, value in enumerate(series)
+            if value is not None
+        )
+
+    latency = [point.p95_ms for point in points]
+    errors = [point.server_errors if point.requests else None for point in points]
+    latest = next((point for point in reversed(points) if point.requests), None)
+    return {
+        "requests": sum(point.requests for point in points),
+        "latest_at": latest.started_at if latest else None,
+        "latest_p95": milliseconds(latest.p95_ms) if latest and latest.p95_ms is not None else "—",
+        "errors": format_count(sum(point.server_errors for point in points), locale),
+        "latency_columns": columns(latency),
+        "error_columns": columns(errors),
+        "latency_peak": milliseconds(
+            max((value for value in latency if value is not None), default=0)
+        ),
+        "error_peak": format_count(
+            max((value for value in errors if value is not None), default=0), locale
+        ),
+        "rows": tuple(
+            {
+                "started_at": point.started_at,
+                "requests": format_count(point.requests, locale),
+                "p95": milliseconds(point.p95_ms) if point.p95_ms is not None else "—",
+                "errors": format_count(point.server_errors, locale),
+            }
+            for point in reversed(points)
+            if point.requests
+        ),
     }
 
 

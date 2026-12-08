@@ -96,6 +96,7 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         }
         result?.let { search ->
             search.candidates.forEach { candidate ->
+                var chooseDestination by remember(search.id, candidate.id) { mutableStateOf(false) }
                 val work by remember(profile, search.id, candidate.id, session?.work) {
                     session?.work?.states(search.id, candidate.id)
                         ?: profile?.let { observeInternetMusicWork(context, it.value, search.id, candidate.id) }
@@ -125,6 +126,10 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                     else InternetMusicWork.enqueue(context, owner.value, search.id, candidate.id, download)
                 }
                 val canDownload = !active && !failed && !downloading && work.downloadState !in setOf("COMPLETED", "PAUSED") && profile != null
+                if (chooseDestination) DownloadDestinationDialog(onDismiss = { chooseDestination = false }) { alsoOnPhone ->
+                    chooseDestination = false
+                    acquire(alsoOnPhone)
+                }
                 val play: (() -> Unit)? = when {
                     vaultTrack != null && onPlayVault != null -> ({ onPlayVault(vaultTrack.id) })
                     acquiredId != null && onPlayAcquired != null -> ({ onPlayAcquired(acquiredId) })
@@ -152,7 +157,7 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                                     running = active || work.downloadState == "DOWNLOADING")
                             work.downloadState == "COMPLETED" -> AutPlayPlatformIcon(AutPlayIcon.Downloaded, stringResource(R.string.music_saved_offline),
                                 Modifier.size(25.dp).testTag("source-ready-${candidate.id}"), tint = MaterialTheme.colorScheme.primary)
-                            else -> IconButton(enabled = canDownload, onClick = { acquire(true) }) {
+                            else -> IconButton(enabled = canDownload, onClick = { chooseDestination = true }) {
                                 AutPlayPlatformIcon(AutPlayIcon.Download, stringResource(R.string.music_add_download), Modifier.size(24.dp))
                             }
                         }

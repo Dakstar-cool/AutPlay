@@ -51,6 +51,7 @@ internal fun AutPlayTrackRow(
     emphasizeDetail: Boolean = false,
     showPlayIcon: Boolean = true,
     artistLinks: (@Composable () -> Unit)? = null,
+    artworkReleaseMbid: String? = null,
     actions: (@Composable () -> Unit)? = null,
 ) {
     Surface(
@@ -68,7 +69,8 @@ internal fun AutPlayTrackRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = 48.dp, trackId = trackId)
+            AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = 48.dp,
+                trackId = trackId, catalogCoverId = artworkReleaseMbid)
             Column(Modifier.weight(1f)) {
                 Text(musicDisplayTitle(title), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     fontWeight = if (selected) FontWeight.Bold else null,

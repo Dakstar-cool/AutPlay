@@ -16,7 +16,7 @@ from autplay.adapters.postgresql.stage_credits import CATALOG_MEMBERS, credit_fo
 from autplay.application.metadata_publication import save_name_revision
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.domain.artist_credits import recording_credit
-from autplay.domain.track_names import project_names, track_names
+from autplay.domain.track_names import project_names, strip_title_notices, track_names
 
 _RECORDING_LABELS = f"""
     SELECT r.recording_id, r.title, a.display_name AS artist, r.identity_status,
@@ -53,6 +53,8 @@ def recording_card(
     name, credit = track_names(
         title, artist, filename=status == "PROVISIONAL", catalog=recording_credit(members)
     )
+    if status == "PROVISIONAL" and name:
+        name = strip_title_notices(name, display_only=True)
     if previous is None and (name, credit) == (title, artist):
         return None
     card = {

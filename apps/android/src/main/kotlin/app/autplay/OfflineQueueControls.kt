@@ -74,6 +74,15 @@ internal fun buildOfflineQueueControls(
         }
     }
     val queueEditorActions = QueueEditorUiActions(
+        moveBefore = { entryId, beforeEntryId ->
+            queueProjection()?.let { projection ->
+                launchQueueEdit {
+                    queueEditorRepository.moveUpcoming(
+                        LocalId(entryId), beforeEntryId?.let(::LocalId), profileId, projection.snapshotId,
+                    )
+                }
+            }
+        },
         moveUp = { entryId ->
             queueProjection()?.let { projection ->
                 val upcoming = projection.entries.filter { it.isUpcoming }

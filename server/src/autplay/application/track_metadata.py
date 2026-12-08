@@ -53,6 +53,7 @@ from autplay.domain.jobs import JobKey, RetryableJobError
 from autplay.domain.original_artwork import original_artwork_source
 from autplay.domain.resource_admission import AcquisitionClaim, ResourceAdmissionError
 from autplay.domain.track_metadata import (
+    MUZMO_PLACEHOLDER_ARTWORK_SHA256,
     FieldEvidence,
     MetadataCandidate,
     MetadataDocument,
@@ -1107,26 +1108,46 @@ class TrackMetadataService:
                 from autplay.adapters.postgresql.confirmed_edition import store_confirmed_edition
 
                 store_confirmed_edition(session, ref, row, catalog_candidate)
-            if artwork is not None and evidence is not None:
-                sha = hashlib.sha256(artwork).hexdigest()
+            sha = hashlib.sha256(artwork).hexdigest() if artwork is not None else None
+            if (
+                artwork is not None
+                and evidence is not None
+                and sha
+                not in (
+                    MUZMO_PLACEHOLDER_ARTWORK_SHA256,
+                    row.document.get("rejected_artwork_sha256"),
+                )
+            ):
                 session.execute(
                     insert(MetadataArtworkRow)
                     .values(sha256=sha, content=artwork)
                     .on_conflict_do_nothing()
                 )
-                # Embedded cover stays preferred over external art on background refresh.
                 previous_artwork = row.document.get("artwork_source") or {}
-                replace_fallback = previous_artwork.get(
-                    "source"
-                ) == "PUBLIC_CATALOG" and evidence.source in {"SOURCE_NATIVE", "MUSICBRAINZ"}
+                # A verified repair must survive re-reading the old audio or acquisition art.
+                prefer_embedded = not previous_artwork.get("replaces_legacy_cover")
+                replace_fallback = previous_artwork.get("source") == "PUBLIC_CATALOG" and (
+                    evidence.source == "MUSICBRAINZ"
+                    or (prefer_embedded and evidence.source == "SOURCE_NATIVE")
+                )
                 if row.artwork_sha256 is None or (
                     not previous_artwork.get("locked")
-                    and (evidence.source == "EMBEDDED" or replace_fallback)
+                    and ((prefer_embedded and evidence.source == "EMBEDDED") or replace_fallback)
                 ):
                     row.artwork_sha256 = sha
-                    row.document = {**row.document, "artwork_source": asdict(evidence)}
+                    art_source = asdict(evidence)
+                    if previous_artwork.get("replaces_legacy_cover"):
+                        art_source["replaces_legacy_cover"] = previous_artwork[
+                            "replaces_legacy_cover"
+                        ]
+                    row.document = {**row.document, "artwork_source": art_source}
             if public_images:
                 match, cover_image, portrait_image = public_images
+                if cover_image is not None and hashlib.sha256(cover_image).hexdigest() in (
+                    MUZMO_PLACEHOLDER_ARTWORK_SHA256,
+                    row.document.get("rejected_artwork_sha256"),
+                ):
+                    cover_image = None
                 attach_images(session, row, match, cover_image, portrait_image)
             if candidates is not None:
                 row.candidates = candidates

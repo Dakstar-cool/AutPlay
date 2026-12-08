@@ -13,7 +13,11 @@ from autplay.domain.web_admin import WebActor, WebAdminError, WebSessionMetadata
 
 from .models import AuditEventRow
 from .models.account import UserAccountRow
-from .models.profile_pairing import ServerInstanceRow
+from .models.profile_pairing import (
+    DeviceAdmissionRow,
+    DeviceAdmissionWebOperationReceiptRow,
+    ServerInstanceRow,
+)
 from .models.web_admin import (
     WebLoginChallengeRow,
     WebLoginRateWindowRow,
@@ -22,6 +26,9 @@ from .models.web_admin import (
     WebSessionRow,
     WebTerminalReceiptRow,
 )
+
+_ACTIVITY_INTERVAL = timedelta(minutes=5)
+_ROTATION_INTERVAL = timedelta(minutes=15)
 
 
 class SqlAlchemyWebAdminRepository:
@@ -74,6 +81,15 @@ class SqlAlchemyWebAdminRepository:
                     .exists(),
                     ~select(WebTerminalReceiptRow.operation_id)
                     .where(WebTerminalReceiptRow.web_session_id == WebSessionRow.web_session_id)
+                    .exists(),
+                    ~select(DeviceAdmissionRow.request_id)
+                    .where(DeviceAdmissionRow.review_web_session_id == WebSessionRow.web_session_id)
+                    .exists(),
+                    ~select(DeviceAdmissionWebOperationReceiptRow.operation_id)
+                    .where(
+                        DeviceAdmissionWebOperationReceiptRow.web_session_id
+                        == WebSessionRow.web_session_id
+                    )
                     .exists(),
                 ),
             ),
@@ -250,7 +266,12 @@ class SqlAlchemyWebAdminRepository:
             return None
         active_sessions = self._session.scalars(
             select(WebSessionRow.web_session_id)
-            .where(WebSessionRow.user_id == invitation.user_id, WebSessionRow.revoked_at.is_(None))
+            .where(
+                WebSessionRow.user_id == invitation.user_id,
+                WebSessionRow.revoked_at.is_(None),
+                WebSessionRow.idle_expires_at > now,
+                WebSessionRow.absolute_expires_at > now,
+            )
             .order_by(WebSessionRow.web_session_id)
             .with_for_update()
         ).all()
@@ -318,9 +339,9 @@ class SqlAlchemyWebAdminRepository:
         if locked is None:
             return None
         session, account = locked
-        if mutation and session.token_issued_at <= now - timedelta(minutes=15):
+        if mutation and session.token_issued_at <= now - _ROTATION_INTERVAL:
             raise ValueError("browser_session_rotation_required")
-        if not mutation and session.last_activity_at <= now - timedelta(minutes=5):
+        if not mutation and session.last_activity_at <= now - _ACTIVITY_INTERVAL:
             session.last_activity_at = now
         return WebActor(
             session.server_instance_id,
@@ -329,6 +350,37 @@ class SqlAlchemyWebAdminRepository:
             AccountRole(account.role),
             session.token_generation,
         )
+
+    def read_active_session(
+        self, token_sha256: bytes, now: datetime
+    ) -> tuple[WebActor, bool] | None:
+        """Use a single snapshot for safe reads. Refreshes recheck authority under locks."""
+        row = self._session.execute(
+            select(
+                WebSessionRow.server_instance_id,
+                WebSessionRow.user_id,
+                WebSessionRow.web_session_id,
+                UserAccountRow.role,
+                WebSessionRow.token_generation,
+                WebSessionRow.token_issued_at,
+                WebSessionRow.last_activity_at,
+            )
+            .join(UserAccountRow, UserAccountRow.user_id == WebSessionRow.user_id)
+            .where(
+                WebSessionRow.token_sha256 == token_sha256,
+                WebSessionRow.revoked_at.is_(None),
+                WebSessionRow.idle_expires_at > now,
+                WebSessionRow.absolute_expires_at > now,
+                UserAccountRow.status == "ACTIVE",
+                UserAccountRow.deleted_at.is_(None),
+                UserAccountRow.role.in_(("OWNER", "ADMIN")),
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        server, user, session, role, generation, issued, activity = row
+        update_due = issued <= now - _ROTATION_INTERVAL or activity <= now - _ACTIVITY_INTERVAL
+        return WebActor(server, user, session, AccountRole(role), generation), update_due
 
     def validate_csrf(self, actor: WebActor, csrf_sha256: bytes, operation_id: UUID) -> bool:
         del operation_id
@@ -397,7 +449,7 @@ class SqlAlchemyWebAdminRepository:
         session, account = locked
         if session.token_generation != expected_generation:
             return None
-        due = session.token_issued_at <= now - timedelta(minutes=15)
+        due = session.token_issued_at <= now - _ROTATION_INTERVAL
         if due and not allow_rotation:
             return None
         if due:
@@ -413,7 +465,7 @@ class SqlAlchemyWebAdminRepository:
             session.csrf_sha256 = next_csrf_sha256
             session.token_generation += 1
             session.token_issued_at = now
-        if session.last_activity_at <= now - timedelta(minutes=5):
+        if session.last_activity_at <= now - _ACTIVITY_INTERVAL:
             session.last_activity_at = now
         return WebActor(
             session.server_instance_id,
@@ -797,7 +849,7 @@ class SqlAlchemyWebAdminRepository:
             or not isinstance(now, datetime)
             or row.idle_expires_at <= now
             or row.absolute_expires_at <= now
-            or (mutation and row.token_issued_at <= now - timedelta(minutes=15))
+            or (mutation and row.token_issued_at <= now - _ROTATION_INTERVAL)
         ):
             raise ValueError("authentication_required")
         return row, now

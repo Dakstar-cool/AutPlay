@@ -22,14 +22,13 @@ data class HeardCatalogueTrack(val mbid: String?, val trackId: String, val recor
 data class LibraryReleaseRow(@Embedded val release: ReleaseProjectionEntity, val artworkTrackId: String?)
 data class EditionCoverTrack(val releaseId: String, val trackRef: String?)
 data class LibraryPlaylistRow(@Embedded val playlist: PlaylistEntity, val artworkTrackId: String?)
+data class PlaylistOrderRow(val entryId: String, val trackRefId: String, val unavailable: Boolean)
 
-data class TaggedAlbumTrack(val trackId: String, val recording: String?, val album: String, val albumArtist: String,
-    val artist: String?, val title: String?, val date: String?, val duration: Long?, val disc: Int?, val position: Int?,
-    val hasArtwork: Boolean = false)
 
 data class LibraryArtistTrack(val trackId: String, val recordingId: String?, val title: String?, val artist: String?,
     val nameInput: String? = title, val hasTitle: Boolean = false, val hasArtist: Boolean = false,
-    val cleanSourceTitle: Boolean = false, val cleanSourceArtist: Boolean = false)
+    val cleanSourceTitle: Boolean = false, val cleanSourceArtist: Boolean = false,
+    val projectedSourceTitle: Boolean = false)
 
 data class LibraryBrowseRow(
     val localLibraryEntryId: String?,
@@ -44,6 +43,9 @@ data class LibraryBrowseRow(
     val onDevice: Boolean = false,
     val nameInput: String? = title, val hasTitle: Boolean = false, val hasArtist: Boolean = false,
     val cleanSourceTitle: Boolean = false, val cleanSourceArtist: Boolean = false,
+    val projectedSourceTitle: Boolean = false,
+    val serverUserTrackRefId: String? = null,
+    val preferenceOnly: Boolean = false,
 )
 
 // Every personal collection view uses the same three independent reasons for membership.
@@ -68,10 +70,20 @@ internal const val LIBRARY_MEMBERSHIP = """
     )
 """
 
+private const val TRACK_LISTENS = """
+    (SELECT server_profile_id, local_user_track_ref_id, started_at_ms, 1 AS plays
+     FROM listening_event WHERE played_ms > 0
+     UNION ALL
+     SELECT server_profile_id, local_user_track_ref_id, last_started_at_ms, play_session_count
+     FROM listening_track_totals WHERE play_session_count > 0)
+"""
+
 @Dao
+// Credit owner lookups are keyed by recording. The profile-only index can rescan
+// the device's track references for every candidate credit.
 interface CatalogProjectionDao {
-    @Query("""SELECT local_user_track_ref_id AS trackId, count(*) AS plays FROM listening_event
-        WHERE server_profile_id = :profileId AND local_user_track_ref_id IN (:trackIds) AND played_ms > 0
+    @Query("SELECT local_user_track_ref_id AS trackId, sum(plays) AS plays FROM " + TRACK_LISTENS + """
+        WHERE server_profile_id = :profileId AND local_user_track_ref_id IN (:trackIds)
         GROUP BY local_user_track_ref_id""")
     suspend fun trackListenCounts(profileId: String, trackIds: List<String>): List<TrackListenCount>
 
@@ -82,6 +94,9 @@ interface CatalogProjectionDao {
                CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
                      AND coalesce(json_extract(m.payload_json,'$.provenance.title.normalization_version'),'') <> 'display-v9'
                      AND coalesce(json_extract(m.payload_json,'$.provenance.title.locked'),0)=0 THEN 1 ELSE 0 END AS cleanSourceTitle,
+               CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
+                     AND json_extract(m.payload_json,'$.provenance.title.normalization_version') = 'display-v9'
+                     AND coalesce(json_extract(m.payload_json,'$.provenance.title.locked'),0)=0 THEN 1 ELSE 0 END AS projectedSourceTitle,
                CASE WHEN json_extract(m.payload_json,'$.provenance.artist.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
                      AND coalesce(json_extract(m.payload_json,'$.provenance.artist.normalization_version'),'') <> 'display-v9'
                      AND coalesce(json_extract(m.payload_json,'$.provenance.artist.locked'),0)=0 THEN 1 ELSE 0 END AS cleanSourceArtist,
@@ -104,7 +119,7 @@ interface CatalogProjectionDao {
             JOIN catalog_artist_credit_link_owner o ON o.server_profile_id = l.server_profile_id
                 AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id
                 AND o.owner_scope_id = l.owner_scope_id
-            JOIN user_track_ref owned ON owned.server_profile_id = o.server_profile_id
+            JOIN user_track_ref owned INDEXED BY index_user_track_ref_server_recording_id ON owned.server_profile_id = o.server_profile_id
                 AND owned.server_recording_id = o.owner_recording_id AND owned.deleted_at_ms IS NULL
             WHERE l.server_profile_id = :profileId AND l.subject_type = 'RECORDING'
               AND l.subject_server_id = u.server_recording_id AND l.owner_scope_complete = 1 AND l.deleted_at_ms IS NULL)
@@ -156,28 +171,6 @@ interface CatalogProjectionDao {
         WHERE e.profile=:profile AND e.deleted=0 AND u.local_user_track_ref_id IN (:tracks)""")
     suspend fun editionsForTracks(profile: String, tracks: List<String>): List<CatalogEditionTrack>
 
-    @Query(LIBRARY_MEMBERSHIP + """SELECT u.local_user_track_ref_id AS trackId, u.local_recording_id AS recording,
-        coalesce(json_extract(m.payload_json,'$.fields.album'),u.raw_album,'') AS album,
-        coalesce(json_extract(m.payload_json,'$.fields.album_artist'),json_extract(m.payload_json,'$.fields.artist'),u.raw_artist,'') AS albumArtist,
-        coalesce(json_extract(m.payload_json,'$.fields.artist'),u.raw_artist) AS artist,
-        coalesce(json_extract(m.payload_json,'$.fields.title'),u.raw_title) AS title,
-        json_extract(m.payload_json,'$.fields.release_date') AS date, u.raw_duration_ms AS duration,
-        CAST(json_extract(m.payload_json,'$.fields.disc_number') AS INTEGER) AS disc,
-        CAST(json_extract(m.payload_json,'$.fields.track_number') AS INTEGER) AS position,
-        m.artwork_sha256 IS NOT NULL AS hasArtwork
-        FROM user_track_ref u LEFT JOIN track_metadata_projection m ON m.server_profile_id=u.server_profile_id
-            AND m.local_user_track_ref_id=u.local_user_track_ref_id
-        WHERE u.server_profile_id=:profileId AND u.deleted_at_ms IS NULL
-            AND (:allTracks OR u.local_user_track_ref_id IN (:ids))
-            AND (:personal=0 OR u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM members))
-            AND coalesce(json_extract(m.payload_json,'$.fields.album'),u.raw_album,'') != ''
-            AND json_extract(m.payload_json,'$.album_group_v1.key') IS NULL
-            AND NOT EXISTS (SELECT 1 FROM catalog_edition_track e WHERE e.profile=:profileId
-                AND e.recordingId=u.server_recording_id AND e.deleted=0)
-            AND NOT EXISTS (SELECT 1 FROM release_track_projection rt JOIN release_projection r USING(local_release_id)
-                WHERE rt.local_recording_id=u.local_recording_id AND r.is_deleted=0)
-        ORDER BY disc IS NULL,disc,position IS NULL,position,title,trackId""")
-    fun taggedAlbumTracks(profileId: String, ids: List<String>, allTracks: Boolean, personal: Boolean): Flow<List<TaggedAlbumTrack>>
 
     @Query("""SELECT ids.releaseId, (
         SELECT u.local_user_track_ref_id FROM catalog_edition_track e JOIN user_track_ref u
@@ -242,7 +235,7 @@ interface CatalogProjectionDao {
         WHERE playing.server_profile_id = :profile AND playing.local_user_track_ref_id = :trackId
           AND playing.deleted_at_ms IS NULL AND a.deleted_at_ms IS NULL
           AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (
-            SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref owned
+            SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref owned INDEXED BY index_user_track_ref_server_recording_id
                 ON owned.server_profile_id = o.server_profile_id AND owned.server_recording_id = o.owner_recording_id
             WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type
               AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id
@@ -263,13 +256,13 @@ interface CatalogProjectionDao {
     @Query("SELECT * FROM artist_projection WHERE server_profile_id = :profileId AND server_artist_id = :artistId LIMIT 1") suspend fun artist(profileId: String, artistId: String): ArtistProjectionEntity?
     @Query("SELECT * FROM artist_credit_projection WHERE server_profile_id = :profileId AND server_artist_credit_id = :creditId LIMIT 1") suspend fun artistCredit(profileId: String, creditId: String): ArtistCreditProjectionEntity?
     @Query("SELECT * FROM catalog_artist_credit_link WHERE server_profile_id = :profileId AND subject_type = :subjectType AND subject_server_id = :subjectId LIMIT 1") suspend fun artistCreditLink(profileId: String, subjectType: String, subjectId: String): CatalogArtistCreditLinkEntity?
-    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") suspend fun ownedArtists(profileId: String, limit: Int): List<ArtistProjectionEntity>
-    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") fun observeAccessibleArtists(profileId: String, limit: Int): Flow<List<ArtistProjectionEntity>>
-    @Query(LIBRARY_MEMBERSHIP + "SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL JOIN members ON members.local_user_track_ref_id = u.local_user_track_ref_id WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") fun observeOwnedArtists(profileId: String, limit: Int): Flow<List<ArtistProjectionEntity>>
-    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.server_artist_id = :artistId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT 1") suspend fun ownedArtist(profileId: String, artistId: String): ArtistProjectionEntity?
-    @Query("SELECT DISTINCT c.* FROM artist_credit_projection c JOIN artist_credit_name_projection n ON n.server_profile_id = c.server_profile_id AND n.server_artist_credit_id = c.server_artist_credit_id JOIN catalog_artist_credit_link l ON l.server_profile_id = c.server_profile_id AND l.server_artist_credit_id = c.server_artist_credit_id WHERE c.server_profile_id = :profileId AND n.server_artist_id IN (:artistIds) AND c.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY c.server_artist_credit_id LIMIT :limit") suspend fun ownedCreditsForArtist(profileId: String, artistIds: List<String>, limit: Int): List<ArtistCreditProjectionEntity>
-    @Query("SELECT DISTINCT c.* FROM artist_credit_projection c JOIN catalog_artist_credit_link l ON l.server_profile_id = c.server_profile_id AND l.server_artist_credit_id = c.server_artist_credit_id WHERE c.server_profile_id = :profileId AND c.server_artist_credit_id = :creditId AND c.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT 1") suspend fun ownedArtistCredit(profileId: String, creditId: String): ArtistCreditProjectionEntity?
-    @Query("SELECT l.* FROM catalog_artist_credit_link l WHERE l.server_profile_id = :profileId AND l.subject_type = :subjectType AND l.subject_server_id = :subjectId AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT :limit") suspend fun creditLinksForSubject(profileId: String, subjectType: String, subjectId: String, limit: Int): List<CatalogArtistCreditLinkEntity>
+    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") suspend fun ownedArtists(profileId: String, limit: Int): List<ArtistProjectionEntity>
+    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") fun observeAccessibleArtists(profileId: String, limit: Int): Flow<List<ArtistProjectionEntity>>
+    @Query(LIBRARY_MEMBERSHIP + "SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL JOIN members ON members.local_user_track_ref_id = u.local_user_track_ref_id WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") fun observeOwnedArtists(profileId: String, limit: Int): Flow<List<ArtistProjectionEntity>>
+    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.server_artist_id = :artistId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT 1") suspend fun ownedArtist(profileId: String, artistId: String): ArtistProjectionEntity?
+    @Query("SELECT DISTINCT c.* FROM artist_credit_projection c JOIN artist_credit_name_projection n ON n.server_profile_id = c.server_profile_id AND n.server_artist_credit_id = c.server_artist_credit_id JOIN catalog_artist_credit_link l ON l.server_profile_id = c.server_profile_id AND l.server_artist_credit_id = c.server_artist_credit_id WHERE c.server_profile_id = :profileId AND n.server_artist_id IN (:artistIds) AND c.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY c.server_artist_credit_id LIMIT :limit") suspend fun ownedCreditsForArtist(profileId: String, artistIds: List<String>, limit: Int): List<ArtistCreditProjectionEntity>
+    @Query("SELECT DISTINCT c.* FROM artist_credit_projection c JOIN catalog_artist_credit_link l ON l.server_profile_id = c.server_profile_id AND l.server_artist_credit_id = c.server_artist_credit_id WHERE c.server_profile_id = :profileId AND c.server_artist_credit_id = :creditId AND c.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT 1") suspend fun ownedArtistCredit(profileId: String, creditId: String): ArtistCreditProjectionEntity?
+    @Query("SELECT l.* FROM catalog_artist_credit_link l WHERE l.server_profile_id = :profileId AND l.subject_type = :subjectType AND l.subject_server_id = :subjectId AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT :limit") suspend fun creditLinksForSubject(profileId: String, subjectType: String, subjectId: String, limit: Int): List<CatalogArtistCreditLinkEntity>
     @Query(LIBRARY_MEMBERSHIP + """, owned AS (
             SELECT DISTINCT l.local_catalog_artist_credit_link_id AS linkId, l.subject_type AS kind,
                 l.subject_server_id AS subjectId
@@ -277,7 +270,7 @@ interface CatalogProjectionDao {
               ON n.server_profile_id = l.server_profile_id AND n.server_artist_credit_id = l.server_artist_credit_id
             WHERE l.server_profile_id = :profileId AND n.server_artist_id IN (:artistIds)
               AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (
-                SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u
+                SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id
                   ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id
                 WHERE (:personal = 0 OR u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM members))
                   AND o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type
@@ -285,9 +278,10 @@ interface CatalogProjectionDao {
                   AND u.deleted_at_ms IS NULL)
         ), counted AS (
             SELECT owned.*, CASE WHEN kind = 'RECORDING' THEN (
-                SELECT COUNT(*) FROM user_track_ref u JOIN listening_event e ON e.local_user_track_ref_id = u.local_user_track_ref_id
+                SELECT coalesce(sum(e.plays), 0) FROM user_track_ref u INDEXED BY index_user_track_ref_server_recording_id JOIN """ + TRACK_LISTENS + """ e
+                  ON e.local_user_track_ref_id = u.local_user_track_ref_id
                 WHERE u.server_profile_id = :profileId AND u.server_recording_id = owned.subjectId
-                  AND e.server_profile_id = :profileId AND e.played_ms > 0
+                  AND e.server_profile_id = :profileId
             ) ELSE 0 END AS plays FROM owned
         ), ranked AS (
             SELECT counted.*, ROW_NUMBER() OVER (PARTITION BY kind ORDER BY plays DESC, subjectId) AS sectionPosition
@@ -318,11 +312,15 @@ interface LibraryDao {
         )
         SELECT l.local_library_entry_id AS localLibraryEntryId,
                u.local_user_track_ref_id AS localUserTrackRefId, u.raw_title AS nameInput,
+               u.server_user_track_ref_id AS serverUserTrackRefId,
                json_type(m.payload_json,'$.fields.title') IS NOT NULL AS hasTitle,
                json_type(m.payload_json,'$.fields.artist') IS NOT NULL AS hasArtist,
                CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
                      AND coalesce(json_extract(m.payload_json,'$.provenance.title.normalization_version'),'') <> 'display-v9'
                      AND coalesce(json_extract(m.payload_json,'$.provenance.title.locked'),0)=0 THEN 1 ELSE 0 END AS cleanSourceTitle,
+               CASE WHEN json_extract(m.payload_json,'$.provenance.title.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
+                     AND json_extract(m.payload_json,'$.provenance.title.normalization_version') = 'display-v9'
+                     AND coalesce(json_extract(m.payload_json,'$.provenance.title.locked'),0)=0 THEN 1 ELSE 0 END AS projectedSourceTitle,
                CASE WHEN json_extract(m.payload_json,'$.provenance.artist.source') IN ('EMBEDDED','SOURCE_NATIVE','FILENAME','SOURCE_LABEL')
                      AND coalesce(json_extract(m.payload_json,'$.provenance.artist.normalization_version'),'') <> 'display-v9'
                      AND coalesce(json_extract(m.payload_json,'$.provenance.artist.locked'),0)=0 THEN 1 ELSE 0 END AS cleanSourceArtist,
@@ -336,6 +334,11 @@ interface LibraryDao {
                (u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
                     AND u.resolution_status = 'RESOLVED') AS serverPlaybackCandidate,
                COALESCE(p.preference = 'LIKED', 0) AS loved,
+               (COALESCE(p.preference = 'LIKED', 0) AND u.server_recording_id IS NULL
+                    AND l.local_library_entry_id IS NULL
+                    AND u.local_user_track_ref_id NOT IN (SELECT local_user_track_ref_id FROM playlist_saves)
+                    AND NOT EXISTS (SELECT 1 FROM local_audio_state source_audio
+                        WHERE source_audio.local_user_track_ref_id=u.local_user_track_ref_id)) AS preferenceOnly,
                EXISTS (SELECT 1 FROM local_audio_state a
                        WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
                          AND a.storage_class = 'USER_IMPORT' AND a.status = 'AVAILABLE'
@@ -368,12 +371,39 @@ interface LibraryDao {
     """)
     suspend fun nextPlayableLibraryTrack(profileId: String, trackId: String, server: Boolean): String?
 
+    @Query(LIBRARY_MEMBERSHIP + """
+        , wave_sources AS (
+            SELECT u.local_user_track_ref_id AS trackRefId,
+                   (EXISTS (SELECT 1 FROM local_audio_state a WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
+                        AND a.status = 'AVAILABLE' AND (a.persisted_uri_permission = 1 OR a.content_uri LIKE 'content://media/%'))
+                    OR EXISTS (SELECT 1 FROM download_intent d WHERE d.local_user_track_ref_id = u.local_user_track_ref_id
+                        AND COALESCE(d.server_profile_id, 'legacy-unscoped') = :profileId AND d.state = 'COMPLETED')
+                   ) AS localAudio,
+                   (:vaultAvailable AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
+                       AND u.resolution_status = 'RESOLVED') AS vaultCandidate
+            FROM members JOIN user_track_ref u USING(local_user_track_ref_id)
+            WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM user_track_preference p
+                  WHERE p.local_user_track_ref_id = u.local_user_track_ref_id AND p.server_profile_id = :profileId
+                    AND (p.preference = 'DISLIKED' OR p.excluded_from_taste = 1)
+              )
+        ), ranked_wave_sources AS (
+            SELECT trackRefId, localAudio, ROW_NUMBER() OVER (PARTITION BY localAudio ORDER BY RANDOM()) AS sourceRank
+            FROM wave_sources
+            WHERE localAudio OR vaultCandidate
+        )
+        SELECT trackRefId, localAudio FROM ranked_wave_sources
+        ORDER BY CASE WHEN localAudio AND sourceRank <= 8 THEN 0 ELSE 1 END, RANDOM()
+        LIMIT :limit
+    """)
+    suspend fun collectionWaveCandidates(profileId: String, vaultAvailable: Boolean, limit: Int): List<CollectionWaveCandidate>
+
     @Query(
         """
         SELECT u.local_user_track_ref_id
         FROM user_track_ref u
         WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
-          AND (:onlyUnresolved = 0 OR u.server_recording_id IS NULL)
           AND (:excludeSnapshot IS NULL OR NOT EXISTS (
               SELECT 1 FROM queue_entry e JOIN user_track_ref queued
                 ON queued.local_user_track_ref_id = e.local_user_track_ref_id
@@ -386,11 +416,30 @@ interface LibraryDao {
               WHERE p.local_user_track_ref_id = u.local_user_track_ref_id AND p.server_profile_id = :profileId
                 AND (p.preference = 'DISLIKED' OR p.excluded_from_taste = 1)
           )
-          AND EXISTS (
-              SELECT 1 FROM library_entry l
-              WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
-                AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL
+          AND (
+              EXISTS (
+                  SELECT 1 FROM library_entry l
+                  WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
+                    AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL
+              )
+              OR (
+                  :includeSyncedCatalog = 1 AND :vaultAvailable = 1 AND u.sync_state = 'CLEAN'
+                  AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
+                  AND u.resolution_status = 'RESOLVED'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM library_entry l
+                      WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
+                        AND l.server_profile_id = :profileId AND l.removed_at_ms IS NOT NULL
+                  )
+              )
           )
+          AND (:includeSyncedCatalog = 0 OR NOT EXISTS (
+              SELECT 1 FROM user_track_ref sibling
+              JOIN user_track_preference p ON p.local_user_track_ref_id = sibling.local_user_track_ref_id
+              WHERE sibling.server_profile_id = :profileId AND p.server_profile_id = :profileId
+                AND sibling.server_recording_id = u.server_recording_id AND sibling.deleted_at_ms IS NULL
+                AND (p.preference = 'DISLIKED' OR p.excluded_from_taste = 1)
+          ))
           AND (
               EXISTS (
                   SELECT 1 FROM local_audio_state a
@@ -415,8 +464,9 @@ interface LibraryDao {
         """,
     )
     suspend fun playbackCandidates(
-        profileId: String, vaultAvailable: Boolean, limit: Int, onlyUnresolved: Boolean = false,
+        profileId: String, vaultAvailable: Boolean, limit: Int,
         randomOrder: Boolean = true, excludeSnapshot: String? = null,
+        includeSyncedCatalog: Boolean = false,
     ): List<String>
 
     @Query(WAVE_RECORDINGS + """
@@ -424,6 +474,13 @@ interface LibraryDao {
           AND u.local_user_track_ref_id IN (:refIds)
         """)
     suspend fun waveRecordings(profileId: String, refIds: List<String>): List<WaveRecordingRow>
+
+    @Query(WAVE_RECORDINGS + """
+        WHERE u.server_profile_id = :profileId
+          AND u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM queue_entry
+              WHERE queue_snapshot_id = :snapshotId)
+        """)
+    suspend fun queuedWaveRecordings(profileId: String, snapshotId: String): List<WaveRecordingRow>
 
     @Query("""
         SELECT local_user_track_ref_id AS refId, variation_kind AS kind,
@@ -458,23 +515,70 @@ interface LibraryDao {
         """)
     suspend fun likedWaveRecordings(profileId: String, after: String, limit: Int): List<WaveRecordingRow>
 
-    @Query(WAVE_RECORDINGS + """
-        WHERE u.server_profile_id = :profileId AND u.local_user_track_ref_id > :after
-          AND u.local_user_track_ref_id IN (
-              SELECT local_user_track_ref_id FROM listening_event
-              WHERE server_profile_id = :profileId AND excluded_from_taste = 0 AND played_ms > 0
-                AND started_at_ms > :since AND started_at_ms <= :now
-              UNION
-              SELECT e.local_user_track_ref_id FROM queue_snapshot s
-              JOIN queue_entry e ON e.queue_snapshot_id = s.queue_snapshot_id AND e.queue_entry_id = s.current_entry_id
-              WHERE s.is_active = 1 AND COALESCE(s.server_profile_id, 'legacy-unscoped') = :profileId
-                AND s.active_listening_event_id IS NOT NULL AND s.active_session_observed_played_ms > 0
-                AND s.session_excluded_from_taste = 0 AND s.active_listen_excluded_from_taste = 0
-                AND s.active_session_started_at_ms > :since AND s.active_session_started_at_ms <= :now
-          )
-        ORDER BY u.local_user_track_ref_id LIMIT :limit
+    @Query("""
+        SELECT track.*, activity.lastPlayedAtMs
+        FROM (""" + WAVE_RECORDINGS + """
+            WHERE u.server_profile_id = :profileId AND u.local_user_track_ref_id > :after
+        ) track
+        JOIN (
+            SELECT refId, max(startedAt) AS lastPlayedAtMs FROM (
+                SELECT local_user_track_ref_id AS refId, started_at_ms AS startedAt FROM listening_event
+                WHERE server_profile_id = :profileId AND excluded_from_taste = 0 AND played_ms > 0
+                  AND local_user_track_ref_id > :after AND started_at_ms > :since AND started_at_ms <= :now
+                UNION ALL
+                SELECT e.local_user_track_ref_id AS refId, s.active_session_started_at_ms AS startedAt
+                FROM queue_snapshot s
+                JOIN queue_entry e ON e.queue_snapshot_id = s.queue_snapshot_id AND e.queue_entry_id = s.current_entry_id
+                WHERE s.is_active = 1 AND COALESCE(s.server_profile_id, 'legacy-unscoped') = :profileId
+                  AND s.active_listening_event_id IS NOT NULL AND s.active_session_observed_played_ms > 0
+                  AND s.session_excluded_from_taste = 0 AND s.active_listen_excluded_from_taste = 0
+                  AND e.local_user_track_ref_id > :after
+                  AND s.active_session_started_at_ms > :since AND s.active_session_started_at_ms <= :now
+            ) GROUP BY refId
+        ) activity ON activity.refId = track.refId
+        ORDER BY track.refId LIMIT :limit
     """)
-    suspend fun recentlyPlayedWaveRecordings(profileId: String, since: Long, now: Long, after: String, limit: Int): List<WaveRecordingRow>
+    suspend fun recentlyPlayedWaveRecordings(
+        profileId: String, since: Long, now: Long, after: String, limit: Int,
+    ): List<RecentlyPlayedWaveRecording>
+
+    @Query("""
+        WITH listens AS (
+            SELECT coalesce(server_recording_id, local_user_track_ref_id) AS recordingKey,
+                   listening_event_id, started_at_ms, event_origin, played_ms,
+                   CASE WHEN coalesce(session_start_position_ms, 0) <= 5000 AND excluded_from_taste = 0
+                         AND (event_origin IN ('ORGANIC', 'SEARCH', 'PLAYLIST', 'RECOMMENDED')
+                              OR (event_origin = 'WAVE' AND variation_surface = 'personal_wave'))
+                         AND (completion_ratio >= 0.6 OR (completion_ratio IS NULL AND played_ms >= 30000))
+                        THEN 1 ELSE 0 END AS qualified
+            FROM listening_event
+            WHERE server_profile_id = :profile AND started_at_ms > :since AND started_at_ms <= :now
+              AND played_ms > 0
+        ), sequential AS (
+            SELECT *, lag(recordingKey) OVER chron AS previousKey, lag(qualified) OVER chron AS previousQualified,
+                   lag(started_at_ms) OVER chron AS previousStart, lag(played_ms) OVER chron AS previousPlayed
+            FROM listens
+            WINDOW chron AS (ORDER BY started_at_ms, listening_event_id)
+        ), favorites AS (
+            SELECT recordingKey FROM sequential
+            WHERE qualified = 1
+            GROUP BY recordingKey
+            HAVING count(DISTINCT CASE WHEN event_origin IN ('ORGANIC', 'SEARCH')
+                                      THEN started_at_ms / 86400000 END) >= 2
+                OR max(CASE WHEN previousKey = recordingKey AND previousQualified = 1
+                              AND started_at_ms - previousStart BETWEEN max(1000, previousPlayed - 5000) AND 1200000
+                             THEN 1 ELSE 0 END) = 1
+        )
+        SELECT u.local_user_track_ref_id FROM user_track_ref u
+        WHERE u.server_profile_id = :profile AND u.local_user_track_ref_id IN (:refIds)
+          AND coalesce(u.server_recording_id, u.local_user_track_ref_id) IN (SELECT recordingKey FROM favorites)
+          AND (:ranked OR EXISTS (
+              SELECT 1 FROM user_track_preference p
+              WHERE p.server_profile_id = :profile AND p.local_user_track_ref_id = u.local_user_track_ref_id
+                AND p.preference = 'LIKED' AND p.excluded_from_taste = 0
+          ))
+    """)
+    suspend fun favoriteWaveRefs(profile: String, since: Long, now: Long, refIds: List<String>, ranked: Boolean): List<String>
 
     @Upsert suspend fun upsertTrackRef(row: UserTrackRefEntity)
     @Upsert suspend fun upsertTrackRefs(rows: List<UserTrackRefEntity>)
@@ -607,6 +711,9 @@ interface ServerFeatureProjectionDao {
     @Upsert
     suspend fun upsertRemoteImportJob(row: RemoteImportJobProjectionEntity)
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertRemoteImportJobIfMissing(row: RemoteImportJobProjectionEntity)
+
     @Query("SELECT * FROM remote_import_job_projection WHERE server_profile_id = :profileId AND import_job_id = :importJobId")
     suspend fun remoteImportJob(profileId: String, importJobId: String): RemoteImportJobProjectionEntity?
 
@@ -646,8 +753,53 @@ interface PlaylistDao {
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertPlaylist(row: PlaylistEntity)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertEntry(row: PlaylistEntryEntity)
     @Query("SELECT * FROM playlist_entry WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL ORDER BY active_position_key ASC LIMIT :limit") fun activeEntries(playlistId: String, limit: Int): Flow<List<PlaylistEntryEntity>>
+    @Query("""
+        SELECT * FROM playlist_entry
+        WHERE local_playlist_id = :playlistId AND local_playlist_entry_id != :entryId
+            AND active_position_key >= :position
+        ORDER BY active_position_key LIMIT 1
+    """)
+    suspend fun nextEntryAtPosition(playlistId: String, entryId: String, position: String): PlaylistEntryEntity?
+    @Query("""
+        SELECT COUNT(*) + 1 FROM playlist_entry
+        WHERE local_playlist_id = :playlistId AND local_playlist_entry_id != :entryId AND active_position_key < :position
+    """)
+    suspend fun positionInPlaylist(playlistId: String, entryId: String, position: String): Int
     @Query("UPDATE playlist_entry SET position_key = :positionKey, active_position_key = :positionKey WHERE local_playlist_entry_id = :entryId AND removed_at_ms IS NULL") suspend fun moveEntry(entryId: String, positionKey: String): Int
     @Query("SELECT count(*) FROM playlist_entry WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL") suspend fun activeEntryCount(playlistId: String): Int
+    @Query("""
+        SELECT e.local_playlist_entry_id AS entryId, e.local_user_track_ref_id AS trackRefId,
+            (u.local_user_track_ref_id IS NULL OR u.deleted_at_ms IS NOT NULL OR u.resolution_status = 'CATALOG_ONLY') AS unavailable
+        FROM playlist_entry e LEFT JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+            AND u.server_profile_id = :profile
+        WHERE e.local_playlist_id = :playlistId AND e.server_profile_id = :profile AND e.removed_at_ms IS NULL
+        ORDER BY e.active_position_key ASC LIMIT :limit
+    """)
+    suspend fun activeOrder(playlistId: String, profile: String, limit: Int): List<PlaylistOrderRow>
+
+    @Query("""
+        SELECT e.local_user_track_ref_id FROM playlist_entry e
+        JOIN track_metadata_projection m ON m.server_profile_id = e.server_profile_id
+            AND m.local_user_track_ref_id = e.local_user_track_ref_id
+        JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+            AND u.server_profile_id = :profile AND u.deleted_at_ms IS NULL
+        WHERE e.local_playlist_id = :playlistId AND e.server_profile_id = :profile
+            AND e.removed_at_ms IS NULL
+            AND (m.artwork_sha256 IS NOT NULL OR
+                CASE WHEN json_valid(m.payload_json) THEN json_type(m.payload_json, '$.fields.mb_release_id') = 'text' ELSE 0 END)
+            ORDER BY e.active_position_key ASC LIMIT 1
+    """)
+    suspend fun firstArtworkTrack(playlistId: String, profile: String): String?
+
+    @Query("""
+        SELECT active_position_key FROM playlist_entry
+        WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL
+            AND (:upper IS NULL OR active_position_key < :upper)
+            AND (:excluded IS NULL OR local_playlist_entry_id != :excluded)
+        ORDER BY active_position_key DESC LIMIT 1
+    """)
+    suspend fun previousActivePosition(playlistId: String, upper: String?, excluded: String?): String?
+
     @Query("SELECT * FROM playlist WHERE local_playlist_id = :playlistId") suspend fun playlist(playlistId: String): PlaylistEntity?
     @Query("SELECT * FROM playlist WHERE server_profile_id = :profileId AND server_playlist_id = :serverId LIMIT 1") suspend fun playlistByServerId(profileId: String, serverId: String): PlaylistEntity?
     @Query("SELECT * FROM playlist WHERE deleted_at_ms IS NULL ORDER BY updated_at_ms DESC LIMIT :limit") fun activePlaylists(limit: Int): Flow<List<PlaylistEntity>>
@@ -718,6 +870,16 @@ interface QueueDao {
     @Query("SELECT * FROM queue_snapshot WHERE queue_snapshot_id = :snapshotId") suspend fun snapshot(snapshotId: String): QueueSnapshotEntity?
     @Query("SELECT * FROM queue_entry WHERE queue_entry_id = :entryId") suspend fun entry(entryId: String): QueueEntryEntity?
     @Query("SELECT * FROM queue_entry WHERE queue_snapshot_id = :snapshotId ORDER BY position ASC LIMIT :limit") suspend fun entries(snapshotId: String, limit: Int): List<QueueEntryEntity>
+    @Query("""
+        SELECT DISTINCT u.server_recording_id FROM queue_entry e
+        JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+        WHERE e.queue_snapshot_id = :snapshotId AND u.server_profile_id = :profileId
+          AND u.server_recording_id IS NOT NULL
+        ORDER BY u.server_recording_id
+        LIMIT :limit
+    """)
+    suspend fun recordingIds(snapshotId: String, profileId: String, limit: Int): List<String>
+
     @Query("DELETE FROM queue_entry WHERE queue_snapshot_id = :snapshotId") suspend fun deleteEntriesForSnapshot(snapshotId: String): Int
     @Query("UPDATE queue_snapshot SET queue_type = :queueType, source_context_id = :sourceContextId, updated_at_ms = :nowMs WHERE queue_snapshot_id = :snapshotId AND active_slot = 'ACTIVE'")
     suspend fun promoteActiveSnapshot(snapshotId: String, queueType: String, sourceContextId: String?, nowMs: Long): Int
@@ -862,12 +1024,85 @@ interface HistoryDao {
     @Query("SELECT e.listening_event_id AS listeningEventId, e.local_user_track_ref_id AS localUserTrackRefId, u.raw_title AS title, u.raw_artist AS artist, e.started_at_ms AS startedAtMs, e.played_ms AS playedMs, e.track_duration_ms AS trackDurationMs, e.completion_ratio AS completionRatio, e.event_origin AS eventOrigin, e.context AS context, e.excluded_from_taste AS excludedFromTaste FROM listening_event e JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id WHERE e.server_profile_id = :profileId AND (e.started_at_ms < :beforeStartedAtMs OR (e.started_at_ms = :beforeStartedAtMs AND e.listening_event_id < :beforeEventId)) ORDER BY e.started_at_ms DESC, e.listening_event_id DESC LIMIT :limit")
     suspend fun presentationNextPage(profileId: String, beforeStartedAtMs: Long, beforeEventId: String, limit: Int): List<HistoryPresentationRow>
 
+    /** One row per account record, plus device listens that have no account alias yet. */
+    @Query("""
+        WITH history AS (
+            SELECT r.record_id AS listeningEventId,
+                (SELECT u.local_user_track_ref_id
+                 FROM portable_listening_alias a
+                 JOIN listening_event e ON e.listening_event_id = a.event_id AND e.server_profile_id = :profileId
+                 JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+                     AND u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+                 WHERE a.account_id = r.account_id AND a.record_id = r.record_id
+                 ORDER BY a.event_id LIMIT 1) AS localUserTrackRefId,
+                CAST(json_extract(r.document_json, '$.track_key') AS TEXT) AS trackKey,
+                CAST(json_extract(r.document_json, '$.title') AS TEXT) AS title,
+                CAST(json_extract(r.document_json, '$.artist') AS TEXT) AS artist,
+                CAST(json_extract(r.document_json, '$.started_at_ms') AS INTEGER) AS startedAtMs,
+                CAST(json_extract(r.document_json, '$.played_ms') AS INTEGER) AS playedMs,
+                CAST(json_extract(r.document_json, '$.duration_ms') AS INTEGER) AS trackDurationMs,
+                NULL AS completionRatio,
+                CAST(json_extract(r.document_json, '$.excluded_from_taste') AS INTEGER) AS excludedFromTaste
+            FROM portable_account_record r
+            WHERE r.account_id = :accountId AND r.kind = 'LISTENING'
+            UNION ALL
+            SELECT e.listening_event_id, u.local_user_track_ref_id, NULL, u.raw_title, u.raw_artist,
+                e.started_at_ms, e.played_ms, e.track_duration_ms, e.completion_ratio, e.excluded_from_taste
+            FROM listening_event e
+            LEFT JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+                AND u.server_profile_id = e.server_profile_id
+            LEFT JOIN local_mutation_outbox o ON o.local_change_id = e.listening_event_id
+            WHERE e.server_profile_id = :profileId AND NOT EXISTS (
+                SELECT 1 FROM portable_listening_alias a
+                WHERE a.account_id = :accountId
+                  AND a.event_id IN (e.listening_event_id, o.materialized_event_id)
+            )
+        )
+        SELECT * FROM (
+            SELECT * FROM history ORDER BY startedAtMs DESC, listeningEventId DESC LIMIT 100
+        )
+        WHERE :beforeStartedAtMs IS NULL OR startedAtMs < :beforeStartedAtMs
+            OR (startedAtMs = :beforeStartedAtMs AND listeningEventId < :beforeEventId)
+        ORDER BY startedAtMs DESC, listeningEventId DESC
+        LIMIT :limit
+    """)
+    suspend fun accountPresentationPage(
+        accountId: String,
+        profileId: String,
+        beforeStartedAtMs: Long?,
+        beforeEventId: String?,
+        limit: Int,
+    ): List<AccountHistoryPresentationRow>
+
+    @Query("""
+        UPDATE listening_track_totals SET play_session_count=play_session_count-1, listened_ms=listened_ms-:playedMs
+        WHERE server_profile_id='legacy-unscoped' AND local_user_track_ref_id=:track AND server_recording_key=:recording
+          AND play_session_count>0 AND listened_ms>=:playedMs
+    """)
+    suspend fun removeCompactedStandaloneListen(track: String, recording: String, playedMs: Long): Int
+
+    @Query("""
+        DELETE FROM listening_track_totals WHERE server_profile_id='legacy-unscoped' AND local_user_track_ref_id=:track
+          AND server_recording_key=:recording AND play_session_count=0
+    """)
+    suspend fun removeEmptyStandaloneTotals(track: String, recording: String)
+
+    @Query("""
+        INSERT INTO listening_track_totals (server_profile_id, local_user_track_ref_id, server_recording_key,
+            play_session_count, listened_ms, last_started_at_ms)
+        VALUES (:profile, :track, :recording, 1, :playedMs, :startedAtMs)
+        ON CONFLICT(server_profile_id, local_user_track_ref_id, server_recording_key) DO UPDATE SET
+            play_session_count=play_session_count+1, listened_ms=listened_ms+excluded.listened_ms,
+            last_started_at_ms=max(last_started_at_ms, excluded.last_started_at_ms)
+    """)
+    suspend fun addCompactedListen(profile: String, track: String, recording: String, playedMs: Long, startedAtMs: Long)
+
     /** Includes every retained playback outcome, even when its track is removed from the library. */
-    @Query("SELECT COALESCE(SUM(played_ms), 0) FROM listening_event WHERE server_profile_id = :profileId AND started_at_ms <= :throughInclusiveMs AND played_ms > 0")
+    @Query(OWNER_LISTENS + "SELECT COALESCE(SUM(played_ms), 0) FROM owner_listens")
     suspend fun ownerListenedMs(profileId: String, throughInclusiveMs: Long): Long
 
     @Query(
-        """
+        OWNER_LISTENS + """
         SELECT CASE
                    WHEN u.server_recording_id IS NOT NULL THEN 'server:' || u.server_recording_id
                    WHEN e.server_recording_id IS NOT NULL THEN 'server:' || e.server_recording_id
@@ -876,43 +1111,49 @@ interface HistoryDao {
                END AS identity_key,
                MAX(NULLIF(TRIM(u.raw_title), '')) AS title,
                MAX(NULLIF(TRIM(u.raw_artist), '')) AS artist_name,
-               COUNT(*) AS play_session_count,
+               SUM(e.plays) AS play_session_count,
                SUM(e.played_ms) AS listened_ms
-        FROM listening_event e
+        FROM owner_listens e
         JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
                              AND u.server_profile_id = e.server_profile_id
-        WHERE e.server_profile_id = :profileId AND e.started_at_ms <= :throughInclusiveMs AND e.played_ms > 0
         GROUP BY identity_key
-        ORDER BY listened_ms DESC, play_session_count DESC, identity_key ASC
+        ORDER BY play_session_count DESC, listened_ms DESC, identity_key ASC
         LIMIT :limit
         """,
     )
     suspend fun ownerTopTracksSnapshot(profileId: String, throughInclusiveMs: Long, limit: Int): List<OwnerTopTrackProjection>
 
-    @Query(
-        """
-        SELECT TRIM(u.raw_artist) AS artist_name, COUNT(*) AS play_session_count, SUM(e.played_ms) AS listened_ms
-        FROM listening_event e
-        JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
-                             AND u.server_profile_id = e.server_profile_id
-        WHERE e.server_profile_id = :profileId AND e.started_at_ms <= :throughInclusiveMs AND e.played_ms > 0
-          AND NULLIF(TRIM(u.raw_artist), '') IS NOT NULL
-        GROUP BY TRIM(u.raw_artist)
-        ORDER BY listened_ms DESC, play_session_count DESC, artist_name ASC
-        LIMIT :limit
-        """,
-    )
+    @Query(OWNER_TOP_ARTISTS)
     suspend fun ownerTopArtistsSnapshot(profileId: String, throughInclusiveMs: Long, limit: Int): List<OwnerTopArtistProjection>
+
+    @Query(OWNER_TOP_ARTISTS)
+    fun observeOwnerTopArtists(profileId: String, throughInclusiveMs: Long, limit: Int): Flow<List<OwnerTopArtistProjection>>
+
+    @Query("""
+        WITH recent AS (
+            SELECT nullif(trim(u.raw_artist), '') AS artist_name, e.started_at_ms, e.played_ms
+            FROM listening_event e JOIN user_track_ref u ON u.local_user_track_ref_id=e.local_user_track_ref_id
+                AND u.server_profile_id=e.server_profile_id
+            WHERE e.server_profile_id=:profileId AND e.played_ms>0
+                AND e.started_at_ms BETWEEN :previousStart AND :through
+        )
+        SELECT artist_name, count(*) AS play_session_count, sum(played_ms) AS listened_ms,
+            sum(CASE WHEN started_at_ms>=:currentStart THEN played_ms ELSE -played_ms END) AS change_ms
+        FROM recent WHERE artist_name IS NOT NULL AND EXISTS (SELECT 1 FROM recent WHERE started_at_ms<:currentStart)
+        GROUP BY artist_name HAVING count(*)>=3
+    """)
+    fun observeArtistChanges(profileId: String, through: Long, currentStart: Long, previousStart: Long):
+        Flow<List<app.autplay.data.local.PortableTopArtist>>
 
     /** Page by stable track identity, not event count; no archive horizon or top-track cutoff. */
     @Query(
-        """
-        SELECT e.local_user_track_ref_id AS local_track_ref_id, SUM(e.played_ms) AS listened_ms, m.payload_json
-        FROM listening_event e
+        OWNER_LISTENS + """
+        SELECT e.local_user_track_ref_id AS local_track_ref_id, SUM(e.played_ms) AS listened_ms,
+               SUM(e.plays) AS play_session_count, m.payload_json
+        FROM owner_listens e
         JOIN track_metadata_projection m ON m.local_user_track_ref_id = e.local_user_track_ref_id
                                         AND m.server_profile_id = e.server_profile_id
-        WHERE e.server_profile_id = :profileId AND e.started_at_ms <= :throughInclusiveMs AND e.played_ms > 0
-          AND e.local_user_track_ref_id > :afterTrackId
+        WHERE e.local_user_track_ref_id > :afterTrackId
         GROUP BY e.local_user_track_ref_id
         ORDER BY e.local_user_track_ref_id ASC
         LIMIT :limit
@@ -921,6 +1162,48 @@ interface HistoryDao {
     suspend fun ownerGenreSourcesPage(profileId: String, throughInclusiveMs: Long, afterTrackId: String, limit: Int): List<OwnerGenreSourceProjection>
 
 }
+
+private const val OWNER_LISTENS = """
+    WITH owner_listens AS (
+        SELECT server_profile_id, local_user_track_ref_id, server_recording_id, 1 AS plays, played_ms
+        FROM listening_event
+        WHERE server_profile_id = :profileId AND started_at_ms <= :throughInclusiveMs AND played_ms > 0
+        UNION ALL
+        SELECT server_profile_id, local_user_track_ref_id, nullif(server_recording_key, ''), play_session_count, listened_ms
+        FROM listening_track_totals
+        WHERE server_profile_id = :profileId AND last_started_at_ms <= :throughInclusiveMs AND play_session_count > 0
+    )
+"""
+
+private const val OWNER_TOP_ARTISTS = OWNER_LISTENS + """
+    SELECT TRIM(u.raw_artist) AS artist_name, SUM(e.plays) AS play_session_count, SUM(e.played_ms) AS listened_ms,
+           MIN(CASE WHEN u.server_user_track_ref_id IS NOT NULL AND u.deleted_at_ms IS NULL AND json_valid(m.payload_json) THEN
+               CASE WHEN json_type(m.payload_json, '$.catalog_artist_image_v1') = 'object'
+                    THEN e.local_user_track_ref_id END END) AS portrait_track_id,
+           MIN(CASE WHEN u.deleted_at_ms IS NULL THEN e.local_user_track_ref_id END) AS representative_track_id
+    FROM owner_listens e
+    JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+                         AND u.server_profile_id = e.server_profile_id
+    LEFT JOIN track_metadata_projection m ON m.server_profile_id = u.server_profile_id
+                                         AND m.local_user_track_ref_id = u.local_user_track_ref_id
+    WHERE NULLIF(TRIM(u.raw_artist), '') IS NOT NULL
+    GROUP BY TRIM(u.raw_artist)
+    ORDER BY play_session_count DESC, listened_ms DESC, artist_name ASC
+    LIMIT :limit
+"""
+
+data class AccountHistoryPresentationRow(
+    val listeningEventId: String,
+    val localUserTrackRefId: String?,
+    val trackKey: String?,
+    val title: String?,
+    val artist: String?,
+    val startedAtMs: Long,
+    val playedMs: Long,
+    val trackDurationMs: Long?,
+    val completionRatio: Double?,
+    val excludedFromTaste: Boolean,
+)
 
 data class HistoryPresentationRow(
     val listeningEventId: String,
@@ -939,6 +1222,7 @@ data class HistoryPresentationRow(
 data class OwnerGenreSourceProjection(
     @androidx.room3.ColumnInfo(name = "local_track_ref_id") val localTrackRefId: String,
     @androidx.room3.ColumnInfo(name = "listened_ms") val listenedMs: Long,
+    @androidx.room3.ColumnInfo(name = "play_session_count") val playSessionCount: Long,
     @androidx.room3.ColumnInfo(name = "payload_json") val payloadJson: String,
 )
 
@@ -954,7 +1238,11 @@ data class OwnerTopArtistProjection(
     @androidx.room3.ColumnInfo(name = "artist_name") val artistName: String?,
     @androidx.room3.ColumnInfo(name = "play_session_count") val playSessionCount: Long,
     @androidx.room3.ColumnInfo(name = "listened_ms") val listenedMs: Long,
+    @androidx.room3.ColumnInfo(name = "portrait_track_id") val portraitTrackId: String?,
+    @androidx.room3.ColumnInfo(name = "representative_track_id") val representativeTrackId: String?,
 )
+
+data class CollectionWaveCandidate(val trackRefId: String, val localAudio: Boolean)
 
 @Dao
 interface JournalDao {
@@ -1005,7 +1293,18 @@ interface JournalDao {
     @Query("UPDATE local_mutation_outbox SET materialization_state = 'MATERIALIZED', materialized_event_id = :eventId, materialized_at_ms = :materializedAtMs WHERE local_change_id = :localChangeId AND materialization_state = 'UNMATERIALIZED' AND materialized_event_id IS NULL")
     suspend fun linkOutboxMaterialized(localChangeId: String, eventId: String, materializedAtMs: Long): Int
 
-    @Query("SELECT * FROM offline_journal_event WHERE journal_lineage_id = :lineageId AND state = 'PENDING' AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= :nowMs) ORDER BY device_sequence ASC LIMIT :limit")
+    @Query("""
+        WITH first_blocked AS (
+            SELECT min(device_sequence) AS sequence
+            FROM offline_journal_event
+            WHERE journal_lineage_id = :lineageId
+              AND (state = 'SENDING' OR (state = 'PENDING' AND next_attempt_at_ms > :nowMs))
+        )
+        SELECT event.* FROM offline_journal_event AS event CROSS JOIN first_blocked
+        WHERE event.journal_lineage_id = :lineageId AND event.state = 'PENDING'
+          AND (first_blocked.sequence IS NULL OR event.device_sequence < first_blocked.sequence)
+        ORDER BY event.device_sequence ASC LIMIT :limit
+    """)
     suspend fun nextPending(lineageId: String, nowMs: Long, limit: Int): List<OfflineJournalEventEntity>
 
     @Query("UPDATE offline_journal_event SET state = 'PENDING', lease_token = NULL, lease_expires_at_ms = NULL WHERE journal_lineage_id = :lineageId AND state = 'SENDING' AND lease_expires_at_ms <= :nowMs")
@@ -1013,6 +1312,36 @@ interface JournalDao {
 
     @Query("UPDATE offline_journal_event SET state = 'PENDING', attempt_count = 0, next_attempt_at_ms = NULL, last_error_code = NULL, lease_token = NULL, lease_expires_at_ms = NULL WHERE journal_lineage_id = :lineageId AND state = 'DEAD_LETTER' AND last_error_code = 'JOURNAL_RESET_REQUIRED'")
     suspend fun recoverUnboundJournal(lineageId: String): Int
+
+    @Query("""
+        UPDATE offline_journal_event
+        SET state = 'PENDING', attempt_count = 0, next_attempt_at_ms = NULL, last_error_code = NULL,
+            lease_token = NULL, lease_expires_at_ms = NULL
+        WHERE journal_lineage_id = :lineageId AND state IN ('PENDING', 'DEAD_LETTER')
+          AND last_error_code IN ('NETWORK_UNAVAILABLE', 'DEVICE_SEQUENCE_GAP', 'PARTIAL_ACK',
+                                 'ACK_PROTOCOL_INVALID', 'UNKNOWN_ACK_OUTCOME', 'BATCH_SEQUENCE_NOT_ASCENDING')
+    """)
+    suspend fun requeueInterruptedSync(lineageId: String): Int
+
+    @Query("""
+        SELECT * FROM offline_journal_event
+        WHERE journal_lineage_id = :lineageId AND server_profile_id = :profileId
+          AND state = 'DEAD_LETTER' AND last_error_code = 'EVENT_HASH_MISMATCH'
+          AND event_type = 'LISTENING_EVENT_RECORDED' AND schema_version = 1
+          AND aggregate_type = 'LISTENING_EVENT' AND aggregate_local_id = event_id
+    """)
+    suspend fun rejectedListeningEvents(lineageId: String, profileId: String): List<OfflineJournalEventEntity>
+
+    @Query("""
+        UPDATE offline_journal_event
+        SET state = 'ACKED', acked_at_ms = :ackedAtMs, next_attempt_at_ms = NULL, last_error_code = NULL,
+            lease_token = NULL, lease_expires_at_ms = NULL
+        WHERE journal_lineage_id = :lineageId AND server_profile_id = :profileId AND event_id IN (:eventIds)
+          AND state = 'DEAD_LETTER' AND last_error_code = 'EVENT_HASH_MISMATCH'
+          AND event_type = 'LISTENING_EVENT_RECORDED' AND schema_version = 1
+          AND aggregate_type = 'LISTENING_EVENT' AND aggregate_local_id = event_id
+    """)
+    suspend fun acknowledgeSavedListeningEvents(lineageId: String, profileId: String, eventIds: List<String>, ackedAtMs: Long): Int
 
     @Query("UPDATE offline_journal_event SET state = 'SENDING', lease_token = :leaseToken, lease_expires_at_ms = :leaseExpiresAtMs, attempt_count = attempt_count + 1 WHERE journal_lineage_id = :lineageId AND event_id = :eventId AND state = 'PENDING'")
     suspend fun lease(lineageId: String, eventId: String, leaseToken: String, leaseExpiresAtMs: Long): Int
@@ -1051,6 +1380,13 @@ interface JournalDao {
     @Query("SELECT count(*) FROM offline_journal_event WHERE journal_lineage_id = :lineageId AND state = 'DEAD_LETTER'")
     fun observeDeadLetterCount(lineageId: String): Flow<Int>
 
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM offline_journal_event
+        WHERE server_profile_id = :profile AND aggregate_type = 'PLAYLIST_ENTRY'
+            AND aggregate_local_id = :entryId AND state IN ('PENDING', 'SENDING'))
+    """)
+    suspend fun hasPendingPlaylistEntryChange(profile: String, entryId: String): Boolean
+
     @Query("SELECT * FROM offline_journal_event WHERE event_id = :eventId")
     suspend fun event(eventId: String): OfflineJournalEventEntity?
 
@@ -1060,6 +1396,16 @@ interface JournalDao {
     @Query("SELECT count(*) FROM offline_journal_event WHERE journal_lineage_id = :lineageId")
     suspend fun eventCountForLineage(lineageId: String): Int
 }
+
+// Older Android versions recorded moved entries without the remote row version.
+private const val LEGACY_PLAYLIST_ORDER = """
+    server_profile_id = :profile AND aggregate_type = 'PLAYLIST_ENTRY' AND status = 'OPEN'
+    AND reason_code IN ('STALE_VERSION', 'POLICY_REVIEW')
+    AND (server_event_id IS NOT NULL OR local_event_id IN (
+        SELECT event_id FROM offline_journal_event WHERE server_profile_id = :profile
+        AND event_type = 'PLAYLIST_ENTRY_MOVED'
+    ))
+"""
 
 @Dao
 interface SyncDao {
@@ -1075,13 +1421,47 @@ interface SyncDao {
     @Query("UPDATE sync_cursor SET last_acked_device_sequence = :sequence, updated_at_ms = :nowMs WHERE server_profile_id = :profileId AND last_acked_device_sequence < :sequence AND NOT EXISTS (SELECT 1 FROM offline_journal_event WHERE journal_lineage_id = :lineageId AND device_sequence <= :sequence AND state NOT IN ('ACKED', 'DEAD_LETTER', 'CONFLICT'))") suspend fun advanceAck(profileId: String, lineageId: String, sequence: Long, nowMs: Long): Int
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun markApplied(event: AppliedServerEventEntity): Long
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun defer(event: DeferredServerEventEntity): Long
-    @Query("SELECT EXISTS(SELECT 1 FROM applied_server_event WHERE server_profile_id = :profileId AND server_event_id = :eventId) OR EXISTS(SELECT 1 FROM deferred_server_event WHERE server_profile_id = :profileId AND server_event_id = :eventId)") suspend fun isServerEventKnown(profileId: String, eventId: String): Boolean
+    @Query("SELECT EXISTS(SELECT 1 FROM applied_server_event WHERE server_profile_id = :profileId AND server_event_id = :eventId)") suspend fun isServerEventApplied(profileId: String, eventId: String): Boolean
+    @Query("DELETE FROM deferred_server_event WHERE server_profile_id = :profileId AND server_event_id IN (:eventIds)") suspend fun clearDeferred(profileId: String, eventIds: List<String>): Int
     @Upsert suspend fun upsertRedirect(redirect: AggregateRedirectEntity)
     @Query("SELECT * FROM aggregate_redirect WHERE server_profile_id = :profileId AND aggregate_type = :aggregateType AND alias_local_id = :aliasLocalId") suspend fun redirect(profileId: String, aggregateType: String, aliasLocalId: String): AggregateRedirectEntity?
     @Query("SELECT * FROM aggregate_redirect WHERE server_profile_id = :profileId AND aggregate_type = :aggregateType AND alias_server_id = :aliasServerId") suspend fun redirectByServerId(profileId: String, aggregateType: String, aliasServerId: String): AggregateRedirectEntity?
     @Upsert suspend fun upsertTombstone(row: TombstoneEntity)
     @Query("SELECT * FROM tombstone WHERE server_profile_id = :profileId AND aggregate_type = :aggregateType AND aggregate_server_id = :serverId LIMIT 1") suspend fun tombstoneByServerId(profileId: String, aggregateType: String, serverId: String): TombstoneEntity?
     @Upsert suspend fun upsertConflict(row: SyncConflictEntity)
+    @Query("SELECT * FROM sync_conflict WHERE server_profile_id = :profile AND sync_conflict_id = :id")
+    suspend fun conflict(profile: String, id: String): SyncConflictEntity?
+    @Query("""
+        SELECT c.* FROM sync_conflict c
+        JOIN playlist_entry e ON e.local_playlist_entry_id = c.aggregate_local_id AND e.server_profile_id = c.server_profile_id
+        JOIN playlist p ON p.local_playlist_id = e.local_playlist_id AND p.server_profile_id = e.server_profile_id
+        WHERE c.server_profile_id = :profile AND c.status = 'OPEN' AND c.reason_code = 'PLAYLIST_ORDER'
+            AND e.removed_at_ms IS NULL AND e.sync_state = 'DIRTY' AND p.deleted_at_ms IS NULL
+        ORDER BY c.created_at_ms DESC, c.sync_conflict_id LIMIT 40
+    """)
+    fun observePlaylistOrderConflicts(profile: String): Flow<List<SyncConflictEntity>>
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM sync_conflict WHERE server_profile_id = :profile
+        AND aggregate_type = 'PLAYLIST_ENTRY' AND aggregate_local_id = :entryId AND status = 'OPEN'
+        AND reason_code IN ('DELETE_VS_EDIT', 'EDIT_VS_DELETE', 'ID_COLLISION', 'REDIRECT_COLLISION'))
+    """)
+    suspend fun hasBlockingPlaylistConflict(profile: String, entryId: String): Boolean
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM sync_conflict WHERE
+    """ + LEGACY_PLAYLIST_ORDER + """
+        AND (:entryId IS NULL OR aggregate_local_id = :entryId)
+        AND aggregate_local_id IN (
+            SELECT e.local_playlist_entry_id FROM playlist_entry e
+            JOIN playlist p ON p.local_playlist_id = e.local_playlist_id
+            WHERE e.server_profile_id = :profile AND e.removed_at_ms IS NULL AND e.sync_state = 'DIRTY'
+            AND p.server_profile_id = :profile AND p.deleted_at_ms IS NULL
+        ))
+    """)
+    suspend fun hasLegacyPlaylistOrderConflict(profile: String, entryId: String? = null): Boolean
+    @Query("""
+        UPDATE sync_conflict SET status = 'SUPERSEDED', resolved_at_ms = :now WHERE
+    """ + LEGACY_PLAYLIST_ORDER + " AND aggregate_local_id = :entryId")
+    suspend fun supersedeLegacyPlaylistOrderConflicts(profile: String, entryId: String, now: Long): Int
     @Query("SELECT count(*) FROM sync_conflict WHERE server_profile_id = :profileId AND status = 'OPEN'") fun observeOpenConflictCount(profileId: String): Flow<Int>
     @Query("DELETE FROM tombstone WHERE server_profile_id = :profileId AND server_acked = 1 AND retain_until_ms <= :nowMs") suspend fun compactTombstones(profileId: String, nowMs: Long): Int
 }
@@ -1190,12 +1570,9 @@ interface RecommendationPackDao {
          AND preference_track.local_user_track_ref_id = e.aggregate_local_id
          AND preference_track.server_profile_id = e.server_profile_id
          AND preference_track.deleted_at_ms IS NULL
-        LEFT JOIN listening_event listening
-          ON e.event_type = 'LISTENING_EVENT_RECORDED'
-         AND listening.listening_event_id = e.aggregate_local_id
-         AND listening.server_profile_id = e.server_profile_id
         LEFT JOIN user_track_ref listening_track
-          ON listening_track.local_user_track_ref_id = listening.local_user_track_ref_id
+          ON e.event_type = 'LISTENING_EVENT_RECORDED'
+         AND listening_track.local_user_track_ref_id = json_extract(e.payload_json, '$.local_user_track_ref_id')
          AND listening_track.server_profile_id = e.server_profile_id
          AND listening_track.deleted_at_ms IS NULL
         WHERE e.server_profile_id = :profileId
@@ -1414,12 +1791,12 @@ interface SearchDao {
         CASE WHEN json_type(m.payload_json,'$.fields.artist') IS NULL THEN coalesce(u.raw_artist, r.display_artist)
             ELSE json_extract(m.payload_json,'$.fields.artist') END AS artist,
         max(e.started_at_ms) AS lastPlayedMs
-        FROM listening_event e JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
+        FROM """ + TRACK_LISTENS + """ e JOIN user_track_ref u ON u.local_user_track_ref_id = e.local_user_track_ref_id
             AND u.server_profile_id = e.server_profile_id AND u.deleted_at_ms IS NULL
         LEFT JOIN recording_projection r ON r.local_recording_id = u.local_recording_id AND r.is_deleted = 0
         LEFT JOIN track_metadata_projection m ON m.server_profile_id = u.server_profile_id
             AND m.local_user_track_ref_id = u.local_user_track_ref_id
-        WHERE e.server_profile_id = :profile AND e.played_ms > 0
+        WHERE e.server_profile_id = :profile
             AND (json_extract(m.payload_json, '$.fields.mb_recording_id') IN (:mbids)
                 OR (:artistId IS NOT NULL AND EXISTS (
                     SELECT 1 FROM catalog_artist_credit_link l

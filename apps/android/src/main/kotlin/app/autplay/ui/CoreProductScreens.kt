@@ -59,10 +59,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import app.autplay.R
 import app.autplay.application.artist.TrackTitleQuery
 import app.autplay.application.search.LibrarySearchKind
@@ -113,7 +115,7 @@ public data class CoreArtistUiItem(
 private fun ArtistCard(artist: CoreArtistUiItem, onClick: () -> Unit) {
     AutPlayCard(onClick = onClick) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val image = rememberLibraryPortrait(artist.name, artist.portraitTrackIds, artist.portraitArtistIds)
+            val image = rememberArtistPortrait(artist.name, artist.portraitTrackIds, artist.portraitArtistIds)
             ArtistAvatar(artist.name, image)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(artist.name, style = MaterialTheme.typography.titleMedium)
@@ -241,6 +243,7 @@ public data class LibraryScreenUiState(
     public val importingLocalTrack: Boolean = false,
     public val lastImportedTitle: String? = null,
     public val error: Boolean = false,
+    public val overview: LibraryOverviewUiState = LibraryOverviewUiState(),
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -287,7 +290,7 @@ public fun HomeProductScreen(
         currentTrackRefId = currentTrackRefId,
         currentTrackLiked = currentTrackLiked,
     )
-    val showArtwork = heroState.hasActivePlayback && heroState.isPlaying
+    val showArtwork = heroState.hasActivePlayback && (heroState.isPlaying || heroState.playPauseEnabled)
     val myWaveTitle = stringResource(R.string.home_my_wave)
     val namedWaveTitle = heroState.waveGenre?.let(::homeWaveGenreLabel)?.let { stringResource(it) }
         ?: heroState.queueArtist?.let { stringResource(R.string.artist_popular_playing, it) }
@@ -295,6 +298,14 @@ public fun HomeProductScreen(
     val resumeActiveTrack = heroState.hasActivePlayback && heroState.playPauseEnabled
     val resumeSavedTrack = !heroState.hasActivePlayback && heroState.trackId != null
     val listState = rememberLazyListState()
+    val appContext = LocalContext.current.applicationContext
+    val recommendationHintPrefs = remember(appContext) {
+        appContext.getSharedPreferences("home-education", android.content.Context.MODE_PRIVATE)
+    }
+    val recommendationHintKey = "recommendation-feedback-seen"
+    var showRecommendationHint by remember(recommendationHintPrefs) {
+        mutableStateOf(!recommendationHintPrefs.getBoolean(recommendationHintKey, false))
+    }
     val showFirstTrack = state.localMode && state.localLibraryEmpty && heroState.trackId == null && !heroState.hasActivePlayback
     Box(Modifier.fillMaxWidth().padding(contentPadding)) {
         LazyColumn(
@@ -334,7 +345,7 @@ public fun HomeProductScreen(
                         onPrevious = onPreviousTrack,
                         onNext = onNextTrack,
                         artists = heroArtists,
-                        waveTitle = namedWaveTitle ?: myWaveTitle.takeIf { heroState.isPersonalWave },
+                        waveTitle = namedWaveTitle ?: myWaveTitle,
                         onReturnToMyWave = returnToMyWave,
                         returnToMyWaveEnabled = myWaveAllowed,
                     )
@@ -354,6 +365,7 @@ public fun HomeProductScreen(
                         onLike = onLikeHeroTrack,
                         modifier = heroModifier,
                         onReturnToMyWave = returnToMyWave,
+                        onOpenArtist = onOpenHeroArtist,
                     )
                 }
             }
@@ -389,20 +401,6 @@ public fun HomeProductScreen(
             HomeReleaseSection(releases = state.releases, onOpenRelease = onOpenRelease)
         }
         val recentItems = state.recentlyPlayed.ifEmpty { state.recentlyAdded }.distinctBy { it.id }.take(3)
-        if (recentItems.isNotEmpty()) {
-            item("home:recent-heading") {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(stringResource(if (state.recentlyPlayed.isEmpty()) R.string.home_recent_additions else R.string.home_recent_tracks),
-                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    if (state.recentlyPlayed.isNotEmpty() && onOpenHistory != null)
-                        androidx.compose.material3.TextButton(onClick = onOpenHistory) { Text(stringResource(R.string.home_full_history)) }
-                }
-            }
-            items(recentItems, key = { "home-recent:${it.id}" }) { track ->
-                AutPlayTrackRow(track.title, track.artist, track.id, { onPlayTrack(track.id) }, Modifier.testTag("home-recent"))
-            }
-        }
         if (state.recommendationError) {
             item {
                 AutPlayStateSurface(
@@ -419,6 +417,23 @@ public fun HomeProductScreen(
         }
         if (state.recommendations.isNotEmpty()) {
             item("home:recommendations-heading") { Text(stringResource(R.string.home_recommendations), style = MaterialTheme.typography.titleMedium) }
+            if (showRecommendationHint && state.recommendations.any { it.feedbackEnabled }) {
+                item("home:recommendations-hint") {
+                    AutPlayCard(modifier = Modifier.onVisibilityChanged(minFractionVisible = 0.5f) { visible ->
+                        if (visible && !recommendationHintPrefs.getBoolean(recommendationHintKey, false)) {
+                            recommendationHintPrefs.edit { putBoolean(recommendationHintKey, true) }
+                        }
+                    }) {
+                        Column {
+                            Text(stringResource(R.string.home_recommendation_hint), style = MaterialTheme.typography.bodyMedium)
+                            androidx.compose.material3.TextButton(onClick = {
+                                recommendationHintPrefs.edit { putBoolean(recommendationHintKey, true) }
+                                showRecommendationHint = false
+                            }) { Text(stringResource(R.string.home_recommendation_hint_dismiss)) }
+                        }
+                    }
+                }
+            }
         }
         items(state.recommendations, key = HomeRecommendationUiItem::id) { item ->
             AutPlayTrackRow(
@@ -430,8 +445,29 @@ public fun HomeProductScreen(
                 modifier = Modifier.testTag("home-recommendation")
                     .onVisibilityChanged(minFractionVisible = 0.01f) { onRecommendationVisible(item.id) },
             ) {
-                AutPlayIconButton(AutPlayIcon.ThumbDown, R.string.action_dislike, { onDislike(item.id) }, enabled = item.feedbackEnabled)
-                AutPlayIconButton(AutPlayIcon.ThumbUp, R.string.action_like, { onLike(item.id) }, enabled = item.feedbackEnabled)
+                val feedbackTint = AutPlayTokens.colors.mutedText
+                AutPlayIconButton(AutPlayIcon.ThumbDown, R.string.home_recommendation_less, { onDislike(item.id) },
+                    enabled = item.feedbackEnabled, tint = feedbackTint)
+                AutPlayIconButton(AutPlayIcon.ThumbUp, R.string.home_recommendation_more, { onLike(item.id) },
+                    enabled = item.feedbackEnabled, tint = feedbackTint)
+            }
+        }
+        val openHistory = onOpenHistory?.takeIf { !state.localMode || state.recentlyPlayed.isNotEmpty() }
+        if (recentItems.isNotEmpty() || openHistory != null) {
+            item("home:recent-heading") {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    if (recentItems.isNotEmpty()) {
+                        Text(stringResource(if (state.recentlyPlayed.isEmpty()) R.string.home_recent_additions else R.string.home_recent_tracks),
+                            modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    }
+                    if (openHistory != null) {
+                        androidx.compose.material3.TextButton(onClick = openHistory) { Text(stringResource(R.string.home_full_history)) }
+                    }
+                }
+            }
+            items(recentItems, key = { "home-recent:${it.id}" }) { track ->
+                AutPlayTrackRow(track.title, track.artist, track.id, { onPlayTrack(track.id) }, Modifier.testTag("home-recent"))
             }
         }
         if (state.offlineReady.isNotEmpty()) {
@@ -539,18 +575,25 @@ public fun SearchProductScreen(
         item(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
         if (state.kind == LibrarySearchKind.Artist) {
             if (state.query.isNotBlank() && (state.searched || state.vaultSearched)) {
+                val internetActive = internetRequest > 0 && internetQuery == state.query
+                if (internetActive) item(key = "search:artist-catalogue") {
+                    InternetMusicSearchSection(internetQuery, internetRequest, state.kind,
+                        onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog)
+                }
                 items(state.artistMatches, key = { "artist:${it.id}" }) { artist ->
                     ArtistCard(artist) { onOpenArtist(artist.id) }
                 }
-                if (state.artistMatches.isEmpty()) item { Text(stringResource(R.string.search_empty)) }
-                if (state.vaultAvailable) item {
-                    OutlinedButton(onClick = { internetQuery = state.query; internetRequest++ }) {
+                if (state.artistMatches.isEmpty() && !internetActive) item {
+                    Text(stringResource(R.string.search_empty))
+                }
+                if (state.vaultAvailable && !internetActive) item {
+                    OutlinedButton(onClick = {
+                        internetQuery = state.query
+                        internetRequest++
+                        listState.requestScrollToItem(0)
+                    }) {
                         Text(stringResource(R.string.music_search_internet))
                     }
-                }
-                if (internetRequest > 0 && internetQuery == state.query) item {
-                    InternetMusicSearchSection(internetQuery, internetRequest, state.kind,
-                        onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog)
                 }
             }
             return@LazyColumn
@@ -682,8 +725,15 @@ public fun LibraryProductScreen(
     manualPlaylists: List<ManualPlaylistUi> = emptyList(),
     manualPlaylistActions: ManualPlaylistActions = ManualPlaylistActions(),
     searchPersonal: ((LibrarySection, LibraryFilter, String) -> kotlinx.coroutines.flow.Flow<LibraryScreenUiState>)? = null,
+    onStartLibraryWave: () -> Unit = {},
+    libraryWaveStarting: Boolean = false,
+    libraryWaveAllowed: Boolean = true,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
+    val overview = state.section == LibrarySection.Overview
+    LaunchedEffect(overview) {
+        if (overview) query = ""
+    }
     val search = query.trim()
     var likedArtistsOnly by rememberSaveable { mutableStateOf(false) }
     fun visibleArtists(source: LibraryScreenUiState): LibraryScreenUiState =
@@ -694,26 +744,70 @@ public fun LibraryProductScreen(
     var addTrackToPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
     val listContextKey = "library:${displayState.section}:${displayState.sort}:${displayState.filter}"
     val activeListContext = if (displayState.section == LibrarySection.Artists && likedArtistsOnly) "$listContextKey:liked" else listContextKey
-    val listKeys = libraryListKeys(displayState)
-    val gridState = remember(activeListContext) { LazyGridState() }
-    RestoreContentAnchor(activeListContext, listAnchor, listKeys, onListAnchorChange, gridState::scrollToItem) {
-        val first = gridState.firstVisibleItemIndex
-        gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
-            item.index >= first && LIBRARY_CONTENT_PREFIXES.any { (item.key as? String)?.startsWith(it) == true }
-        }?.let { item ->
-            ListAnchor(activeListContext, item.key as String, if (item.index == first) gridState.firstVisibleItemScrollOffset else 0)
-        }
-    }
     Column(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding() + 4.dp)) {
-        androidx.compose.material3.OutlinedTextField(
-            value = query, onValueChange = { query = it.take(200) }, singleLine = true,
-            label = { Text(stringResource(R.string.personal_library_search)) },
-            modifier = Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding)
-                .testTag("personal-library-search"),
-            trailingIcon = if (query.isEmpty()) null else { {
-                androidx.compose.material3.TextButton(onClick = { query = "" }) { Text(stringResource(R.string.personal_search_clear)) }
-            } },
-        )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LibraryImportAction(state.importingLocalTrack, onAddLocal, onRepairAccess, onOpenReview)
+            AutPlayIconButton(AutPlayIcon.Download, R.string.nav_downloads, onOpenDownloads,
+                modifier = Modifier.testTag("library-top-downloads"))
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = if (overview) "" else query,
+                onValueChange = {
+                    if (overview && it.isNotBlank()) {
+                        onSectionChange(LibrarySection.Tracks)
+                        onFilterChange(LibraryFilter.All)
+                    }
+                    query = it.take(200)
+                },
+                singleLine = true,
+                placeholder = { Text(stringResource(R.string.personal_library_search)) },
+                leadingIcon = { AutPlayPlatformIcon(AutPlayIcon.Search, null) },
+                modifier = Modifier.weight(1f).testTag("personal-library-search"),
+                trailingIcon = if (query.isEmpty()) null else { {
+                    androidx.compose.material3.TextButton(onClick = { query = "" }) {
+                        Text(stringResource(R.string.personal_search_clear))
+                    }
+                } },
+            )
+        }
+        if (overview) {
+            LibraryOverview(
+                state = state.overview,
+                contentPadding = contentPadding,
+                waveAllowed = libraryWaveAllowed,
+                waveStarting = libraryWaveStarting,
+                onStartWave = onStartLibraryWave,
+                onOpenFavorites = {
+                    onSectionChange(LibrarySection.Tracks)
+                    onFilterChange(LibraryFilter.Loved)
+                },
+                onOpenArtist = { onOpenCollection(LibrarySection.Artists, it) },
+                onOpenArtists = { onSectionChange(LibrarySection.Artists) },
+                onSectionChange = onSectionChange,
+                onOpenDownloads = onOpenDownloads,
+                error = state.error,
+            )
+            return@Column
+        }
+        val listKeys = libraryListKeys(displayState)
+        val gridState = remember(activeListContext) { LazyGridState() }
+        RestoreContentAnchor(activeListContext, listAnchor, listKeys, onListAnchorChange, gridState::scrollToItem) {
+            val first = gridState.firstVisibleItemIndex
+            gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                item.index >= first && LIBRARY_CONTENT_PREFIXES.any { (item.key as? String)?.startsWith(it) == true }
+            }?.let { item ->
+                ListAnchor(activeListContext, item.key as String, if (item.index == first) gridState.firstVisibleItemScrollOffset else 0)
+            }
+        }
         LibraryBrowseControls(displayState, onSectionChange, onFilterChange, onSortChange, onOpenDownloads, onAddLocal,
             likedArtistsOnly, onArtistFilterChange = { likedArtistsOnly = it })
         if (displayState.section == LibrarySection.Tracks && displayState.filter == LibraryFilter.Removed) {
@@ -728,10 +822,9 @@ public fun LibraryProductScreen(
                 }
             }
             PersonalLibraryMatches(search, matches?.let(::visibleArtists) ?: displayState, contentPadding,
-                onSelect, onOpenCollection, onRemoveOrRestore)
+                onSelect, onOpenCollection, onRemoveOrRestore, onLike)
             return@Column
         }
-        if (displayState.section == LibrarySection.Playlists) ImportPlaylistAction()
         val collections = displayState.section == LibrarySection.Albums || displayState.section == LibrarySection.Playlists
         LazyVerticalGrid(
             columns = if (collections) GridCells.Adaptive(132.dp) else GridCells.Fixed(1),
@@ -768,6 +861,7 @@ public fun LibraryProductScreen(
                 }
             }
             when (displayState.section) {
+                LibrarySection.Overview -> Unit
                 LibrarySection.Tracks, LibrarySection.Offline, LibrarySection.Unavailable -> {
                     if (state.tracks.isEmpty()) {
                         fullWidthItem(key = "library:tracks-empty") {
@@ -856,7 +950,7 @@ public fun LibraryProductScreen(
 
 @Composable
 private fun PersonalLibraryMatches(query: String, state: LibraryScreenUiState, padding: PaddingValues,
-    play: (String) -> Unit, open: (LibrarySection, String) -> Unit, restore: (String) -> Unit) {
+    play: (String) -> Unit, open: (LibrarySection, String) -> Unit, restore: (String) -> Unit, onLike: (String) -> Unit) {
     fun matches(value: String?) = value?.contains(query, ignoreCase = true) == true
     val trackQuery = remember(query) { TrackTitleQuery(query) }
     val tracks = state.tracks.filter { state.section == LibrarySection.Tracks && (trackQuery.matches(it.title) || matches(it.artist)) }
@@ -867,7 +961,9 @@ private fun PersonalLibraryMatches(query: String, state: LibraryScreenUiState, p
         if (tracks.isNotEmpty()) {
             items(tracks, key = { "track:${it.id}" }) { track ->
                 if (state.filter == LibraryFilter.Removed) RemovedLibraryTrack(track, restore)
-                else AutPlayTrackRow(track.title, track.artist, track.id, { play(track.id) })
+                else AutPlayTrackRow(track.title, track.artist, track.id, { play(track.id) }) {
+                    LibraryTrackLike(track, onLike)
+                }
             }
         }
         if (artists.isNotEmpty()) {
@@ -957,6 +1053,7 @@ private fun libraryListKeys(state: LibraryScreenUiState): List<String> = buildLi
     if (state.tracks.isEmpty() && state.section == LibrarySection.Tracks && state.filter == LibraryFilter.All) add("library:picker-help")
     if (state.error) add("library:error")
     when (state.section) {
+        LibrarySection.Overview -> Unit
         LibrarySection.Tracks, LibrarySection.Offline, LibrarySection.Unavailable -> {
             if (state.tracks.isEmpty()) add("library:tracks-empty")
             state.tracks.forEach { add("$LIBRARY_TRACK_PREFIX${it.id}") }
@@ -1065,13 +1162,7 @@ private fun LibraryTrackCard(
         modifier = Modifier.testTag("library-track-${track.id}"),
     ) {
         if (downloadsAvailable) app.autplay.ui.downloads.InlineTrackDownload(track.id, track.downloaded) { onDownload(track.id) }
-        AutPlayIconButton(
-            icon = if (track.loved) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
-            labelRes = if (track.loved) R.string.action_liked else R.string.action_like,
-            onClick = { onLike(track.id) },
-            modifier = Modifier.testTag("library-like-${track.id}").semantics { selected = track.loved },
-            tint = if (track.loved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-        )
+        LibraryTrackLike(track, onLike)
         TrackActionsMenu(Modifier.testTag("library-actions-${track.id}")) { dismiss ->
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.queue_play_next)) },
@@ -1102,8 +1193,20 @@ private fun LibraryTrackCard(
 }
 
 @Composable
+private fun LibraryTrackLike(track: CoreTrackUiItem, onLike: (String) -> Unit) {
+    AutPlayIconButton(
+        icon = if (track.loved) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
+        labelRes = if (track.loved) R.string.action_liked else R.string.action_like,
+        onClick = { onLike(track.id) },
+        modifier = Modifier.testTag("library-like-${track.id}").semantics { selected = track.loved },
+        tint = if (track.loved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+    )
+}
+
+@Composable
 internal fun librarySectionLabel(section: LibrarySection): String = stringResource(
     when (section) {
+        LibrarySection.Overview -> R.string.library_title
         LibrarySection.Tracks -> R.string.library_section_tracks
         LibrarySection.Artists -> R.string.library_section_artists
         LibrarySection.Albums -> R.string.library_section_albums

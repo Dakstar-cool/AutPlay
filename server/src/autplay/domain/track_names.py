@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from autplay.domain.artist_credits import (
@@ -23,6 +24,52 @@ _TYPOGRAPHY = str.maketrans("\u2019\u2018\u2010\u2011\u2013—", "''----")
 
 _SEPARATOR = re.compile(r"\s+[-\u2013—]\s+|_[-\u2013—]_")
 _SNAKE_WORD = re.compile(r"[^\W_]+(?:[-\u2019'][^\W_]+)*")
+_PREMIERE_LABEL = (
+    r"(?:(?:официальная )?премьера (?:трека|песни|сингла|клипа)|"
+    r"официальная премьера|official track premiere)"
+)
+_VIDEO_LABEL = (
+    r"(?:официальное аудио|официальный видеоклип|лирик[-\u2013—]видео"
+    r"|текст песни|видео \u0441 текстом)"
+)
+_PROMO_LABEL = r"(?:новый трек|новая песня|новинка (?:19|20)[0-9]{2}|new song)"
+_TITLE_NOTICE_SEPARATOR = r"(?:\s*[\u2013—|]\s*|\s+(?:-|//)\s+)"
+
+
+def _notice_rules() -> dict[str, list[str]]:
+    rules: dict[str, list[str]] = {"source": [], "display": []}
+    file = Path(__file__).with_name("labels") / "autplay-title-notices.tsv"
+    for line in file.read_text(encoding="utf-8").splitlines():
+        kind, pattern = line.split("\t", 1)
+        rules[kind].append(pattern)
+    return rules
+
+
+def _title_notice_pattern(rules: list[str], *, allow_mixed_groups: bool) -> re.Pattern[str]:
+    label = "(?:" + "|".join(rules) + ")"
+    group_separator = rf"(?:\s*[/|,]\s*|{_TITLE_NOTICE_SEPARATOR})"
+    group = rf"{label}(?:{group_separator}{label})*" if allow_mixed_groups else label
+    return re.compile(
+        rf"(?:{_TITLE_NOTICE_SEPARATOR})?(?:\(\s*{group}\s*[!.]*\s*\)|\[\s*{group}\s*[!.]*\s*\])"
+        rf"|(?:{_TITLE_NOTICE_SEPARATOR}{label}|(?:\s*-\s*|\s+){_PREMIERE_LABEL}"
+        rf"|(?P<leading_premiere>^{_PREMIERE_LABEL}))"
+        rf"\s*[!.]*(?:\s*\|(?=\s*$))?(?=\s*(?:$|[\[(]|{_TITLE_NOTICE_SEPARATOR}))",
+        re.I,
+    )
+
+
+_AUDITED_TITLE_NOTICES = _notice_rules()
+_SOURCE_TITLE_NOTICES = [
+    _PREMIERE_LABEL,
+    _VIDEO_LABEL,
+    _PROMO_LABEL,
+    *_AUDITED_TITLE_NOTICES["source"],
+]
+_TITLE_NOTICE = _title_notice_pattern(_SOURCE_TITLE_NOTICES, allow_mixed_groups=False)
+_DISPLAY_TITLE_NOTICE = _title_notice_pattern(
+    _SOURCE_TITLE_NOTICES + _AUDITED_TITLE_NOTICES["display"], allow_mixed_groups=True
+)
+_CAPTIONED_LYRICS = re.compile(r"(\(\s*lyrics?\s*\)|\[\s*lyrics?\s*])\s*\[\s*cc\s*]", re.I)
 _NOTICE = (
     r"(?:official (?:music video|audio|video|lyrics? video|visualizer)"
     r"|mood video|официальный клип|официальное видео)"
@@ -95,6 +142,25 @@ def strip_video_credit(title: str) -> str:
 
 def display(value: str) -> str:
     return " ".join(unicodedata.normalize("NFC", value).split())
+
+
+def strip_title_notices(title: str, *, display_only: bool = False) -> str:
+    """Use the wider display rules only after recording lookup and metadata projection."""
+    normalized = display(title)
+    pattern = _DISPLAY_TITLE_NOTICE if display_only else _TITLE_NOTICE
+    current = normalized
+    while True:
+        without_caption_tag = _CAPTIONED_LYRICS.sub(r"\1", current)
+        stripped = display(
+            pattern.sub(
+                lambda match: match[0] if match["leading_premiere"] else " ", without_caption_tag
+            )
+        )
+        if not stripped:
+            return title
+        if stripped == current:
+            return title if current == normalized else current
+        current = stripped
 
 
 def search_label(value: str) -> str:
@@ -174,8 +240,6 @@ def _source_names(
         if linked
         else single_stage_credit(credit) or (declared_credit(label) if label else None)
     )
-    if not stage and not is_file and not _POSSIBLE_DECORATION.search(name):
-        return edit_title(name), credit
     stem = _AUDIO.sub("", name) if is_file else name
     if (
         source_id
@@ -190,6 +254,17 @@ def _source_names(
             return None, credit
     elif re.search(r"_[-\u2013—]_", stem):
         stem = " - ".join(_unpack_words(part) for part in re.split(r"_[-\u2013—]_", stem))
+    without_labels = strip_title_notices(stem)
+    if without_labels != stem and (
+        not credit
+        or (
+            not (stage and stage.key.fullmatch(without_labels))
+            and search_label(without_labels) != search_label(credit)
+        )
+    ):
+        stem = without_labels
+    if not stage and not is_file and not _POSSIBLE_DECORATION.search(name):
+        return edit_title(stem), credit
     # First remove wrappers so 'Artist - Title - Official Video' retains the recording title.
     groups = _GROUP_NOTICE_AFTER_DETAIL.sub(
         _remove_notice, _GROUP_NOTICE.sub(_remove_notice, strip_video_credit(stem))

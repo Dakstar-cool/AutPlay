@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -69,6 +70,26 @@ def test_jamendo_provider_uses_only_exact_identity(
         _provider().acquire(PlaylistItem(1, "Artist", "Title"), tmp_path)
 
 
+def test_catalogue_recording_selects_the_matching_duration_before_download(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    candidate = _candidate("Artist", "Title")
+    other_version = replace(candidate, duration_seconds=200)
+    audio_path = tmp_path / "song.mp3"
+    audio_path.write_bytes(b"ID3-fixture")
+    monkeypatch.setattr(
+        jamendo, "search_tracks", lambda *_args, **_kwargs: (other_version, candidate)
+    )
+
+    def download(ranked, *_args, **_kwargs):
+        assert ranked.candidate == candidate
+        return SimpleNamespace(audio_path=audio_path, track=candidate)
+
+    monkeypatch.setattr(jamendo, "download_track", download)
+    item = PlaylistItem(1, "Artist", "Title", expected_duration_seconds=180)
+    assert _provider().acquire(item, tmp_path).expected_duration_seconds == 180
+
+
 def test_search_skips_malformed_candidate_without_losing_valid_result() -> None:
     valid = {
         "id": "1",
@@ -102,8 +123,6 @@ def test_permission_refresh_keeps_strict_candidate_validation() -> None:
 
 
 def test_native_metadata_comes_from_refreshed_download_not_playlist(monkeypatch, tmp_path):
-    from dataclasses import replace
-
     from local_music_acquisition.source_metadata import native_metadata
 
     candidate = _candidate("Artist", "Title")

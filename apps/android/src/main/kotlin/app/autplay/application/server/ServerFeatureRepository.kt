@@ -19,6 +19,7 @@ import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.network.readCancellable
 import app.autplay.domain.ServerProfileId
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Duration
@@ -81,7 +82,10 @@ data class RemoteHistoryEntry(
     val recordingId: String?,
     val playedMs: Long,
     val eventOrigin: String,
+    val startedAt: Instant,
 )
+
+data class RemoteHistoryPage(val items: List<RemoteHistoryEntry>, val nextCursor: String?)
 
 data class RemoteLibrarySnapshot(
     val entries: List<RemoteLibraryEntry>,
@@ -202,6 +206,9 @@ class ServerFeatureRepository(
     private val beforeRequest: suspend () -> Unit = {},
 ) : InternetMetadataDiscoveryPort {
     private val client = client.withAutPlayRedirectPolicy()
+    private val collectionSaveClient by lazy {
+        this.client.newBuilder().readTimeout(Duration.ofMinutes(2)).callTimeout(Duration.ofMinutes(2)).build()
+    }
     private val serverRoot = serverBaseUrl.trimEnd('/')
     private val streamRoot = streamBaseUrl.trimEnd('/')
     private val apiBaseUrl = "$serverRoot/api/v1"
@@ -237,20 +244,22 @@ class ServerFeatureRepository(
 
     suspend fun catalogCover(id: String): ByteArray {
         catalogueUuid(id)
-        return catalogueArtwork("releases/$id/cover")
+        return checkNotNull(catalogueArtwork("releases/$id/cover").bytes)
     }
 
     suspend fun discogsCover(id: String): ByteArray {
         require(id.matches(Regex("[1-9][0-9]{0,15}")))
-        return catalogueArtwork("discogs/releases/$id/cover")
+        return checkNotNull(catalogueArtwork("discogs/releases/$id/cover").bytes)
     }
 
-    suspend fun catalogArtistPortrait(id: String): ByteArray {
+    internal suspend fun catalogArtistPortrait(id: String): Pair<ByteArray, String?> {
         catalogueUuid(id)
-        return catalogueArtwork("artists/$id/portrait")
+        val result = catalogueArtwork("artists/$id/portrait")
+        val credit = result.headers.entries.firstOrNull { it.key.equals("X-AutPlay-Image-Credit", ignoreCase = true) }?.value
+        return checkNotNull(result.bytes) to credit
     }
 
-    private suspend fun catalogueArtwork(path: String): ByteArray {
+    private suspend fun catalogueArtwork(path: String): HttpResult {
         val request = Request.Builder().url("$apiBaseUrl/music/discovery/$path?deferred=true").get().build()
         val result = authorizedRaw(request, expectBody = true, binary = true)
         if (result.status == 202) {
@@ -258,7 +267,7 @@ class ServerFeatureRepository(
                 ?.value?.toLongOrNull()?.coerceIn(1, 6) ?: 2
             throw CatalogArtworkPending(seconds * 1_000L)
         }
-        return checkNotNull(result.bytes)
+        return result
     }
 
     suspend fun metadataArtwork(refId: String, sha: String): ByteArray {
@@ -322,9 +331,29 @@ class ServerFeatureRepository(
         return ExternalCollection.decode(musicPost("/collection-imports/$operation/resume", JsonObject(emptyMap())))
     }
 
-    suspend fun confirmCollection(preview: ExternalCollection): ExternalCollection =
-        ExternalCollection.decode(musicPost("/collection-imports/${preview.operation}/confirm",
-            buildJsonObject { put("revision", preview.revision); preview.selectionKey?.let { put("selection_key", it) } }))
+    suspend fun confirmCollection(preview: ExternalCollection): ExternalCollection {
+        val request = Request.Builder().url("$apiBaseUrl/collection-imports/${preview.operation}/confirm")
+            .post(buildJsonObject {
+                put("revision", preview.revision)
+                preview.selectionKey?.let { put("selection_key", it) }
+            }.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
+        return try {
+            ExternalCollection.decode(authorized(request, requestClient = collectionSaveClient).jsonObject)
+        } catch (error: Exception) {
+            val ambiguous = error is IOException ||
+                (error is ServerFeatureHttpException && (error.status == 408 || error.status >= 500))
+            if (!ambiguous) throw error
+            // The server can commit a save before the client receives its response.
+            val current = try {
+                collectionPage(preview.operation, 0)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                throw error
+            }
+            if (current.state == "SAVED") current else throw error
+        }
+    }
 
     suspend fun collectionPage(operation: String, offset: Int): ExternalCollection {
         requireUuidLike(operation)
@@ -499,7 +528,7 @@ class ServerFeatureRepository(
         val path = "/music/discovery/downloads/$operation"
         return when (action) {
             "status" -> authorized(Request.Builder().url(apiBaseUrl + path).get().build()).jsonObject
-            "start", "advance" -> musicPost("$path/$action", buildJsonObject {})
+            "start", "advance", "pause", "resume", "cancel" -> musicPost("$path/$action", buildJsonObject {})
             else -> error("Unknown catalogue operation")
         }
     }
@@ -574,16 +603,27 @@ class ServerFeatureRepository(
                 rowVersion = value.requiredLong("row_version"),
             )
         }
-        val history = page("/library/history", limit).map { value ->
+        return RemoteLibrarySnapshot(entries, playlists, historyPage(limit).items)
+    }
+
+    suspend fun historyPage(limit: Int, cursor: String? = null): RemoteHistoryPage {
+        require(limit in 1..100)
+        val url = "$apiBaseUrl/library/history".toHttpUrl().newBuilder()
+            .addQueryParameter("limit", limit.toString())
+            .apply { if (cursor != null) addQueryParameter("cursor", cursor) }
+            .build()
+        val response = authorized(Request.Builder().url(url).get().build()).jsonObject
+        val history = response.requiredArray("items", limit).map { value ->
             RemoteHistoryEntry(
                 listeningEventId = value.requiredString("listening_event_id", UUID_TEXT_LENGTH),
                 userTrackRefId = value.requiredString("user_track_ref_id", UUID_TEXT_LENGTH),
                 recordingId = value.optionalString("recording_id", UUID_TEXT_LENGTH),
                 playedMs = value.requiredLong("played_ms"),
                 eventOrigin = value.requiredString("event_origin", MAX_SHORT_TEXT),
+                startedAt = Instant.parse(value.requiredString("started_at", MAX_TIMESTAMP_TEXT)),
             )
         }
-        return RemoteLibrarySnapshot(entries, playlists, history)
+        return RemoteHistoryPage(history, response.optionalString("next_cursor", 200))
     }
 
     suspend fun searchLibrary(query: String, limit: Int = 50, kind: LibrarySearchKind = LibrarySearchKind.All, includeCatalog: Boolean = false): List<RemoteLibraryEntry> =
@@ -776,7 +816,12 @@ class ServerFeatureRepository(
     }
 
     suspend fun recommendations(limit: Int = 25, wave: PersonalWaveSession? = null): ServerRecommendationResult =
-        recommendationRequest("/recommendations", limit, wave)
+        recommendationRequest(limit, wave)
+
+    internal suspend fun continueWave(
+        wave: PersonalWaveSession,
+        excludedRecordingIds: List<String>,
+    ): ServerRecommendationResult = recommendationRequest(50, wave, excludedRecordingIds)
 
     suspend fun homeRecommendations(limit: Int = 25): ServerRecommendationResult {
         require(limit in 1..100)
@@ -918,19 +963,27 @@ class ServerFeatureRepository(
         return authorized(Request.Builder().url(url).get().build()).jsonObject.requiredArray("items", limit)
     }
 
-    private suspend fun recommendationRequest(path: String, limit: Int, wave: PersonalWaveSession?): ServerRecommendationResult {
+    private suspend fun recommendationRequest(
+        limit: Int,
+        wave: PersonalWaveSession?,
+        excludedRecordingIds: List<String>? = null,
+    ): ServerRecommendationResult {
         require(limit in 1..100)
         suspend fun post(includeCalendar: Boolean): JsonObject = authorized(
-            Request.Builder().url(apiBaseUrl + path)
-                .post(recommendationBody(limit, wave, includeCalendar).toRequestBody(JSON_MEDIA_TYPE))
+            Request.Builder().url("$apiBaseUrl/recommendations")
+                .post(recommendationBody(limit, wave, includeCalendar, excludedRecordingIds).toRequestBody(JSON_MEDIA_TYPE))
                 .build(),
         ).jsonObject
-        val root = try {
-            post(includeCalendar = true)
-        } catch (error: ServerFeatureHttpException) {
-            if (wave == null || error.status != 422) throw error
-            // Pre-pilot P11 accepts the same context, seed and limit in its original request shape.
+        val root = if (excludedRecordingIds != null) {
             post(includeCalendar = false)
+        } else {
+            try {
+                post(includeCalendar = true)
+            } catch (error: ServerFeatureHttpException) {
+                if (wave == null || error.status != 422) throw error
+                // Pre-pilot P11 accepts the same context, seed and limit in its original request shape.
+                post(includeCalendar = false)
+            }
         }
         if (wave != null) {
             val requestId = root.requiredString("recommendation_request_id", UUID_TEXT_LENGTH)
@@ -943,6 +996,7 @@ class ServerFeatureRepository(
 
     private fun recommendationBody(
         limit: Int, wave: PersonalWaveSession? = null, includeCalendar: Boolean = true,
+        excludedRecordingIds: List<String>? = null,
     ): String = buildJsonObject {
         put("context", wave?.mode ?: "GENERAL")
         if (wave != null && includeCalendar) put("wave_session", wave.requestContext())
@@ -952,6 +1006,9 @@ class ServerFeatureRepository(
         put("pipeline_key", "cpu-baseline")
         put("pipeline_version", JsonNull)
         put("shadow", false)
+        if (!excludedRecordingIds.isNullOrEmpty()) {
+            put("exclude_recording_ids", JsonArray(excludedRecordingIds.map(::JsonPrimitive)))
+        }
     }.toString()
 
     private fun decodeRecommendationResult(root: JsonObject): ServerRecommendationResult =
@@ -1103,22 +1160,27 @@ class ServerFeatureRepository(
         .post(ByteArray(0).toRequestBody(null))
         .build()
 
-    private suspend fun authorized(request: Request, expectBody: Boolean = true) =
-        authorizedRaw(request, expectBody).body?.let(Json::parseToJsonElement)
+    private suspend fun authorized(request: Request, expectBody: Boolean = true, requestClient: OkHttpClient = client) =
+        authorizedRaw(request, expectBody, requestClient = requestClient).body?.let(Json::parseToJsonElement)
             ?: JsonObject(emptyMap())
 
-    private suspend fun authorizedRaw(request: Request, expectBody: Boolean, binary: Boolean = false): HttpResult =
+    private suspend fun authorizedRaw(
+        request: Request,
+        expectBody: Boolean,
+        binary: Boolean = false,
+        requestClient: OkHttpClient = client,
+    ): HttpResult =
         withContext(Dispatchers.IO) {
             beforeRequest()
             var access = sessionCredentials.access(profileId)
             try {
-                var result = executeOnce(request, access, expectBody, binary)
+                var result = executeOnce(requestClient, request, access, expectBody, binary)
                 if (result.status == 401) {
                     val rejectedGeneration = access.generation
                     access.close()
                     beforeRequest()
                     access = sessionCredentials.refreshAfterRejection(profileId, rejectedGeneration)
-                    result = executeOnce(request, access, expectBody, binary)
+                    result = executeOnce(requestClient, request, access, expectBody, binary)
                 }
                 if (result.status == 401 || result.status == 403) throw SessionRequiredException()
                 if (result.status !in 200..299) throw ServerFeatureHttpException.from(result.status, result.body,
@@ -1129,13 +1191,19 @@ class ServerFeatureRepository(
             }
         }
 
-    private suspend fun executeOnce(request: Request, access: SessionAccess, expectBody: Boolean, binary: Boolean = false): HttpResult {
+    private suspend fun executeOnce(
+        requestClient: OkHttpClient,
+        request: Request,
+        access: SessionAccess,
+        expectBody: Boolean,
+        binary: Boolean,
+    ): HttpResult {
         beforeRequest()
         val authorized = request.newBuilder()
             .header("Authorization", "Bearer ${access.token.toString(StandardCharsets.UTF_8)}")
             .header("Cache-Control", "no-store")
             .build()
-        return client.newCall(authorized).readCancellable { response ->
+        return requestClient.newCall(authorized).readCancellable { response ->
             HttpResult(
                 response.code,
                 if (expectBody && !binary) response.body.readBoundedUtf8(MAX_RESPONSE_BYTES) else null,

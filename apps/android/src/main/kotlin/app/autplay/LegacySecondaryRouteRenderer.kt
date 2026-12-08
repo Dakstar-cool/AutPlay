@@ -1,5 +1,7 @@
 package app.autplay
 
+import app.autplay.application.sync.PlaylistOrderChoice
+import app.autplay.application.sync.PlaylistOrderConflict
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -56,6 +58,7 @@ internal data class LegacySecondaryRouteState(
     val downloads: List<DownloadIntentPresentation>,
     val isProfileBound: Boolean,
     val syncStatus: SyncStatus,
+    val playlistOrderConflicts: List<PlaylistOrderConflict> = emptyList(),
     val waveCoordinator: WaveCoordinator?,
     val serverUiState: ServerFeaturesUiState,
     val selectedTrackLabel: String?,
@@ -76,6 +79,7 @@ internal data class LegacySecondaryRouteActions(
     val importActions: LegacyImportRouteActions,
     val downloadSelectedTrack: () -> Unit,
     val retrySync: () -> Unit,
+    val resolvePlaylistOrder: suspend (PlaylistOrderConflict, PlaylistOrderChoice) -> Boolean = { _, _ -> false },
     val resolveServerRecordingId: suspend (String) -> String?,
     val startWavePlayback: suspend () -> WavePlaybackCommandOutcome,
     val pauseWavePlayback: suspend () -> WavePlaybackCommandOutcome,
@@ -115,7 +119,8 @@ internal fun LegacySecondaryRouteRenderer(
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (state.destination != UiDestination.Profile && state.destination != UiDestination.WaveRooms &&
+        if (state.destination != UiDestination.Profile && state.destination != UiDestination.Statistics &&
+            state.destination != UiDestination.WaveRooms &&
             !state.destination.isSettingsDestination) {
             Text(text = stringResource(state.destination.labelRes), style = MaterialTheme.typography.headlineSmall)
         }
@@ -171,6 +176,9 @@ internal fun LegacySecondaryRouteRenderer(
                     )
                     if (state.syncStatus.lastErrorCode != null) Text(stringResource(R.string.sync_last_attempt_failed))
                     Button(onClick = actions.retrySync) { Text(stringResource(R.string.sync_retry)) }
+                    app.autplay.ui.sync.PlaylistOrderConflicts(
+                        state.playlistOrderConflicts, actions.resolvePlaylistOrder,
+                    )
                 }
             }
             "Wave" -> WaveFrontendScreen(
@@ -196,6 +204,7 @@ internal fun LegacySecondaryRouteRenderer(
                 actions = actions.serverFeatures,
             )
             "Profile" -> UserProfileScreen(state, actions)
+            "Statistics" -> app.autplay.ui.statistics.OwnerProfileStatisticsCard(state.ownerStatisticsState, actions.refreshOwnerStatistics)
             "SettingsAccount" -> ProfileFrontendScreen(state.profilePairing, actions.profilePairing, showHero = false)
             "Settings" -> SettingsFrontendScreen(
                 page = state.destination,

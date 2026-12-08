@@ -3638,3 +3638,9 @@ COMMIT;
 -- |  EXECUTE FUNCTION ml.erase_sona_native_capture();
 -- | REVOKE ALL ON FUNCTION ml.guard_sona_native_capture(),ml.erase_sona_native_capture() FROM PUBLIC;
 -- END SONA COLLECTION 0067 REFERENCE
+
+-- BEGIN ARTIST PREFERENCES 0085 REFERENCE
+-- | ALTER TABLE account.portable_record DROP CONSTRAINT portable_record_kind_check;
+-- | ALTER TABLE account.portable_record ADD CONSTRAINT portable_record_kind_check
+-- |  CHECK(kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY','TASTE','ARTIST_PREFERENCE'));
+-- END ARTIST PREFERENCES 0085 REFERENCE

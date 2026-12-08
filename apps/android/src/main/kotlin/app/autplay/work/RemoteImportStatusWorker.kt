@@ -8,6 +8,7 @@ import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.Operation
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.autplay.AutPlayRuntime
@@ -79,13 +80,13 @@ class RemoteImportStatusWorker(
 }
 
 object RemoteImportWorkScheduler {
-    fun enqueue(context: Context, importJobId: String) {
+    fun enqueue(context: Context, importJobId: String): Operation {
         val request = OneTimeWorkRequestBuilder<RemoteImportStatusWorker>()
             .setInputData(Data.Builder().putString(RemoteImportStatusWorker.KEY_IMPORT_JOB_ID, importJobId).build())
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, Duration.ofSeconds(30))
             .build()
-        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+        return WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             "remote-import-$importJobId",
             ExistingWorkPolicy.KEEP,
             request,

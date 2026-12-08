@@ -17,8 +17,8 @@ from autplay.adapters.postgresql.catalog_images import image_bytes, store_image
 from autplay.adapters.postgresql.models import CatalogBrowsePageRow
 from autplay.adapters.postgresql.shared_catalog import (
     OWNER_AUDIO,
-    OWNER_CATALOG_DOWNLOAD,
     PUBLISHED_AUDIO,
+    owner_catalog_download,
 )
 from autplay.domain.catalogue_context import (
     CatalogueContextEntity,
@@ -127,9 +127,9 @@ class CatalogPageCache:
                     OR EXISTS (SELECT FROM ({PUBLISHED_AUDIO}) pub
                       WHERE pub.recording_id=x.recording_id))
                 UNION ALL
-                SELECT d.mbid, d.recording_id, 1 FROM ({OWNER_CATALOG_DOWNLOAD}) d
-                    WHERE d.user_id=:owner AND d.mbid = ANY(:mbids)
-                      AND NOT EXISTS (
+                SELECT d.mbid, d.recording_id, 1
+                FROM ({owner_catalog_download(":owner", ":mbids")}) d
+                    WHERE NOT EXISTS (
                         SELECT FROM identity.external_reference x
                         JOIN identity.source_provider p USING(provider_id)
                         WHERE p.provider_key='musicbrainz' AND p.deleted_at IS NULL
@@ -235,9 +235,14 @@ class CatalogPageCache:
             page = session.get(CatalogBrowsePageRow, key)
             return (image_bytes(session, page.document), page.observed_at) if page else None
 
-    def read_artwork(self, key: str, refresh: Callable[[], bytes | None]) -> bytes | None:
+    def read_artwork(
+        self, key: str, refresh: Callable[[], bytes | tuple[bytes, dict[str, str]] | None]
+    ) -> bytes | None:
         def prepare(session: Session, document: dict[str, object]) -> dict[str, object]:
             data = document.get("bytes")
+            if isinstance(data, tuple):
+                image, credit = data
+                return {"image_sha256": store_image(session, image), "credit": credit}
             return {"image_sha256": store_image(session, data)} if isinstance(data, bytes) else {}
 
         def keep(document: dict[str, object]) -> bool:

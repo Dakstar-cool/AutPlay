@@ -27,6 +27,7 @@ public sealed class UiDestination(
     public data object SyncStatus : UiDestination("sync-status", R.string.nav_sync_status, AutPlayIcon.Sync)
     public data object ServerFeatures : UiDestination("server-features", R.string.nav_server_features, AutPlayIcon.Server)
     public data object Profile : UiDestination("profile", R.string.nav_profile, AutPlayIcon.Profile)
+    public data object Statistics : UiDestination("statistics", R.string.statistics_title, AutPlayIcon.Wave)
     public data object Settings : UiDestination("settings", R.string.nav_profile_settings, AutPlayIcon.Menu)
     public data object PrivacyAndData : UiDestination("privacy-data", R.string.nav_privacy_data, AutPlayIcon.Privacy)
     public data object SettingsAccount : UiDestination("settings-account", R.string.settings_account_devices, AutPlayIcon.Devices)
@@ -79,7 +80,7 @@ public sealed class UiDestination(
         public val all: List<UiDestination>
             get() = listOf(
                 Home, Search, Library, Playlists, History, Downloads, ImportReview,
-                NowPlaying, WaveRooms, SyncStatus, ServerFeatures, Profile, Settings,
+                NowPlaying, WaveRooms, SyncStatus, ServerFeatures, Profile, Statistics, Settings,
                 PrivacyAndData,
                 SettingsAccount, SettingsPlayback, SettingsMusic, SettingsDownloads,
                 SettingsAppearance, SettingsAbout, SettingsDiagnostics,
@@ -94,6 +95,7 @@ public enum class AutPlayIcon {
     Home,
     Search,
     Library,
+    Album,
     Playlist,
     History,
     Download,
@@ -101,6 +103,7 @@ public enum class AutPlayIcon {
     Import,
     Play,
     Wave,
+    CollectionWave,
     ListeningRoom,
     Sync,
     Server,
@@ -120,12 +123,18 @@ public enum class AutPlayIcon {
     Favorite,
     FavoriteFilled,
     HeartOff,
+    HeartOffFilled,
     ThumbUp,
     ThumbDown,
     Timer,
     Sun,
     Moon,
     ChevronDown,
+    Edit,
+    Share,
+    Drag,
+    Close,
+    Delete,
 }
 
 /** Width categories based on the Android adaptive-layout guidance breakpoints. */

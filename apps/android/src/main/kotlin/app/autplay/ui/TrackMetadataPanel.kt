@@ -20,6 +20,7 @@ import androidx.work.WorkManager
 import app.autplay.AutPlayRuntime
 import app.autplay.R
 import app.autplay.application.library.CoreTrackDetail
+import app.autplay.application.library.MUZMO_PLACEHOLDER_ARTWORK_SHA256
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.work.TrackMetadataWork
 import kotlinx.serialization.json.*
@@ -50,10 +51,11 @@ internal fun rememberTrackArtworkBitmap(trackId: String?): android.graphics.Bitm
         }
     }
     val photo = source ?: return null
-    val sha = photo.sha ?: return rememberCatalogBitmap(photo.releaseMbid)
     val binding = if (activeSettings.activeUserId != null && activeSettings.deviceId != null && activeSettings.activeServerProfileId != null)
         app.autplay.application.sync.ClientEventBinding(activeSettings.activeUserId, activeSettings.deviceId, activeSettings.activeServerProfileId) else null
-    return rememberMetadataBitmap(profile, sha, photo.ref, binding, photo.path)
+    val cached = photo.sha?.takeUnless { it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
+        ?.let { rememberMetadataBitmap(profile, it, photo.ref, binding, photo.path) }
+    return cached ?: rememberCatalogBitmap(photo.releaseMbid)
 }
 
 @Composable
@@ -89,6 +91,11 @@ internal fun TrackMetadataPanel(detail: CoreTrackDetail) {
                 val sourceLabel = when (source) { "USER" -> stringResource(R.string.metadata_manual); "EMBEDDED", "FILENAME" -> stringResource(R.string.metadata_from_file); "SOURCE_LABEL" -> stringResource(R.string.metadata_from_source_label); "MUSICBRAINZ" -> "MusicBrainz"; else -> source.orEmpty() }
                 Text("${stringResource(label)}: $value · $sourceLabel", style = MaterialTheme.typography.bodyMedium)
             }
+        }
+        val genres = metadata?.genres().orEmpty()
+        if (genres.isNotEmpty()) {
+            Text(stringResource(R.string.metadata_genres_value, genres.joinToString(", ")),
+                style = MaterialTheme.typography.bodyMedium)
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (!busy && work.any { it.state == WorkInfo.State.FAILED }) Text(stringResource(R.string.metadata_command_failed), color = MaterialTheme.colorScheme.error)

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from time import monotonic, sleep
 from uuid import UUID
 
 from autplay.adapters.filesystem.vault_child import ChildProtocolError
 from autplay.application.vault_streaming import AuthorizedStream
 from autplay.domain.auth import Principal
+from autplay.domain.resource_execution import ExitKind
 from autplay.domain.vault import ByteRange, StorageOperationError, VaultLimits
 from autplay.entrypoints.resource_io_http import ResourceIoHeaders
 from autplay.runtime.vault_io import VaultIoCoordinator, VaultIoSession
@@ -53,13 +55,10 @@ class ProcessStreamBody(AsyncIterator[bytes]):
         if tag != b"O" or payload:
             raise ChildProtocolError()
 
-    def _next_in_worker(self) -> bytes | None:
+    def _next_in_worker(self) -> bytes:
         tag, payload = self.io.child.next_block()
         if tag == b"E":
             raise StorageOperationError()
-        if tag == b"R" and not payload and self._received == self._selected.length:
-            self._finished = True
-            return None
         if (
             tag != b"D"
             or not payload
@@ -68,15 +67,34 @@ class ProcessStreamBody(AsyncIterator[bytes]):
         ):
             raise ChildProtocolError()
         self._received += len(payload)
+        if self._received == self._selected.length:
+            # A Content-Length client can close immediately after these bytes reach it.
+            # Finish the child protocol before that disconnect can terminate a successful read.
+            if self.io.child.next_block() != (b"R", b""):
+                raise ChildProtocolError()
+            # Use the current permit grant for reaping. Renewals for the HTTP
+            # request must not keep an already-finished protocol alive forever.
+            until = monotonic() + self.io.deadline.remaining()
+            registered = self.io.registered.child
+            if registered is None:
+                raise ChildProtocolError()
+            while True:
+                self.io.deadline.check()
+                proof = self.io.child.exit_evidence(registered)
+                if proof is not None:
+                    if proof.kind != ExitKind.PROCESS_EXIT or proof.exit_code != 0:
+                        raise StorageOperationError()
+                    break
+                if monotonic() >= until:
+                    raise StorageOperationError()
+                sleep(0.01)
+            self._finished = True
         return payload
 
     async def __anext__(self) -> bytes:
         if self._finished:
             raise StopAsyncIteration
-        payload = await self.io.perform(self._next_in_worker)
-        if payload is None:
-            raise StopAsyncIteration
-        return payload
+        return await self.io.perform(self._next_in_worker)
 
 
 class ProcessStreamGateway:

@@ -30,4 +30,5 @@
     <string name="self_pairing_unavailable">This server has not enabled phone pairing.</string>
     <string name="self_pairing_cancel_other">Cancel this pairing on your other phone, then check its status here.</string>
     <string name="self_pairing_key_lost">The saved phone key is unavailable. Account recovery is required.</string>
+    <string name="self_pairing_reuse_sign_in">Sign in with your account ID and password to reuse this phone’s existing connection.</string>
 </resources>

@@ -11,6 +11,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.dp
 import app.autplay.R
 import app.autplay.application.profilepairing.CapabilityState
 import app.autplay.application.profilepairing.PairingFlowSnapshot
@@ -303,6 +305,27 @@ class ProfilePairingScreenTest {
         compose.onNodeWithText(context.getString(R.string.profile_apply)).performClick()
         compose.runOnIdle { assert(calls.get() == 1) }
         compose.onNodeWithText(context.getString(R.string.profile_apply_selected_changes)).assertIsNotEnabled()
+    }
+
+    @Test
+    fun invitationCardKeepsTheSectionSpacingWhenPersonalServerIsCollapsed() {
+        compose.setContent {
+            MaterialTheme {
+                ProfilePairingScreen(
+                    ProfilePairingUiState(
+                        pairing = connectedState(),
+                        invitationManagement = InvitationManagementUiState(true, 1, 30),
+                    ),
+                    ProfilePairingActions(),
+                    showHero = false,
+                )
+            }
+        }
+        val serverHeader = compose.onNodeWithText(context.getString(R.string.profile_personal_server))
+        serverHeader.performClick()
+        val headerBounds = serverHeader.getUnclippedBoundsInRoot()
+        val invitationBounds = compose.onNodeWithTag("profile-invitation-management").getUnclippedBoundsInRoot()
+        assertTrue(invitationBounds.top - headerBounds.bottom >= 15.dp)
     }
 
     @Test

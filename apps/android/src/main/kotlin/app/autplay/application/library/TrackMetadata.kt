@@ -5,6 +5,7 @@ import app.autplay.application.artist.isPlaceholderArtist
 import app.autplay.application.artist.trackNames
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.TrackMetadataEntity
+import java.util.Locale
 import kotlinx.serialization.json.*
 
 data class TrackMetadata(val revision: Long, val state: String, val fields: JsonObject,
@@ -12,6 +13,16 @@ data class TrackMetadata(val revision: Long, val state: String, val fields: Json
     /** Explicit null stays empty; absence falls back to the original file description. */
     fun text(name: String, fallback: String? = null): String? = if (fields.containsKey(name))
         (fields[name] as? JsonPrimitive)?.contentOrNull else fallback
+
+    fun genres(): List<String> {
+        val values = fields["genres"] as? JsonArray ?: return emptyList()
+        if (values.size > 12) return emptyList()
+        return values.mapNotNull { value ->
+            (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {
+                it.length in 1..100 && it.none { character -> character.code < 32 }
+            }
+        }.distinctBy { it.lowercase(Locale.ROOT) }
+    }
 
     companion object {
         fun decode(root: JsonObject): TrackMetadata {
@@ -35,10 +46,10 @@ data class TrackMetadata(val revision: Long, val state: String, val fields: Json
 
 internal fun TrackMetadataEntity.decoded(): TrackMetadata = TrackMetadata.decode(Json.parseToJsonElement(payloadJson).jsonObject)
 
-private fun JsonObject?.isSourceLabel(checkPlaceholderCredit: Boolean = false): Boolean =
+private fun JsonObject?.isSourceLabel(ignoreNormalizationVersion: Boolean = false): Boolean =
     this?.get("source")?.jsonPrimitive?.contentOrNull in setOf("EMBEDDED", "SOURCE_NATIVE", "FILENAME", "SOURCE_LABEL") &&
         this?.get("locked")?.jsonPrimitive?.booleanOrNull != true &&
-        (checkPlaceholderCredit || this?.get("normalization_version")?.jsonPrimitive?.contentOrNull != "display-v9")
+        (ignoreNormalizationVersion || this?.get("normalization_version")?.jsonPrimitive?.contentOrNull != "display-v9")
 
 internal fun TrackMetadata?.allowsRawArtistAlias(): Boolean {
     val proof = this?.provenance?.get("artist") as? JsonObject
@@ -46,14 +57,18 @@ internal fun TrackMetadata?.allowsRawArtistAlias(): Boolean {
         proof?.get("source")?.jsonPrimitive?.contentOrNull != "USER"
 }
 
-internal fun TrackMetadata?.names(rawTitle: String?, rawArtist: String?): TrackNames {
+internal fun TrackMetadata?.names(rawTitle: String?, rawArtist: String?, displayOnly: Boolean = true): TrackNames {
     val hasTitle = this?.fields?.containsKey("title") == true
     val hasArtist = this?.fields?.containsKey("artist") == true
     val artist = if (hasArtist) this?.text("artist") else rawArtist
     val placeholderCredit = isPlaceholderArtist(artist)
+    val titleProof = this?.provenance?.get("title") as? JsonObject
+    val cleanTitle = titleProof.isSourceLabel(placeholderCredit)
     return trackNames(rawTitle, artist, this?.text("title"), hasTitle, hasArtist,
-        (this?.provenance?.get("title") as? JsonObject).isSourceLabel(placeholderCredit),
-        (this?.provenance?.get("artist") as? JsonObject).isSourceLabel(placeholderCredit))
+        cleanTitle,
+        (this?.provenance?.get("artist") as? JsonObject).isSourceLabel(placeholderCredit),
+        projectedSourceTitle = !cleanTitle && titleProof.isSourceLabel(ignoreNormalizationVersion = true),
+        displayOnly = displayOnly)
 }
 
 /** The caller owns the Room transaction, including the FTS refresh. */
@@ -107,8 +122,10 @@ internal suspend fun AutPlayDatabase.projectMetadata(profile: String, track: Str
     val localArt = if (parsed.state == "LOCAL") parsed.payload["artwork_sha256"] else prior?.payload?.get("local_artwork_sha256")
         ?: if (prior?.state == "LOCAL") prior.payload["artwork_sha256"] else null
     val priorLocalArt = (prior?.payload?.get("local_artwork_sha256") as? JsonPrimitive)?.contentOrNull
-    val serverArt = server.artworkSha256?.takeUnless { parsed.state == "LOCAL" && (server.state == "LOCAL" || it == priorLocalArt) }
-    val localSha = (localArt as? JsonPrimitive)?.contentOrNull.takeUnless { selectedEdition }
+    val serverArt = server.artworkSha256?.takeUnless {
+        it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 || (parsed.state == "LOCAL" && (server.state == "LOCAL" || it == priorLocalArt))
+    }
+    val localSha = (localArt as? JsonPrimitive)?.contentOrNull?.takeUnless { selectedEdition || it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
     val catalogFallback = ((server.payload["artwork_source"] as? JsonObject)?.get("source") as? JsonPrimitive)?.contentOrNull == "PUBLIC_CATALOG"
     val art = if (catalogFallback) localSha ?: serverArt else serverArt ?: localSha
     val effective = JsonObject(server.payload + mapOf("fields" to fields, "provenance" to provenance,
@@ -122,3 +139,5 @@ internal suspend fun AutPlayDatabase.projectMetadata(profile: String, track: Str
         art, System.currentTimeMillis()))
     return true
 }
+
+internal const val MUZMO_PLACEHOLDER_ARTWORK_SHA256 = "a542514cfea99bb5179e1bef8f02792648ac4e3d77e8cf9e082dc24b2ca0ed00"

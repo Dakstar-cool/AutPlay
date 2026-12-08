@@ -122,6 +122,19 @@ class BackupControlService:
             alert = alert or status.bytes_written * 100 >= maximum * warning
         return BackupSnapshot(self._targets, policy, status, alert)
 
+    def last_successful_backup_at(self, actor: WebActor) -> datetime | None:
+        self._owner(actor)
+        recorded = self._read_last_success()
+        try:
+            observed = _completed_status_time(self._read_status())
+        except WebAdminError:
+            if recorded is None:
+                raise
+            return recorded
+        if observed is not None and (recorded is None or observed > recorded):
+            return observed
+        return recorded
+
     def configure(
         self,
         actor: WebActor,
@@ -183,6 +196,17 @@ class BackupControlService:
         status = self._read_status()
         if status.state in {"REQUESTED", "RUNNING"}:
             raise WebAdminError("backup_already_active")
+        completed_at = _completed_status_time(status)
+        if completed_at is not None:
+            try:
+                recorded = self._read_last_success()
+            except WebAdminError:
+                recorded = None
+            if recorded is None or recorded < completed_at:
+                self._write(
+                    "last-success.json",
+                    {"schema_version": 1, "completed_at": completed_at.isoformat()},
+                )
         requested_at = _utc_now()
         self._write(
             "request.json",
@@ -212,6 +236,15 @@ class BackupControlService:
                 "updated_at": requested_at,
             },
         )
+
+    def _read_last_success(self) -> datetime | None:
+        value = self._read_optional("last-success.json")
+        if value is None:
+            return None
+        completed_at = _timestamp(value.get("completed_at"))
+        if value.get("schema_version") != 1 or completed_at is None:
+            raise WebAdminError("backup_control_unavailable")
+        return completed_at
 
     def _read_policy(self) -> BackupPolicy | None:
         value = self._read_optional("policy.json")
@@ -350,6 +383,23 @@ class BackupControlService:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _completed_status_time(status: BackupStatus) -> datetime | None:
+    if status.state == "COMPLETED" and status.target_id and status.backup_id:
+        return _timestamp(status.updated_at)
+    return None
+
+
+def _timestamp(value: object) -> datetime | None:
+    if isinstance(value, str) and len(value) <= 64:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(UTC)
+    return None
 
 
 def _json_integer(value: object) -> int:

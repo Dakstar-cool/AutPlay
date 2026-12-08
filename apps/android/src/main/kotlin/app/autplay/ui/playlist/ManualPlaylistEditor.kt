@@ -3,6 +3,8 @@ package app.autplay.ui.playlist
 import app.autplay.R
 import androidx.compose.ui.res.stringResource
 import app.autplay.ui.AutPlayDialog
+import app.autplay.ui.AutPlayIcon
+import app.autplay.ui.AutPlayIconButton
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,7 +14,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -28,20 +29,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 
-/** UI identity is the playlist-entry ID, never the repeated track ID. */
-public data class ManualPlaylistEntryUi(
-    public val entryId: String,
-    public val trackRefId: String,
-    public val title: String,
-    public val subtitle: String? = null,
-    public val playable: Boolean = true,
-)
-
 public data class ManualPlaylistUi(
     public val playlistId: String,
     public val name: String,
     public val description: String? = null,
-    public val entries: List<ManualPlaylistEntryUi> = emptyList(),
 )
 
 /** Stable commands for the local-first playlist mutation boundary. */
@@ -50,7 +41,6 @@ public data class ManualPlaylistActions(
     public val rename: (playlistId: String, name: String, description: String?) -> Unit = { _, _, _ -> },
     public val delete: (playlistId: String) -> Unit = {},
     public val addTrack: (playlistId: String, trackRefId: String) -> Unit = { _, _ -> },
-    public val removeEntry: (entryId: String) -> Unit = {},
     public val moveEntryBefore: (entryId: String, beforeEntryId: String?) -> Unit = { _, _ -> },
     public val playEntry: (entryId: String) -> Unit = {},
     public val createWithTrack: (operationId: String, name: String, description: String?, trackRefId: String) -> Unit = { _, _, _, _ -> },
@@ -103,83 +93,35 @@ public fun normalizeManualPlaylistMetadata(name: String, description: String?): 
 
 public data class ManualPlaylistMetadata(public val name: String, public val description: String?)
 
-/**
- * Reusable editor for a manual playlist.  It deliberately uses `entryId` for remove/reorder so
- * duplicate track occurrences remain independently editable.
- */
 @Composable
-public fun ManualPlaylistEditor(
-    playlist: ManualPlaylistUi,
+internal fun PlaylistMetadataActions(
+    playlistId: String,
+    name: String,
+    description: String?,
     actions: ManualPlaylistActions,
-    modifier: Modifier = Modifier,
-    text: ManualPlaylistText = localizedPlaylistText(),
+    text: ManualPlaylistText,
 ) {
-    var metadataDialog by remember(playlist.playlistId) { mutableStateOf(false) }
-    var deleteDialog by remember(playlist.playlistId) { mutableStateOf(false) }
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { metadataDialog = true }) { Text(text.rename) }
-            OutlinedButton(onClick = { deleteDialog = true }) { Text(text.delete) }
-        }
-        if (playlist.entries.isEmpty()) Text(text.empty)
-        if (playlist.entries.isNotEmpty()) {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 600.dp).testTag("playlist-entry-list"),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                itemsIndexed(playlist.entries, key = { _, entry -> entry.entryId }) { index, entry ->
-                    Column(
-                        modifier = Modifier.fillMaxWidth().testTag("playlist-entry-${entry.entryId}"),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(entry.title)
-                        entry.subtitle?.let { Text(it) }
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                enabled = entry.playable,
-                                onClick = { actions.playEntry(entry.entryId) },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) { Text(text.play) }
-                            OutlinedButton(
-                                enabled = index > 0,
-                                onClick = { actions.moveEntryBefore(entry.entryId, playlist.entries[index - 1].entryId) },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) { Text(text.moveUp) }
-                            OutlinedButton(
-                                enabled = index < playlist.entries.lastIndex,
-                                onClick = {
-                                    // Moving before the item after the next item is the stable "down" operation.
-                                    actions.moveEntryBefore(entry.entryId, playlist.entries.getOrNull(index + 2)?.entryId)
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) { Text(text.moveDown) }
-                            OutlinedButton(
-                                onClick = { actions.removeEntry(entry.entryId) },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) { Text(text.remove) }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    var metadataDialog by remember(playlistId) { mutableStateOf(false) }
+    var deleteDialog by remember(playlistId) { mutableStateOf(false) }
+    AutPlayIconButton(AutPlayIcon.Edit, R.string.playlist_rename, onClick = { metadataDialog = true })
+    AutPlayIconButton(AutPlayIcon.Delete, R.string.playlist_delete, onClick = { deleteDialog = true })
     if (metadataDialog) {
         PlaylistMetadataDialog(
-            initialName = playlist.name,
-            initialDescription = playlist.description,
+            initialName = name,
+            initialDescription = description,
             confirmLabel = text.save,
             cancelLabel = text.cancel,
             nameLabel = text.name,
             descriptionLabel = text.description,
             onDismiss = { metadataDialog = false },
-            onConfirm = { metadata -> actions.rename(playlist.playlistId, metadata.name, metadata.description); metadataDialog = false },
+            onConfirm = { metadata -> actions.rename(playlistId, metadata.name, metadata.description); metadataDialog = false },
         )
     }
     if (deleteDialog) {
         AutPlayDialog(
             onDismissRequest = { deleteDialog = false },
             text = { Text(text.confirmDelete) },
-            confirmButton = { Button(onClick = { actions.delete(playlist.playlistId); deleteDialog = false }) { Text(text.delete) } },
+            confirmButton = { Button(onClick = { actions.delete(playlistId); deleteDialog = false }) { Text(text.delete) } },
             dismissButton = { OutlinedButton(onClick = { deleteDialog = false }) { Text(text.cancel) } },
         )
     }
@@ -255,7 +197,7 @@ public fun CreateManualPlaylistDialog(
     )
 }
 
-/** Small library-route surface; detailed entry editing is hosted by [ManualPlaylistEditor]. */
+/** The playlist library surface delegates entry editing to the detail screen. */
 @Composable
 public fun ManualPlaylistHub(
     playlists: List<ManualPlaylistUi>,

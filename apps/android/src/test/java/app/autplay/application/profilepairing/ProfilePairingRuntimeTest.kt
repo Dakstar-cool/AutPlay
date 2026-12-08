@@ -126,6 +126,23 @@ class ProfilePairingRuntimeTest {
         assertEquals(1, fixture.port.discoveryCalls)
     }
 
+    @Test fun signingOutRetainsLegacyDeviceKeyForTheSameAccountAndServer() = runBlocking {
+        val binding = M5BindingCheckpoint(
+            BINDING_COMMIT_ID, PROFILE.value, 1, IDENTITY_THUMBPRINT,
+            KEY_ALIAS, SESSION_ID, SESSION_FAMILY_ID, 0,
+        )
+        val fixture = Fixture(initialSettings = NonSecretSettings(
+            activeServerProfileId = PROFILE, activeUserId = USER, deviceId = DEVICE, m5Binding = binding,
+        ))
+
+        assertTrue(fixture.runtime.signOutOnDevice(PROFILE, BINDING_COMMIT_ID))
+
+        val signedOut = fixture.settings.value
+        assertNull(signedOut.m5Binding)
+        val scope = app.autplay.data.settings.signedInDeviceKeyScope(PROFILE.value, IDENTITY_THUMBPRINT, USER)
+        assertEquals(mapOf(scope to KEY_ALIAS), signedOut.signedInDeviceKeys)
+    }
+
     @Test fun staleActiveBindingDeactivatesWithoutErasingReservedJournal() = runBlocking {
         for (slot in CredentialJournalSlots.all + listOf(CredentialJournalSlots.trainingConsentProfile(PROFILE, USER.value, API_ORIGIN), ServerProfileId("ad5c0e5e-0000-8000-8000-000000000001"))) {
             val fixture = Fixture(initialSettings = NonSecretSettings(

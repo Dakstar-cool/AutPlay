@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -19,9 +20,9 @@ import kotlin.math.roundToInt
 @Composable
 internal fun CenteredPlaybackList(
     currentIndex: Int, currentKey: String?, modifier: Modifier, spacing: Dp,
+    state: LazyListState = rememberLazyListState(),
     content: LazyListScope.() -> Unit,
 ) {
-    val state = rememberLazyListState()
     var positioned by remember { mutableStateOf(false) }
     var before by remember { mutableIntStateOf(0) }
     var after by remember { mutableIntStateOf(0) }

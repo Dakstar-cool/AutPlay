@@ -1,5 +1,6 @@
 package app.autplay.playback
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import app.autplay.application.library.names
 import app.autplay.application.library.decoded
 import app.autplay.application.library.TrackMetadata
@@ -28,10 +29,15 @@ import androidx.media3.session.SessionError
 import app.autplay.waveConnections
 import app.autplay.domain.wave.WavePrefetchMode
 import app.autplay.AutPlayRuntime
+import app.autplay.application.artist.RoomArtistCatalogPort
+import app.autplay.application.artist.artistScope
+import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.playback.RestoredPlaybackQueue
+import app.autplay.application.recommendation.PersonalWaveQueue
+import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.domain.LocalId
 import app.autplay.application.wave.WavePlaybackAnchor
@@ -50,11 +56,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
@@ -84,6 +92,7 @@ class AutPlayPlaybackService : MediaSessionService() {
     private var stopAfterQueueEntryId: String? = null
     private var sleepTimerGeneration = 0L
     private var queueGeneration = 0L
+    private var waveExtensionJob: Job? = null
     private var queueRestoreRequest = 0L
     private val resolutionJobs = mutableMapOf<String, Job>()
     private val resolvedQueueEntryIds = mutableSetOf<String>()
@@ -168,6 +177,40 @@ class AutPlayPlaybackService : MediaSessionService() {
         }
         scope.launch { restoreQueue(autoplay = false) }
         val playbackSettings = applicationNonSecretSettingsStore(applicationContext).settings
+        scope.launch {
+            val catalog = RoomArtistCatalogPort(database)
+            val repository = CoreProductRepository(database)
+            val cache = AutPlayRuntime.artistPages(applicationContext)
+            val audibleTrack = PlaybackRuntimeState.state.map { state ->
+                state.localUserTrackRefId.takeIf { state.isPlaying }
+            }.distinctUntilChanged()
+            combine(audibleTrack, playbackSettings) { trackId, settings ->
+                if (trackId == null || settings.accountSignedOut) return@combine null
+                val owner = settings.activeServerProfileId?.let { profile ->
+                    val user = settings.activeUserId ?: return@combine null
+                    val device = settings.deviceId ?: return@combine null
+                    ClientEventBinding(user, device, profile)
+                }
+                trackId to owner
+            }.distinctUntilChanged().collectLatest { target ->
+                val (trackId, owner) = target ?: return@collectLatest
+                val profile = owner?.serverProfileId?.value
+                try {
+                    val ref = database.libraryDao().trackRef(trackId) ?: return@collectLatest
+                    if (ref.deletedAtMs != null || ref.serverProfileId != (profile ?: "legacy-unscoped")) return@collectLatest
+                    withDatabaseTimeoutOrNull(ARTIST_PREFETCH_TIMEOUT_MS) {
+                        val artists = catalog.observeTrackArtists(artistScope(profile), trackId).first { it.isNotEmpty() }
+                        for (artist in artists.take(MAX_PREFETCH_ARTISTS)) {
+                            cache.load(repository, catalog, owner, artist.key, profile)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Optional local preload. Opening the page can retry through the same cache.
+                }
+            }
+        }
         scope.launch {
             playbackSettings.collectLatest { settings ->
                 stateMutex.withLock {
@@ -709,6 +752,8 @@ class AutPlayPlaybackService : MediaSessionService() {
         scheduledPlayJob?.cancel()
         scheduledPlayJob = null
         queueGeneration += 1
+        waveExtensionJob?.cancel()
+        waveExtensionJob = null
         cancelResolutionJobs(resolutionJobs)
         resolvedQueueEntryIds.clear()
         queueEntryIndices = restored?.entries?.mapIndexed { index, entry -> entry.queueEntryId to index }?.toMap()
@@ -850,7 +895,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                 is AndroidSourceResolution.Unavailable -> {
                     val reason = resolved.reason.name
                     QueueItemResolution(
-                        item = unavailableItem(entry.queueEntryId, reason, track?.rawTitle, track?.rawArtist),
+                        item = unavailableItem(entry.queueEntryId, entry.localUserTrackRefId, reason, track?.rawTitle, track?.rawArtist),
                         source = null,
                         unavailableReason = reason,
                         title = track?.rawTitle,
@@ -894,7 +939,7 @@ class AutPlayPlaybackService : MediaSessionService() {
         if (active.accountSignedOut || profile.value != source.runtimeUri.authority || profile.value != track.serverProfileId) return null
         val binding = ClientEventBinding(active.activeUserId ?: return null, active.deviceId ?: return null, profile)
         return try {
-            kotlinx.coroutines.withTimeoutOrNull(1_200) {
+            withDatabaseTimeoutOrNull(1_200) {
                 val payload = AutPlayRuntime.serverFeatures(applicationContext, binding).trackMetadata(reference)
                 TrackMetadataRepository(applicationContext).project(profile.value, track.localUserTrackRefId, payload)
                 serverLoudness(payload, source, profile.value)
@@ -954,6 +999,7 @@ class AutPlayPlaybackService : MediaSessionService() {
 
     private fun unavailableItem(
         queueEntryId: String,
+        localTrackRefId: String,
         reason: String,
         title: String?,
         artist: String?,
@@ -964,7 +1010,10 @@ class AutPlayPlaybackService : MediaSessionService() {
             MediaMetadata.Builder()
                 .setTitle(title)
                 .setArtist(artist)
-                .setExtras(Bundle().apply { putString("unavailable_reason", reason) })
+            .setExtras(Bundle().apply {
+                putString("unavailable_reason", reason)
+                putString("local_user_track_ref_id", localTrackRefId)
+            })
                 .build(),
         )
         .build()
@@ -1370,41 +1419,67 @@ class AutPlayPlaybackService : MediaSessionService() {
         val entryId = player.currentMediaItem?.mediaId ?: return false
         scope.launch {
             stateMutex.withLock {
-                if (restored !== queue || player.currentMediaItem?.mediaId != entryId ||
-                    player.playbackState != Player.STATE_ENDED) return@withLock
-                val extended = extendWaveIfNeeded(queue)
-                if (extended.entries.size > queue.entries.size) {
-                    player.seekTo(queue.entries.size, 0L)
-                    scheduleQueueResolution(extended, queueGeneration)
-                    player.play()
-                }
+                val active = restored ?: return@withLock
+                if (active.snapshot.queueSnapshotId != queue.snapshot.queueSnapshotId ||
+                    player.currentMediaItem?.mediaId != entryId || player.playbackState != Player.STATE_ENDED) return@withLock
+                player.playWhenReady = true
+                scheduleWaveExtension(active)
             }
         }
         return true
     }
 
-    private suspend fun extendWaveIfNeeded(queue: RestoredPlaybackQueue): RestoredPlaybackQueue {
+    /** Start one refill near the tail; the HTTP request never owns the player mutex. */
+    private fun scheduleWaveExtension(queue: RestoredPlaybackQueue) {
         val current = player.currentMediaItemIndex
-        if (!app.autplay.application.recommendation.PersonalWaveSession.isPersonalQueue(queue.snapshot.sourceContextId) ||
+        if (!PersonalWaveSession.isPersonalQueue(queue.snapshot.sourceContextId) ||
             current !in queue.entries.indices || (current < queue.entries.size - 3 && hasDifferentSuccessor()) ||
-            player.repeatMode != Player.REPEAT_MODE_OFF) return queue
-        val settings = applicationNonSecretSettingsStore(applicationContext).settings.first()
-        if (settings.accountSignedOut) return queue
-        val binding = settings.activeUserId?.let { user ->
-            val device = settings.deviceId ?: return@let null
-            val profile = settings.activeServerProfileId ?: return@let null
-            ClientEventBinding(user, device, profile)
+            player.repeatMode != Player.REPEAT_MODE_OFF || waveExtensionJob?.isActive == true) return
+        val generation = queueGeneration
+        waveExtensionJob = scope.launch {
+            val store = applicationNonSecretSettingsStore(applicationContext)
+            val settings = store.settings.first()
+            if (settings.accountSignedOut) return@launch
+            val binding = settings.activeUserId?.let { user ->
+                val device = settings.deviceId ?: return@let null
+                val profile = settings.activeServerProfileId ?: return@let null
+                ClientEventBinding(user, device, profile)
+            }
+            val remote = if (binding != null && app.autplay.myWaveNetworkAvailable(applicationContext)) {
+                persistence.prepareWaveContinuation(queue, binding)?.let { request ->
+                    PersonalWaveQueue.fetchContinuation {
+                        AutPlayRuntime.serverFeatures(applicationContext, binding)
+                            .continueWave(request.session, request.excludedRecordingIds)
+                    }
+                }
+            } else null
+
+            stateMutex.withLock {
+                val active = restored ?: return@withLock
+                if (generation != queueGeneration || active.snapshot.queueSnapshotId != queue.snapshot.queueSnapshotId ||
+                    active.entries.lastOrNull()?.queueEntryId != queue.entries.last().queueEntryId ||
+                    player.repeatMode != Player.REPEAT_MODE_OFF) return@withLock
+                val latest = store.settings.first()
+                if (latest.accountSignedOut || latest.activeServerProfileId != settings.activeServerProfileId ||
+                    latest.activeUserId != settings.activeUserId || latest.deviceId != settings.deviceId ||
+                    latest.serverBaseUrl != settings.serverBaseUrl || latest.streamBaseUrl != settings.streamBaseUrl ||
+                    latest.m5Binding?.bindingCommitId != settings.m5Binding?.bindingCommitId) return@withLock
+
+                val additions = persistence.extendWave(
+                    queue.snapshot.queueSnapshotId, queue.entries.last().queueEntryId, queue.entries.size, binding,
+                    app.autplay.myWaveNetworkAvailable(applicationContext), remote,
+                )
+                if (additions.isEmpty()) return@withLock
+                val updated = active.copy(entries = active.entries + additions)
+                restored = updated
+                queueEntryIndices = updated.entries.mapIndexed { i, entry -> entry.queueEntryId to i }.toMap()
+                val resume = player.playbackState == Player.STATE_ENDED && player.playWhenReady && stopAfterQueueEntryId == null
+                player.addMediaItems(additions.map { placeholder(it.queueEntryId) })
+                if (resume) player.seekTo(queue.entries.size, 0L)
+                scheduleQueueResolution(updated, generation)
+                publishRuntimeState()
+            }
         }
-        val additions = persistence.extendWave(queue.snapshot.queueSnapshotId, queue.entries.last().queueEntryId,
-            queue.entries.size, binding, app.autplay.myWaveNetworkAvailable(applicationContext))
-        if (additions.isEmpty()) return queue
-        val updated = queue.copy(entries = queue.entries + additions)
-        restored = updated
-        queueEntryIndices = updated.entries.mapIndexed { i, entry -> entry.queueEntryId to i }.toMap()
-        val ended = player.playbackState == Player.STATE_ENDED && player.playWhenReady && stopAfterQueueEntryId == null
-        player.addMediaItems(additions.map { placeholder(it.queueEntryId) })
-        if (ended) player.seekTo(queue.entries.size, 0L)
-        return updated
     }
 
     private fun hasDifferentSuccessor(activePlayer: Player = player) =
@@ -1462,7 +1537,8 @@ class AutPlayPlaybackService : MediaSessionService() {
                     }
                     if (current != null && !isSameRestore) finalizeCurrentLocked(transitionMetrics)
                     val queue = restored ?: return@withLock
-                    scheduleQueueResolution(extendWaveIfNeeded(queue), queueGeneration)
+                    scheduleWaveExtension(queue)
+                    scheduleQueueResolution(queue, queueGeneration)
                     if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && player.currentMediaItem?.mediaId == mediaItem?.mediaId) {
                         // An explicit skip may leave a failed remote source for an already resolved local one.
                         settleCurrentSource(allowRetry = true)
@@ -1558,7 +1634,10 @@ class AutPlayPlaybackService : MediaSessionService() {
                     // Only finalize if no queued command has replaced the ended queue.
                     if (player.playbackState == Player.STATE_ENDED) {
                         finalizeCurrentLocked(capturePlayerMetrics())
-                        restored?.let { scheduleQueueResolution(extendWaveIfNeeded(it), queueGeneration) }
+                        restored?.let {
+                            scheduleWaveExtension(it)
+                            scheduleQueueResolution(it, queueGeneration)
+                        }
                     }
                 }
             }
@@ -1655,6 +1734,8 @@ class AutPlayPlaybackService : MediaSessionService() {
             ACTION_SET_SESSION_TASTE_EXCLUDED,
         )
         private const val PERIODIC_CHECKPOINT_MS = 15_000L
+        private const val ARTIST_PREFETCH_TIMEOUT_MS = 8_000L
+        private const val MAX_PREFETCH_ARTISTS = 3
         private const val TRANSITION_VOLUME_UPDATE_MS = 50L
         private const val MAX_CHECKPOINT_DELTA_MS = 300_000L
         private val ORDINARY_QUEUE_TYPES = setOf("USER", "SEARCH", "LIBRARY", "PLAYLIST")

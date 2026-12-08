@@ -11,7 +11,8 @@ class TrackMetadataTest {
         val names = metadata.names(rawTitle, "Unknown artist")
         assertEquals("\u042f \u0443\u0441\u0442\u0430\u043b.", names.title)
         assertEquals("\u041b\u0435\u0440\u0430 \u042f\u0441\u043a\u0435\u0432\u0438\u0447", names.artist)
-        assertEquals("Song - Live", metadata.names("Song - Live", "Unknown artist").title)
+        assertEquals("Song", metadata.names("Song - Live", "Unknown artist").title)
+        assertEquals("Song - Live", metadata.names("Song - Live", "Unknown artist", displayOnly = false).title)
         assertEquals("Live and Let Die", metadata.names("Paul McCartney - Live and Let Die", "Unknown artist").title)
         assertEquals("Song - Side B", metadata.names("Song - Side B", "Known Artist").title)
 
@@ -41,8 +42,30 @@ class TrackMetadataTest {
         assertEquals("По разные стороны", cached("SOURCE_NATIVE", false).names(title, "Максим Свобода").title)
         assertEquals(title, cached("USER", true).names(title, "Максим Свобода").title)
         val speed = "молчи speed up"
-        assertEquals("молчи (Sped Up)", cached("SOURCE_LABEL", false, speed, "display-v7").names(speed, "кис-кис").title)
+        val speedMetadata = cached("SOURCE_LABEL", false, speed, "display-v7")
+        assertEquals("молчи", speedMetadata.names(speed, "кис-кис").title)
+        assertEquals("молчи (Sped Up)", speedMetadata.names(speed, "кис-кис", displayOnly = false).title)
         assertEquals(speed, cached("USER", true, speed, "display-v7").names(speed, "кис-кис").title)
+        val premiere = "Song (Acoustic) | ОФИЦИАЛЬНАЯ ПРЕМЬЕРА ТРЕКА"
+        assertEquals("Song", cached("SOURCE_NATIVE", false, premiere, "display-v9").names("01.mp3", "Artist").title)
+        assertEquals(premiere, cached("SOURCE_NATIVE", true, premiere, "display-v9").names("01.mp3", "Artist").title)
+        assertEquals(premiere, cached("MUSICBRAINZ", false, premiere, "display-v9").names("01.mp3", "Artist").title)
+        val promo = "Song (Acoustic) — Новинка 2026"
+        assertEquals("Song", cached("SOURCE_NATIVE", false, promo, "display-v9").names("01.mp3", "Artist").title)
+        assertEquals(promo, cached("USER", true, promo, "display-v9").names("01.mp3", "Artist").title)
+    }
+
+    @Test fun downloadedTitlesHideSourceNoticesAndVersionsAtReadTime() {
+        val downloaded = "Курорт (Премьера клипа, 2020) (Live) [Official Snippet]"
+        val value = TrackMetadata.decode(Json.parseToJsonElement(
+            """{"revision":1,"state":"READY","fields":{"title":"$downloaded"},"provenance":
+                {"title":{"source":"EMBEDDED","source_id":"download"}}}"""
+        ).jsonObject)
+        assertEquals("Курорт", value.names("01.mp3", "Artist").title)
+        assertEquals("Курорт (Live) [Official Snippet]", value.names("01.mp3", "Artist", displayOnly = false).title)
+        assertEquals(downloaded, value.text("title"))
+        val filename = "Artist_-_Song_(Original_Mix)_[Preview].mp3"
+        assertEquals("Song", (null as TrackMetadata?).names(filename, null).title)
     }
 
     @Test fun cachedSiteCreditsRefreshOnlyForProvisionalMetadata() {

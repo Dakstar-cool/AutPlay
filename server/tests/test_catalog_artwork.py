@@ -1,8 +1,14 @@
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
-from autplay.application.catalog_artwork import inherit_catalog_images
+import pytest
+from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
+from autplay.application.catalog_artwork import (
+    attach_images,
+    inherit_catalog_images,
+    legacy_cover_status,
+)
 from autplay.domain.catalog_artwork import (
     ArtMatch,
     catalogue_api_url,
@@ -11,6 +17,7 @@ from autplay.domain.catalog_artwork import (
     native_image_host,
     search_url,
 )
+from sqlalchemy.orm import Session
 
 
 def require_match(match: ArtMatch | None) -> ArtMatch:
@@ -79,6 +86,57 @@ def test_featured_credit_may_move_between_artist_and_title_without_losing_versio
     assert match_artwork([single], "Song", "Artist feat. Guest", "Original", 200000) is None
     assert match_artwork([single], "Song (Live)", "Artist feat. Other", "Original", 200000) is None
     assert match_artwork([single], "Song (Live)", "Artist", "Original", 200000) is None
+
+
+@pytest.mark.parametrize(
+    ("document", "status"),
+    [
+        ({}, "eligible"),
+        ({"artwork_source": {"source": "EMBEDDED"}}, "eligible"),
+        ({"artwork_source": {"source": "EMBEDDED", "locked": True}}, "protected"),
+        ({"artwork_source": {"source": "USER"}}, "protected"),
+        ({"selection": {"candidate_id": "selected"}}, "protected"),
+        ({"provenance": {"album": {"locked": True}}}, "protected"),
+        ({"artwork_source": {"source": "SOURCE_NATIVE"}}, "other_source"),
+        ({"artwork_source": {"source": "PUBLIC_CATALOG"}}, "other_source"),
+    ],
+)
+def test_legacy_cover_can_only_be_replaced_by_a_confirmed_match(
+    document: dict[str, Any], status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_sha, new_sha = "a" * 64, "b" * 64
+    row = TrackMetadataRow(
+        document=document | {"fields": {"album": "Original"}}, artwork_sha256=old_sha
+    )
+    exact = require_match(
+        match_artwork([track(cover=cdn("cover", "b"))], "Song (Live)", "Artist", "Original", 200000)
+    )
+    different_album = require_match(
+        match_artwork(
+            [track(album="Other", cover=cdn("cover", "c"))],
+            "Song (Live)",
+            "Artist",
+            "Other",
+            200000,
+        )
+    )
+    monkeypatch.setattr("autplay.application.catalog_artwork.store_image", lambda *_: new_sha)
+    session = cast(Session, None)
+    assert legacy_cover_status(None, row.document) == "missing"
+    assert legacy_cover_status(old_sha, row.document) == status
+    assert not attach_images(session, row, exact, b"cover", None)
+    assert not attach_images(session, row, different_album, b"cover", None, replace_legacy=True)
+    assert not attach_images(session, row, exact, None, None, replace_legacy=True)
+    assert row.artwork_sha256 == old_sha
+
+    changed = attach_images(session, row, exact, b"cover", None, replace_legacy=True)
+    assert changed == (status == "eligible")
+    if changed:
+        assert row.artwork_sha256 == new_sha
+        assert row.document["artwork_source"]["replaces_legacy_cover"] == old_sha
+        assert not attach_images(session, row, exact, b"cover", None, replace_legacy=True)
+    else:
+        assert row.artwork_sha256 == old_sha
 
 
 def test_video_credit_and_dated_language_tag_in_artwork_queries() -> None:

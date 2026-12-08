@@ -60,6 +60,10 @@ class MediaValidationError(VaultError):
     code = "media_validation_failed"
 
 
+class NonTrackLabelError(MediaValidationError):
+    code = "non_track_label"
+
+
 class MediaToolTimeoutError(MediaValidationError):
     code = "media_tool_timeout"
 

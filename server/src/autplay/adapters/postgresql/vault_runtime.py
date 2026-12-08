@@ -51,7 +51,13 @@ from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.adapters.postgresql.resource_upload_guard import (
     require_upload_writer,
 )
-from autplay.adapters.postgresql.shared_catalog import ACCOUNT_CATALOG, PUBLISHED_AUDIO
+from autplay.adapters.postgresql.shared_catalog import (
+    ACCOUNT_CATALOG,
+    OWNER_AUDIO,
+    PUBLISHED_AUDIO,
+    account_catalog,
+    owner_catalog_download,
+)
 from autplay.adapters.postgresql.upload_cleanup import queue_upload_cleanup
 from autplay.application.job_worker import JobLeaseLost
 from autplay.application.music_library import MusicLibraryService
@@ -68,6 +74,7 @@ from autplay.application.vault_uploads import (
     VaultNotFoundError,
     VaultPrincipal,
 )
+from autplay.domain.acquisition_policy import has_non_track_label
 from autplay.domain.discovery import AcquisitionAuthorizationReceipt, DiscoveryError
 from autplay.domain.ingest_execution import IngestExecutionStatus
 from autplay.domain.jobs import JobKey, LeaseFence, RetryableJobError
@@ -77,6 +84,7 @@ from autplay.domain.vault import (
     AudioTechnicalMetadata,
     ChromaprintEvidence,
     ChunkWriteResult,
+    NonTrackLabelError,
     OpaqueStorageKey,
     Sha256Digest,
     VaultLimits,
@@ -477,6 +485,9 @@ class PostgresVaultRuntime(UploadRepository):
         if session.actor_kind != "DEVICE" and not self._source_commit_authorized(session):
             self._quarantine_finalize_conflict(session, code="source_authorization_unavailable")
             return "SOURCE_UNAVAILABLE"
+        recording = self._session.get(RecordingRow, session.target_recording_id)
+        if recording and has_non_track_label(recording.title, f"({recording.version_text or ''})"):
+            raise NonTrackLabelError
         existing = self._session.execute(
             select(VaultObjectRow)
             .where(VaultObjectRow.sha256 == verified.sha256.value)
@@ -855,6 +866,59 @@ class PostgresVaultRuntime(UploadRepository):
         # a corrupt, unverified, redirected, deleted, or otherwise unservable Variant.
         self._resolve_owner_stream(owner_user_id, audio_variant_id, include_catalog=include_catalog)
         return audio_variant_id
+
+    def resolve_device_playback_variants(
+        self, owner_user_id: UUID, refs: list[UUID]
+    ) -> dict[UUID, UUID]:
+        """Resolve one offline page with a single scan of the owner's download history."""
+        if not refs:
+            return {}
+        matches = owner_catalog_download(":owner", "ARRAY(SELECT external_id FROM linked_mbids)")
+        catalog = account_catalog("SELECT * FROM download_matches")
+        rows = self._session.execute(
+            text(f"""
+                WITH requested AS MATERIALIZED (
+                    SELECT * FROM library.user_track_ref ref
+                    WHERE ref.user_id=:owner AND ref.user_track_ref_id=ANY(:refs)
+                      AND ref.deleted_at IS NULL
+                ), direct AS MATERIALIZED (
+                    SELECT ref.user_track_ref_id, cv.audio_variant_id
+                    FROM requested ref
+                    JOIN library.library_entry entry USING(user_track_ref_id, user_id)
+                    JOIN vault.recording_canonical_variant cv USING(recording_id)
+                    WHERE ref.resolution_status='RESOLVED' AND entry.removed_at IS NULL
+                ), fallback_refs AS MATERIALIZED (
+                    SELECT user_track_ref_id FROM requested
+                    EXCEPT SELECT user_track_ref_id FROM direct
+                ), linked_mbids AS MATERIALIZED (
+                    SELECT DISTINCT x.external_id FROM fallback_refs
+                    JOIN library.user_track_ref_external_reference link USING(user_track_ref_id)
+                    JOIN identity.external_reference x USING(external_reference_id)
+                    JOIN identity.source_provider p USING(provider_id)
+                    WHERE link.relation_role='IMPORT_EVIDENCE' AND p.provider_key='musicbrainz'
+                      AND p.deleted_at IS NULL AND x.external_entity_type='RECORDING'
+                      AND x.deleted_at IS NULL
+                ), download_matches AS MATERIALIZED ({matches}), candidates AS MATERIALIZED (
+                    SELECT * FROM direct
+                    UNION ALL
+                    SELECT catalog.user_track_ref_id, catalog.audio_variant_id
+                    FROM ({catalog}) catalog JOIN fallback_refs USING(user_track_ref_id)
+                    WHERE catalog.user_id=:owner
+                )
+                SELECT DISTINCT ON (user_track_ref_id) user_track_ref_id, audio_variant_id
+                FROM candidates c
+                WHERE EXISTS (SELECT FROM ({OWNER_AUDIO}) own
+                              WHERE own.user_id=:owner AND own.audio_variant_id=c.audio_variant_id)
+                   OR (EXISTS (SELECT FROM account.user_account actor
+                               WHERE actor.user_id=:owner AND actor.status='ACTIVE'
+                                 AND actor.deleted_at IS NULL)
+                       AND EXISTS (SELECT FROM ({PUBLISHED_AUDIO}) published
+                                   WHERE published.audio_variant_id=c.audio_variant_id))
+                ORDER BY user_track_ref_id, audio_variant_id
+            """),
+            {"owner": owner_user_id, "refs": refs},
+        )
+        return {ref: variant for ref, variant in rows}
 
     def _lock_publication_object(self, object_id: UUID) -> None:
         self._session.execute(

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_screen_title">Settings</string>
     <string name="settings_account_devices">Account and devices</string>
     <string name="settings_sound_playback">Sound and playback</string>
     <string name="settings_phone_music">Music on this phone</string>
@@ -15,10 +16,17 @@
     <string name="admission_account_conflict">The administrator approved a different account. Your account on this phone has been preserved. Cancel this request, then connect your account with its password or sign out before using the server account.</string>
     <string name="account_sign_out">Sign out</string>
     <string name="account_sign_in">Sign in</string>
-    <string name="account_sign_out_explanation">Sign out on this phone. Your account and data are kept. Enter your password to sign in again.</string>
-    <string name="account_session_failed">Could not complete the action. Check your password and finish or cancel any pending connection. An account with data cannot be removed here.</string>
-    <string name="account_remove_empty_local">Remove empty local account</string>
-    <string name="account_remove_empty_explanation">Permanently remove this newly created account from this phone. This is available only if it has never connected to a server and has no music, playlists or history. Enter its password to confirm.</string>
+    <string name="account_sign_out_explanation">You will return to sign-in on this phone. Your library and history will be kept.</string>
+    <string name="account_show_password">Show password</string>
+    <string name="account_hide_password">Hide password</string>
+    <string name="account_sign_in_offline">Open saved account offline</string>
+    <string name="account_sign_in_server">Connect to a server</string>
+    <string name="account_sign_in_hint">Choose the server where your account is saved, or scan its QR code.</string>
+    <string name="account_qr_invalid">This QR code does not contain a server address. Scan the server connection QR code.</string>
+    <string name="account_sign_in_mismatch">A different account is saved in this installation. Use its ID here, or connect another account in a separate installation.</string>
+    <string name="account_setup_sign_in">Set up password sign-in</string>
+    <string name="account_setup_sign_in_hint">Save a password for this server account to sign in with the same ID on another device.</string>
+    <string name="account_sign_out_failed">Could not sign out. Finish or cancel any account connection in progress and try again.</string>
     <string name="nav_profile_settings">Profile and settings</string>
     <string name="action_open_profile_settings">Open profile and settings</string>
     <string name="settings_profile_summary">Listening stats and friends</string>
@@ -35,4 +43,8 @@
     <string name="home_recent_additions">Recently added</string>
     <string name="home_full_history">Full history</string>
     <string name="home_downloaded_tracks">Downloaded to this device</string>
+    <string name="account_offline_password_invalid">The offline password is incorrect.</string>
+    <string name="account_sign_in_check_credentials">Check your ID and password. For an account connected by phone QR, set up password sign-in on the connected phone first.</string>
+    <string name="account_sign_out_setup_hint">Set up password sign-in before leaving if you plan to sign back in with your ID and password.</string>
+    <string name="settings_interface_animations">Interface animations</string>
 </resources>

@@ -7,21 +7,66 @@ import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.await
+import app.autplay.AutPlayRuntime
 import app.autplay.application.artist.ArtistSummary
+import app.autplay.application.server.ServerFeatureHttpException
+import app.autplay.application.sync.ClientEventBinding
 import app.autplay.download.ArtistDownloadTarget
 import app.autplay.download.CollectionDownloadStore
 import app.autplay.work.CatalogDownloadProgress
+import app.autplay.work.CatalogDownloadWorker
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.json.jsonPrimitive
 
 internal data class ActiveArtistDownload(
     val target: ArtistDownloadTarget,
     val running: Boolean,
     val progress: CatalogDownloadProgress?,
+    val waitReason: String? = null,
 )
+
+internal enum class ArtistDownloadCommand(val wire: String) {
+    Pause("pause"), Resume("resume"), Cancel("cancel"),
+}
+
+internal suspend fun controlArtistDownload(
+    context: Context, binding: ClientEventBinding, target: ArtistDownloadTarget, command: ArtistDownloadCommand,
+) {
+    val operation = target.operationId
+    val manager = WorkManager.getInstance(context)
+    val work = CatalogDownloadWorker.workName(operation, start = true)
+    val store = CollectionDownloadStore(context)
+    val server = AutPlayRuntime.serverFeatures(context, binding)
+    if (command == ArtistDownloadCommand.Resume) manager.cancelUniqueWork(work).await()
+    val phase = try {
+        server.catalogDownload(operation, command.wire).getValue("phase").jsonPrimitive.content
+    } catch (error: ServerFeatureHttpException) {
+        if (command != ArtistDownloadCommand.Cancel || error.errorCode != "catalog_download_missing") throw error
+        manager.cancelUniqueWork(work).await()
+        try {
+            server.catalogDownload(operation, command.wire).getValue("phase").jsonPrimitive.content
+        } catch (missing: ServerFeatureHttpException) {
+            if (missing.errorCode != "catalog_download_missing") throw missing
+            "cancelled"
+        }
+    }
+    when (phase) {
+        "paused", "cancelled" -> {
+            store.setArtistPhase(operation, phase)
+            manager.cancelUniqueWork(work).await()
+        }
+        else -> if (command == ArtistDownloadCommand.Resume) {
+            CatalogDownloadWorker.enqueue(context, binding.serverProfileId.value, binding.userId.value,
+                operation, "artist", target.artistId, alternatives = false, start = true).await()
+            store.setArtistPhase(operation, null)
+        }
+    }
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @Composable
@@ -36,11 +81,15 @@ internal fun rememberActiveArtistDownloads(
             CollectionDownloadStore(app).pendingArtists(profile, user).flatMapLatest { targets ->
                 if (targets.isEmpty()) return@flatMapLatest flowOf(emptyList())
                 combine(targets.map { target ->
-                    work.getWorkInfosForUniqueWorkFlow("catalog-download:" + target.operationId + ":true").map { workers ->
+                    work.getWorkInfosForUniqueWorkFlow(CatalogDownloadWorker.workName(target.operationId, start = true)).map { workers ->
                         val active = workers.firstOrNull { it.state == WorkInfo.State.RUNNING }
                             ?: workers.firstOrNull { !it.state.isFinished }
-                        active?.let { ActiveArtistDownload(target, it.state == WorkInfo.State.RUNNING,
-                            CatalogDownloadProgress.from(it.progress)) }
+                        val progress = active?.progress?.let(CatalogDownloadProgress::from)
+                        if (active == null && !target.paused) null else ActiveArtistDownload(
+                            target, active?.state == WorkInfo.State.RUNNING,
+                            progress ?: workers.firstNotNullOfOrNull { CatalogDownloadProgress.from(it.outputData) },
+                            CatalogDownloadProgress.currentWait(active, progress),
+                        )
                     }
                 }) { downloads -> downloads.filterNotNull() }
             }

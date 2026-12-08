@@ -10,7 +10,6 @@
     <string name="portable_account_create">Create account</string>
     <string name="portable_account_connect">Connect this account</string>
     <string name="portable_account_sign_in">Sign in to existing account</string>
-    <string name="portable_account_copy_to_server">Save account to server</string>
     <string name="portable_account_save_recovery">Save recovery file</string>
     <string name="portable_account_recovery_unsaved">Keep a recovery file or code separately from this phone. The file also preserves access to servers that still use a previous account key.</string>
     <string name="portable_account_show_code">Show recovery code</string>

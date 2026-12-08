@@ -64,6 +64,7 @@ internal fun HomeWaveWheel(
     val initial = (Int.MAX_VALUE / 2 / choices.size) * choices.size
     val wheel = rememberLazyListState(initialFirstVisibleItemIndex = initial)
     val scope = rememberCoroutineScope()
+    val animateScroll = rememberInterfaceAnimationsEnabled()
     val centerIndex by remember(wheel) {
         derivedStateOf {
             val layout = wheel.layoutInfo
@@ -101,7 +102,9 @@ internal fun HomeWaveWheel(
                             .then(if (selected) Modifier.border(2.dp, lerp(choice.tint, Color.White, .5f), CircleShape) else Modifier)
                             .selectable(selected, role = Role.RadioButton, onClick = {
                                 if (frozen == null) frozen = order.toList()
-                                scope.launch { wheel.animateScrollToItem(index) }
+                                scope.launch {
+                                    if (animateScroll) wheel.animateScrollToItem(index) else wheel.scrollToItem(index)
+                                }
                             })
                             .heightIn(min = 84.dp).padding(horizontal = 6.dp, vertical = 14.dp),
                         contentAlignment = Alignment.Center,

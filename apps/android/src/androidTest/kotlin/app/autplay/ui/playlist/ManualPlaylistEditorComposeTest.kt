@@ -1,11 +1,18 @@
 package app.autplay.ui.playlist
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
+import app.autplay.application.library.CorePlaylistDetail
+import app.autplay.application.library.CorePlaylistDetailEntry
 import app.autplay.ui.AutPlayTheme
+import app.autplay.ui.CoreProductDetailScreen
+import app.autplay.ui.CoreProductDetailUiState
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -33,28 +40,66 @@ class ManualPlaylistEditorComposeTest {
         }
 
         composeRule.onNodeWithTag("playlist-hub-list")
-            .performScrollToNode(androidx.compose.ui.test.hasTestTag("playlist-open-playlist-199"))
+            .performScrollToNode(hasTestTag("playlist-open-playlist-199"))
         composeRule.onNodeWithTag("playlist-open-playlist-199").performClick()
-
         assertEquals("playlist-199", opened.get())
     }
 
     @Test
-    fun largePlaylistKeepsLastExactEntryReachable() {
-        val entries = (0 until 1_000).map { index ->
-            ManualPlaylistEntryUi("entry-$index", "track-$index", "Track $index")
+    fun lazilyEditsTheExactEntryAcrossPagesIncludingDuplicates() {
+        val entries = (0 until 105).map { index ->
+            CorePlaylistDetailEntry("entry-$index", "repeat-${index % 2}", "Track $index", "Artist", null, false)
         }
+        val moved = AtomicReference<Pair<String, String?>?>()
         composeRule.setContent {
+            val scope = rememberCoroutineScope()
+            var rows by remember { mutableStateOf(entries) }
+            val removals = remember { PendingPlaylistRemovals(scope, commit = { id ->
+                rows = rows.filterNot { it.localPlaylistEntryId == id }
+            }, onError = { error("Removal failed") }) }
             AutPlayTheme {
-                ManualPlaylistEditor(
-                    playlist = ManualPlaylistUi("large", "Large", entries = entries),
-                    actions = ManualPlaylistActions(),
-                )
+                CoreProductDetailScreen(CoreProductDetailUiState(target = null,
+                    playlist = CorePlaylistDetail("large", "Large", null, "MANUAL", rows),
+                    pendingPlaylistRemovals = removals),
+                    manualPlaylistActions = ManualPlaylistActions(moveEntryBefore = { id, before -> moved.set(id to before) }))
             }
         }
 
-        composeRule.onNodeWithTag("playlist-entry-list")
-            .performScrollToNode(androidx.compose.ui.test.hasTestTag("playlist-entry-entry-999"))
-        composeRule.onNodeWithTag("playlist-entry-entry-999").assertIsDisplayed()
+        val list = composeRule.onNodeWithTag("collection-details")
+        composeRule.onNodeWithTag("playlist-toggle-edit").performClick()
+        list.performScrollToIndex(62)
+        composeRule.onNodeWithTag("playlist-entry-entry-63").assertIsDisplayed()
+        composeRule.onNodeWithTag("playlist-remove-entry-63").performClick()
+        composeRule.onNodeWithTag("playlist-entry-entry-63").assertDoesNotExist()
+        composeRule.onNodeWithTag("playlist-entry-entry-65").assertIsDisplayed()
+        composeRule.onNodeWithTag("playlist-remove-undo").onChildren().filterToOne(hasClickAction()).performClick()
+        composeRule.onNodeWithTag("playlist-entry-entry-63").assertIsDisplayed()
+
+        val handle = composeRule.onNodeWithTag("playlist-drag-entry-63")
+        val third = composeRule.onNodeWithTag("playlist-drag-entry-65").fetchSemanticsNode()
+        val delta = third.boundsInRoot.center.y - handle.fetchSemanticsNode().boundsInRoot.center.y
+        handle.performTouchInput {
+            down(center)
+            moveBy(Offset(0f, delta + 12f), delayMillis = 16)
+            up()
+        }
+        composeRule.runOnIdle { assertEquals("entry-63" to "entry-66", moved.get()) }
+    }
+    @Test
+    fun keepsVisibleEntryAndOffsetWhenSyncInsertsBeforeIt() {
+        fun row(index: Int) = CorePlaylistDetailEntry("entry-$index", "repeat", "Track $index", "Artist", null, false)
+        val rows = mutableStateOf((0 until 155).map(::row))
+        composeRule.setContent {
+            AutPlayTheme {
+                CoreProductDetailScreen(CoreProductDetailUiState(target = null,
+                    playlist = CorePlaylistDetail("sync", "Sync", null, "MANUAL", rows.value)))
+            }
+        }
+        composeRule.onNodeWithTag("collection-details").performScrollToIndex(80)
+        val anchor = composeRule.onNodeWithTag("playlist-entry-entry-79")
+        val distanceFromTop = anchor.fetchSemanticsNode().boundsInRoot.top
+        composeRule.runOnIdle { rows.value = (-4 until 0).map(::row) + rows.value }
+        anchor.assertIsDisplayed()
+        assertEquals(distanceFromTop, anchor.fetchSemanticsNode().boundsInRoot.top, 1f)
     }
 }

@@ -17,7 +17,8 @@ from typing import Any, Final
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import rfc8785
-from sqlalchemy import Engine, String, cast, delete, func, select, text, true
+from sqlalchemy import Engine, String, Uuid, bindparam, cast, delete, func, select, text, true
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -53,12 +54,23 @@ from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.application.metadata_projection import metadata_view
 from autplay.domain.auth import Principal
+from autplay.domain.recommendations import FAVORITES_PLAYBACK_SOURCE
 
 _MAX_PAYLOAD_BYTES: Final = 262_144
 _MAX_BATCH: Final = 100
 _MAX_PULL: Final = 500
 _EVENT_INSERT_BATCH: Final = 500
 _BOOTSTRAP_INSERT_BATCH: Final = 1_000
+_BOOTSTRAP_CLEANUP_BATCH: Final = 10_000
+_INSERT_BOOTSTRAP_ITEMS = text("""
+    INSERT INTO sync.bootstrap_snapshot_item
+        (snapshot_id, ordinal, aggregate_type, aggregate_id, server_row_version, payload)
+    SELECT :snapshot_id, ordinal, aggregate_type, aggregate_id, server_row_version, payload
+    FROM jsonb_to_recordset(:items) AS item (
+        ordinal bigint, aggregate_type text, aggregate_id uuid,
+        server_row_version bigint, payload jsonb
+    )
+""").bindparams(bindparam("snapshot_id", type_=Uuid()), bindparam("items", type_=JSONB()))
 _OWNER_RECORDING_PAGE_SIZE: Final = 100
 CATALOG_EDITION_V1: Final = "CATALOG_EDITION_V1"
 PERSONAL_LIBRARY_V1: Final = "PERSONAL_LIBRARY_V1"
@@ -334,6 +346,43 @@ class OpaqueCursor:
             return ordinal
         except ValueError, TypeError, KeyError, json.JSONDecodeError, UnicodeDecodeError:
             raise SyncError("BOOTSTRAP_SNAPSHOT_INVALID") from None
+
+
+def cleanup_expired_bootstrap_snapshots(
+    sessions: sessionmaker[Session],
+    *,
+    now: datetime | None = None,
+    limit: int = _BOOTSTRAP_CLEANUP_BATCH,
+) -> int:
+    """Remove one bounded batch from a snapshot whose continuation token has expired."""
+    if not 1 <= limit <= _BOOTSTRAP_CLEANUP_BATCH:
+        raise ValueError("invalid bootstrap cleanup batch size")
+    cutoff = _now() if now is None else now
+    with sessions.begin() as session:
+        snapshot = session.scalar(
+            select(BootstrapSessionRow)
+            .where(BootstrapSessionRow.expires_at <= cutoff)
+            .order_by(BootstrapSessionRow.expires_at, BootstrapSessionRow.snapshot_id)
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        if snapshot is None:
+            return 0
+        items = BootstrapSnapshotItemRow
+        batch = (
+            select(items.ordinal)
+            .where(items.snapshot_id == snapshot.snapshot_id)
+            .order_by(items.ordinal)
+            .limit(limit)
+        )
+        removed = session.scalars(
+            delete(items)
+            .where(items.snapshot_id == snapshot.snapshot_id, items.ordinal.in_(batch))
+            .returning(items.ordinal)
+        ).all()
+        if len(removed) < limit:
+            session.delete(snapshot)
+        return len(removed)
 
 
 class SyncService:
@@ -641,6 +690,20 @@ class SyncService:
             feedback = _enum(payload, "explicit_feedback", {"NONE", "LIKE", "DISLIKE"})
             if origin == "RECOMMENDED" and attribution is None:
                 raise ValueError("recommendation required")
+            # The journal occurrence is when playback closed. Newer clients send its start too.
+            occurred_at = event["occurred_at"]
+            started_at = occurred_at
+            started_ms = payload.get("started_at_ms")
+            if payload.get("playback_source") == FAVORITES_PLAYBACK_SOURCE and (
+                origin != "ORGANIC" or attribution is not None or started_ms is None
+            ):
+                raise ValueError("invalid Favorites playback source")
+            if started_ms is not None:
+                if type(started_ms) is not int or not 0 <= started_ms <= int(
+                    occurred_at.timestamp() * 1000
+                ):
+                    raise ValueError("started_at_ms")
+                started_at = datetime.fromtimestamp(started_ms / 1000, UTC)
             played = _nonnegative_bounded(payload, "played_ms", 604_800_000)
             duration = _nullable_range(payload, "track_duration_ms", 1, 604_800_000)
             ratio = payload.get("completion_ratio")
@@ -650,14 +713,16 @@ class SyncService:
                 raise ValueError("excluded")
         except KeyError, TypeError, ValueError, SyncError, _ProjectionConflict:
             return _rejected(event, "REQUEST_VALIDATION_FAILED", request_id)
-        session.add(
-            ListeningEventRow(
-                listening_event_id=event["event_id"],
+        event_id = event["event_id"]
+        inserted = session.scalar(
+            pg_insert(ListeningEventRow)
+            .values(
+                listening_event_id=event_id,
                 user_id=principal.user_id,
                 device_id=principal.device_id,
                 user_track_ref_id=ref.user_track_ref_id,
                 recording_id=recording,
-                started_at=event["occurred_at"],
+                started_at=started_at,
                 played_ms=played,
                 track_duration_ms=duration,
                 completion_ratio=ratio,
@@ -668,7 +733,28 @@ class SyncService:
                 excluded_from_taste=payload["excluded_from_taste"],
                 created_at=_now(),
             )
+            .on_conflict_do_nothing(index_elements=[ListeningEventRow.listening_event_id])
+            .returning(ListeningEventRow.listening_event_id)
         )
+        if inserted is None:
+            # Portable account sync can save the same playback before its native journal arrives.
+            existing = session.get(ListeningEventRow, event_id)
+            if (
+                existing is None
+                or existing.user_id != principal.user_id
+                or existing.played_ms != played
+                or abs(existing.started_at - started_at) >= timedelta(milliseconds=1)
+            ):
+                return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
+            if existing.user_track_ref_id != ref.user_track_ref_id:
+                existing_ref = session.get(UserTrackRefRow, existing.user_track_ref_id)
+                if (
+                    existing_ref is None
+                    or ref.recording_id is None
+                    or existing_ref.recording_id != ref.recording_id
+                ):
+                    return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
+                payload = {**payload, "server_user_track_ref_id": str(existing.user_track_ref_id)}
         session.add(
             SyncEventRow(
                 event_id=event["event_id"],
@@ -735,7 +821,24 @@ class SyncService:
                     )
                 session.flush()
         except _ProjectionConflict:
-            return _conflict(event)
+            conflict = _conflict(event)
+            if event["event_type"] == "PLAYLIST_ENTRY_MOVED":
+                conflicting_entry = session.scalar(
+                    select(PlaylistEntryRow)
+                    .join(PlaylistRow, PlaylistRow.playlist_id == PlaylistEntryRow.playlist_id)
+                    .where(
+                        PlaylistEntryRow.playlist_entry_id == event["aggregate_id"],
+                        PlaylistEntryRow.removed_at.is_(None),
+                        PlaylistRow.owner_user_id == principal.user_id,
+                        PlaylistRow.deleted_at.is_(None),
+                    )
+                )
+                if conflicting_entry is not None:
+                    conflict["conflict"]["server_snapshot"] = {
+                        "position_key": conflicting_entry.position_key,
+                        "server_row_version": conflicting_entry.row_version,
+                    }
+            return conflict
         except KeyError, TypeError, ValueError:
             return _rejected(event, "REQUEST_VALIDATION_FAILED", request_id)
         version = int(getattr(row, "row_version", 1))
@@ -1204,6 +1307,7 @@ class SyncService:
                     expires_at=_now() + timedelta(hours=1),
                 )
                 session.add(snapshot)
+                session.flush()
                 snapshot_id = snapshot.snapshot_id
                 projections = _bootstrap_projections(
                     session,
@@ -1215,27 +1319,23 @@ class SyncService:
                     ),
                     include_preferences=PERSONAL_LIBRARY_V2 in snapshot.capabilities,
                 )
-                snapshot_rows = [
-                    {
-                        "snapshot_id": snapshot.snapshot_id,
-                        "ordinal": ordinal,
-                        "aggregate_type": item[0],
-                        "aggregate_id": item[1],
-                        "server_row_version": item[2],
-                        "payload": item[3],
-                    }
-                    for ordinal, item in enumerate(projections, start=1)
-                ]
-                # A large owner library can contain tens of thousands of rows.  ORM
-                # unit-of-work inserts turn the first bootstrap into thousands of
-                # round trips, long enough for a mobile client to abandon the call.
-                # Keep each SQL statement bounded while materializing the same
-                # immutable snapshot in bulk inside this transaction.
-                for start in range(0, len(snapshot_rows), _BOOTSTRAP_INSERT_BATCH):
-                    session.execute(
-                        pg_insert(BootstrapSnapshotItemRow).values(
-                            snapshot_rows[start : start + _BOOTSTRAP_INSERT_BATCH]
+                # Bind each batch as one value so SQL compilation does not scale
+                # with the number of fields in a large snapshot.
+                for start in range(0, len(projections), _BOOTSTRAP_INSERT_BATCH):
+                    batch = [
+                        {
+                            "ordinal": ordinal,
+                            "aggregate_type": kind,
+                            "aggregate_id": str(identity),
+                            "server_row_version": version,
+                            "payload": payload,
+                        }
+                        for ordinal, (kind, identity, version, payload) in enumerate(
+                            projections[start : start + _BOOTSTRAP_INSERT_BATCH], start=start + 1
                         )
+                    ]
+                    session.execute(
+                        _INSERT_BOOTSTRAP_ITEMS, {"snapshot_id": snapshot_id, "items": batch}
                     )
             else:
                 existing_snapshot = session.get(BootstrapSessionRow, snapshot_id)

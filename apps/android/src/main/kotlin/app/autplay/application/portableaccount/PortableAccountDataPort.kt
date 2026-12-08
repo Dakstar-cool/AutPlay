@@ -55,7 +55,8 @@ class OkHttpPortableAccountDataTransport(
     }
 
     override suspend fun download(accountId: String, source: String, after: PortableDataCursor): PortableDataPage {
-        PortableAccountDataCodec.uuid(accountId); require(source in PortableAccountDataCodec.sources)
+        PortableAccountDataCodec.uuid(accountId)
+        require(source in PortableAccountDataCodec.sources || source == PortableAccountDataCodec.ARTIST_PREFERENCES_SOURCE)
         validateCursor(after)
         val url = endpoint.newBuilder().addQueryParameter("source", source).addQueryParameter("after_time", after.time).addQueryParameter("after_id", after.id).build()
         val result = request(Request.Builder().url(url), null)

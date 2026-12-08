@@ -48,6 +48,10 @@
         <item quantity="other">%d items need attention</item>
     </plurals>
     <string name="home_recommendations">For you</string>
+    <string name="home_recommendation_less">Less like this</string>
+    <string name="home_recommendation_more">More like this</string>
+    <string name="home_recommendation_hint">Use the thumbs to ask for more or fewer tracks like this in your recommendations.</string>
+    <string name="home_recommendation_hint_dismiss">Got it</string>
     <string name="home_empty_releases">No relevant new releases yet</string>
 
     <string name="search_hint">Search your library</string>
@@ -70,9 +74,25 @@
     <string name="library_add_local_success">Added “%1$s” to the local collection</string>
     <string name="library_empty_body">Choose a music folder or add a local track to get started.</string>
     <string name="library_unknown_artist">Unknown artist</string>
+    <string name="library_untitled_track">Title unavailable</string>
     <string name="library_on_device">On device</string>
     <string name="library_on_device_empty">No audio files from this device yet</string>
     <string name="library_favorites_shortcut">Favorites</string>
+    <string name="library_liked_title">Liked songs</string>
+    <string name="library_collection_wave">My collection wave</string>
+    <string name="library_wave_empty">There are no playable tracks for a wave in your collection yet.</string>
+    <string name="library_most_listened_artists">Favorite artists</string>
+    <string name="library_artist_listened_minutes">%d min</string>
+    <string name="library_artist_listened_half_hours">%d.5 hours</string>
+    <string name="library_artist_listened_up">Listened more in the last 7 days</string>
+    <string name="library_artist_listened_down">Listened less in the last 7 days</string>
+    <string name="library_artist_listened_equal">Listening time stayed the same</string>
+    <plurals name="library_artist_listened_hours">
+        <item quantity="one">%d hour</item>
+        <item quantity="other">%d hours</item>
+    </plurals>
+    <string name="library_most_listened_artists_empty">Artists will appear after you listen to music.</string>
+    <string name="library_downloaded_section">Downloaded</string>
     <string name="library_favorites_empty">No favorite tracks yet</string>
     <string name="library_sort_label">Sort</string>
     <string name="library_section_tracks">Tracks</string>
@@ -137,6 +157,7 @@
     <string name="player_preparing">Preparing playback…</string>
     <string name="player_unknown_artist">Unknown artist</string>
     <string name="player_buffering">Buffering</string>
+    <string name="player_vault_network_unavailable">Can’t reach Vault to play this track.</string>
     <string name="player_timeline_unknown">Timeline unavailable</string>
     <string name="player_timeline_live">Live or unknown duration</string>
     <string name="player_timeline_locked_wave">The room host controls playback position.</string>
@@ -187,6 +208,29 @@
     <string name="history_played_duration">Played %1$s</string>
     <string name="history_taste_excluded">Excluded from Taste Profile</string>
     <string name="history_load_more">Load earlier listens</string>
+    <plurals name="history_recent_limit">
+        <item quantity="one">Up to %1$d recent listen</item>
+        <item quantity="other">Up to %1$d recent listens</item>
+    </plurals>
+    <string name="about_secret_frequency">Secret frequency found</string>
+    <string name="about_riddle_answer">Your answer</string>
+    <string name="about_riddle_retry">Try again</string>
+    <string name="about_riddle_check">Check answer</string>
+    <string-array name="about_riddles">
+        <item>What has a face and two hands but no arms?</item>
+        <item>What gets wetter as it dries you?</item>
+        <item>What has many teeth but can’t bite?</item>
+        <item>What can you catch but never throw?</item>
+        <item>What goes up when the rain comes down?</item>
+    </string-array>
+    <string-array name="about_riddle_answers">
+        <item>clock|a clock|watch|a watch</item>
+        <item>towel|a towel</item>
+        <item>comb|a comb</item>
+        <item>cold|a cold</item>
+        <item>umbrella|an umbrella</item>
+    </string-array>
+    <string name="about_open_github">AutPlay on GitHub</string>
     <string name="history_loading_more">Loading…</string>
     <string name="import_job_state">Job state: %1$s</string>
     <string name="import_pause">Pause import</string>
@@ -616,4 +660,13 @@
     <string name="device_disconnect_explanation">Revoke access for the selected installation?</string>
     <string name="device_other_installations">Other installations (%1$d)</string>
     <string name="device_session_count">%1$s (%2$d)</string>
+    <string name="sync_playlist_conflicts">Playlist order conflicts</string>
+    <string name="sync_playlist_conflict_item">%1$s · %2$s</string>
+    <string name="sync_playlist_conflict_title">Choose playlist order</string>
+    <string name="sync_playlist_conflict_local">This device</string>
+    <string name="sync_playlist_conflict_server">Server</string>
+    <string name="sync_playlist_conflict_save">Save selected version</string>
+    <string name="sync_playlist_conflict_before">Position %1$d · before %2$s</string>
+    <string name="sync_playlist_conflict_end">Position %1$d · end of playlist</string>
+    <string name="sync_playlist_conflict_retry">The version could not be saved. Close this window and reopen the conflict after syncing.</string>
 </resources>

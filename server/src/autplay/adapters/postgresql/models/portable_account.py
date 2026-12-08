@@ -213,7 +213,8 @@ class PortableAccountRecordRow(Base):
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY','TASTE')",
+            "kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY',"
+            "'TASTE','ARTIST_PREFERENCE')",
             name="portable_record_kind_check",
         ),
         CheckConstraint(

@@ -17,6 +17,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import BinaryIO, Literal, cast
 from uuid import UUID, uuid4
 
@@ -184,6 +185,32 @@ def download_youtube(
     candidate: str, workspace: Path, maximum: int, *, released_performance: bool = False
 ) -> Path:
     """Only this bounded writer creates media files; the helper streams to stdout."""
+    arguments = youtube_arguments(candidate)
+    if released_performance:
+        arguments.append("--released-performance")
+    deadline = monotonic() + PROVIDER_COMMAND_SECONDS
+    primary = workspace / "audio.media"
+    try:
+        return _download_youtube_audio(
+            [*arguments, "--default-clients"], primary, maximum, deadline
+        )
+    except ProviderChildError as error:
+        if (
+            error.code not in {"provider_challenge_unresolved", "provider_format_unsupported"}
+            or primary.stat().st_size != 0
+        ):
+            raise
+    # Only a refusal before the first byte can use the same reserved byte budget again.
+    return _download_youtube_audio(arguments, workspace / "audio-fallback.media", maximum, deadline)
+
+
+def _download_youtube_audio(
+    arguments: list[str], source: Path, maximum: int, deadline: float
+) -> Path:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ProviderChildError()
+    workspace = source.parent
     _, environment = provider_child_launch()
     proxy = environment.get("AUTPLAY_MUSIC_PROXY")
     if proxy:
@@ -191,7 +218,7 @@ def download_youtube(
     for name in ("TMP", "TEMP", "TMPDIR"):
         environment[name] = str(workspace)
     process = subprocess.Popen(
-        youtube_arguments(candidate) + (["--released-performance"] if released_performance else []),
+        arguments,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -202,11 +229,10 @@ def download_youtube(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert process.stdout is not None
-    watchdog = threading.Timer(PROVIDER_COMMAND_SECONDS, process.kill)
+    watchdog = threading.Timer(remaining, process.kill)
     watchdog.daemon = True
     watchdog.start()
     try:
-        source = workspace / "audio.media"
         with source.open("xb") as output:
             written = 0
             while block := process.stdout.read(min(PROVIDER_READ_BYTES, maximum + 1 - written)):

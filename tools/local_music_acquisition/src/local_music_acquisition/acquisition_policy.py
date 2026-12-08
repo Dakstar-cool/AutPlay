@@ -22,17 +22,45 @@ _NON_TRACK = re.compile(
     r"|официальный трейлер|podcast|audiobook|подкаст|аудиокнига|интервью)\b"
     r"|[\[(]\s*(?:плейлист|playlist)\s*[\])]"
 )
+_EDITORIAL = re.compile(
+    r"^(?:reaction|review|commentary|реакция|обзор)\s*[:|]"
+    r"|\b(?:react(?:s|ing|ion)\s+to|reaction\s+video|watch[\s-]+along|first[\s-]+listen"
+    r"|with\s+commentary|(?:audio|track[\s-]+by[\s-]+track|artist|director)\s+commentary"
+    r"|album\s+(?:review|preview)|song\s+review|official\s+(?:preview|snippet|teaser)"
+    r"|реакци[яию]\s+на|обзор\s+(?:трека|альбома|клипа)|с\s+комментари(?:ем|ями))\b"
+    r"|(?:[\[(|:]|\s[-–—]\s)\s*"
+    r"(?:reaction(?:\s+video)?|review|commentary|реакция|обзор)"
+    r"\b(?=\s*(?:[!?.]*\s*(?:$|[\])|:–—-])|(?:by|with)\s+))"
+    r"|(?:[\[(|:]|\s[-–—]\s)\s*(?:preview|teaser|snippet)\s*(?:$|[\])|])"
+    r"|\breaction\s*\(\s*foow\s*\)"
+)
 
 
-def track_review_reasons(seconds: float, *labels: object) -> tuple[str, ...]:
+def _normalized_labels(labels: tuple[object, ...]) -> list[str]:
+    return [
+        " ".join(unicodedata.normalize("NFKC", s).casefold().split())
+        for s in labels
+        if isinstance(s, str)
+    ]
+
+
+def _is_non_track(label: str) -> bool:
+    return bool(_NON_TRACK.search(label) or _EDITORIAL.search(label))
+
+
+def has_non_track_label(*labels: object) -> bool:
+    return any(map(_is_non_track, _normalized_labels(labels)))
+
+
+def track_review_reasons(
+    seconds: float, *labels: object, released_performance: bool = False
+) -> tuple[str, ...]:
     reasons = []
     if not 0 < seconds <= MAX_TRACK_SECONDS:
         reasons.append("duration_outside_track_limit")
-    texts = [
-        unicodedata.normalize("NFKC", s).casefold().strip() for s in labels if isinstance(s, str)
-    ]
-    if any(_LIVE.search(s) for s in texts):
+    texts = _normalized_labels(labels)
+    if not released_performance and any(_LIVE.search(s) for s in texts):
         reasons.append("live_performance_label")
-    if any(_NON_TRACK.search(s) for s in texts):
+    if any(map(_is_non_track, texts)):
         reasons.append("non_track_label")
     return tuple(reasons)

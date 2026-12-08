@@ -22,15 +22,25 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.stringArrayResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
+import app.autplay.CheckForAndroidUpdate
+import app.autplay.LocalCheckForAndroidUpdate
 import app.autplay.R
 import app.autplay.application.social.ProfileStatisticsSettingsState
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.ui.AppLanguage
+import app.autplay.ui.AutPlayDialog
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayTokens
@@ -60,18 +70,17 @@ internal fun SettingsProductScreen(
     lastSyncAtMs: Long? = null,
 ) {
     when (page) {
-        UiDestination.Settings -> Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        UiDestination.Settings -> Column {
+            Text(stringResource(R.string.settings_screen_title), style = MaterialTheme.typography.headlineLarge,
+                modifier = Modifier.padding(bottom = 10.dp).semantics { heading() })
             ProfileNavigationCard(profileName) { onNavigate(UiDestination.Profile) }
-            PreferenceSurface {
-                Column {
-                    UiDestination.settingsNavigation.forEachIndexed { index, destination ->
-                        SettingsNavigationRow(destination, settingsSummary(destination, settings, accountSummary)) {
-                            onNavigate(destination)
-                        }
-                        if (index < UiDestination.settingsNavigation.lastIndex) {
-                            HorizontalDivider(Modifier.padding(start = 52.dp), color = AutPlayTokens.colors.border)
-                        }
-                    }
+            val pages = listOf(UiDestination.SettingsPlayback, UiDestination.SettingsMusic,
+                UiDestination.SettingsAppearance, UiDestination.SettingsAccount, UiDestination.PrivacyAndData,
+                UiDestination.SettingsAbout)
+            pages.forEach { destination ->
+                HorizontalDivider(color = AutPlayTokens.colors.border.copy(alpha = .7f))
+                SettingsNavigationRow(destination, settingsSummary(destination, settings, accountSummary)) {
+                    onNavigate(destination)
                 }
             }
         }
@@ -110,6 +119,11 @@ internal fun SettingsProductScreen(
                     )
                 }
             }
+            SettingsSwitchRow(
+                label = stringResource(R.string.settings_interface_animations),
+                checked = settings.interfaceAnimationsEnabled,
+                onCheckedChange = { enabled -> onUpdate { it.copy(interfaceAnimationsEnabled = enabled) } },
+            )
         }
         UiDestination.SettingsPlayback -> SettingsPageSurface {
             SettingsSwitchRow(
@@ -225,7 +239,8 @@ internal fun SettingsProductScreen(
             }
         }
         UiDestination.SettingsAbout -> SettingsPageSurface {
-            Text(stringResource(R.string.settings_app_version, app.autplay.BuildConfig.VERSION_NAME))
+            AboutVersion()
+            LocalCheckForAndroidUpdate.current?.let { AndroidUpdateCheckButton(it) }
             HorizontalDivider()
             Text(stringResource(R.string.settings_transfer), style = MaterialTheme.typography.titleMedium)
             Text(stringResource(R.string.settings_transfer_scope), color = AutPlayTokens.colors.mutedText)
@@ -265,6 +280,106 @@ internal fun SettingsProductScreen(
             }
         }
         else -> Unit
+    }
+}
+
+@Composable
+private fun AboutVersion() {
+    val github = LocalUriHandler.current
+    val context = LocalContext.current
+    val store = remember(context) { context.getSharedPreferences("about_riddles", android.content.Context.MODE_PRIVATE) }
+    val riddles = stringArrayResource(R.array.about_riddles)
+    val solutions = stringArrayResource(R.array.about_riddle_answers)
+    var taps by remember { mutableIntStateOf(0) }
+    var riddle by remember { mutableIntStateOf(-1) }
+    var answer by remember(riddle) { mutableStateOf("") }
+    var incorrect by remember(riddle) { mutableStateOf(false) }
+    androidx.compose.material3.TextButton(
+        onClick = {
+            taps++
+            if (taps == 11) {
+                taps = 0
+                riddle = store.getInt("next", 0).coerceIn(riddles.indices)
+                store.edit { putInt("next", (riddle + 1) % riddles.size) }
+            }
+        },
+        modifier = Modifier.testTag("settings-about-version"),
+    ) { Text(stringResource(R.string.settings_app_version, app.autplay.BuildConfig.VERSION_NAME)) }
+    if (riddle in riddles.indices) {
+        AutPlayDialog(
+            onDismissRequest = { riddle = -1 },
+            title = {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AutPlayPlatformIcon(AutPlayIcon.Wave, null, Modifier.size(32.dp))
+                    Text(stringResource(R.string.about_secret_frequency))
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(riddles[riddle])
+                    androidx.compose.material3.OutlinedTextField(
+                        value = answer, onValueChange = { answer = it; incorrect = false },
+                        singleLine = true, isError = incorrect,
+                        label = { Text(stringResource(R.string.about_riddle_answer)) },
+                        supportingText = if (incorrect) {
+                            { Text(stringResource(R.string.about_riddle_retry)) }
+                        } else null,
+                        modifier = Modifier.fillMaxWidth().testTag("settings-about-riddle-answer"),
+                    )
+                }
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(enabled = answer.isNotBlank(), onClick = {
+                    val normalized = answer.trim().lowercase(java.util.Locale.ROOT).replace('ё', 'е')
+                    if (normalized in solutions[riddle].split('|')) riddle = -1 else incorrect = true
+                }) {
+                    Text(stringResource(R.string.about_riddle_check))
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    riddle = -1
+                    github.openUri("https://github.com/Dakstar-cool/AutPlay")
+                }) {
+                    Text(stringResource(R.string.about_open_github))
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun AndroidUpdateCheckButton(check: CheckForAndroidUpdate) {
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<Int?>(null) }
+    OutlinedButton(
+        enabled = !checking,
+        onClick = {
+            if (!checking) {
+                checking = true
+                scope.launch {
+                    try {
+                        status = check().fold(
+                            onSuccess = { available -> if (available) null else R.string.android_update_current },
+                            onFailure = { R.string.android_update_check_failed },
+                        )
+                    } finally {
+                        checking = false
+                    }
+                }
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(stringResource(R.string.android_update_check))
+    }
+    (if (checking) R.string.android_update_checking else status)?.let { message ->
+        Text(
+            stringResource(message),
+            color = AutPlayTokens.colors.mutedText,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
     }
 }
 
@@ -312,29 +427,25 @@ private fun AccountConnectionCheck(check: (suspend () -> Unit)?, lastSyncAtMs: L
 
 @Composable
 private fun ProfileNavigationCard(profileName: String?, onClick: () -> Unit) {
-    PreferenceSurface {
-        Surface(
+    Surface(
             onClick = onClick,
-            modifier = Modifier.fillMaxWidth().testTag("settings-row-profile"),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).testTag("settings-row-profile"),
             color = androidx.compose.ui.graphics.Color.Transparent,
         ) {
             Row(
-                Modifier.padding(18.dp),
+                Modifier.padding(horizontal = 4.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Surface(shape = androidx.compose.foundation.shape.CircleShape, color = AutPlayTokens.colors.softAccent) {
-                    AutPlayPlatformIcon(AutPlayIcon.Profile, null, Modifier.padding(13.dp).size(28.dp), MaterialTheme.colorScheme.primary)
-                }
+                AutPlayPlatformIcon(AutPlayIcon.Profile, null, Modifier.size(22.dp), MaterialTheme.colorScheme.primary)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(profileName ?: stringResource(R.string.nav_profile), style = MaterialTheme.typography.titleLarge)
+                    Text(profileName ?: stringResource(R.string.nav_profile), style = MaterialTheme.typography.titleSmall)
                     Text(stringResource(R.string.settings_profile_summary), style = MaterialTheme.typography.bodyMedium,
                         color = AutPlayTokens.colors.mutedText)
                 }
                 AutPlayPlatformIcon(AutPlayIcon.ChevronDown, null, Modifier.size(18.dp).rotate(-90f), AutPlayTokens.colors.mutedText)
             }
         }
-    }
 }
 
 @Composable
@@ -350,12 +461,12 @@ private fun SettingsPageSurface(content: @Composable () -> Unit) {
 private fun SettingsNavigationRow(destination: UiDestination, summary: String, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp).testTag("settings-row-${destination.route}"),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).testTag("settings-row-${destination.route}"),
         color = androidx.compose.ui.graphics.Color.Transparent,
     ) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.padding(horizontal = 4.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            AutPlayPlatformIcon(destination.icon, null, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
+            AutPlayPlatformIcon(destination.icon, null, Modifier.size(22.dp), MaterialTheme.colorScheme.primary)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(destination.labelRes), style = MaterialTheme.typography.titleSmall)
                 Text(summary, style = MaterialTheme.typography.bodyMedium, color = AutPlayTokens.colors.mutedText)
