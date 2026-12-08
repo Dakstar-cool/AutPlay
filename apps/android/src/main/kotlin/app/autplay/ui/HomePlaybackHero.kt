@@ -142,7 +142,7 @@ public fun HomePlaybackHero(
     onReturnToMyWave: (() -> Unit)? = null,
     returnToMyWaveEnabled: Boolean = true,
 ) {
-    val title = state.title ?: stringResource(R.string.player_nothing_playing)
+    val title = state.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.track_untitled)
     val artist = state.artist?.takeIf(String::isNotBlank) ?: if (artists.isNotEmpty()) {
         artists.joinToString(", ") { it.name }
     } else stringResource(R.string.player_unknown_artist)
@@ -237,6 +237,7 @@ internal fun HomeWaveStartHero(
     modifier: Modifier = Modifier,
     onReturnToMyWave: (() -> Unit)? = null,
     onOpenArtist: (() -> Unit)? = null,
+    firstWaveHint: String? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val play = if ((state.hasActivePlayback && state.playPauseEnabled) || (!state.hasActivePlayback && state.trackId != null)) {
@@ -260,12 +261,13 @@ internal fun HomeWaveStartHero(
         ) {
             Box(contentAlignment = Alignment.Center) { AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(36.dp)) }
         }
-        if (state.title != null || state.trackId != null || state.hasActivePlayback) {
+        val trackTitle = state.title?.takeIf { it.isNotBlank() }
+        if (trackTitle != null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     TrackProgressTitle(
-                        state.title ?: stringResource(R.string.player_nothing_playing), 0f,
+                        trackTitle, 0f,
                         Modifier.testTag("home-track-title").clickable(
                             enabled = state.hasActivePlayback || waveAllowed,
                             onClickLabel = if (state.hasActivePlayback) null else stringResource(R.string.action_continue),
@@ -293,7 +295,9 @@ internal fun HomeWaveStartHero(
                 )
             }
         }
-        if (!waveAllowed && !emptyLibrary) Text(stringResource(R.string.home_my_wave_locked),
+        if (firstWaveHint != null) Text(firstWaveHint,
+            textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+        if (!waveAllowed && !emptyLibrary && firstWaveHint == null) Text(stringResource(R.string.home_my_wave_locked),
             textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
     }
 }

@@ -102,6 +102,7 @@ internal data class LegacySecondaryRouteActions(
     val checkAccountConnection: suspend () -> Unit,
     val social: SocialActions,
     val navigate: (UiDestination) -> Unit,
+    val editArtistChoices: (() -> Unit)? = null,
 )
 
 @Composable
@@ -227,6 +228,7 @@ internal fun LegacySecondaryRouteRenderer(
                 onRefreshDeveloperMode = actions.refreshDeveloperMode,
                 checkConnection = actions.checkAccountConnection.takeIf { state.isProfileBound && !state.settings.accountSignedOut },
                 lastSyncAtMs = state.syncStatus.lastSuccessAtMs,
+                editArtistChoices = actions.editArtistChoices,
                 onNavigate = actions.navigate,
             )
             else -> Text(stringResource(R.string.state_unavailable_body))

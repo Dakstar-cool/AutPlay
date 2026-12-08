@@ -283,6 +283,8 @@ public fun HomeProductScreen(
         (state.continueListening?.trackId ?: state.recentlyPlayed.firstOrNull()?.id)?.let(onPlayTrack)
     },
     heroArtists: List<ArtistSummary> = emptyList(),
+    firstWaveGuide: Boolean = false,
+    firstWaveSyncing: Boolean = false,
 ) {
     val heroState = buildHomePlaybackHeroUiState(
         homeState = state,
@@ -290,7 +292,8 @@ public fun HomeProductScreen(
         currentTrackRefId = currentTrackRefId,
         currentTrackLiked = currentTrackLiked,
     )
-    val showArtwork = heroState.hasActivePlayback && (heroState.isPlaying || heroState.playPauseEnabled)
+    val showArtwork = heroState.hasActivePlayback && (heroState.isPlaying ||
+        (heroState.playPauseEnabled && !heroState.title.isNullOrBlank()))
     val myWaveTitle = stringResource(R.string.home_my_wave)
     val namedWaveTitle = heroState.waveGenre?.let(::homeWaveGenreLabel)?.let { stringResource(it) }
         ?: heroState.queueArtist?.let { stringResource(R.string.artist_popular_playing, it) }
@@ -353,7 +356,13 @@ public fun HomeProductScreen(
                     HomeWaveStartHero(
                         state = heroState,
                         waveTitle = namedWaveTitle ?: myWaveTitle,
-                        enabled = resumeActiveTrack || (myWaveAllowed && !showFirstTrack),
+                        enabled = resumeActiveTrack || (myWaveAllowed && !showFirstTrack && !firstWaveSyncing),
+                        firstWaveHint = when {
+                            firstWaveSyncing -> stringResource(R.string.home_first_wave_syncing)
+                            firstWaveGuide && myWaveAllowed && !resumeActiveTrack && !resumeSavedTrack ->
+                                stringResource(R.string.home_first_wave_ready)
+                            else -> null
+                        },
                         waveAllowed = myWaveAllowed,
                         emptyLibrary = showFirstTrack,
                         onPlay = when {

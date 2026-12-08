@@ -617,7 +617,9 @@ internal fun buildLegacySecondaryRouteActions(
     accountRecoveryActions: AccountRecoveryActions = AccountRecoveryActions(),
     accountDeletionActions: AccountDeletionActions = AccountDeletionActions(),
     refreshOwnerStatistics: () -> Unit = {},
+    editArtistChoices: (() -> Unit)? = null,
 ): LegacySecondaryRouteActions = LegacySecondaryRouteActions(
+    editArtistChoices = editArtistChoices,
     checkAccountConnection = {
         val owner = checkNotNull(binding())
         AutPlayRuntime.serverFeatures(context, owner).checkAccountConnection()

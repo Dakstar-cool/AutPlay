@@ -68,12 +68,23 @@ internal fun SettingsProductScreen(
     onChooseAudio: () -> Unit = {},
     checkConnection: (suspend () -> Unit)? = null,
     lastSyncAtMs: Long? = null,
+    editArtistChoices: (() -> Unit)? = null,
 ) {
     when (page) {
         UiDestination.Settings -> Column {
             Text(stringResource(R.string.settings_screen_title), style = MaterialTheme.typography.headlineLarge,
                 modifier = Modifier.padding(bottom = 10.dp).semantics { heading() })
             ProfileNavigationCard(profileName) { onNavigate(UiDestination.Profile) }
+            if (editArtistChoices != null) {
+                Text(
+                    stringResource(R.string.settings_recommendations),
+                    modifier = Modifier.padding(top = 12.dp).semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                OutlinedButton(onClick = editArtistChoices, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.settings_edit_artist_choices))
+                }
+            }
             val pages = listOf(UiDestination.SettingsPlayback, UiDestination.SettingsMusic,
                 UiDestination.SettingsAppearance, UiDestination.SettingsAccount, UiDestination.PrivacyAndData,
                 UiDestination.SettingsAbout)

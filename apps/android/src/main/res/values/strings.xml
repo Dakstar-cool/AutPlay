@@ -20,6 +20,11 @@
 
     <string name="onboarding_sign_in_title">Sign in to your account</string>
     <string name="onboarding_welcome_title">Your local account</string>
+    <string name="onboarding_connection_choice">Connect to Sona for your server library, or listen to music on this device.</string>
+    <string name="onboarding_connect_sona">Connect to Sona</string>
+    <string name="onboarding_listen_offline">Listen without a server</string>
+    <string name="onboarding_local_title">Set up local listening</string>
+    <string name="onboarding_change_connection">Choose another way to start</string>
     <string name="onboarding_welcome_body">Your account keeps your history and playlists together. A password protects access to it.</string>
     <string name="onboarding_continue_local">Create account and continue</string>
     <string name="onboarding_local_note">No email or internet connection is required. You can connect a personal server later.</string>

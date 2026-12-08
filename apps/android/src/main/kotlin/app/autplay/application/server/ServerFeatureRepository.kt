@@ -1,5 +1,6 @@
 package app.autplay.application.server
 
+import app.autplay.application.library.ArtistWelcomeStatus
 import app.autplay.application.library.WelcomeArtist
 import app.autplay.application.library.ExternalCollection
 import app.autplay.application.library.PlaylistImportFile
@@ -27,7 +28,6 @@ import java.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -312,15 +312,24 @@ class ServerFeatureRepository(
             root.optionalString("user_track_ref_id", UUID_TEXT_LENGTH), root.optionalString("audio_variant_id", UUID_TEXT_LENGTH))
     }
 
-    suspend fun artistWelcomePending(): Boolean =
-        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding").get().build())
-            .jsonObject.getValue("pending").jsonPrimitive.boolean
+    suspend fun artistWelcomeStatus(): ArtistWelcomeStatus = ArtistWelcomeStatus.decode(
+        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding").get().build()).jsonObject,
+    )
 
     suspend fun welcomeArtists(parent: String?, query: String, seen: List<String>): List<WelcomeArtist> =
         WelcomeArtist.decode(musicPost("/artist-onboarding/browse", WelcomeArtist.browse(parent, query, seen)))
 
-    suspend fun finishArtistWelcome(selected: List<String>) {
-        musicPost("/artist-onboarding/finish", WelcomeArtist.choices(selected))
+    suspend fun finishArtistWelcome(selected: List<String>, requireMinimum: Boolean) {
+        musicPost("/artist-onboarding/finish", WelcomeArtist.choices(selected, requireMinimum))
+    }
+
+    suspend fun savedWelcomeArtists(): List<WelcomeArtist> = WelcomeArtist.decode(
+        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/preferences").get().build()).jsonObject,
+    )
+
+    suspend fun updateWelcomeArtists(selected: List<String>) {
+        val body = WelcomeArtist.choices(selected, requireMinimum = false).toString().toRequestBody(JSON_MEDIA_TYPE)
+        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/preferences").put(body).build())
     }
 
     suspend fun startCollection(link: String, favorites: Boolean, operation: String, newCopy: Boolean): ExternalCollection =

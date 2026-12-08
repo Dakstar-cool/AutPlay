@@ -508,7 +508,10 @@ public fun CoreProductDetailScreen(
                     ArtistHeader(detail.summary.name, detail.summary.disambiguation,
                         artistMbid = state.artistMbid,
                         artistCredits = detail.summary.portraitArtistIds,
-                        artistTracks = tracks.mapNotNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId },
+                        artistTracks = (detail.summary.portraitTrackIds + tracks.mapNotNull {
+                            (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId
+                        }).distinct(),
+                        artistKey = state.target?.stableId ?: detail.summary.key.artistId.value,
                         trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings },
                         artworkAlpha = artistArtworkAlpha) {
                         ArtistPlaybackControls(state, detail.summary.key.artistId.value, detail.summary.name, detail.summary, state.artistMbid)

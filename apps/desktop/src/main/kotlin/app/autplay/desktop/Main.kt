@@ -1328,14 +1328,27 @@ public fun DesktopApp(
         "EN" -> DesktopLanguage.English
         else -> sessionLanguage
     }
+    var editArtistChoices by remember(music, musicLease, section, accountsVisible) { mutableStateOf(false) }
+    if (editArtistChoices && music != null && musicLease != null) {
+        app.autplay.ui.welcome.EditWelcomeArtistsDialog(
+            ru = language == DesktopLanguage.Russian,
+            load = { music.savedWelcomeArtists(musicLease) },
+            browse = { parent, query, seen -> music.welcomeArtists(musicLease, parent, query, seen) },
+            save = { ids -> music.updateWelcomeArtists(musicLease, ids) },
+            close = { editArtistChoices = false },
+        )
+    }
     if (music != null && musicLease != null && !accountsVisible) key(music, musicLease) {
         val ru = language == DesktopLanguage.Russian
         app.autplay.ui.welcome.showArtistWelcomeDialog(ru,
-            pending = { music.artistWelcomePending(musicLease) },
+            status = { music.artistWelcomeStatus(musicLease) },
             browse = { parent, query, seen -> music.welcomeArtists(musicLease, parent, query, seen) },
-            finish = { ids -> music.finishArtistWelcome(musicLease, ids) },
-            importFavorites = { close ->
-                app.autplay.desktop.presentation.CollectionDialog(music, musicLease, ru, initialFavorites = true, close = close)
+            finish = { ids, enforceMinimum -> music.finishArtistWelcome(musicLease, ids, enforceMinimum) },
+            onFinished = { requestNavigation(DesktopSection.Home, DesktopLibraryKind.Track, false) },
+            importFavorites = { saved, close ->
+                app.autplay.desktop.presentation.CollectionDialog(
+                    music, musicLease, ru, initialFavorites = true, onFavoritesSaved = saved, close = close,
+                )
             },
         )
     }
@@ -1595,6 +1608,9 @@ public fun DesktopApp(
             onExport = { command { it.settings.exportSettings(chooserOwner) } },
             onCancelTransfer = { command { it.settings.cancelTransfer() } },
             onSmoothTrackTransitions = { value -> command { it.settings.setSmoothTrackTransitions(value) } },
+            onEditArtistChoices = if (music != null && musicLease != null && !accountsVisible) {
+                { if (navigationCurrent()) editArtistChoices = true }
+            } else null,
         ),
         accentPalette = accentPalette,
         sleepTimer = sleepTimer,

@@ -236,7 +236,7 @@ internal fun rememberTrackOrArtistArtworkBitmap(
 }
 
 @Composable
-private fun rememberLibraryPortraitBitmap(name: String, tracks: List<String>, artists: List<String>): Bitmap? {
+internal fun rememberLibraryPortraitBitmap(name: String, tracks: List<String>, artists: List<String>): Bitmap? {
     if (tracks.isEmpty() && artists.isEmpty()) return null
     val context = LocalContext.current
     val settings = artworkSettings()

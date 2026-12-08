@@ -1,6 +1,7 @@
 """Owner-scoped catalog discovery and first-Wave artist evidence."""
 
 from collections.abc import Sequence
+from typing import TypedDict
 from uuid import UUID
 
 from sqlalchemy import text
@@ -121,13 +122,42 @@ related AS (
 """
 
 
+_MINIMUM_ARTISTS = 10
+
+
+class ArtistOnboardingStatus(TypedDict):
+    pending: bool
+    required_count: int
+    imported_artist_ids: list[str]
+
+
+def _artist_requirements(session: Session, owner: UUID) -> tuple[int, list[UUID]]:
+    row = session.execute(
+        text(
+            _CATALOG
+            + """
+            SELECT (SELECT count(*) FROM (
+                SELECT DISTINCT artist_id FROM artists LIMIT :minimum
+            ) available) AS required_count,
+            ARRAY(
+                SELECT DISTINCT i.artist_id FROM imported i
+                WHERE EXISTS (SELECT FROM credits c WHERE c.artist_id=i.artist_id)
+                ORDER BY i.artist_id LIMIT :minimum
+            ) AS imported_ids
+            """
+        ),
+        {"owner": owner, "minimum": _MINIMUM_ARTISTS},
+    ).one()
+    return row.required_count, row.imported_ids
+
+
 class ArtistOnboarding:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self.sessions = sessions
 
-    def pending(self, owner: UUID) -> bool:
+    def status(self, owner: UUID) -> ArtistOnboardingStatus:
         with self.sessions() as session:
-            return bool(
+            pending = bool(
                 session.scalar(
                     text(
                         "SELECT onboarding_artists IS NULL FROM account.user_account "
@@ -136,6 +166,12 @@ class ArtistOnboarding:
                     {"owner": owner},
                 )
             )
+            required, imported_ids = _artist_requirements(session, owner) if pending else (0, [])
+            return {
+                "pending": pending,
+                "required_count": required,
+                "imported_artist_ids": [str(artist_id) for artist_id in imported_ids],
+            }
 
     def browse(
         self, owner: UUID, parent: UUID | None, query: str, seen: list[UUID]
@@ -174,12 +210,37 @@ class ArtistOnboarding:
                     "limit": 2 if related else 18,
                 },
             )
-            page = list(rows)
-            if not related and not query:
-                page = page[: max(2, min(12, (len(page) + 1) // 2))]
-            return [{"id": str(r.id), "name": r.name, "track": r.track} for r in page]
+            return [{"id": str(r.id), "name": r.name, "track": r.track} for r in rows]
 
-    def finish(self, owner: UUID, artists: list[UUID]) -> None:
+    def saved_artists(self, owner: UUID) -> list[dict[str, str]]:
+        with self.sessions() as session:
+            rows = session.execute(
+                text(
+                    _CATALOG
+                    + """
+                    SELECT c.artist_id AS id, min(c.name) AS name,
+                           coalesce(min(f.example), min(c.title)) AS track
+                    FROM account.user_account a
+                    CROSS JOIN LATERAL unnest(a.onboarding_artists)
+                        WITH ORDINALITY AS choice(artist_id, position)
+                    JOIN artists c ON c.artist_id=choice.artist_id
+                    LEFT JOIN affinity f ON f.artist_id=c.artist_id
+                    WHERE a.user_id=:owner
+                    GROUP BY c.artist_id, choice.position ORDER BY choice.position
+                    """
+                ),
+                {"owner": owner},
+            )
+            return [{"id": str(r.id), "name": r.name, "track": r.track} for r in rows]
+
+    def finish(
+        self,
+        owner: UUID,
+        artists: list[UUID],
+        *,
+        require_minimum: bool = False,
+        replace_existing: bool = False,
+    ) -> None:
         with self.sessions.begin() as session:
             _acquire_sync_owner_publish_lock(session, owner)
             current = session.scalar(
@@ -189,7 +250,7 @@ class ArtistOnboarding:
                 ),
                 {"owner": owner},
             )
-            if current is not None:
+            if current is not None and not replace_existing:
                 return  # Two devices may finish the same welcome flow.
             if artists:
                 visible = set(
@@ -203,6 +264,10 @@ class ArtistOnboarding:
                 )
                 if visible != set(artists):
                     raise ValueError("artist_unavailable")
+            if require_minimum:
+                required, imported_ids = _artist_requirements(session, owner)
+                if len(set(artists).union(imported_ids)) < required:
+                    raise ValueError("more_artists_required")
             session.execute(
                 text(
                     "UPDATE account.user_account SET onboarding_artists=CAST(:ids AS uuid[]) "

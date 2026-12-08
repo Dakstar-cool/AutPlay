@@ -72,13 +72,17 @@ class CatalogArtistScreenTest {
         val id = UUID.randomUUID().toString()
         val file = java.io.File(context.filesDir, "artist-portraits/$id")
         val mounted = mutableStateOf(true)
+        val catalogId = mutableStateOf(id)
+        val pageKey = mutableStateOf(id)
         val settings = app.autplay.data.settings.NonSecretSettings(
             activeServerProfileId = ServerProfileId(UUID.randomUUID().toString()),
             activeUserId = app.autplay.domain.UserId(UUID.randomUUID().toString()),
             deviceId = app.autplay.domain.DeviceId(UUID.randomUUID().toString()))
         try {
             compose.setContent { AutPlayTheme(artworkSettings = settings) {
-                if (mounted.value) ArtistHeader("Ice Nine Kills", artistMbid = id)
+                if (mounted.value) ArtistHeader(
+                    "Ice Nine Kills", artistMbid = catalogId.value, artistKey = pageKey.value,
+                )
             } }
             compose.onNodeWithText("IN").assertIsDisplayed()
             compose.runOnIdle { mounted.value = false }
@@ -102,7 +106,16 @@ class CatalogArtistScreenTest {
             }
             compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
             compose.onNodeWithText("Test photographer").assertIsDisplayed()
-            compose.runOnIdle { mounted.value = false }
+            compose.runOnIdle { catalogId.value = UUID.randomUUID().toString() }
+            compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
+            compose.onNodeWithText("Test photographer").assertIsDisplayed()
+            compose.runOnIdle { pageKey.value = UUID.randomUUID().toString() }
+            compose.onNodeWithTag("artist-banner-art").assertDoesNotExist()
+            compose.runOnIdle {
+                catalogId.value = id
+                pageKey.value = id
+                mounted.value = false
+            }
             compose.waitForIdle()
             compose.runOnIdle { mounted.value = true }
             compose.waitUntil(8_000) {

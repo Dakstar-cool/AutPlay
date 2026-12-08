@@ -20,6 +20,11 @@
 
     <string name="onboarding_sign_in_title">Вход в аккаунт</string>
     <string name="onboarding_welcome_title">Ваш локальный аккаунт</string>
+    <string name="onboarding_connection_choice">Подключи Sona, чтобы открыть музыку на сервере, или слушай свою музыку с устройства.</string>
+    <string name="onboarding_connect_sona">Подключить Sona</string>
+    <string name="onboarding_listen_offline">Слушать без сервера</string>
+    <string name="onboarding_local_title">Настройка локального прослушивания</string>
+    <string name="onboarding_change_connection">Выбрать другой способ</string>
     <string name="onboarding_welcome_body">Аккаунт объединяет историю и плейлисты. Пароль защищает доступ к нему.</string>
     <string name="onboarding_continue_local">Создать аккаунт и продолжить</string>
     <string name="onboarding_local_note">Почта и интернет не нужны. Личный сервер можно подключить позже.</string>

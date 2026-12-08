@@ -58,15 +58,20 @@ internal fun musicDisplayCredit(raw: String): String = StageCredits.display(musi
 
 internal fun artistSearchKey(raw: String): String = musicSearchKey(raw).replace(bandInCredit, "25/17")
 
-// A comma in a bare credit may be part of a name. Structured catalogue credits
-// already have separate member IDs; only an explicit guest list uses commas here.
+// A comma in a bare credit may be part of an artist name. Treat it as a separator
+// in explicit guest lists and in enumerations ending with a distinct final performer.
 internal fun displayArtists(credit: String): List<String> =
     musicDisplayCredit(Normalizer.normalize(credit, Normalizer.Form.NFKC)).split(';').flatMap { label ->
         val parts = featuredJoin.split(label)
         val primary = parts.first()
-        val listed = primary.split(',')
-        // Legacy 25/17 tags use commas for explicitly credited partners.
-        val leads = if (listed.any { it.trim() == "25/17" }) listed else listOf(primary)
+        val listed = primary.split(',').map(String::trim)
+        val finalPair = listed.last().split(" & ")
+        val leads = when {
+            "25/17" in listed -> listed
+            listed.size >= 3 && finalPair.size == 2 && listed.all(String::isNotEmpty) &&
+                finalPair.all(String::isNotBlank) -> listed.dropLast(1) + finalPair
+            else -> listOf(primary)
+        }
         leads + parts.drop(1).flatMap { it.split(',') }
     }.flatMap { part ->
         val name = part.trim().replace(bandInCredit, "25/17")

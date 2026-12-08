@@ -83,6 +83,22 @@ class HomeMyWaveTest {
         compose.onNodeWithTag("home-track-carousel").assertDoesNotExist()
     }
 
+    @Test fun placeholderMediaItemDoesNotShowAnUntitledTrackOrLikeAction() {
+        compose.setContent {
+            AutPlayTheme {
+                HomeProductScreen(
+                    HomeScreenUiState(false, false, false, emptyList(), emptyList()),
+                    PaddingValues(), {}, {}, {},
+                    currentTrackRefId = "pending-track",
+                    playerState = PlaybackPresentationState(mediaId = "pending-entry"),
+                )
+            }
+        }
+        compose.onNodeWithTag("home-my-wave").assertIsDisplayed()
+        compose.onNodeWithTag("home-track-title").assertDoesNotExist()
+        compose.onNodeWithContentDescription(context.getString(R.string.action_like)).assertDoesNotExist()
+    }
+
     @Test fun randomActionCanBeRepeated() {
         var starts = 0
         render(true) { starts++ }
