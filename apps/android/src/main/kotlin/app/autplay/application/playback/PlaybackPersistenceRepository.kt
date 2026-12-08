@@ -90,8 +90,13 @@ class PlaybackPersistenceRepository(
         ordinaryReplacementGuard: OrdinaryQueueReplacementGuard? = null,
         initialSessionTasteExcluded: Boolean = false,
         startsFromFavorites: Boolean = false,
+        roomReturnSnapshotId: String? = null,
+        roomReturnAutoplay: Boolean = false,
+        startPositionMs: Long = 0,
+        startRepeatMode: String = "OFF",
     ) {
         require(entries.isNotEmpty() && entries.size <= MAX_QUEUE_ENTRIES)
+        require(startPositionMs >= 0 && startRepeatMode in setOf("OFF", "ONE", "ONCE", "ALL"))
         require(entries.map { it.queueEntryId }.distinct().size == entries.size)
         require(TOKEN_UPPER.matches(queueType) && TOKEN_UPPER.matches(listeningContext))
         val rows = entries.mapIndexed { index, entry ->
@@ -120,9 +125,9 @@ class PlaybackPersistenceRepository(
                     queueType = queueType,
                     sourceContextId = queueContext,
                     currentEntryId = currentEntryId,
-                    currentPositionMs = 0,
+                    currentPositionMs = startPositionMs,
                     shuffleMode = "OFF",
-                    repeatMode = "OFF",
+                    repeatMode = startRepeatMode,
                     seed = null,
                     generationVersion = "p08-v1",
                     isActive = true,
@@ -132,6 +137,8 @@ class PlaybackPersistenceRepository(
                     serverProfileId = serverProfileId,
                     listeningContext = listeningContext,
                     sessionExcludedFromTaste = initialSessionTasteExcluded,
+                    roomReturnSnapshotId = roomReturnSnapshotId,
+                    roomReturnAutoplay = roomReturnAutoplay,
                 ),
             )
             database.queueDao().insertEntries(rows)
@@ -203,11 +210,25 @@ class PlaybackPersistenceRepository(
             val byRef = queued.associateBy { it.refId }
             val previousArtists = entries.takeLast(2).map { byRef[it.localUserTrackRefId]?.artist }
             val now = System.currentTimeMillis()
-            val recommended = if (remote != null && owner != null && online) {
-                PersonalWaveQueue(database).continuationEntries(owner, wave, remote, queued, previousArtists, now, size)
-            } else emptyList()
+            val sameArtist = wave.album?.artist?.takeIf(String::isNotBlank)?.let { artist ->
+                val candidates = library.playbackCandidates(
+                    profile, owner != null && online, 200, randomOrder = false, excludeSnapshot = snapshotId,
+                    includeSyncedCatalog = owner != null && online, onlyArtist = artist, requireWaveAudio = true,
+                )
+                library.selectSongRefs(profile, candidates, now, wave = true, queued = queued, queueSize = size)
+                    .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
+            }.orEmpty()
+            val recommended = sameArtist.ifEmpty {
+                if (remote != null && owner != null && online) {
+                    PersonalWaveQueue(database).continuationEntries(owner, wave, remote, queued, previousArtists, now, size)
+                } else emptyList()
+            }
             val next = recommended.ifEmpty {
-                val candidates = library.playbackCandidates(profile, owner != null && online, 200, excludeSnapshot = snapshotId)
+                val vaultAvailable = owner != null && online
+                val candidates = library.playbackCandidates(
+                    profile, vaultAvailable, 200, excludeSnapshot = snapshotId,
+                    includeSyncedCatalog = vaultAvailable && remote != null, balanceArtists = true, requireWaveAudio = true,
+                )
                 val genre = wave.genre
                 val matching = if (genre == null || candidates.isEmpty()) candidates else {
                     val eligible = database.trackMetadataDao().forTracks(profile, candidates)
@@ -216,7 +237,7 @@ class PlaybackPersistenceRepository(
                     candidates.filter(eligible::contains)
                 }
                 library.selectSongRefs(profile, matching, now, wave = true, previousArtists = previousArtists,
-                    queued = queued, queueSize = size)
+                    queued = queued, queueSize = size, balanceArtists = true)
                     .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
             }
             val additions = next.take(minOf(20, MAX_QUEUE_ENTRIES - size)).mapIndexed { index, entry ->

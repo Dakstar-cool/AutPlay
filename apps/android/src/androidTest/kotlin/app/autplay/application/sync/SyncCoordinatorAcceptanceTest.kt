@@ -98,6 +98,34 @@ class SyncCoordinatorAcceptanceTest {
         } finally { collector.cancelAndJoin(); updates.close() }
     }
 
+    @Test fun failedEmptyJournalKeepsPreviousSuccessfulExchange() = runBlocking {
+        seed(profile, "cursor-a")
+        var now = 100L
+        var online = true
+        val transport = object : SyncTransport by FakeTransport() {
+            override suspend fun pull(binding: ClientEventBinding, cursor: String?): PullPage {
+                if (!online) throw java.io.IOException()
+                return PullPage("cursor-b", false, emptyList())
+            }
+        }
+        val coordinator = SyncCoordinator(db, transport, nowMs = { now })
+        assertTrue(coordinator.run(binding))
+        now = 200
+        online = false
+        assertTrue(runCatching { coordinator.run(binding) }.exceptionOrNull() is java.io.IOException)
+        val failed = SyncStatusRepository(db).observe(binding).first()
+        assertEquals(0, failed.pending)
+        assertEquals(100L, failed.lastSuccessAtMs)
+        assertEquals(200L, failed.lastAttemptAtMs)
+        assertEquals("NETWORK_UNAVAILABLE", failed.lastErrorCode)
+        now = 300
+        online = true
+        assertTrue(coordinator.run(binding))
+        val recovered = SyncStatusRepository(db).observe(binding).first()
+        assertEquals(300L, recovered.lastSuccessAtMs)
+        assertNull(recovered.lastErrorCode)
+    }
+
     @Test fun bindRecoversOnlyResetDeadLettersWithoutChangingIdentity() = runBlocking {
         seed(profile, "cursor-a")
         val recoverable = pending(1).copy(state = "DEAD_LETTER", lastErrorCode = "JOURNAL_RESET_REQUIRED")
@@ -256,15 +284,17 @@ class SyncCoordinatorAcceptanceTest {
         assertEquals(1, db.syncDao().observeOpenConflictCount(profile.value).first())
     }
 
-    @Test fun backlogDrainsInBoundedHundredEventBatchesAndSignalsRetry() = runBlocking {
+    @Test fun missingAcknowledgementsHoldBackLaterJournalSequences() = runBlocking {
         seed(profile, "cursor-a")
         (1L..101L).forEach { db.journalDao().insert(pending(it)) }
         val transport = FakeTransport()
-        assertFalse(SyncCoordinator(db, transport).run(binding))
-        assertEquals(101, transport.sent.size)
-        assertEquals(listOf(100, 1), transport.sentBatchSizes)
-        assertEquals(101L, db.journalDao().event(pending(101).eventId)?.deviceSequence)
-        assertEquals("PENDING", db.journalDao().event(pending(101).eventId)?.state)
+        assertFalse(SyncCoordinator(db, transport, nowMs = { 1_000L }).run(binding))
+        assertEquals((1L..100L).toList(), transport.sent.map { it.deviceSequence })
+        assertEquals(listOf(100), transport.sentBatchSizes)
+        assertEquals("PARTIAL_ACK", db.journalDao().event(pending(1).eventId)?.lastErrorCode)
+        val unsent = requireNotNull(db.journalDao().event(pending(101).eventId))
+        assertEquals("PENDING", unsent.state)
+        assertEquals(0, unsent.attemptCount)
     }
 
     @Test fun validAcknowledgementsDrain101EventsWithOriginalIdentitiesAndHashes() = runBlocking {

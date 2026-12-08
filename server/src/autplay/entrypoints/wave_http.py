@@ -25,6 +25,8 @@ from autplay.runtime.metrics import RuntimeMetrics
 
 class CreateBody(BaseModel):
     allow_user_ids: list[UUID] = Field(default_factory=list, max_length=7)
+    allow_code_join: bool = False
+    initial_recording_ids: list[UUID] = Field(default_factory=list, max_length=50)
 
 
 class JoinBody(BaseModel):
@@ -130,6 +132,7 @@ def create_wave_router(
     auth_service: AccessAuthenticator,
     broadcaster: WaveBroadcaster | None = None,
     source_lookup: Any | None = None,
+    prepare_room_playback: Callable[[Principal, UUID], dict[str, object] | None] | None = None,
     metrics: RuntimeMetrics | None = None,
 ) -> APIRouter:
     def authenticate_http(connection: HTTPConnection) -> None:
@@ -207,7 +210,14 @@ def create_wave_router(
 
     @router.post("/rooms")
     def create(request: Request, body: CreateBody) -> dict[str, object]:
-        return view(service.create(principal(request), now(), tuple(body.allow_user_ids)))
+        args = (principal(request), now(), tuple(body.allow_user_ids))
+        options: dict[str, Any] = {}
+        if body.allow_code_join:
+            options["allow_code_join"] = True
+        if body.initial_recording_ids:
+            options["initial_recordings"] = tuple(body.initial_recording_ids)
+        room = cast(WaveRoom, call(lambda: service.create(*args, **options)))
+        return {**view(room), "allow_code_join": True} if body.allow_code_join else view(room)
 
     @router.post("/rooms/join")
     def join(request: Request, body: JoinBody) -> dict[str, object]:
@@ -315,6 +325,15 @@ def create_wave_router(
                 metrics.observe_wave_timing("start_skew", abs(body.start_skew_ms))
             if body.drift_ms is not None:
                 metrics.observe_wave_timing("drift", abs(body.drift_ms))
+
+    @router.post("/rooms/{room_id}/queue/{entry_id}/playback")
+    def room_playback(request: Request, room_id: UUID, entry_id: UUID) -> dict[str, object]:
+        actor = principal(request)
+        room = cast(WaveRoom, call(lambda: service.snapshot(room_id, actor, now())))
+        entry = next((entry for entry in room.queue if entry.queue_entry_id == entry_id), None)
+        if room.state != "OPEN" or entry is None or prepare_room_playback is None:
+            return {"track": None}
+        return {"track": prepare_room_playback(actor, entry.recording_id)}
 
     @router.post("/rooms/{room_id}/source")
     def source(request: Request, room_id: UUID, body: SourceBody) -> dict[str, bool]:

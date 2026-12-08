@@ -14,7 +14,7 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.autplay.R
-import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.canNavigateQueue
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.ui.HomeSwipeTargets
 import kotlin.math.abs
@@ -26,7 +26,7 @@ internal fun Modifier.miniPlayerTrackSwipes(
     onPrevious: (() -> Unit)?,
     onNext: (() -> Unit)?,
 ): Modifier {
-    val enabled = state.controls is PlaybackControlGate.Allowed && state.mediaId != null
+    val enabled = state.canNavigateQueue && state.mediaId != null
     val previousId = state.previousMediaId?.takeIf { enabled && it != state.mediaId }
     val nextId = state.nextMediaId?.takeIf { enabled && it != state.mediaId }
     val useLibraryNeighbours = enabled && state.previousMediaId == null && state.nextMediaId == null

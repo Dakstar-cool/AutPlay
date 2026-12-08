@@ -7,11 +7,12 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
+from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
 from autplay.application.catalog_downloads import CatalogDownloads
 from autplay.application.music_discovery import MusicDiscoveryService
-from autplay.domain.auth import Principal
+from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.music_discovery import MusicDiscoveryKind
 from autplay.entrypoints.music_http import MusicRoute
 from autplay.runtime.http import ApiError
@@ -25,12 +26,20 @@ class CatalogDownloadBody(BaseModel):
     alternatives: bool = False
 
 
+class ArtistPortraitChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    track_ref_id: UUID
+    sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
 def create_music_discovery_router(
     service: MusicDiscoveryService | None,
     *,
     authenticated: Callable[[Request], None],
     enabled: bool = False,
     downloads: CatalogDownloads | None = None,
+    portraits: ArtistPortraitOverrides | None = None,
 ) -> APIRouter:
     router = APIRouter(
         prefix="/music/discovery", dependencies=[Depends(authenticated)], route_class=MusicRoute
@@ -117,10 +126,65 @@ def create_music_discovery_router(
             else service.discogs_release_cover(owner, release_id)
         )
 
+    def uncached_image(data: bytes | None) -> Response:
+        response = image_response(data) if data is not None else Response(status_code=204)
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Vary"] = "Authorization"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    if portraits is not None:
+        portrait_store = portraits
+
+        @router.get("/artist-portraits/access")
+        def portrait_access(request: Request) -> dict[str, bool]:
+            return {"can_edit": principal(request).role is AccountRole.OWNER}
+
+        @router.get("/artist-portraits/{artist_id}/image")
+        def chosen_portrait(artist_id: UUID, musicbrainz: bool = False) -> Response:
+            return uncached_image(portrait_store.artwork(artist_id, musicbrainz))
+
+        @router.get("/artist-portraits/{artist_id}/choices")
+        def portrait_choices(
+            request: Request,
+            artist_id: UUID,
+            musicbrainz: bool = False,
+            offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
+            limit: Annotated[int, Query(ge=1, le=48)] = 24,
+        ) -> dict[str, object]:
+            return portrait_store.choices(principal(request), artist_id, musicbrainz, offset, limit)
+
+        @router.put("/artist-portraits/{artist_id}", status_code=204)
+        def select_portrait(
+            request: Request,
+            artist_id: UUID,
+            body: ArtistPortraitChoice,
+            musicbrainz: bool = False,
+        ) -> Response:
+            portrait_store.choose(
+                principal(request), artist_id, musicbrainz, body.track_ref_id, body.sha256
+            )
+            return Response(status_code=204)
+
+        @router.delete("/artist-portraits/{artist_id}", status_code=204)
+        def reset_portrait(
+            request: Request, artist_id: UUID, musicbrainz: bool = False
+        ) -> Response:
+            portrait_store.reset(principal(request), artist_id, musicbrainz)
+            return Response(status_code=204)
+
     @router.get("/artists/{artist_id}/portrait")
     def artist_portrait(
-        request: Request, artist_id: UUID, background_tasks: BackgroundTasks, deferred: bool = False
+        request: Request,
+        artist_id: UUID,
+        background_tasks: BackgroundTasks,
+        deferred: bool = False,
+        automatic: bool = False,
     ) -> Response:
+        if portraits is not None and not automatic:
+            chosen = portraits.artwork(artist_id, musicbrainz=True)
+            if chosen is not None:
+                return uncached_image(chosen)
         service, owner = available(), principal(request)
         data = (
             service.deferred_artwork(owner, "artist", artist_id, background_tasks.add_task)

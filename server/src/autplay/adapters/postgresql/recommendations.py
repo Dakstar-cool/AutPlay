@@ -51,7 +51,7 @@ from .models import (
     RecommendationPipelineVersionRow,
     RecommendationRequestRow,
 )
-from .recommendation_credits import credit_acts
+from .recommendation_credits import credit_acts, unstructured_credit_keys
 from .sona_native_capture import SqlAlchemySonaNativeCapture
 
 _MAX_SNAPSHOT_TRACKS = RECOMMENDATION_MAX_SNAPSHOT_TRACKS
@@ -121,7 +121,7 @@ class SqlAlchemyRecommendationRuntime:
             )
         params: dict[str, object] = {"user_id": user_id, "limit": self._snapshot_limit}
         sql = _SNAPSHOT_SQL if self._snapshot_policy_version == "1" else _SNAPSHOT_SQL_V2
-        if self._snapshot_policy_version == "4" and include_short_term_interest:
+        if self._snapshot_policy_version in {"4", "5"} and include_short_term_interest:
             sql = _SNAPSHOT_SQL_V4
             params.update(
                 favorites_source=FAVORITES_PLAYBACK_SOURCE, expiry_ms=SHORT_TERM_EXPIRY_MS
@@ -152,9 +152,21 @@ class SqlAlchemyRecommendationRuntime:
                 replace(track, starter_artist_weight=weights.get(track.artist_key, 0))
                 for track in sorted(prioritized, key=lambda track: track.recording_id)
             )
-        if self._snapshot_policy_version in {"3", "4"}:
-            acts = credit_acts(session, {track.artist_key for track in tracks})
+        if self._snapshot_policy_version in {"3", "4", "5"}:
+            credits = {track.artist_key for track in tracks}
+            acts = credit_acts(session, credits)
             tracks = tuple(replace(t, artist_acts=acts.get(t.artist_key, ())) for t in tracks)
+            if self._snapshot_policy_version == "5":
+                fallback = unstructured_credit_keys(session, credits - acts.keys())
+                tracks = tuple(
+                    replace(
+                        track,
+                        diversity_artist_key=track.artist_acts[0]
+                        if track.artist_acts
+                        else fallback.get(track.artist_key),
+                    )
+                    for track in tracks
+                )
         watermark = int(
             session.scalar(
                 text(
@@ -707,6 +719,7 @@ def _track_from_document(value: Mapping[str, JsonValue]) -> SnapshotTrack:
         _integer(value, "starter_artist_weight") if "starter_artist_weight" in value else 0,
         snapshot_artist_acts(value.get("artist_acts", [])),
         _optional_integer(value, "favorites_play_age_ms"),
+        _string(value, "diversity_artist_key") if "diversity_artist_key" in value else None,
     )
 
 

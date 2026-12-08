@@ -4,6 +4,14 @@ import app.autplay.application.recommendation.HomeWheelMix
 
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import app.autplay.playback.PlaybackCommand
+import app.autplay.playback.PlaybackRuntimeState
+import app.autplay.playback.PlaybackSessionOwner
+import kotlinx.coroutines.launch
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.application.artist.ArtistSummary
 import app.autplay.ui.core.DetailTarget
@@ -70,6 +78,7 @@ internal data class CoreProductRouteActions(
     val openHistory: (() -> Unit)? = null,
     val heroArtists: List<ArtistSummary> = emptyList(),
     val playFavorite: (String) -> Unit = playTrack,
+    val onlinePlaybackOwner: PlaybackSessionOwner? = null,
 )
 
 @Composable
@@ -95,6 +104,11 @@ internal fun CoreProductRouteRenderer(
     homeSwipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
     onArtistCollapsed: (Boolean) -> Unit = {},
 ) {
+    val online by PlaybackRuntimeState.online.collectAsState()
+    val playbackOwner = actions.onlinePlaybackOwner
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(playbackOwner) { playbackOwner?.dispatch(PlaybackCommand.ObserveOnline) }
+    val onlinePlayback = online.takeIf { actions.myWaveAllowed && playbackOwner != null }
     when (destination) {
         UiDestination.Home -> HomeProductScreen(
             state = homeState,
@@ -129,6 +143,10 @@ internal fun CoreProductRouteRenderer(
             onLikeHeroTrack = actions.likeTrack,
             onPreviousTrack = onPreviousTrack,
             onNextTrack = onNextTrack,
+            otherPlaybackDevice = onlinePlayback?.otherDevice,
+            transferringOnlinePlayback = onlinePlayback?.transferring == true,
+            onlinePlaybackError = onlinePlayback?.error,
+            onTransferOnlinePlayback = { scope.launch { playbackOwner?.dispatch(PlaybackCommand.TransferOnline) } },
             swipeTargets = homeSwipeTargets,
             onOpenRelease = { actions.openDetail(DetailTarget(DetailKind.Release, it)) },
         )

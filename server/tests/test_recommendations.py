@@ -357,6 +357,26 @@ def test_diversity_caps_artist_and_release_repeats_deterministically() -> None:
     assert sum(item.release_key == "one" for item in ranked) <= 1
 
 
+def test_v5_caps_unstructured_credits_for_the_same_performer_without_changing_v4() -> None:
+    user = uuid4()
+    tracks = tuple(
+        replace(
+            _track(uuid4(), artist=f"credit-{index}", preference="LIKED"),
+            diversity_artist_key="name:joji" if index < 6 else f"act-{index}",
+        )
+        for index in range(10)
+    )
+    runner = RecommendationPipelineRunner()
+    query = _query(user, limit=10)
+    snapshot = _snapshot(tracks)
+    old = runner.run(query, snapshot, baseline_pipeline_definition("4"))
+    new = runner.run(query, snapshot, baseline_pipeline_definition("5"))
+    recordings = {track.recording_id for track in tracks[:6]}
+    assert sum(item.recording_id in recordings for item in old) == 6
+    assert sum(item.recording_id in recordings for item in new) == 2
+    assert len(new) == 6
+
+
 def test_recommended_only_history_is_not_treated_as_organic_affinity() -> None:
     recording_id = uuid4()
     track = _track(recording_id, plays=4, organic=0, recommended=4)

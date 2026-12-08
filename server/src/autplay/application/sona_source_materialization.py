@@ -704,6 +704,11 @@ def snapshot_track_from_document(value: object) -> SnapshotTrack:
         starter_artist_weight=_source_optional_integer(document, "starter_artist_weight") or 0,
         artist_acts=snapshot_artist_acts(document.get("artist_acts", [])),
         favorites_play_age_ms=_source_optional_integer(document, "favorites_play_age_ms"),
+        diversity_artist_key=(
+            None
+            if document.get("diversity_artist_key") is None
+            else _source_string(document, "diversity_artist_key")
+        ),
         verified_audio_variant_id=(
             None
             if document.get("verified_audio_variant_id") is None

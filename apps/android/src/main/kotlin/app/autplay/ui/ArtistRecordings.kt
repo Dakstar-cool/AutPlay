@@ -72,7 +72,9 @@ internal fun artistPlaybackTrackIds(
 ): List<String> {
     val availableById = available.associateBy { it.trackId }
     val availableByMbid = available.filter { it.mbid != null }
-        .sortedByDescending { it.trackId }.associateBy { it.mbid }
+        .groupBy { it.mbid }.mapValues { (_, variants) ->
+            variants.sortedWith(compareByDescending<ArtistPlaybackRef> { it.downloaded }.thenBy { it.trackId }).first()
+        }
     val shown = rankedRows.mapTo(hashSetOf()) { it.key }
     // Some ranked recordings already have audio in the library but have no loaded catalogue card.
     val extra = publicCounts.mapNotNull { (mbid, count) ->
@@ -81,8 +83,10 @@ internal fun artistPlaybackTrackIds(
     val rows = if (extra.isEmpty()) rankedRows else (rankedRows + extra).sortedWith(artistRecordingOrder)
     return rows.mapNotNull { row ->
         val localId = (row.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId
-        availableById[localId] ?: availableByMbid[row.key]
-    }.distinctBy { it.mbid ?: it.trackId }.map { it.trackId }
+        val direct = availableById[localId]
+        val variant = availableByMbid[direct?.mbid ?: row.key]
+        if (variant?.downloaded == true) variant else direct ?: variant
+    }.distinctBy { it.mbid ?: it.trackId }.sortedByDescending { it.downloaded }.map { it.trackId }
 }
 
 @Composable

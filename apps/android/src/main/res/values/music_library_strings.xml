@@ -69,7 +69,9 @@
     <string name="download_wait_network">Waiting for a network connection</string>
     <string name="download_wait_unmetered">Waiting for an unmetered connection</string>
     <string name="download_allow_metered">Allow downloads on metered networks</string>
-    <string name="player_find_phone_audio">Find this track on the phone</string>
+    <string name="player_audio_missing">No audio is available for this track.</string>
+    <string name="player_audio_recovery_failed">Couldn’t download audio for this track.</string>
+    <string name="download_finding_track_audio">Finding audio</string>
     <string name="download_percent">%1$d%%</string>
     <string name="download_playlist">Download playlist</string>
     <string name="download_partial">Saved %1$d of %2$d · Retry</string>
@@ -91,4 +93,12 @@
     <string name="download_catalog_wait_acquisition">Waiting for tracks to be saved to the Vault</string>
     <string name="download_catalog_waiting">Queued · waiting for server resources</string>
     <string name="catalog_download_unresolved">Could not identify this artist in the catalogue. Your saved tracks are available on this page.</string>
+    <string name="music_share_album">Share album</string>
+    <string name="music_share_notice">Anyone with the link can see the shared music details.</string>
+    <string name="music_share_single">Single</string>
+    <string name="music_share_album_type">Album</string>
+    <string name="music_share_open_failed">Couldn’t open the music link.</string>
+    <string name="music_share_download_connect">Connect to Sona to download audio.</string>
+    <string name="music_share_audio_not_found">Matching audio was not found.</string>
+    <string name="music_share_download_failed">Couldn’t download the track.</string>
 </resources>

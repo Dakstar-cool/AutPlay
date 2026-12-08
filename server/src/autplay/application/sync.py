@@ -982,7 +982,8 @@ class SyncService:
                         (user_track_ref_id, source_recording_id)
                     VALUES (:ref, (SELECT CAST(
                         ((document->'tracks')->CAST(:idx AS integer))->>'recording_id' AS uuid)
-                        FROM playlist.shared_snapshot WHERE token=:share))
+                        FROM playlist.shared_snapshot WHERE token=:share
+                          AND document->>'format'='autplay-playlist-v1'))
                 """),
                     {"ref": aggregate_id, "share": shared_id, "idx": track_index},
                 )
@@ -992,7 +993,8 @@ class SyncService:
                     JOIN identity.external_reference x ON x.external_id =
                         ((s.document->'tracks')->CAST(:idx AS integer))->>'recording_mbid'
                     JOIN identity.source_provider sp USING(provider_id)
-                    WHERE s.token=:share AND sp.provider_key='musicbrainz' AND sp.deleted_at IS NULL
+                    WHERE s.token=:share AND s.document->>'format'='autplay-playlist-v1'
+                      AND sp.provider_key='musicbrainz' AND sp.deleted_at IS NULL
                       AND x.external_entity_type='RECORDING' AND x.deleted_at IS NULL
                 """),
                     {"share": shared_id, "idx": track_index},

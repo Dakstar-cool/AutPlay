@@ -2,6 +2,7 @@ from uuid import UUID, uuid4
 
 from autplay.adapters.postgresql.playback_search import (
     prepare_playback,
+    prepare_room_playback,
     search_playback,
     search_playback_page,
 )
@@ -27,7 +28,10 @@ def test_private_and_published_search_only_prepares_playback_on_request(database
                 return search_playback(session, actor, "Original", 10, MusicSearchKind.ALL)
 
             assert search(listener) == []
-            assert search(uploader)[0]["user_track_ref_id"] == str(track)
+            owned = search(uploader)[0]
+            assert owned["user_track_ref_id"] == str(track)
+            recording = UUID(str(owned["recording_id"]))
+            assert prepare_room_playback(session, listener, recording) is None
             assert prepare_playback(session, listener.user_id, [uuid4()]) == []
             session.execute(
                 text(
@@ -47,6 +51,9 @@ def test_private_and_published_search_only_prepares_playback_on_request(database
             count_ref = text("SELECT count(*) FROM library.user_track_ref WHERE user_id=:owner")
             args = {"owner": listener.user_id}
             assert session.scalar(count_ref, args) == 0
+            room_track = prepare_room_playback(session, listener, recording)
+            assert room_track is not None
+            assert room_track["user_track_ref_id"] == hit["user_track_ref_id"]
             for _ in range(2):
                 assert prepare_playback(
                     session, listener.user_id, [UUID(str(hit["catalog_id"]))]
@@ -72,6 +79,7 @@ def test_private_and_published_search_only_prepares_playback_on_request(database
                 {"id": UUID(str(hit["catalog_id"]))},
             )
             assert search(listener) == []
+            assert prepare_room_playback(session, listener, recording) is None
             assert prepare_playback(session, listener.user_id, [UUID(str(hit["catalog_id"]))]) == []
     finally:
         engine.dispose()

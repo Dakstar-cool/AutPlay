@@ -154,9 +154,7 @@ internal fun buildNowPlayingRouteActions(
     togglePlayPause = playbackActions::toggleDirectPlayPause,
     toggleShuffle = playbackActions::toggleDirectShuffle,
     cycleRepeat = playbackActions::cycleDirectRepeatMode,
-    retryPhoneAudio = { entry ->
-        scope.launch { playbackOwner.dispatch(PlaybackCommand.RetryPhoneAudio(LocalId(entry))) }
-    },
+    recoveryBinding = binding(),
     previous = {
         scope.launch {
             runCatching { playbackOwner.dispatch(PlaybackCommand.Previous) }
@@ -820,7 +818,7 @@ internal fun buildLegacySecondaryRouteActions(
     navigate = navigate,
 )
 
-private fun syncWorkRequest(binding: ClientEventBinding): DeferredWorkRequest =
+internal fun syncWorkRequest(binding: ClientEventBinding): DeferredWorkRequest =
     DeferredWorkRequest(
         DeferredWorkKind.SYNC,
         DeferredWorkSubject.Device(binding.deviceId),

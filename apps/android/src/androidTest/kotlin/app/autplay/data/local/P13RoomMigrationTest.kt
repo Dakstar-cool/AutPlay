@@ -47,6 +47,28 @@ class P13RoomMigrationTest {
         }
     }
 
+    @Test fun v23ToV24PreservesPlaybackWithoutInventingARoomReturn() = runBlocking {
+        val helper = MigrationTestHelper(
+            InstrumentationRegistry.getInstrumentation(), context.getDatabasePath(name),
+            BundledSQLiteDriver(), AutPlayDatabase::class,
+        )
+        helper.createDatabase(23).use { db ->
+            db.execSQL("""INSERT INTO queue_snapshot(
+                queue_snapshot_id,queue_type,current_position_ms,shuffle_mode,repeat_mode,
+                is_active,active_slot,created_at_ms,updated_at_ms
+            ) VALUES('queue','USER',1234,'OFF','OFF',1,'ACTIVE',1,1)""")
+        }
+        helper.runMigrationsAndValidate(24, listOf(AutPlayDatabase.MIGRATION_23_24)).use { db ->
+            db.prepare("""SELECT current_position_ms,room_return_snapshot_id,room_return_autoplay
+                FROM queue_snapshot WHERE queue_snapshot_id='queue'""").use { row ->
+                assertTrue(row.step())
+                assertEquals(1234L, row.getLong(0))
+                assertTrue(row.isNull(1))
+                assertEquals(0L, row.getLong(2))
+            }
+        }
+    }
+
     @Test fun v11ServerFeatureProjectionDaoRoundTripsMetadataOnlyRows() = runBlocking {
         val database = AutPlayDatabase.open(context, name)
         try {

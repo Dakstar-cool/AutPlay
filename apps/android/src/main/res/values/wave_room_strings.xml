@@ -4,7 +4,7 @@
     <string name="wave_room_next_track">Prepare next track</string>
     <string name="wave_room_next_prepared">Preparing the next track on all devices. Press start when everyone is ready.</string>
     <string name="wave_room_connect">Connect a server</string>
-    <string name="wave_room_invite_help">Up to 7 account IDs, separated by commas. Leave empty to listen on your devices or invite a guest.</string>
+    <string name="wave_room_invite_help">Up to 7 account IDs, separated by commas. Leave empty to let listeners join with the room code.</string>
     <string name="wave_room_queue_count">Room queue · %1$d</string>
     <string name="wave_room_queue_empty">Add music from your library to start listening together.</string>
     <string name="wave_room_choose_track">Add music</string>
@@ -18,4 +18,17 @@
     <string name="wave_room_retry">Refresh room</string>
     <string name="wave_room_working">Updating room…</string>
     <string name="wave_room_confirm_close">Close this room for everyone? Playback will stop on all participants’ devices.</string>
+    <string name="wave_join_denied">This room requires an invitation. Ask the host for access.</string>
+    <string name="wave_join_expired">The room is closed or the code expired. Ask the host for a new code.</string>
+    <string name="wave_join_full">The room is full. Try again when someone leaves.</string>
+    <string name="wave_reconnect_account">Check your Sona account connection, then try again.</string>
+    <string name="wave_room_retry_state">Refresh the room and try the action again.</string>
+    <string name="wave_room_retry_connection">The connection to Sona was interrupted. Check your network and try again.</string>
+    <string name="wave_room_retry_track">This track is unavailable on this device. Choose another track or leave the room.</string>
+    <string name="wave_room_play_next">Play next</string>
+    <string name="wave_room_requested">Requested</string>
+    <string name="wave_room_vault_source">Vault</string>
+    <string name="wave_room_library_source">Your library</string>
+    <string name="wave_room_preparing_requested">Preparing tracks for the room (%1$d)</string>
+    <string name="wave_room_requested_unavailable">A requested track could not be added. Check its availability and try again.</string>
 </resources>

@@ -526,6 +526,7 @@ class OfflineRecommendationRepositoryTest {
     }
 
     @Test fun homePreparationServesOnePlayAndLeavesHistoryUntouched() = runBlocking {
+        seedWaveAudio(TRACK)
         val queue = PersonalWaveQueue(database)
         val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
         val ready = CompletableDeferred<List<LocalId>>()
@@ -562,6 +563,7 @@ class OfflineRecommendationRepositoryTest {
     }
 
     @Test fun playDuringHomeFetchSharesTheRequestWithoutWaitingForAudio() = runBlocking {
+        seedWaveAudio(TRACK)
         val queue = PersonalWaveQueue(database)
         val requested = CompletableDeferred<LocalId>()
         val release = CompletableDeferred<Unit>()
@@ -584,6 +586,7 @@ class OfflineRecommendationRepositoryTest {
     }
 
     @Test fun dislikeAfterPreparationStillExcludesTheTrackAtPlayTime() = runBlocking {
+        seedWaveAudio(TRACK)
         app.autplay.application.sync.SyncBindingInitializer(database).ensure(BINDING)
         val queue = PersonalWaveQueue(database)
         val ready = CompletableDeferred<Unit>()
@@ -608,6 +611,7 @@ class OfflineRecommendationRepositoryTest {
         val thirdRecording = LocalId.random().value
         seedLocalTrack(database, PROFILE, second, LocalId.random().value, secondRecording, "Northern Lights", LocalId.random().value)
         seedLocalTrack(database, PROFILE, third, LocalId.random().value, thirdRecording, "Falling Leaves", LocalId.random().value)
+        listOf(TRACK, second, third).forEach { seedWaveAudio(it) }
         suspend fun tag(id: String, genre: String) {
             val json = """{"revision":1,"state":"READY","fields":{"genres":["$genre"]}}"""
             database.trackMetadataDao().upsert(app.autplay.data.local.entity.TrackMetadataEntity(PROFILE, id, 1, json, null, now))
@@ -656,7 +660,7 @@ class OfflineRecommendationRepositoryTest {
             val track = LocalId.random().value
             val recording = LocalId.random().value
             library.upsertTrackRef(template.copy(localUserTrackRefId = track, localRecordingId = null,
-                serverRecordingId = recording, serverUserTrackRefId = LocalId.random().value, rawTitle = "Catalog song $i"))
+                serverRecordingId = recording, serverUserTrackRefId = LocalId.random().value, rawTitle = "Catalog song $i", syncState = "CLEAN"))
             track to app.autplay.application.server.ServerRecommendationItem(recording, i + 1, 1.0, "BASELINE", "recommendations")
         }
         val replacement = app.autplay.application.playback.OrdinaryQueueReplacementGuard(previous.value, "LIBRARY", PROFILE)
@@ -691,6 +695,7 @@ class OfflineRecommendationRepositoryTest {
             "recording_id":"$mix","original_recording_id":"$parent"}}"""))
         dao.upsertPreference(UserTrackPreferenceEntity(source, "LIKED", null, false, "SYNCED", 0, NOW, PROFILE))
         val recordings = mutableListOf(RECORDING)
+        seedWaveAudio(TRACK)
         // The last recording is another retitled remix whose metadata hasn't synced yet.
         repeat(20) { n ->
             val ref = LocalId.random().value
@@ -698,6 +703,7 @@ class OfflineRecommendationRepositoryTest {
             dao.upsertTrackRef(template.copy(localUserTrackRefId = ref, localRecordingId = null,
                 serverRecordingId = recording, rawTitle = "Song $n"))
             dao.upsertEntry(entry.copy(localLibraryEntryId = LocalId.random().value, localUserTrackRefId = ref))
+            seedWaveAudio(ref)
             recordings.add(recording)
         }
         val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
@@ -772,6 +778,7 @@ class OfflineRecommendationRepositoryTest {
 
     @Test
     fun waveUsesAnOwnedFreshPackWhenDisconnected() = runBlocking {
+        seedWaveAudio(TRACK)
         val now = System.currentTimeMillis()
         OfflineRecommendationRepository(database).storeVerifiedPack(pack(expiresAtMs = now + 60_000), BINDING, now)
         val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
@@ -787,11 +794,7 @@ class OfflineRecommendationRepositoryTest {
 
     @Test
     fun waveStartsFromTheLocalLibraryWhenTheOnlineRankingHasNoLocalMatches() = runBlocking {
-        database.localAudioDao().upsertState(LocalAudioStateEntity(
-            LocalId.random().value, TRACK, null, null, "content://media/audio/709", true, null,
-            null, null, null, null, null, null, null, null, 180_000, "AVAILABLE", "USER_IMPORT",
-            null, null, null, NOW, NOW,
-        ))
+        seedWaveAudio(TRACK)
         val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
         suspend fun start(usePack: Boolean): app.autplay.data.local.entity.QueueEntryEntity {
             if (usePack) {
@@ -818,6 +821,7 @@ class OfflineRecommendationRepositoryTest {
 
     @Test
     fun waveQueueRecordsOnlyPlayedItemsAndKeepsOwnerAfterRestart() = runBlocking {
+        seedWaveAudio(TRACK)
         val cursor = app.autplay.application.sync.SyncBindingInitializer(database).ensure(BINDING)
         val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
         val queue = PersonalWaveQueue(database)
@@ -954,6 +958,30 @@ class OfflineRecommendationRepositoryTest {
         assertEquals("ORDINARY_QUEUE_AUTHORITY_CHANGED", wave.exceptionOrNull()?.message)
         assertEquals(previous, database.queueDao().activeSnapshotOnce())
         assertEquals(1, database.journalDao().eventCount())
+    }
+
+    @Test fun metadataOnlyLibraryEntryIsExcludedFromRankingAndFallback() = runBlocking {
+        val library = database.libraryDao()
+        val track = requireNotNull(library.trackRef(TRACK))
+        library.upsertTrackRef(track.copy(serverUserTrackRefId = LocalId.random().value))
+        val entry = requireNotNull(library.entry(LIBRARY_ENTRY))
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val queue = PersonalWaveQueue(database)
+        for (status in listOf("PENDING", "LOCAL")) {
+            library.upsertEntry(entry.copy(availabilityStatus = status))
+            assertEquals(null, queue.start(BINDING, guard, true, { true }) { _, _ -> servedTrack() })
+        }
+        library.upsertEntry(entry.copy(availabilityStatus = "VAULT"))
+        val snapshot = requireNotNull(queue.start(BINDING, guard, true, { true }) { _, _ -> servedTrack() })
+        assertEquals(TRACK, database.queueDao().entries(snapshot.value, 1).single().localUserTrackRefId)
+    }
+
+    private suspend fun seedWaveAudio(track: String) {
+        database.localAudioDao().upsertState(LocalAudioStateEntity(
+            LocalId.random().value, track, null, null, "content://media/audio/$track", true, null,
+            null, null, null, null, null, null, null, null, 180_000, "AVAILABLE", "USER_IMPORT",
+            null, null, null, NOW, NOW,
+        ))
     }
 
     private suspend fun seedLocalTrack(

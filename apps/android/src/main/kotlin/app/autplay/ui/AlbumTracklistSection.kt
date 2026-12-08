@@ -17,9 +17,11 @@ import app.autplay.R
 import app.autplay.application.library.CoreReleaseDetailTrack
 import app.autplay.application.server.AlbumEditionChoice
 import app.autplay.application.server.CATALOG_PAGE_FRESH_MS
-import app.autplay.application.server.SavedCatalogDocument
+import app.autplay.albumDocumentKey
+import app.autplay.savedAlbumDocument
+import app.autplay.ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS
+import kotlinx.coroutines.withTimeoutOrNull
 import app.autplay.application.server.ServerFeatureHttpException
-import app.autplay.application.server.albumTracklistKey
 import app.autplay.application.server.readAlbumTracklist
 import app.autplay.data.local.entity.CatalogPage
 import kotlinx.coroutines.delay
@@ -42,25 +44,25 @@ internal fun rememberAlbumTracklist(context: Context, binding: ClientEventBindin
     return key(binding, albumKey, mbid, title, artist, year) {
         var choice by remember { mutableStateOf<AlbumEditionChoice?>(null) }
         var attempt by remember { mutableIntStateOf(0) }
-        var result by remember(choice, attempt) { mutableStateOf<AlbumTracklist?>(null) }
+        var result by remember(choice) { mutableStateOf<AlbumTracklist?>(null) }
         var failed by remember(choice, attempt) { mutableStateOf(false) }
         LaunchedEffect(choice, attempt) {
             val profile = binding.serverProfileId.value
             val dao = AutPlayRuntime.database(context).catalogProjectionDao()
             val release = choice?.id?.takeIf { choice?.source == "musicbrainz" } ?: mbid
             val discogs = choice?.id?.takeIf { choice?.source == "discogs" }
-            val key = "${binding.userId.value}:tracklist:" + albumTracklistKey(release, discogs, title, artist, year)
+            val key = albumDocumentKey(binding, release, discogs, title, artist, year)
             dao.observeAlbumLibraryRevision(profile).distinctUntilChanged().collectLatest { revision ->
                 var retry = attempt > 0
                 var retryDelay = 15_000L
                 while (true) {
                     val row = dao.catalogPage(profile, key)
-                    val cached = row?.let { runCatching { Json.parseToJsonElement(it.document).jsonObject }.getOrNull() }
-                    val sameLibrary = cached?.get("revision")?.jsonPrimitive?.content == revision
-                    val saved = (cached?.get("page") as? JsonObject)?.let { SavedCatalogDocument(it, row?.observedAtMs ?: 0L) }
+                    val saved = savedAlbumDocument(row)
                     try {
-                        readAlbumTracklist(saved, retry || !sameLibrary, System.currentTimeMillis(), { result = it; failed = false }, {
-                            AutPlayRuntime.serverFeatures(context, binding).albumTracklistDocument(release, discogs, title, artist, year)
+                        readAlbumTracklist(saved, retry, System.currentTimeMillis(), { result = it; failed = false }, {
+                            withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                                AutPlayRuntime.serverFeatures(context, binding).albumTracklistDocument(release, discogs, title, artist, year)
+                            } ?: throw java.io.IOException("Album catalogue request timed out")
                         }, { document ->
                             val envelope = buildJsonObject { put("revision", revision); put("page", document) }
                             dao.putCatalogPage(CatalogPage(profile, key, envelope.toString(), System.currentTimeMillis()))

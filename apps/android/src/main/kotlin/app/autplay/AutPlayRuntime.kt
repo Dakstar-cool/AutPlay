@@ -158,6 +158,15 @@ object AutPlayRuntime {
                     context.getSystemService(android.net.ConnectivityManager::class.java).waveConnection()
                         .prefetch(settingsStore.settings.first().downloadOnMeteredNetwork)
                 },
+                projectCatalogTrack = { track ->
+                    checkActiveRequestBinding(context, binding, settings, "WAVE_PROFILE_NOT_ACTIVE")
+                    val row = app.autplay.application.search.VaultSearchResult(
+                        track.recordingId, track.userTrackRefId, track.title, track.artist, "SERVER_CATALOG",
+                        "VAULT", null, recordingId = track.recordingId, durationMs = track.durationMs,
+                    )
+                    app.autplay.application.search.VaultSearchProjector(database)
+                        .playbackRows(binding.serverProfileId.value, listOf(row), emptySet()).singleOrNull()?.second
+                },
             ).also { waveCoordinatorInstance = it; waveCoordinatorIdentity = identity }
         }
         coordinator.resumeActiveRoom(binding.serverProfileId.value)

@@ -21,8 +21,10 @@ from starlette.responses import JSONResponse, Response
 
 from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.artist_onboarding import ArtistOnboarding
+from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
 from autplay.adapters.postgresql.media_source import SystemElapsedClock
 from autplay.adapters.postgresql.media_source_runtime import MediaSourceDatabaseRuntime
+from autplay.adapters.postgresql.online_playback import OnlinePlaybackService
 from autplay.adapters.postgresql.readiness import (
     PostgreSQLReadinessProbe,
     ReadinessProbe,
@@ -144,6 +146,8 @@ from autplay.entrypoints.metadata_http import create_metadata_router
 from autplay.entrypoints.music_catalogue_context_http import create_catalogue_context_router
 from autplay.entrypoints.music_discovery_http import create_music_discovery_router
 from autplay.entrypoints.music_http import create_music_router
+from autplay.entrypoints.music_share_http import create_music_share_router
+from autplay.entrypoints.online_playback_http import create_online_playback_router
 from autplay.entrypoints.playlist_share_http import create_playlist_share_router
 from autplay.entrypoints.portable_account_http import create_portable_account_router
 from autplay.entrypoints.privacy_deletion import DeletionEvidenceRuntime
@@ -322,7 +326,10 @@ def create_app(
     async def serve_wave_push(stopped: asyncio.Event) -> None:
         while not stopped.is_set():
             try:
-                dispatched = await asyncio.to_thread(social.dispatch_wave_push, datetime.now(UTC))
+                now = datetime.now(UTC)
+                invitation = await asyncio.to_thread(social.dispatch_wave_push, now)
+                request = await asyncio.to_thread(social.dispatch_friend_push, now)
+                dispatched = invitation or request
             except Exception:
                 logging.getLogger(__name__).warning("Wave push dispatch failed")
                 dispatched = False
@@ -432,12 +439,10 @@ def create_app(
             bearer_authentication(authentication),
         )
     )
-    api_router.include_router(
-        create_playlist_share_router(
-            PlaylistShares(sessionmaker(engine, expire_on_commit=False)),
-            bearer_authentication(authentication),
-        )
-    )
+    shares = PlaylistShares(sessionmaker(engine, expire_on_commit=False))
+    share_auth = bearer_authentication(authentication)
+    api_router.include_router(create_playlist_share_router(shares, share_auth))
+    api_router.include_router(create_music_share_router(shares, share_auth))
     api_router.include_router(
         create_catalog_view_router(
             authentication, catalog_view_database, configure_sessions=deletion_evidence.configure
@@ -483,6 +488,7 @@ def create_app(
     api_router.include_router(
         create_music_discovery_router(
             music_discovery,
+            portraits=ArtistPortraitOverrides(sessionmaker(engine)),
             downloads=CatalogDownloads(
                 sessionmaker(engine, class_=Session, expire_on_commit=False),
                 music_discovery,
@@ -660,6 +666,11 @@ def create_app(
         create_library_router(library, authenticated=bearer_authentication(authentication))
     )
     api_router.include_router(
+        create_online_playback_router(
+            OnlinePlaybackService(sessionmaker(engine)), bearer_authentication(authentication)
+        )
+    )
+    api_router.include_router(
         create_import_router(imports, authenticated=bearer_authentication(authentication))
     )
     api_router.include_router(
@@ -677,6 +688,7 @@ def create_app(
             authenticated=bearer_authentication(authentication),
             auth_service=authentication,
             source_lookup=build_stream_lookup(engine),
+            prepare_room_playback=getattr(library, "prepare_room_playback", None),
             metrics=runtime_metrics,
             broadcaster=wave_broadcaster,
         )

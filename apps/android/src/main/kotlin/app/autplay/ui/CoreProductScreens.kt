@@ -115,7 +115,7 @@ public data class CoreArtistUiItem(
 private fun ArtistCard(artist: CoreArtistUiItem, onClick: () -> Unit) {
     AutPlayCard(onClick = onClick) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val image = rememberArtistPortrait(artist.name, artist.portraitTrackIds, artist.portraitArtistIds)
+            val image = rememberArtistPortrait(artist.name, artist.portraitTrackIds, artist.portraitArtistIds, artist.id)
             ArtistAvatar(artist.name, image)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(artist.name, style = MaterialTheme.typography.titleMedium)
@@ -285,6 +285,10 @@ public fun HomeProductScreen(
     heroArtists: List<ArtistSummary> = emptyList(),
     firstWaveGuide: Boolean = false,
     firstWaveSyncing: Boolean = false,
+    otherPlaybackDevice: String? = null,
+    transferringOnlinePlayback: Boolean = false,
+    onlinePlaybackError: String? = null,
+    onTransferOnlinePlayback: () -> Unit = {},
 ) {
     val heroState = buildHomePlaybackHeroUiState(
         homeState = state,
@@ -295,7 +299,8 @@ public fun HomeProductScreen(
     val showArtwork = heroState.hasActivePlayback && (heroState.isPlaying ||
         (heroState.playPauseEnabled && !heroState.title.isNullOrBlank()))
     val myWaveTitle = stringResource(R.string.home_my_wave)
-    val namedWaveTitle = heroState.waveGenre?.let(::homeWaveGenreLabel)?.let { stringResource(it) }
+    val namedWaveTitle = heroState.albumWave?.let { stringResource(R.string.home_album_wave, it.title) }
+        ?: heroState.waveGenre?.let(::homeWaveGenreLabel)?.let { stringResource(it) }
         ?: heroState.queueArtist?.let { stringResource(R.string.artist_popular_playing, it) }
     val returnToMyWave = onStartMyWave.takeIf { namedWaveTitle != null }
     val resumeActiveTrack = heroState.hasActivePlayback && heroState.playPauseEnabled
@@ -322,6 +327,27 @@ public fun HomeProductScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+        if (otherPlaybackDevice != null || transferringOnlinePlayback || onlinePlaybackError != null) {
+            item(key = "home:online-playback") {
+                val status = when {
+                    transferringOnlinePlayback -> stringResource(R.string.online_playback_transferring)
+                    onlinePlaybackError == "track" -> stringResource(R.string.online_playback_track_unavailable)
+                    onlinePlaybackError == "connection" -> stringResource(R.string.online_playback_connection)
+                    otherPlaybackDevice.isNullOrBlank() -> stringResource(R.string.online_playback_other_device)
+                    else -> stringResource(R.string.online_playback_named_device, otherPlaybackDevice)
+                }
+                Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(status, style = MaterialTheme.typography.bodyMedium)
+                    if (otherPlaybackDevice != null || transferringOnlinePlayback) {
+                        Button(
+                            onClick = onTransferOnlinePlayback,
+                            enabled = !transferringOnlinePlayback,
+                            modifier = Modifier.testTag("transfer-online-playback"),
+                        ) { Text(stringResource(R.string.online_playback_transfer)) }
+                    }
+                }
+            }
+        }
         item(key = "home:playback-hero") {
             BoxWithConstraints(
                 modifier = Modifier.fillMaxWidth(),
@@ -396,7 +422,10 @@ public fun HomeProductScreen(
             }
         }
         item(key = "home:contexts:${state.wheelOwner}") {
-            HomeWaveWheel(state.wheelOrder, state.wheelMixes, myWaveAllowed, playerState.isPlaying, onPlayWheelMix)
+            HomeWaveWheel(
+                state.wheelOrder, state.wheelMixes, myWaveAllowed, playerState.isPlaying,
+                playingGenre = heroState.waveGenre, onPlay = onPlayWheelMix,
+            )
         }
         if (state.offlineFallback) {
             item {

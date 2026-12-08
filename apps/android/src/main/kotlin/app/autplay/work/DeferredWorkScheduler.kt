@@ -131,7 +131,7 @@ private fun DeferredWorkRequest.toInputData(): Data = Data.Builder()
     .apply { serverProfileId?.let { putString(DeferredWorkInput.KEY_SERVER_PROFILE_ID, it.value) } }
     .build()
 
-private fun DeferredWorkRequest.uniqueName(): String = buildString {
+internal fun DeferredWorkRequest.uniqueName(): String = buildString {
     append("autplay-deferred-")
     append(kind.name.lowercase())
     append('-')

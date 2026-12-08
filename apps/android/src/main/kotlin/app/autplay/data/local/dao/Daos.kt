@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.Flow
 data class ArtistAppearanceRow(@Embedded val link: CatalogArtistCreditLinkEntity, val plays: Int, val guest: Boolean)
 
 data class TrackListenCount(val trackId: String, val plays: Int)
-data class ArtistPlaybackRef(val trackId: String, val mbid: String?)
+data class ArtistPlaybackRef(val trackId: String, val mbid: String?, val downloaded: Boolean = false)
 data class HeardCatalogueTrack(val mbid: String?, val trackId: String, val recordingId: String?,
     val title: String?, val artist: String?, val lastPlayedMs: Long)
 
@@ -162,8 +162,16 @@ interface CatalogProjectionDao {
     @Upsert suspend fun putCatalogPage(row: CatalogPage)
     @Query("SELECT * FROM catalog_page WHERE profile=:profile AND pageKey=:key")
     suspend fun catalogPage(profile: String, key: String): CatalogPage?
-    @Query("""DELETE FROM catalog_page WHERE profile=:profile AND pageKey NOT IN
-        (SELECT pageKey FROM catalog_page WHERE profile=:profile ORDER BY observedAtMs DESC, pageKey LIMIT 256)""")
+    @Query("""DELETE FROM catalog_page WHERE profile=:profile AND pageKey IN (
+        SELECT pageKey FROM (
+            SELECT pageKey, row_number() OVER (
+                PARTITION BY (pageKey LIKE '%:tracklist:%')
+                ORDER BY observedAtMs DESC, pageKey
+            ) AS position
+            FROM catalog_page WHERE profile=:profile
+        )
+        WHERE position > CASE WHEN pageKey LIKE '%:tracklist:%' THEN 2048 ELSE 256 END
+    )""")
     suspend fun trimCatalogPages(profile: String)
 
     @Query("""SELECT DISTINCT e.* FROM catalog_edition_track e JOIN user_track_ref u ON u.server_profile_id=e.profile
@@ -401,9 +409,21 @@ interface LibraryDao {
 
     @Query(
         """
-        SELECT u.local_user_track_ref_id
+        WITH eligible AS (
+        SELECT u.local_user_track_ref_id AS id,
+               coalesce(nullif(lower(trim((SELECT r.display_artist FROM recording_projection r
+                   WHERE r.local_recording_id=u.local_recording_id AND r.is_deleted=0))), ''),
+                   nullif(lower(trim(u.raw_artist)), ''), u.local_user_track_ref_id) AS artist,
+               CASE WHEN :randomOrder THEN RANDOM() ELSE (
+                   SELECT MAX(l.added_at_ms) FROM library_entry l
+                   WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
+                     AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL
+               ) END AS priority
         FROM user_track_ref u
         WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+          AND (:onlyArtist IS NULL OR lower(trim(u.raw_artist)) = lower(trim(:onlyArtist))
+              OR EXISTS (SELECT 1 FROM recording_projection r WHERE r.local_recording_id=u.local_recording_id
+                  AND r.is_deleted=0 AND lower(trim(r.display_artist))=lower(trim(:onlyArtist))))
           AND (:excludeSnapshot IS NULL OR NOT EXISTS (
               SELECT 1 FROM queue_entry e JOIN user_track_ref queued
                 ON queued.local_user_track_ref_id = e.local_user_track_ref_id
@@ -454,12 +474,27 @@ interface LibraryDao {
                     AND d.state = 'COMPLETED'
               )
               OR (:vaultAvailable = 1 AND u.server_user_track_ref_id IS NOT NULL
-                  AND u.server_recording_id IS NOT NULL AND u.resolution_status = 'RESOLVED')
+                  AND u.server_recording_id IS NOT NULL AND u.resolution_status = 'RESOLVED'
+                  AND (:requireWaveAudio = 0 OR EXISTS (
+                      SELECT 1 FROM library_entry l
+                      WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
+                        AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL
+                        AND l.availability_status = 'VAULT'
+                  ) OR (:includeSyncedCatalog = 1 AND u.sync_state = 'CLEAN' AND NOT EXISTS (
+                      SELECT 1 FROM library_entry l
+                      WHERE l.local_user_track_ref_id = u.local_user_track_ref_id AND l.server_profile_id = :profileId
+                  )) OR EXISTS (
+                      SELECT 1 FROM local_audio_state a
+                      WHERE a.local_user_track_ref_id = u.local_user_track_ref_id AND a.server_audio_variant_id IS NOT NULL
+                  )))
           )
-        ORDER BY CASE WHEN :randomOrder THEN RANDOM() ELSE (
-            SELECT MAX(l.added_at_ms) FROM library_entry l WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
-              AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL
-        ) END DESC, u.local_user_track_ref_id
+        ), ranked AS (
+            SELECT id, priority,
+                   CASE WHEN :balanceArtists THEN row_number() OVER (PARTITION BY artist ORDER BY priority DESC, id)
+                        ELSE 0 END AS artist_rank
+            FROM eligible
+        )
+        SELECT id FROM ranked ORDER BY artist_rank, priority DESC, id
         LIMIT :limit
         """,
     )
@@ -467,6 +502,9 @@ interface LibraryDao {
         profileId: String, vaultAvailable: Boolean, limit: Int,
         randomOrder: Boolean = true, excludeSnapshot: String? = null,
         includeSyncedCatalog: Boolean = false,
+        onlyArtist: String? = null,
+        balanceArtists: Boolean = false,
+        requireWaveAudio: Boolean = false,
     ): List<String>
 
     @Query(WAVE_RECORDINGS + """
@@ -854,6 +892,9 @@ interface LocalAudioDao {
     @Query("SELECT * FROM download_intent WHERE server_profile_id = :profileId AND state NOT IN ('CANCELLED','CANCELED') ORDER BY created_at_ms DESC LIMIT :limit") fun observeDownloadIntentsForProfile(profileId: String, limit: Int): Flow<List<DownloadIntentEntity>>
     @Query("SELECT * FROM download_intent WHERE server_profile_id IS NULL AND state NOT IN ('CANCELLED','CANCELED') ORDER BY created_at_ms DESC LIMIT :limit") fun observeStandaloneDownloadIntents(limit: Int): Flow<List<DownloadIntentEntity>>
     @Query("SELECT * FROM download_intent WHERE local_user_track_ref_id = :trackRefId ORDER BY created_at_ms DESC LIMIT :limit") suspend fun downloadIntentsForTrack(trackRefId: String, limit: Int): List<DownloadIntentEntity>
+    @Query("""SELECT EXISTS (SELECT 1 FROM download_intent
+        WHERE local_user_track_ref_id = :trackRefId AND server_profile_id = :profileId AND state = 'COMPLETED')""")
+    fun observeDownloadedTrack(trackRefId: String, profileId: String): Flow<Boolean>
     @Query("SELECT * FROM local_audio_state WHERE storage_class IN (:storageClasses) AND status = 'AVAILABLE' ORDER BY last_accessed_at_ms ASC, created_at_ms ASC LIMIT :limit") suspend fun evictionCandidates(storageClasses: List<String>, limit: Int): List<LocalAudioStateEntity>
 }
 
@@ -1472,6 +1513,7 @@ data class LocalRecommendationCandidateRow(
     val title: String,
     val artist: String,
     val isLocallyAvailable: Boolean,
+    val hasVaultCandidate: Boolean,
     val preference: String,
     val excludedFromTaste: Boolean,
     val preferenceUpdatedAtMs: Long,
@@ -1603,18 +1645,28 @@ interface RecommendationPackDao {
             COALESCE(r.title, u.raw_title, 'Unknown track') AS title,
             COALESCE(r.display_artist, u.raw_artist, 'Unknown artist') AS artist,
             CASE WHEN
-                le.availability_status = 'LOCAL'
+                (:requireDeviceAudio = 0 AND le.availability_status = 'LOCAL')
                 OR EXISTS (
                     SELECT 1 FROM local_audio_state a
                     WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
                       AND a.status = 'AVAILABLE'
+                      AND (:requireDeviceAudio = 0 OR a.persisted_uri_permission = 1 OR a.content_uri LIKE 'content://media/%')
                 )
                 OR EXISTS (
                     SELECT 1 FROM download_intent d
                     WHERE d.local_user_track_ref_id = u.local_user_track_ref_id
                       AND d.state = 'COMPLETED'
+                      AND (:requireDeviceAudio = 0 OR d.server_profile_id = :profileId)
                 )
             THEN 1 ELSE 0 END AS isLocallyAvailable,
+            CASE WHEN u.server_user_track_ref_id IS NOT NULL AND (
+                le.availability_status = 'VAULT'
+                OR (le.local_library_entry_id IS NULL AND u.sync_state = 'CLEAN')
+                OR EXISTS (
+                    SELECT 1 FROM local_audio_state a
+                    WHERE a.local_user_track_ref_id = u.local_user_track_ref_id AND a.server_audio_variant_id IS NOT NULL
+                )
+            ) THEN 1 ELSE 0 END AS hasVaultCandidate,
             COALESCE(p.preference, 'NEUTRAL') AS preference,
             COALESCE(p.excluded_from_taste, 0) AS excludedFromTaste,
             COALESCE(p.updated_at_ms, 0) AS preferenceUpdatedAtMs,
@@ -1675,6 +1727,7 @@ interface RecommendationPackDao {
         recordingIds: List<String>,
         limit: Int,
         activeLibraryOnly: Boolean = false,
+        requireDeviceAudio: Boolean = false,
     ): List<LocalRecommendationCandidateRow>
 
     @Query(
@@ -1738,7 +1791,10 @@ interface RecommendationPackDao {
 
 @Dao
 interface SearchDao {
-    @Query("""SELECT u.local_user_track_ref_id AS trackId, json_extract(m.payload_json, '$.fields.mb_recording_id') AS mbid
+    @Query("""SELECT u.local_user_track_ref_id AS trackId, json_extract(m.payload_json, '$.fields.mb_recording_id') AS mbid,
+        EXISTS (SELECT 1 FROM download_intent d WHERE d.local_user_track_ref_id=u.local_user_track_ref_id
+            AND COALESCE(d.server_profile_id,'legacy-unscoped')=:profile
+            AND d.state='COMPLETED' AND d.media3_download_id IS NOT NULL) AS downloaded
         FROM user_track_ref u LEFT JOIN track_metadata_projection m ON m.server_profile_id=u.server_profile_id
             AND m.local_user_track_ref_id=u.local_user_track_ref_id
         WHERE u.server_profile_id=:profile AND u.deleted_at_ms IS NULL

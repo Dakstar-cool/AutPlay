@@ -50,6 +50,21 @@ class WaveRecordingVersionsTest {
         assertEquals(4, selectSongs(mixes, emptyList(), wave = false).size)
     }
 
+    @Test fun largeDownloadedDiscographyDoesNotTakeMostOfTheEarlyWave() {
+        val dominant = (1..100).map { WaveRecordingRow("a$it", "Song $it", "A", null, null) }
+        val others = (1..12).flatMap { index ->
+            listOf(
+                WaveRecordingRow("b$index", "Song $index", "B", null, null),
+                WaveRecordingRow("c$index", "Song $index", "C", null, null),
+            )
+        }
+        val result = selectSongs(dominant + others, emptyList(), true,
+            repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 0, balanceArtists = true))
+        assertEquals(4, result.take(12).count { it.startsWith("a") })
+        assertEquals(4, result.take(12).count { it.startsWith("b") })
+        assertEquals(4, result.take(12).count { it.startsWith("c") })
+    }
+
     @Test fun waveDistributesAnImportedArtistAcrossOtherCreditsAndAcrossBatches() {
         val tracks = listOf("Joji", "joji", "Joji feat. Guest", "Other", "Third")
             .mapIndexed { index, artist -> WaveRecordingRow("$index", "Song $index", artist, null, null) }

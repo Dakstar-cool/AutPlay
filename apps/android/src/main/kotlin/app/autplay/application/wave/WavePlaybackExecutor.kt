@@ -32,6 +32,9 @@ interface WavePlaybackExecutor {
     fun isWaveSynchronizationDegraded(): Boolean = false
     suspend fun seekPreparedTo(positionMs: Long) = Unit
     suspend fun restoreQueueAfterRoom(snapshotId: String?) = Unit
+    suspend fun restoreQueueAfterRoom(snapshotId: String?, resume: Boolean) = restoreQueueAfterRoom(snapshotId)
+    fun hasPlayIntentFor(snapshotId: String): Boolean = false
+    val endedQueues: kotlinx.coroutines.flow.Flow<String> get() = kotlinx.coroutines.flow.emptyFlow()
     suspend fun pause()
 }
 

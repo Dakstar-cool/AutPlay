@@ -56,7 +56,8 @@ internal fun CollectionDetailHeader(
 
 @Composable
 internal fun CollectionTrackRow(number: String, title: String, artist: String?, durationMs: Long?, onPlay: (() -> Unit)?, tag: String,
-    onAdd: (() -> Unit)? = null, status: String? = null, albumTitle: String? = null, artwork: Painter? = null) {
+    onAdd: (() -> Unit)? = null, status: String? = null, albumTitle: String? = null, artwork: Painter? = null,
+    showUnavailable: Boolean = true) {
     Surface(onClick = { onPlay?.invoke() }, enabled = onPlay != null, modifier = Modifier.fillMaxWidth().testTag(tag),
         color = AutPlayTokens.colors.raisedSurface, shape = MaterialTheme.shapes.medium) {
         Row(Modifier.heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 6.dp),
@@ -73,7 +74,7 @@ internal fun CollectionTrackRow(number: String, title: String, artist: String?, 
                 if (!artist.isNullOrBlank()) Text(artist, style = MaterialTheme.typography.bodyMedium,
                     color = AutPlayTokens.colors.mutedText, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (status != null) Text(status, style = MaterialTheme.typography.labelSmall)
-                else if (onPlay == null) Text(stringResource(R.string.search_vault_playback_unavailable), style = MaterialTheme.typography.labelSmall)
+                else if (onPlay == null && showUnavailable) Text(stringResource(R.string.search_vault_playback_unavailable), style = MaterialTheme.typography.labelSmall)
             }
             if (durationMs != null) Text(formatDuration(durationMs), style = MaterialTheme.typography.labelMedium,
                 color = AutPlayTokens.colors.mutedText)

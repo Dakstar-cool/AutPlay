@@ -51,7 +51,7 @@ internal fun rememberPreparedPersonalWaveQueue(
                 if (!connected || !myWaveNetworkAvailable(context)) return@collectLatest
                 try {
                     personalWaveQueue.prepare(binding, { owner, wave ->
-                        AutPlayRuntime.serverFeatures(context, owner).recommendations(wave = wave)
+                        AutPlayRuntime.serverFeatures(context, owner).startWave(wave)
                     }) { tracks ->
                         waveConnections(context.getSystemService(ConnectivityManager::class.java)).collectLatest { link ->
                             if (link.prefetch(settings.downloadOnMeteredNetwork) != WavePrefetchMode.OFF) {

@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from autplay.adapters.postgresql.shared_catalog import PUBLISHED_AUDIO
 from autplay.application.wave_timeline import playback_command
 from autplay.domain.auth import Principal
 from autplay.domain.wave import (
@@ -30,14 +31,23 @@ class SqlAlchemyWaveService:
         self._sessions = sessions
 
     def create(
-        self, principal: Principal, now: datetime, allow_users: tuple[UUID, ...] = ()
+        self,
+        principal: Principal,
+        now: datetime,
+        allow_users: tuple[UUID, ...] = (),
+        *,
+        allow_code_join: bool = False,
+        initial_recordings: tuple[UUID, ...] = (),
     ) -> WaveRoom:
+        if len(allow_users) > 7 or (allow_users and allow_code_join):
+            raise ValueError("Invalid Wave room admission policy")
         room_id, code = uuid4(), new_room_code()
         expiry = now + timedelta(hours=6)
         with self._sessions.begin() as s:
             s.execute(
                 text(
-                    "INSERT INTO wave.room(room_id,room_code_sha256,host_user_id,host_device_id,expires_at,created_at) VALUES(:id,:hash,:user,:device,:expiry,:now)"
+                    "INSERT INTO wave.room(room_id,room_code_sha256,host_user_id,host_device_id,expires_at,created_at,allow_code_join) "
+                    "VALUES(:id,:hash,:user,:device,:expiry,:now,:allow_code_join)"
                 ),
                 {
                     "id": room_id,
@@ -46,6 +56,7 @@ class SqlAlchemyWaveService:
                     "device": principal.device_id,
                     "expiry": expiry,
                     "now": now,
+                    "allow_code_join": allow_code_join,
                 },
             )
             s.execute(
@@ -59,8 +70,6 @@ class SqlAlchemyWaveService:
                     "now": now,
                 },
             )
-            if len(allow_users) > 7:
-                raise ValueError("Wave allowlist exceeds seven invitees")
             for user_id in allow_users:
                 if user_id == principal.user_id:
                     continue
@@ -68,6 +77,22 @@ class SqlAlchemyWaveService:
                     text("INSERT INTO wave.invitation(room_id,user_id) VALUES(:room,:user)"),
                     {"room": room_id, "user": user_id},
                 )
+            if initial_recordings:
+                s.execute(
+                    text(f"""
+                        INSERT INTO wave.queue_entry (queue_entry_id,room_id,recording_id,position)
+                        SELECT uuidv7(), :room, wanted.recording_id,
+                            (row_number() OVER (ORDER BY wanted.priority) - 1)::int
+                        FROM unnest(CAST(:recordings AS uuid[])) WITH ORDINALITY
+                            AS wanted(recording_id,priority)
+                        WHERE EXISTS (SELECT FROM ({PUBLISHED_AUDIO}) p
+                            WHERE p.recording_id=wanted.recording_id)
+                    """),
+                    {"room": room_id, "recordings": list(dict.fromkeys(initial_recordings))[:50]},
+                )
+                room = self._snapshot(s, room_id, principal, now)
+                room.code = code
+                return room
         return WaveRoom(room_id, code, principal.user_id, now, expiry, {principal.user_id})
 
     def join(self, code: str, principal: Principal, now: datetime) -> WaveRoom:
@@ -75,7 +100,8 @@ class SqlAlchemyWaveService:
             room = (
                 s.execute(
                     text(
-                        "SELECT room_id FROM wave.room WHERE room_code_sha256=:hash AND state='OPEN' AND expires_at>:now FOR UPDATE"
+                        "SELECT room_id, host_user_id, allow_code_join FROM wave.room "
+                        "WHERE room_code_sha256=:hash AND state='OPEN' AND expires_at>:now FOR UPDATE"
                     ),
                     {"hash": sha256(code.upper().encode()).digest(), "now": now},
                 )
@@ -104,13 +130,26 @@ class SqlAlchemyWaveService:
                 raise WaveConflict()
             s.execute(
                 text(
-                    "INSERT INTO wave.member(room_id,user_id,device_id,role,status,joined_at,last_present_at) SELECT :room,:user,:device,'MEMBER','JOINED',:now,:now WHERE EXISTS(SELECT 1 FROM wave.invitation WHERE room_id=:room AND user_id=:user) ON CONFLICT(room_id,device_id) DO UPDATE SET status='JOINED',last_present_at=excluded.last_present_at,left_at=NULL"
+                    """INSERT INTO wave.member(room_id,user_id,device_id,role,status,joined_at,last_present_at)
+                    SELECT :room,:user,:device,'MEMBER','JOINED',:now,:now
+                    WHERE (EXISTS (SELECT FROM wave.invitation WHERE room_id=:room AND user_id=:user)
+                           OR :allow_code_join)
+                      AND NOT EXISTS (
+                          SELECT FROM social.user_block
+                          WHERE unblocked_at IS NULL
+                            AND ((blocker_user_id=:host AND blocked_user_id=:user)
+                              OR (blocker_user_id=:user AND blocked_user_id=:host))
+                      )
+                    ON CONFLICT(room_id,device_id) DO UPDATE SET status='JOINED',
+                        last_present_at=excluded.last_present_at,left_at=NULL"""
                 ),
                 {
                     "device": principal.device_id,
                     "now": now,
                     "room": room.room_id,
                     "user": principal.user_id,
+                    "host": room.host_user_id,
+                    "allow_code_join": room.allow_code_join,
                 },
             )
             joined = s.execute(
@@ -406,18 +445,60 @@ class SqlAlchemyWaveService:
             sequence = expected_sequence + 1
             version = expected_queue_version
             document: dict[str, object] = {}
-            if kind == "QUEUE" and recording_id is not None:
+            if kind in {"QUEUE", "QUEUE_NEXT"} and recording_id is not None:
+                if len(room.queue) >= 100:
+                    raise WaveConflict()
+                entry_id = uuid4()
+                position = len(room.queue)
+                if kind == "QUEUE_NEXT":
+                    current_payload = (room.playback_command or {}).get("payload")
+                    current_id = (
+                        current_payload.get("queue_entry_id")
+                        if isinstance(current_payload, dict)
+                        else None
+                    )
+                    # Keep already requested tracks in FIFO order ahead of the programmed tail.
+                    position = next(
+                        (
+                            entry.position + 1
+                            for entry in room.queue
+                            if str(entry.queue_entry_id) == current_id
+                        ),
+                        0,
+                    )
+                    queued_next = set(
+                        s.scalars(
+                            text("""
+                            SELECT command_document->>'queue_entry_id' FROM wave.command
+                            WHERE room_id=:room AND command_kind='QUEUE'
+                                AND command_document->>'play_next'='true'
+                        """),
+                            {"room": room_id},
+                        )
+                    )
+                    for entry in room.queue:
+                        if entry.position == position and str(entry.queue_entry_id) in queued_next:
+                            position += 1
+                    s.execute(
+                        text("""
+                            UPDATE wave.queue_entry SET position=position+1
+                            WHERE room_id=:room AND removed_at IS NULL AND position>=:position
+                        """),
+                        {"room": room_id, "position": position},
+                    )
                 s.execute(
                     text(
-                        "INSERT INTO wave.queue_entry(queue_entry_id,room_id,recording_id,position) VALUES(:entry,:room,:recording,:position)"
+                        "INSERT INTO wave.queue_entry(queue_entry_id,room_id,recording_id,position) "
+                        "VALUES(:entry,:room,:recording,:position)"
                     ),
                     {
-                        "entry": uuid4(),
+                        "entry": entry_id,
                         "room": room_id,
                         "recording": recording_id,
-                        "position": len(room.queue),
+                        "position": position,
                     },
                 )
+                document = {"queue_entry_id": str(entry_id), "play_next": kind == "QUEUE_NEXT"}
                 version += 1
             elif kind == "PLAY":
                 raise ValueError("PLAY requires strict Wave start")
@@ -471,7 +552,7 @@ class SqlAlchemyWaveService:
                     "hash": request_hash,
                     "version": expected_queue_version,
                     "expected": expected_sequence,
-                    "kind": kind,
+                    "kind": "QUEUE" if kind == "QUEUE_NEXT" else kind,
                     "document": json.dumps(document),
                     "now": now,
                 },

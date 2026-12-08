@@ -892,3 +892,113 @@ def test_album_uses_confirmed_edition_and_rechecks_vault(
     result = service.confirm(owner.user_id, collection, result["revision"], result["selection_key"])
     assert result["action"] == "ALBUM" and result["name"] == "Edition" and result["playable"] == 1
     engine.dispose()
+
+
+def test_confirmed_favorites_plan_allocates_by_unique_artist_tracks(database_url: str) -> None:
+    from datetime import timedelta
+
+    from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
+    from autplay.application.playlist_vault import (
+        FAVORITES_ARTIST,
+        FAVORITES_PLAN,
+        PlaylistVaultHandler,
+        favorites_limit,
+    )
+
+    assert [favorites_limit(n) for n in (1, 50, 100, 200, 300, 400, 900)] == [
+        60,
+        60,
+        55,
+        45,
+        35,
+        25,
+        25,
+    ]
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    with sessions.begin() as session:
+        owner = _principal(session, "Favorites expansion").user_id
+    source_rows = [
+        {"id": str(base + index), "title": f"Favorite {index}", "artists": [{"name": artist}]}
+        for artist, base, size in (
+            ("Leader", 100, 11),
+            ("Second", 200, 5),
+            ("A & B", 300, 2),
+            ("Once", 400, 1),
+        )
+        for index in range(size)
+    ]
+
+    def fetch(_provider: str, path: str, _token: str | None) -> dict[str, Any]:
+        if path.endswith("/likes/tracks"):
+            tracks = [{"id": item["id"]} for item in source_rows]
+            return {"result": {"library": {"tracks": [*tracks, tracks[-1]]}}}
+        return {"result": {"title": "Favorites", "kind": 3, "owner": {"uid": 7}, "tracks": []}}
+
+    service = ExternalCollections(
+        sessions, CollectionReader(fetch, yandex_details=lambda *_: source_rows)
+    )
+    operation = uuid4()
+    preview = service.start(
+        owner,
+        operation,
+        f"https://music.yandex.ru/playlists/lk.{uuid4()}",
+        favorites=True,
+        new_copy=False,
+    )
+    with sessions() as session:
+        assert (
+            session.scalar(
+                text("SELECT count(*) FROM jobs.job WHERE job_type='music.favorites.plan'")
+            )
+            == 0
+        )
+    service.confirm(owner, operation, preview["revision"])
+    with sessions.begin() as session:
+        (plan,) = PostgresJobRepository(session).claim(
+            worker_id="favorites-plan-test",
+            supported=(FAVORITES_PLAN,),
+            lease_interval=timedelta(minutes=1),
+            limit=1,
+        )
+    search = Mock(
+        return_value=[
+            {"title": "Favorite 0", "artist": "Leader"},
+            *({"title": f"Extra {index}", "artist": "Leader"} for index in range(12)),
+        ]
+    )
+    acquire = Mock(return_value=None)
+    handler = PlaylistVaultHandler(sessions, search, acquire)
+    handler(Mock(), plan)
+    handler(Mock(), plan)
+    with sessions.begin() as session:
+        leases = PostgresJobRepository(session).claim(
+            worker_id="favorites-artist-test",
+            supported=(FAVORITES_ARTIST,),
+            lease_interval=timedelta(minutes=1),
+            limit=10,
+        )
+        assert {lease.payload["artist"]: lease.payload["limit"] for lease in leases} == {
+            "Leader": 10,
+            "Second": 5,
+            "A & B": 3,
+        }
+        assert (
+            session.scalar(
+                text(
+                    "SELECT count(*) FROM jobs.job "
+                    "WHERE job_type='music.collection.track' AND priority=2"
+                )
+            )
+            == 19
+        )
+    lead = next(lease for lease in leases if lease.payload["artist"] == "Leader")
+    handler(Mock(), lead)
+    search.assert_called_once_with("Leader")
+    assert [call.args[0]["title"] for call in acquire.call_args_list] == [
+        f"Extra {index}" for index in range(10)
+    ]
+    assert all(call.kwargs == {"supplemental": True} for call in acquire.call_args_list)
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(UserTrackPreferenceRow)) == 19
+    engine.dispose()

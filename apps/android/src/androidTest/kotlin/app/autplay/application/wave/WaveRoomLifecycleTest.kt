@@ -94,6 +94,24 @@ class WaveRoomLifecycleTest {
         assertNull(database.queueDao().activeSnapshotOnce())
     }
 
+    @Test fun creatingWithPersonalWaveStartsAndAdvancesWithoutAnotherTap() = runBlocking {
+        val transport = Transport()
+        val player = Player()
+        val room = createCoordinator(transport, player)
+
+        room.create(shareByCode = true, initialRecordings = listOf(RECORDING, RECORDING))
+        kotlinx.coroutines.withTimeout(5_000) {
+            room.uiState.first { it.state == WaveRuntimeState.PLAYING && it.currentQueueEntryId == ENTRY }
+        }
+        assertEquals(1, player.starts)
+
+        player.endedQueues.emit(requireNotNull(player.preparedSnapshot))
+        kotlinx.coroutines.withTimeout(5_000) {
+            room.uiState.first { it.state == WaveRuntimeState.PLAYING && it.currentQueueEntryId == NEXT_ENTRY }
+        }
+        assertEquals(2, player.starts)
+    }
+
     @Test fun restartedCoordinatorRestoresTheActiveRoomAndClearsItWhenExpired() = runBlocking {
         val transport = Transport()
         val initial = createCoordinator(transport, Player())
@@ -118,6 +136,37 @@ class WaveRoomLifecycleTest {
         assertNull(restarted.uiState.value.roomId)
         assertNull(database.queueDao().activeSnapshotOnce())
         assertEquals(1, player.restores)
+    }
+
+    @Test fun closingAfterCoordinatorRestartRestoresThePersonalWaveAndPlayIntent() = runBlocking {
+        val session = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL")
+        val persistence = app.autplay.application.playback.PlaybackPersistenceRepository(database)
+        persistence.activateQueue(
+            session.id,
+            listOf(app.autplay.application.playback.NewPlaybackQueueEntry(
+                app.autplay.domain.LocalId.random(), app.autplay.domain.LocalId(TRACK), "ORGANIC", "LOCAL_THEN_VAULT",
+            )),
+            "USER", session.queueContext(null), PROFILE, "GENERAL", 1,
+        )
+        val previous = requireNotNull(database.queueDao().activeSnapshotOnce())
+        database.queueDao().upsertSnapshot(previous.copy(currentPositionMs = 4321))
+        val transport = Transport()
+        val initial = createCoordinator(transport, Player().apply { playingSnapshot = session.id.value })
+        initial.create()
+        initial.enqueueRecording(RECORDING)
+        assertTrue(initial.startFirstQueued())
+        initial.close()
+
+        val player = Player()
+        val restarted = createCoordinator(transport, player)
+        restarted.resumeActiveRoom(PROFILE)
+        withTimeout(5_000) { restarted.uiState.first { it.state == WaveRuntimeState.PLAYING } }
+        restarted.closeRoom()
+
+        val restored = requireNotNull(database.queueDao().activeSnapshotOnce())
+        assertEquals(session.id.value, restored.queueSnapshotId)
+        assertEquals(4321L, restored.currentPositionMs)
+        assertTrue(player.restoredAutoplay)
     }
 
     @Test fun roomAndHostControlsSurviveAndroidProcessRestart() = runBlocking {
@@ -164,6 +213,38 @@ class WaveRoomLifecycleTest {
         room.leave()
         assertTrue(transport.left)
         assertEquals(1, player.pauses)
+    }
+
+    @Test fun memberCanStartAPublishedTrackBeforeLibrarySync() = runBlocking {
+        val remoteRecording = UUID(0, 711).toString()
+        val remote = WaveCatalogTrack(UUID(0, 712).toString(), remoteRecording, "Published track", "Artist", 120_000L)
+        val transport = Transport(role = "MEMBER").apply {
+            queued = true
+            snapshotTrack = null
+            recording = remoteRecording
+            catalogTrack = remote
+        }
+        val player = Player()
+        val room = WaveCoordinator(
+            database, transport, player, WaveSourceProbe { WaveAvailability.VAULT_STREAMABLE }, scope = scope,
+            projectCatalogTrack = { track ->
+                val row = checkNotNull(database.libraryDao().trackRef(TRACK)).copy(
+                    localUserTrackRefId = track.userTrackRefId,
+                    serverUserTrackRefId = track.userTrackRefId,
+                    serverRecordingId = track.recordingId,
+                    rawTitle = track.title,
+                )
+                database.libraryDao().upsertTrackRef(row)
+                row.localUserTrackRefId
+            },
+        ).also { coordinator = it }
+        transport.play()
+        room.joinByCode("01ABCDEFGH")
+        assertEquals(1, player.starts)
+        assertEquals(WaveRuntimeState.PLAYING, room.uiState.value.state)
+        assertEquals("Published track", room.uiState.value.queue.single().title)
+        room.leave()
+        assertNull(database.queueDao().activeSnapshotOnce())
     }
 
     @Test fun nextEntryIsPreparedAndPauseKeepsItsSelection() = runBlocking {
@@ -348,16 +429,26 @@ class WaveRoomLifecycleTest {
         @Volatile var prepares = 0
         @Volatile var starts = 0
         @Volatile var pauses = 0
+        var playingSnapshot: String? = null
         var restoredSnapshot: String? = null
+        var restoredAutoplay = false
         var restores = 0
         var onPause: (suspend () -> Unit)? = null
+        override val endedQueues = kotlinx.coroutines.flow.MutableSharedFlow<String>(replay = 1)
+        var preparedSnapshot: String? = null
         override suspend fun prepareWaveQueue(queueSnapshotId: String, queueEntryId: String): WavePreparation {
+            preparedSnapshot = queueSnapshotId
             prepares++
             return WavePreparation(true, WaveAvailability.LOCAL_READABLE, 5_000)
         }
         override suspend fun schedulePreparedPlayAtElapsedRealtime(targetElapsedRealtimeMs: Long) { starts++ }
         override suspend fun pause() { pauses++; onPause?.invoke() }
+        override fun hasPlayIntentFor(snapshotId: String): Boolean = snapshotId == playingSnapshot
         override suspend fun restoreQueueAfterRoom(snapshotId: String?) { restores++; restoredSnapshot = snapshotId }
+        override suspend fun restoreQueueAfterRoom(snapshotId: String?, resume: Boolean) {
+            restoredAutoplay = resume
+            restoreQueueAfterRoom(snapshotId)
+        }
     }
 
     private class Transport(val role: String = "HOST") : WaveTransport {
@@ -366,6 +457,7 @@ class WaveRoomLifecycleTest {
         var queued = false
         var entryCount = 0
         var command: WaveCommand? = null
+        var catalogTrack: WaveCatalogTrack? = null
         var snapshotTrack: String? = TRACK
         var recording = RECORDING
         var connections = 0
@@ -380,7 +472,15 @@ class WaveRoomLifecycleTest {
             if (queued) (0 until entryCount.coerceAtLeast(1)).map { WaveSnapshotEntry(if (it == 0) ENTRY else NEXT_ENTRY, recording, it.toLong(), snapshotTrack, true) } else emptyList(), emptyMap(),
             playbackCommand = command)
         override suspend fun create(allowUserIds: List<String>): WaveSnapshot = state().copy(roomCode = "01ABCDEFGH")
+        override suspend fun createWithWave(
+            allowUserIds: List<String>, shareByCode: Boolean, recordings: List<String>,
+        ): WaveSnapshot {
+            queued = recordings.isNotEmpty()
+            entryCount = recordings.size
+            return create(allowUserIds)
+        }
         override suspend fun joinByCode(code: String): WaveSnapshot = state()
+        override suspend fun prepareCatalogTrack(roomId: String, entryId: String): WaveCatalogTrack? = catalogTrack
         override suspend fun snapshot(roomId: String): WaveSnapshot {
             if (unavailable) throw WaveRoomUnavailableException()
             blockSnapshot?.let { snapshotEntered.complete(Unit); it.await() }

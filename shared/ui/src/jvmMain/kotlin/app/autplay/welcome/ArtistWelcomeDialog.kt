@@ -36,6 +36,7 @@ fun showArtistWelcomeDialog(
     finish: suspend (List<String>, Boolean) -> Unit,
     online: Boolean = true,
     onFinished: () -> Unit = {},
+    suspended: Boolean = false,
     importFavorites: @Composable (onSaved: () -> Unit, onClose: () -> Unit) -> Unit,
 ): Boolean {
     var step by rememberSaveable { mutableStateOf("check") }
@@ -71,6 +72,7 @@ fun showArtistWelcomeDialog(
         }
     }
     if (step in setOf("done", "check", "unavailable", "later")) return false
+    if (suspended) return true
     if (step == "import") {
         importFavorites({ step = "check-import" }, { step = "offer" })
         return true

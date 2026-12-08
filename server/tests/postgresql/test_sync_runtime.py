@@ -735,7 +735,7 @@ def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_ur
         assert boost(replace(query, surface=RecommendationSurface.OFFLINE_PACK)) == []
 
         response = recommendations.recommend(query)
-        assert response.request.pipeline.version == "4"
+        assert response.request.pipeline.version == "5"
         assert "RECENT_FAVORITES_PLAY" in response.items[0].reason_codes
         replay = recommendations.algorithmic_replay(
             owner.user_id, response.request.recommendation_request_id

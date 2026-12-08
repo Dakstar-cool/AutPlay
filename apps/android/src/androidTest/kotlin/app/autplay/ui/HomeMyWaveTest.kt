@@ -35,6 +35,46 @@ class HomeMyWaveTest {
     @get:Rule val compose = createComposeRule()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
+    @Test fun albumWaveTitleNamesTheAlbumWhileTheHeroFollowsTheCurrentRecording() {
+        val album = app.autplay.application.recommendation.AlbumWave("Selected album", "Album artist")
+        val session = PersonalWaveSession.start("GENERAL", album = album)
+        val state = mutableStateOf(PlaybackPresentationState(
+            mediaId = "song-1", title = "Song One", artist = "Track artist", isPlaying = true,
+            controls = PlaybackControlGate.Allowed,
+            context = ActiveQueueContext.Loaded("queue", "song-1", "USER", session.queueContext(null)),
+        ))
+        compose.setContent {
+            AutPlayTheme {
+                HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
+                    PaddingValues(), {}, {}, {}, playerState = state.value, currentTrackRefId = state.value.mediaId)
+            }
+        }
+        compose.onNodeWithText(context.getString(R.string.home_album_wave, "Selected album")).assertIsDisplayed()
+        compose.onNodeWithText("Song One").assertIsDisplayed()
+        compose.runOnIdle {
+            state.value = state.value.copy(
+                mediaId = "song-2", title = "Song Two",
+                context = ActiveQueueContext.Loaded("queue", "song-2", "USER", session.queueContext(null)),
+            )
+        }
+        compose.onNodeWithText(context.getString(R.string.home_album_wave, "Selected album")).assertIsDisplayed()
+        compose.onNodeWithText("Song Two").assertIsDisplayed()
+    }
+
+    @Test fun activeOnlinePlayerOffersAnExplicitTransfer() {
+        var transfers = 0
+        compose.setContent {
+            AutPlayTheme {
+                HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
+                    PaddingValues(), {}, {}, {}, otherPlaybackDevice = "Tablet",
+                    onTransferOnlinePlayback = { transfers++ })
+            }
+        }
+        compose.onNodeWithText(context.getString(R.string.online_playback_named_device, "Tablet")).assertIsDisplayed()
+        compose.onNodeWithTag("transfer-online-playback").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, transfers) }
+    }
+
     @Test fun emptyLocalLibraryOffersImportBeforePlayback() {
         var imports = 0
         var starts = 0
@@ -152,9 +192,8 @@ class HomeMyWaveTest {
         compose.onNode(hasText("Wave track") and hero).assertIsDisplayed()
         compose.onNodeWithContentDescription(context.getString(R.string.action_pause)).performScrollTo().performClick()
         compose.runOnIdle { player.value = player.value.copy(isPlaying = false) }
-        compose.onNodeWithTag("home-my-wave").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithTag("home-product-list").performScrollToNode(hasTestTag("home-start-new-wave"))
-        compose.onNodeWithTag("home-start-new-wave").performClick()
+        compose.onNode(hasText("Wave track") and hero).assertIsDisplayed()
+        compose.onNodeWithTag("home-my-wave").performScrollTo().assertIsDisplayed().performClick()
         compose.runOnIdle {
             assertEquals(2, waveStarts)
             assertEquals(1, resumes)

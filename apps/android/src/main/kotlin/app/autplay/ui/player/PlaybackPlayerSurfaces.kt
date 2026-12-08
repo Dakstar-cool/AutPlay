@@ -86,6 +86,7 @@ import app.autplay.R
 import app.autplay.application.playback.ActiveQueueContext
 import app.autplay.playback.presentation.PlaybackConnectionState
 import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.canNavigateQueue
 import app.autplay.playback.presentation.PlaybackControlLockReason
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.playback.presentation.canTogglePlayPause
@@ -249,7 +250,8 @@ public fun NowPlayingScreen(
     artists: List<app.autplay.application.artist.ArtistSummary> = emptyList(),
     onOpenArtist: (String) -> Unit = {},
     onAddToPlaylist: (() -> Unit)? = null,
-    requestPhoneAudio: (() -> Unit)? = null,
+    onRecoverAudio: (() -> Unit)? = null,
+    audioRecoveryFailed: Boolean = false,
     serverConnection: PlayerServerConnection = PlayerServerConnection.Offline,
     onChooseArtists: (() -> Unit)? = null,
     onOpenHistory: (() -> Unit)? = null,
@@ -316,7 +318,7 @@ public fun NowPlayingScreen(
     }
     val collapseTargetTop = LocalPlayerCollapseTargetTop.current
     var sheet by rememberSaveable { mutableStateOf<PlayerSheet?>(null) }
-    val trackSwipeEnabled = state.controls is PlaybackControlGate.Allowed && !viewingArtwork && sheet == null && !localArtistPicker
+    val trackSwipeEnabled = state.canNavigateQueue && !viewingArtwork && sheet == null && !localArtistPicker
     LaunchedEffect(trackSwipe, trackSwipeEnabled, swipeTargets, animations) {
         if (!trackSwipeEnabled || trackSwipe.frozenTargets?.let { it != swipeTargets } == true) trackSwipe.cancel(animations)
     }
@@ -453,9 +455,22 @@ public fun NowPlayingScreen(
                             )
                             PlaybackTimeline(state, onSeekBegin, onSeekUpdate) { onSeekCommit() }
                             DirectControlMessage(state)
-                            if (requestPhoneAudio != null && (state.controls as? PlaybackControlGate.Locked)?.reason ==
-                                PlaybackControlLockReason.SOURCE_UNAVAILABLE) {
-                                OutlinedButton(onClick = requestPhoneAudio) { Text(stringResource(R.string.player_find_phone_audio)) }
+                            if (state.audioMissing && onRecoverAudio != null) {
+                                val pending = downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
+                                OutlinedButton(
+                                    onClick = onRecoverAudio,
+                                    enabled = !pending && downloadState != "COMPLETED",
+                                    modifier = Modifier.testTag("player-recover-audio"),
+                                ) {
+                                    Text(stringResource(when {
+                                        pending -> R.string.download_state_queued
+                                        downloadState == "COMPLETED" -> R.string.music_saved_offline
+                                        else -> R.string.music_download_track
+                                    }))
+                                }
+                                if (audioRecoveryFailed) {
+                                    Text(stringResource(R.string.player_audio_recovery_failed), textAlign = TextAlign.Center)
+                                }
                             }
                         }
                     }
@@ -592,7 +607,7 @@ private fun PlayerTransportControls(
             R.string.action_dislike, disliked, feedbackEnabled,
             if (disliked) onClearPreference else onDislike)
         AutPlayIconButton(AutPlayIcon.Previous, R.string.action_previous, onPrevious,
-            enabled = (swipeTargets.previous != null || state.previousMediaId != null) && state.controls is PlaybackControlGate.Allowed)
+            enabled = (swipeTargets.previous != null || state.previousMediaId != null) && state.canNavigateQueue)
         val pause = if (onToggleRoomPlayback != null) state.isPlaying else state.hasPlayIntent
         PrimaryTransportButton(
             icon = if (pause) AutPlayIcon.Pause else AutPlayIcon.Play,
@@ -601,7 +616,7 @@ private fun PlayerTransportControls(
             enabled = onToggleRoomPlayback != null || state.canTogglePlayPause,
         )
         AutPlayIconButton(AutPlayIcon.Next, R.string.action_next, onNext,
-            enabled = (swipeTargets.next != null || state.nextMediaId != null) && state.controls is PlaybackControlGate.Allowed)
+            enabled = (swipeTargets.next != null || state.nextMediaId != null || state.canContinueWave) && state.canNavigateQueue)
         val liked = preference == PlaybackPreferenceUiState.Liked
         PreferenceIconButton(if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
             R.string.action_like, liked, feedbackEnabled, if (liked) onClearPreference else onLike)
@@ -634,7 +649,7 @@ private fun PlayerSecondaryControls(
             tag = "player-repeat",
             one = state.repeatOnce,
         )
-        if (serverConnection != PlayerServerConnection.Offline) {
+        if (!state.audioMissing && serverConnection != PlayerServerConnection.Offline) {
             val saved = downloadState == "COMPLETED" || state.source == PlaybackSourcePresentation.Download
             val pending = downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
             val transfer = if (pending && !saved) liveTransferProgress(transferId) else null
@@ -653,7 +668,7 @@ private fun PlayerSecondaryControls(
                 onClick = onDownload, tag = "player-download-track", iconContent = if (pending && !saved) ({
                     DownloadProgressRing(transfer?.fraction, Modifier.size(42.dp), running = downloadState == "DOWNLOADING")
                 }) else null)
-        } else {
+        } else if (!state.audioMissing) {
             PlayerModeButton(AutPlayIcon.Shuffle, stringResource(R.string.player_shuffle),
                 stringResource(if (state.shuffleModeEnabled) R.string.player_surface_shuffle_on else R.string.player_surface_shuffle_off),
                 state.shuffleModeEnabled, state.shuffleEnabled, onToggleShuffle, "player-shuffle")
@@ -850,6 +865,7 @@ private fun DirectControlMessage(state: PlaybackPresentationState) {
     val message = when {
         reason == PlaybackControlLockReason.WAVE_QUEUE -> R.string.player_timeline_locked_wave
         state.vaultNetworkUnavailable -> R.string.player_vault_network_unavailable
+        state.audioMissing -> R.string.player_audio_missing
         reason == PlaybackControlLockReason.SOURCE_UNAVAILABLE -> R.string.player_source_unavailable
         reason in setOf(
             PlaybackControlLockReason.CONTEXT_LOADING,

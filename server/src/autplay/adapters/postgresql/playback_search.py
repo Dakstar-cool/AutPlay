@@ -274,6 +274,44 @@ def search_playback(
     return search_playback_page(session, principal, query, limit, kind)[0]
 
 
+def prepare_room_playback(
+    session: Session, principal: Principal, recording_id: UUID
+) -> dict[str, object] | None:
+    from autplay.application.sync import _acquire_sync_owner_publish_lock
+
+    _acquire_sync_owner_publish_lock(session, principal.user_id)
+    pick = (
+        session.execute(
+            text(f"""
+            {_PUBLISHED_DETAILS} WHERE p.recording_id=:recording
+            ORDER BY p.external_reference_id LIMIT 1
+        """),
+            {"recording": recording_id},
+        )
+        .mappings()
+        .first()
+    )
+    if pick is None:
+        return None
+    ref = ensure_catalog_refs(session, principal.user_id, [pick])[0]
+    available = session.scalar(
+        text("""
+            SELECT EXISTS (SELECT FROM library.user_track_ref
+                 WHERE user_track_ref_id=:ref AND user_id=:owner AND deleted_at IS NULL)
+        """),
+        {"ref": ref, "owner": principal.user_id},
+    )
+    if not available:
+        return None
+    return {
+        "user_track_ref_id": str(ref),
+        "recording_id": str(recording_id),
+        "title": pick["title"],
+        "artist": pick["artist"],
+        "duration_ms": pick["duration_ms"],
+    }
+
+
 def prepare_playback(session: Session, owner: UUID, publications: Sequence[UUID]) -> list[str]:
     from autplay.application.sync import _acquire_sync_owner_publish_lock
 

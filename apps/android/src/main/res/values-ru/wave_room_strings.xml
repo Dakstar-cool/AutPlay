@@ -4,7 +4,7 @@
     <string name="wave_room_next_track">Подготовить следующий трек</string>
     <string name="wave_room_next_prepared">Подготавливаем следующий трек на всех устройствах. Нажмите начать, когда все будут готовы.</string>
     <string name="wave_room_connect">Подключить сервер</string>
-    <string name="wave_room_invite_help">До 7 ID аккаунтов через запятую. Можно оставить пустым для своих устройств или гостевого приглашения.</string>
+    <string name="wave_room_invite_help">До 7 ID аккаунтов через запятую. Оставьте поле пустым, чтобы участники могли войти по коду.</string>
     <string name="wave_room_queue_count">Очередь комнаты · %1$d</string>
     <string name="wave_room_queue_empty">Добавьте музыку из медиатеки, чтобы начать слушать вместе.</string>
     <string name="wave_room_choose_track">Добавить музыку</string>
@@ -18,4 +18,17 @@
     <string name="wave_room_retry">Обновить комнату</string>
     <string name="wave_room_working">Обновляем комнату…</string>
     <string name="wave_room_confirm_close">Закрыть комнату для всех? Воспроизведение остановится на устройствах участников.</string>
+    <string name="wave_join_denied">Для входа в эту комнату нужно приглашение. Попросите ведущего пригласить вас.</string>
+    <string name="wave_join_expired">Комната закрыта или срок действия кода истёк. Попросите у ведущего новый код.</string>
+    <string name="wave_join_full">Комната заполнена. Попробуйте снова, когда кто-нибудь выйдет.</string>
+    <string name="wave_reconnect_account">Проверьте подключение аккаунта Sona и попробуйте ещё раз.</string>
+    <string name="wave_room_retry_state">Обновите комнату и повторите действие.</string>
+    <string name="wave_room_retry_connection">Связь с Sona прервалась. Проверьте сеть и попробуйте снова.</string>
+    <string name="wave_room_retry_track">Трек недоступен на этом устройстве. Выберите другой трек или выйдите из комнаты.</string>
+    <string name="wave_room_play_next">Следующим</string>
+    <string name="wave_room_requested">В обработке</string>
+    <string name="wave_room_vault_source">Vault</string>
+    <string name="wave_room_library_source">Ваша медиатека</string>
+    <string name="wave_room_preparing_requested">Готовим треки для комнаты (%1$d)</string>
+    <string name="wave_room_requested_unavailable">Трек не удалось добавить. Проверьте его доступность и попробуйте снова.</string>
 </resources>

@@ -310,6 +310,16 @@
     <string name="sync_not_run_yet">Synchronization has not run yet</string>
     <string name="sync_last_attempt_failed">The last synchronization did not finish.</string>
     <string name="sync_retry">Try again</string>
+    <string name="sync_last_attempt_time">Last attempt: %1$s</string>
+    <string name="sync_attempt_running">Synchronizing…</string>
+    <string name="sync_attempt_queued">Sync queued. Waiting for a connection if needed.</string>
+    <string name="sync_attempt_success">The last attempt succeeded.</string>
+    <string name="sync_failure_network">The connection to Sona was interrupted. Check your network and try again.</string>
+    <string name="sync_failure_session">Sona could not verify your session. Check your account connection.</string>
+    <string name="sync_failure_server">Sona could not complete the exchange. Try again later.</string>
+    <string name="sync_failure_upgrade">Update AutPlay to synchronize these changes.</string>
+    <string name="sync_pending_changes">Some local changes are still waiting to be sent.</string>
+    <string name="sync_snapshot_retry">AutPlay needs to refresh the library snapshot. Try again to continue.</string>
 
     <string name="server_title">Personal server</string>
     <string name="server_connected_body">Connected. Your local library and playback remain available without a network.</string>
@@ -674,4 +684,17 @@
     <string name="sync_playlist_conflict_before">Position %1$d · before %2$s</string>
     <string name="sync_playlist_conflict_end">Position %1$d · end of playlist</string>
     <string name="sync_playlist_conflict_retry">The version could not be saved. Close this window and reopen the conflict after syncing.</string>
+    <string name="home_album_wave">My Wave for “%1$s”</string>
+    <string name="online_playback_transfer">Transfer playback here</string>
+    <string name="online_playback_other_device">Playing on another device</string>
+    <string name="online_playback_named_device">Playing on “%1$s”</string>
+    <string name="online_playback_transferring">Transferring the queue and position…</string>
+    <string name="online_playback_track_unavailable">The current track is unavailable on this device.</string>
+    <string name="online_playback_connection">Could not reach online playback. Try again.</string>
+    <string name="artist_metadata_loading">Loading artist metadata</string>
+    <string name="artist_portrait_choose">Choose artist portrait</string>
+    <string name="artist_portrait_shared_description">Everyone on this Sona server will see the selected cover.</string>
+    <string name="artist_portrait_no_saved_covers">This artist has no saved covers yet.</string>
+    <string name="artist_portrait_save_failed">Could not save the portrait. Try again.</string>
+    <string name="artist_portrait_restore_automatic">Restore automatic portrait</string>
 </resources>

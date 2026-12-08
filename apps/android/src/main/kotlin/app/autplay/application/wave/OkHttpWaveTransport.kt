@@ -47,12 +47,27 @@ class OkHttpWaveTransport(
     private val client = client.withAutPlayRedirectPolicy()
     private val sessionCredentials = RefreshingSessionCredentials(authBaseUrl, credentials, client, m5Rotation = m5Rotation)
 
-    override suspend fun create(allowUserIds: List<String>): WaveSnapshot {
+    override suspend fun create(allowUserIds: List<String>): WaveSnapshot =
+        createRoom(allowUserIds, allowCodeJoin = false, initialRecordings = emptyList())
+
+    override suspend fun createWithCode(): WaveSnapshot =
+        createRoom(emptyList(), allowCodeJoin = true, initialRecordings = emptyList())
+
+    override suspend fun createWithWave(allowUserIds: List<String>, shareByCode: Boolean, recordings: List<String>): WaveSnapshot =
+        createRoom(allowUserIds, shareByCode, recordings)
+
+    private suspend fun createRoom(
+        allowUserIds: List<String>, allowCodeJoin: Boolean, initialRecordings: List<String>,
+    ): WaveSnapshot {
         require(allowUserIds.size <= 7) { "WAVE_ALLOWLIST_TOO_LARGE" }
         return decodeSnapshot(
             postJson(
                 "/v1/wave/rooms",
                 buildJsonObject {
+                    if (allowCodeJoin) put("allow_code_join", true)
+                    if (initialRecordings.isNotEmpty()) put("initial_recording_ids", buildJsonArray {
+                        initialRecordings.distinct().take(50).forEach { add(JsonPrimitive(UUID.fromString(it).toString())) }
+                    })
                     put(
                         "allow_user_ids",
                         buildJsonArray {
@@ -71,8 +86,10 @@ class OkHttpWaveTransport(
         val (status, payload) = executeAuthorized("${baseUrl.trimEnd('/')}/v1/wave/rooms/$normalizedRoomId/snapshot") { url, bearer ->
             Request.Builder().url(url).header("Authorization", bearer).build()
         }
+        if (status == 404 || status == 410 || (status == 403 && waveForbidden(payload))) {
+            throw WaveRoomUnavailableException()
+        }
         if (status == 401 || status == 403) throw SecurityException("WAVE_AUTH_REQUIRED")
-        if (status == 404 || status == 410) throw WaveRoomUnavailableException()
         check(status in 200..299) { "WAVE_SNAPSHOT_FAILED" }
         check(payload.length <= MAX_SNAPSHOT_CHARS) { "WAVE_SNAPSHOT_TOO_LARGE" }
         return decodeSnapshot(Json.parseToJsonElement(payload).jsonObject)
@@ -128,6 +145,25 @@ class OkHttpWaveTransport(
             buildJsonObject { put("room_code", code.uppercase()) },
         ),
     )
+
+    override suspend fun prepareCatalogTrack(roomId: String, entryId: String): WaveCatalogTrack? {
+        val room = UUID.fromString(roomId)
+        val entry = UUID.fromString(entryId)
+        val reply = try {
+            postJson("/v1/wave/rooms/$room/queue/$entry/playback", buildJsonObject {})
+        } catch (_: WaveRoomUnavailableException) {
+            // Older Sona versions can still play media this device has already synchronized.
+            return null
+        }
+        val track = reply["track"] as? JsonObject ?: return null
+        return WaveCatalogTrack(
+            UUID.fromString(track.getValue("user_track_ref_id").jsonPrimitive.content).toString(),
+            UUID.fromString(track.getValue("recording_id").jsonPrimitive.content).toString(),
+            track["title"]?.jsonPrimitive?.contentOrNull?.take(4096),
+            track["artist"]?.jsonPrimitive?.contentOrNull?.take(4096),
+            track["duration_ms"]?.jsonPrimitive?.longOrNull,
+        )
+    }
 
     override suspend fun issueGuestDocument(roomId: String): GuestInvitationReceipt {
         val normalizedRoomId = UUID.fromString(roomId).toString()
@@ -278,12 +314,23 @@ class OkHttpWaveTransport(
         val (status, payload) = executeAuthorized(baseUrl.trimEnd('/') + path) { url, bearer ->
             Request.Builder().url(url).header("Authorization", bearer).post(body).build()
         }
+        if (status == 403 && waveForbidden(payload)) {
+            if (path == "/v1/wave/rooms/join") throw WaveJoinDeniedException()
+            if (path.endsWith("/leave") || path.endsWith("/close")) throw WaveRoomUnavailableException()
+        }
         if (status == 401 || status == 403) throw SecurityException("WAVE_AUTH_REQUIRED")
         if (status == 404 || status == 410) throw WaveRoomUnavailableException()
+        if (status == 409) throw WaveRoomConflictException()
         check(status in 200..299) { "WAVE_REQUEST_FAILED" }
         check(payload.length <= MAX_SNAPSHOT_CHARS) { "WAVE_RESPONSE_TOO_LARGE" }
         return if (payload.isBlank()) buildJsonObject {} else Json.parseToJsonElement(payload).jsonObject
     }
+
+    private fun waveForbidden(payload: String): Boolean =
+        payload.length <= MAX_SNAPSHOT_CHARS && runCatching {
+            Json.parseToJsonElement(payload).jsonObject["error"]?.jsonObject
+                ?.get("code")?.jsonPrimitive?.contentOrNull == "wave_forbidden"
+        }.getOrDefault(false)
 
     private suspend fun executeAuthorized(
         url: String,
@@ -375,6 +422,8 @@ class OkHttpWaveTransport(
 }
 
 class WaveRoomUnavailableException : IllegalStateException("WAVE_ROOM_UNAVAILABLE")
+class WaveJoinDeniedException : IllegalStateException("WAVE_JOIN_DENIED")
+class WaveRoomConflictException : IllegalStateException("WAVE_ROOM_CONFLICT")
 
 internal fun decodeWavePlaybackCommand(value: JsonObject): WaveCommand? {
     val command = value["playback_command"] as? JsonObject ?: return null

@@ -3,8 +3,6 @@ from typing import Any
 from uuid import UUID, uuid4, uuid7
 
 import pytest
-from sqlalchemy import text
-
 from autplay.adapters.external_collections import CollectionReader
 from autplay.adapters.postgresql.artist_onboarding import ArtistOnboarding
 from autplay.adapters.postgresql.recommendations import SqlAlchemyRecommendationRuntime
@@ -16,6 +14,7 @@ from autplay.application.recommendations import (
     baseline_pipeline_definition,
 )
 from autplay.domain.recommendations import RecommendationQuery, RecommendationSurface
+from sqlalchemy import text
 
 from .test_library_search import _track
 from .test_music_library import owner
@@ -190,13 +189,12 @@ def test_artist_welcome_http_uses_authenticated_account(database_url: str) -> No
     from secrets import token_hex
     from unittest.mock import Mock
 
+    from autplay.entrypoints.api import create_app
+    from autplay.runtime.settings import ApiSettings
     from pydantic import SecretStr
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from starlette.testclient import TestClient
-
-    from autplay.entrypoints.api import create_app
-    from autplay.runtime.settings import ApiSettings
 
     engine = create_engine(database_url)
     auth = Mock(spec_set=["authenticate_access"])

@@ -69,7 +69,8 @@ def capture(
             recording_id=recording,
             user_track_ref_id=UUID(int=110) if policy_version == "2" else None,
             artist_key="artist",
-            artist_acts=("lead", "guest") if policy_version in {"3", "4"} else (),
+            artist_acts=("lead", "guest") if policy_version in {"3", "4", "5"} else (),
+            diversity_artist_key="lead" if policy_version == "5" else None,
             release_key=None,
             metadata_tokens=("rock",),
             availability="LOCAL",
@@ -86,7 +87,7 @@ def capture(
             owner_identity_decision_id=UUID(int=111) if policy_version == "2" else None,
             verified_audio_variant_id=UUID(int=112) if policy_version == "2" else None,
             favorites_play_age_ms=86_400_000
-            if policy_version == "4" and recording == RECORDING
+            if policy_version in {"4", "5"} and recording == RECORDING
             else None,
         )
         for recording in (RECORDING, UUID(int=99))
@@ -174,6 +175,12 @@ def test_v4_native_capture_replays_the_frozen_favorites_boost() -> None:
         c for c in ranking[0]["contributions"] if c["source_key"] == "short_term_interest"
     )
     assert short_term["raw_score"] == 0.15
+
+
+def test_v5_native_capture_replays_the_frozen_artist_group() -> None:
+    parsed = decode(capture([], policy_version="5"))
+    assert parsed.baseline.policy_version == "5"
+    assert parsed.baseline.tracks[0].diversity_artist_key == "lead"
 
 
 def facts_for(first: NativeCaptureRow) -> list[dict[str, Any]]:

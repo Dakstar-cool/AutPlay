@@ -50,6 +50,7 @@ internal fun UserProfileScreen(state: LegacySecondaryRouteState, actions: Legacy
         PreferenceSection(stringResource(R.string.profile_friends), AutPlayIcon.Wave, stringResource(R.string.profile_friends_summary)) {
             if (state.socialAvailable) {
                 SocialPanel(state.social, actions.social)
+                WaveInviteNotificationControl(state.settings.activeServerProfileId?.value, state.social.snapshot.pushOrigin)
             } else {
                 Text(stringResource(R.string.profile_friends_local), color = AutPlayTokens.colors.mutedText)
                 SocialPublicIdPanel(state.social, actions.social, serverAvailable = false)

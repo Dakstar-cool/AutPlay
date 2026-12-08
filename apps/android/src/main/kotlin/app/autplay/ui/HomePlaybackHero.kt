@@ -65,7 +65,7 @@ import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.playback.ActiveQueueContext
 import app.autplay.application.playback.ArtistPlayback
 import app.autplay.application.recommendation.PersonalWaveSession
-import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.canNavigateQueue
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.playback.presentation.canTogglePlayPause
 import app.autplay.playback.presentation.hasPlayIntent
@@ -82,6 +82,7 @@ public data class HomePlaybackHeroUiState(
     public val queueArtist: String? = null,
     public val isPersonalWave: Boolean = false,
     public val waveGenre: String? = null,
+    public val albumWave: app.autplay.application.recommendation.AlbumWave? = null,
 )
 
 public fun buildHomePlaybackHeroUiState(
@@ -105,6 +106,7 @@ public fun buildHomePlaybackHeroUiState(
             queueArtist = ArtistPlayback.from(playerState.context, playerState.mediaId)?.name,
             isPersonalWave = PersonalWaveSession.isPersonalQueue(source),
             waveGenre = PersonalWaveSession.genreOf(source),
+            albumWave = PersonalWaveSession.albumOf(source),
         )
     }
     val fallback = homeState.continueListening?.let {
@@ -177,7 +179,7 @@ public fun HomePlaybackHero(
         HomeArtworkCarousel(
             title = title, targets = swipeTargets, motion = motion,
             enabled = state.trackId != null &&
-                (if (playerState.mediaId == null) playbackAllowed else playerState.controls is PlaybackControlGate.Allowed),
+                (if (playerState.mediaId == null) playbackAllowed else playerState.canNavigateQueue),
             canOpen = hasPlaybackTarget,
             onOpen = openTarget, onPrevious = onPrevious, onNext = onNext,
             compactCover = true, artworkPainter = rememberArtworkPainter(bitmap),
