@@ -159,6 +159,7 @@ from .resource_admission import (
 )
 from .self_device_pairing import SelfDevicePairingRow, SelfPairingCommandRow, SelfPairingRateRow
 from .social import (
+    FriendRequestPushDeliveryRow,
     FriendRequestRow,
     FriendRoomInvitationRow,
     FriendshipRow,
@@ -292,6 +293,7 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     UserAccountRow,
     DeviceRow,
     UserSessionRow,
+    FriendRequestPushDeliveryRow,
     FriendRequestRow,
     FriendshipRow,
     UserBlockRow,
@@ -487,6 +489,7 @@ __all__ = (
     "EnrollmentExchangeReceiptRow",
     "EnrollmentInvitationRow",
     "ExternalReferenceRow",
+    "FriendRequestPushDeliveryRow",
     "FriendRequestRow",
     "FriendRoomInvitationRow",
     "FriendshipRow",
