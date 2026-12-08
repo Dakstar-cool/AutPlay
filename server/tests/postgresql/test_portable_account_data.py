@@ -159,17 +159,18 @@ def test_two_signed_in_devices_share_one_portable_preference(
 
         artist_key = "mb:b2d122f9-eadb-4930-a196-8f221eeb0c66"
         artist_id = str(uuid5(owner, f"autplay:portable-artist-preference:v1:{artist_key}"))
+        artist_document = {
+            "version": 1,
+            "updated_at_ms": 0,
+            "artist_key": artist_key,
+            "name": "Rammstein",
+            "liked": True,
+            "artist_aliases": [f"{UUID(int=1)}/{UUID(int=2)}"],
+        }
         artist_heart = {
             "record_id": artist_id,
             "kind": "ARTIST_PREFERENCE",
-            "document": {
-                "version": 1,
-                "updated_at_ms": 0,
-                "artist_key": artist_key,
-                "name": "Rammstein",
-                "liked": True,
-                "artist_aliases": [f"{UUID(int=1)}/{UUID(int=2)}"],
-            },
+            "document": artist_document,
         }
         heart_batch = {"account_id": str(owner), "records": [artist_heart]}
         data.put(signed_in_again, heart_batch)
@@ -177,15 +178,13 @@ def test_two_signed_in_devices_share_one_portable_preference(
         assert received["records"] == [artist_heart]
         assert data.get(second, "records", EPOCH, UUID(int=0)) == page
 
-        unlike_artist = dict(
-            artist_heart,
-            document=dict(
-                cast(dict[str, Any], artist_heart["document"]),
-                updated_at_ms=2,
-                liked=False,
-                artist_aliases=[f"{UUID(int=3)}/{UUID(int=4)}"],
-            ),
+        unlike_document = dict(
+            artist_document,
+            updated_at_ms=2,
+            liked=False,
+            artist_aliases=[f"{UUID(int=3)}/{UUID(int=4)}"],
         )
+        unlike_artist = dict(artist_heart, document=unlike_document)
         data.put(second, {"account_id": str(owner), "records": [unlike_artist]})
         data.put(signed_in_again, heart_batch)
         cursor = cast(dict[str, str], received["cursor"])
@@ -198,7 +197,7 @@ def test_two_signed_in_devices_share_one_portable_preference(
             dict(
                 unlike_artist,
                 document=dict(
-                    unlike_artist["document"],
+                    unlike_document,
                     artist_aliases=[f"{UUID(int=1)}/{UUID(int=2)}", f"{UUID(int=3)}/{UUID(int=4)}"],
                 ),
             )
