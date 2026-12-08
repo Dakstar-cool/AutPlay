@@ -194,11 +194,11 @@ _CANCEL_PENDING_JOB = text(
         error_code = NULL,
         error_detail = NULL
     WHERE job_id = :job_id
-      AND user_id = :owner_user_id
-      AND state IN ('QUEUED', 'RETRY_WAIT', 'PAUSED')
+      AND user_id IS NOT DISTINCT FROM :owner_user_id
+      AND state IN :states
     RETURNING job_id
     """
-)
+).bindparams(bindparam("states", expanding=True))
 
 
 class PostgresJobRepository:
@@ -534,10 +534,25 @@ WHERE job_id=:job_id
             if updated is None:
                 raise JobPersistenceInvariantError("locked running job was not cancellable")
             return CancelRequestResult.REQUESTED
-        updated = self._session.execute(_CANCEL_PENDING_JOB, params).first()
+        updated = self._session.execute(
+            _CANCEL_PENDING_JOB, params | {"states": ("QUEUED", "RETRY_WAIT", "PAUSED")}
+        ).first()
         if updated is None:
             raise JobPersistenceInvariantError("locked pending job was not cancellable")
         return CancelRequestResult.CANCELLED
+
+    def cancel_waiting_job(self, *, job_id: UUID, owner_user_id: UUID | None) -> bool:
+        return (
+            self._session.execute(
+                _CANCEL_PENDING_JOB,
+                {
+                    "job_id": job_id,
+                    "owner_user_id": owner_user_id,
+                    "states": ("QUEUED", "RETRY_WAIT"),
+                },
+            ).first()
+            is not None
+        )
 
     def acknowledge_cancel(self, fence: LeaseFence) -> LeaseTransition:
         """Close the current attempt only when cancellation is durably requested."""

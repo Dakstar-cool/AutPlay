@@ -232,6 +232,8 @@ class _Commands:
         self.calls.append(command)
         return {}
 
+    cancel_waiting_job = cancel_enrollment_invitation
+
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]:
         self.calls.append(command)
         return {}

@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% from "queue_jobs.html" import queue_jobs with context %}
+{% block content %}
+<header class="page-heading">
+  <h1>{{ t("component_job_queue") }}</h1>
+  <a class="button secondary" href="/admin/?lang={{ locale }}">{{ t("nav_dashboard") }}</a>
+</header>
+{% if changed %}<p class="notice" role="status">{{ t("queue_changed") }}</p>{% endif %}
+{% if jobs %}
+<section class="section-card" aria-label="{{ t('component_job_queue') }}">{{ queue_jobs(jobs) }}</section>
+{% else %}<section class="empty"><p>{{ t("dashboard_queue_empty") }}</p></section>{% endif %}
+{% if next_url %}<nav class="pagination" aria-label="{{ t('component_job_queue') }}"><a href="{{ next_url }}">{{ t("next") }}</a></nav>{% endif %}
+{% endblock %}

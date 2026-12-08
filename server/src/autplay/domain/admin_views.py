@@ -18,6 +18,7 @@ class AdminConfirmationTarget:
     target_id: UUID
     kind: str
     label: str | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,9 +35,24 @@ class AdminWorkerHealth:
 
 
 @dataclass(frozen=True, slots=True)
+class AdminWaitingJob:
+    job_id: UUID
+    kind: str
+    state: str
+    created_at: datetime
+    scheduled_at: datetime
+    attempt_count: int
+    resource_waiting: bool
+    can_cancel: bool
+    track: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class AdminJobQueue:
-    oldest_created_at: datetime | None
-    observed_at: datetime
+    queued: int = 0
+    retry_wait: int = 0
+    resource_wait: int = 0
+    oldest_jobs: tuple[AdminWaitingJob, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
