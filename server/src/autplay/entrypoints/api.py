@@ -330,11 +330,18 @@ def create_app(
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stopped.wait(), timeout=2)
 
+    managed_admin_views = (
+        build_admin_view_service(engine, vault_root=resolved_settings.vault_root)
+        if resolved_settings.admin_web_enabled and admin_view_service is None
+        else None
+    )
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         deletion_evidence.reset()
         stop_wave_push = asyncio.Event()
         wave_push_task = None
+        disk_sample_task = None
         try:
             deletion_evidence.restore_guard()
             binding_database.start()
@@ -346,8 +353,14 @@ def create_app(
                 resource_io.start()
             if isinstance(social, SocialService) and social.wave_push is not None:
                 wave_push_task = asyncio.create_task(serve_wave_push(stop_wave_push))
+            if managed_admin_views is not None:
+                disk_sample_task = asyncio.create_task(managed_admin_views.keep_disk_sample_fresh())
             yield
         finally:
+            if disk_sample_task is not None:
+                disk_sample_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await disk_sample_task
             stop_wave_push.set()
             if wave_push_task is not None:
                 await wave_push_task
@@ -818,11 +831,13 @@ def create_app(
                     ),
                 )
             )
+        views = admin_view_service if admin_view_service is not None else managed_admin_views
+        if views is None:
+            raise RuntimeError("admin Web views are unavailable")
         app.include_router(
             create_admin_web_router(
                 web=web,
-                views=admin_view_service
-                or build_admin_view_service(engine, vault_root=resolved_settings.vault_root),
+                views=views,
                 commands=admin_command_service or admin_commands,
                 renderer=admin_renderer or AdminTemplateRenderer(),
                 origin=origin,

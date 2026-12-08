@@ -1239,7 +1239,10 @@ def create_admin_web_router(
                 return error("forbidden", 403)
             status = None
         context = vault_context(
-            status, locale=locale, scope=request.query_params.get("scope", "all")
+            status,
+            locale=locale,
+            scope=request.query_params.get("scope", "all"),
+            can_acquire=acquisition_enabled and authenticated.actor.role is AccountRole.OWNER,
         )
         value = response(
             render(

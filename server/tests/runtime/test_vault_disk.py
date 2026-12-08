@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 from pathlib import Path
 
+import pytest
 from autplay.runtime.vault_disk import VaultDiskSampler
 
 
@@ -70,3 +72,34 @@ def test_missing_disk_is_unknown_and_sampling_is_rate_limited() -> None:
     assert sampler.snapshot() is None and calls[0] == 1
     now[0] = 9.0
     assert sampler.snapshot() is None and calls[0] == 1
+
+
+def test_background_sampling_keeps_first_read_after_idle_fresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    reads: list[float] = []
+
+    def read(root: Path) -> tuple[int, int, int]:
+        reads.append(now[0])
+        return (100, 50, 50) if now[0] == 0 else (100, 90, 10)
+
+    def wait_for_observation() -> None:
+        for thread in threading.enumerate():
+            if thread.name == "vault-disk-usage":
+                thread.join(2)
+
+    async def advance(seconds: float) -> None:
+        wait_for_observation()
+        if now[0] >= 40:
+            raise asyncio.CancelledError
+        now[0] += seconds
+
+    sampler = VaultDiskSampler(Path("vault"), read=read, clock=lambda: now[0])
+    wait_for_observation()
+    monkeypatch.setattr("autplay.runtime.vault_disk.asyncio.sleep", advance)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(sampler.keep_fresh())
+    sample = sampler.snapshot()
+    assert reads == [0, 10, 20, 30, 40]
+    assert sample is not None and sample.free_bytes == 10

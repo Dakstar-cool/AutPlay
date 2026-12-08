@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import threading
 from collections.abc import Callable
@@ -10,6 +11,8 @@ from pathlib import Path
 from time import monotonic
 
 from autplay.domain.admin_views import AdminDiskUsage
+
+_SAMPLE_INTERVAL = 10
 
 
 def _read_disk(root: Path) -> tuple[int, int, int]:
@@ -37,10 +40,16 @@ class VaultDiskSampler:
         self._sample: AdminDiskUsage | None = None
         self.snapshot()
 
+    async def keep_fresh(self) -> None:
+        while True:
+            self.snapshot()
+            await asyncio.sleep(_SAMPLE_INTERVAL)
+
     def snapshot(self) -> AdminDiskUsage | None:
         now = self._clock()
         with self._lock:
-            if not self._running and (self._last_attempt is None or now - self._last_attempt >= 10):
+            due = self._last_attempt is None or now - self._last_attempt >= _SAMPLE_INTERVAL
+            if not self._running and due:
                 self._running = True
                 self._last_attempt = now
                 threading.Thread(target=self._observe, name="vault-disk-usage", daemon=True).start()

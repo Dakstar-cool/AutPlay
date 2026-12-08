@@ -148,6 +148,9 @@ button:disabled, input:disabled, select:disabled, fieldset:disabled { opacity: .
 .auth-card summary { color: var(--muted); font-size: .82rem; cursor: pointer; }
 .auth-card .eyebrow { color: var(--muted); }
 .panel { margin-top: 1.5rem; }
+.user-sort-mobile { display: none; }
+.users-table th a { display: inline-flex; gap: .35rem; align-items: center; color: inherit; }
+.users-table th[aria-sort] a, .user-sort-mobile [aria-current] { color: var(--accent-strong); }
 .table-scroll { max-width: 100%; margin-top: 1.25rem; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 table { width: 100%; border-collapse: collapse; font-size: .84rem; }
 th, td { padding: .95rem 1rem; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--border); }
@@ -325,6 +328,8 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
   .identity div, .facts:not(.dashboard-identity):not(.acquisition-facts) div { grid-template-columns: 1fr; gap: .25rem; }
   .table-scroll { border: 0; background: transparent; overflow: visible; }
   table, tbody { display: block; }
+  .user-sort-mobile { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-top: 1rem; font-size: .82rem; }
+  .users-table thead { display: none; }
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
   tr { display: block; margin-bottom: .75rem; border: 1px solid var(--border); border-radius: .65rem; background: var(--surface); }
   td { display: grid; grid-template-columns: minmax(6rem, 38%) minmax(0, 1fr); gap: .65rem; max-width: none; padding: .8rem; border-bottom: 1px solid var(--border); font-size: .8rem; }
@@ -424,4 +429,11 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
 }
 @media (max-width: 52rem) {
   .page-heading .button { margin-top: .75rem; }
+}
+
+@media print {
+  html, html[data-admin-theme="light"] { color-scheme: light; background: white; }
+  .skip-link { display: none; }
+  .site-header { position: static; }
+  .admin-layout { min-height: 0; }
 }

@@ -2,10 +2,18 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from uuid import UUID
 
 from autplay.domain.resource_admission import AccountLimits
 from autplay.domain.resource_policy import QuotaUsageSummary
+
+
+class AccountSort(StrEnum):
+    IDENTITY = "identity"
+    ROLE = "role"
+    STATUS = "status"
+    CREATED = "created"
 
 
 @dataclass(frozen=True, slots=True)

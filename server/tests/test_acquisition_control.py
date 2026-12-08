@@ -293,6 +293,12 @@ def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:
     )
     client = TestClient(app, base_url="http://127.0.0.1:8787")
     assert client.get("/admin/acquisition").status_code == 200
+    prefilled = client.get(
+        "/admin/acquisition", params={"track_artist": "A & B", "track_title": 'A "song"'}
+    )
+    assert prefilled.status_code == 200
+    assert 'value="A &amp; B"' in prefilled.text
+    assert 'value="A &#34;song&#34;"' in prefilled.text
     fields = {
         "csrf_token": encode_request_integrity_token(b"x" * 32),
         "operation_id": str(uuid4()),

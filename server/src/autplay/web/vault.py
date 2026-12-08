@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from urllib.parse import urlencode
 
 from autplay.domain.admin_vault import safe_vault_error, vault_error_reason
 from autplay.domain.admin_views import AdminDiskUsage, AdminVaultIssue, AdminVaultStatus
 from autplay.web.renderer import format_bytes, format_count, format_datetime
 
 
-def vault_context(value: object, *, locale: str, scope: str = "all") -> dict[str, object]:
+def vault_context(
+    value: object, *, locale: str, scope: str = "all", can_acquire: bool = False
+) -> dict[str, object]:
     selected = scope if scope in {"all", "upload", "object", "replica"} else "all"
     context: dict[str, object] = {
         "scope": selected,
@@ -125,7 +128,7 @@ def vault_context(value: object, *, locale: str, scope: str = "all") -> dict[str
             ),
             "last_verified_at": format_datetime(value.last_verified_at, locale),
             "issues": tuple(
-                _issue(item, locale)
+                _issue(item, locale, can_acquire=can_acquire)
                 for item in value.issues
                 if selected == "all" or item.scope == selected
             ),
@@ -139,10 +142,12 @@ def vault_context(value: object, *, locale: str, scope: str = "all") -> dict[str
 def disk_context(value: AdminDiskUsage | None, *, locale: str) -> dict[str, object]:
     if value is None or value.total_bytes <= 0:
         return {"available": False}
-    percent = min(100.0, max(0.0, 100 * value.used_bytes / value.total_bytes))
+    usable = value.used_bytes + value.free_bytes
+    percent = 100 * value.used_bytes / usable if usable > 0 else 0.0
     rendered = f"{percent:.1f}%"
     if locale == "ru":
         rendered = rendered.replace(".", ",")
+    reserved = value.total_bytes - usable
     return {
         "available": True,
         "percent": percent,
@@ -150,11 +155,12 @@ def disk_context(value: AdminDiskUsage | None, *, locale: str) -> dict[str, obje
         "used": format_bytes(value.used_bytes, locale),
         "total": format_bytes(value.total_bytes, locale),
         "free": format_bytes(value.free_bytes, locale),
+        "reserved": format_bytes(reserved, locale) if reserved > 0 else None,
         "observed_at": format_datetime(value.observed_at, locale),
     }
 
 
-def _issue(item: AdminVaultIssue, locale: str) -> dict[str, object]:
+def _issue(item: AdminVaultIssue, locale: str, *, can_acquire: bool) -> dict[str, object]:
     code = safe_vault_error(item.error_code)
     reason = vault_error_reason(code)
     scope = item.scope if item.scope in {"upload", "object", "replica"} else "unknown"
@@ -163,10 +169,37 @@ def _issue(item: AdminVaultIssue, locale: str) -> dict[str, object]:
     )
     if scope == "replica":
         reason = {"MISSING": "missing", "CORRUPT": "integrity"}.get(state, "unknown")
+    actions = []
+    if reason in {"capacity", "storage"}:
+        actions.append(("vault_disk_title", "#vault-disk-status"))
+    if scope in {"object", "replica"}:
+        actions.append(("nav_recovery", f"/admin/recovery?lang={locale}"))
+    if reason in {"timeout", "internal", "pending", "unknown"}:
+        actions.append(("nav_jobs", f"/admin/jobs?lang={locale}"))
+        actions.append(("nav_audit", f"/admin/audit?lang={locale}"))
+    uploads = []
+    for case in item.uploads:
+        query = urlencode({"lang": locale, "track_artist": case.artist, "track_title": case.title})
+        uploads.append(
+            {
+                "artist": case.artist,
+                "title": case.title,
+                "id": case.upload_id,
+                "occurred_at": format_datetime(case.occurred_at, locale),
+                "acquire_url": (
+                    f"/admin/acquisition?{query}#acquisition-track-title"
+                    if can_acquire and reason not in {"capacity", "storage", "pending"}
+                    else None
+                ),
+            }
+        )
+    heading = "media_output" if code == "media_tool_output_invalid" else reason
     return {
         "scope_key": f"vault_scope_{scope}",
         "state_key": f"vault_state_{state.lower()}",
-        "reason_key": f"vault_reason_{reason}",
+        "reason_key": f"vault_reason_{heading}",
+        "actions": actions,
+        "uploads": uploads,
         "guidance_key": f"vault_guidance_{reason}",
         "code": code if code != "vault_error_unknown" else None,
         "count": format_count(item.count, locale),

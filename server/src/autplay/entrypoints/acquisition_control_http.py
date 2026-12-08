@@ -77,6 +77,8 @@ def create_acquisition_control_router(
                 "csrf_token": encode_request_integrity_token(authenticated.csrf),
                 "upload_operation_id": str(uuid4()),
                 "track_operation_id": str(uuid4()),
+                "track_artist": request.query_params.get("track_artist", "")[:200],
+                "track_title": request.query_params.get("track_title", "")[:200],
                 "group_operation_id": str(uuid4()),
                 "search_operation_id": str(uuid4()),
                 "artist_search_operation_id": str(uuid4()),

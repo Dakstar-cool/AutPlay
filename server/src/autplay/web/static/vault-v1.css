@@ -1,8 +1,11 @@
 .vault-page { display: grid; gap: 1.25rem; }
 .vault-page .page-heading, .vault-page h2 { margin: 0; }
+.vault-view { display: grid; gap: 1rem; }
 .vault-page .panel { margin: 0; }
 .vault-page [hidden] { display: none !important; }
-.vault-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+.vault-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .45rem 1rem; }
+.vault-heading .pill { max-width: 100%; white-space: normal; }
+.vault-heading .pill::before { flex: 0 0 .3rem; }
 .vault-heading h2, .vault-heading h3 { min-width: 0; overflow-wrap: anywhere; }
 .vault-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; margin: 1.5rem 0; }
 .vault-summary div { min-width: 0; }
@@ -33,4 +36,16 @@
   .vault-heading { align-items: flex-start; }
   .vault-filters a { flex: 1 1 auto; text-align: center; }
   .vault-related .button { flex: 1 1 auto; }
+}
+
+.vault-group-actions { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-top: .75rem; }
+.vault-recent-cases { margin: .7rem 0 0; padding-inline-start: 1.25rem; }
+.vault-recent-cases li { margin-bottom: .65rem; overflow-wrap: anywhere; }
+.vault-recent-cases code { padding: .15rem 0 0; }
+
+@media print {
+  .vault-view { gap: .75rem; }
+  .vault-errors > h2, .vault-errors > .page-summary { break-after: avoid; }
+  .vault-heading { break-after: avoid; }
+  .vault-problem, .vault-error-group { break-inside: avoid; }
 }

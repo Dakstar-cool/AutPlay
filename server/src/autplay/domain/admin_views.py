@@ -153,12 +153,21 @@ class AdminDiskUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class AdminVaultUploadCase:
+    upload_id: UUID
+    artist: str
+    title: str
+    occurred_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class AdminVaultIssue:
     scope: str
     state: str
     error_code: str
     count: int
     last_occurred_at: datetime | None
+    uploads: tuple[AdminVaultUploadCase, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
