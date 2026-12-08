@@ -166,6 +166,7 @@ internal fun PlaybackTimeline(
     onSeekUpdate: (Long) -> Unit = {},
     onSeekCommit: (Long) -> Unit,
 ) {
+    if (state.audioMissing) return
     val duration = state.durationMs?.takeIf { it > 0 && !state.isLive }
     if (duration == null) {
         Text(

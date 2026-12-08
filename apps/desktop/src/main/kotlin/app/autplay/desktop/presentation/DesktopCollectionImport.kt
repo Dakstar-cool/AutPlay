@@ -24,7 +24,14 @@ internal fun DesktopCollectionImport(music: DesktopOnlineMusic, lease: AccountLe
 }
 
 @Composable
-internal fun CollectionDialog(music: DesktopOnlineMusic, lease: AccountLease, ru: Boolean, initialFavorites: Boolean = false, close: () -> Unit) {
+internal fun CollectionDialog(
+    music: DesktopOnlineMusic,
+    lease: AccountLease,
+    ru: Boolean,
+    initialFavorites: Boolean = false,
+    onFavoritesSaved: (() -> Unit)? = null,
+    close: () -> Unit,
+) {
     var link by remember { mutableStateOf("") }
     var favorites by remember { mutableStateOf(initialFavorites) }
     var copy by remember { mutableStateOf(false) }
@@ -46,7 +53,7 @@ internal fun CollectionDialog(music: DesktopOnlineMusic, lease: AccountLease, ru
                     page = music.resumeCollection(lease, page.operation)
                     preview = page
                 }
-                if (initialFavorites && page.state == "SAVED" && page.action == "FAVORITES") close()
+                if (page.state == "SAVED" && page.action == "FAVORITES") onFavoritesSaved?.invoke()
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { failed = true }
             finally { busy = false }

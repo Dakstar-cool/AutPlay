@@ -379,17 +379,15 @@ def test_caddy_adapt_preserves_private_route_before_api_proxy() -> None:
     assert config["apps"]["http"]["servers"]["srv0"]["strict_sni_host"] is True
 
     api_routes = _site_group_routes(config, "api.autplay.win")
-    assert api_routes[0]["match"][0]["path"] == [
-        "/admin*",
-        "/health*",
-        "/metrics",
-        "/api/v1/wave*",
-    ]
-    assert _contains(api_routes[0], key="status_code", expected=404)
-    assert api_routes[1]["match"][0]["path"] == ["/api/v1/*"]
-    assert _contains(api_routes[1], key="dial", expected="mobile-api:8787")
-    assert "match" not in api_routes[2]
-    assert _contains(api_routes[2], key="status_code", expected=404)
+    assetlinks, private, proxy, fallback = api_routes
+    assert assetlinks["match"][0]["path"] == ["/.well-known/assetlinks.json"]
+    assert _contains(assetlinks, key="handler", expected="static_response")
+    assert private["match"][0]["path"] == ["/admin*", "/health*", "/metrics", "/api/v1/wave*"]
+    assert _contains(private, key="status_code", expected=404)
+    assert proxy["match"][0]["path"] == ["/api/v1/*"]
+    assert _contains(proxy, key="dial", expected="mobile-api:8787")
+    assert "match" not in fallback
+    assert _contains(fallback, key="status_code", expected=404)
 
     stream_routes = _site_group_routes(config, "stream.autplay.win")
     assert stream_routes[0]["match"][0]["path"] == ["/api/v1/stream/*"]

@@ -12,13 +12,13 @@
     <string name="wave_invite_notification_channel">Приглашения в комнаты</string>
     <string name="wave_invite_notification_body">Откройте AutPlay, чтобы посмотреть приглашения.</string>
     <string name="wave_invite_enable_notifications">Включить уведомления о приглашениях</string>
-    <string name="wave_push_enable">Получать приглашения в фоне</string>
-    <string name="wave_push_distributor">Установите и настройте ntfy для вашего сервера.</string>
-    <string name="wave_push_enabled">Фоновые приглашения включены</string>
-    <string name="wave_push_pending">Подключаем доставку приглашений…</string>
+    <string name="wave_push_enable">Получать приглашения и запросы в фоне</string>
+    <string name="wave_push_distributor">Выберите или установите приложение UnifiedPush для фоновой доставки запросов.</string>
+    <string name="wave_push_enabled">Фоновые уведомления включены</string>
+    <string name="wave_push_pending">Подключаем фоновые уведомления…</string>
     <string name="wave_push_open_distributor">Открыть ntfy для запуска доставки</string>
-    <string name="wave_push_failed">Проверьте подключение ntfy к вашему серверу и попробуйте ещё раз.</string>
-    <string name="wave_push_disable">Выключить фоновые приглашения</string>
+    <string name="wave_push_failed">Служба фоновых уведомлений не подключилась. Проверьте её настройки и попробуйте снова.</string>
+    <string name="wave_push_disable">Выключить фоновые уведомления</string>
     <string name="android_update_title">Доступно обновление AutPlay</string>
     <string name="android_update_message">Вышла версия %1$s. Установить обновление?</string>
     <string name="android_update_download">Обновиться</string>
@@ -39,4 +39,7 @@
     <string name="download_artist_active">Активные загрузки исполнителей</string>
     <string name="download_artist_command_failed">Не удалось изменить состояние загрузки. Попробуйте ещё раз.</string>
     <string name="wave_invite_sent">Приглашение отправлено. Ожидаем ответа.</string>
+    <string name="friend_request_notification_channel">Запросы в друзья</string>
+    <string name="friend_request_notification_body">Откройте AutPlay, чтобы ответить на новый запрос.</string>
+    <string name="wave_push_server_hint">Укажите %1$s как сервер по умолчанию в ntfy.</string>
 </resources>

@@ -97,6 +97,13 @@ class SyncCoordinator(
 
     suspend fun runForWorker(binding: ClientEventBinding): SyncRunOutcome {
         val cursor = requireCursor(binding)
+        val attemptStartedAt = nowMs()
+        val profile = binding.serverProfileId.value
+        val previousStatus = database.syncDao().runtimeStatus(profile)
+        val lastSuccess = lastSuccessfulExchange(previousStatus, cursor.lastSyncAtMs)
+        suspend fun recordAttempt(error: String? = null, successAt: Long? = lastSuccess) =
+            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(profile, error, attemptStartedAt, successAt))
+
         try {
             transport.bind(binding)
             database.withWriteTransaction {
@@ -113,13 +120,16 @@ class SyncCoordinator(
             do {
                 val refreshed = requireCursor(binding)
                 val outcome = if (refreshed.bootstrapState != "READY") bootstrap(binding, refreshed) else pull(binding, refreshed)
-                if (!outcome.completed) return SyncRunOutcome.RETRY
+                if (outcome.retryReason != null) {
+                    recordAttempt(outcome.retryReason)
+                    return SyncRunOutcome.RETRY
+                }
                 hasMore = outcome.hasMore
                 pages++
             } while (hasMore && pages < MAX_DRAIN_PAGES)
             if (hasMore) {
                 // A healthy bounded page drain must not enter WorkManager's exponential retry.
-                database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, null, nowMs(), null))
+                recordAttempt()
                 return SyncRunOutcome.CONTINUE
             }
             compact(binding)
@@ -127,26 +137,22 @@ class SyncCoordinator(
             // until both pending intents and in-flight leases have drained.
             val pending = database.journalDao().observePendingCount(cursor.journalLineageId).first() > 0
             if (pending) {
-                database.syncDao().upsertRuntimeStatus(
-                    SyncRuntimeStatusEntity(
-                        binding.serverProfileId.value,
-                        "PUSH_DRAIN_PENDING",
-                        nowMs(),
-                        null,
-                    ),
-                )
+                recordAttempt("PUSH_DRAIN_PENDING")
                 return SyncRunOutcome.RETRY
             }
-            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, null, nowMs(), nowMs()))
+            recordAttempt(successAt = nowMs())
             afterSync(binding)
             return SyncRunOutcome.COMPLETE
         } catch (error: CancellationException) {
             throw error
         } catch (error: java.io.IOException) {
-            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, "NETWORK_UNAVAILABLE", nowMs(), null))
+            recordAttempt("NETWORK_UNAVAILABLE")
             throw error
         } catch (error: IllegalStateException) {
-            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, error.message?.take(100), nowMs(), null))
+            recordAttempt(error.message?.take(100) ?: "SYNC_ERROR")
+            throw error
+        } catch (error: Exception) {
+            recordAttempt("SYNC_ERROR")
             throw error
         }
     }
@@ -249,13 +255,13 @@ class SyncCoordinator(
             transport.pull(binding, cursor.opaqueCursor)
         } catch (_: InvalidCursorException) {
             resetSnapshot(cursor)
-            return DrainOutcome(false, false)
+            return DrainOutcome(false, "SNAPSHOT_RESTART_PENDING")
         }
         if (minOf(2, page.personalLibraryVersion) > cursor.personalLibraryVersion) {
             resetSnapshot(cursor)
-            return DrainOutcome(true, true)
+            return DrainOutcome(true)
         }
-        return DrainOutcome(applyPage(binding, cursor, page), page.hasMore)
+        return DrainOutcome(page.hasMore, applyPage(binding, cursor, page))
     }
 
     private suspend fun resetSnapshot(cursor: SyncCursorEntity) {
@@ -284,14 +290,13 @@ class SyncCoordinator(
                     bootstrapSnapshotId = null, bootstrapState = "RESET_REQUIRED", updatedAtMs = nowMs(),
                 ))
             }
-            return DrainOutcome(false, false)
+            return DrainOutcome(false, "SNAPSHOT_RESTART_PENDING")
         }
         if (page.events.any { !isProjectionSupported(it) }) {
             database.withWriteTransaction {
                 page.events.filterNot(::isProjectionSupported).forEach { event -> database.syncDao().defer(DeferredServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, event.eventType, event.schemaVersion, event.payloadJson, nowMs(), "UPGRADE_REQUIRED")) }
-                database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, "UPGRADE_REQUIRED", nowMs(), null))
             }
-            return DrainOutcome(false, false)
+            return DrainOutcome(false, "UPGRADE_REQUIRED")
         }
         val applied = database.withWriteTransaction {
             if (awaitsCreateAck(cursor, page.events)) return@withWriteTransaction false
@@ -312,10 +317,13 @@ class SyncCoordinator(
             true
         }
         // Drain events committed after the snapshot high-water before declaring sync complete.
-        return DrainOutcome(applied, applied && (page.hasMore || page.personalLibraryVersion >= 2))
+        return DrainOutcome(
+            hasMore = applied && (page.hasMore || page.personalLibraryVersion >= 2),
+            retryReason = if (applied) null else "PUSH_DRAIN_PENDING",
+        )
     }
 
-    private suspend fun applyPage(binding: ClientEventBinding, cursor: SyncCursorEntity, page: PullPage): Boolean {
+    private suspend fun applyPage(binding: ClientEventBinding, cursor: SyncCursorEntity, page: PullPage): String? {
         val unsupported = page.events.filterNot(::isProjectionSupported)
         if (unsupported.isNotEmpty()) {
             // Preserve evidence but fail closed: cursor must not skip a page this client cannot apply.
@@ -323,19 +331,18 @@ class SyncCoordinator(
                 unsupported.forEach { event ->
                     database.syncDao().defer(DeferredServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, event.eventType, event.schemaVersion, event.payloadJson, nowMs(), "UNKNOWN_EVENT_VERSION"))
                 }
-                database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, "UPGRADE_REQUIRED", nowMs(), null))
             }
-            return false
+            return "UPGRADE_REQUIRED"
         }
         return database.withWriteTransaction {
-            if (awaitsCreateAck(cursor, page.events)) return@withWriteTransaction false
+            if (awaitsCreateAck(cursor, page.events)) return@withWriteTransaction "PUSH_DRAIN_PENDING"
             applyEvents(binding, page.events)
             database.syncDao().upsertCursor(cursor.copy(
                 opaqueCursor = page.nextCursor,
                 lastPulledServerSequence = maxOf(cursor.lastPulledServerSequence, page.events.maxOfOrNull { it.sequence } ?: cursor.lastPulledServerSequence),
                 lastSyncAtMs = nowMs(), updatedAtMs = nowMs(),
             ))
-            true
+            null
         }
     }
 
@@ -939,7 +946,13 @@ class SyncCoordinator(
     }
 }
 
-private data class DrainOutcome(val completed: Boolean, val hasMore: Boolean)
+private data class DrainOutcome(val hasMore: Boolean, val retryReason: String? = null)
+
+private fun lastSuccessfulExchange(runtime: SyncRuntimeStatusEntity?, cursorSyncAt: Long?): Long? =
+    runtime?.lastSuccessAtMs ?: cursorSyncAt?.takeIf {
+        val attemptedAt = runtime?.lastAttemptAtMs
+        attemptedAt == null || it < attemptedAt
+    }
 
 /** Pure deterministic retry policy covered by host tests; immutable event ID/hash are never changed. */
 object SyncAttemptPolicy {
@@ -967,7 +980,7 @@ class SyncStatusRepository(private val database: AutPlayDatabase) {
                 database.syncDao().observeOpenConflictCount(binding.serverProfileId.value),
                 database.syncDao().observeRuntimeStatus(binding.serverProfileId.value),
             ) { pending, dead, conflicts, runtime ->
-                SyncStatus(pending, dead, conflicts, runtime?.lastSuccessAtMs ?: cursor.lastSyncAtMs,
+                SyncStatus(pending, dead, conflicts, lastSuccessfulExchange(runtime, cursor.lastSyncAtMs),
                     cursor.bootstrapState, runtime?.lastErrorCode, runtime?.lastAttemptAtMs)
             }
         }

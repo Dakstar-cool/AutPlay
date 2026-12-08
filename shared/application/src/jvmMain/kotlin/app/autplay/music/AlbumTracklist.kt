@@ -6,7 +6,7 @@ import java.util.UUID
 
 data class AlbumEditionChoice(val source: String, val id: String, val label: String)
 data class AlbumPosition(val position: String, val disc: Int?, val title: String, val artist: String?,
-    val durationMs: Long?, val recording: String?, val inVault: Boolean?)
+    val durationMs: Long?, val recording: String?, val inVault: Boolean?, val recordingMbid: String? = null)
 data class AlbumTracklist(val edition: AlbumEditionChoice?, val tracks: List<AlbumPosition>,
     val choices: List<AlbumEditionChoice> = emptyList())
 
@@ -35,7 +35,7 @@ fun decodeAlbumTracklist(root: JsonObject): AlbumTracklist {
         val row = item.jsonObject
         AlbumPosition(row.text("position").orEmpty(), row["disc"]?.jsonPrimitive?.intOrNull,
             requireNotNull(row.text("title")), row.text("artist"), row["duration_ms"]?.jsonPrimitive?.longOrNull,
-            row.text("recording"), row["in_vault"]?.jsonPrimitive?.booleanOrNull)
+            row.text("recording"), row["in_vault"]?.jsonPrimitive?.booleanOrNull, row.text("mbid"))
     })
 }
 

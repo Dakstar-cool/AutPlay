@@ -28,7 +28,10 @@ import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.library.PlaylistImportFile
 import app.autplay.application.library.SharedPlaylist
 import app.autplay.application.library.playlistPublication
-import app.autplay.application.library.trackPublication
+import app.autplay.application.library.trackMusicPublication
+import app.autplay.application.library.albumMusicPublication
+import app.autplay.application.library.CoreReleaseDetail
+import app.autplay.application.server.AlbumTracklist
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.settings.NonSecretSettings
@@ -66,9 +69,37 @@ internal fun ShareTrackDialog(trackId: String, onDismiss: () -> Unit) {
     SharePublicationDialog(
         trackId,
         R.string.track_share,
-        R.string.track_share_permanent,
+        R.string.music_share_notice,
         onDismiss,
-    ) { database, profile -> trackPublication(database, trackId, profile, untitled) }
+        music = true,
+    ) { database, profile -> trackMusicPublication(database, trackId, profile, untitled) }
+}
+
+@Composable
+internal fun ShareAlbumAction(
+    id: String,
+    title: String?,
+    artist: String?,
+    local: CoreReleaseDetail?,
+    online: AlbumTracklist?,
+) {
+    val edition = online?.takeIf { it.edition != null && it.tracks.isNotEmpty() }
+    val tracks = local?.tracks.orEmpty()
+    val shareable = !title.isNullOrBlank() &&
+        (edition != null || (local?.releaseMbid == null && tracks.isNotEmpty()))
+    var confirm by rememberSaveable(id) { mutableStateOf(false) }
+    AutPlayIconButton(AutPlayIcon.Share, R.string.music_share_album,
+        onClick = { confirm = true }, enabled = shareable)
+    if (confirm && shareable) SharePublicationDialog(
+        id,
+        R.string.music_share_album,
+        R.string.music_share_notice,
+        onDismiss = { confirm = false },
+        music = true,
+    ) { database, profile ->
+        albumMusicPublication(database, profile, requireNotNull(title), artist, edition, tracks,
+            localEditionRows(edition, tracks))
+    }
 }
 
 @Composable
@@ -77,6 +108,7 @@ private fun SharePublicationDialog(
     @StringRes title: Int,
     @StringRes notice: Int,
     onDismiss: () -> Unit,
+    music: Boolean = false,
     publication: suspend (AutPlayDatabase, String) -> JsonObject,
 ) {
     val context = LocalContext.current
@@ -98,7 +130,8 @@ private fun SharePublicationDialog(
                     if (binding == null) error = R.string.playlist_share_needs_server
                     else {
                         val body = publication(AutPlayRuntime.database(context), binding.serverProfileId.value)
-                        val url = AutPlayRuntime.serverFeatures(context, binding).publishPlaylist(body)
+                        val server = AutPlayRuntime.serverFeatures(context, binding)
+                        val url = if (music) server.publishMusicShare(body) else server.publishPlaylist(body)
                         val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url)
                         context.startActivity(Intent.createChooser(intent, null))
                         onDismiss()

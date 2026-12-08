@@ -258,6 +258,7 @@ internal fun MainAdaptiveShell(
                 contentPadding = contentPadding,
                 activeArtistDownloads = state.activeArtistDownloads,
                 openArtistDownload = state.openArtistDownload,
+                recoveryBinding = state.nowPlayingActions.recoveryBinding,
             )
             else -> LegacySecondaryRouteRenderer(
                 state = state.legacyState,

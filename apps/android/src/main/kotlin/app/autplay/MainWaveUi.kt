@@ -15,8 +15,28 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.Alignment
+import app.autplay.application.recommendation.PersonalWaveSession
+import app.autplay.application.search.LibrarySearchKind
+import app.autplay.application.search.VaultSearchProjector
+import app.autplay.application.search.VaultSearchResult
+import app.autplay.application.server.InternetMusicSearch
+import app.autplay.application.sync.ClientEventBinding
+import app.autplay.ui.AutPlayArtwork
+import app.autplay.ui.rememberTrackArtwork
+import app.autplay.ui.observeInternetMusicWork
+import app.autplay.work.InternetMusicWork
+import androidx.work.WorkInfo
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -52,6 +72,10 @@ internal data class WaveRoomActions(
     val shareCode: () -> Unit = {},
     val inviteGuest: () -> Unit = {},
     val addTrack: (String) -> Unit = {},
+    val findVaultTracks: (suspend (String) -> List<VaultSearchResult>)? = null,
+    val findInternetTracks: (suspend (String) -> InternetMusicSearch)? = null,
+    val addVaultTrack: (VaultSearchResult) -> Unit = {},
+    val addInternetTrack: (String, String) -> Unit = { _, _ -> },
     val start: () -> Unit = {},
     val pause: () -> Unit = {},
     val next: () -> Unit = {},
@@ -85,6 +109,10 @@ internal fun WaveFrontendScreen(
     val shareTitle = stringResource(R.string.wave_share_title)
     val shareText = state.roomCode?.let { stringResource(R.string.wave_share_text, it) }
     val guestShareTitle = stringResource(R.string.guest_share_title)
+    val profile = settings.activeServerProfileId
+    val owner = if (profile != null && settings.activeUserId != null && settings.deviceId != null) {
+        ClientEventBinding(settings.activeUserId, settings.deviceId, profile)
+    } else null
     fun launchAction(errorCode: String, operation: suspend () -> Unit) {
         if (pending) return
         pending = true
@@ -92,7 +120,18 @@ internal fun WaveFrontendScreen(
         scope.launch {
             try { operation() }
             catch (error: CancellationException) { throw error }
-            catch (_: Exception) { message = R.string.wave_room_action_failed; onError(errorCode) }
+            catch (error: Exception) {
+                message = when (error) {
+                    is app.autplay.application.wave.WaveJoinDeniedException -> R.string.wave_join_denied
+                    is app.autplay.application.wave.WaveRoomUnavailableException -> R.string.wave_join_expired
+                    is app.autplay.application.wave.WaveRoomConflictException ->
+                        if (errorCode == "WAVE_JOIN_UNAVAILABLE") R.string.wave_join_full else R.string.wave_room_retry_state
+                    is app.autplay.data.security.SessionRequiredException, is SecurityException -> R.string.wave_reconnect_account
+                    is java.io.IOException -> R.string.wave_room_retry_connection
+                    else -> R.string.wave_room_action_failed
+                }
+                onError(errorCode)
+            }
             finally { pending = false }
         }
     }
@@ -106,9 +145,27 @@ internal fun WaveFrontendScreen(
         guestInvitesAvailable = settings.serverBaseUrl != null && settings.m5Binding != null,
         social = social,
         socialActions = socialActions,
-        notificationControl = { WaveInviteNotificationControl(settings.activeServerProfileId?.value) },
+        notificationControl = {
+            WaveInviteNotificationControl(settings.activeServerProfileId?.value, social?.snapshot?.pushOrigin)
+        },
         actions = WaveRoomActions(
-            create = { ids -> launchAction("WAVE_CREATE_UNAVAILABLE") { checkNotNull(coordinator).create(ids) } },
+            create = { ids ->
+                launchAction("WAVE_CREATE_UNAVAILABLE") {
+                    val initial = owner?.let { active ->
+                        try {
+                            withTimeoutOrNull(4_000) {
+                                AutPlayRuntime.serverFeatures(context, active)
+                                    .startWave(PersonalWaveSession.start("GENERAL")).items.map { it.recordingId }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }.orEmpty()
+                    checkNotNull(coordinator).create(ids, shareByCode = ids.isEmpty(), initialRecordings = initial)
+                }
+            },
             join = { code -> launchAction("WAVE_JOIN_UNAVAILABLE") { checkNotNull(coordinator).joinByCode(code) } },
             shareCode = {
                 launchAction("WAVE_SHARE_UNAVAILABLE") {
@@ -126,19 +183,40 @@ internal fun WaveFrontendScreen(
                     context.startActivity(Intent.createChooser(share, guestShareTitle))
                 }
             },
-            addTrack = { id ->
-                launchAction("WAVE_QUEUE_UNAVAILABLE") {
-                    val recordingId = resolveServerRecordingId(id)
-                    if (recordingId == null) { message = R.string.wave_room_track_needs_sync }
-                    else checkNotNull(coordinator).enqueueRecording(recordingId)
+            addTrack = { id -> coordinator?.requestTrack { resolveServerRecordingId(id) } },
+            findVaultTracks = owner?.let { active ->
+                { query ->
+                    val server = AutPlayRuntime.serverFeatures(context, active)
+                    val matches = server.searchLibrary(query, 25, LibrarySearchKind.Track, includeCatalog = true)
+                    VaultSearchProjector(AutPlayRuntime.database(context)).project(active.serverProfileId.value, matches)
+                        .filter { it.playable && it.recordingId != null }
+                }
+            },
+            findInternetTracks = owner?.let { active ->
+                { query -> AutPlayRuntime.serverFeatures(context, active).searchInternetMusic(query, UUID.randomUUID().toString()) }
+            },
+            addVaultTrack = { result -> coordinator?.requestTrack { result.recordingId } },
+            addInternetTrack = { search, candidate ->
+                if (owner != null) coordinator?.requestTrack {
+                    val profileId = owner.serverProfileId.value
+                    InternetMusicWork.enqueue(context, profileId, search, candidate, download = false)
+                    val status = observeInternetMusicWork(context, profileId, search, candidate).first {
+                        it.localTrackId != null || (it.states.isNotEmpty() && it.states.all(WorkInfo.State::isFinished))
+                    }
+                    status.localTrackId?.let { resolveServerRecordingId(it) }
                 }
             },
             start = {
                 launchAction("WAVE_START_UNAVAILABLE") {
                     message = when (onStartPlayback()) {
                         WavePlaybackCommandOutcome.Started -> R.string.wave_start_scheduled
-                        WavePlaybackCommandOutcome.WaitingForReadyDevices -> R.string.wave_waiting_devices
-                        else -> R.string.wave_room_action_failed
+                        WavePlaybackCommandOutcome.WaitingForReadyDevices -> {
+                            val current = coordinator?.uiState?.value
+                            val track = current?.queue?.firstOrNull { it.queueEntryId == current.currentQueueEntryId }
+                            if (track?.checked == true && !track.available) R.string.wave_room_retry_track
+                            else R.string.wave_waiting_devices
+                        }
+                        else -> R.string.wave_room_retry_state
                     }
                 }
             },
@@ -264,7 +342,11 @@ internal fun WaveRoomScreen(
                     }
                 }
                 if (state.state in setOf(WaveRuntimeState.DEGRADED, WaveRuntimeState.REJOINING)) {
-                    Text(stringResource(R.string.wave_connection_problem_body))
+                    Text(stringResource(when (state.message) {
+                        "WAVE_AUTH_REQUIRED" -> R.string.wave_reconnect_account
+                        "WAVE_TRACK_UNAVAILABLE" -> R.string.wave_room_retry_track
+                        else -> R.string.wave_connection_problem_body
+                    }))
                     OutlinedButton(onClick = actions.refresh, enabled = !pending, modifier = Modifier.testTag("wave-refresh")) {
                         Text(stringResource(R.string.wave_room_retry))
                     }
@@ -307,6 +389,8 @@ internal fun WaveRoomScreen(
         }
         if (available) notificationControl()
         if (!showFriends) social?.errorCode?.let { Text(socialErrorText(it), color = MaterialTheme.colorScheme.error) }
+        if (state.preparingTracks > 0) Text(stringResource(R.string.wave_room_preparing_requested, state.preparingTracks))
+        if (state.trackPreparationFailed) Text(stringResource(R.string.wave_room_requested_unavailable), color = MaterialTheme.colorScheme.error)
         if (pending) Text(stringResource(R.string.wave_room_working), modifier = Modifier.testTag("wave-pending"))
         message?.let { Text(stringResource(it), modifier = Modifier.testTag("wave-action-message")) }
     }
@@ -354,7 +438,7 @@ internal fun WaveRoomScreen(
     if (chooseTrack) WaveTrackPicker(
         entries = libraryEntries.filterNot { it.removed }.sortedByDescending { it.localUserTrackRefId == selectedTrackRefId },
         onDismiss = { chooseTrack = false },
-        onChoose = { chooseTrack = false; actions.addTrack(it) },
+        actions = actions,
     )
 }
 
@@ -366,9 +450,34 @@ private fun WaveRoomCard(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun WaveTrackPicker(entries: List<CoreLibraryEntrySummary>, onDismiss: () -> Unit, onChoose: (String) -> Unit) {
+private fun WaveTrackPicker(entries: List<CoreLibraryEntrySummary>, onDismiss: () -> Unit, actions: WaveRoomActions) {
     var query by remember { mutableStateOf("") }
-    val matches = entries.filter { query.isBlank() || "${it.title.orEmpty()} ${it.artistName.orEmpty()}".contains(query, ignoreCase = true) }.take(100)
+    val term = query.trim()
+    val matches = remember(entries, term) {
+        entries.filter { term.isBlank() || "${it.title.orEmpty()} ${it.artistName.orEmpty()}".contains(term, ignoreCase = true) }.take(30)
+    }
+    var vault by remember(term) { mutableStateOf<List<VaultSearchResult>>(emptyList()) }
+    var internet by remember(term) { mutableStateOf<InternetMusicSearch?>(null) }
+    var searching by remember(term) { mutableStateOf(false) }
+    var failed by remember(term) { mutableStateOf(false) }
+    var attempt by remember(term) { mutableIntStateOf(0) }
+    LaunchedEffect(term, attempt) {
+        if (term.length < 2) return@LaunchedEffect
+        searching = true
+        delay(300)
+        try {
+            vault = actions.findVaultTracks?.invoke(term).orEmpty()
+            if (vault.none { it.playable } && matches.none { it.availabilityStatus == "VAULT" }) {
+                internet = actions.findInternetTracks?.invoke(term)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failed = true
+        } finally {
+            searching = false
+        }
+    }
     AutPlayDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.wave_room_choose_track)) },
@@ -376,12 +485,38 @@ private fun WaveTrackPicker(entries: List<CoreLibraryEntrySummary>, onDismiss: (
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = query, onValueChange = { query = it.take(200) }, label = { Text(stringResource(R.string.nav_search)) }, modifier = Modifier.testTag("wave-track-search"))
                 Column(Modifier.verticalScroll(rememberScrollState()).weight(1f, fill = false)) {
-                    if (matches.isEmpty()) Text(stringResource(R.string.wave_room_library_empty))
+                    if (searching) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (failed) TextButton(onClick = { failed = false; attempt++ }) {
+                        Text(stringResource(R.string.music_retry))
+                    }
+                    if (!searching && !failed && matches.isEmpty() && vault.isEmpty() && internet?.candidates.isNullOrEmpty()) {
+                        Text(stringResource(R.string.wave_room_library_empty))
+                    }
+                    val renderedIds = matches.mapTo(hashSetOf()) { it.localUserTrackRefId }
                     matches.forEachIndexed { index, entry ->
-                        TextButton(onClick = { onChoose(entry.localUserTrackRefId) }, modifier = Modifier.fillMaxWidth().testTag("wave-pick-track-$index")) {
-                            Column(Modifier.fillMaxWidth()) {
-                                Text(entry.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.wave_room_track_number, index + 1))
-                                entry.artistName?.takeIf(String::isNotBlank)?.let { Text(it) }
+                        WavePickerRow(
+                            entry.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.wave_room_track_number, index + 1),
+                            entry.artistName, entry.localUserTrackRefId,
+                            if (entry.availabilityStatus == "VAULT") stringResource(R.string.wave_room_vault_source)
+                            else stringResource(R.string.wave_room_library_source),
+                            Modifier.testTag("wave-pick-track-row-$index"), actionTag = "wave-pick-track-$index",
+                        ) {
+                            actions.addTrack(entry.localUserTrackRefId)
+                            onDismiss()
+                        }
+                    }
+                    vault.filterNot { it.localUserTrackRefId in renderedIds }.forEach { entry ->
+                        WavePickerRow(entry.title.orEmpty(), entry.artist, entry.localUserTrackRefId,
+                            stringResource(R.string.wave_room_vault_source)) {
+                            actions.addVaultTrack(entry)
+                            onDismiss()
+                        }
+                    }
+                    internet?.let { result ->
+                        result.candidates.forEach { candidate ->
+                            WavePickerRow(candidate.title, candidate.artist, null, candidate.provider) {
+                                actions.addInternetTrack(result.id, candidate.id)
+                                onDismiss()
                             }
                         }
                     }
@@ -390,6 +525,27 @@ private fun WaveTrackPicker(entries: List<CoreLibraryEntrySummary>, onDismiss: (
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) } },
     )
+}
+
+@Composable
+private fun WavePickerRow(title: String, artist: String?, trackId: String?, source: String, modifier: Modifier = Modifier,
+    actionTag: String? = null, onAdd: () -> Unit) {
+    var selected by remember(title, trackId) { mutableStateOf(false) }
+    Row(modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        AutPlayArtwork(title, size = 40.dp, painter = rememberTrackArtwork(trackId))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(listOfNotNull(artist, source).joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+        }
+        TextButton(
+            enabled = !selected,
+            onClick = { selected = true; onAdd() },
+            modifier = actionTag?.let { Modifier.testTag(it) } ?: Modifier,
+        ) {
+            Text(stringResource(if (selected) R.string.wave_room_requested else R.string.wave_room_play_next))
+        }
+    }
 }
 
 @Composable

@@ -288,3 +288,52 @@ def test_suspension_ends_access_and_restores_without_retiring_user_data(
                 )
             )
         ) == {"web.managed_account_suspended", "web.managed_account_restored"}
+
+
+def test_account_header_sort_spans_pages_and_retains_search(
+    policy: PolicyHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("autplay.adapters.postgresql.admin_users._PAGE_SIZE", 2)
+    newest, middle, oldest = (policy.account(linked=False) for _ in range(3))
+    now = datetime.now(UTC)
+    with policy.sessions.begin() as session:
+        for index, (account, login) in enumerate(
+            ((newest, "zulu"), (middle, "alpha"), (oldest, "beta"), (policy.actor.user_id, "omega"))
+        ):
+            row = present(session.get(UserAccountRow, account))
+            row.created_at = now - timedelta(days=index)
+            session.add(PublicIdRegistrationRow(user_id=account, public_id=login))
+    token = policy.web.login(
+        policy.web.begin_login(),
+        policy.web.issue_invitation(policy.actor.user_id).bearer,
+        b"a" * 32,
+    )
+    app = FastAPI()
+    app.include_router(
+        create_admin_users_router(
+            web=policy.web,
+            directory=SqlAlchemyAdminUsers(policy.sessions),
+            commands=AdminCommandService(SqlAlchemyAdminCommandRepository(policy.sessions)),
+            renderer=AdminTemplateRenderer(),
+            origin=ORIGIN,
+        )
+    )
+    with TestClient(app, base_url=ORIGIN) as client:
+        client.cookies.set("__Host-autplay_admin", token.bearer.decode())
+        first = client.get("/admin/users?lang=en&sort=identity&order=asc")
+        assert first.status_code == 200 and 'aria-sort="ascending"' in first.text
+        assert first.text.index("@alpha") < first.text.index("@beta")
+        assert "@zulu" not in first.text
+        assert f"sort=identity&amp;order=asc&amp;after={oldest}" in first.text
+        second = client.get(f"/admin/users?lang=en&sort=identity&order=asc&after={oldest}")
+        assert second.status_code == 200 and "@zulu" in second.text and "@beta" not in second.text
+        for column in ("role", "status", "created"):
+            for order, aria in (("asc", "ascending"), ("desc", "descending")):
+                filtered = client.get(
+                    "/admin/users", params={"q": "@zulu", "sort": column, "order": order}
+                )
+                assert filtered.status_code == 200 and f'aria-sort="{aria}"' in filtered.text
+                assert "@zulu" in filtered.text and "@beta" not in filtered.text
+                assert "q=%40zulu" in filtered.text
+        latest = client.get("/admin/users?sort=created&order=desc")
+        assert latest.text.index("@zulu") < latest.text.index("@alpha")

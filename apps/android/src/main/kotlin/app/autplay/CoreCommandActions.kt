@@ -67,6 +67,7 @@ internal data class CoreCommandActions(
     val startVaultSearchTrack: (String, Set<String>) -> Unit,
     val startArtistTracks: (ArtistPlayback, List<String>) -> Unit,
     val startReleaseEntry: (CoreReleaseDetail, String) -> Unit,
+    val startAlbum: (app.autplay.application.recommendation.AlbumWave, List<String>, suspend () -> List<String>) -> Unit,
     val startPlaylistEntry: (String) -> Unit,
     val updateLibraryMembership: (String, Boolean) -> Unit,
     val likeTrack: (String) -> Unit,
@@ -80,6 +81,46 @@ internal class LibraryWaveCommand(val queue: LibraryCollectionWave) {
 @Composable
 internal fun rememberLibraryWaveCommand(context: Context): LibraryWaveCommand = remember(context) {
     LibraryWaveCommand(LibraryCollectionWave(AutPlayRuntime.database(context)))
+}
+
+internal fun buildAlbumPlaybackAction(
+    context: Context,
+    owner: ClientEventBinding?,
+    title: String?,
+    artist: String?,
+    localTracks: List<app.autplay.application.library.CoreReleaseDetailTrack>,
+    tracklist: app.autplay.application.server.AlbumTracklist?,
+    projector: app.autplay.application.search.VaultSearchProjector,
+    prepareVaultTargets: suspend (ClientEventBinding, List<VaultSearchResult>) -> List<Pair<String, String>>,
+    startAlbum: (app.autplay.application.recommendation.AlbumWave, List<String>, suspend () -> List<String>) -> Unit,
+): (() -> Unit)? {
+    val album = title?.let { app.autplay.application.recommendation.AlbumWave(it, artist) } ?: return null
+    val edition = tracklist?.tracks.orEmpty()
+    if (localTracks.none { it.localUserTrackRefId != null } &&
+        edition.none { it.inVault == true && it.recording != null }) return null
+    return {
+        val local = localTracks.sortedWith(compareBy<app.autplay.application.library.CoreReleaseDetailTrack> {
+            it.mediumPosition ?: 1
+        }.thenBy { it.sequenceNo ?: Int.MAX_VALUE }).mapNotNull { it.localUserTrackRefId }
+        startAlbum(album, local) {
+            val matched = app.autplay.ui.localEditionRows(tracklist, localTracks)
+            val ids = edition.mapNotNull { it.recording.takeIf { _ -> it.inVault == true } }.toSet()
+            val remote = if (owner == null || ids.isEmpty()) emptyMap() else {
+                val server = AutPlayRuntime.serverFeatures(context, owner)
+                val found = server.searchLibrary(album.title.take(200), 100, LibrarySearchKind.Album, includeCatalog = true)
+                val rows = projector.project(owner.serverProfileId.value, found)
+                    .filter { it.recordingId in ids && it.playable }.distinctBy { it.recordingId }
+                val refs = prepareVaultTargets(owner, rows).toMap()
+                rows.associate { it.recordingId to refs[it.remoteLibraryEntryId] }
+            }
+            edition.withIndex().sortedWith(
+                compareBy<IndexedValue<app.autplay.application.server.AlbumPosition>> { it.value.disc ?: 1 }
+                    .thenBy { it.value.position.toIntOrNull() ?: Int.MAX_VALUE },
+            ).mapNotNull { (index, row) ->
+                matched[index]?.localUserTrackRefId ?: remote[row.recording]
+            } + local
+        }
+    }
 }
 
 @UnstableApi
@@ -139,6 +180,7 @@ internal fun buildCoreCommandActions(
         owner: ClientEventBinding?,
         request: Long,
         startsFromFavorites: Boolean = false,
+        snapshot: LocalId = LocalId.random(),
     ) {
         if (playbackSelection.get() != request || binding() != owner) return
         val reason = unavailablePlaybackSource(selected.trackRefId)
@@ -153,7 +195,6 @@ internal fun buildCoreCommandActions(
             }
             else -> Unit
         }
-        val snapshot = LocalId.random()
         playbackRepository.activateQueue(
             snapshotId = snapshot,
             entries = entries,
@@ -444,6 +485,42 @@ internal fun buildCoreCommandActions(
         startReleaseEntry = { detail, entryId ->
             val rows = detail.tracks.mapNotNull { row -> row.localUserTrackRefId?.let { row.localReleaseTrackId to it } }
             if (rows.any { it.first == entryId }) playCollection("LIBRARY", detail.localReleaseId, entryId) { rows }
+        },
+        startAlbum = startAlbum@{ album, localTracks, loadEdition ->
+            if (!myWaveAllowed() || !actionGate.begin("album-wave")) return@startAlbum
+            val owner = binding()
+            val request = playbackSelection.incrementAndGet()
+            scope.launch {
+                try {
+                    val edition = try { loadEdition() }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { emptyList() }
+                    val tracks = (edition.ifEmpty { localTracks }).distinct()
+                    val firstPlayable = tracks.indexOfFirst { unavailablePlaybackSource(LocalId(it)) == null }
+                    if (firstPlayable < 0) {
+                        if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
+                        return@launch
+                    }
+                    val database = AutPlayRuntime.database(context)
+                    val genre = database.trackMetadataDao()
+                        .forTracks(owner?.serverProfileId?.value ?: "legacy-unscoped", tracks.take(100))
+                        .flatMap { app.autplay.application.recommendation.HomeWheelRanking.cardGenres(it.payloadJson) }
+                        .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+                    val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL", genre = genre, album = album)
+                    val entries = tracks.drop(firstPlayable).take(1000).map {
+                        NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "LIBRARY", "LOCAL_THEN_VAULT")
+                    }
+                    if (myWaveAllowed()) {
+                        startSelectedQueue(entries, entries.first(), "USER", wave.queueContext(owner), owner, request, snapshot = wave.id)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
+                } finally {
+                    actionGate.complete("album-wave")
+                }
+            }
         },
         startPlaylistEntry = { entryId ->
             playlistDetail()?.let { detail ->

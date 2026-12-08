@@ -51,6 +51,8 @@ internal fun decodeArtistOverview(artist: String, json: JsonObject, saved: Artis
 
 internal data class ArtistOverviewState(val page: ArtistOverview?, val loading: Boolean)
 
+internal fun artistOverviewCacheKey(user: String, artist: String) = "$user:ARTIST-OVERVIEW-1:$artist"
+
 internal const val ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS = 8_000L
 
 // Catalogue requests can continue when sync or a library query occupies the local database.
@@ -71,7 +73,7 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
     LaunchedEffect(binding, artist) {
         if (binding == null || artist == null) return@LaunchedEffect
         val profile = binding.serverProfileId.value
-        val key = "${binding.userId.value}:ARTIST-OVERVIEW-1:$artist"
+        val key = artistOverviewCacheKey(binding.userId.value, artist)
         val dao = AutPlayRuntime.database(context).catalogProjectionDao()
         try {
             val cached = saved ?: tryCatalogCache { dao.catalogPage(profile, key) }?.let { row ->

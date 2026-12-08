@@ -2,8 +2,8 @@
 {% block content %}
 <section class="auth-card danger-zone" aria-labelledby="confirm-title">
   <p class="eyebrow">AutPlay Admin</p><h1 id="confirm-title">{{ t("confirm") }}</h1><p>{{ t(consequence_key) }}</p>
-  <dl class="facts"><div><dt>{{ t("target") }}</dt><dd>{% if target_name %}{{ target_name }} — {% endif %}{{ t(target_name_key) }}</dd></div></dl>
-  <form method="post" action="{{ action_url }}">
+  <dl class="facts"><div><dt>{{ t("target") }}</dt><dd>{% if target_name %}{% if target_name_label|default(none) %}{{ t(target_name_label) }} · <code>{{ target_name }}</code>{% else %}{{ target_name }}{% endif %} — {% endif %}{{ t(target_name_key) }}{% if target_detail|default(none) %}<br>{{ target_detail }}{% endif %}</dd></div></dl>
+  <form method="post" action="{{ action_url }}{% if target_name_label|default(none) %}?lang={{ locale }}{% endif %}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="operation_id" value="{{ operation_id }}">
     <input type="hidden" name="target" value="{{ hidden_target }}">

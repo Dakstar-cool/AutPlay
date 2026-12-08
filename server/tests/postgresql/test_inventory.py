@@ -525,6 +525,8 @@ def test_migrated_database_has_exact_named_inventory(
             ("discovery", "preservation_run"),
             ("playlist", "shared_snapshot"),
             ("playlist", "imported_track_reference"),
+            ("social", "friend_request_push_delivery"),
+            ("account", "online_playback"),
         }
         | POST_0030_TABLES
         | PORTABLE_TABLES
@@ -549,6 +551,8 @@ def test_migrated_database_has_exact_named_inventory(
             "catalog_download_owner_idx",
             "collection_import_owner_collection",
             "preservation_pending",
+            "ix_friend_request_push_ready",
+            "ix_friend_request_push_device",
         }
     )
     assert function_names == (

@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 _TOPIC = re.compile(r"up[A-Za-z0-9_-]{12,62}")
 _BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 _INVITATION = "autplay.wave.invitation.v1"
+_FRIEND_REQUEST = b"autplay.social.friend_request.v1"
 
 
 class NtfyWavePush:
@@ -37,6 +38,10 @@ class NtfyWavePush:
         self._transport = HTTPSConnection if publisher.scheme == "https" else HTTPConnection
         self._host, self._port = str(publisher.hostname), publisher.port
         self._authorization = f"Bearer {publish_token}" if publish_token else None
+
+    @property
+    def origin(self) -> str:
+        return self._origin
 
     def subscription(
         self, endpoint: str, public_key: str, auth_secret: str
@@ -65,9 +70,19 @@ class NtfyWavePush:
         invitation_id: UUID,
         expires_at: datetime,
     ) -> int:
+        payload = f"{_INVITATION} {invitation_id} {int(expires_at.timestamp())}".encode("ascii")
+        return self._publish(topic, public_key, auth_secret, ttl, payload)
+
+    def wake_for_friend_request(
+        self, topic: str, public_key: bytes, auth_secret: bytes, ttl: int
+    ) -> int:
+        return self._publish(topic, public_key, auth_secret, ttl, _FRIEND_REQUEST)
+
+    def _publish(
+        self, topic: str, public_key: bytes, auth_secret: bytes, ttl: int, payload: bytes
+    ) -> int:
         if not _TOPIC.fullmatch(topic):
             return 410
-        payload = f"{_INVITATION} {invitation_id} {int(expires_at.timestamp())}".encode("ascii")
         body = _encrypt(
             payload,
             public_key,

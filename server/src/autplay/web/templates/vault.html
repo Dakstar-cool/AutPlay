@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "icons.html" import icon %}
 {% block head %}
-<link rel="stylesheet" href="/admin/static/vault-v1.css?v=1">
+<link rel="stylesheet" href="/admin/static/vault-v1.css?v=3">
 <script src="/admin/static/vault-v1.js?v=1" defer></script>
 {% endblock %}
 {% block content %}
@@ -29,7 +29,7 @@
       <div class="vault-heading"><h2 id="vault-overview-title">{{ t('vault_overview') }}</h2><span class="pill pill-{{ tone }}">{{ t(status_key) }}</span></div>
       <p>{{ t(health_detail) }}</p>
       <dl class="vault-summary">{% for item in summary %}<div><dt>{{ t(item.label) }}</dt><dd>{{ item.value }}</dd></div>{% endfor %}</dl>
-      {% include "vault_disk.html" %}
+      <div id="vault-disk-status">{% include "vault_disk.html" %}</div>
       <p class="vault-observation">{{ t('vault_observed_at') }}: {{ observed_at }} · {{ t('vault_last_verified') }}: {{ last_verified_at }}</p>
       <p class="vault-observation">{{ t('vault_observation_note') }}</p>
     </section>
@@ -48,7 +48,19 @@
         <div class="vault-heading"><h3>{{ t(item.reason_key) }}</h3><span class="pill pill-warn">{{ item.count }} {{ t('vault_cases') }}</span></div>
         <p class="vault-error-meta">{{ t(item.scope_key) }} · {{ t(item.state_key) }} · {{ t('vault_last_error') }}: {{ item.last_occurred_at }}</p>
         <p>{{ t(item.guidance_key) }}</p>
+        {% if item.actions %}<div class="vault-group-actions">
+          {% for label, href in item.actions %}<a href="{{ href }}">{{ t(label) }}</a>{% endfor %}
+        </div>{% endif %}
         {% if item.code %}<details><summary>{{ t('diagnostic_code') }}</summary><code>{{ item.code }}</code></details>{% endif %}
+        {% if item.uploads %}
+        <details><summary>{{ t('vault_recent_upload_cases') }}</summary>
+          <ul class="vault-recent-cases">{% for case in item.uploads %}
+            <li><strong>{{ case.artist }} · {{ case.title }}</strong> · {{ case.occurred_at }}<code>{{ case.id }}</code>
+              {% if case.acquire_url %}<a href="{{ case.acquire_url }}">{{ t('vault_find_replacement') }}</a>{% endif %}
+            </li>
+          {% endfor %}</ul>
+        </details>
+        {% endif %}
       </article>
       {% else %}<p class="vault-empty">{{ t('vault_no_error_details' if has_issues else 'vault_no_errors') }}</p>{% endfor %}
       {% if issues_truncated %}<p class="notice">{{ t('vault_errors_truncated') }}</p>{% endif %}

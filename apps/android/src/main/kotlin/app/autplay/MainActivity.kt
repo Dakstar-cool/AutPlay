@@ -76,6 +76,7 @@ import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CoreTrackDetail
+import app.autplay.application.library.MusicShareLink
 import app.autplay.application.artist.RoomArtistCatalogPort
 import app.autplay.application.search.refreshFilenameIndex
 import app.autplay.application.search.LocalTrackSearchRepository
@@ -150,6 +151,7 @@ import app.autplay.playback.ServicePlaybackSessionOwner
 import app.autplay.playback.presentation.PlaybackInteractionRouter
 import app.autplay.playback.presentation.PlaybackPresentationActionPort
 import app.autplay.playback.presentation.PlaybackPresentationAdapter
+import app.autplay.playback.presentation.canNavigateQueue
 import app.autplay.playback.presentation.WaveCoordinatorHostPlaybackCommandPort
 import app.autplay.playback.presentation.WavePlaybackCommandOutcome
 import app.autplay.work.DeferredWorkRequest
@@ -255,8 +257,9 @@ class MainActivity : ComponentActivity() {
     private val pendingPublicAccountInvitation = MutableStateFlow<ByteArray?>(null)
     private val pendingExternalLink = MutableStateFlow<String?>(null)
     private val pendingSharedWave = MutableStateFlow<String?>(null)
+    private val pendingMusicShare = MutableStateFlow<MusicShareLink?>(null)
     private val pendingPlaybackOpen = MutableStateFlow(false)
-    private val pendingWaveOpen = MutableStateFlow(false)
+    private val pendingSocialOpen = MutableStateFlow<UiDestination?>(null)
     private var downloadResumeRequested = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -277,6 +280,8 @@ class MainActivity : ComponentActivity() {
         consumePlaybackOpen(intent)
         consumeWaveOpen(intent)
         consumeSharedWaveLink(intent)
+        if (savedInstanceState == null) consumeMusicShareLink(intent)
+        else pendingMusicShare.value = savedInstanceState.getString("music_share")?.let(MusicShareLink::parse)
         consumeSharedDocument(intent)
         setContent {
             AutPlayBootstrap(
@@ -293,8 +298,9 @@ class MainActivity : ComponentActivity() {
                 pendingPublicAccountInvitation,
                 pendingPlaybackOpen,
                 pendingExternalLink,
-                pendingWaveOpen,
+                pendingSocialOpen,
                 pendingSharedWave,
+                pendingMusicShare,
             )
         }
     }
@@ -320,13 +326,31 @@ class MainActivity : ComponentActivity() {
         consumePlaybackOpen(intent)
         consumeWaveOpen(intent)
         consumeSharedWaveLink(intent)
+        consumeMusicShareLink(intent)
         consumeSharedDocument(intent)
     }
 
-    private fun consumeWaveOpen(source: Intent?) {
-        if (source?.action != ACTION_OPEN_WAVE_INVITATIONS) return
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("music_share", pendingMusicShare.value?.web?.toString())
+    }
+
+    private fun consumeMusicShareLink(source: Intent?) {
+        if (source?.action != Intent.ACTION_VIEW) return
+        val link = source.dataString?.let(MusicShareLink::parse) ?: return
+        source.data = null
         source.action = Intent.ACTION_MAIN
-        pendingWaveOpen.value = true
+        pendingMusicShare.value = link
+    }
+
+    private fun consumeWaveOpen(source: Intent?) {
+        val destination = when (source?.action) {
+            ACTION_OPEN_WAVE_INVITATIONS -> UiDestination.WaveRooms
+            ACTION_OPEN_FRIEND_REQUESTS -> UiDestination.Profile
+            else -> return
+        }
+        source.action = Intent.ACTION_MAIN
+        pendingSocialOpen.value = destination
     }
 
     private fun consumePlaybackOpen(source: Intent?) {
@@ -364,6 +388,10 @@ class MainActivity : ComponentActivity() {
         }
         if (mime == "text/plain" && raw.length <= 4096) {
             val links = raw.split(Regex("""\s+"""))
+            links.firstNotNullOfOrNull(MusicShareLink::parse)?.let {
+                pendingMusicShare.value = it
+                return
+            }
             val sharedWave = links.firstNotNullOfOrNull(app.autplay.application.recommendation.SharedWaveLink::parse)
             if (sharedWave != null) {
                 pendingSharedWave.value = sharedWave
@@ -400,8 +428,9 @@ internal fun AutPlayBootstrap(
     pendingPublicAccountInvitation: MutableStateFlow<ByteArray?>? = null,
     pendingPlaybackOpen: MutableStateFlow<Boolean>? = null,
     pendingExternalLink: MutableStateFlow<String?>? = null,
-    pendingWaveOpen: MutableStateFlow<Boolean>? = null,
+    pendingSocialOpen: MutableStateFlow<UiDestination?>? = null,
     pendingSharedWave: MutableStateFlow<String?>? = null,
+    pendingMusicShare: MutableStateFlow<MusicShareLink?>? = null,
 ) {
     if (settingsStore == null || searchRepository == null || sliceRepository == null ||
         playbackRepository == null || playbackOwner == null || downloadRepository == null || syncStatusRepository == null || syncScheduler == null || importRepository == null || recommendationRepository == null
@@ -426,6 +455,17 @@ internal fun AutPlayBootstrap(
         val settings = checkNotNull(loadedSettings)
         AppLanguageProvider(settings.appLanguage) {
             val context = LocalContext.current
+            val sharedMusic = pendingMusicShare?.collectAsState()?.value
+            if (sharedMusic != null) {
+                val recipient = if (settings.accountSignedOut) null else settings.activeUserId?.let { user ->
+                    val profile = settings.activeServerProfileId ?: return@let null
+                    val device = settings.deviceId ?: return@let null
+                    ClientEventBinding(user, device, profile)
+                }
+                AutPlayTheme(appearanceFrom(settings), artworkSettings = settings) {
+                    app.autplay.ui.MusicSharePage(sharedMusic, recipient) { pendingMusicShare.value = null }
+                }
+            }
             val guestRuntime = remember(context) { AutPlayRuntime.guestRoomRuntime(context) }
             val guestState by guestRuntime.state.collectAsState()
             if (guestState.stage != GuestRoomStage.IDLE) {
@@ -811,28 +851,48 @@ internal fun AutPlayBootstrap(
                             ?.let(UiDestination::fromRoute)
                             ?: UiDestination.Home
                         key(binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID, binding?.userId?.value) {
+                            var firstWaveGuide by rememberSaveable { mutableStateOf(false) }
+                            var waveSetupSyncRequested by rememberSaveable { mutableStateOf(false) }
+                            LaunchedEffect(binding, waveSetupSyncRequested) {
+                                if (binding == null || !waveSetupSyncRequested) return@LaunchedEffect
+                                val synced = try {
+                                    app.autplay.application.sync.SyncBindingInitializer(AutPlayRuntime.database(context)).ensure(binding)
+                                    AutPlayRuntime.syncCoordinator(context, binding).run(binding)
+                                } catch (cancelled: CancellationException) { throw cancelled }
+                                catch (_: Exception) { false }
+                                if (!synced) {
+                                    try {
+                                        syncScheduler.enqueue(DeferredWorkRequest(
+                                            DeferredWorkKind.SYNC, DeferredWorkSubject.Device(binding.deviceId), binding.serverProfileId,
+                                        ))
+                                    } catch (cancelled: CancellationException) { throw cancelled }
+                                    catch (_: Exception) { /* The regular sync scheduler can recover on its next run. */ }
+                                }
+                                waveSetupSyncRequested = false
+                            }
                             val welcome = if (binding != null && settings.m5Binding != null && settings.serverBaseUrl != null) {
                                 val online by remember(context) {
                                     networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java))
                                 }.collectAsState(initial = false)
                                 app.autplay.ui.welcome.showArtistWelcomeDialog(
                                     online = online,
+                                    suspended = sharedMusic != null,
                                     ru = settings.appLanguage == "RU",
-                                    pending = { AutPlayRuntime.serverFeatures(context, binding).artistWelcomePending() },
+                                    status = { AutPlayRuntime.serverFeatures(context, binding).artistWelcomeStatus() },
                                     browse = { parent, query, seen ->
                                         AutPlayRuntime.serverFeatures(context, binding).welcomeArtists(parent, query, seen)
                                     },
-                                    finish = { ids ->
-                                        AutPlayRuntime.serverFeatures(context, binding).finishArtistWelcome(ids)
-                                        val synced = try {
-                                            app.autplay.application.sync.SyncBindingInitializer(AutPlayRuntime.database(context)).ensure(binding)
-                                            AutPlayRuntime.syncCoordinator(context, binding).run(binding)
-                                        } catch (cancelled: CancellationException) { throw cancelled }
-                                        catch (_: Exception) { false }
-                                        if (!synced) AutPlayRuntime.syncScheduler(context).enqueue(DeferredWorkRequest(
-                                            DeferredWorkKind.SYNC, DeferredWorkSubject.Device(binding.deviceId), binding.serverProfileId))
+                                    finish = { ids, enforceMinimum ->
+                                        AutPlayRuntime.serverFeatures(context, binding).finishArtistWelcome(ids, enforceMinimum)
                                     },
-                                    importFavorites = { close -> app.autplay.ui.ExternalCollectionDialog(binding, "", true, onFavoritesSaved = close, onClose = close) },
+                                    onFinished = {
+                                        onboardingCompletionRoute = UiDestination.Home.route
+                                        firstWaveGuide = true
+                                        waveSetupSyncRequested = true
+                                    },
+                                    importFavorites = { saved, close ->
+                                        app.autplay.ui.ExternalCollectionDialog(binding, "", true, onFavoritesSaved = saved, onClose = close)
+                                    },
                                 )
                             } else false
                             if (!welcome) CompositionLocalProvider(LocalCheckForAndroidUpdate provides checkForUpdate) {
@@ -860,8 +920,11 @@ internal fun AutPlayBootstrap(
                                     portableAccountUi,
                                     pairingSafeError,
                                     initialDestination = initialDestination,
+                                    firstWave = FirstWaveSetupUi(firstWaveGuide, waveSetupSyncRequested) {
+                                        firstWaveGuide = false
+                                    },
                                     pendingPlaybackOpen = pendingPlaybackOpen,
-                                    pendingWaveOpen = pendingWaveOpen,
+                                    pendingSocialOpen = pendingSocialOpen,
                                     pendingSharedWave = pendingSharedWave,
                                     clearPairingSafeError = { pairingSafeError = null },
                                 )
@@ -946,8 +1009,9 @@ private fun OfflineLibraryScreen(
     portableAccountUi: MainPortableAccountUi,
     pairingSafeError: String?,
     initialDestination: UiDestination = UiDestination.Home,
+    firstWave: FirstWaveSetupUi = FirstWaveSetupUi(),
     pendingPlaybackOpen: MutableStateFlow<Boolean>? = null,
-    pendingWaveOpen: MutableStateFlow<Boolean>? = null,
+    pendingSocialOpen: MutableStateFlow<UiDestination?>? = null,
     pendingSharedWave: MutableStateFlow<String?>? = null,
     clearPairingSafeError: () -> Unit,
 ) {
@@ -1066,7 +1130,7 @@ private fun OfflineLibraryScreen(
         }
     }
     val navigation = rememberAutPlayNavigationState(initialDestination)
-    val (socialRuntime, socialState) = rememberMainSocialUi(binding, settings, waveCoordinator, navigation, pendingWaveOpen)
+    val (socialRuntime, socialState) = rememberMainSocialUi(binding, settings, waveCoordinator, navigation, pendingSocialOpen)
     val resources = LocalResources.current
     val coreProductRepository = remember(context) { CoreProductRepository(AutPlayRuntime.database(context)) }
     val artistCatalogPort = rememberRoomArtistCatalogPort(context, binding)
@@ -1095,6 +1159,7 @@ private fun OfflineLibraryScreen(
         onDispose { playerAdapter.close() }
     }
     val playerState by playerAdapter.state.collectAsState()
+    ObserveFirstWavePlayback(firstWave, playerState)
     val queueEditorRepository = remember(context, playbackOwner) {
         QueueEditorRepository(AutPlayRuntime.database(context), playbackOwner)
     }
@@ -1478,35 +1543,11 @@ private fun OfflineLibraryScreen(
     )
     val currentMyWaveBinding by rememberUpdatedState(binding)
     val currentMyWaveAllowed by rememberUpdatedState(::myWaveAllowed)
-    val personalWaveQueue = remember(context, binding, settings.m5Binding?.bindingCommitId,
-        settings.serverBaseUrl, settings.streamBaseUrl, personalWaveRoomState.roomId) {
-        app.autplay.application.recommendation.PersonalWaveQueue(AutPlayRuntime.database(context))
-    }
+    val personalWaveQueue = rememberPreparedPersonalWaveQueue(
+        context, binding, settings, personalWaveRoomState.roomId, lifecycleOwner,
+        prepare = view == "Home" && myWaveAllowed() && !settings.accountSignedOut,
+    )
     val myWaveScope = key(personalWaveQueue) { rememberCoroutineScope() }
-    val prepareWave = view == "Home" && binding != null && myWaveAllowed() && !settings.accountSignedOut
-    LaunchedEffect(personalWaveQueue, prepareWave, lifecycleOwner, settings.downloadOnMeteredNetwork) {
-        if (!prepareWave || binding == null) return@LaunchedEffect
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java)).collectLatest { connected ->
-                if (!connected || !myWaveNetworkAvailable(context)) return@collectLatest
-                try {
-                    personalWaveQueue.prepare(binding, { owner, wave ->
-                        AutPlayRuntime.serverFeatures(context, owner).recommendations(wave = wave)
-                    }) { tracks ->
-                        waveConnections(context.getSystemService(android.net.ConnectivityManager::class.java)).collectLatest { link ->
-                            if (link.prefetch(settings.downloadOnMeteredNetwork) != app.autplay.domain.wave.WavePrefetchMode.OFF) {
-                                warmPersonalWaveTracks(context, settings, binding.serverProfileId, tracks)
-                            }
-                        }
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // The Play action can fetch afresh or select eligible offline entries.
-                }
-            }
-        }
-    }
     suspend fun prepareVaultTargets(owner: ClientEventBinding, rows: List<VaultSearchResult>): List<Pair<String, String>> {
         val publications = rows.filter { it.localUserTrackRefId == null }.mapNotNull { it.catalogId }.distinct()
         val granted = if (publications.isEmpty()) emptySet() else
@@ -1557,7 +1598,7 @@ private fun OfflineLibraryScreen(
         myWaveScope = myWaveScope,
         personalWaveQueue = personalWaveQueue,
         libraryCollectionWave = libraryWave,
-        fetchWave = { owner, wave -> AutPlayRuntime.serverFeatures(context, owner).recommendations(wave = wave) },
+        fetchWave = { owner, wave -> AutPlayRuntime.serverFeatures(context, owner).startWave(wave) },
     )
     val chooseTrackDownload = app.autplay.ui.rememberTrackDownloadPicker(
         detailOwnerKey,
@@ -1808,6 +1849,11 @@ private fun OfflineLibraryScreen(
         app.autplay.ui.releaseYear(presentedReleaseDetail?.releaseDateText))
     val coreDetailUiState = CoreProductDetailUiState(
         albumTracklist = tracklist,
+        playAlbum = buildAlbumPlaybackAction(
+            context, binding, publicAlbum?.label ?: presentedReleaseDetail?.title,
+            publicAlbum?.albumArtist ?: presentedReleaseDetail?.artistName, presentedReleaseDetail?.tracks.orEmpty(),
+            tracklist?.result, vaultSearchProjector, ::prepareVaultTargets, coreCommandActions.startAlbum,
+        ),
         navigationDepth = detailHistory.size,
         collectionLiked = collectionPreferences.liked(collectionPreference),
         playArtistTracks = { id, name, tracks ->
@@ -1888,6 +1934,7 @@ private fun OfflineLibraryScreen(
         }
     }
     val coreRouteActions = CoreProductRouteActions(
+        onlinePlaybackOwner = playbackOwner.takeIf { binding != null },
         seekHome = { target ->
             playerAdapter.beginSeek(target)
             playbackActions.commitDirectSeek()
@@ -1931,6 +1978,9 @@ private fun OfflineLibraryScreen(
         startLibraryWave = coreCommandActions.startLibraryWave,
         libraryWaveStarting = libraryWave.starting,
         myWaveAllowed = myWaveAllowed(),
+        firstWaveGuide = firstWave.showGuide,
+        firstWaveSyncing = firstWave.showGuide && (firstWave.syncing || waveLibrarySyncing) &&
+            myWaveNetworkAvailable(context),
         openOffline = ::openOfflineLibrary,
         openHistory = { navigation.navigate(UiDestination.History) },
         openProblems = ::openHomeProblems,
@@ -2005,13 +2055,6 @@ private fun OfflineLibraryScreen(
         queueActions = queueControls.actions,
         downloadTrack = chooseTrackDownload,
     ).copy(
-        phoneAudioRetryEntry = playbackState.queueEntryId.takeIf {
-            playbackState.unavailableReason in setOf(
-                app.autplay.playback.PlaybackUnavailableReason.NO_AUDIO_SOURCE.name,
-                app.autplay.playback.PlaybackUnavailableReason.LOCAL_PERMISSION_REVOKED_AND_VAULT_UNAVAILABLE.name,
-                app.autplay.playback.PlaybackUnavailableReason.LOCAL_MISSING_AND_VAULT_UNAVAILABLE.name,
-            )
-        },
         artists = playingArtists,
         playlists = coreRouteActions.manualPlaylists,
         playlistActions = manualPlaylistActions,
@@ -2208,9 +2251,12 @@ private fun OfflineLibraryScreen(
         ownerStatisticsState = ownerStatisticsState,
         social = socialState,
         socialAvailable = socialRuntime != null,
-        stableError = if (stableError == "MY_WAVE_EMPTY" && waveLibrarySyncing && myWaveNetworkAvailable(context))
+        stableError = if (stableError == "MY_WAVE_EMPTY" && (firstWave.syncing || waveLibrarySyncing) && myWaveNetworkAvailable(context))
             "MY_WAVE_SYNCING" else stableError,
     )
+    val editArtistChoices = rememberArtistChoicesEditorAction(context, binding, settings, destination, syncScheduler) {
+        homeRetryNonce = !homeRetryNonce
+    }
     val legacySecondaryActions = buildLegacySecondaryRouteActions(
         scope = scope,
         binding = { binding },
@@ -2300,6 +2346,7 @@ private fun OfflineLibraryScreen(
         social = socialActions,
         manualPlaylists = manualPlaylistActions,
         openPlaylist = { openCoreDetail(DetailTarget(DetailKind.Playlist, it)) },
+        editArtistChoices = editArtistChoices,
     )
     val homeSwipeTargets = app.autplay.ui.buildHomeSwipeTargets(
         playerState, playbackState.localUserTrackRefId, homeScreenState, queueProjection, allLibraryTrackSummaries,
@@ -2380,9 +2427,9 @@ private fun OfflineLibraryScreen(
             togglePlayPause = playbackActions::toggleDirectPlayPause,
             dismissMiniPlayer = playerAdapter::dismissMiniPlayer,
             skipHomeTrack = { forward ->
-                if (playerState.mediaId == null || playerState.controls is app.autplay.playback.presentation.PlaybackControlGate.Allowed) {
+                if (playerState.mediaId == null || playerState.canNavigateQueue) {
                     val target = if (forward) homeSwipeTargets.next else homeSwipeTargets.previous
-                    if (target?.queueEntryId != null) {
+                    if (target?.queueEntryId != null || (forward && playerState.canContinueWave)) {
                         if (forward) nowPlayingRouteActions.next() else nowPlayingRouteActions.previous()
                     } else if (target != null) {
                         coreCommandActions.startTrack(target.trackRefId, "HOME", "USER", null)
@@ -2755,8 +2802,10 @@ internal fun SettingsFrontendScreen(
     onChooseAudio: () -> Unit = {},
     checkConnection: (suspend () -> Unit)? = null,
     lastSyncAtMs: Long? = null,
+    editArtistChoices: (() -> Unit)? = null,
 ) {
     SettingsProductScreen(
+        editArtistChoices = editArtistChoices,
         checkConnection = checkConnection,
         lastSyncAtMs = lastSyncAtMs,
         page = page,

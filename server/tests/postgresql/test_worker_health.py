@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -83,6 +84,16 @@ def test_worker_readings_are_fresh_fenced_and_account_scoped(
             assert view.worker.queued_jobs == 1
             assert view.worker.active_jobs == 1
             assert 0 < view.worker.fresh_for_seconds <= 30
+            assert view.queue is not None and view.queue.queued == 4
+            admin = replace(actor, role=AccountRole.ADMIN)
+            admin_views = PostgreSqlAdminViews(session)
+            scoped = admin_views.dashboard(admin).queue
+            assert scoped is not None and scoped.queued == 3 and len(scoped.oldest_jobs) == 3
+            first = admin_views.waiting_jobs(admin, limit=1)
+            assert first.next_after is not None
+            rest = admin_views.waiting_jobs(admin, limit=5, after=first.next_after)
+            assert rest.next_after is None
+            assert first.items + rest.items == scoped.oldest_jobs
         new = PostgreSqlWorkerHealth(sessions)
         new.publish(WorkerSample(5.0, 80, 1000, False))
         old.publish(WorkerSample(90, 200, 1000, True))

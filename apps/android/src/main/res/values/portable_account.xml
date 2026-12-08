@@ -6,7 +6,6 @@
     <string name="portable_account_password">Password</string>
     <string name="portable_account_password_repeat">Repeat password</string>
     <string name="portable_account_password_rules">7–128 characters with at least one special character, such as !, @ or _. A space does not count.</string>
-    <string name="portable_account_existing">I already have an account</string>
     <string name="portable_account_create">Create account</string>
     <string name="portable_account_connect">Connect this account</string>
     <string name="portable_account_sign_in">Sign in to existing account</string>

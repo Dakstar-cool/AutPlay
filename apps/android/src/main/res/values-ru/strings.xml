@@ -20,6 +20,11 @@
 
     <string name="onboarding_sign_in_title">Вход в аккаунт</string>
     <string name="onboarding_welcome_title">Ваш локальный аккаунт</string>
+    <string name="onboarding_connection_choice">Подключи Sona, чтобы открыть музыку на сервере, или слушай свою музыку с устройства.</string>
+    <string name="onboarding_connect_sona">Подключить Sona</string>
+    <string name="onboarding_listen_offline">Слушать без сервера</string>
+    <string name="onboarding_local_title">Настройка локального прослушивания</string>
+    <string name="onboarding_change_connection">Выбрать другой способ</string>
     <string name="onboarding_welcome_body">Аккаунт объединяет историю и плейлисты. Пароль защищает доступ к нему.</string>
     <string name="onboarding_continue_local">Создать аккаунт и продолжить</string>
     <string name="onboarding_local_note">Почта и интернет не нужны. Личный сервер можно подключить позже.</string>
@@ -315,6 +320,16 @@
     <string name="sync_not_run_yet">Синхронизация ещё не выполнялась</string>
     <string name="sync_last_attempt_failed">Последнюю синхронизацию завершить не удалось.</string>
     <string name="sync_retry">Попробовать снова</string>
+    <string name="sync_last_attempt_time">Последняя попытка: %1$s</string>
+    <string name="sync_attempt_running">Идёт синхронизация…</string>
+    <string name="sync_attempt_queued">Синхронизация в очереди. При отсутствии сети она начнётся после подключения.</string>
+    <string name="sync_attempt_success">Последняя попытка успешна.</string>
+    <string name="sync_failure_network">Связь с Sona прервалась. Проверьте подключение и попробуйте снова.</string>
+    <string name="sync_failure_session">Sona не смогла проверить сеанс. Проверьте подключение аккаунта.</string>
+    <string name="sync_failure_server">Sona не смогла завершить обмен. Попробуйте позже.</string>
+    <string name="sync_failure_upgrade">Обновите AutPlay, чтобы синхронизировать эти изменения.</string>
+    <string name="sync_pending_changes">Часть локальных изменений ещё ждёт отправки.</string>
+    <string name="sync_snapshot_retry">Нужно обновить копию медиатеки. Нажмите «Попробовать снова», чтобы продолжить.</string>
 
     <string name="server_title">Личный сервер</string>
     <string name="server_connected_body">Подключено. Локальная медиатека и воспроизведение работают и без сети.</string>
@@ -691,4 +706,17 @@
     <string name="sync_playlist_conflict_before">Позиция %1$d · перед треком «%2$s»</string>
     <string name="sync_playlist_conflict_end">Позиция %1$d · конец плейлиста</string>
     <string name="sync_playlist_conflict_retry">Не удалось сохранить версию. Закройте окно и откройте конфликт снова после синхронизации.</string>
+    <string name="home_album_wave">Моя волна по «%1$s»</string>
+    <string name="online_playback_transfer">Перенести воспроизведение сюда</string>
+    <string name="online_playback_other_device">Музыка играет на другом устройстве</string>
+    <string name="online_playback_named_device">Музыка играет на устройстве «%1$s»</string>
+    <string name="online_playback_transferring">Переносим очередь и позицию…</string>
+    <string name="online_playback_track_unavailable">Текущий трек недоступен на этом устройстве.</string>
+    <string name="online_playback_connection">Не удалось подключиться к онлайн-плееру. Попробуйте ещё раз.</string>
+    <string name="artist_metadata_loading">Загружаем данные об исполнителе</string>
+    <string name="artist_portrait_choose">Выбрать аватарку</string>
+    <string name="artist_portrait_shared_description">Выбранную обложку увидят все пользователи этого сервера Sona.</string>
+    <string name="artist_portrait_no_saved_covers">У исполнителя пока нет сохранённых обложек.</string>
+    <string name="artist_portrait_save_failed">Не удалось сохранить аватарку. Попробуйте ещё раз.</string>
+    <string name="artist_portrait_restore_automatic">Вернуть автоматическую аватарку</string>
 </resources>

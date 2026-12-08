@@ -357,6 +357,25 @@ class WavePushDeliveryRow(Base):
     )
 
 
+class FriendRequestPushDeliveryRow(Base):
+    __tablename__ = "friend_request_push_delivery"
+    request_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    next_attempt_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True))
+    attempts: Mapped[int] = mapped_column(SmallInteger(), server_default=text("0"))
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id"], ["social.friend_request.request_id"], ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["device_id"], ["social.wave_push_subscription.device_id"], ondelete="CASCADE"
+        ),
+        Index("ix_friend_request_push_ready", "next_attempt_at"),
+        Index("ix_friend_request_push_device", "device_id"),
+        {"schema": "social"},
+    )
+
+
 class SocialOperationReceiptRow(Base):
     __tablename__ = "operation_receipt"
     operation_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))

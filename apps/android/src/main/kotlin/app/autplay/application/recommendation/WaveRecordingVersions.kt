@@ -11,7 +11,7 @@ private val variationRoles = setOf("REMIX", "COVER", "VERSION")
 internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String>, now: Long, wave: Boolean,
     confirmedVariationRecordings: Set<String> = emptySet(), lessFrequentRecordings: Set<String> = emptySet(),
     previousArtists: List<String?> = emptyList(), queued: List<WaveRecordingRow> = emptyList(),
-    queueSize: Int = 0, topRankedRefs: Set<String>? = null): List<String> {
+    queueSize: Int = 0, topRankedRefs: Set<String>? = null, balanceArtists: Boolean = false): List<String> {
     if (ids.isEmpty()) return emptyList()
     val rows = waveRecordings(profile, ids).associateBy { it.refId }
     val versions = rows.mapValues { waveVersion(it.value) }
@@ -63,6 +63,6 @@ internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String
         queueSize % WAVE_FAVORITE_SPACING + eligible.size >= WAVE_FAVORITE_SPACING - 1) {
         favoriteWaveRefs(profile, now - FAVORITE_HISTORY_DAYS * WAVE_DAY_MS, now, favoriteCandidates, ranked = topRankedRefs != null).toSet()
     } else emptySet()
-    val policy = WaveRepeatPolicy(history.map { it.recording to it.lastPlayedAtMs }, favorites, now, queueSize)
+    val policy = WaveRepeatPolicy(history.map { it.recording to it.lastPlayedAtMs }, favorites, now, queueSize, balanceArtists)
     return selectSongs(eligible, queued, true, likedSources, previousArtists, policy)
 }

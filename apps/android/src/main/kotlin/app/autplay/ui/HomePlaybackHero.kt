@@ -65,7 +65,7 @@ import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.playback.ActiveQueueContext
 import app.autplay.application.playback.ArtistPlayback
 import app.autplay.application.recommendation.PersonalWaveSession
-import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.canNavigateQueue
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.playback.presentation.canTogglePlayPause
 import app.autplay.playback.presentation.hasPlayIntent
@@ -82,6 +82,7 @@ public data class HomePlaybackHeroUiState(
     public val queueArtist: String? = null,
     public val isPersonalWave: Boolean = false,
     public val waveGenre: String? = null,
+    public val albumWave: app.autplay.application.recommendation.AlbumWave? = null,
 )
 
 public fun buildHomePlaybackHeroUiState(
@@ -105,6 +106,7 @@ public fun buildHomePlaybackHeroUiState(
             queueArtist = ArtistPlayback.from(playerState.context, playerState.mediaId)?.name,
             isPersonalWave = PersonalWaveSession.isPersonalQueue(source),
             waveGenre = PersonalWaveSession.genreOf(source),
+            albumWave = PersonalWaveSession.albumOf(source),
         )
     }
     val fallback = homeState.continueListening?.let {
@@ -142,7 +144,7 @@ public fun HomePlaybackHero(
     onReturnToMyWave: (() -> Unit)? = null,
     returnToMyWaveEnabled: Boolean = true,
 ) {
-    val title = state.title ?: stringResource(R.string.player_nothing_playing)
+    val title = state.title?.takeIf(String::isNotBlank) ?: stringResource(R.string.track_untitled)
     val artist = state.artist?.takeIf(String::isNotBlank) ?: if (artists.isNotEmpty()) {
         artists.joinToString(", ") { it.name }
     } else stringResource(R.string.player_unknown_artist)
@@ -177,7 +179,7 @@ public fun HomePlaybackHero(
         HomeArtworkCarousel(
             title = title, targets = swipeTargets, motion = motion,
             enabled = state.trackId != null &&
-                (if (playerState.mediaId == null) playbackAllowed else playerState.controls is PlaybackControlGate.Allowed),
+                (if (playerState.mediaId == null) playbackAllowed else playerState.canNavigateQueue),
             canOpen = hasPlaybackTarget,
             onOpen = openTarget, onPrevious = onPrevious, onNext = onNext,
             compactCover = true, artworkPainter = rememberArtworkPainter(bitmap),
@@ -237,6 +239,7 @@ internal fun HomeWaveStartHero(
     modifier: Modifier = Modifier,
     onReturnToMyWave: (() -> Unit)? = null,
     onOpenArtist: (() -> Unit)? = null,
+    firstWaveHint: String? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val play = if ((state.hasActivePlayback && state.playPauseEnabled) || (!state.hasActivePlayback && state.trackId != null)) {
@@ -260,12 +263,13 @@ internal fun HomeWaveStartHero(
         ) {
             Box(contentAlignment = Alignment.Center) { AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(36.dp)) }
         }
-        if (state.title != null || state.trackId != null || state.hasActivePlayback) {
+        val trackTitle = state.title?.takeIf { it.isNotBlank() }
+        if (trackTitle != null) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     TrackProgressTitle(
-                        state.title ?: stringResource(R.string.player_nothing_playing), 0f,
+                        trackTitle, 0f,
                         Modifier.testTag("home-track-title").clickable(
                             enabled = state.hasActivePlayback || waveAllowed,
                             onClickLabel = if (state.hasActivePlayback) null else stringResource(R.string.action_continue),
@@ -293,7 +297,9 @@ internal fun HomeWaveStartHero(
                 )
             }
         }
-        if (!waveAllowed && !emptyLibrary) Text(stringResource(R.string.home_my_wave_locked),
+        if (firstWaveHint != null) Text(firstWaveHint,
+            textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+        if (!waveAllowed && !emptyLibrary && firstWaveHint == null) Text(stringResource(R.string.home_my_wave_locked),
             textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
     }
 }

@@ -115,17 +115,18 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 val entries = recommended.ifEmpty {
                     val owner = profile ?: "legacy-unscoped"
                     val library = database.libraryDao()
-                    // An empty, successful ranking can still leave streamable account tracks.
+                    // A successful ranking without playable matches can still leave streamable account tracks.
                     // The playback resolver checks current Vault access for each selected ref.
-                    val allowSyncedCatalog = online && remote?.items?.isEmpty() == true
+                    val allowSyncedCatalog = online && remote != null
                     val sampled = library.playbackCandidates(
                         owner, vaultAvailable = allowSyncedCatalog, limit = 200,
                         randomOrder = remote != null,
-                        includeSyncedCatalog = allowSyncedCatalog,
+                        includeSyncedCatalog = allowSyncedCatalog, balanceArtists = true, requireWaveAudio = true,
                     )
                     val ranking = remoteRanking ?: cached
                     library.selectSongRefs(owner, database.preferCollections(binding?.userId?.value ?: database.portableAccountDao().scope(owner)?.accountId ?: owner, owner, sampled), now, wave = true,
-                        confirmedVariationRecordings = ranking?.confirmedVariations.orEmpty(), lessFrequentRecordings = ranking?.lessFrequent.orEmpty()).map {
+                        confirmedVariationRecordings = ranking?.confirmedVariations.orEmpty(),
+                        lessFrequentRecordings = ranking?.lessFrequent.orEmpty(), balanceArtists = true).map {
                         NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT")
                     }
                 }
@@ -227,7 +228,9 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         require(order.items.distinctBy { it.rank }.size == order.items.size)
         val candidates = database.recommendationPackDao().localCandidates(
             binding.serverProfileId.value, binding.userId.value, order.items.map { it.recording.value }, 200,
-        ).filter { (vaultAvailable || it.isLocallyAvailable) && !it.excludedFromTaste && it.preference != "DISLIKED" }
+            requireDeviceAudio = true,
+        ).filter { (it.isLocallyAvailable || (vaultAvailable && it.hasVaultCandidate)) &&
+            !it.excludedFromTaste && it.preference != "DISLIKED" }
         val genreRefs = wave.genre?.let { genre ->
             val refs = candidates.map { row -> row.localUserTrackRefId }
                 .filter { mix == null || it in mix.trackIds }

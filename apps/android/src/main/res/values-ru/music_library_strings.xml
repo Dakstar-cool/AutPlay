@@ -69,7 +69,9 @@
     <string name="download_wait_network">Ожидание подключения к сети</string>
     <string name="download_wait_unmetered">Ожидание Wi-Fi или другой сети без тарификации</string>
     <string name="download_allow_metered">Разрешить загрузки через мобильную сеть</string>
-    <string name="player_find_phone_audio">Найти этот трек на телефоне</string>
+    <string name="player_audio_missing">У трека нет доступной аудиодорожки.</string>
+    <string name="player_audio_recovery_failed">Не удалось скачать аудио для этого трека.</string>
+    <string name="download_finding_track_audio">Ищем аудиодорожку</string>
     <string name="download_percent">%1$d%%</string>
     <string name="download_playlist">Скачать плейлист</string>
     <string name="download_partial">Сохранено %1$d из %2$d · Повторить</string>
@@ -91,4 +93,12 @@
     <string name="download_catalog_wait_acquisition">Ожидание загрузки треков в Vault</string>
     <string name="download_catalog_waiting">В очереди · ожидание ресурсов сервера</string>
     <string name="catalog_download_unresolved">Не удалось определить исполнителя в каталоге. Его сохранённые треки доступны на этой странице.</string>
+    <string name="music_share_album">Поделиться альбомом</string>
+    <string name="music_share_notice">Все, у кого есть ссылка, смогут открыть информацию о музыке.</string>
+    <string name="music_share_single">Сингл</string>
+    <string name="music_share_album_type">Альбом</string>
+    <string name="music_share_open_failed">Не удалось открыть ссылку на музыку.</string>
+    <string name="music_share_download_connect">Подключитесь к Sona, чтобы скачать аудио.</string>
+    <string name="music_share_audio_not_found">Подходящее аудио не найдено.</string>
+    <string name="music_share_download_failed">Не удалось скачать трек.</string>
 </resources>

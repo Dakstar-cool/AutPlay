@@ -50,6 +50,8 @@ internal sealed class DomainRoute(val method: String, val path: String, val requ
     class ArtistWelcome : DomainRoute("GET", "/artist-onboarding", 0, 1024)
     class BrowseArtists : DomainRoute("POST", "/artist-onboarding/browse", 16384, 262144)
     class FinishArtistWelcome : DomainRoute("POST", "/artist-onboarding/finish", 4096, 1024)
+    class SavedWelcomeArtists : DomainRoute("GET", "/artist-onboarding/preferences", 0, 262144)
+    class UpdateWelcomeArtists : DomainRoute("PUT", "/artist-onboarding/preferences", 4096, 1024)
     class StartCollection : DomainRoute("POST", "/collection-imports", 8192, 524288)
     class RecentCollections : DomainRoute("GET", "/collection-imports", 0, 65536)
     class ResumeCollection(id: AccountUuid) : DomainRoute("POST", "/collection-imports/${id.value}/resume", 0, 524288)

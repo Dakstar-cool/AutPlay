@@ -24,6 +24,8 @@ PLAYLIST_TRACK = JobKey("music.playlist.track", 1)
 PLAYLIST_ARTIST = JobKey("music.playlist.artist", 1)
 PLAYLIST_PLAN = JobKey("music.playlist.plan", 1)
 COLLECTION_TRACK = JobKey("music.collection.track", 1)
+FAVORITES_PLAN = JobKey("music.favorites.plan", 1)
+FAVORITES_ARTIST = JobKey("music.favorites.artist", 1)
 ARTIST_LIMIT = 5
 
 
@@ -82,6 +84,19 @@ def enqueue_collection_tracks(session: Session, owner: UUID, import_job: UUID) -
             "owner": owner,
             "import_job": import_job,
         },
+    )
+
+
+def enqueue_favorites_plan(session: Session, owner: UUID, import_job: UUID) -> None:
+    PostgresJobRepository(session).enqueue(
+        EnqueueJob(
+            key=FAVORITES_PLAN,
+            user_id=owner,
+            priority=4,
+            payload={"import_job": str(import_job)},
+            idempotency_scope=f"favorites-vault:{import_job}",
+            idempotency_key="plan",
+        )
     )
 
 
@@ -151,6 +166,7 @@ def choose_candidates(
     duration: int | None = None,
     excluded: Collection[str] = (),
     present: Callable[[str, str], bool],
+    limit: int = ARTIST_LIMIT,
 ) -> list[dict[str, Any]]:
     chosen = []
     seen = set(excluded)
@@ -169,7 +185,7 @@ def choose_candidates(
         if not present(row["artist"], row["title"]):
             chosen.append(row)
         seen.add(key)
-        if len(chosen) == ARTIST_LIMIT:
+        if title is None and len(chosen) == limit:
             break
     return chosen if title is None or len(chosen) == 1 else []
 
@@ -208,6 +224,116 @@ _COLLECTION_MEMBER = """
           )))
     )
 """
+
+
+_FAVORITE_MEMBERS = """
+    SELECT DISTINCT u.user_track_ref_id AS ref,u.raw_artist AS artist,u.raw_title AS title,
+           coalesce(u.recording_id,i.source_recording_id) AS recording,
+           EXISTS (
+             SELECT FROM library.user_track_preference p JOIN library.library_entry l
+               USING(user_track_ref_id)
+             WHERE p.user_track_ref_id=u.user_track_ref_id AND p.preference='LIKED'
+               AND l.user_id=u.user_id AND l.removed_at IS NULL
+           ) AS liked
+    FROM importing.import_entry e JOIN library.user_track_ref u USING(user_track_ref_id)
+    JOIN account.user_account a USING(user_id)
+    LEFT JOIN playlist.imported_track_reference i USING(user_track_ref_id)
+    WHERE e.import_job_id=:import_job AND u.user_id=:owner AND u.deleted_at IS NULL
+      AND a.status='ACTIVE' AND a.deleted_at IS NULL
+      AND EXISTS (
+        SELECT FROM importing.collection_import c
+        WHERE c.import_job_id=e.import_job_id AND c.owner=u.user_id
+          AND c.action='FAVORITES' AND c.state='SAVED'
+      )
+"""
+
+
+def _favorites_members(session: Session, owner: UUID, import_job: UUID) -> list[Any]:
+    return list(
+        session.execute(
+            text(f"""
+                SELECT m.*,ac.artist_id AS artist_id,ac.name AS primary_artist
+                FROM ({_FAVORITE_MEMBERS}) m
+                LEFT JOIN catalog.recording r ON r.recording_id=m.recording AND r.deleted_at IS NULL
+                LEFT JOIN LATERAL (
+                    SELECT a.artist_id,a.name
+                    FROM catalog.artist_credit_name n JOIN catalog.artist a USING(artist_id)
+                    WHERE n.artist_credit_id=r.artist_credit_id AND n.role='PRIMARY'
+                      AND a.identity_status='ACTIVE' AND a.deleted_at IS NULL
+                    ORDER BY n.position LIMIT 1
+                ) ac ON true
+                ORDER BY m.ref
+            """),
+            {"owner": owner, "import_job": import_job},
+        ).mappings()
+    )
+
+
+def _favorite_artist(member: Any) -> tuple[str, str] | None:
+    if member["artist_id"]:
+        return f"id:{member['artist_id']}", str(member["primary_artist"])
+    artist = (member["artist"] or "").strip()
+    key = normalize_text(artist)
+    return ("name:" + key, artist) if key else None
+
+
+def favorites_limit(count: int) -> int:
+    return max(25, 60 - max(0, count - 50) // 10)
+
+
+def plan_favorites(session: Session, owner: UUID, import_job: UUID) -> None:
+    scope = f"favorites-vault:{import_job}"
+    if session.scalar(
+        text("""SELECT EXISTS(SELECT FROM jobs.job WHERE user_id=:owner
+             AND idempotency_scope=:scope AND job_type=:kind)"""),
+        {"owner": owner, "scope": scope, "kind": FAVORITES_ARTIST.job_type},
+    ):
+        return
+    members = _favorites_members(session, owner, import_job)
+    budget = favorites_limit(len({m["recording"] or m["ref"] for m in members}))
+    artists: dict[str, tuple[str, set[UUID], set[str]]] = {}
+    for member in members:
+        if not member["liked"]:
+            continue
+        credited = _favorite_artist(member)
+        title = normalize_text(member["title"] or "")
+        if credited and title:
+            key, label = credited
+            _, recordings, titles = artists.setdefault(key, (label, set(), set()))
+            recordings.add(member["recording"] or member["ref"])
+            titles.add(title)
+    ranked = sorted(artists.items(), key=lambda item: (-len(item[1][1]), item[0]))
+    unique_leader = len(ranked) == 1 or (
+        len(ranked) > 1 and len(ranked[0][1][1]) > len(ranked[1][1][1])
+    )
+    repo = PostgresJobRepository(session)
+    for index, (key, (artist, recordings, titles)) in enumerate(ranked):
+        count = len(recordings)
+        if count < 2 or not budget:
+            break
+        quota = 3 if count <= 4 else 5 if count <= 10 else 8
+        if index == 0 and unique_leader and count >= 11:
+            quota = 10
+        limit = min(quota, budget)
+        budget -= limit
+        excluded = sorted(titles)
+        payload: dict[str, JsonValue] = {
+            "import_job": str(import_job),
+            "artist_key": key,
+            "artist": artist,
+            "limit": limit,
+            "excluded": [*excluded] if len(json.dumps(excluded).encode()) <= 180_000 else None,
+        }
+        repo.enqueue(
+            EnqueueJob(
+                key=FAVORITES_ARTIST,
+                user_id=owner,
+                priority=4,
+                payload=payload,
+                idempotency_scope=scope,
+                idempotency_key="artist:" + hashlib.sha256(key.encode()).hexdigest(),
+            )
+        )
 
 
 def plan_artists(session: Session, owner: UUID, playlist: UUID) -> None:
@@ -286,7 +412,22 @@ class PlaylistVaultHandler:
             raise TerminalJobError("playlist_catalog_invalid_job")
         params = {"owner": owner}
         membership = _COLLECTION_MEMBER if lease.key == COLLECTION_TRACK else _MEMBERS
-        if lease.key != COLLECTION_TRACK:
+        limit = ARTIST_LIMIT
+        import_job = None
+        if lease.key in {FAVORITES_PLAN, FAVORITES_ARTIST}:
+            import_id = lease.payload.get("import_job")
+            if not isinstance(import_id, str):
+                raise TerminalJobError("playlist_catalog_invalid_job")
+            import_job = UUID(import_id)
+            if lease.key == FAVORITES_PLAN:
+                with self.sessions.begin() as session:
+                    plan_favorites(session, owner, import_job)
+                return
+            quota = lease.payload.get("limit")
+            if type(quota) is not int or not 1 <= quota <= 10:
+                raise TerminalJobError("playlist_catalog_invalid_job")
+            limit = quota
+        elif lease.key != COLLECTION_TRACK:
             playlist_id = lease.payload.get("playlist")
             if not isinstance(playlist_id, str):
                 raise TerminalJobError("playlist_catalog_invalid_job")
@@ -327,7 +468,16 @@ class PlaylistVaultHandler:
                 recording = catalog_match(session, artist, title, duration, owner=owner)
                 excluded: Collection[str] = ()
             else:
-                if not session.execute(text(_MEMBERS + " LIMIT 1"), params).first():
+                favorite_titles: set[str] = set()
+                if import_job is not None:
+                    key = lease.payload.get("artist_key")
+                    for member in _favorites_members(session, owner, import_job):
+                        credited = _favorite_artist(member)
+                        if member["liked"] and credited and credited[0] == key:
+                            favorite_titles.add(normalize_text(member["title"] or ""))
+                    if not favorite_titles:
+                        return
+                elif not session.execute(text(_MEMBERS + " LIMIT 1"), params).first():
                     return
                 artist = lease.payload.get("artist")
                 if not isinstance(artist, str):
@@ -338,6 +488,8 @@ class PlaylistVaultHandler:
                     excluded = [t for t in saved_titles if isinstance(t, str)]
                 elif saved_titles is not None:
                     raise TerminalJobError("playlist_catalog_invalid_exclusions")
+                elif import_job is not None:
+                    excluded = favorite_titles
                 else:
                     excluded = {
                         normalize_text(m.title or "")
@@ -364,6 +516,7 @@ class PlaylistVaultHandler:
                         duration=duration,
                         excluded=excluded,
                         present=lambda a, t: in_vault(session, a, t),
+                        limit=limit,
                     )
                 if not plan:
                     context.checkpoint(

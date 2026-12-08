@@ -172,9 +172,29 @@ class OkHttpSocialPort(
     private fun card(root: JsonObject) = ContactCard(root.requiredString("server_instance_id"), root.requiredString("account_id"), root.requiredString("display_name_hint"), root.requiredString("issued_at"), root.requiredString("expires_at"), root.requiredString("signature_b64url"))
     private fun snapshot(root: JsonObject): SocialSnapshot {
         val friends = ArrayList<FriendSummary>()
-        fun people(name: String, status: FriendshipStatus) { root[name]?.jsonArray?.take(500)?.forEach { entry -> entry.jsonObject.let { friends += FriendSummary(it.requiredString("account_id"), it["display_name_hint"]?.jsonPrimitive?.contentOrNull?.take(80), status, it["presence"]?.jsonPrimitive?.contentOrNull?.let(AggregatePresence::valueOf) ?: AggregatePresence.OFFLINE) } } }
-        people("friends", FriendshipStatus.FRIEND); people("incoming_requests", FriendshipStatus.PENDING_INBOUND); people("outgoing_requests", FriendshipStatus.PENDING_OUTBOUND); people("blocked", FriendshipStatus.BLOCKED)
-        return SocialSnapshot(friends, invitations(root, "sent_room_invitations"), invitations(root, "received_room_invitations"), presence(root["presence_settings"]?.jsonObject ?: buildJsonObject {}))
+        fun people(name: String, status: FriendshipStatus) {
+            root[name]?.jsonArray?.take(500)?.forEach { entry ->
+                val person = entry.jsonObject
+                friends += FriendSummary(
+                    person.requiredString("account_id"),
+                    person["display_name_hint"]?.jsonPrimitive?.contentOrNull?.take(80),
+                    status,
+                    person["presence"]?.jsonPrimitive?.contentOrNull?.let(AggregatePresence::valueOf)
+                        ?: AggregatePresence.OFFLINE,
+                    person["request_id"]?.jsonPrimitive?.contentOrNull,
+                    person["expires_at"]?.jsonPrimitive?.contentOrNull,
+                )
+            }
+        }
+        people("friends", FriendshipStatus.FRIEND)
+        people("incoming_requests", FriendshipStatus.PENDING_INBOUND)
+        people("outgoing_requests", FriendshipStatus.PENDING_OUTBOUND)
+        people("blocked", FriendshipStatus.BLOCKED)
+        return SocialSnapshot(
+            friends, invitations(root, "sent_room_invitations"), invitations(root, "received_room_invitations"),
+            presence(root["presence_settings"]?.jsonObject ?: buildJsonObject {}),
+            root["push_origin"]?.jsonPrimitive?.contentOrNull?.take(255),
+        )
     }
     private fun presence(root: JsonObject): PresenceSettings = PresenceSettings(root["friend_presence_visibility_enabled"]?.jsonPrimitive?.booleanOrNull ?: false, root["room_activity_sharing_enabled"]?.jsonPrimitive?.booleanOrNull ?: false, root["invite_availability_enabled"]?.jsonPrimitive?.booleanOrNull ?: false)
     private fun profileStatisticsSettings(root: JsonObject): ProfileStatisticsSettings {

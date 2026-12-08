@@ -15,6 +15,13 @@ class ArtistNavigationTest {
         assertEquals(listOf("First", "Second"), app.autplay.application.artist.displayArtists("First; Second"))
     }
 
+    @Test fun legacyCoHeadlinerListCreatesSeparateArtistsInCreditOrder() {
+        assertEquals(
+            listOf("Kris Wu", "Rich Brian", "Trippie Redd", "Joji", "Baauer"),
+            app.autplay.application.artist.displayArtists("Kris Wu, Rich Brian, Trippie Redd, Joji & Baauer"),
+        )
+    }
+
     @Test fun explicitGuestsMoveTogetherWithTheTitle() {
         fun check(title: String, artist: String, expectedTitle: String, expectedArtist: String) {
             val names = app.autplay.application.artist.trackNames(title, artist)

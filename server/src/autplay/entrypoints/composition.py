@@ -1013,12 +1013,12 @@ def build_recommendation_service(
             raise ValueError("native capture requires shared training consent authority")
         capture = SqlAlchemySonaNativeCapture(consent)
     runtime = SqlAlchemyRecommendationRuntime(
-        sessions, native_capture=capture, snapshot_policy_version="4"
+        sessions, native_capture=capture, snapshot_policy_version="5"
     )
     return RecommendationService(
         snapshots=runtime,
         traces=runtime,
-        registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition("4")),
+        registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition("5")),
         ids=Uuid7Generator().new,
         clock=SystemClock().now,
         packs=SqlAlchemyOfflinePackRepository(runtime),

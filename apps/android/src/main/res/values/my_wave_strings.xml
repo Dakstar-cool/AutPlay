@@ -13,4 +13,8 @@
     <string name="home_wheel_electronic">Electronic</string>
     <string name="home_wheel_jazz">Jazz</string>
     <string name="home_wheel_classical">Classical</string>
+    <string name="home_first_wave_ready">Press play to hear your first mix.</string>
+    <string name="home_first_wave_syncing">Syncing music for your first mix…</string>
+    <string name="settings_recommendations">Recommendations</string>
+    <string name="settings_edit_artist_choices">Change your artist choices</string>
 </resources>

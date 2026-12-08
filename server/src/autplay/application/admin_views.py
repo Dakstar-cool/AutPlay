@@ -29,6 +29,7 @@ class AdminViewService:
         self._authorize(actor)
         if action not in {
             "invitation",
+            "job",
             "device",
             "session",
             "browser-session",
@@ -60,6 +61,8 @@ class AdminViewService:
             return self._views.sessions(actor, limit=limit, after=after, filters=session_filters)
         if surface == "jobs":
             return self._views.jobs(actor, limit=limit, after=after)
+        if surface == "job-queue":
+            return self._views.waiting_jobs(actor, limit=limit, after=after)
         if surface == "imports":
             return self._views.imports(actor, limit=limit, after=after)
         if surface == "review":

@@ -46,6 +46,25 @@ class ArtistRecordingsTest {
     }
 
     @Test
+    fun downloadedTracksPlayFirstAndWinOverAnEquivalentStream() {
+        val popular = recording("popular", "Popular", 50)
+        val stream = recording("stream", "Duplicate", 20, id(1))
+        val downloaded = recording("downloaded", "Downloaded", 10)
+        val state = CoreProductDetailUiState(target = null, artistAppearances = listOf(popular, stream, downloaded))
+        val playable = listOf(
+            ArtistPlaybackRef("popular", null),
+            ArtistPlaybackRef("stream", id(1)),
+            ArtistPlaybackRef("downloaded-copy", id(1), downloaded = true),
+            ArtistPlaybackRef("downloaded", null, downloaded = true),
+        )
+
+        assertEquals(
+            listOf("downloaded-copy", "downloaded", "popular"),
+            artistPlaybackTrackIds(artistRecordings(state), playable, emptyMap()),
+        )
+    }
+
+    @Test
     fun offlineQueueKeepsLocalCountsAndBreaksEqualTitlesByRecordingId() {
         val z = recording("z", "Same song", 10, id(2))
         val a = recording("a", "same song", 10, id(1))

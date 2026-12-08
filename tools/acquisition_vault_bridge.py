@@ -825,7 +825,8 @@ def playlist_worker(backend, root, stop, watcher, release_config=None):
     from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
     from autplay.adapters.system import Uuid7Generator
     from autplay.application.playlist_vault import (
-        COLLECTION_TRACK, PLAYLIST_ARTIST, PLAYLIST_PLAN, PLAYLIST_TRACK, PlaylistVaultHandler,
+        COLLECTION_TRACK, FAVORITES_ARTIST, FAVORITES_PLAN, PLAYLIST_ARTIST, PLAYLIST_PLAN,
+        PLAYLIST_TRACK, PlaylistVaultHandler,
     )
     from autplay.entrypoints.worker_cpu import build_cpu_worker
     from sqlalchemy import text
@@ -833,7 +834,12 @@ def playlist_worker(backend, root, stop, watcher, release_config=None):
 
     publisher = PlaylistCatalogPublisher(backend, root, stop)
     handler = PlaylistVaultHandler(backend.sessions, publisher.search, publisher.acquire)
-    handlers = {key: handler for key in (COLLECTION_TRACK, PLAYLIST_TRACK, PLAYLIST_ARTIST, PLAYLIST_PLAN)}
+    handlers = {
+        key: handler for key in (
+            COLLECTION_TRACK, FAVORITES_PLAN, FAVORITES_ARTIST, PLAYLIST_TRACK, PLAYLIST_ARTIST,
+            PLAYLIST_PLAN,
+        )
+    }
     release_worker = None
     if release_config is not None:
         from autplay.adapters.postgresql.popular_releases import PostgresPopularReleaseQueue

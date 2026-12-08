@@ -37,6 +37,8 @@ data class PlaybackPresentationState(
     /** Media3 still intends to play while it buffers or retries the current item. */
     val playWhenReady: Boolean = false,
     val vaultNetworkUnavailable: Boolean = false,
+    val audioMissing: Boolean = false,
+    val canContinueWave: Boolean = false,
 )
 
 val PlaybackPresentationState.hasPlayIntent: Boolean
@@ -44,6 +46,10 @@ val PlaybackPresentationState.hasPlayIntent: Boolean
 
 val PlaybackPresentationState.canTogglePlayPause: Boolean
     get() = controls is PlaybackControlGate.Allowed || (hasPlayIntent && dismissEnabled)
+
+val PlaybackPresentationState.canNavigateQueue: Boolean
+    get() = controls is PlaybackControlGate.Allowed ||
+        (audioMissing && controls == PlaybackControlGate.Locked(PlaybackControlLockReason.SOURCE_UNAVAILABLE))
 
 val PlaybackPresentationState.canSeek: Boolean
     get() = seekEnabled && isSeekable && durationMs != null && !isLive

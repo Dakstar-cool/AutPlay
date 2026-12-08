@@ -169,3 +169,174 @@ def test_frozen_links_survive_deletion_and_preserve_private_recipient_access(
             == 0
         )
     engine.dispose()
+
+
+def test_music_links_open_in_android_and_preserve_unavailable_tracklists(database_url: str) -> None:
+    from autplay.entrypoints.music_share_http import create_music_share_router
+
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    with sessions.begin() as session:
+        sender = _principal(session, "Music sender")
+        other = _principal(session, "Other")
+        private_ref = uuid4()
+        session.add(
+            UserTrackRefRow(
+                user_track_ref_id=private_ref, user_id=other.user_id, raw_title="Private"
+            )
+        )
+    shares = PlaylistShares(sessions)
+
+    def authenticate(request: Request) -> None:
+        if request.headers.get("Authorization") != "sender":
+            raise HTTPException(401)
+        request.state.principal = sender
+
+    app = FastAPI()
+    app.include_router(create_music_share_router(shares, authenticate), prefix="/api/v1")
+    app.include_router(create_playlist_share_router(shares, authenticate), prefix="/api/v1")
+    root = "/api/v1/music-shares"
+    body = {
+        "kind": "SINGLE",
+        "name": "<Title>",
+        "artist": "Artist",
+        "tracks": [
+            {"title": "<Title>", "artist": "Artist", "ref": str(private_ref), "duration_ms": 19000}
+        ],
+    }
+    with TestClient(app, base_url="https://api.example.test") as client:
+        auth = {"Authorization": "sender"}
+        assert client.post(root, json=body).status_code == 401
+        first = client.post(root, headers=auth, json=body)
+        assert first.status_code == 200, first.text
+        token = first.json()["token"]
+        assert client.post(root, headers=auth, json=body).json()["token"] == token
+        page = client.get(f"{root}/{token}")
+        assert page.status_code == 200
+        assert "&lt;Title&gt;" in page.text and "<Title>" not in page.text
+        assert "autplay://music-share?url=https%3A%2F%2Fapi.example.test%2Fapi%2Fv1" in page.text
+        metadata = client.get(f"{root}/{token}/metadata").json()
+        assert metadata["token"] == token and metadata["kind"] == "SINGLE"
+        assert metadata["tracks"][0] == {
+            "title": "<Title>",
+            "artist": "Artist",
+            "disc": 1,
+            "position": "1",
+            "duration_ms": 19000,
+            "recording_id": None,
+            "recording_mbid": None,
+        }
+        assert str(private_ref) not in str(metadata)
+        assert client.get(f"/api/v1/playlist-shares/{token}/file").status_code == 404
+
+        album = {
+            **body,
+            "kind": "ALBUM",
+            "name": "Edition",
+            "tracks": [
+                {"title": "First", "disc": 1, "position": "1"},
+                {"title": "Second", "disc": 2, "position": "1"},
+            ],
+            "edition": {"source": "discogs", "id": "460"},
+        }
+        assert client.post(root, headers=auth, json={**album, "kind": "SINGLE"}).status_code == 422
+        published = client.post(root, headers=auth, json=album)
+        assert published.status_code == 200, published.text
+        album_token = published.json()["token"]
+        loaded = client.get(f"{root}/{album_token}/metadata").json()
+        assert loaded["edition"] == album["edition"]
+        assert [(row["disc"], row["position"], row["title"]) for row in loaded["tracks"]] == [
+            (1, "1", "First"),
+            (2, "1", "Second"),
+        ]
+        assert client.get(f"{root}/{uuid4()}/metadata").status_code == 404
+    engine.dispose()
+
+
+def test_confirmed_one_track_single_supplies_release_metadata(database_url: str) -> None:
+    from autplay.adapters.postgresql.models import (
+        LibraryEntryRow,
+        MediumRow,
+        RecordingRow,
+        ReleaseGroupRow,
+        ReleaseRow,
+        ReleaseTrackRow,
+    )
+    from autplay.application.music_library import MusicLibraryService
+    from autplay.application.playlist_shares import MUSIC_SHARE_FORMAT, MusicShareBody
+
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    ref, group, release, medium, mbid = (uuid4() for _ in range(5))
+    with sessions.begin() as session:
+        owner = _principal(session, "Confirmed single")
+        session.add(
+            UserTrackRefRow(
+                user_track_ref_id=ref,
+                user_id=owner.user_id,
+                raw_title="Track",
+                raw_artist="Artist",
+            )
+        )
+        session.flush()
+
+        session.add(
+            LibraryEntryRow(
+                user_id=owner.user_id,
+                user_track_ref_id=ref,
+                source="IMPORT",
+                availability_status="LOCAL",
+            )
+        )
+        session.flush()
+        recording = MusicLibraryService.prepare_in_transaction(session, owner.user_id, ref)
+        credit = session.get_one(RecordingRow, recording).artist_credit_id
+        session.add(
+            ReleaseGroupRow(
+                release_group_id=group,
+                artist_credit_id=credit,
+                title="Real Single",
+                normalized_title="real single",
+                primary_type="SINGLE",
+            )
+        )
+        session.flush()
+        session.add(
+            ReleaseRow(
+                release_id=release,
+                release_group_id=group,
+                artist_credit_id=credit,
+                title="Real Single",
+            )
+        )
+        session.flush()
+        session.add(MediumRow(medium_id=medium, release_id=release, position=1, track_count=1))
+        session.flush()
+        session.add(
+            ReleaseTrackRow(
+                medium_id=medium,
+                recording_id=recording,
+                artist_credit_id=credit,
+                sequence_no=1,
+                title="Track",
+            )
+        )
+        musicbrainz_reference(session, "RELEASE", str(mbid)).release_id = release
+
+    shares = PlaylistShares(sessions)
+    body = MusicShareBody.model_validate(
+        {
+            "kind": "SINGLE",
+            "name": "Track",
+            "artist": "Artist",
+            "tracks": [{"title": "Track", "artist": "Artist", "ref": str(ref)}],
+        }
+    )
+    token = shares.publish_music(owner.user_id, body)
+    snapshot = shares.snapshot(token, MUSIC_SHARE_FORMAT)
+    assert snapshot is not None
+    assert snapshot["name"] == "Real Single"
+    assert snapshot["edition"] == {"source": "musicbrainz", "id": str(mbid)}
+    assert snapshot["tracks"][0]["recording_id"] == str(recording)
+    assert snapshot["tracks"][0]["position"] == "1"
+    engine.dispose()

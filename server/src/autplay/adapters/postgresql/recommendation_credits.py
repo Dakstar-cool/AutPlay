@@ -6,6 +6,29 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 
+def unstructured_credit_keys(session: Session, credit_ids: Collection[str]) -> dict[str, str]:
+    if not credit_ids:
+        return {}
+    rows = session.execute(
+        text("""
+            SELECT c.artist_credit_id,
+                   'name:' || encode(
+                       sha256(convert_to(lower(trim(c.normalized_name)), 'UTF8')), 'hex'
+                   )
+            FROM catalog.artist_credit c
+            WHERE c.artist_credit_id=ANY(CAST(:credits AS uuid[]))
+              AND c.deleted_at IS NULL AND trim(c.normalized_name) <> ''
+              AND lower(trim(c.normalized_name)) NOT IN ('unknown', 'unknown artist', '<unknown>')
+              AND NOT EXISTS (
+                  SELECT FROM catalog.artist_credit_name n
+                  WHERE n.artist_credit_id=c.artist_credit_id
+              )
+        """),
+        {"credits": list(credit_ids)},
+    )
+    return {str(credit): key for credit, key in rows}
+
+
 def credit_acts(session: Session, credit_ids: Collection[str]) -> dict[str, tuple[str, ...]]:
     if not credit_ids:
         return {}

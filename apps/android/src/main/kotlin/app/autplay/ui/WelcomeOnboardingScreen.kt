@@ -64,6 +64,9 @@ public fun WelcomeOnboardingScreen(
     signInFooter: @Composable () -> Unit = {},
 ) {
     var signingIn by rememberSaveable(startWithSignIn) { mutableStateOf(startWithSignIn) }
+    var choosingConnection by rememberSaveable(startWithSignIn) {
+        mutableStateOf(existingAccount != null && !startWithSignIn)
+    }
     var server by rememberSaveable { mutableStateOf(initialServer.orEmpty()) }
     var invalidServerQr by rememberSaveable { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
@@ -95,14 +98,23 @@ public fun WelcomeOnboardingScreen(
     SecureAccountWindow(createAccount != null || signingIn)
     BackHandler(enabled = saving) { /* Keep the in-flight account transaction on this screen. */ }
 
-    fun changeMode(existing: Boolean) {
-        if (signingIn && !existing) onExitSignIn()
-        signingIn = existing
+    fun chooseConnection(connect: Boolean) {
+        signingIn = connect
+        choosingConnection = false
+        saveFailed = false
+    }
+    fun returnToConnectionChoice() {
+        if (signingIn) onExitSignIn()
         password = ""
         passwordConfirmation = ""
         saveFailed = false
+        signingIn = false
+        choosingConnection = true
     }
-    BackHandler(enabled = signingIn && !startWithSignIn && !saving) { changeMode(false) }
+    val canChooseConnection = existingAccount != null && !startWithSignIn
+    BackHandler(enabled = canChooseConnection && !choosingConnection && !saving) {
+        returnToConnectionChoice()
+    }
     fun submit() {
         val selectedId = publicId ?: return
         if (saving || !ready) return
@@ -141,12 +153,21 @@ public fun WelcomeOnboardingScreen(
             .padding(horizontal = AutPlayTokens.dimensions.screenPadding, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(stringResource(if (signingIn) R.string.onboarding_sign_in_title else R.string.onboarding_welcome_title),
-            style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        if (existingAccount != null && !startWithSignIn) {
-            OutlinedButton(onClick = { changeMode(!signingIn) }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(if (signingIn) R.string.portable_account_create else R.string.portable_account_existing))
+        Text(stringResource(when {
+            choosingConnection -> R.string.onboarding_welcome_title
+            startWithSignIn -> R.string.onboarding_sign_in_title
+            signingIn -> R.string.onboarding_connect_sona
+            else -> R.string.onboarding_local_title
+        }), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        if (choosingConnection) {
+            Text(stringResource(R.string.onboarding_connection_choice), style = MaterialTheme.typography.bodyLarge)
+            Button(onClick = { chooseConnection(true) }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.onboarding_connect_sona))
             }
+            OutlinedButton(onClick = { chooseConnection(false) }, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.onboarding_listen_offline))
+            }
+            return@Column
         }
         if (signingIn) {
             Text(stringResource(R.string.account_sign_in_hint), style = MaterialTheme.typography.bodyMedium)
@@ -236,6 +257,11 @@ public fun WelcomeOnboardingScreen(
                 ) { Text(stringResource(R.string.account_sign_in_offline)) }
             }
             if (!saving) signInFooter()
+        }
+        if (canChooseConnection) {
+            OutlinedButton(onClick = ::returnToConnectionChoice, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.onboarding_change_connection))
+            }
         }
     }
 }

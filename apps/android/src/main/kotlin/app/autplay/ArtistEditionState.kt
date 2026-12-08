@@ -73,6 +73,23 @@ internal fun rememberArtistCatalogPages(
             snapshot = ArtistCatalogPages(visible, incomplete = incomplete, loading = loading, hasMore = hasMore, retry = { attempt++ })
         }
         try {
+            // Assemble the contiguous saved pages before waiting for a refresh of the first page.
+            if (resume == null) {
+                val cachedItems = linkedMapOf<String, InternetMetadataDiscoveryCard>()
+                var cachedOffset: Int? = 0
+                while (cachedOffset != null) {
+                    val current = cachedOffset
+                    val key = artistCatalogCacheKey(binding.userId.value, artistMbid, editions, current)
+                    val row = tryCatalogCache { dao.catalogPage(profile, key) } ?: break
+                    val page = withContext(Dispatchers.Default) {
+                        runCatching { InternetMetadataDiscoveryCodec.decode(row.document) }.getOrNull()
+                    }?.takeIf { it.offset == current && it.limit == 25 } ?: break
+                    page.items.forEach { cachedItems.putIfAbsent(it.id, it) }
+                    cachedOffset = page.nextOffset?.takeIf { it > current }
+                    if (firstPageOnly) break
+                }
+                if (cachedItems.isNotEmpty()) display(cachedItems.values.toList(), loading = true, hasMore = cachedOffset != null)
+            }
             while (true) {
                 val key = artistCatalogCacheKey(binding.userId.value, artistMbid, editions, offset)
                 val saved = tryCatalogCache { dao.catalogPage(profile, key) }

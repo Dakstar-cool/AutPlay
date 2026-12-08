@@ -14,6 +14,19 @@ import androidx.compose.ui.unit.width
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
 import app.autplay.application.artist.*
+import app.autplay.data.security.AndroidKeystoreCredentialStore
+import app.autplay.data.security.SessionCredentialEnvelope
+import app.autplay.data.security.SessionCredentialEnvelopeCodec
+import app.autplay.data.settings.NonSecretSettings
+import app.autplay.data.settings.applicationNonSecretSettingsStore
+import app.autplay.domain.DeviceId
+import app.autplay.domain.UserId
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
 import app.autplay.domain.ServerId
 import app.autplay.domain.ServerProfileId
 import app.autplay.ui.core.DetailKind
@@ -28,6 +41,102 @@ import org.junit.Test
 
 class CatalogArtistScreenTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun ownerChoosesASavedCoverAndAnotherAccountUsesItAsThePortrait() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val preferences = applicationNonSecretSettingsStore(context)
+        val previous = runBlocking { preferences.settings.first() }
+        val credentials = AndroidKeystoreCredentialStore(context)
+        val artist = UUID.randomUUID().toString()
+        val track = UUID.randomUUID().toString()
+        val bytes = java.io.ByteArrayOutputStream().use { output ->
+            android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+                .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output)
+            output.toByteArray()
+        }
+        val sha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+        val chosen = java.util.concurrent.atomic.AtomicBoolean()
+        val memberRead = java.util.concurrent.atomic.AtomicBoolean()
+        val prefix = "/api/v1/music/discovery/artist-portraits"
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val owner = request.getHeader("Authorization") == "Bearer portrait-owner"
+                    return when (request.method to request.requestUrl?.encodedPath) {
+                        "GET" to "$prefix/access" -> MockResponse().setBody("""{"can_edit":$owner}""")
+                        "GET" to "$prefix/$artist/choices" -> MockResponse().setBody(
+                            """{"items":[{"track_ref_id":"$track","sha256":"$sha","title":"Saved track cover"}],"selected_sha256":null,"next_offset":null}""",
+                        )
+                        "GET" to "/api/v1/music/user-tracks/$track/artwork/$sha" ->
+                            MockResponse().setBody(Buffer().write(bytes))
+                        "PUT" to "$prefix/$artist" -> {
+                            val document = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                            if (!owner || document["sha256"]?.jsonPrimitive?.content != sha) {
+                                return MockResponse().setResponseCode(403)
+                            }
+                            chosen.set(true)
+                            MockResponse().setResponseCode(204)
+                        }
+                        "GET" to "$prefix/$artist/image" -> if (chosen.get()) {
+                            if (!owner) memberRead.set(true)
+                            MockResponse().setBody(Buffer().write(bytes))
+                        } else MockResponse().setResponseCode(204)
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }
+            server.start()
+            fun profile() = NonSecretSettings(
+                activeServerProfileId = ServerProfileId(UUID.randomUUID().toString()),
+                activeUserId = UserId(UUID.randomUUID().toString()),
+                deviceId = DeviceId(UUID.randomUUID().toString()),
+                serverBaseUrl = server.url("/").toString().trimEnd('/'),
+            )
+            val owner = profile()
+            val member = profile()
+            val active = mutableStateOf(owner)
+            fun bind(settings: NonSecretSettings, token: String) = runBlocking {
+                credentials.write(requireNotNull(settings.activeServerProfileId),
+                    SessionCredentialEnvelopeCodec.encode(SessionCredentialEnvelope(token, null, 0)))
+                preferences.update(settings)
+            }
+
+            try {
+                bind(owner, "portrait-owner")
+                compose.setContent {
+                    AutPlayTheme(artworkSettings = active.value) {
+                        ArtistHeader("Fixture Artist", libraryArtistId = artist)
+                    }
+                }
+                compose.waitUntil(8_000) {
+                    compose.onAllNodesWithTag("artist-portrait-edit").fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithTag("artist-portrait-edit").performClick()
+                compose.waitUntil(8_000) {
+                    compose.onAllNodes(hasText("Saved track cover") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText("Saved track cover").performClick()
+                compose.onNodeWithTag("artist-portrait-save").performClick()
+                compose.waitUntil(8_000) {
+                    chosen.get() && compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
+                }
+
+                bind(member, "portrait-member")
+                compose.runOnIdle { active.value = member }
+                compose.waitUntil(8_000) {
+                    memberRead.get() && compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
+                compose.onNodeWithTag("artist-portrait-edit").assertDoesNotExist()
+            } finally {
+                runBlocking {
+                    preferences.update(previous)
+                    credentials.clear(requireNotNull(owner.activeServerProfileId))
+                    credentials.clear(requireNotNull(member.activeServerProfileId))
+                }
+            }
+        }
+    }
 
     @Test fun reopenedIceNineKillsAlbumShowsStoredTracksWithNoServerConnection() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -72,13 +181,17 @@ class CatalogArtistScreenTest {
         val id = UUID.randomUUID().toString()
         val file = java.io.File(context.filesDir, "artist-portraits/$id")
         val mounted = mutableStateOf(true)
+        val catalogId = mutableStateOf(id)
+        val pageKey = mutableStateOf(id)
         val settings = app.autplay.data.settings.NonSecretSettings(
             activeServerProfileId = ServerProfileId(UUID.randomUUID().toString()),
             activeUserId = app.autplay.domain.UserId(UUID.randomUUID().toString()),
             deviceId = app.autplay.domain.DeviceId(UUID.randomUUID().toString()))
         try {
             compose.setContent { AutPlayTheme(artworkSettings = settings) {
-                if (mounted.value) ArtistHeader("Ice Nine Kills", artistMbid = id)
+                if (mounted.value) ArtistHeader(
+                    "Ice Nine Kills", artistMbid = catalogId.value, artistKey = pageKey.value,
+                )
             } }
             compose.onNodeWithText("IN").assertIsDisplayed()
             compose.runOnIdle { mounted.value = false }
@@ -102,7 +215,16 @@ class CatalogArtistScreenTest {
             }
             compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
             compose.onNodeWithText("Test photographer").assertIsDisplayed()
-            compose.runOnIdle { mounted.value = false }
+            compose.runOnIdle { catalogId.value = UUID.randomUUID().toString() }
+            compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
+            compose.onNodeWithText("Test photographer").assertIsDisplayed()
+            compose.runOnIdle { pageKey.value = UUID.randomUUID().toString() }
+            compose.onNodeWithTag("artist-banner-art").assertDoesNotExist()
+            compose.runOnIdle {
+                catalogId.value = id
+                pageKey.value = id
+                mounted.value = false
+            }
             compose.waitForIdle()
             compose.runOnIdle { mounted.value = true }
             compose.waitUntil(8_000) {

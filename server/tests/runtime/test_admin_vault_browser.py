@@ -64,6 +64,10 @@ def test_vault_refresh_recovers_from_network_and_backend_failure_and_expired_ses
             expect(page.locator(".vault-error-meta time").first).to_contain_text("13:00")
             assert "не означает повреждение" in page.locator(".vault-overview").inner_text()
             assert "private/" not in page.content() and "token=secret" not in page.content()
+            page.emulate_media(media="print")
+            expect(page.locator(".skip-link")).to_be_hidden()
+            page.pdf(path=str(evidence / "vault-print.pdf"), format="A4")
+            page.emulate_media(media="screen")
             for width in (1440, 768, 390, 320):
                 page.set_viewport_size({"width": width, "height": 1100})
                 assert page.evaluate(

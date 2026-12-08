@@ -22,6 +22,8 @@ import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.playback.AutPlayPlaybackService
 import app.autplay.playback.PlaybackRuntimeState
 import app.autplay.playback.PlaybackUnavailableReason
+import app.autplay.playback.isMissingPlaybackAudio
+import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.playback.isResolvedPlaybackSource
 import app.autplay.playback.isTransientPlaybackFailure
 import com.google.common.util.concurrent.ListenableFuture
@@ -260,6 +262,7 @@ class PlaybackPresentationAdapter(
         val duration = current.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it >= 0 }
         val live = current.isCurrentMediaItemLive
         val seekable = current.isCurrentMediaItemSeekable && !live && duration != null
+        val audioMissing = itemMetadata.extras?.getString("unavailable_reason").isMissingPlaybackAudio()
         val gate = gateFor(current, context, Player.COMMAND_PLAY_PAUSE)
         val seekEnabled =
             gateFor(current, context, Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, seekable = seekable) is PlaybackControlGate.Allowed
@@ -277,6 +280,9 @@ class PlaybackPresentationAdapter(
             isSeekable = seekable,
             isPlaying = current.isPlaying,
             playWhenReady = current.playWhenReady,
+            audioMissing = audioMissing,
+            canContinueWave = audioMissing && current.repeatMode == Player.REPEAT_MODE_OFF &&
+                PersonalWaveSession.isPersonalQueue((context as? ActiveQueueContext.Loaded)?.sourceContextId),
             vaultNetworkUnavailable = itemMetadata.extras?.getString("unavailable_reason") ==
                 PlaybackUnavailableReason.VAULT_NETWORK_UNAVAILABLE.name ||
                 (current.playbackState == Player.STATE_IDLE && runtime?.unavailableReason == "NETWORK_RECOVERY_EXHAUSTED"),
@@ -322,7 +328,8 @@ class PlaybackPresentationAdapter(
     ): String? {
         if (!controller.isCommandAvailable(Player.COMMAND_GET_TIMELINE)) return null
         val command = if (forward) Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM else Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM
-        if (gateFor(controller, context, command) !is PlaybackControlGate.Allowed) return null
+        if (PlaybackCommandGate.evaluate(context, controller.currentMediaItem?.mediaId,
+                controller.isCommandAvailable(command)) !is PlaybackControlGate.Allowed) return null
         val index = if (forward) controller.nextMediaItemIndex else controller.previousMediaItemIndex
         if (index !in 0 until controller.mediaItemCount) return null
         return controller.getMediaItemAt(index).mediaId.takeIf(String::isNotBlank)

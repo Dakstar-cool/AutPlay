@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from sqlalchemy import case, func, literal, select, union_all
+from collections import defaultdict
+
+from sqlalchemy import case, func, literal, select, tuple_, union_all
 from sqlalchemy.orm import Session
 
+from autplay.adapters.postgresql.models.catalog import ArtistCreditRow, RecordingRow
 from autplay.adapters.postgresql.models.vault import (
     UploadSessionRow,
     VaultObjectRow,
     VaultReplicaRow,
 )
 from autplay.domain.admin_vault import VAULT_ERROR_REASONS
-from autplay.domain.admin_views import AdminVaultIssue
+from autplay.domain.admin_views import AdminVaultIssue, AdminVaultUploadCase
 from autplay.domain.web_admin import WebActor
 
 
@@ -74,9 +77,55 @@ def vault_issue_groups(
         )
         .limit(51)
     ).all()
+    keys = [(row.state, row.error_code) for row in rows[:50] if row.scope == "upload"]
+    uploads: dict[tuple[str, str], list[AdminVaultUploadCase]] = defaultdict(list)
+    if keys:
+        timestamp = func.coalesce(UploadSessionRow.completed_at, UploadSessionRow.updated_at)
+        cases = (
+            select(
+                UploadSessionRow.upload_session_id,
+                UploadSessionRow.target_recording_id,
+                UploadSessionRow.state,
+                upload_code.label("error_code"),
+                timestamp.label("occurred_at"),
+                func.row_number()
+                .over(
+                    partition_by=(UploadSessionRow.state, upload_code),
+                    order_by=(timestamp.desc(), UploadSessionRow.upload_session_id.desc()),
+                )
+                .label("position"),
+            )
+            .where(
+                UploadSessionRow.user_id == actor.user_id,
+                tuple_(UploadSessionRow.state, upload_code).in_(keys),
+            )
+            .subquery()
+        )
+        for row in session.execute(
+            select(cases, RecordingRow.title, ArtistCreditRow.display_name)
+            .join(RecordingRow, RecordingRow.recording_id == cases.c.target_recording_id)
+            .join(
+                ArtistCreditRow, ArtistCreditRow.artist_credit_id == RecordingRow.artist_credit_id
+            )
+            .where(cases.c.position <= 5)
+            .order_by(cases.c.position)
+        ):
+            uploads[row.state, row.error_code].append(
+                AdminVaultUploadCase(
+                    row.upload_session_id,
+                    row.display_name,
+                    row.title,
+                    row.occurred_at,
+                )
+            )
     return tuple(
         AdminVaultIssue(
-            row.scope, row.state, row.error_code, int(row.issue_count), row.last_occurred_at
+            row.scope,
+            row.state,
+            row.error_code,
+            int(row.issue_count),
+            row.last_occurred_at,
+            tuple(uploads.get((row.state, row.error_code), ())) if row.scope == "upload" else (),
         )
         for row in rows[:50]
     ), len(rows) > 50

@@ -119,8 +119,8 @@ class WelcomeOnboardingScreenTest {
                 )
             }
         }
-        composeRule.onNodeWithText(context.getString(R.string.portable_account_existing))
-            .assertIsEnabled().performScrollTo().performClick()
+        field(R.string.onboarding_listen_offline).assertIsDisplayed()
+        field(R.string.onboarding_connect_sona).assertIsEnabled().performScrollTo().performClick()
         field(R.string.profile_server_origin).performTextInput("https://music.example")
         field(R.string.ui_friends_refresh_public_id_label).performTextInput("@Local_Listener")
         field(R.string.portable_account_password).performScrollTo().performTextInput(phrase)

@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import Select, func, literal, select, text, union_all
+from sqlalchemy import Select, String, cast, func, literal, select, text, tuple_, union_all
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.models import DeviceRow, UserAccountRow, UserSessionRow
@@ -11,6 +11,7 @@ from autplay.adapters.postgresql.models.public_id import PublicIdRegistrationRow
 from autplay.adapters.postgresql.models.web_admin import WebSessionRow
 from autplay.adapters.postgresql.resource_policy import SqlAlchemyResourcePolicyRepository
 from autplay.domain.admin_users import (
+    AccountSort,
     ManagedAccount,
     ManagedAccountDetails,
     ManagedAccountPage,
@@ -88,7 +89,13 @@ class SqlAlchemyAdminUsers:
         self._sessions = sessions
 
     def page(
-        self, actor: WebActor, after: UUID | None = None, *, identity: str = ""
+        self,
+        actor: WebActor,
+        after: UUID | None = None,
+        *,
+        identity: str = "",
+        sort: AccountSort | None = None,
+        descending: bool = False,
     ) -> ManagedAccountPage:
         with self._sessions.begin() as session:
             _authorize(actor, session)
@@ -102,11 +109,42 @@ class SqlAlchemyAdminUsers:
                     )
                 else:
                     query = query.where(UserAccountRow.user_id == account_id)
-            if after is not None:
-                query = query.where(UserAccountRow.user_id > after)
-            rows = session.execute(
-                query.order_by(UserAccountRow.user_id).limit(_PAGE_SIZE + 1)
-            ).all()
+            account_id_column = UserAccountRow.user_id
+            if sort is None:
+                if after is not None:
+                    query = query.where(account_id_column > after)
+                query = query.order_by(account_id_column)
+            else:
+                key = {
+                    AccountSort.IDENTITY: func.coalesce(
+                        PublicIdRegistrationRow.public_id, cast(account_id_column, String)
+                    ),
+                    AccountSort.ROLE: UserAccountRow.role,
+                    AccountSort.STATUS: UserAccountRow.status,
+                    AccountSort.CREATED: UserAccountRow.created_at,
+                }[sort]
+                if after is not None:
+                    # Include soft-deleted accounts so their existing page links can advance.
+                    marker = session.execute(
+                        select(key)
+                        .select_from(UserAccountRow)
+                        .outerjoin(
+                            PublicIdRegistrationRow,
+                            PublicIdRegistrationRow.user_id == account_id_column,
+                        )
+                        .where(account_id_column == after)
+                    ).one_or_none()
+                    if marker is not None:
+                        position = tuple_(key, account_id_column)
+                        boundary = tuple_(literal(marker[0]), literal(after))
+                        query = query.where(
+                            position < boundary if descending else position > boundary
+                        )
+                query = query.order_by(
+                    key.desc() if descending else key.asc(),
+                    account_id_column.desc() if descending else account_id_column.asc(),
+                )
+            rows = session.execute(query.limit(_PAGE_SIZE + 1)).all()
             accounts = tuple(_account(row, public_id) for row, public_id in rows[:_PAGE_SIZE])
             return ManagedAccountPage(
                 accounts, accounts[-1].user_id if len(rows) > _PAGE_SIZE else None

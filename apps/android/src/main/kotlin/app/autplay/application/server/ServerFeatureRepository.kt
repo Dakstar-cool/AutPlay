@@ -1,7 +1,9 @@
 package app.autplay.application.server
 
+import app.autplay.application.library.ArtistWelcomeStatus
 import app.autplay.application.library.WelcomeArtist
 import app.autplay.application.library.ExternalCollection
+import app.autplay.application.library.MusicShareLink
 import app.autplay.application.library.PlaylistImportFile
 import app.autplay.application.library.SharedPlaylist
 import app.autplay.application.recommendation.PersonalWaveSession
@@ -27,7 +29,6 @@ import java.time.Instant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -254,13 +255,60 @@ class ServerFeatureRepository(
 
     internal suspend fun catalogArtistPortrait(id: String): Pair<ByteArray, String?> {
         catalogueUuid(id)
-        val result = catalogueArtwork("artists/$id/portrait")
+        val result = catalogueArtwork("artists/$id/portrait", automaticPortrait = true)
         val credit = result.headers.entries.firstOrNull { it.key.equals("X-AutPlay-Image-Credit", ignoreCase = true) }?.value
         return checkNotNull(result.bytes) to credit
     }
 
-    private suspend fun catalogueArtwork(path: String): HttpResult {
-        val request = Request.Builder().url("$apiBaseUrl/music/discovery/$path?deferred=true").get().build()
+    internal suspend fun canEditArtistPortrait(): Boolean {
+        val request = Request.Builder().url("$apiBaseUrl/music/discovery/artist-portraits/access").build()
+        return authorized(request).jsonObject["can_edit"]?.jsonPrimitive?.booleanOrNull == true
+    }
+
+    internal suspend fun artistPortraitOverride(target: ArtistPortraitTarget): ByteArray? {
+        val result = authorizedRaw(Request.Builder().url(artistPortraitUrl(target, "/image")).build(),
+            expectBody = true, binary = true)
+        return result.bytes?.takeIf { result.status != 204 && it.isNotEmpty() }
+    }
+
+    internal suspend fun artistPortraitChoices(target: ArtistPortraitTarget, offset: Int = 0): ArtistPortraitChoices {
+        require(offset in 0..1_000_000)
+        val root = authorized(Request.Builder().url(artistPortraitUrl(target, "/choices") + "&offset=$offset").build()).jsonObject
+        return ArtistPortraitChoices(
+            root.requiredArray("items", 24).map { row ->
+                val ref = row.requiredString("track_ref_id", UUID_TEXT_LENGTH).also(::catalogueUuid)
+                val sha = row.requiredString("sha256", 64).also { require(SHA256_REGEX.matches(it)) }
+                ArtistPortraitCover(ref, sha, row.requiredString("title", 256))
+            },
+            root.optionalString("selected_sha256", 64),
+            root["next_offset"]?.jsonPrimitive?.intOrNull?.takeIf { it > offset && it <= 1_000_000 },
+        )
+    }
+
+    internal suspend fun selectArtistPortrait(target: ArtistPortraitTarget, cover: ArtistPortraitCover?) {
+        val request = Request.Builder().url(artistPortraitUrl(target))
+        if (cover == null) {
+            request.delete()
+        } else {
+            catalogueUuid(cover.trackRefId)
+            require(SHA256_REGEX.matches(cover.sha256))
+            val body = buildJsonObject {
+                put("track_ref_id", cover.trackRefId)
+                put("sha256", cover.sha256)
+            }
+            request.put(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+        }
+        authorizedRaw(request.build(), expectBody = false)
+    }
+
+    private fun artistPortraitUrl(target: ArtistPortraitTarget, action: String = ""): String {
+        catalogueUuid(target.id)
+        return "$apiBaseUrl/music/discovery/artist-portraits/${target.id}$action?musicbrainz=${target.musicbrainz}"
+    }
+
+    private suspend fun catalogueArtwork(path: String, automaticPortrait: Boolean = false): HttpResult {
+        val suffix = if (automaticPortrait) "&automatic=true" else ""
+        val request = Request.Builder().url("$apiBaseUrl/music/discovery/$path?deferred=true$suffix").get().build()
         val result = authorizedRaw(request, expectBody = true, binary = true)
         if (result.status == 202) {
             val seconds = result.headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
@@ -312,15 +360,24 @@ class ServerFeatureRepository(
             root.optionalString("user_track_ref_id", UUID_TEXT_LENGTH), root.optionalString("audio_variant_id", UUID_TEXT_LENGTH))
     }
 
-    suspend fun artistWelcomePending(): Boolean =
-        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding").get().build())
-            .jsonObject.getValue("pending").jsonPrimitive.boolean
+    suspend fun artistWelcomeStatus(): ArtistWelcomeStatus = ArtistWelcomeStatus.decode(
+        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding").get().build()).jsonObject,
+    )
 
     suspend fun welcomeArtists(parent: String?, query: String, seen: List<String>): List<WelcomeArtist> =
         WelcomeArtist.decode(musicPost("/artist-onboarding/browse", WelcomeArtist.browse(parent, query, seen)))
 
-    suspend fun finishArtistWelcome(selected: List<String>) {
-        musicPost("/artist-onboarding/finish", WelcomeArtist.choices(selected))
+    suspend fun finishArtistWelcome(selected: List<String>, requireMinimum: Boolean) {
+        musicPost("/artist-onboarding/finish", WelcomeArtist.choices(selected, requireMinimum))
+    }
+
+    suspend fun savedWelcomeArtists(): List<WelcomeArtist> = WelcomeArtist.decode(
+        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/preferences").get().build()).jsonObject,
+    )
+
+    suspend fun updateWelcomeArtists(selected: List<String>) {
+        val body = WelcomeArtist.choices(selected, requireMinimum = false).toString().toRequestBody(JSON_MEDIA_TYPE)
+        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/preferences").put(body).build())
     }
 
     suspend fun startCollection(link: String, favorites: Boolean, operation: String, newCopy: Boolean): ExternalCollection =
@@ -434,6 +491,19 @@ class ServerFeatureRepository(
         val result = musicPost("/playlist-shares", snapshot)
         val token = java.util.UUID.fromString(result.getValue("token").jsonPrimitive.content)
         return "$apiBaseUrl/playlist-shares/$token"
+    }
+
+    internal fun isMusicShareOrigin(link: MusicShareLink): Boolean {
+        val configured = apiBaseUrl.toHttpUrl()
+        return link.web.scheme == configured.scheme && link.web.host == configured.host &&
+            link.web.port == configured.port
+    }
+
+    internal suspend fun publishMusicShare(snapshot: JsonObject): String {
+        require(apiBaseUrl.toHttpUrl().isHttps)
+        val result = musicPost("/music-shares", snapshot)
+        val token = result.getValue("token").jsonPrimitive.content
+        return MusicShareLink.fromPublished(apiBaseUrl, token).web.toString()
     }
 
     suspend fun openPlaylistLink(value: String): PlaylistImportFile {
@@ -818,6 +888,9 @@ class ServerFeatureRepository(
     suspend fun recommendations(limit: Int = 25, wave: PersonalWaveSession? = null): ServerRecommendationResult =
         recommendationRequest(limit, wave)
 
+    internal suspend fun startWave(wave: PersonalWaveSession): ServerRecommendationResult =
+        recommendationRequest(50, wave)
+
     internal suspend fun continueWave(
         wave: PersonalWaveSession,
         excludedRecordingIds: List<String>,
@@ -1154,6 +1227,23 @@ class ServerFeatureRepository(
         expectedSize = root.requiredLong("expected_size"),
         state = root.requiredString("state", MAX_SHORT_TEXT),
     )
+
+    internal suspend fun onlinePlayback(
+        action: String? = null,
+        leaseId: String? = null,
+        checkpoint: app.autplay.application.playback.OnlinePlaybackCheckpoint? = null,
+    ): app.autplay.application.playback.OnlinePlaybackReply {
+        val request = Request.Builder().url("$apiBaseUrl/online-playback")
+        if (action != null) {
+            val body = buildJsonObject {
+                put("action", action)
+                put("lease_id", leaseId)
+                checkpoint?.let { put("checkpoint", it.toJson()) }
+            }
+            request.post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+        }
+        return app.autplay.application.playback.OnlinePlaybackReply.fromJson(authorized(request.build()).jsonObject)
+    }
 
     private fun emptyPost(path: String): Request = Request.Builder()
         .url(apiBaseUrl + path)

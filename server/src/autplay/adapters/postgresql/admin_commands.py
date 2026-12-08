@@ -8,12 +8,14 @@ from uuid import UUID
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
+from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.models import (
     AuditEventRow,
     DeviceRow,
     UserAccountRow,
     UserSessionRow,
 )
+from autplay.adapters.postgresql.models.jobs import JobDependencyRow, JobRow
 from autplay.adapters.postgresql.models.profile_pairing import (
     EnrollmentInvitationRow,
     ServerInstanceRow,
@@ -31,9 +33,12 @@ from autplay.domain.admin_commands import (
     MANAGED_ACCOUNT_RESTORED,
     MANAGED_ACCOUNT_SUSPENDED,
     MANAGED_DEVICE_REVOKED,
+    QUEUE_CANCELLABLE_TYPES,
+    WAITING_JOB_CANCELLED,
     AdminCommand,
 )
 from autplay.domain.auth import AccountRole
+from autplay.domain.jobs import JobState
 from autplay.domain.web_admin import WebAdminError
 
 _ACCOUNT_TRANSITIONS = {
@@ -50,6 +55,8 @@ class SqlAlchemyAdminCommandRepository:
         self._sessions = sessions
 
     def execute(self, command: AdminCommand, *, action: str, target_type: str) -> dict[str, object]:
+        if (target_type == "JOB") != (action == WAITING_JOB_CANCELLED):
+            raise WebAdminError("forbidden")
         transition = _ACCOUNT_TRANSITIONS.get(action)
         managed = transition is not None or action == MANAGED_DEVICE_REVOKED
         if managed != (command.managed_user_id is not None):
@@ -91,6 +98,8 @@ class SqlAlchemyAdminCommandRepository:
                 or web.token_issued_at <= now - timedelta(minutes=15)
             ):
                 raise WebAdminError("authentication_required")
+            if target_type == "JOB" and account.role != command.actor.role.value:
+                raise WebAdminError("forbidden")
             subject = accounts.get(subject_id)
             if managed and (
                 command.actor.role is not AccountRole.OWNER
@@ -169,6 +178,8 @@ class SqlAlchemyAdminCommandRepository:
                         now,
                         device_id=command.target_id,
                     )
+                elif isinstance(target, JobRow):
+                    _cancel_waiting_job(session, target)
                 elif isinstance(target, UserAccountRow):
                     assert target_status is not None
                     target.status = target_status
@@ -242,6 +253,15 @@ class SqlAlchemyAdminCommandRepository:
             )
             if device is not None:
                 return device
+        elif target_type == "JOB":
+            job = session.get(JobRow, command.target_id, with_for_update=True)
+            if (
+                job is not None
+                and job.job_type in QUEUE_CANCELLABLE_TYPES
+                and job.schema_version == 1
+                and (command.actor.role is AccountRole.OWNER or job.user_id == subject_id)
+            ):
+                return job
         else:
             user_session = session.scalar(
                 select(UserSessionRow)
@@ -256,7 +276,24 @@ class SqlAlchemyAdminCommandRepository:
         raise WebAdminError("forbidden")
 
 
-type TargetRow = EnrollmentInvitationRow | DeviceRow | UserSessionRow | UserAccountRow
+type TargetRow = EnrollmentInvitationRow | DeviceRow | UserSessionRow | UserAccountRow | JobRow
+
+
+def _cancel_waiting_job(session: Session, job: JobRow) -> None:
+    dependent = session.scalar(
+        select(JobDependencyRow.job_id)
+        .join(JobRow, JobRow.job_id == JobDependencyRow.job_id)
+        .where(
+            JobDependencyRow.depends_on_job_id == job.job_id,
+            JobDependencyRow.dependency_policy == "REQUIRE_SUCCESS",
+            JobRow.state.in_(("QUEUED", "RETRY_WAIT", "RUNNING", "PAUSED")),
+        )
+        .limit(1)
+    )
+    if dependent is not None or not PostgresJobRepository(session).cancel_waiting_job(
+        job_id=job.job_id, owner_user_id=job.user_id
+    ):
+        raise WebAdminError("operation_conflict")
 
 
 def _remove_managed_device_trust(
@@ -298,6 +335,8 @@ def _revoke_account_sessions(
 
 
 def _terminal(row: TargetRow, now: datetime, target_status: str | None) -> bool:
+    if isinstance(row, JobRow):
+        return JobState(row.state).is_terminal
     if isinstance(row, UserAccountRow):
         return row.status == target_status
     if isinstance(row, EnrollmentInvitationRow):
@@ -306,6 +345,8 @@ def _terminal(row: TargetRow, now: datetime, target_status: str | None) -> bool:
 
 
 def _terminal_at(row: TargetRow, now: datetime, target_status: str | None) -> datetime:
+    if isinstance(row, JobRow):
+        return row.completed_at or now
     if isinstance(row, UserAccountRow):
         return row.updated_at if row.status == target_status else now
     if isinstance(row, EnrollmentInvitationRow):

@@ -11,6 +11,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -31,10 +36,22 @@ import app.autplay.R
 @Composable
 internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: Int? = null, artistMbid: String? = null,
     artistTracks: List<String> = emptyList(), artistCredits: List<String> = emptyList(),
-    artworkAlpha: () -> Float = { 1f }, controls: @Composable () -> Unit = {}) {
-    val catalog = rememberCatalogArtistPortrait(artistMbid)
-    val image = if (artistMbid == null) rememberArtistPortrait(name, artistTracks, artistCredits)
-        else rememberArtworkPainter(catalog?.bitmap)
+    artworkAlpha: () -> Float = { 1f }, artistKey: String = artistMbid ?: name,
+    libraryArtistId: String? = null, controls: @Composable () -> Unit = {}) {
+    val account = artworkSettings()
+    var lastPortrait by remember(artistKey, account?.activeServerProfileId,
+        account?.activeUserId, account?.accountSignedOut) { mutableStateOf<ArtistPortraitImage?>(null) }
+    val libraryTarget = artistPortraitTarget(libraryArtistId, false)
+    val catalogTarget = artistPortraitTarget(artistMbid, true)
+    val chosen = rememberChosenArtistPortrait(libraryTarget)?.let { ArtistPortraitImage(it, null, serverOverride = true) }
+    val catalog = chosen ?: rememberCatalogArtistPortrait(artistMbid)
+    val library = if (catalog == null && lastPortrait?.credit == null) {
+        rememberLibraryPortraitBitmap(name, artistTracks, artistCredits)?.let { ArtistPortraitImage(it, null) }
+    } else null
+    val current = catalog ?: library
+    SideEffect { if (current != null) lastPortrait = current }
+    val portrait = current ?: lastPortrait?.takeUnless { it.serverOverride }
+    val image = rememberArtworkPainter(portrait?.bitmap)
     val colors = MaterialTheme.colorScheme
     val foreground = Color(0xFFFFF3E9)
     val floor = if (colors.background == Color(0xFF19191D)) colors.background else Color(0xFF261B25)
@@ -70,7 +87,7 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
                     modifier = Modifier.semantics { heading() })
                 if (details.isNotEmpty()) Text(details, color = foreground.copy(alpha = .83f),
                     style = MaterialTheme.typography.bodyMedium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                catalog?.credit?.let { credit ->
+                portrait?.credit?.let { credit ->
                     val uri = LocalUriHandler.current
                     Row(horizontalArrangement = Arrangement.Center) {
                         androidx.compose.material3.TextButton(onClick = { uri.openUri(credit.source) }) {
@@ -83,7 +100,10 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
                         }
                     }
                 }
-                CompositionLocalProvider(LocalContentColor provides foreground) { controls() }
+                CompositionLocalProvider(LocalContentColor provides foreground) {
+                    controls()
+                    ArtistPortraitEditButton(libraryTarget ?: catalogTarget, catalogTarget.takeIf { libraryTarget != null })
+                }
             }
         }
     }

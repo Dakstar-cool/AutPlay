@@ -17,14 +17,14 @@ STATIC_ASSET_DIGESTS: Final = {
     "admin-local-time-v1.js": "a9b74968e5ee27714bba7a80ae945f6c828bafd8aca29cf3585874e04cf6faac",
     "vault-disk-v1.css": "8da59cf38522c55e64bc04b1a47c27845c1abaaac3c8e8a2e762214907cf5c0c",
     "vault-v1.js": "ffd036c58086c095206173342269a616a2911702ef4146ebbe294752c067b7f3",
-    "vault-v1.css": "4845927765429656a9d9af24a5085b471cd93035ddbd04c2ca09cfd7ff72266b",
-    "dashboard-health-v1.js": "70376e77e421e08f7c9134ad4f8bffbcccfa21b17636f5f4bb18c9bc260fe4d2",
+    "vault-v1.css": "60447f7eb6401441d1144e1759774fc90512cc2350bce9219a92bd111775288f",
+    "dashboard-health-v1.js": "904f38e4df629c89efdd02e772264ce81b519f56e085afcea8c38816d7444078",
     "pending-devices-v1.js": "90452832f3611ee128c4c1d2cb27ba78813cf9cd0e318d3a308e5aa576eab405",
     "server-connection-v1.js": "49c106551e5f5cbafbbf070e21a28953d60606203b0bf0240e273b852cffd7f7",
     "qrcodegen-v1.js": "2511bc17f40a3c41d4a0578995db956b38997334d3d20113a5d4dc5c49c69480",
     "admin-forms-v1.js": "43c97f9bb34d4a2b0a4205e25c5a97b333b964c7e84d63aafc729688b4305196",
     "admin-v1.css": "b3c13018b1db8ec4c083b6f708ce473b1bf18aec620f73df81f7cbfc27d6b9ec",
-    "admin-v2.css": "588ac99e39548bfe08c4749a46c310269eee1aef03e286316f8eb470a09a23e7",
+    "admin-v2.css": "fa8479358989e96d32a30373f1a116c4ca86c7cb434550df7c12ba4466d59dfb",
     "passkeys-v1.js": "0e680bd5de574d07a0f728104ec11a962fdef5c0fc81e0849cf1ba5ed4acc2e5",
 }
 _MONTHS: Final = {

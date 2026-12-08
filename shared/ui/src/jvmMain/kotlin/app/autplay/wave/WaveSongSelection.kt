@@ -96,6 +96,7 @@ internal data class WaveRepeatPolicy(
     val favorites: Set<String>,
     val nowMs: Long,
     val queueSize: Int,
+    val balanceArtists: Boolean = false,
 )
 
 /** Match known works and source recordings across titles. Ambiguous text never joins two known works. */
@@ -199,6 +200,7 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
     val artistCounts = ordinary.groupingBy { it.second }.eachCount().toMutableMap()
     var lastArtist = waveArtistKey(previousArtists.lastOrNull())
     var earlierArtist = waveArtistKey(previousArtists.getOrNull(previousArtists.size - 2))
+    val exposure = history.groupingBy { waveArtistKey(it.artist) }.eachCount().toMutableMap()
     return choices.map { choice ->
         val (id, artist) = if (choice.first in reserved) choice else {
             val dominant = artistCounts.entries.firstOrNull { (artist, count) ->
@@ -208,6 +210,16 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
                 artist != null && artist != lastArtist && artist != earlierArtist
             }
             val next = when {
+                repeatPolicy?.balanceArtists == true -> ordinary.indices.minWithOrNull(
+                    compareBy<Int> { index ->
+                        val candidate = ordinary[index].second
+                        when {
+                            candidate != null && candidate == lastArtist -> 2
+                            candidate != null && candidate == earlierArtist -> 1
+                            else -> 0
+                        }
+                    }.thenBy { exposure[ordinary[it].second] ?: 0 },
+                ) ?: 0
                 dominant != null -> ordinary.indexOfFirst { it.second == dominant }
                 spaced >= 0 -> spaced
                 else -> ordinary.indexOfFirst { (_, artist) -> artist != lastArtist }
@@ -216,6 +228,7 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
                 artistCounts[artist] = artistCounts.getValue(artist) - 1
             }
         }
+        exposure[artist] = (exposure[artist] ?: 0) + 1
         earlierArtist = lastArtist
         lastArtist = artist
         id

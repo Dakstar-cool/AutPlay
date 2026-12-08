@@ -205,6 +205,7 @@ EXPECTED_TABLE_KEYS: tuple[str, ...] = (
     "wave.preflight",
     "wave.timing_report",
     "social.friend_request",
+    "social.friend_request_push_delivery",
     "social.friendship",
     "social.user_block",
     "social.presence_settings",
@@ -393,7 +394,7 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "ml.taste_cluster_member": 4,
     "ml.offline_recommendation_pack": 15,
     "library.listening_event": 15,
-    "wave.room": 16,
+    "wave.room": 17,
     "wave.member": 8,
     "wave.invitation": 3,
     "wave.queue_entry": 6,
@@ -401,6 +402,7 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "wave.preflight": 10,
     "wave.timing_report": 9,
     "social.friend_request": 7,
+    "social.friend_request_push_delivery": 4,
     "social.friendship": 3,
     "social.user_block": 4,
     "social.presence_settings": 6,
@@ -578,6 +580,8 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_wave_preflight_room_recording",
         "uq_social_pending_friend_request",
         "ix_social_friend_request_target",
+        "ix_friend_request_push_ready",
+        "ix_friend_request_push_device",
         "ix_social_user_block_active",
         "ix_social_presence_fresh",
         "ix_social_room_invitation_target",
@@ -599,7 +603,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2161
+EXPECTED_COLUMN_COUNT = 2166
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",

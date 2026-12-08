@@ -13,6 +13,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.application.sync.ClientEventBinding
+import app.autplay.work.TrackAudioRecoveryWork
+import androidx.work.WorkManager
+import androidx.work.WorkInfo
+import kotlinx.coroutines.flow.flowOf
 import app.autplay.ui.HomeSwipeTargets
 import app.autplay.ui.ShareTrackDialog
 import app.autplay.ui.queue.QueueEditorUiActions
@@ -20,8 +25,7 @@ import app.autplay.ui.queue.QueueEditorUiState
 
 internal data class NowPlayingRouteActions(
     val togglePlayPause: () -> Unit,
-    val phoneAudioRetryEntry: String? = null,
-    val retryPhoneAudio: (String) -> Unit = {},
+    val recoveryBinding: ClientEventBinding? = null,
     val toggleShuffle: () -> Unit,
     val cycleRepeat: () -> Unit,
     val previous: () -> Unit = {},
@@ -74,23 +78,22 @@ internal fun NowPlayingRouteRenderer(
     var shareTrack by rememberSaveable { mutableStateOf<String?>(null) }
     shareTrack?.let { ShareTrackDialog(it) { shareTrack = null } }
     val context = LocalContext.current
-    val permission = app.autplay.playback.phoneAudioReadPermission
-    var requestedEntry by rememberSaveable { mutableStateOf<String?>(null) }
-    val phoneAccess = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        val entry = requestedEntry
-        requestedEntry = null
-        if (granted && entry != null && entry == actions.phoneAudioRetryEntry) actions.retryPhoneAudio(entry)
-    }
-    val entry = actions.phoneAudioRetryEntry
+    val trackId = state.localTrackRefId
+    val binding = actions.recoveryBinding
+    val recoveryName = if (state.audioMissing && binding != null && trackId != null) {
+        TrackAudioRecoveryWork.name(binding, trackId)
+    } else null
+    val recoveryJobs by remember(context, recoveryName) {
+        recoveryName?.let { WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(it) }
+            ?: flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
     NowPlayingScreen(
         state = state,
-        requestPhoneAudio = if (entry != null && entry == state.mediaId &&
-            context.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED) ({
-            requestedEntry = entry
-            phoneAccess.launch(permission)
+        onRecoverAudio = if (recoveryName != null && binding != null && trackId != null) ({
+            TrackAudioRecoveryWork.enqueue(context, binding, trackId)
         }) else null,
+        audioRecoveryFailed = recoveryJobs.any { it.state == WorkInfo.State.FAILED } &&
+            recoveryJobs.all { it.state.isFinished } && downloadState == null,
         artists = actions.artists,
         onAddToPlaylist = state.localTrackRefId?.let { { playlistTrack = it } },
         onShareTrack = state.localTrackRefId?.let { { shareTrack = it } },
@@ -123,7 +126,7 @@ internal fun NowPlayingRouteRenderer(
         queueActions = actions.queue,
         onOpenHistory = onOpenHistory,
         onDownload = actions.download,
-        downloadState = downloadState,
+        downloadState = if (recoveryJobs.any { !it.state.isFinished }) "REQUESTED" else downloadState,
         transferId = transferId,
         serverConnection = if (online) serverConnection else PlayerServerConnection.Offline,
         modifier = modifier,

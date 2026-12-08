@@ -211,6 +211,27 @@ class PlaybackPlayerSurfacesTest {
         }
     }
 
+    @Test fun missingAudioKeepsNavigationAndShowsDirectDownloadWithoutATimeline() {
+        val calls = mutableListOf<String>()
+        composeRule.setContent { AutPlayTheme {
+            NowPlayingScreen(
+                ordinaryState().copy(audioMissing = true, durationMs = null, isSeekable = false, seekEnabled = false,
+                    previousMediaId = "before", nextMediaId = "after",
+                    controls = PlaybackControlGate.Locked(PlaybackControlLockReason.SOURCE_UNAVAILABLE)),
+                {}, {}, {}, {}, {}, {}, {}, {}, true, {},
+                onPrevious = { calls += "previous" }, onNext = { calls += "next" },
+                onRecoverAudio = { calls += "download" },
+            )
+        } }
+        composeRule.onNodeWithText(context.getString(R.string.player_timeline_unknown)).assertDoesNotExist()
+        composeRule.onNodeWithText(context.getString(R.string.player_audio_missing)).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription(context.getString(R.string.action_play)).assertIsNotEnabled()
+        composeRule.onNodeWithContentDescription(context.getString(R.string.action_previous)).assertIsEnabled().performClick()
+        composeRule.onNodeWithContentDescription(context.getString(R.string.action_next)).assertIsEnabled().performClick()
+        composeRule.onNodeWithTag("player-recover-audio").performClick()
+        composeRule.runOnIdle { assertEquals(listOf("previous", "next", "download"), calls) }
+    }
+
     @Test fun restoringQueueShowsPreparationBeforeCurrentItemArrives() {
         val state = androidx.compose.runtime.mutableStateOf(ordinaryState().copy(mediaId = null,
             connection = app.autplay.playback.presentation.PlaybackConnectionState.Connected))

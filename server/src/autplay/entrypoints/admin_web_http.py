@@ -18,7 +18,7 @@ from autplay.application.backup_control import BackupControlService
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import LoginChallenge
-from autplay.domain.admin_commands import AdminCommand
+from autplay.domain.admin_commands import WAITING_JOB_CANCELLED, AdminCommand
 from autplay.domain.admin_views import (
     AdminConfirmationTarget,
     AdminDashboard,
@@ -49,6 +49,8 @@ from autplay.web.presentation import (
     NavigationItem,
     api_traffic_context,
     dashboard_context,
+    job_queue_context,
+    job_title_key,
     jobs_context,
     navigation,
     page_context,
@@ -86,6 +88,7 @@ class AdminCommandsHttp(Protocol):
     """Narrow command surface; the HTTP adapter never accesses persistence directly."""
 
     def cancel_enrollment_invitation(self, command: AdminCommand) -> dict[str, object]: ...
+    def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]: ...
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]: ...
     def revoke_android_session(self, command: AdminCommand) -> dict[str, object]: ...
 
@@ -593,6 +596,7 @@ def create_admin_web_router(
                     "cancel",
                     "/admin/invitations",
                 ),
+                "job": (WAITING_JOB_CANCELLED, "queue_remove_job", "/admin/job-queue"),
                 "device": ("web.android_device_revoked", "revoke", "/admin/devices"),
                 "session": ("web.android_session_revoked", "revoke", "/admin/sessions"),
                 "browser-session": ("REVOKE_BROWSER_SESSION", "revoke", "/admin/sessions"),
@@ -622,24 +626,26 @@ def create_admin_web_router(
                 "confirm.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("sessions", authenticated.actor),
-                consequence_key=(
-                    "confirm_cancel"
-                    if action == "invitation"
-                    else (
-                        "logout_current_consequence"
-                        if action == "logout-current"
-                        else (
-                            "logout_all_consequence" if action == "logout-all" else "confirm_revoke"
-                        )
-                    )
+                navigation=admin_navigation(
+                    "jobs" if action == "job" else "sessions", authenticated.actor
                 ),
+                consequence_key={
+                    "invitation": "confirm_cancel",
+                    "job": "queue_remove_consequence",
+                    "logout-current": "logout_current_consequence",
+                    "logout-all": "logout_all_consequence",
+                }.get(action, "confirm_revoke"),
                 confirm_label_key=label_key,
                 action_url=f"/admin/confirm/{action}/{target_id}",
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
                 operation_id=str(uuid4()),
                 target_name=target.label,
+                target_detail=target.detail,
+                target_name_label=(
+                    job_title_key(target.label) if action == "job" and target.label else None
+                ),
                 target_name_key={
+                    "JOB": "queue_target_job",
                     "ANDROID_DEVICE": "target_android_device",
                     "ENROLLMENT_INVITATION": "target_enrollment_invitation",
                     "ANDROID_SESSION": "target_android_session",
@@ -673,6 +679,11 @@ def create_admin_web_router(
             request_hash = canonical_form_request_hash("POST", request.url.path, form)
         except ValueError, WebAdminError:
             return error("request_validation_failed", 400)
+        if action == "job":
+            locale = resolve_locale(
+                request.query_params.get("lang"), request.headers.get("accept-language")
+            )
+            redirect_url += "?" + urlencode({"lang": locale})
         bearer = request.cookies.get(cookies.session_name, "").encode()
         try:
             authenticated = web.authenticate(bearer, mutation=True)
@@ -700,6 +711,8 @@ def create_admin_web_router(
             )
             if action == "invitation":
                 commands.cancel_enrollment_invitation(command)
+            elif action == "job":
+                await run_in_threadpool(commands.cancel_waiting_job, command)
             elif action == "device":
                 commands.revoke_android_device(command)
             elif action == "session":
@@ -712,7 +725,13 @@ def create_admin_web_router(
                 web.logout_current(actor, operation_id, request_hash, form["reason_code"])
             else:
                 web.logout_all_browser(actor, operation_id, request_hash, form["reason_code"])
-        except ValueError, WebAdminError:
+        except WebAdminError as failure:
+            if action == "job" and failure.code == "operation_conflict":
+                return apply_admin_security_headers(
+                    RedirectResponse(redirect_url + "&changed=1", status_code=303)
+                )
+            return error("admin_command_unavailable", 403)
+        except ValueError:
             return error("admin_command_unavailable", 403)
         value = apply_admin_security_headers(RedirectResponse(redirect_url, status_code=303))
         if (
@@ -1239,7 +1258,10 @@ def create_admin_web_router(
                 return error("forbidden", 403)
             status = None
         context = vault_context(
-            status, locale=locale, scope=request.query_params.get("scope", "all")
+            status,
+            locale=locale,
+            scope=request.query_params.get("scope", "all"),
+            can_acquire=acquisition_enabled and authenticated.actor.role is AccountRole.OWNER,
         )
         value = response(
             render(
@@ -1316,6 +1338,10 @@ def create_admin_web_router(
                         live=after is None and request.query_params.get("live") == "1",
                     )
                     template = "jobs.html"
+                elif surface == "job-queue":
+                    context = job_queue_context(page_value, locale=locale)
+                    context["changed"] = request.query_params.get("changed") == "1"
+                    template = "job_queue.html"
                 else:
                     context = page_context(
                         page_value, surface, locale=locale, session_filters=session_filters
@@ -1330,7 +1356,7 @@ def create_admin_web_router(
                 template,
                 request,
                 authenticated=True,
-                navigation=admin_navigation(surface, actor),
+                navigation=admin_navigation("jobs" if surface == "job-queue" else surface, actor),
                 import_history=surface == "imports",
                 can_download=surface == "imports"
                 and acquisition_enabled

@@ -31,6 +31,9 @@ import kotlinx.serialization.json.jsonPrimitive
 interface WaveTransport {
     suspend fun create(allowUserIds: List<String>): WaveSnapshot =
         throw UnsupportedOperationException("WAVE_CREATE_UNAVAILABLE")
+    suspend fun createWithCode(): WaveSnapshot = create(emptyList())
+    suspend fun createWithWave(allowUserIds: List<String>, shareByCode: Boolean, recordings: List<String>): WaveSnapshot =
+        if (shareByCode) createWithCode() else create(allowUserIds)
     suspend fun snapshot(roomId: String): WaveSnapshot
     fun connect(
         roomId: String,
@@ -40,6 +43,7 @@ interface WaveTransport {
         onFailure: () -> Unit,
     ): AutoCloseable
     suspend fun joinByCode(code: String): WaveSnapshot = throw UnsupportedOperationException("WAVE_JOIN_UNAVAILABLE")
+    suspend fun prepareCatalogTrack(roomId: String, entryId: String): WaveCatalogTrack? = null
     suspend fun issueGuestDocument(roomId: String): GuestInvitationReceipt =
         throw UnsupportedOperationException("GUEST_INVITATION_UNAVAILABLE")
     suspend fun leave(roomId: String) = Unit
@@ -98,6 +102,14 @@ data class WaveSnapshot(
     val playbackCommand: WaveCommand? = null,
 )
 data class WaveHostTransferTarget(val deviceId: String, val deviceName: String)
+data class WaveCatalogTrack(
+    val userTrackRefId: String,
+    val recordingId: String,
+    val title: String?,
+    val artist: String?,
+    val durationMs: Long?,
+)
+
 data class WaveSnapshotEntry(
     val queueEntryId: String,
     val serverRecordingId: String,
@@ -123,6 +135,8 @@ data class WaveUiState(
     val roomCode: String? = null,
     val queue: List<WaveQueueItem> = emptyList(),
     val currentQueueEntryId: String? = null,
+    val preparingTracks: Int = 0,
+    val trackPreparationFailed: Boolean = false,
 )
 
 /** REST/Room coordinator; playback and proactive bytes cross only the existing P08 owner ports. */
@@ -138,6 +152,7 @@ class WaveCoordinator(
     private val projectionStore: WaveProjectionStore = RoomWaveProjectionStore(database),
     private val playbackSnapshotNamespace: String = "wave",
     private val playbackQueueType: String = "WAVE",
+    private val projectCatalogTrack: (suspend (WaveCatalogTrack) -> String?)? = null,
 ) {
     init {
         require(playbackSnapshotNamespace.isNotBlank())
@@ -150,6 +165,12 @@ class WaveCoordinator(
     private val generation: Long get() = generationCounter.get()
     private val snapshotMutex = Mutex()
     private var heartbeat: Job? = null
+    private var automaticStart: Job? = null
+    private var roomTrackWorker: Job? = null
+    private var endedMonitor: Job? = null
+    private var requests = kotlinx.coroutines.channels.Channel<suspend () -> String?>(16)
+    private val requestStatus = java.util.concurrent.atomic.AtomicInteger()
+    private var resumePreviousPlayback = false
     private var preparedEntryId: String? = null
     private var preparedRoomId: String? = null
     private var preparedPlaybackEntryId: String? = null
@@ -172,6 +193,8 @@ class WaveCoordinator(
             if (generation != 0L || uiState.value.roomId != null ||
                 database.queueDao().activeSnapshotOnce()?.queueSnapshotId != snapshot.queueSnapshotId) return
             roomPlaybackSnapshotId = snapshot.queueSnapshotId
+            previousOrdinarySnapshotId = snapshot.roomReturnSnapshotId
+            resumePreviousPlayback = snapshot.roomReturnAutoplay
             mutableUiState.value = WaveUiState(roomId = roomId, state = WaveRuntimeState.REJOINING)
         }
         scope.launch { join(roomId, expectedGeneration = 0L) }
@@ -179,14 +202,14 @@ class WaveCoordinator(
 
     suspend fun join(roomId: String) = join(roomId, expectedGeneration = null)
 
-    private suspend fun join(roomId: String, expectedGeneration: Long?) {
+    private suspend fun join(roomId: String, expectedGeneration: Long?, initial: WaveSnapshot? = null) {
         if (expectedGeneration != null &&
             !generationCounter.compareAndSet(expectedGeneration, expectedGeneration + 1)) return
         val activeGeneration = expectedGeneration?.plus(1) ?: generationCounter.incrementAndGet()
         heartbeat?.cancel()
         connection?.close()
         connection = null
-        recover(roomId)
+        recover(roomId, initial)
         if (activeGeneration != generation || uiState.value.roomId != roomId) return
         heartbeat = scope.launch {
             while (isCurrentWaveCallback(uiState.value.roomId, generation, roomId, activeGeneration)) {
@@ -198,6 +221,26 @@ class WaveCoordinator(
             }
         }
         connect(roomId, activeGeneration)
+        endedMonitor?.cancel()
+        endedMonitor = scope.launch {
+            playback?.endedQueues?.collect { ended ->
+                if (ended == roomPlaybackSnapshotId && uiState.value.isHost &&
+                    uiState.value.roomId == roomId && generation == activeGeneration) {
+                    val current = uiState.value
+                    val position = current.queue.indexOfFirst { it.queueEntryId == current.currentQueueEntryId }
+                    if (current.state == WaveRuntimeState.PLAYING && position in 0 until current.queue.lastIndex) {
+                        try {
+                            prepareNextQueued()
+                            startAutomatically(roomId)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Refresh and start remain available in the room controls.
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun connect(roomId: String, expectedGeneration: Long) {
@@ -213,11 +256,18 @@ class WaveCoordinator(
         if (isCurrentWaveCallback(uiState.value.roomId, generation, roomId, expectedGeneration)) connection = socket
         else socket.close()
     }
-    suspend fun create(allowUserIds: List<String> = emptyList()): String? {
+    suspend fun create(
+        allowUserIds: List<String> = emptyList(),
+        shareByCode: Boolean = false,
+        initialRecordings: List<String> = emptyList(),
+    ): String? {
         check(uiState.value.roomId == null) { "WAVE_ACTIVE_ROOM_REQUIRED_EXIT" }
-        val snapshot = runWaveTransportCall { transport.create(allowUserIds) }
-        applySnapshot(snapshot)
-        join(snapshot.roomId)
+        val snapshot = runWaveTransportCall {
+            if (initialRecordings.isNotEmpty()) transport.createWithWave(allowUserIds, shareByCode, initialRecordings)
+            else if (shareByCode) transport.createWithCode() else transport.create(allowUserIds)
+        }
+        join(snapshot.roomId, expectedGeneration = null, initial = snapshot)
+        if (initialRecordings.isNotEmpty() && snapshot.entries.isNotEmpty()) startAutomatically(snapshot.roomId)
         return snapshot.roomCode
     }
     suspend fun issueGuestDocument(): GuestInvitationReceipt {
@@ -227,18 +277,20 @@ class WaveCoordinator(
     }
     suspend fun joinByCode(code: String) {
         check(uiState.value.roomId == null) { "WAVE_ACTIVE_ROOM_REQUIRED_EXIT" }
-        applySnapshot(runWaveTransportCall { transport.joinByCode(code) })
-        join(requireNotNull(uiState.value.roomId))
+        val snapshot = runWaveTransportCall { transport.joinByCode(code) }
+        join(snapshot.roomId, expectedGeneration = null, initial = snapshot)
     }
     suspend fun leave() {
         val roomId = uiState.value.roomId ?: return
-        runWaveTransportCall { transport.leave(roomId) }
+        try { runWaveTransportCall { transport.leave(roomId) } }
+        catch (_: WaveRoomUnavailableException) { /* The room is already gone. */ }
         disconnectLocally()
     }
     suspend fun closeRoom() {
         require(uiState.value.isHost) { "WAVE_HOST_REQUIRED" }
         val roomId = uiState.value.roomId ?: return
-        runWaveTransportCall { transport.close(roomId) }
+        try { runWaveTransportCall { transport.close(roomId) } }
+        catch (_: WaveRoomUnavailableException) { /* The room is already gone. */ }
         disconnectLocally()
     }
     suspend fun transferHost(targetDeviceId: String) {
@@ -273,26 +325,75 @@ class WaveCoordinator(
     }
     /** UI-safe host pause; starting requires an authoritative queued recording. */
     suspend fun pauseRoom() {
+        automaticStart?.cancel()
         require(uiState.value.isHost) { "WAVE_HOST_REQUIRED" }
         val roomId = uiState.value.roomId ?: return
         val room = projectionStore.room(roomId) ?: return
         hostCommand(WaveCommand(room.lastSequence + 1, "PAUSE"))
         recover(roomId)
     }
-    suspend fun enqueueRecording(recordingId: String) {
+    fun requestTrack(resolve: suspend () -> String?) {
+        val current = uiState.value
+        val roomId = current.roomId ?: return
+        if (!current.isHost) return
+        val channel = requests
+        requestStatus.incrementAndGet()
+        if (!channel.trySend(resolve).isSuccess) {
+            requestStatus.decrementAndGet()
+            mutableUiState.value = current.copy(trackPreparationFailed = true)
+            return
+        }
+        mutableUiState.value = uiState.value.copy(preparingTracks = requestStatus.get(), trackPreparationFailed = false)
+        if (roomTrackWorker?.isActive == true) return
+        roomTrackWorker = scope.launch {
+            for (prepare in channel) {
+                val recordingId = try { prepare() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { null }
+                if (uiState.value.roomId != roomId || !uiState.value.isHost) return@launch
+                val added = if (recordingId == null) false else try {
+                    enqueueRecording(recordingId, playNext = true)
+                    true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) { false }
+                val remaining = requestStatus.decrementAndGet()
+                mutableUiState.value = uiState.value.copy(
+                    preparingTracks = remaining, trackPreparationFailed = !added,
+                )
+            }
+        }
+    }
+
+    private fun startAutomatically(roomId: String) {
+        automaticStart?.cancel()
+        automaticStart = scope.launch {
+            repeat(8) {
+                val state = uiState.value
+                if (state.roomId != roomId || !state.isHost || state.state == WaveRuntimeState.PLAYING) return@launch
+                try { if (startFirstQueued()) return@launch }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { /* Retry after the participants refresh their readiness. */ }
+                wait(2_000)
+            }
+        }
+    }
+
+    suspend fun enqueueRecording(recordingId: String, playNext: Boolean = false) {
         require(uiState.value.isHost) { "WAVE_HOST_REQUIRED" }
         java.util.UUID.fromString(recordingId)
         val roomId = uiState.value.roomId ?: return
         val room = projectionStore.room(roomId) ?: return
-        hostCommand(WaveCommand(room.lastSequence + 1, "QUEUE", recordingId))
+        hostCommand(WaveCommand(room.lastSequence + 1, if (playNext) "QUEUE_NEXT" else "QUEUE", recordingId))
         recover(roomId)
     }
     suspend fun startFirstQueued(): Boolean {
         require(uiState.value.isHost) { "WAVE_HOST_REQUIRED" }
         val roomId = uiState.value.roomId ?: return false
-        val room = projectionStore.room(roomId) ?: return false
-        refreshClock(roomId, room.lastSequence)
-        val queue = projectionStore.queue(roomId, room.lastSequence, 100).sortedBy { it.position }
+        recover(roomId)
+        if (uiState.value.roomId != roomId) return false
+        val currentRoom = projectionStore.room(roomId) ?: return false
+        val queue = projectionStore.queue(roomId, currentRoom.lastSequence, 100).sortedBy { it.position }
         val current = queue.firstOrNull { it.queueEntryId == uiState.value.currentQueueEntryId }
             ?: queue.firstOrNull() ?: return false
         val started = runWaveTransportCall {
@@ -300,8 +401,8 @@ class WaveCoordinator(
                 roomId,
                 current.queueEntryId,
                 current.serverRecordingId,
-                room.queueVersion,
-                room.lastSequence,
+                currentRoom.queueVersion,
+                currentRoom.lastSequence,
             )
         }
         recover(roomId)
@@ -319,9 +420,11 @@ class WaveCoordinator(
         serverClockOffsetMs = report.offsetMs
         runWaveTransportCall { transport.timing(roomId, report) }
     }
-    suspend fun recover(roomId: String) {
+    suspend fun recover(roomId: String) = recover(roomId, initial = null)
+
+    private suspend fun recover(roomId: String, initial: WaveSnapshot?) {
         val expectedGeneration = generation
-        try { applySnapshot(runWaveTransportCall { transport.snapshot(roomId) }, expectedGeneration) }
+        try { applySnapshot(initial ?: runWaveTransportCall { transport.snapshot(roomId) }, expectedGeneration) }
         catch (error: CancellationException) { throw error }
         catch (_: WaveRoomUnavailableException) {
             if (expectedGeneration == generation) disconnectLocally()
@@ -403,15 +506,22 @@ class WaveCoordinator(
         ).toString()
         val playbackEntryId = java.util.UUID.nameUUIDFromBytes("$namespace:entry".toByteArray()).toString()
         if (roomPlaybackSnapshotId == null) {
-            previousOrdinarySnapshotId = database.queueDao().activeSnapshotOnce()
+            val previous = database.queueDao().activeSnapshotOnce()
                 ?.takeIf { it.queueType in setOf("USER", "LIBRARY", "SEARCH", "PLAYLIST") }
-                ?.queueSnapshotId
+            previousOrdinarySnapshotId = previous?.queueSnapshotId
+            resumePreviousPlayback = previous?.let {
+                app.autplay.application.recommendation.PersonalWaveSession.isPersonalQueue(it.sourceContextId) &&
+                    playback?.hasPlayIntentFor(it.queueSnapshotId) == true
+            } == true
         }
         val existing = database.queueDao().snapshot(snapshotId)
         if (existing != null) {
             database.withWriteTransaction {
                 database.queueDao().deactivateOtherSnapshots(snapshotId, System.currentTimeMillis())
-                database.queueDao().upsertSnapshot(existing.copy(isActive = true, activeSlot = "ACTIVE", updatedAtMs = System.currentTimeMillis()))
+                database.queueDao().upsertSnapshot(existing.copy(
+                    isActive = true, activeSlot = "ACTIVE", updatedAtMs = System.currentTimeMillis(),
+                    roomReturnSnapshotId = previousOrdinarySnapshotId, roomReturnAutoplay = resumePreviousPlayback,
+                ))
             }
         } else playbackPersistence.activateQueue(
             snapshotId = LocalId(snapshotId),
@@ -428,6 +538,8 @@ class WaveCoordinator(
             serverProfileId = serverProfileId,
             listeningContext = "GENERAL",
             nowMs = System.currentTimeMillis(),
+            roomReturnSnapshotId = previousOrdinarySnapshotId,
+            roomReturnAutoplay = resumePreviousPlayback,
         )
         roomPlaybackSnapshotId = snapshotId
         return snapshotId to playbackEntryId
@@ -447,7 +559,7 @@ class WaveCoordinator(
             previous?.let { database.queueDao().upsertSnapshot(it.copy(isActive = true, activeSlot = "ACTIVE", updatedAtMs = System.currentTimeMillis())) }
             true to previous?.queueSnapshotId
         }
-        if (restored.first) playback?.restoreQueueAfterRoom(restored.second)
+        if (restored.first) playback?.restoreQueueAfterRoom(restored.second, resumePreviousPlayback)
     }
 
     suspend fun disconnectLocally() {
@@ -492,12 +604,36 @@ class WaveCoordinator(
         require(snapshot.entries.size <= 100) { "WAVE_SNAPSHOT_TOO_LARGE" }
         require(snapshot.playbackCommand == null || snapshot.playbackCommand.sequence <= snapshot.sequence) { "WAVE_PLAYBACK_SEQUENCE_INVALID" }
         val resolvedEntries = snapshot.entries.map { entry ->
-            val localTrackRefId = entry.localTrackRefId
-                ?: database.libraryDao()
-                    .trackRefByRecording(snapshot.profileId, entry.serverRecordingId)
-                    ?.localUserTrackRefId
+            val localTrackRefId = entry.localTrackRefId ?: database.libraryDao()
+                .trackRefByRecording(snapshot.profileId, entry.serverRecordingId)?.localUserTrackRefId
             entry to localTrackRefId
+        }.toMutableList()
+        if (snapshot.state == "OPEN" && uiState.value.roomId != snapshot.roomId) {
+            mutableUiState.value = WaveUiState(
+                roomId = snapshot.roomId,
+                state = WaveRuntimeState.PREFLIGHT,
+                isHost = snapshot.role == "HOST",
+                roomCode = snapshot.roomCode,
+            )
         }
+        val selectedId = selectedWaveEntryId(snapshot)
+        val selectedIndex = resolvedEntries.indexOfFirst { it.first.queueEntryId == selectedId }
+        var selectedAvailability: WaveAvailability? = null
+        if (snapshot.state == "OPEN" && projectCatalogTrack != null && selectedIndex >= 0) {
+            val (entry, localRef) = resolvedEntries[selectedIndex]
+            selectedAvailability = localRef?.let { sourceProbe?.resolve(it) }
+            if (localRef == null || selectedAvailability == WaveAvailability.UNAVAILABLE) {
+                val remote = runWaveTransportCall { transport.prepareCatalogTrack(snapshot.roomId, entry.queueEntryId) }
+                if (remote != null && remote.recordingId == entry.serverRecordingId && expectedGeneration == generation) {
+                    val ref = projectCatalogTrack.invoke(remote)
+                    if (ref != null && ref != localRef) {
+                        resolvedEntries[selectedIndex] = entry to ref
+                        selectedAvailability = null
+                    }
+                }
+            }
+        }
+        if (expectedGeneration != generation) return@withLock
         val entriesById = resolvedEntries.associateBy { it.first.queueEntryId }
         val nowMs = System.currentTimeMillis()
         projectionStore.replaceSnapshot(
@@ -551,8 +687,7 @@ class WaveCoordinator(
             mutableUiState.value = mutableUiState.value.copy(state = WaveRuntimeState.DEGRADED)
             return@withLock
         }
-        val availability = runMediaPreflight(resolvedSnapshot)
-        val selectedId = selectedWaveEntryId(snapshot)
+        val availability = runMediaPreflight(resolvedSnapshot, selectedAvailability)
         val prefetchKey = Triple(snapshot.roomId, snapshot.queueVersion, selectedId)
         if (prefetchedKey != prefetchKey) {
             val sorted = resolvedSnapshot.entries.sortedBy { it.position }
@@ -599,7 +734,11 @@ class WaveCoordinator(
             roomId = snapshot.roomId,
             state = runtimeState,
             isHost = snapshot.role == "HOST",
-            message = if (command?.kind == "PAUSE") "WAVE_PAUSED" else null,
+            message = when {
+                command?.kind == "PLAY" && availability[selectedId] == WaveAvailability.UNAVAILABLE -> "WAVE_TRACK_UNAVAILABLE"
+                command?.kind == "PAUSE" -> "WAVE_PAUSED"
+                else -> null
+            },
             hostTransferTargets = if (snapshot.role == "HOST") snapshot.hostTransferTargets.take(7) else emptyList(),
             roomCode = snapshot.roomCode ?: uiState.value.roomCode.takeIf { uiState.value.roomId == snapshot.roomId },
             queue = resolvedEntries.sortedBy { it.first.position }.map { (entry, localId) ->
@@ -609,6 +748,8 @@ class WaveCoordinator(
                     checked = availability.containsKey(entry.queueEntryId) || localId == null)
             },
             currentQueueEntryId = selectedId,
+            preparingTracks = requestStatus.get(),
+            trackPreparationFailed = uiState.value.trackPreparationFailed,
         )
     }
 
@@ -641,16 +782,20 @@ class WaveCoordinator(
         }
     }
 
-    private suspend fun runMediaPreflight(snapshot: WaveSnapshot): Map<String, WaveAvailability> {
+    private suspend fun runMediaPreflight(
+        snapshot: WaveSnapshot,
+        selectedAvailability: WaveAvailability?,
+    ): Map<String, WaveAvailability> {
         val sorted = snapshot.entries.sortedBy { it.position }
         val selectedId = selectedWaveEntryId(snapshot)
         val candidates = sorted.drop(sorted.indexOfFirst { it.queueEntryId == selectedId }.coerceAtLeast(0)).take(4)
         if (candidates.isEmpty()) return emptyMap()
         val availability = linkedMapOf<String, WaveAvailability>()
         for (entry in candidates) {
-            availability[entry.queueEntryId] = entry.localTrackRefId?.let { trackRefId ->
-                sourceProbe?.resolve(trackRefId)
-            } ?: WaveAvailability.UNAVAILABLE
+            val previouslyChecked = selectedAvailability.takeIf { entry.queueEntryId == selectedId }
+            availability[entry.queueEntryId] = previouslyChecked
+                ?: entry.localTrackRefId?.let { sourceProbe?.resolve(it) }
+                ?: WaveAvailability.UNAVAILABLE
         }
         var currentReady = false
         val current = candidates.first()
@@ -686,6 +831,12 @@ class WaveCoordinator(
     }
     fun close() {
         generationCounter.incrementAndGet(); heartbeat?.cancel(); heartbeat = null
+        automaticStart?.cancel(); automaticStart = null
+        endedMonitor?.cancel(); endedMonitor = null
+        roomTrackWorker?.cancel(); roomTrackWorker = null
+        requests.cancel(); requests = kotlinx.coroutines.channels.Channel(16)
+        requestStatus.set(0)
+        resumePreviousPlayback = false
         connection?.close(); connection = null
         preparedEntryId = null; preparedRoomId = null; preparedPlaybackEntryId = null; preparation = null; appliedPlaybackSequence = 0
         prefetchedKey = null

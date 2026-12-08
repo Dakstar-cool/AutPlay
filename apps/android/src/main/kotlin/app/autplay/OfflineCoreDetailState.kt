@@ -363,6 +363,8 @@ internal data class ArtistPopularity(
     val loading: Boolean = false,
 )
 
+internal fun artistRankingCacheKey(user: String, artist: String): String = "ranking-v2:$user:$artist"
+
 @Composable
 internal fun rememberArtistRanking(context: android.content.Context, binding: app.autplay.application.sync.ClientEventBinding?,
     artist: String?, summary: app.autplay.application.artist.ArtistSummary? = null, name: String? = summary?.name): ArtistPopularity {
@@ -377,7 +379,7 @@ internal fun rememberArtistRanking(context: android.content.Context, binding: ap
             return@LaunchedEffect
         }
         val dao = AutPlayRuntime.database(context).catalogProjectionDao()
-        val key = "ranking-v2:${binding.userId.value}:$artist"
+        val key = artistRankingCacheKey(binding.userId.value, artist)
         val profile = binding.serverProfileId.value
         fun decode(value: kotlinx.serialization.json.JsonObject): ArtistPopularity {
             fun counts(field: String) = (value[field] as? kotlinx.serialization.json.JsonObject).orEmpty()

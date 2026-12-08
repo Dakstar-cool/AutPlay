@@ -53,7 +53,14 @@
       }
       for (const card of updated) {
         const current = currentCards.get(card.dataset.component);
-        if (!current.contains(document.activeElement)) current.replaceWith(card);
+        const currentDetails = current.querySelector("[data-queue-details]");
+        const nextDetails = card.querySelector("[data-queue-details]");
+        const focusedSummary = currentDetails?.querySelector("summary") === document.activeElement;
+        if (!current.contains(document.activeElement) || (focusedSummary && nextDetails)) {
+          if (currentDetails && nextDetails) nextDetails.open = currentDetails.open;
+          current.replaceWith(card);
+          if (focusedSummary) nextDetails?.querySelector("summary").focus({preventScroll: true});
+        }
       }
       const currentTraffic = document.querySelector("[data-api-traffic]");
       const updatedTraffic = documentValue.querySelector("[data-api-traffic]");

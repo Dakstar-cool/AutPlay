@@ -30,6 +30,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.autplay.R
+import app.autplay.AutPlayRuntime
+import app.autplay.application.sync.ClientEventBinding
+import app.autplay.work.TrackAudioRecoveryWork
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import app.autplay.application.download.DownloadIntentPresentation
 import app.autplay.application.download.DownloadPresentationAction
 import app.autplay.application.download.allowedDownloadPresentationActions
@@ -37,6 +44,8 @@ import app.autplay.ui.AutPlayCard
 import app.autplay.ui.AutPlayStateKind
 import app.autplay.ui.AutPlayStateSurface
 import app.autplay.ui.AutPlayTokens
+
+private data class AudioSearchRow(val work: WorkInfo, val title: String?, val artist: String?)
 
 internal data class DownloadsUiActions(
     val play: (DownloadIntentPresentation) -> Unit = {},
@@ -59,10 +68,28 @@ internal fun DownloadsScreen(
     contentPadding: PaddingValues,
     activeArtistDownloads: List<ActiveArtistDownload> = emptyList(),
     openArtistDownload: (ActiveArtistDownload) -> Unit = {},
+    recoveryBinding: ClientEventBinding? = null,
 ) {
     val context = LocalContext.current
     val media = remember(context) { MediaDownloadComponents.get(context) }
     val manager = media.downloadManager
+    val work = remember(context) { WorkManager.getInstance(context) }
+    val audioSearches by remember(work, recoveryBinding) {
+        recoveryBinding?.let { binding ->
+            work.getWorkInfosByTagFlow(TrackAudioRecoveryWork.accountTag(binding)).map { jobs ->
+                val active = jobs.filter { !it.state.isFinished }.mapNotNull { job ->
+                    job.tags.firstOrNull { it.startsWith(TrackAudioRecoveryWork.TRACK_TAG) }
+                        ?.removePrefix(TrackAudioRecoveryWork.TRACK_TAG)?.let { it to job }
+                }
+                val library = AutPlayRuntime.database(context).libraryDao()
+                active.mapNotNull { (id, job) ->
+                    val track = library.trackRef(id)?.takeIf { it.serverProfileId == binding.serverProfileId.value }
+                        ?: return@mapNotNull null
+                    AudioSearchRow(job, track.rawTitle, track.rawArtist)
+                }
+            }
+        } ?: flowOf(emptyList())
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
     val transfers by media.transferProgress.collectAsStateWithLifecycle()
     var unmet by remember(manager) { mutableIntStateOf(manager.notMetRequirements) }
     DisposableEffect(manager) {
@@ -134,6 +161,22 @@ internal fun DownloadsScreen(
                 }
             }
         }
+        items(audioSearches, key = { it.work.id.toString() }) { search ->
+            AutPlayCard {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(search.title ?: stringResource(R.string.track_untitled), style = MaterialTheme.typography.titleMedium)
+                    search.artist?.let { Text(it) }
+                    Text(stringResource(if (search.work.state == WorkInfo.State.RUNNING) {
+                        R.string.download_finding_track_audio
+                    } else {
+                        R.string.download_state_queued
+                    }))
+                    OutlinedButton(onClick = { work.cancelWorkById(search.work.id) }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                }
+            }
+        }
         item("downloads-selected") {
             Button(
                 modifier = Modifier.fillMaxWidth().testTag("download-selected"),
@@ -151,7 +194,7 @@ internal fun DownloadsScreen(
                 }
             }
         }
-        if (downloads.isEmpty() && activeArtistDownloads.isEmpty()) {
+        if (downloads.isEmpty() && activeArtistDownloads.isEmpty() && audioSearches.isEmpty()) {
             item("downloads-empty") { AutPlayStateSurface(AutPlayStateKind.Empty, stringResource(R.string.downloads_empty)) }
         }
         items(downloads, key = DownloadIntentPresentation::stableId) { download ->

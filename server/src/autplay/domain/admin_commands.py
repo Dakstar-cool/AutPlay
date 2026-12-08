@@ -7,6 +7,17 @@ from uuid import UUID
 
 from .web_admin import WebActor
 
+WAITING_JOB_CANCELLED = "web.waiting_job_cancelled"
+# These jobs can end at the queue boundary without a separate domain state transition.
+QUEUE_CANCELLABLE_TYPES = frozenset(
+    {
+        "music.collection.track",
+        "music.metadata.enrich",
+        "music.playlist.artist",
+        "music.playlist.plan",
+        "music.playlist.track",
+    }
+)
 MANAGED_DEVICE_REVOKED = "web.managed_device_revoked"
 MANAGED_ACCOUNT_DISABLED = "web.managed_account_disabled"
 MANAGED_ACCOUNT_SUSPENDED = "web.managed_account_suspended"

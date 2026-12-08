@@ -3,7 +3,7 @@ package app.autplay.ui
 import app.autplay.application.playback.ActiveQueueContext
 import app.autplay.application.playback.OrdinaryQueueEntry
 import app.autplay.application.playback.OrdinaryQueueProjection
-import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.canNavigateQueue
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.playback.presentation.RepeatModePresentation
 import app.autplay.ui.core.CoreTrackSummary
@@ -32,7 +32,7 @@ internal fun buildHomeSwipeTargets(
 ): HomeSwipeTargets {
     val mediaId = playerState.mediaId
     if (mediaId != null) {
-        if (playerState.controls !is PlaybackControlGate.Allowed) return HomeSwipeTargets()
+        if (!playerState.canNavigateQueue) return HomeSwipeTargets()
         val context = playerState.context as? ActiveQueueContext.Loaded ?: return HomeSwipeTargets()
         if (
             queue == null || queue.queueType !in ORDINARY_QUEUE_TYPES ||
@@ -43,6 +43,7 @@ internal fun buildHomeSwipeTargets(
             ?: return HomeSwipeTargets()
         if (currentEntry.trackRefId.value != currentTrackRefId) return HomeSwipeTargets()
         val libraryTargets = libraryNeighbors(currentTrackRefId, libraryTracks, wrap = true, allowUnlisted = true)
+        if (queue.entries.size == 1 && playerState.canContinueWave) return HomeSwipeTargets(previous = libraryTargets.previous)
         if (queue.entries.size > 1) {
             fun target(id: String?): HomeSwipeTarget? = id?.takeUnless { it == mediaId }?.let { adjacentId ->
                 queue.entries.singleOrNull { it.queueEntryId.value == adjacentId }?.toSwipeTarget()
@@ -61,7 +62,7 @@ internal fun buildHomeSwipeTargets(
                         ?: libraryTargets.previous.takeIf { playerState.previousMediaId == null },
                 next = if (nextWraps) libraryTargets.next else
                     target(playerState.nextMediaId)
-                        ?: libraryTargets.next.takeIf { playerState.nextMediaId == null },
+                        ?: libraryTargets.next.takeIf { playerState.nextMediaId == null && !playerState.canContinueWave },
             )
         }
         return libraryTargets

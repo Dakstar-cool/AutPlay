@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from typing import Literal, Protocol
+from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
@@ -11,7 +12,12 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from autplay.application.admin_commands import AdminCommandService
 from autplay.domain.admin_commands import AdminCommand
-from autplay.domain.admin_users import ManagedAccountDetails, ManagedAccountPage, ManagedDevice
+from autplay.domain.admin_users import (
+    AccountSort,
+    ManagedAccountDetails,
+    ManagedAccountPage,
+    ManagedDevice,
+)
 from autplay.domain.auth import AccountRole
 from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.domain.web_admin import AuthenticatedWebSession, WebActor, WebAdminError
@@ -36,7 +42,13 @@ type UserAction = AccountAction | Literal["revoke"]
 
 class ManagedUsers(Protocol):
     def page(
-        self, actor: WebActor, after: UUID | None = None, *, identity: str = ""
+        self,
+        actor: WebActor,
+        after: UUID | None = None,
+        *,
+        identity: str = "",
+        sort: AccountSort | None = None,
+        descending: bool = False,
     ) -> ManagedAccountPage: ...
 
     def details(
@@ -140,11 +152,54 @@ def create_admin_users_router(
             if len(query) > 1 or (query and (len(query[0]) > 36 or "\0" in query[0])):
                 raise ValueError("invalid search")
             identity = query[0].strip() if query else ""
+            params = request.query_params
+            sort = AccountSort(params["sort"]) if "sort" in params else None
+            direction = params.get("order", "desc" if sort is AccountSort.CREATED else "asc")
+            if direction not in {"asc", "desc"}:
+                raise ValueError("invalid sort direction")
+            accounts = directory.page(
+                auth.actor,
+                _cursor(request, "after"),
+                identity=identity,
+                sort=sort,
+                descending=direction == "desc",
+            )
+            state = {"lang": locale(request)}
+            if sort is not None:
+                state.update(sort=sort.value, order=direction)
+            filtered = state | ({"q": identity} if identity else {})
+            columns = []
+            for key, label in (
+                (AccountSort.IDENTITY, "users_identity"),
+                (AccountSort.ROLE, "role"),
+                (AccountSort.STATUS, "status"),
+                (AccountSort.CREATED, "created"),
+            ):
+                active = key is sort
+                default_order = "desc" if key is AccountSort.CREATED else "asc"
+                next_order = ("desc" if direction == "asc" else "asc") if active else default_order
+                columns.append(
+                    {
+                        "label": label,
+                        "selected": active,
+                        "href": "/admin/users?"
+                        + urlencode(filtered | {"sort": key.value, "order": next_order}),
+                    }
+                )
             return render(
                 request,
                 "users.html",
+                accounts=accounts,
                 identity=identity,
-                accounts=directory.page(auth.actor, _cursor(request, "after"), identity=identity),
+                sort=sort,
+                direction=direction,
+                columns=columns,
+                clear_search_url="/admin/users?" + urlencode(state),
+                next_url=(
+                    "/admin/users?" + urlencode(filtered | {"after": str(accounts.next_after)})
+                    if accounts.next_after is not None
+                    else None
+                ),
             )
 
         return read(request, listing)

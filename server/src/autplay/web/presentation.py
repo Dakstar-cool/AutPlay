@@ -21,6 +21,7 @@ from autplay.domain.admin_views import (
     AdminSessionItem,
     AdminUnavailable,
     AdminVaultStatus,
+    AdminWaitingJob,
 )
 from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor
@@ -161,6 +162,7 @@ def dashboard_context(
             }.get(normalized, "warn"),
             "detail": detail,
             "metrics": (),
+            "queue_details": (),
             "observed_at": None,
             "link": None,
             "valid_for": None,
@@ -237,20 +239,25 @@ def dashboard_context(
 
     queue = health("component_job_queue", "UNKNOWN", "dashboard_queue_unavailable")
     if dashboard.queue is not None:
-        oldest = dashboard.queue.oldest_created_at
-        if oldest is None:
+        waiting = dashboard.queue
+        if not waiting.oldest_jobs:
             queue.update(status="dashboard_queue_empty", tone="neutral", detail=None)
         else:
-            seconds = (dashboard.queue.observed_at - oldest).total_seconds()
             queue.update(
                 status="dashboard_queue_waiting",
                 tone="neutral",
-                detail=(
-                    "dashboard_queue_age"
-                    if actor.role is AccountRole.OWNER
-                    else "dashboard_own_queue_age"
+                detail=None,
+                metrics=tuple(
+                    {"label": label, "value": format_count(count, locale)}
+                    for label, count in (
+                        ("job_state_queued", waiting.queued),
+                        ("dashboard_queue_retries", waiting.retry_wait),
+                        ("dashboard_queue_resources", waiting.resource_wait),
+                    )
                 ),
-                value=_format_queue_age(seconds, locale),
+                queue_details=tuple(
+                    _waiting_job_context(item, locale) for item in waiting.oldest_jobs
+                ),
             )
 
     backups: tuple[dict[str, object], ...] = ()
@@ -304,16 +311,50 @@ def dashboard_context(
     }
 
 
-def _format_queue_age(seconds: float, locale: str) -> str:
-    minutes = max(0, int(seconds)) // 60
-    days, minutes = divmod(minutes, 24 * 60)
-    hours, minutes = divmod(minutes, 60)
-    labels = ("д", "ч", "мин") if locale == "ru" else ("d", "h", "min")
-    if days:
-        return f"{format_count(days, locale)} {labels[0]} {hours} {labels[1]}"
-    if hours:
-        return f"{hours} {labels[1]} {minutes} {labels[2]}"
-    return f"{minutes} {labels[2]}" if minutes else f"< 1 {labels[2]}"
+def job_title_key(kind: str) -> str:
+    return {
+        "music.metadata.enrich": "queue_kind_metadata",
+        "music.collection.track": "queue_kind_collection_track",
+        "music.playlist.track": "queue_kind_playlist_track",
+        "music.playlist.artist": "queue_kind_playlist_artist",
+        "music.playlist.plan": "queue_kind_playlist_plan",
+        "vault.ingest": "queue_kind_vault_ingest",
+        "library.import": "queue_kind_library_import",
+        "audio.standard_analysis": "queue_kind_audio_analysis",
+        "discovery.acquire": "queue_kind_music_download",
+    }.get(kind, "queue_kind_background")
+
+
+def _waiting_job_context(job: AdminWaitingJob, locale: str) -> dict[str, object]:
+    return {
+        "id": job.job_id,
+        "kind": job.kind,
+        "title": job_title_key(job.kind),
+        "track": job.track,
+        "status": (
+            "dashboard_queue_resource_wait" if job.resource_waiting else _job_state_key(job.state)
+        ),
+        "created_at": format_datetime(job.created_at, locale),
+        "scheduled_at": format_datetime(job.scheduled_at, locale),
+        "attempts": format_count(job.attempt_count, locale),
+        "can_cancel": job.can_cancel,
+    }
+
+
+def job_queue_context(page: AdminPage, *, locale: str) -> dict[str, object]:
+    jobs = []
+    for item in page.items:
+        if not isinstance(item, AdminWaitingJob):
+            raise ValueError("unsupported item for the waiting queue")
+        jobs.append(_waiting_job_context(item, locale))
+    return {
+        "jobs": jobs,
+        "next_url": (
+            "/admin/job-queue?" + urlencode({"lang": locale, "after": page.next_after})
+            if page.next_after is not None
+            else None
+        ),
+    }
 
 
 def api_traffic_context(
@@ -626,9 +667,8 @@ def _row(item: object, surface: str, *, locale: str) -> dict[str, object]:
     return values | {"actions": actions}
 
 
-def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
-    state = item.state.upper()
-    state_key = {
+def _job_state_key(state: str) -> str:
+    return {
         "QUEUED": "job_state_queued",
         "RUNNING": "job_state_running",
         "RETRY_WAIT": "job_state_retry_wait",
@@ -637,6 +677,10 @@ def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
         "FAILED": "job_state_failed",
         "CANCELLED": "job_state_cancelled",
     }.get(state, "status_unknown")
+
+
+def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
+    state = item.state.upper()
     tone = {
         "RUNNING": "active",
         "COMPLETED": "good",
@@ -662,7 +706,7 @@ def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
                 progress_text = f"{progress_text} · {progress_percent}%"
     return {
         "kind": item.kind,
-        "state_key": state_key,
+        "state_key": _job_state_key(state),
         "tone": tone,
         "created": format_datetime(item.created_at, locale),
         "is_music_download": item.kind == "discovery.acquire",

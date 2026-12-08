@@ -27,6 +27,7 @@ class WaveRoomRow(Base):
     __tablename__ = "room"
     room_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
     room_code_sha256: Mapped[bytes] = mapped_column(BYTEA())
+    allow_code_join: Mapped[bool] = mapped_column(Boolean(), server_default=text("false"))
     host_user_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
     host_device_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
     state: Mapped[str] = mapped_column(Text())

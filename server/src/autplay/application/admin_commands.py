@@ -1,4 +1,4 @@
-"""Application facade for the three accepted M6-C administrative mutations."""
+"""Application facade for audited browser administration commands."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from autplay.domain.admin_commands import (
     MANAGED_ACCOUNT_RESTORED,
     MANAGED_ACCOUNT_SUSPENDED,
     MANAGED_DEVICE_REVOKED,
+    WAITING_JOB_CANCELLED,
     AdminCommand,
 )
 from autplay.ports.admin_commands import AdminCommandRepository
@@ -22,6 +23,9 @@ class AdminCommandService:
             action="web.enrollment_invitation_cancelled",
             target_type="ENROLLMENT_INVITATION",
         )
+
+    def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(command, action=WAITING_JOB_CANCELLED, target_type="JOB")
 
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]:
         return self._repository.execute(

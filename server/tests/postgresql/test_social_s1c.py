@@ -242,6 +242,7 @@ def test_social_friend_presence_invite_and_active_room_block(database_url: str) 
 def test_wave_push_delivery_retries_and_skips_invalid_invitations(database_url: str) -> None:
     class FakePush:
         attempted: list[str]
+        origin = "https://push.example.test"
         status = 503
 
         def __init__(self) -> None:
@@ -251,6 +252,13 @@ def test_wave_push_delivery_retries_and_skips_invalid_invitations(database_url: 
             self, endpoint: str, public_key: str, auth_secret: str
         ) -> tuple[str, bytes, bytes]:
             return endpoint, b"p" * 65, b"a" * 16
+
+        def wake_for_friend_request(
+            self, topic: str, public_key: bytes, auth_secret: bytes, ttl: int
+        ) -> int:
+            assert 0 < ttl <= 900
+            self.attempted.append("friend:" + topic)
+            return 200
 
         def send(
             self,
@@ -278,7 +286,31 @@ def test_wave_push_delivery_retries_and_skips_invalid_invitations(database_url: 
             friend = _principal(session, "Friend", now)
             unregistered = _device_principal(session, friend.user_id, "Other phone", now)
             _instance(session, key, now)
-        _make_friends(social, host, friend, now)
+        social.update_wave_push(friend, now, ("topic-friend", "public", "auth"))
+        request: dict[str, object] = {
+            "operation_id": str(uuid4()),
+            "action": "SEND_REQUEST",
+            "contact_card": social.contact_card(friend, now),
+        }
+        social.command(host, request, now)
+        social.command(host, request, now)
+        inbound = social.snapshot(friend, now)["incoming_requests"]
+        assert isinstance(inbound, list) and len(inbound) == 1
+        assert inbound[0]["request_id"]
+        assert social.dispatch_friend_push(now)
+        assert not social.dispatch_friend_push(now)
+        assert push.attempted == ["friend:topic-friend"]
+        push.attempted.clear()
+        social.command(
+            friend,
+            {
+                "operation_id": str(uuid4()),
+                "action": "ACCEPT_REQUEST",
+                "target_account_id": str(host.user_id),
+            },
+            now,
+        )
+        assert social.snapshot(friend, now)["incoming_requests"] == []
         social.set_settings(
             friend,
             {

@@ -26,8 +26,14 @@ import uvicorn
 from autplay.adapters.postgresql.admin_commands import SqlAlchemyAdminCommandRepository
 from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.admin_views_runtime import SqlAlchemyAdminViewService
-from autplay.adapters.postgresql.models import DeviceRow, UserAccountRow, UserSessionRow
+from autplay.adapters.postgresql.models import (
+    AuditEventRow,
+    DeviceRow,
+    UserAccountRow,
+    UserSessionRow,
+)
 from autplay.adapters.postgresql.models.jobs import JobRow
+from autplay.adapters.postgresql.models.library import UserTrackRefRow
 from autplay.adapters.postgresql.models.public_id import PublicIdRegistrationRow
 from autplay.adapters.postgresql.web_admin_uow import SqlAlchemyWebAdminUnitOfWorkFactory
 from autplay.application.admin_commands import AdminCommandService
@@ -42,7 +48,7 @@ from fastapi import FastAPI
 from fastapi.responses import Response
 from playwright.sync_api import Browser, Page, expect, sync_playwright
 from psycopg import Connection
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -261,7 +267,26 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             metric_clock += 7 * 60
             assert page.request.get(f"{base_url}/api/v1/test-traffic").status == 204
             oldest_created_at = now - timedelta(hours=3, minutes=15)
+            queued_job, track_ref = uuid4(), uuid4()
             with sessions.begin() as session:
+                session.add(
+                    UserTrackRefRow(
+                        user_track_ref_id=track_ref,
+                        user_id=user_id,
+                        raw_artist="Fixture Artist",
+                        raw_title="Queue Song",
+                    )
+                )
+                session.add(
+                    JobRow(
+                        job_id=queued_job,
+                        job_type="music.metadata.enrich",
+                        schema_version=1,
+                        user_id=user_id,
+                        created_at=now - timedelta(minutes=45),
+                        payload={"user_track_ref_id": str(track_ref)},
+                    )
+                )
                 session.add_all(
                     [
                         JobRow(
@@ -277,6 +302,9 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                             user_id=example_id,
                             state="RETRY_WAIT",
                             created_at=oldest_created_at,
+                            scheduled_at=now + timedelta(minutes=10),
+                            attempt_count=2,
+                            payload={"diagnostic": "private queue payload"},
                         ),
                         JobRow(
                             job_type="vault.ingest",
@@ -288,12 +316,53 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                         ),
                     ]
                 )
+                session.add(
+                    JobRow(
+                        job_type="discovery.acquire",
+                        schema_version=1,
+                        user_id=example_id,
+                        state="RETRY_WAIT",
+                        resource_waiting=True,
+                    )
+                )
+                session.add_all(
+                    [
+                        JobRow(
+                            job_type="music.metadata.enrich",
+                            schema_version=1,
+                            user_id=user_id,
+                        )
+                        for _ in range(3)
+                    ]
+                )
             successful_at = now - timedelta(hours=5)
             (backups.root / "last-success.json").write_text(
                 json.dumps({"schema_version": 1, "completed_at": successful_at.isoformat()}),
                 encoding="utf-8",
             )
-            expect(queue.locator(".health-value")).to_contain_text("3 h", timeout=25_000)
+            summary = queue.locator("summary")
+            expect(summary).to_have_text("Oldest jobs", timeout=25_000)
+            queue_counts = queue.locator(":scope > .health-metrics dd")
+            expect(queue_counts).to_have_text(["5", "1", "1"])
+            jobs = queue.locator(".queue-job-list > li")
+            expect(jobs.first).to_be_hidden()
+            summary.click()
+            expect(jobs).to_have_count(5)
+            expect(jobs.first).to_contain_text("library.import")
+            expect(jobs.first.locator("time").first).to_have_attribute(
+                "datetime", oldest_created_at.isoformat()
+            )
+            expect(jobs.first.locator("dd").last).to_have_text("2")
+            assert "private queue payload" not in page.content()
+            with sessions.begin() as session:
+                session.execute(
+                    update(JobRow)
+                    .where(JobRow.user_id == example_id, JobRow.job_type == "library.import")
+                    .values(attempt_count=3)
+                )
+            expect(jobs.first.locator("dd").last).to_have_text("3", timeout=25_000)
+            expect(queue.locator("details")).to_have_attribute("open", "")
+            expect(summary).to_be_focused()
             expect(backup.locator("time")).to_have_attribute("datetime", successful_at.isoformat())
             expect(vault.locator(".health-warning")).to_contain_text("below the configured reserve")
             expect(vault).to_have_attribute("data-tone", "warn")
@@ -301,10 +370,28 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             expect(page.locator("[data-api-p95]")).to_contain_text("ms")
             expect(page.locator(".api-chart-latency rect")).to_have_count(3)
             screenshots.append(_screenshot(page, "desktop-dashboard-en.png"))
+            queue.get_by_role("link", name="View full queue").click()
+            page.wait_for_url("**/admin/job-queue?lang=en")
+            row = page.locator(".queue-job-list > li").filter(has_text="Queue Song")
+            expect(row).to_contain_text("Enrich track metadata")
+            row.get_by_role("link", name="Remove from queue").click()
+            expect(page.locator("main")).to_contain_text("Fixture Artist · Queue Song")
+            page.get_by_role("button", name="Remove from queue").click()
+            page.wait_for_url("**/admin/job-queue?lang=en")
+            expect(row).to_have_count(0)
+            with sessions() as session:
+                cancelled = session.get(JobRow, queued_job)
+                assert cancelled is not None and cancelled.state == "CANCELLED"
+                recorded = session.scalar(
+                    select(AuditEventRow).where(AuditEventRow.target_id == queued_job)
+                )
+                assert recorded is not None and recorded.action == "web.waiting_job_cancelled"
             page.goto(f"{base_url}/admin/?lang=ru", wait_until="networkidle")
             assert backup.get_by_text("Последний успешный бэкап").is_visible()
             screenshots.append(_screenshot(page, "desktop-dashboard-ru.png"))
             page.set_viewport_size({"width": 390, "height": 844})
+            queue.get_by_text("Старейшие задачи", exact=True).click()
+            assert queue.evaluate("(card) => card.offsetWidth === card.parentElement.clientWidth")
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             screenshots.append(_screenshot(page, "mobile-dashboard-ru.png"))
             page.set_viewport_size({"width": 1440, "height": 1000})

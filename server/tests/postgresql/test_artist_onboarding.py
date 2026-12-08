@@ -32,7 +32,11 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
         with sessions.begin() as session:
             chosen_ref, _ = _track(session, uploader, title="New song", artist="Chosen")
         publish_audio(sessions, uploader, chosen_ref)
-        assert welcome.pending(listener)
+        assert welcome.status(listener) == {
+            "pending": True,
+            "required_count": 0,
+            "imported_artist_ids": [],
+        }
         assert welcome.browse(listener, None, "", []) == []
         with sessions.begin() as session:
             session.execute(text("UPDATE catalog.recording SET identity_status='ACTIVE'"))
@@ -96,9 +100,15 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
         assert welcome.browse(listener, chosen, "", [guest]) == []
         with pytest.raises(ValueError, match="artist_unavailable"):
             welcome.finish(listener, [uuid4()])
-        welcome.finish(listener, [chosen])
+        state = welcome.status(listener)
+        assert state["required_count"] == 3
+        assert state["imported_artist_ids"] == [roots[0]["id"]]
+        with pytest.raises(ValueError, match="more_artists_required"):
+            welcome.finish(listener, [chosen, UUID(roots[0]["id"])], require_minimum=True)
+        assert welcome.status(listener)["pending"]
+        welcome.finish(listener, [chosen, guest], require_minimum=True)
         welcome.finish(listener, [])
-        assert not welcome.pending(listener) and welcome.pending(other)
+        assert not welcome.status(listener)["pending"] and welcome.status(other)["pending"]
         runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="2")
         service = RecommendationService(
             snapshots=runtime,
@@ -149,7 +159,7 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
                 == 0
             )
         welcome.finish(other, [])
-        assert not welcome.pending(other)
+        assert not welcome.status(other)["pending"]
         with sessions.begin() as session:
             session.execute(
                 text(
@@ -162,6 +172,15 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
             row["track"] != "Familiar track" for row in welcome.browse(listener, None, "", [])
         )
         assert len(service.recommend(query).items) == 1
+        assert [row["id"] for row in welcome.saved_artists(listener)] == [str(chosen), str(guest)]
+        assert welcome.saved_artists(other) == []
+        welcome.finish(other, [chosen], replace_existing=True)
+        assert [row["id"] for row in welcome.saved_artists(other)] == [str(chosen)]
+        welcome.finish(listener, [UUID(roots[0]["id"])], replace_existing=True)
+        assert [row["id"] for row in welcome.saved_artists(listener)] == [roots[0]["id"]]
+        assert [row.recording_id for row in service.recommend(query).items] == [
+            result.items[1].recording_id
+        ]
     finally:
         engine.dispose()
 
@@ -190,13 +209,30 @@ def test_artist_welcome_http_uses_authenticated_account(database_url: str) -> No
     route = "/api/v1/artist-onboarding"
     with TestClient(app) as client:
         assert client.get(route).status_code == 401
+        assert client.get(route + "/preferences").status_code == 401
+        assert client.put(route + "/preferences", json={"artists": []}).status_code == 401
         client.headers.update({"Authorization": "Bearer good"})
-        assert client.get(route).json() == {"pending": True}
+        assert client.get(route).json() == {
+            "pending": True,
+            "required_count": 0,
+            "imported_artist_ids": [],
+        }
         assert client.post(route + "/browse", json={"query": ""}).json() == {"artists": []}
         assert (
             client.post(route + "/finish", json={"artists": [], "owner": str(uuid4())}).status_code
             == 422
         )
         assert client.post(route + "/finish", json={"artists": [str(uuid4())]}).status_code == 409
-        assert client.post(route + "/finish", json={"artists": []}).json() == {"pending": False}
-        assert client.get(route).json() == {"pending": False}
+        assert client.post(
+            route + "/finish", json={"artists": [], "require_minimum": True}
+        ).json() == {"pending": False}
+        assert client.get(route).json() == {
+            "pending": False,
+            "required_count": 0,
+            "imported_artist_ids": [],
+        }
+        assert client.get(route + "/preferences").json() == {"artists": []}
+        assert (
+            client.put(route + "/preferences", json={"artists": [str(uuid4())]}).status_code == 409
+        )
+        assert client.put(route + "/preferences", json={"artists": []}).json() == {"pending": False}
