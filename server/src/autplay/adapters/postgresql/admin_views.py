@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import SQLColumnExpression, and_, false, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import (
+    Select,
+    SQLColumnExpression,
+    and_,
+    case,
+    false,
+    func,
+    literal,
+    or_,
+    select,
+    tuple_,
+)
+from sqlalchemy.orm import Session, load_only
 from sqlalchemy.sql.elements import ColumnElement
 
 from autplay.adapters.postgresql.models.account import DeviceRow, UserSessionRow
 from autplay.adapters.postgresql.models.audit import AuditEventRow
 from autplay.adapters.postgresql.models.importing import ImportEntryRow, ImportJobRow
 from autplay.adapters.postgresql.models.jobs import JobRow
+from autplay.adapters.postgresql.models.library import UserTrackRefRow
 from autplay.adapters.postgresql.models.profile_pairing import (
     EnrollmentInvitationRow,
     ServerInstanceRow,
@@ -25,6 +38,7 @@ from autplay.adapters.postgresql.models.vault import (
 )
 from autplay.adapters.postgresql.models.web_admin import WebSessionRow
 from autplay.adapters.postgresql.models.worker_health import WorkerHealthRow
+from autplay.domain.admin_commands import QUEUE_CANCELLABLE_TYPES
 from autplay.domain.admin_views import (
     AdminAuditItem,
     AdminConfirmationTarget,
@@ -33,14 +47,17 @@ from autplay.domain.admin_views import (
     AdminImportItem,
     AdminInvitationItem,
     AdminJobItem,
+    AdminJobQueue,
     AdminPage,
     AdminReviewItem,
     AdminSessionFilters,
     AdminSessionItem,
     AdminUnavailable,
     AdminVaultStatus,
+    AdminWaitingJob,
     AdminWorkerHealth,
 )
+from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor, WebAdminError
 
 from .admin_vault_issues import vault_issue_groups
@@ -119,11 +136,91 @@ class PostgreSqlAdminViews:
             vault_status=vault_status,
             worker=worker,
             vault=vault,
+            queue=self._job_queue(actor),
+        )
+
+    def _job_queue(self, actor: WebActor) -> AdminJobQueue:
+        # Count all visible waiting jobs before limiting the oldest sample.
+        query = _waiting_jobs(actor).add_columns(
+            func.count().filter(JobRow.state == "QUEUED").over().label("queued"),
+            func.count()
+            .filter(JobRow.state == "RETRY_WAIT", ~JobRow.resource_waiting)
+            .over()
+            .label("retry_wait"),
+            func.count().filter(JobRow.resource_waiting).over().label("resource_wait"),
+        )
+        rows = self._session.execute(
+            query.order_by(JobRow.created_at, JobRow.job_id).limit(5)
+        ).all()
+        if not rows:
+            return AdminJobQueue()
+        counts = rows[0]
+        return AdminJobQueue(
+            queued=counts.queued,
+            retry_wait=counts.retry_wait,
+            resource_wait=counts.resource_wait,
+            oldest_jobs=self._waiting_job_items([(row[0], row[1]) for row in rows]),
+        )
+
+    def waiting_jobs(self, actor: WebActor, *, limit: int, after: str | None = None) -> AdminPage:
+        query = _waiting_jobs(actor)
+        if after is not None:
+            marker_id = _cursor(after)
+            marker = select(JobRow.created_at).where(JobRow.job_id == marker_id)
+            if actor.role is not AccountRole.OWNER:
+                marker = marker.where(JobRow.user_id == actor.user_id)
+            query = query.where(
+                tuple_(JobRow.created_at, JobRow.job_id)
+                > tuple_(marker.correlate(None).scalar_subquery(), literal(marker_id))
+            )
+        rows = self._session.execute(
+            query.order_by(JobRow.created_at, JobRow.job_id).limit(limit + 1)
+        ).all()
+        return AdminPage(
+            self._waiting_job_items([(row[0], row[1]) for row in rows[:limit]]),
+            str(rows[limit - 1][0].job_id) if len(rows) > limit else None,
+        )
+
+    def _waiting_job_items(
+        self, rows: Sequence[tuple[JobRow, str | None]]
+    ) -> tuple[AdminWaitingJob, ...]:
+        references = {row.job_id: _track_ref(ref) for row, ref in rows if ref}
+        reference_ids = {ref for ref in references.values() if ref is not None}
+        tracks: dict[tuple[UUID | None, UUID | None], str] = {}
+        if reference_ids:
+            tracks = {
+                (ref.user_id, ref.user_track_ref_id): " · ".join(
+                    value for value in (ref.raw_artist, ref.raw_title) if value
+                )
+                for ref in self._session.execute(
+                    select(
+                        UserTrackRefRow.user_id,
+                        UserTrackRefRow.user_track_ref_id,
+                        UserTrackRefRow.raw_artist,
+                        UserTrackRefRow.raw_title,
+                    ).where(
+                        UserTrackRefRow.user_track_ref_id.in_(reference_ids),
+                        UserTrackRefRow.deleted_at.is_(None),
+                    )
+                )
+            }
+        return tuple(
+            _waiting_job(row, tracks.get((row.user_id, references.get(row.job_id))))
+            for row, _ in rows
         )
 
     def confirmation_target(
         self, actor: WebActor, action: str, target_id: UUID
     ) -> AdminConfirmationTarget:
+        if action == "job":
+            row = self._session.execute(
+                _waiting_jobs(actor).where(JobRow.job_id == target_id)
+            ).one_or_none()
+            if row is not None:
+                job = self._waiting_job_items([(row[0], row[1])])[0]
+                if job.can_cancel:
+                    return AdminConfirmationTarget(job.job_id, "JOB", job.kind, job.track)
+            raise WebAdminError("forbidden")
         if action == "logout-current" and target_id == actor.web_session_id:
             return AdminConfirmationTarget(target_id, "CURRENT_BROWSER_SESSION")
         if action == "logout-all" and target_id == actor.user_id:
@@ -432,6 +529,57 @@ class PostgreSqlAdminViews:
     def recovery(self, actor: WebActor) -> AdminUnavailable:
         del actor
         return AdminUnavailable("recovery_evidence_unavailable")
+
+
+def _waiting_jobs(actor: WebActor) -> Select[tuple[JobRow, str | None]]:
+    ref = case(
+        (JobRow.job_type == "music.metadata.enrich", JobRow.payload["user_track_ref_id"].astext),
+        (
+            JobRow.job_type.in_(("music.collection.track", "music.playlist.track")),
+            JobRow.payload["ref"].astext,
+        ),
+    )
+    query = (
+        select(JobRow, ref)
+        .options(
+            load_only(
+                JobRow.job_id,
+                JobRow.job_type,
+                JobRow.schema_version,
+                JobRow.state,
+                JobRow.created_at,
+                JobRow.scheduled_at,
+                JobRow.attempt_count,
+                JobRow.resource_waiting,
+                JobRow.user_id,
+            )
+        )
+        .where(JobRow.state.in_(("QUEUED", "RETRY_WAIT")))
+    )
+    if actor.role is not AccountRole.OWNER:
+        query = query.where(JobRow.user_id == actor.user_id)
+    return query
+
+
+def _track_ref(raw: str) -> UUID | None:
+    try:
+        return UUID(raw)
+    except ValueError:
+        return None
+
+
+def _waiting_job(row: JobRow, track: str | None) -> AdminWaitingJob:
+    return AdminWaitingJob(
+        row.job_id,
+        row.job_type,
+        row.state,
+        row.created_at,
+        row.scheduled_at,
+        row.attempt_count,
+        row.resource_waiting,
+        row.schema_version == 1 and row.job_type in QUEUE_CANCELLABLE_TYPES,
+        track or None,
+    )
 
 
 def _session_conditions(

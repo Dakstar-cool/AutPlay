@@ -6,7 +6,7 @@ import kotlin.coroutines.coroutineContext
 
 enum class PortableAccountDataSyncOutcome { COMPLETE, CONTINUE }
 
-/** One finite pass: bounded capture, upload, six remote sources, then a final upload. */
+/** One finite pass with bounded capture, download, and upload. */
 class PortableAccountDataSync(
     private val repository: PortableAccountDataRepository,
     private val transport: PortableAccountDataTransport,
@@ -24,6 +24,44 @@ class PortableAccountDataSync(
         var pages = 0
         val started = monotonicNanos()
         fun exhausted(): Boolean = pages >= maxPages || monotonicNanos() - started >= TimeUnit.MILLISECONDS.toNanos(deadlineMs)
+        val artistSource = PortableAccountDataCodec.ARTIST_PREFERENCES_SOURCE
+        val artistCursor = "remote:$artistSource"
+        var artistSupported = true
+        while (!repository.cursor(accountId, profileId, artistCursor).complete) {
+            coroutineContext.ensureActive()
+            if (exhausted()) return PortableAccountDataSyncOutcome.CONTINUE
+            val cursor = repository.cursor(accountId, profileId, artistCursor)
+            val page = try {
+                transport.download(accountId, artistSource, PortableDataCursor(cursor.cursorTime, cursor.cursorId))
+            } catch (error: PortableAccountDataException) {
+                // Older servers only understand the original sources. Keep the edits for a future pass.
+                if (error.code != "account_request_invalid") throw error
+                artistSupported = false
+                break
+            }
+            repository.applyPage(accountId, profileId, artistSource, page)
+            pages++
+        }
+        if (artistSupported) {
+            while (!repository.legacyArtistPreferencesCaptured(accountId)) {
+                if (exhausted()) return PortableAccountDataSyncOutcome.CONTINUE
+                val complete = repository.captureLegacyArtistPreferences(accountId)
+                pages++
+                if (complete) break
+            }
+            while (true) {
+                if (exhausted()) return PortableAccountDataSyncOutcome.CONTINUE
+                if (repository.captureArtistAliases(accountId, profileId)) break
+                pages++
+            }
+            while (true) {
+                val page = repository.uploadPage(accountId, profileId, artistPreferences = true) ?: break
+                if (exhausted()) return PortableAccountDataSyncOutcome.CONTINUE
+                transport.upload(accountId, page.records)
+                repository.acknowledgeUpload(accountId, profileId, page.throughRevision, artistPreferences = true)
+                pages++
+            }
+        }
         for (scope in scopes.sortedBy { it.profileId }) for (kind in PortableAccountDataRepository.localKinds) {
             while (!repository.cursor(accountId, profileId, "local:${scope.profileId}:$kind").complete) {
                 coroutineContext.ensureActive()
@@ -34,11 +72,10 @@ class PortableAccountDataSync(
         suspend fun upload(): Boolean {
             while (true) {
                 coroutineContext.ensureActive()
-                val records = repository.uploadPage(accountId, profileId)
-                if (records.isEmpty()) return true
+                val page = repository.uploadPage(accountId, profileId) ?: return true
                 if (exhausted()) return false
-                transport.upload(accountId, records.map(PortableAccountDataRepository::decode))
-                repository.acknowledgeUpload(accountId, profileId, records.maxOf { it.revision }); pages++
+                transport.upload(accountId, page.records)
+                repository.acknowledgeUpload(accountId, profileId, page.throughRevision); pages++
             }
         }
         if (!upload()) return PortableAccountDataSyncOutcome.CONTINUE

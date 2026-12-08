@@ -62,6 +62,7 @@ class SelfPairingRecipientRuntime(
     private val appVersion: String,
     private val now: () -> Instant = Instant::now,
     private val allowDevelopmentHttp: Boolean = false,
+    private val hasPreviousSignIn: suspend (SelfPairingIdentity) -> Boolean = { false },
 ) {
     private val store = SelfPairingPendingStore(credentials)
     private val mutex = Mutex()
@@ -87,6 +88,7 @@ class SelfPairingRecipientRuntime(
                     doc.apiOrigin == qr.identity.apiOrigin && doc.streamOrigin == qr.identity.streamOrigin &&
                     doc.expiresAt.isAfter(now())) { "SELF_PAIRING_IDENTITY_CHANGED" }
                 require(SelfPairingProof.hash(doc.identityPublicKeySpki) == qr.identity.thumbprint)
+                require(!hasPreviousSignIn(qr.identity)) { "SELF_PAIRING_REUSE_SIGN_IN" }
                 proposal?.close()
                 proposal = Proposal(qr, doc.identityPublicKeySpki.copyOf())
                 mutable.value = SelfPairingRecipientState.AwaitingTrust(doc.labelHint, qr.identity, qr.expiresAt)
@@ -370,7 +372,7 @@ class SelfPairingRecipientRuntime(
     private companion object {
         val OWNER = FirstBindCeremonyOwner.SELF_DEVICE_PAIRING
         val ROLE = SelfPairingRole.RECIPIENT
-        val SAFE_ERRORS = setOf("ACCOUNT_CONNECTION_OUTCOME_PENDING", "ACCOUNT_IDENTITY_CONFLICT", "FIRST_BIND_CEREMONY_BUSY", "SELF_PAIRING_RESUME_REQUIRED", "SELF_PAIRING_ACTIVE_PROFILE_FORBIDDEN", "SELF_PAIRING_DISCOVERY_REQUIRED", "SELF_PAIRING_IDENTITY_CHANGED", "SELF_PAIRING_EXPIRED", "SELF_PAIRING_KEY_LOST", "SELF_PAIRING_BINDING_PENDING", "SELF_PAIRING_SOURCE_CANCEL_REQUIRED")
+        val SAFE_ERRORS = setOf("ACCOUNT_CONNECTION_OUTCOME_PENDING", "ACCOUNT_IDENTITY_CONFLICT", "FIRST_BIND_CEREMONY_BUSY", "SELF_PAIRING_RESUME_REQUIRED", "SELF_PAIRING_ACTIVE_PROFILE_FORBIDDEN", "SELF_PAIRING_DISCOVERY_REQUIRED", "SELF_PAIRING_IDENTITY_CHANGED", "SELF_PAIRING_EXPIRED", "SELF_PAIRING_KEY_LOST", "SELF_PAIRING_BINDING_PENDING", "SELF_PAIRING_SOURCE_CANCEL_REQUIRED", "SELF_PAIRING_REUSE_SIGN_IN")
         fun b64(value: ByteArray): String = Base64.getEncoder().encodeToString(value)
     }
 }

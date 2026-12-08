@@ -6,6 +6,7 @@ import app.autplay.application.artist.RoomArtistCatalogPort
 import app.autplay.application.artist.TrackTitleQuery
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.observeCollectionFavorites
 import app.autplay.application.artist.artistScope
 import app.autplay.ui.CoreArtistUiItem
 import app.autplay.ui.CoreCollectionUiItem
@@ -25,6 +26,7 @@ internal class PersonalLibrarySearch(
     private val artists: RoomArtistCatalogPort,
     private val profile: String?,
     private val preferenceOwner: String = profile ?: "legacy-unscoped",
+    private val ownerUserId: String? = null,
 ) {
     fun find(section: LibrarySection, filter: LibraryFilter, query: String): Flow<LibraryScreenUiState> {
         val state = LibraryScreenUiState(localMode = profile == null, tracks = emptyList(), section = section, filter = filter)
@@ -36,7 +38,8 @@ internal class PersonalLibrarySearch(
         fun matchesCredit(credit: String?) = credit != null && artistQuery in artistSearchKey(credit)
         val results = when (section) {
             LibrarySection.Tracks -> {
-                val tracks = if (filter == LibraryFilter.Removed) library.removedLibraryEntries(profile) else library.libraryEntries(profile)
+                val tracks = if (filter == LibraryFilter.Removed) library.removedLibraryEntries(profile)
+                    else library.libraryEntries(profile, ownerUserId = ownerUserId)
                 tracks.map { rows ->
                 state.copy(tracks = rows.filter { (filter != LibraryFilter.Loved || it.loved) &&
                     (filter != LibraryFilter.OnDevice || it.onDevice) &&
@@ -60,7 +63,7 @@ internal class PersonalLibrarySearch(
             }
             else -> flowOf(state)
         }
-        return kotlinx.coroutines.flow.combine(results, database.collectionPreferences().observeFavorites(preferenceOwner)) { rows, saved ->
+        return kotlinx.coroutines.flow.combine(results, database.observeCollectionFavorites(preferenceOwner, profile)) { rows, saved ->
             rows.withSavedCollections(saved.filter {
                 if (it.kind == "artist") app.autplay.application.artist.artistNameMatches(it.label.orEmpty(), query) else matches(it.label)
             })

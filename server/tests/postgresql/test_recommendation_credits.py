@@ -14,7 +14,7 @@ from autplay.adapters.postgresql.models import (
     UserTrackPreferenceRow,
     UserTrackRefRow,
 )
-from autplay.adapters.postgresql.recommendation_credits import credit_acts
+from autplay.adapters.postgresql.recommendation_credits import credit_acts, unstructured_credit_keys
 from autplay.adapters.postgresql.recommendations import SqlAlchemyRecommendationRuntime
 from autplay.application.music_library import MusicLibraryService
 from autplay.domain.recommendations import RecommendationQuery, RecommendationSurface
@@ -73,6 +73,7 @@ def test_catalog_group_guest_billing_and_unresolved_names(database_url: str) -> 
             fit = _credit(session, (group, "PRIMARY"), (guest, "FEATURED"))
             partial = _credit(session, (group, "PRIMARY"), (uncertain, "FEATURED"))
             unlisted = _credit(session)
+            duplicate_label = _credit(session)
             for title in ("First", "Second"):
                 session.add(
                     ReleaseGroupRow(
@@ -86,6 +87,12 @@ def test_catalog_group_guest_billing_and_unresolved_names(database_url: str) -> 
             assert credit_acts(session, [str(fit), str(partial), str(unlisted)]) == {
                 str(fit): (str(group), str(guest))
             }
+            fallback = unstructured_credit_keys(
+                session, [str(fit), str(partial), str(unlisted), str(duplicate_label)]
+            )
+            assert set(fallback) == {str(unlisted), str(duplicate_label)}
+            assert fallback[str(unlisted)].startswith("name:")
+            assert fallback[str(unlisted)] == fallback[str(duplicate_label)]
     finally:
         engine.dispose()
 
@@ -164,7 +171,8 @@ def test_duo_evidence_across_catalog_and_frozen_like_replay(database_url: str) -
         service = build_recommendation_service(engine)
         query = RecommendationQuery(owner, RecommendationSurface.RECOMMENDATIONS, exploration=0)
         response = service.recommend(query)
-        assert response.request.pipeline.version == "3"
+        assert response.request.pipeline.version == "5"
+        assert service.recommend(query, pipeline_version="3").items == response.items
         assert [item.artist_key for item in response.items] == list(
             map(str, (fit, reversed_duo, solo))
         )

@@ -22,7 +22,8 @@
         "PREFERENCE",
         "PLAYLIST",
         "PLAYLIST_ENTRY",
-        "TASTE"
+        "TASTE",
+        "ARTIST_PREFERENCE"
       ]
     },
     "document": {
@@ -73,6 +74,16 @@
     {
       "properties": {
         "kind": {
+          "const": "ARTIST_PREFERENCE"
+        },
+        "document": {
+          "$ref": "#/$defs/ARTIST_PREFERENCE"
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": {
           "const": "TASTE"
         },
         "document": {
@@ -82,6 +93,38 @@
     }
   ],
   "$defs": {
+    "ARTIST_PREFERENCE": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "updated_at_ms", "artist_key", "name", "liked"],
+      "properties": {
+        "version": {"const": 1, "type": "integer"},
+        "updated_at_ms": {"type": "integer", "minimum": 0, "maximum": 8640000000000000},
+        "artist_key": {
+          "type": "string",
+          "pattern": "^(?:(?:mb:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|tag:[^\\u0000-\\u001f]{1,2000})$(?![\\s\\S])"
+        },
+        "name": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 2000,
+          "pattern": "^[^\\u0000-\\u001f]+$(?![\\s\\S])"
+        },
+        "liked": {"type": "boolean"},
+        "artist_aliases": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$(?![\\s\\S])"
+          }
+        }
+      },
+      "if": {"required": ["artist_aliases"]},
+      "then": {"properties": {"artist_key": {"pattern": "^mb:"}}}
+    },
     "LISTENING": {
       "type": "object",
       "additionalProperties": false,

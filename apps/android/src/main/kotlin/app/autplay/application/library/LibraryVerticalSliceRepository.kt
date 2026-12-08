@@ -1,5 +1,6 @@
 package app.autplay.application.library
 
+import androidx.room3.withReadTransaction
 import androidx.room3.withWriteTransaction
 import app.autplay.application.importing.ContentUriInspection
 import app.autplay.application.importing.ContentUriStatus
@@ -7,6 +8,9 @@ import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.P04ClientEventHashInput
 import app.autplay.application.sync.P04ClientEventHasher
 import app.autplay.application.sync.P07PayloadCodec
+import app.autplay.application.sync.PlaylistOrderChoice
+import app.autplay.application.sync.PlaylistOrderConflict
+import app.autplay.application.sync.RemotePlaylistPosition
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.JournalLineageEntity
 import app.autplay.data.local.entity.LibraryEntryEntity
@@ -21,6 +25,7 @@ import app.autplay.data.local.entity.PlaylistEntryEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.application.search.refreshTrackSearch
+import app.autplay.data.local.entity.SyncConflictEntity
 import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
@@ -33,12 +38,15 @@ import app.autplay.domain.library.PlaylistPositionKeys
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 enum class LocalSliceErrorCode { NOT_FOUND, REMOVED, INVALID_URI_STATE, TOO_MANY_ENTRIES }
 class LocalSliceException(val code: LocalSliceErrorCode) : IllegalStateException(code.name)
@@ -72,6 +80,11 @@ class LibraryVerticalSliceRepository(
             val sequence = database.journalDao().allocateSequence(lineage.lineageId)
             database.journalDao().insert(journal(lineage, binding, eventId, source.eventType, source.aggregateType, LocalId(source.aggregateLocalId), sequence, source.payloadJson, source.occurredAtMs, observedVersion(source.aggregateType, source.aggregateLocalId)))
             markMaterializedDomain(source.eventType, source.aggregateType, source.aggregateLocalId, source.payloadJson, sequence, binding.serverProfileId.value)
+            if (source.eventType == "LISTENING_EVENT_RECORDED") {
+                database.syncDao().markApplied(app.autplay.data.local.entity.AppliedServerEventEntity(
+                    binding.serverProfileId.value, eventId.value, null, now,
+                ))
+            }
             check(database.journalDao().linkOutboxMaterialized(source.localChangeId, eventId.value, now) == 1) { "OUTBOX_LINK_RACE" }
             SliceMutationResult(eventId, true, sequence)
         }
@@ -282,10 +295,17 @@ class LibraryVerticalSliceRepository(
             database.playlistDao().upsertEntries(entries.map { it.copy(removedAtMs = now, activePositionKey = null, syncState = sync(bound), lastLocalSequence = sequence) })
         }
 
-    suspend fun addPlaylistEntry(binding: ClientEventBinding?, playlistId: LocalId, entryId: LocalId, trackRefId: LocalId, changeId: LocalId, beforeEntryId: LocalId?, attributionJson: String?, now: Long): SliceMutationResult =
-        database.withWriteTransaction {
-            writePlaylistEntry(binding, playlistId, entryId, trackRefId, changeId, beforeEntryId, attributionJson, now)
-        }.also { scheduleSync(binding, it) }
+    suspend fun addPlaylistEntry(
+        binding: ClientEventBinding?, playlistId: LocalId, entryId: LocalId, trackRefId: LocalId, changeId: LocalId,
+        beforeEntryId: LocalId?, attributionJson: String?, now: Long, prepend: Boolean = false,
+    ): SliceMutationResult = database.withWriteTransaction {
+        require(!prepend || beforeEntryId == null)
+        val before = if (prepend) {
+            database.playlistDao().activeEntryList(playlistId.value, 1).firstOrNull()
+                ?.let { LocalId(it.localPlaylistEntryId) }
+        } else beforeEntryId
+        writePlaylistEntry(binding, playlistId, entryId, trackRefId, changeId, before, attributionJson, now)
+    }.also { scheduleSync(binding, it) }
 
     private suspend fun writePlaylistEntry(binding: ClientEventBinding?, playlistId: LocalId, entryId: LocalId, trackRefId: LocalId, changeId: LocalId, beforeEntryId: LocalId?, attributionJson: String?, now: Long): SliceMutationResult {
         val attribution = attributionJson?.let(::validateAttribution)
@@ -296,6 +316,7 @@ class LibraryVerticalSliceRepository(
         val track = database.libraryDao().trackRef(trackRefId.value) ?: missing()
         ensureOwned(binding, track.serverProfileId)
         if (track.deletedAtMs != null) removed()
+        val before = beforeEntryId?.let { beforeEntry(playlistId.value, playlist.serverProfileId, it) }
         val payload = kotlinx.serialization.json.buildJsonObject {
             put("attribution", attribution?.let(Json::parseToJsonElement) ?: kotlinx.serialization.json.JsonNull)
             put("local_playlist_entry_id", JsonPrimitive(entryId.value))
@@ -304,25 +325,11 @@ class LibraryVerticalSliceRepository(
             put("before_local_playlist_entry_id", JsonPrimitive(beforeEntryId?.value))
             playlist.serverPlaylistId?.let { put("playlist_id", JsonPrimitive(it)) }
             track.serverUserTrackRefId?.let { put("user_track_ref_id", JsonPrimitive(it)) }
-            beforeEntryId?.let { before ->
-                val target = dao.entry(before.value) ?: missing()
-                require(target.localPlaylistId == playlistId.value && target.removedAtMs == null)
-                target.serverPlaylistEntryId?.let { put("before_playlist_entry_id", JsonPrimitive(it)) }
-            }
+            before?.serverPlaylistEntryId?.let { put("before_playlist_entry_id", JsonPrimitive(it)) }
         }.toString()
         return writeMutation(binding, changeId, "PLAYLIST_ENTRY_UPSERTED", "PLAYLIST_ENTRY", entryId, now, { payload }) { sequence, bound ->
-            val active = database.playlistDao().activeEntryList(playlistId.value, MAX_PLAYLIST_ENTRIES)
-            if (active.size >= MAX_PLAYLIST_ENTRIES) tooMany()
-            val index = beforeEntryId?.let { id -> active.indexOfFirst { it.localPlaylistEntryId == id.value }.takeIf { it >= 0 } } ?: active.size
-            var ordered = active
-            var key = PlaylistPositionKeys.between(ordered.getOrNull(index - 1)?.activePositionKey, ordered.getOrNull(index)?.activePositionKey)
-            if (key == null) {
-                val keys = PlaylistPositionKeys.rebalance(ordered.map { it.localPlaylistEntryId })
-                ordered = ordered.map { it.copy(positionKey = keys.getValue(it.localPlaylistEntryId), activePositionKey = keys.getValue(it.localPlaylistEntryId)) }
-                database.playlistDao().upsertEntries(ordered)
-                key = PlaylistPositionKeys.between(ordered.getOrNull(index - 1)?.activePositionKey, ordered.getOrNull(index)?.activePositionKey)
-            }
-            checkNotNull(key)
+            if (dao.activeEntryCount(playlistId.value) >= MAX_PLAYLIST_ENTRIES) tooMany()
+            val key = positionForPlaylistEdit(playlistId.value, before, movingId = null)
             database.playlistDao().insertEntry(
                 PlaylistEntryEntity(
                     entryId.value, null, playlistId.value, trackRefId.value, key, key, null, now,
@@ -341,28 +348,118 @@ class LibraryVerticalSliceRepository(
         }
 
     suspend fun reorderPlaylistEntry(binding: ClientEventBinding?, entryId: LocalId, beforeEntryId: LocalId?, changeId: LocalId, now: Long): SliceMutationResult =
-        mutate(binding, changeId, "PLAYLIST_ENTRY_MOVED", "PLAYLIST_ENTRY", entryId, now, {
-            val before = beforeEntryId?.let { database.playlistDao().entry(it.value) ?: missing() }
+        database.withWriteTransaction {
+            val dao = database.playlistDao()
+            val row = dao.entry(entryId.value) ?: missing()
+            ensureOwned(binding, row.serverProfileId)
+            if (row.removedAtMs != null || dao.playlist(row.localPlaylistId)?.deletedAtMs != null) removed()
+            require(beforeEntryId != entryId)
+            val before = beforeEntryId?.let { beforeEntry(row.localPlaylistId, row.serverProfileId, it) }
             val key = if (before?.serverPlaylistEntryId != null) "before_playlist_entry_id" else "before_local_playlist_entry_id"
             val value = before?.serverPlaylistEntryId ?: beforeEntryId?.value
-            kotlinx.serialization.json.buildJsonObject { put(key, JsonPrimitive(value)) }.toString()
-        }) { sequence, bound ->
-            val row = database.playlistDao().entry(entryId.value) ?: missing()
-            ensureOwned(binding, row.serverProfileId)
-            if (row.removedAtMs != null) removed()
-            val active = database.playlistDao().activeEntryList(row.localPlaylistId, MAX_PLAYLIST_ENTRIES).filterNot { it.localPlaylistEntryId == entryId.value }
-            val index = beforeEntryId?.let { id -> active.indexOfFirst { it.localPlaylistEntryId == id.value }.takeIf { it >= 0 } } ?: active.size
-            var ordered = active
-            var key = PlaylistPositionKeys.between(ordered.getOrNull(index - 1)?.activePositionKey, ordered.getOrNull(index)?.activePositionKey)
-            if (key == null) {
-                val keys = PlaylistPositionKeys.rebalance(ordered.map { it.localPlaylistEntryId })
-                ordered = ordered.map { it.copy(positionKey = keys.getValue(it.localPlaylistEntryId), activePositionKey = keys.getValue(it.localPlaylistEntryId)) }
-                database.playlistDao().upsertEntries(ordered)
-                key = PlaylistPositionKeys.between(ordered.getOrNull(index - 1)?.activePositionKey, ordered.getOrNull(index)?.activePositionKey)
+            val payload = kotlinx.serialization.json.buildJsonObject { put(key, JsonPrimitive(value)) }.toString()
+            writeMutation(binding, changeId, "PLAYLIST_ENTRY_MOVED", "PLAYLIST_ENTRY", entryId, now, { payload }) { sequence, bound ->
+                val position = positionForPlaylistEdit(row.localPlaylistId, before, movingId = entryId.value)
+                dao.upsertEntry(row.copy(positionKey = position, activePositionKey = position,
+                    syncState = sync(bound), lastLocalSequence = sequence))
             }
-            checkNotNull(key)
-            database.playlistDao().upsertEntry(row.copy(positionKey = key, activePositionKey = key, syncState = sync(bound), lastLocalSequence = sequence))
+        }.also { scheduleSync(binding, it) }
+
+    internal fun observePlaylistOrderConflicts(profile: String): Flow<List<PlaylistOrderConflict>> =
+        database.syncDao().observePlaylistOrderConflicts(profile).map { conflicts ->
+            database.withReadTransaction { conflicts.mapNotNull { playlistOrderPreview(it) } }
         }
+
+    private suspend fun playlistOrderPreview(conflict: SyncConflictEntity): PlaylistOrderConflict? {
+        val remote = RemotePlaylistPosition.decode(conflict.serverSnapshotJson) ?: return null
+        val dao = database.playlistDao()
+        val entry = dao.entry(conflict.aggregateLocalId) ?: return null
+        val playlist = dao.playlist(entry.localPlaylistId) ?: return null
+        val local = entry.activePositionKey ?: return null
+        if (entry.serverProfileId != conflict.serverProfileId || entry.serverPlaylistEntryId == null ||
+            playlist.serverProfileId != conflict.serverProfileId || playlist.deletedAtMs != null ||
+            entry.syncState != "DIRTY" || entry.serverRowVersion?.let { it > remote.version } == true ||
+            database.syncDao().hasBlockingPlaylistConflict(conflict.serverProfileId, entry.localPlaylistEntryId)
+        ) return null
+        val localNext = dao.nextEntryAtPosition(entry.localPlaylistId, entry.localPlaylistEntryId, local)
+        val serverNext = dao.nextEntryAtPosition(entry.localPlaylistId, entry.localPlaylistEntryId, remote.key)
+        suspend fun title(trackRefId: String?): String? = trackRefId?.let {
+            database.libraryDao().trackRef(it)?.rawTitle?.takeIf(String::isNotBlank)
+        }
+        return PlaylistOrderConflict(
+            conflict.syncConflictId, playlist.name, title(entry.localUserTrackRefId), local, remote,
+            dao.positionInPlaylist(entry.localPlaylistId, entry.localPlaylistEntryId, local),
+            dao.positionInPlaylist(entry.localPlaylistId, entry.localPlaylistEntryId, remote.key),
+            localNext?.localPlaylistEntryId, title(localNext?.localUserTrackRefId),
+            serverNext?.localPlaylistEntryId, title(serverNext?.localUserTrackRefId),
+        )
+    }
+
+    internal suspend fun resolvePlaylistOrder(
+        binding: ClientEventBinding,
+        expected: PlaylistOrderConflict,
+        choice: PlaylistOrderChoice,
+        now: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val profile = binding.serverProfileId.value
+        var queued: SliceMutationResult? = null
+        val resolved = database.withWriteTransaction {
+            val conflicts = database.syncDao()
+            val conflict = conflicts.conflict(profile, expected.id) ?: return@withWriteTransaction false
+            if (conflict.reasonCode != "PLAYLIST_ORDER" || conflict.status != "OPEN" ||
+                playlistOrderPreview(conflict) != expected
+            ) return@withWriteTransaction false
+            val dao = database.playlistDao()
+            val entryId = conflict.aggregateLocalId
+            val row = dao.entry(entryId) ?: return@withWriteTransaction false
+            if (database.journalDao().hasPendingPlaylistEntryChange(profile, entryId)) {
+                return@withWriteTransaction false
+            }
+            val remote = expected.remotePosition
+            when (choice) {
+                PlaylistOrderChoice.Server -> {
+                    val next = dao.nextEntryAtPosition(row.localPlaylistId, entryId, remote.key)
+                    if (next?.activePositionKey == remote.key) return@withWriteTransaction false
+                    dao.upsertEntry(row.copy(positionKey = remote.key, activePositionKey = remote.key,
+                        serverRowVersion = remote.version, syncState = "CLEAN"))
+                }
+                PlaylistOrderChoice.Local -> {
+                    val next = expected.localNextId?.let { dao.entry(it) }
+                    val before = next?.serverPlaylistEntryId
+                    if (expected.localNextId != null && (before == null || next.serverProfileId != profile)) {
+                        return@withWriteTransaction false
+                    }
+                    val payload = JsonObject(mapOf("before_playlist_entry_id" to JsonPrimitive(before))).toString()
+                    // Journal a new move with the version the user reviewed. The original intent stays immutable.
+                    dao.upsertEntry(row.copy(serverRowVersion = remote.version))
+                    queued = writeMutation(binding, idFactory(), "PLAYLIST_ENTRY_MOVED", "PLAYLIST_ENTRY",
+                        LocalId(entryId), now, { payload }) { sequence, _ ->
+                        dao.upsertEntry(row.copy(serverRowVersion = remote.version, lastLocalSequence = sequence))
+                    }
+                }
+            }
+            val resolution = if (choice == PlaylistOrderChoice.Local) "LOCAL_WON_EXPLICIT" else "SERVER_WON_EXPLICIT"
+            conflicts.supersedeLegacyPlaylistOrderConflicts(profile, entryId, now)
+            conflicts.upsertConflict(conflict.copy(status = "RESOLVED",
+                resolutionJson = JsonObject(mapOf("resolution_state" to JsonPrimitive(resolution))).toString(),
+                resolvedAtMs = now))
+            true
+        }
+        queued?.let { scheduleSync(binding, it) }
+        return resolved
+    }
+
+    private suspend fun beforeEntry(playlistId: String, profile: String, id: LocalId): PlaylistEntryEntity {
+        val entry = database.playlistDao().entry(id.value) ?: missing()
+        require(entry.localPlaylistId == playlistId && entry.serverProfileId == profile && entry.removedAtMs == null)
+        return entry
+    }
+
+    private suspend fun positionForPlaylistEdit(playlistId: String, before: PlaylistEntryEntity?, movingId: String?): String {
+        val upper = before?.let { checkNotNull(it.activePositionKey) }
+        val lower = database.playlistDao().previousActivePosition(playlistId, upper, movingId)
+        return checkNotNull(playlistEditPositionBetween(lower, upper)) { "PLAYLIST_POSITION_LIMIT" }
+    }
 
     suspend fun recordListening(
         binding: ClientEventBinding?,
@@ -379,6 +476,7 @@ class LibraryVerticalSliceRepository(
         sessionStartPositionMs: Long? = null,
         sessionEndPositionMs: Long? = null,
         personalWaveFallback: Boolean = false,
+        playbackSource: String? = null,
     ): SliceMutationResult {
         require(playedMs in 0..604_800_000 && (durationMs == null || durationMs in 1..604_800_000))
         require(startedAtMs in 0..now)
@@ -402,6 +500,7 @@ class LibraryVerticalSliceRepository(
         val variationFields = buildString {
             if (surface != null) append(",\"variation_surface\":" + q(surface))
             if (kind != null) append(",\"variation_kind\":" + q(kind))
+            if (playbackSource != null) append(",\"playback_source\":" + q(playbackSource))
         }
         val ratio = durationMs?.let { (playedMs.toDouble() / it).coerceIn(0.0, 1.0) }
         val payload = "{\"completion_ratio\":${ratio ?: "null"},\"context\":${q(context)},\"event_origin\":${q(origin)},\"excluded_from_taste\":$excluded,\"explicit_feedback\":\"NONE\",\"interaction_type\":\"LISTENING_EVENT_RECORDED\",\"local_user_track_ref_id\":${q(trackRefId.value)},\"started_at_ms\":$startedAtMs$variationFields,\"played_ms\":$playedMs,\"recommendation\":${attribution ?: "null"},\"recording_id\":${track.serverRecordingId?.let(::q) ?: "null"},\"server_user_track_ref_id\":${track.serverUserTrackRefId?.let(::q) ?: "null"},\"track_duration_ms\":${durationMs ?: "null"}}"
@@ -553,8 +652,27 @@ class LibraryVerticalSliceRepository(
                 database.playlistDao().upsertEntry(entry.copy(syncState = "DIRTY", lastLocalSequence = sequence, serverProfileId = profileId))
             }
             "LISTENING_EVENT_RECORDED" to "LISTENING_EVENT" -> {
-                val event = database.historyDao().event(aggregateId) ?: missing()
-                database.historyDao().upsert(event.copy(syncState = "DIRTY", serverProfileId = profileId))
+                val history = database.historyDao()
+                val event = history.event(aggregateId)
+                if (event != null) {
+                    history.upsert(event.copy(syncState = "DIRTY", serverProfileId = profileId))
+                } else {
+                    // The immutable outbox is still available after the recent history row has been folded.
+                    val source = database.journalDao().outbox(aggregateId)
+                    if (source != null) {
+                        val played = parsed.getValue("played_ms").jsonPrimitive.long
+                        if (played > 0) {
+                            val track = parsed.getValue("local_user_track_ref_id").jsonPrimitive.content
+                            val recording = parsed["recording_id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            check(history.removeCompactedStandaloneListen(track, recording, played) == 1)
+                            history.removeEmptyStandaloneTotals(track, recording)
+                            history.addCompactedListen(profileId, track, recording, played, parsed.getValue("started_at_ms").jsonPrimitive.long)
+                        }
+                        database.portableAccountDao().movePendingListen(aggregateId, profileId)
+                    } else {
+                        check(database.syncDao().isServerEventApplied(profileId, aggregateId))
+                    }
+                }
             }
             else -> error("OUTBOX_UNSUPPORTED_EVENT")
         }

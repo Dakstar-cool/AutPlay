@@ -14,7 +14,7 @@ import org.junit.Test
 
 class ProfileStatisticsSnapshotOwnerTest {
     @Test
-    fun initialLoadIsOnceAndExplicitRefreshRetainsSnapshotAndCoalescesTaps() = runBlocking {
+    fun refreshRetainsSnapshotAndCoalescesTaps() = runBlocking {
         var calls = 0
         var gate = CompletableDeferred<OwnerProfileStatistics>()
         val owner = ProfileStatisticsSnapshotOwner(this, "profile-a") { profile ->
@@ -22,8 +22,7 @@ class ProfileStatisticsSnapshotOwnerTest {
             calls++
             gate.await()
         }
-        owner.loadIfNeeded()
-        owner.loadIfNeeded()
+        owner.refresh()
         owner.refresh()
         yield()
         assertEquals(1, calls)
@@ -33,10 +32,6 @@ class ProfileStatisticsSnapshotOwnerTest {
         yield()
         assertSame(first, owner.state.value.snapshot)
         assertFalse(owner.state.value.loading)
-        repeat(10) { owner.loadIfNeeded() }
-        yield()
-        assertEquals(1, calls)
-
         gate = CompletableDeferred()
         owner.refresh()
         owner.refresh()
@@ -59,11 +54,10 @@ class ProfileStatisticsSnapshotOwnerTest {
             if (fail) error("storage unavailable")
             snapshot(calls.toLong())
         }
-        owner.loadIfNeeded()
+        owner.refresh()
         yield()
         assertTrue(owner.state.value.refreshFailed)
         assertEquals(null, owner.state.value.snapshot)
-        owner.loadIfNeeded()
         yield()
         assertEquals(1, calls)
         fail = false
@@ -80,12 +74,61 @@ class ProfileStatisticsSnapshotOwnerTest {
     }
 
     @Test
+    fun cacheRefreshDoesNotShowProgressOrOverwriteAnExplicitRead() = runBlocking {
+        var next = snapshot(1)
+        val owner = ProfileStatisticsSnapshotOwner(this, null) { next }
+        owner.refresh()
+        yield()
+
+        val quietRead = CompletableDeferred<OwnerProfileStatistics>()
+        owner.refreshFromCache { quietRead.await() }
+        yield()
+        assertFalse(owner.state.value.loading)
+        assertSame(next, owner.state.value.snapshot)
+        quietRead.complete(snapshot(2))
+        yield()
+        assertEquals(2L, owner.state.value.snapshot!!.listenedMs)
+        assertFalse(owner.state.value.loading)
+
+        owner.refreshFromCache { snapshot(1) }
+        yield()
+        assertEquals(2L, owner.state.value.snapshot!!.listenedMs)
+
+        val slowRead = CompletableDeferred<OwnerProfileStatistics>()
+        owner.refreshFromCache { slowRead.await() }
+        yield()
+        next = snapshot(3)
+        owner.refresh()
+        yield()
+        slowRead.complete(snapshot(4))
+        yield()
+        assertSame(next, owner.state.value.snapshot)
+    }
+
+    @Test
+    fun cacheRefreshAppliesGenreCorrectionsWithoutNewListening() = runBlocking {
+        val original = snapshot(5)
+        val owner = ProfileStatisticsSnapshotOwner(this, null) { original }
+        owner.refresh()
+        yield()
+
+        val enriched = original.copy(throughMs = 6, topGenres = listOf(OwnerTopGenre("Rock", 5)))
+        owner.refreshFromCache { enriched }
+        yield()
+        assertSame(enriched, owner.state.value.snapshot)
+
+        owner.refreshFromCache { original }
+        yield()
+        assertSame(enriched, owner.state.value.snapshot)
+    }
+
+    @Test
     fun disposingProfileCancelsItsPendingRead() = runBlocking {
         val scope = CoroutineScope(coroutineContext + SupervisorJob())
         val gate = CompletableDeferred<OwnerProfileStatistics>()
         val owner = ProfileStatisticsSnapshotOwner(scope, "profile-a") { gate.await() }
         try {
-            owner.loadIfNeeded()
+            owner.refresh()
             yield()
             owner.close()
             yield()

@@ -9,8 +9,11 @@ from typing import cast
 from uuid import uuid4
 
 import pytest
-from autplay.application.acquisition_control import AcquisitionControlService
-from autplay.domain.auth import AccountRole
+from autplay.application.acquisition_control import (
+    AcquisitionControlService,
+    CatalogueAcquisitionTrack,
+)
+from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.discovery import (
     BulkArtistResolution,
     DiscoveryCandidate,
@@ -29,6 +32,54 @@ from starlette.testclient import TestClient
 
 def _actor(role: AccountRole = AccountRole.OWNER) -> WebActor:
     return WebActor(uuid4(), uuid4(), uuid4(), role, 0)
+
+
+def test_catalogue_spool_is_owner_scoped_and_submission_is_replayable(tmp_path: Path) -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.OWNER)
+    stranger = Principal(uuid4(), uuid4(), uuid4(), AccountRole.OWNER)
+    control = AcquisitionControlService(tmp_path, catalogue_owner=owner.user_id)
+    agent = tmp_path / "agent.json"
+    agent.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "last_seen_unix": time.time(),
+                "sources": ["jamendo", "soundcloud"],
+            }
+        )
+    )
+    assert not control.catalogue_available(owner)
+    agent.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "last_seen_unix": time.time(),
+                "sources": ["jamendo", "soundcloud"],
+                "catalogue_version": 1,
+            }
+        )
+    )
+    recording, queue = uuid4(), uuid4()
+    track = CatalogueAcquisitionTrack(recording, "Artist", "Song", None, 100000)
+    with pytest.raises(WebAdminError, match="forbidden"):
+        control.submit_catalogue(stranger, queue, [track])
+    assert control.submit_catalogue(owner, queue, [track])
+    assert control.submit_catalogue(owner, queue, [track])
+    playlist = (tmp_path / "playlists" / f"{queue}.txt").read_text()
+    assert playlist.splitlines()[1] == f"{recording}\tArtist\tSong\t\t100000"
+    assert len(list((tmp_path / "requests").iterdir())) == 1
+    assert control.catalogue_receipts(owner, queue) is None
+    assert control.catalogue_progress(owner, queue) is None
+    with pytest.raises(WebAdminError, match="forbidden"):
+        control.catalogue_progress(stranger, queue)
+    status = tmp_path / "status" / f"{queue}.json"
+    value = json.loads(status.read_text())
+    value.update(state="running", requested=20, downloaded=5, failed=1, retry=7, needs_review=2)
+    status.write_text(json.dumps(value))
+    assert control.catalogue_progress(owner, queue) == {"total": 20, "processed": 8}
+    value.update(state="paused")
+    status.write_text(json.dumps(value))
+    assert control.catalogue_progress(owner, queue) is None
 
 
 def test_submit_is_bounded_owner_only_and_never_carries_operator_paths(tmp_path: Path) -> None:
@@ -242,6 +293,12 @@ def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:
     )
     client = TestClient(app, base_url="http://127.0.0.1:8787")
     assert client.get("/admin/acquisition").status_code == 200
+    prefilled = client.get(
+        "/admin/acquisition", params={"track_artist": "A & B", "track_title": 'A "song"'}
+    )
+    assert prefilled.status_code == 200
+    assert 'value="A &amp; B"' in prefilled.text
+    assert 'value="A &#34;song&#34;"' in prefilled.text
     fields = {
         "csrf_token": encode_request_integrity_token(b"x" * 32),
         "operation_id": str(uuid4()),

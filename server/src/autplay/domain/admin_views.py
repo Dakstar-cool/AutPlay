@@ -18,6 +18,7 @@ class AdminConfirmationTarget:
     target_id: UUID
     kind: str
     label: str | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,27 @@ class AdminWorkerHealth:
 
 
 @dataclass(frozen=True, slots=True)
+class AdminWaitingJob:
+    job_id: UUID
+    kind: str
+    state: str
+    created_at: datetime
+    scheduled_at: datetime
+    attempt_count: int
+    resource_waiting: bool
+    can_cancel: bool
+    track: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AdminJobQueue:
+    queued: int = 0
+    retry_wait: int = 0
+    resource_wait: int = 0
+    oldest_jobs: tuple[AdminWaitingJob, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class AdminDashboard:
     label: str
     api_ready: bool
@@ -45,6 +67,7 @@ class AdminDashboard:
     vault_status: str = "UNKNOWN"
     worker: AdminWorkerHealth | None = None
     vault: AdminVaultStatus | None = None
+    queue: AdminJobQueue | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,12 +169,21 @@ class AdminDiskUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class AdminVaultUploadCase:
+    upload_id: UUID
+    artist: str
+    title: str
+    occurred_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class AdminVaultIssue:
     scope: str
     state: str
     error_code: str
     count: int
     last_occurred_at: datetime | None
+    uploads: tuple[AdminVaultUploadCase, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,6 +3,7 @@ package app.autplay.ui.downloads
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
@@ -14,7 +15,12 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import app.autplay.application.download.DownloadIntentPresentation
+import app.autplay.download.ArtistDownloadTarget
 import app.autplay.ui.AutPlayTheme
+import app.autplay.work.CatalogDownloadProgress
+import app.autplay.R
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.compose.ui.test.onNodeWithText
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -94,6 +100,41 @@ class DownloadsScreenTest {
             .performScrollToNode(hasTestTag("download-cancel-downloading"))
         compose.onNodeWithTag("download-cancel-downloading").performClick()
         compose.runOnIdle { assertEquals("cancel:downloading", action) }
+    }
+
+    @Test fun artistDownloadPauseResumeAndCancelUseTheSameOperation() {
+        val target = ArtistDownloadTarget("discography-operation", "artist-id", "Test Artist", true, paused = false)
+        val running = ActiveArtistDownload(target, false, CatalogDownloadProgress("downloading", 12, 3, 5, 1),
+            waitReason = "music_search_rate_limit")
+        val active = mutableStateOf<ActiveArtistDownload?>(running)
+        val actions = mutableListOf<Pair<String, ArtistDownloadCommand>>()
+        compose.setContent {
+            AutPlayTheme {
+                DownloadsScreen(
+                    downloads = emptyList(), pendingIntentId = null, canDownloadSelected = false,
+                    actions = DownloadsUiActions(controlArtist = { selected, command ->
+                        actions += selected.operationId to command
+                        active.value = when (command) {
+                            ArtistDownloadCommand.Pause -> running.copy(target = target.copy(paused = true), running = false)
+                            ArtistDownloadCommand.Resume -> running
+                            ArtistDownloadCommand.Cancel -> null
+                        }
+                    }), contentPadding = PaddingValues(), activeArtistDownloads = listOfNotNull(active.value),
+                )
+            }
+        }
+
+        val waitingLabel = InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.download_catalog_wait_limit)
+        compose.onNodeWithText(waitingLabel).assertExists()
+        compose.onNodeWithTag("discography-pause-${target.operationId}").performClick()
+        compose.onNodeWithText(waitingLabel).assertDoesNotExist()
+        compose.onNodeWithTag("discography-resume-${target.operationId}").performClick()
+        compose.onNodeWithTag("discography-cancel-${target.operationId}").performClick()
+        compose.onNodeWithTag("discography-cancel-${target.operationId}").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(listOf(ArtistDownloadCommand.Pause, ArtistDownloadCommand.Resume, ArtistDownloadCommand.Cancel)
+                .map { target.operationId to it }, actions)
+        }
     }
 
     private fun row(id: String, state: String, failure: String? = null) = DownloadIntentPresentation(

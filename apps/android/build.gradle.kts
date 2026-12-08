@@ -15,6 +15,12 @@ interface InjectedBuildFeatures {
 }
 
 val qaSideBySide = providers.gradleProperty("autplay.qaSideBySide").orNull == "true"
+val qaAppLinksHost = providers.gradleProperty("autplay.qaAppLinksHost").orNull
+if (qaAppLinksHost != null) {
+    require(qaSideBySide && qaAppLinksHost.matches(Regex("[a-z0-9-]+(?:[.][a-z0-9-]+)+"))) {
+        "A staging App Links host requires a valid hostname and a side-by-side QA build"
+    }
+}
 val productionRelease = providers.gradleProperty("autplay.productionRelease").orNull == "true"
 val releaseVersionCodeOverride = providers.gradleProperty("autplay.versionCode").orNull?.toInt()
 val releaseVersionNameOverride = providers.gradleProperty("autplay.versionName").orNull
@@ -60,11 +66,16 @@ android {
     buildToolsVersion = "36.1.0"
 
     defaultConfig {
-        applicationId = if (qaSideBySide) "app.autplay.qa" else "app.autplay"
+        applicationId = when {
+            qaAppLinksHost != null -> "app.autplay.qa.musicshare"
+            qaSideBySide -> "app.autplay.qa"
+            else -> "app.autplay"
+        }
+        manifestPlaceholders["musicShareHost"] = qaAppLinksHost ?: "api.autplay.win"
         minSdk = 26
         targetSdk = 36
-        versionCode = 44
-        versionName = "1.0.21"
+        versionCode = 53
+        versionName = "1.1.4"
         releaseVersionCodeOverride?.let { versionCode = it }
         releaseVersionNameOverride?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

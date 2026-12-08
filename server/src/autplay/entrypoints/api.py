@@ -9,6 +9,7 @@ import logging
 import sys
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -16,16 +17,20 @@ import uvicorn
 from fastapi import APIRouter, FastAPI, Request
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
+from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.artist_onboarding import ArtistOnboarding
+from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
 from autplay.adapters.postgresql.media_source import SystemElapsedClock
 from autplay.adapters.postgresql.media_source_runtime import MediaSourceDatabaseRuntime
+from autplay.adapters.postgresql.online_playback import OnlinePlaybackService
 from autplay.adapters.postgresql.readiness import (
     PostgreSQLReadinessProbe,
     ReadinessProbe,
     ReadinessResult,
 )
+from autplay.adapters.postgresql.resource_policy import SqlAlchemyResourcePolicyUnitOfWorkFactory
 from autplay.adapters.postgresql.runtime_database import create_runtime_engine
 from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
@@ -45,6 +50,7 @@ from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.playlist_shares import PlaylistShares
 from autplay.application.profile_pairing import ProfilePairingService
 from autplay.application.public_access import PublicAccessService
+from autplay.application.resource_policy import ResourcePolicyService
 from autplay.application.social import SocialService
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.track_metadata import TrackMetadataService
@@ -56,6 +62,7 @@ from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.entrypoints.account_deletion_http import create_account_deletion_router
 from autplay.entrypoints.account_recovery_http import create_account_recovery_router
 from autplay.entrypoints.acquisition_control_http import create_acquisition_control_router
+from autplay.entrypoints.admin_users_http import create_admin_users_router
 from autplay.entrypoints.admin_web_http import (
     AdminCommandsHttp,
     AdminViewsHttp,
@@ -139,6 +146,8 @@ from autplay.entrypoints.metadata_http import create_metadata_router
 from autplay.entrypoints.music_catalogue_context_http import create_catalogue_context_router
 from autplay.entrypoints.music_discovery_http import create_music_discovery_router
 from autplay.entrypoints.music_http import create_music_router
+from autplay.entrypoints.music_share_http import create_music_share_router
+from autplay.entrypoints.online_playback_http import create_online_playback_router
 from autplay.entrypoints.playlist_share_http import create_playlist_share_router
 from autplay.entrypoints.portable_account_http import create_portable_account_router
 from autplay.entrypoints.privacy_deletion import DeletionEvidenceRuntime
@@ -153,6 +162,7 @@ from autplay.entrypoints.recommendation_http import (
 )
 from autplay.entrypoints.resource_admission_http import create_resource_admission_router
 from autplay.entrypoints.resource_composition import ResourceIoRuntime
+from autplay.entrypoints.resource_policy_web_http import create_resource_policy_web_router
 from autplay.entrypoints.self_device_pairing_http import create_self_device_pairing_router
 from autplay.entrypoints.social_http import create_social_router
 from autplay.entrypoints.sync_binding_v2_http import (
@@ -166,6 +176,12 @@ from autplay.entrypoints.wave_http import WaveBroadcaster, create_wave_router
 from autplay.entrypoints.wave_share_http import create_wave_share_router
 from autplay.entrypoints.web_passkey_http import create_web_passkey_router
 from autplay.ports.music_discovery import MusicDiscoveryHttp
+from autplay.runtime.api_metrics_peers import (
+    METRICS_HEADER,
+    METRICS_PATH,
+    ApiMetricsPeers,
+    valid_metrics_window_proof,
+)
 from autplay.runtime.http import (
     RequestRuntimeMiddleware,
     error_response,
@@ -178,6 +194,7 @@ from autplay.runtime.resource_io_transport import ResourceIoH11Protocol
 from autplay.runtime.settings import ApiSettings, SettingsLoadError, load_api_settings
 from autplay.runtime.vault_io import VaultIoCoordinator
 from autplay.runtime.web_security import AdminWebSecurityMiddleware
+from autplay.runtime.worker_health import catalog_bulk_slots
 from autplay.web.renderer import AdminTemplateRenderer
 
 API_V1_PREFIX: Final = "/api/v1"
@@ -223,6 +240,7 @@ def create_app(
         resource_io = resource_runtime.coordinator
     resolved_settings = settings or load_api_settings()
     runtime_metrics = metrics or RuntimeMetrics()
+    metrics_secret = resolved_settings.auth_signing_secret.get_secret_value().encode()
     engine = create_runtime_engine(resolved_settings)
     deletion_evidence = DeletionEvidenceRuntime(resolved_settings, engine)
     probe = readiness_probe or PostgreSQLReadinessProbe(engine)
@@ -308,7 +326,10 @@ def create_app(
     async def serve_wave_push(stopped: asyncio.Event) -> None:
         while not stopped.is_set():
             try:
-                dispatched = await asyncio.to_thread(social.dispatch_wave_push, datetime.now(UTC))
+                now = datetime.now(UTC)
+                invitation = await asyncio.to_thread(social.dispatch_wave_push, now)
+                request = await asyncio.to_thread(social.dispatch_friend_push, now)
+                dispatched = invitation or request
             except Exception:
                 logging.getLogger(__name__).warning("Wave push dispatch failed")
                 dispatched = False
@@ -316,11 +337,18 @@ def create_app(
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stopped.wait(), timeout=2)
 
+    managed_admin_views = (
+        build_admin_view_service(engine, vault_root=resolved_settings.vault_root)
+        if resolved_settings.admin_web_enabled and admin_view_service is None
+        else None
+    )
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         deletion_evidence.reset()
         stop_wave_push = asyncio.Event()
         wave_push_task = None
+        disk_sample_task = None
         try:
             deletion_evidence.restore_guard()
             binding_database.start()
@@ -332,8 +360,14 @@ def create_app(
                 resource_io.start()
             if isinstance(social, SocialService) and social.wave_push is not None:
                 wave_push_task = asyncio.create_task(serve_wave_push(stop_wave_push))
+            if managed_admin_views is not None:
+                disk_sample_task = asyncio.create_task(managed_admin_views.keep_disk_sample_fresh())
             yield
         finally:
+            if disk_sample_task is not None:
+                disk_sample_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await disk_sample_task
             stop_wave_push.set()
             if wave_push_task is not None:
                 await wave_push_task
@@ -405,12 +439,10 @@ def create_app(
             bearer_authentication(authentication),
         )
     )
-    api_router.include_router(
-        create_playlist_share_router(
-            PlaylistShares(sessionmaker(engine, expire_on_commit=False)),
-            bearer_authentication(authentication),
-        )
-    )
+    shares = PlaylistShares(sessionmaker(engine, expire_on_commit=False))
+    share_auth = bearer_authentication(authentication)
+    api_router.include_router(create_playlist_share_router(shares, share_auth))
+    api_router.include_router(create_music_share_router(shares, share_auth))
     api_router.include_router(
         create_catalog_view_router(
             authentication, catalog_view_database, configure_sessions=deletion_evidence.configure
@@ -436,6 +468,16 @@ def create_app(
     internet_sources = InternetMusicService(
         sessionmaker(engine, class_=Session, expire_on_commit=False), uploads
     )
+    catalogue_acquisition = (
+        AcquisitionControlService(
+            resolved_settings.catalogue_acquisition_control_root,
+            catalogue_owner=resolved_settings.catalogue_acquisition_owner_id,
+        )
+        if music_discovery
+        and catalogue_context
+        and resolved_settings.catalogue_acquisition_control_root is not None
+        else None
+    )
     api_router.include_router(
         create_music_router(
             internet_sources,
@@ -446,11 +488,14 @@ def create_app(
     api_router.include_router(
         create_music_discovery_router(
             music_discovery,
+            portraits=ArtistPortraitOverrides(sessionmaker(engine)),
             downloads=CatalogDownloads(
                 sessionmaker(engine, class_=Session, expire_on_commit=False),
                 music_discovery,
                 catalogue_context,
                 internet_sources,
+                bulk_slots=catalog_bulk_slots(),
+                catalogue_acquisition=catalogue_acquisition,
             )
             if music_discovery and catalogue_context
             else None,
@@ -621,6 +666,11 @@ def create_app(
         create_library_router(library, authenticated=bearer_authentication(authentication))
     )
     api_router.include_router(
+        create_online_playback_router(
+            OnlinePlaybackService(sessionmaker(engine)), bearer_authentication(authentication)
+        )
+    )
+    api_router.include_router(
         create_import_router(imports, authenticated=bearer_authentication(authentication))
     )
     api_router.include_router(
@@ -638,6 +688,7 @@ def create_app(
             authenticated=bearer_authentication(authentication),
             auth_service=authentication,
             source_lookup=build_stream_lookup(engine),
+            prepare_room_playback=getattr(library, "prepare_room_playback", None),
             metrics=runtime_metrics,
             broadcaster=wave_broadcaster,
         )
@@ -758,12 +809,48 @@ def create_app(
                     discovery=discovery,
                 )
             )
+        admin_sessions = sessionmaker(engine, expire_on_commit=False)
+        admin_commands = build_admin_command_service(engine)
+        app.include_router(
+            create_admin_users_router(
+                web=web,
+                directory=SqlAlchemyAdminUsers(admin_sessions),
+                commands=admin_commands,
+                renderer=admin_renderer or AdminTemplateRenderer(),
+                origin=origin,
+                acquisition_enabled=acquisition is not None,
+                discovery_enabled=discovery is not None,
+                discovery_automation_enabled=(
+                    discovery is not None and resolved_settings.discovery_automation_enabled
+                ),
+                passkeys_enabled=passkeys is not None,
+                quotas_enabled=resource_io is not None,
+            )
+        )
+        if resource_io is not None:
+            app.include_router(
+                create_resource_policy_web_router(
+                    web=web,
+                    policy=ResourcePolicyService(
+                        SqlAlchemyResourcePolicyUnitOfWorkFactory(admin_sessions)
+                    ),
+                    renderer=admin_renderer or AdminTemplateRenderer(),
+                    origin=origin,
+                    passkeys_enabled=passkeys is not None,
+                    discovery_enabled=discovery is not None,
+                    discovery_automation_enabled=(
+                        discovery is not None and resolved_settings.discovery_automation_enabled
+                    ),
+                )
+            )
+        views = admin_view_service if admin_view_service is not None else managed_admin_views
+        if views is None:
+            raise RuntimeError("admin Web views are unavailable")
         app.include_router(
             create_admin_web_router(
                 web=web,
-                views=admin_view_service
-                or build_admin_view_service(engine, vault_root=resolved_settings.vault_root),
-                commands=admin_command_service or build_admin_command_service(engine),
+                views=views,
+                commands=admin_command_service or admin_commands,
                 renderer=admin_renderer or AdminTemplateRenderer(),
                 origin=origin,
                 mobile_api_origin=resolved_settings.profile_api_origin,
@@ -779,6 +866,18 @@ def create_app(
                     DeviceAdmissionWebAdapter(pairing) if pairing is not None else None
                 ),
                 passkeys_enabled=passkeys is not None,
+                users_enabled=True,
+                quotas_enabled=resource_io is not None,
+                backups=backups,
+                vault_low_disk_bytes=resolved_settings.vault_low_disk_bytes,
+                metrics=runtime_metrics,
+                metrics_peers=(
+                    ApiMetricsPeers.from_config(
+                        resolved_settings.admin_api_metrics_peers, metrics_secret
+                    )
+                    if resolved_settings.admin_api_metrics_peers is not None
+                    else None
+                ),
             )
         )
 
@@ -823,6 +922,15 @@ def create_app(
     async def prometheus_metrics() -> Response:
         content, content_type = runtime_metrics.render()
         return Response(content=content, headers={"Content-Type": content_type})
+
+    @app.get(METRICS_PATH, include_in_schema=False)
+    async def api_metrics_window(request: Request) -> Response:
+        headers = {"Cache-Control": "no-store"}
+        if not valid_metrics_window_proof(metrics_secret, request.headers.get(METRICS_HEADER, "")):
+            return Response(status_code=404, headers=headers)
+        return JSONResponse(
+            [asdict(bucket) for bucket in runtime_metrics.api_window_buckets()], headers=headers
+        )
 
     return app
 

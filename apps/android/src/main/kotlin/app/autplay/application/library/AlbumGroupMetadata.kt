@@ -1,5 +1,6 @@
 package app.autplay.application.library
 
+import app.autplay.application.artist.stripSourceSite
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.text.Normalizer
@@ -50,6 +51,7 @@ internal fun TrackMetadata.albumGroup(): MetadataAlbumGroup? {
             "SOURCE_NATIVE"
         }
         val title = raw.requiredAlbumText("title", 500)
+        require(stripSourceSite(title).isNotBlank())
         if (fields.containsKey("mb_release_id")) {
             val appliedRelease = fields.nullableAlbumText("mb_release_id", 128)
             require(if (provider == "MUSICBRAINZ") appliedRelease == release else appliedRelease == null)

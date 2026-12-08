@@ -70,6 +70,7 @@ from autplay.application.profile_pairing import (
 )
 from autplay.application.public_access import cleanup_expired_public_access
 from autplay.application.social import SocialService
+from autplay.application.sync import cleanup_expired_bootstrap_snapshots
 from autplay.application.vault_ingest import VaultIngestHandler
 from autplay.application.vault_name_jobs import NORMALIZE_NAMES, VaultNameJobs
 from autplay.domain.jobs import JobKey, RetryPolicy
@@ -183,6 +184,7 @@ def run_cpu_worker(
     *,
     profile_receipt_cleanup: Callable[[], int] | None = None,
     web_admin_cleanup: Callable[[], int] | None = None,
+    sync_bootstrap_cleanup: Callable[[], int] | None = None,
     discovery_cleanup: Callable[[], int] | None = None,
     discovery_dispatch: Callable[[], int] | None = None,
     ingest_cleanup: Callable[[], int] | None = None,
@@ -229,6 +231,11 @@ def run_cpu_worker(
                         web_admin_cleanup()
                     except SQLAlchemyError:
                         _LOGGER.exception("web_admin_cleanup_failed")
+                if sync_bootstrap_cleanup is not None:
+                    try:
+                        sync_bootstrap_cleanup()
+                    except SQLAlchemyError:
+                        _LOGGER.exception("sync_bootstrap_cleanup_failed")
                 if discovery_cleanup is not None:
                     try:
                         discovery_cleanup()
@@ -420,6 +427,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                             limits=vault_limits,
                             tree_factory=ingest_runtime.tree_factory,
                             client_id=client_id.get_secret_value(),
+                            download_proxy=(
+                                runtime_settings.jamendo_download_proxy.get_secret_value()
+                                if runtime_settings.jamendo_download_proxy
+                                else None
+                            ),
                             max_download_bytes=runtime_settings.jamendo_max_download_bytes,
                         ),
                     )
@@ -522,6 +534,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             if namespace.once and not process_stop.is_set():
                 cleanup()
                 web_cleanup()
+                cleanup_expired_bootstrap_snapshots(sessions)
                 capture_cleanup()
                 discovery_cleanup()
                 discovery_dispatch()
@@ -543,6 +556,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     process_stop,
                     profile_receipt_cleanup=cleanup,
                     web_admin_cleanup=web_cleanup,
+                    sync_bootstrap_cleanup=lambda: cleanup_expired_bootstrap_snapshots(sessions),
                     native_capture_cleanup=capture_cleanup,
                     discovery_cleanup=discovery_cleanup,
                     discovery_dispatch=discovery_dispatch,

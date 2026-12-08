@@ -1,10 +1,15 @@
 package app.autplay.application.server
 
+import app.autplay.application.library.ExternalCollection
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.domain.ServerProfileId
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
@@ -13,6 +18,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ServerFeatureRepositoryTest {
+    @Test
+    fun collectionConfirmationWaitsForLargeSavesAndRecoversACommittedResponse() = runBlocking {
+        fun collection(state: String) = """
+            {"operation_id":"$IMPORT","revision":1,"state":"$state","name":"Likes","action":"FAVORITES",
+            "expected":4393,"read":4393,"identified":0,"playable":0,"complete":true,"entries":[]}
+        """.trimIndent()
+
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setHeadersDelay(250, TimeUnit.MILLISECONDS).setBody(collection("SAVED")))
+            server.enqueue(MockResponse().setResponseCode(504))
+            server.enqueue(MockResponse().setBody(collection("SAVED")))
+            server.start()
+            val base = server.url("/").toString().trimEnd('/')
+            val client = OkHttpClient.Builder().readTimeout(100, TimeUnit.MILLISECONDS).build()
+            val repository = ServerFeatureRepository(base, base, PROFILE, MutableStore("access".toByteArray()), client)
+            val preview = ExternalCollection.decode(Json.parseToJsonElement(collection("PREVIEW")).jsonObject)
+
+            assertEquals("SAVED", repository.confirmCollection(preview).state)
+            assertEquals("SAVED", repository.confirmCollection(preview).state)
+            assertEquals("/api/v1/collection-imports/$IMPORT/confirm", server.takeRequest().path)
+            assertEquals("/api/v1/collection-imports/$IMPORT/confirm", server.takeRequest().path)
+            assertEquals("/api/v1/collection-imports/$IMPORT?offset=0", server.takeRequest().path)
+        }
+    }
+
     @Test
     fun librarySnapshotUsesExactAuthenticatedPagesAndRefreshesOnce() = runBlocking {
         val server = MockWebServer()

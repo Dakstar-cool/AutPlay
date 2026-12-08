@@ -12,13 +12,13 @@
     <string name="wave_invite_notification_channel">Listening room invitations</string>
     <string name="wave_invite_notification_body">Open AutPlay to view your invitations.</string>
     <string name="wave_invite_enable_notifications">Enable invitation notifications</string>
-    <string name="wave_push_enable">Receive invitations in the background</string>
-    <string name="wave_push_distributor">Install and configure ntfy for your server.</string>
-    <string name="wave_push_enabled">Background invitations are enabled</string>
-    <string name="wave_push_pending">Connecting invitation delivery…</string>
+    <string name="wave_push_enable">Receive invitations and requests in the background</string>
+    <string name="wave_push_distributor">Choose or install a UnifiedPush app to receive requests in the background.</string>
+    <string name="wave_push_enabled">Background notifications are enabled</string>
+    <string name="wave_push_pending">Connecting background notifications…</string>
     <string name="wave_push_open_distributor">Open ntfy to start delivery</string>
-    <string name="wave_push_failed">Check that ntfy is connected to your server and try again.</string>
-    <string name="wave_push_disable">Turn off background invitations</string>
+    <string name="wave_push_failed">The background notification service could not connect. Check its settings and try again.</string>
+    <string name="wave_push_disable">Turn off background notifications</string>
     <string name="android_update_title">AutPlay update available</string>
     <string name="android_update_message">Version %1$s is available. Install the update?</string>
     <string name="android_update_download">Update</string>
@@ -26,6 +26,10 @@
     <string name="android_update_in_progress">Downloading and verifying the update…</string>
     <string name="android_update_failed">AutPlay could not download or verify this update. Try again.</string>
     <string name="android_update_permission">Allow AutPlay to install updates in Android settings.</string>
+    <string name="android_update_check">Check for updates</string>
+    <string name="android_update_checking">Checking for updates…</string>
+    <string name="android_update_current">No updates available.</string>
+    <string name="android_update_check_failed">Could not check for updates. Try again.</string>
     <string name="library_artists_added">Added</string>
     <string name="library_artists_liked">Liked</string>
     <string name="library_liked_artists_empty">No liked artists yet.</string>
@@ -33,5 +37,9 @@
     <string name="library_show_current_tracks">Show current tracks</string>
     <string name="library_removed_empty">No removed tracks.</string>
     <string name="download_artist_active">Active artist downloads</string>
+    <string name="download_artist_command_failed">Could not update the download. Try again.</string>
     <string name="wave_invite_sent">Invitation sent. Waiting for a reply.</string>
+    <string name="friend_request_notification_channel">Friend requests</string>
+    <string name="friend_request_notification_body">Open AutPlay to respond to a new friend request.</string>
+    <string name="wave_push_server_hint">Set the default server in ntfy to %1$s.</string>
 </resources>

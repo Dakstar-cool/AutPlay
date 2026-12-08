@@ -5,21 +5,71 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.util.UnstableApi
 import app.autplay.application.playback.ActiveQueueContext
+import app.autplay.application.recommendation.PersonalWaveQueue
+import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.wave.WavePrefetchMode
 import app.autplay.domain.wave.WavePrefetchPlanner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import app.autplay.playback.AndroidPlaybackSourceResolver
 import app.autplay.playback.AndroidSourceResolution
 import app.autplay.playback.PlaybackMediaSourceFactory
 import app.autplay.playback.SelectedAudioSource
 import app.autplay.playback.warmStreamPrefix
+
+@Composable
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun rememberPreparedPersonalWaveQueue(
+    context: Context,
+    binding: ClientEventBinding?,
+    settings: NonSecretSettings,
+    roomId: String?,
+    lifecycleOwner: LifecycleOwner,
+    prepare: Boolean,
+): PersonalWaveQueue {
+    val personalWaveQueue = remember(context, binding, settings.m5Binding?.bindingCommitId,
+        settings.serverBaseUrl, settings.streamBaseUrl, roomId) {
+        PersonalWaveQueue(AutPlayRuntime.database(context))
+    }
+    LaunchedEffect(personalWaveQueue, prepare, lifecycleOwner, settings.downloadOnMeteredNetwork) {
+        if (!prepare || binding == null) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            networkAvailability(context.getSystemService(ConnectivityManager::class.java)).collectLatest { connected ->
+                if (!connected || !myWaveNetworkAvailable(context)) return@collectLatest
+                try {
+                    personalWaveQueue.prepare(binding, { owner, wave ->
+                        AutPlayRuntime.serverFeatures(context, owner).startWave(wave)
+                    }) { tracks ->
+                        waveConnections(context.getSystemService(ConnectivityManager::class.java)).collectLatest { link ->
+                            if (link.prefetch(settings.downloadOnMeteredNetwork) != WavePrefetchMode.OFF) {
+                                warmPersonalWaveTracks(context, settings, binding.serverProfileId, tracks)
+                            }
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // The Play action can fetch afresh or select eligible offline entries.
+                }
+            }
+        }
+    }
+    return personalWaveQueue
+}
 
 internal fun canStartMyWave(context: ActiveQueueContext, roomActive: Boolean): Boolean =
     !roomActive && when (context) {

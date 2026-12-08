@@ -1,5 +1,7 @@
 package app.autplay
 
+import app.autplay.application.sync.PlaylistOrderChoice
+import app.autplay.application.sync.PlaylistOrderConflict
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +12,20 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import app.autplay.application.sync.ClientEventBinding
+import app.autplay.work.uniqueName
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -56,6 +72,7 @@ internal data class LegacySecondaryRouteState(
     val downloads: List<DownloadIntentPresentation>,
     val isProfileBound: Boolean,
     val syncStatus: SyncStatus,
+    val playlistOrderConflicts: List<PlaylistOrderConflict> = emptyList(),
     val waveCoordinator: WaveCoordinator?,
     val serverUiState: ServerFeaturesUiState,
     val selectedTrackLabel: String?,
@@ -75,7 +92,8 @@ internal data class LegacySecondaryRouteActions(
     val openPlaylist: (String) -> Unit,
     val importActions: LegacyImportRouteActions,
     val downloadSelectedTrack: () -> Unit,
-    val retrySync: () -> Unit,
+    val retrySync: () -> Job?,
+    val resolvePlaylistOrder: suspend (PlaylistOrderConflict, PlaylistOrderChoice) -> Boolean = { _, _ -> false },
     val resolveServerRecordingId: suspend (String) -> String?,
     val startWavePlayback: suspend () -> WavePlaybackCommandOutcome,
     val pauseWavePlayback: suspend () -> WavePlaybackCommandOutcome,
@@ -98,7 +116,55 @@ internal data class LegacySecondaryRouteActions(
     val checkAccountConnection: suspend () -> Unit,
     val social: SocialActions,
     val navigate: (UiDestination) -> Unit,
+    val editArtistChoices: (() -> Unit)? = null,
 )
+
+@Composable
+private fun SyncAttemptStatus(settings: NonSecretSettings, status: SyncStatus, retry: () -> Job?) {
+    val context = LocalContext.current.applicationContext
+    val binding = settings.activeServerProfileId?.let { profile ->
+        val user = settings.activeUserId ?: return@let null
+        val device = settings.deviceId ?: return@let null
+        ClientEventBinding(user, device, profile)
+    }
+    val work = remember(context, binding) {
+        if (binding == null) flowOf(emptyList())
+        else WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(syncWorkRequest(binding).uniqueName())
+    }
+    val jobs by work.collectAsState(initial = emptyList())
+    val scope = rememberCoroutineScope()
+    var submitting by remember(binding) { mutableStateOf(false) }
+    val running = jobs.any { it.state == WorkInfo.State.RUNNING }
+    val queued = submitting || jobs.any {
+        it.state == WorkInfo.State.ENQUEUED && it.runAttemptCount == 0
+    }
+
+    status.lastAttemptAtMs?.let {
+        Text(stringResource(R.string.sync_last_attempt_time, DateFormat.getDateTimeInstance().format(Date(it))))
+    }
+    val result = when {
+        running -> R.string.sync_attempt_running
+        queued -> R.string.sync_attempt_queued
+        status.lastErrorCode == "NETWORK_UNAVAILABLE" -> R.string.sync_failure_network
+        status.lastErrorCode in setOf("SESSION_REQUIRED", "SYNC_HTTP_401", "SYNC_HTTP_403") -> R.string.sync_failure_session
+        status.lastErrorCode == "UPGRADE_REQUIRED" -> R.string.sync_failure_upgrade
+        status.lastErrorCode == "PUSH_DRAIN_PENDING" -> R.string.sync_pending_changes
+        status.lastErrorCode == "SNAPSHOT_RESTART_PENDING" -> R.string.sync_snapshot_retry
+        status.lastErrorCode?.removePrefix("SYNC_HTTP_")?.toIntOrNull() in 500..599 -> R.string.sync_failure_server
+        status.lastErrorCode != null -> R.string.sync_last_attempt_failed
+        status.lastAttemptAtMs != null && (status.lastSuccessAtMs ?: 0) >= status.lastAttemptAtMs -> R.string.sync_attempt_success
+        else -> null
+    }
+    result?.let { Text(stringResource(it)) }
+    Button(onClick = {
+        submitting = true
+        val job = retry()
+        scope.launch {
+            job?.join()
+            submitting = false
+        }
+    }, enabled = !running && !queued) { Text(stringResource(R.string.sync_retry)) }
+}
 
 @Composable
 internal fun LegacySecondaryRouteRenderer(
@@ -115,7 +181,8 @@ internal fun LegacySecondaryRouteRenderer(
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (state.destination != UiDestination.Profile && state.destination != UiDestination.WaveRooms &&
+        if (state.destination != UiDestination.Profile && state.destination != UiDestination.Statistics &&
+            state.destination != UiDestination.WaveRooms &&
             !state.destination.isSettingsDestination) {
             Text(text = stringResource(state.destination.labelRes), style = MaterialTheme.typography.headlineSmall)
         }
@@ -169,8 +236,10 @@ internal fun LegacySecondaryRouteRenderer(
                             stringResource(R.string.sync_last_success, DateFormat.getDateTimeInstance().format(Date(it)))
                         } ?: stringResource(R.string.sync_not_run_yet),
                     )
-                    if (state.syncStatus.lastErrorCode != null) Text(stringResource(R.string.sync_last_attempt_failed))
-                    Button(onClick = actions.retrySync) { Text(stringResource(R.string.sync_retry)) }
+                    SyncAttemptStatus(state.settings, state.syncStatus, actions.retrySync)
+                    app.autplay.ui.sync.PlaylistOrderConflicts(
+                        state.playlistOrderConflicts, actions.resolvePlaylistOrder,
+                    )
                 }
             }
             "Wave" -> WaveFrontendScreen(
@@ -196,6 +265,7 @@ internal fun LegacySecondaryRouteRenderer(
                 actions = actions.serverFeatures,
             )
             "Profile" -> UserProfileScreen(state, actions)
+            "Statistics" -> app.autplay.ui.statistics.OwnerProfileStatisticsCard(state.ownerStatisticsState, actions.refreshOwnerStatistics)
             "SettingsAccount" -> ProfileFrontendScreen(state.profilePairing, actions.profilePairing, showHero = false)
             "Settings" -> SettingsFrontendScreen(
                 page = state.destination,
@@ -218,6 +288,7 @@ internal fun LegacySecondaryRouteRenderer(
                 onRefreshDeveloperMode = actions.refreshDeveloperMode,
                 checkConnection = actions.checkAccountConnection.takeIf { state.isProfileBound && !state.settings.accountSignedOut },
                 lastSyncAtMs = state.syncStatus.lastSuccessAtMs,
+                editArtistChoices = actions.editArtistChoices,
                 onNavigate = actions.navigate,
             )
             else -> Text(stringResource(R.string.state_unavailable_body))

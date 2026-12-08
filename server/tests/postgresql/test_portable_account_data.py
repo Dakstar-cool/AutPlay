@@ -83,6 +83,129 @@ def _listening(
     }
 
 
+def test_two_signed_in_devices_share_one_portable_preference(
+    database_url: str, tmp_path: Path
+) -> None:
+    root, owner, track, distinct_track = (
+        ec.generate_private_key(ec.SECP256R1()),
+        uuid4(),
+        uuid4(),
+        uuid4(),
+    )
+    engine, account, _ = services(database_url, tmp_path)
+
+    def bind(purpose: str, device_key: ec.EllipticCurvePrivateKey, **credentials: Any) -> Principal:
+        command = binding_body(
+            account.challenge(purpose, "test-source", **credentials),
+            device_key,
+        )
+        result = account.complete(command, proof(root, command))
+        return Principal(
+            owner, UUID(str(result["device_id"])), UUID(str(result["session_id"])), AccountRole.USER
+        )
+
+    def preference(key: UUID, updated: datetime, value: str) -> dict[str, Any]:
+        return {
+            "record_id": str(uuid5(owner, f"autplay:portable-preference:v1:{key}")),
+            "kind": "PREFERENCE",
+            "document": {
+                "version": 1,
+                "updated_at_ms": int(updated.timestamp() * 1000),
+                "track_key": str(key),
+                "title": "Adieu",
+                "artist": "Rammstein",
+                "preference": value,
+                "rating": None,
+                "excluded_from_taste": False,
+            },
+        }
+
+    try:
+        first_key = ec.generate_private_key(ec.SECP256R1())
+        first = bind("REGISTER", first_key, document=passport(root, owner))
+        second = bind("LOGIN", ec.generate_private_key(ec.SECP256R1()), login="portable_test")
+        assert first.device_id != second.device_id
+        data = PortableAccountDataService(account.sessions)
+        original_time = datetime.now(UTC) - timedelta(minutes=5)
+        original = preference(track, original_time, "LIKED")
+        independent = preference(distinct_track, original_time, "LIKED")
+        data.put(first, {"account_id": str(owner), "records": [original, independent]})
+        baseline = data.get(second, "records", EPOCH, UUID(int=0))
+        assert baseline["records"] == [original, independent]
+
+        projected = uuid5(owner, f"autplay:portable-track:v1:{track}")
+        alias = preference(projected, original_time, "LIKED")
+        batch = {"account_id": str(owner), "records": [alias]}
+        assert data.put(second, batch)["accepted"] == [original["record_id"]]
+        assert data.get(first, "records", EPOCH, UUID(int=0)) == baseline
+
+        unlike_time = original_time + timedelta(minutes=1)
+        unlike = preference(projected, unlike_time, "NEUTRAL")
+        data.put(second, {"account_id": str(owner), "records": [unlike]})
+        data.put(first, {"account_id": str(owner), "records": [original]})
+        data.put(second, batch)
+        page = data.get(first, "records", EPOCH, UUID(int=0))
+        assert page["records"] == [independent, preference(track, unlike_time, "NEUTRAL")]
+        with data.sessions() as session:
+            assert session.scalar(select(func.count()).select_from(UserTrackRefRow)) == 2
+            changed = session.get(UserTrackPreferenceRow, projected)
+            assert changed is not None and changed.preference == "NEUTRAL"
+            assert session.scalar(select(func.count()).select_from(SyncEventRow)) == 3
+
+        signed_in_again = bind("LOGIN", first_key, login="portable_test")
+        assert signed_in_again.device_id == first.device_id
+        assert signed_in_again.session_id != first.session_id
+        assert data.get(signed_in_again, "records", EPOCH, UUID(int=0)) == page
+
+        artist_key = "mb:b2d122f9-eadb-4930-a196-8f221eeb0c66"
+        artist_id = str(uuid5(owner, f"autplay:portable-artist-preference:v1:{artist_key}"))
+        artist_document = {
+            "version": 1,
+            "updated_at_ms": 0,
+            "artist_key": artist_key,
+            "name": "Rammstein",
+            "liked": True,
+            "artist_aliases": [f"{UUID(int=1)}/{UUID(int=2)}"],
+        }
+        artist_heart = {
+            "record_id": artist_id,
+            "kind": "ARTIST_PREFERENCE",
+            "document": artist_document,
+        }
+        heart_batch = {"account_id": str(owner), "records": [artist_heart]}
+        data.put(signed_in_again, heart_batch)
+        received = data.get(second, "artist_preferences", EPOCH, UUID(int=0))
+        assert received["records"] == [artist_heart]
+        assert data.get(second, "records", EPOCH, UUID(int=0)) == page
+
+        unlike_document = dict(
+            artist_document,
+            updated_at_ms=2,
+            liked=False,
+            artist_aliases=[f"{UUID(int=3)}/{UUID(int=4)}"],
+        )
+        unlike_artist = dict(artist_heart, document=unlike_document)
+        data.put(second, {"account_id": str(owner), "records": [unlike_artist]})
+        data.put(signed_in_again, heart_batch)
+        cursor = cast(dict[str, str], received["cursor"])
+        assert data.get(
+            signed_in_again,
+            "artist_preferences",
+            datetime.fromisoformat(cursor["time"]),
+            UUID(cursor["id"]),
+        )["records"] == [
+            dict(
+                unlike_artist,
+                document=dict(
+                    unlike_document,
+                    artist_aliases=[f"{UUID(int=1)}/{UUID(int=2)}", f"{UUID(int=3)}/{UUID(int=4)}"],
+                ),
+            )
+        ]
+    finally:
+        engine.dispose()
+
+
 def test_legacy_account_moves_between_servers_with_stable_domain_copies(
     database_harness: DatabaseHarness,
     migrated_template_database: str,

@@ -614,7 +614,13 @@ def build_manual_discovery_service(settings: ApiSettings) -> ManualDiscoveryServ
         raise RuntimeError("Jamendo configuration is unavailable")
     return ManualDiscoveryService(
         JamendoProvider(
-            client_id.get_secret_value(), timeout_seconds=settings.jamendo_timeout_seconds
+            client_id.get_secret_value(),
+            timeout_seconds=settings.jamendo_timeout_seconds,
+            download_proxy=(
+                settings.jamendo_download_proxy.get_secret_value()
+                if settings.jamendo_download_proxy
+                else None
+            ),
         ),
         staging_root=staging_root,
         max_download_bytes=settings.jamendo_max_download_bytes,
@@ -1007,12 +1013,12 @@ def build_recommendation_service(
             raise ValueError("native capture requires shared training consent authority")
         capture = SqlAlchemySonaNativeCapture(consent)
     runtime = SqlAlchemyRecommendationRuntime(
-        sessions, native_capture=capture, snapshot_policy_version="3"
+        sessions, native_capture=capture, snapshot_policy_version="5"
     )
     return RecommendationService(
         snapshots=runtime,
         traces=runtime,
-        registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition("3")),
+        registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition("5")),
         ids=Uuid7Generator().new,
         clock=SystemClock().now,
         packs=SqlAlchemyOfflinePackRepository(runtime),

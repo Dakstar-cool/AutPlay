@@ -265,6 +265,24 @@ def match_artwork(
     )
 
 
+def commons_thumbnail(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and parsed.netloc in {"upload.wikimedia.org", "thumb.wikimedia.org"}
+        and not parsed.query
+        and not parsed.fragment
+        and re.fullmatch(
+            r"/wikipedia/commons/thumb/[a-f0-9]/[a-f0-9]{2}/[^/]{1,768}/[1-9][0-9]{1,3}px-[^/]{1,768}\.(?i:jpe?g|png)",
+            parsed.path,
+        )
+        is not None
+    )
+
+
 def catalogue_api_url(url: str) -> bool:
     try:
         parsed = urlsplit(url)
@@ -272,6 +290,37 @@ def catalogue_api_url(url: str) -> bool:
         return False
     if parsed.scheme != "https" or parsed.fragment:
         return False
+    if parsed.path == "/w/api.php" and parsed.netloc in {
+        "www.wikidata.org",
+        "commons.wikimedia.org",
+    }:
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        if any(len(values) != 1 for values in query.values()):
+            return False
+        args = {name: values[0] for name, values in query.items()}
+        if parsed.netloc == "www.wikidata.org":
+            identity = args.pop("ids", "")
+            return bool(re.fullmatch(r"Q[1-9][0-9]{0,11}", identity)) and args == {
+                "action": "wbgetentities",
+                "props": "claims",
+                "format": "json",
+            }
+        title = args.pop("titles", "")
+        return (
+            title.startswith("File:")
+            and 6 < len(title) <= 245
+            and "|" not in title
+            and args
+            == {
+                "action": "query",
+                "format": "json",
+                "formatversion": "2",
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata",
+                "iiurlwidth": "960",
+                "iiextmetadatafilter": "Artist|LicenseShortName",
+            }
+        )
     if parsed.netloc == "api.discogs.com":
         if re.fullmatch(r"/releases/[1-9][0-9]{0,15}", parsed.path):
             return not parsed.query

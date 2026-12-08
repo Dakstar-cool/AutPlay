@@ -13,6 +13,16 @@ class AccountSessionScreenTest {
     @get:Rule val compose = createComposeRule()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
+    @Test fun signOutConfirmationDoesNotAskForPassword() {
+        var confirmed = false
+        compose.setContent { AutPlayTheme {
+            AccountSignOutDialog(recoveryUnsaved = false, onDismiss = {}, onConfirm = { confirmed = true; true })
+        } }
+        compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+        compose.onNode(hasClickAction() and hasText(context.getString(R.string.account_sign_out))).performClick()
+        compose.waitUntil(5_000) { confirmed }
+    }
+
     @Test fun signedOutScreenRequiresPasswordAndClearsSubmittedSecret() {
         var received: CharArray? = null
         var login: String? = null
@@ -29,6 +39,6 @@ class AccountSessionScreenTest {
             assertEquals("fixture_user", login)
             assertTrue(requireNotNull(received).all { it == '\u0000' })
         }
-        compose.onNodeWithText(context.getString(R.string.account_session_failed)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.account_offline_password_invalid)).assertIsDisplayed()
     }
 }

@@ -29,7 +29,7 @@ class _Views:
         del actor, limit, after
         return AdminPage((), None)
 
-    devices = invitations = jobs = imports = review = diagnostics = audit = _page
+    devices = invitations = jobs = waiting_jobs = imports = review = diagnostics = audit = _page
 
     def sessions(
         self,

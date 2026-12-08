@@ -23,7 +23,9 @@ def _catalog() -> YTMusic:
     return YTMusic(proxies={"https": proxy, "http": proxy} if proxy else None)
 
 
-def song_candidates(query: str, *, released_performance: bool = False) -> list[dict[str, Any]]:
+def song_candidates(
+    query: str, *, released_performance: bool = False, include_explicit: bool = False
+) -> list[dict[str, Any]]:
     query = strip_source_site(query)
     if not query.strip() or track_review_reasons(
         1, query, released_performance=released_performance
@@ -76,6 +78,8 @@ def song_candidates(query: str, *, released_performance: bool = False) -> list[d
                 "duration_ms": seconds * 1000,
             }
         )
+        if include_explicit and type(row.get("isExplicit")) is bool:
+            candidates[-1]["explicit"] = row["isExplicit"]
     candidates.sort(key=lambda c: source_preference(query, c["title"], c["artist"]))
     return [
         dict(candidate, rank=rank)
@@ -111,7 +115,9 @@ if __name__ == "__main__":
     print(
         json.dumps(
             song_candidates(
-                sys.argv[1], released_performance=sys.argv[2:] == ["--released-performance"]
+                sys.argv[1],
+                released_performance="--released-performance" in sys.argv[2:],
+                include_explicit="--include-explicit" in sys.argv[2:],
             ),
             ensure_ascii=True,
             allow_nan=False,

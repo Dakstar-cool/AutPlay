@@ -14,21 +14,26 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.autplay.R
-import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.canNavigateQueue
 import app.autplay.playback.presentation.PlaybackPresentationState
+import app.autplay.ui.HomeSwipeTargets
 import kotlin.math.abs
 
 @Composable
 internal fun Modifier.miniPlayerTrackSwipes(
     state: PlaybackPresentationState,
+    swipeTargets: HomeSwipeTargets,
     onPrevious: (() -> Unit)?,
     onNext: (() -> Unit)?,
 ): Modifier {
-    val enabled = state.controls is PlaybackControlGate.Allowed && state.mediaId != null
+    val enabled = state.canNavigateQueue && state.mediaId != null
     val previousId = state.previousMediaId?.takeIf { enabled && it != state.mediaId }
     val nextId = state.nextMediaId?.takeIf { enabled && it != state.mediaId }
-    val previous by rememberUpdatedState(onPrevious.takeIf { previousId != null })
-    val next by rememberUpdatedState(onNext.takeIf { nextId != null })
+    val useLibraryNeighbours = enabled && state.previousMediaId == null && state.nextMediaId == null
+    val previousTarget = previousId ?: swipeTargets.previous?.key.takeIf { useLibraryNeighbours }
+    val nextTarget = nextId ?: swipeTargets.next?.key.takeIf { useLibraryNeighbours }
+    val previous by rememberUpdatedState(onPrevious.takeIf { previousTarget != null })
+    val next by rememberUpdatedState(onNext.takeIf { nextTarget != null })
     val previousLabel = stringResource(R.string.player_previous_track)
     val nextLabel = stringResource(R.string.player_next_track)
     return semantics {
@@ -36,7 +41,7 @@ internal fun Modifier.miniPlayerTrackSwipes(
             previous?.let { add(CustomAccessibilityAction(previousLabel) { it(); true }) }
             next?.let { add(CustomAccessibilityAction(nextLabel) { it(); true }) }
         }
-    }.pointerInput(state.mediaId, previousId, nextId) {
+    }.pointerInput(state.mediaId, previousTarget, nextTarget) {
         awaitEachGesture {
             // Observe before child buttons so a swipe that starts over a button cancels its click.
             val pass = PointerEventPass.Initial

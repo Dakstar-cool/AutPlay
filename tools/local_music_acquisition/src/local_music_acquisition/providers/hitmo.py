@@ -12,11 +12,15 @@ import os as _os
 import re as _re
 import shutil as _shutil
 import tempfile as _tempfile
+import time as _time
 import unicodedata as _unicodedata
 import uuid as _uuid
+from dataclasses import dataclass as _dataclass
 from pathlib import Path as _Path
 from typing import Any as _Any
 from typing import cast as _cast
+from urllib.parse import quote as _quote
+from urllib.parse import urlencode as _urlencode
 from urllib.parse import urlsplit as _urlsplit
 
 from playwright.async_api import Error as _PlaywrightError
@@ -29,6 +33,12 @@ from ..matching import candidate_matches as _candidate_matches
 globals().pop("annotations", None)
 
 _START_URL = "https://ru.hitmoz.org/"
+_SITE_RECOVERY_SECONDS = 600
+_SITE_SEARCH_TIMEOUT_MS = 8_000
+_DOWNLOAD_EVENT_TIMEOUT_MS = 10_000
+_retry_site_at: dict[str, float] = {}
+_UNAVAILABLE_SEARCH = frozenset({"results_timeout", "result_structure_unsupported"})
+_UNAVAILABLE_TRANSFER = frozenset({"download_event_timeout", "download_timeout", "download_failed"})
 _MAX_TRACKS = 500
 _MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 _INVALID_FILENAME = _re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -60,6 +70,48 @@ _RESERVED_FILENAMES = {
 
 class _HitmoError(RuntimeError):
     """Stable, credential-free failure raised by the standalone tool."""
+
+
+@_dataclass(frozen=True)
+class _SearchSite:
+    origin: str
+    rows: str
+    title: str
+    artist: str
+    duration: str
+    download: str
+    empty_page: str
+    query_in_path: bool = False
+    download_popup_domain: str | None = None
+
+    def search_url(self, query: str) -> str:
+        if self.query_in_path:
+            return f"{self.origin}/search/{_quote(query.lower(), safe='')}"
+        return f"{self.origin}/search?{_urlencode({'q': query})}"
+
+
+_MODERN_SITES = (
+    _SearchSite(
+        "https://rus.hitmos.fm",
+        ".track-list .track-item",
+        ".track-item__title",
+        ".track-item__artist",
+        ".track-item__duration",
+        "button.download-button",
+        ".search-page__header",
+    ),
+    _SearchSite(
+        "https://music.hitmo.net",
+        ".__adv_list_track",
+        ".__adv_name",
+        ".__adv_artist",
+        ".__adv_duration",
+        "button.__adv_download",
+        "",
+        query_in_path=True,
+        download_popup_domain="hitmo.net",
+    ),
+)
 
 
 class _RunState:
@@ -355,7 +407,10 @@ async def _drive_browser(
                 state.final({"error": "cdp_context_missing"})
                 raise _HitmoError("cdp_context_missing")
             context = browser_instance.contexts[0]
-            page, reused_hitmo_page, owned_page = await _select_cdp_page(context, timeout_ms)
+            if _MODERN_SITES:
+                page, reused_hitmo_page, owned_page = await context.new_page(), False, True
+            else:
+                page, reused_hitmo_page, owned_page = await _select_cdp_page(context, timeout_ms)
             await page.set_viewport_size({"width": 1280, "height": 1800})
             try:
                 return await _process_queue(
@@ -442,7 +497,8 @@ async def _process_queue(
     results: list[dict[str, object]] = []
     for queue_position, (request_artist, request_title) in enumerate(requests, 1):
         query_ref = _query_ref(request_artist, request_title)
-        result = await _process_one(
+        process_track = _process_with_failover if _MODERN_SITES else _process_one
+        result = await process_track(
             page=page,
             state=state,
             query_ref=query_ref,
@@ -461,7 +517,7 @@ async def _process_queue(
     return results
 
 
-async def _process_one(
+async def _process_with_failover(
     *,
     page: _Any,
     state: _RunState,
@@ -476,8 +532,136 @@ async def _process_one(
     should_download: bool,
     reuse_current_page: bool,
 ) -> dict[str, object]:
+    miss: dict[str, object] | None = None
+    failed: dict[str, object] | None = None
+    for site in (*_MODERN_SITES, None):
+        # The retired site is only useful as a recovery path when the modern
+        # search pages could not answer. A valid miss does not bring it back.
+        if site is None and miss is not None:
+            break
+        origin = site.origin if site is not None else _START_URL
+        if _retry_site_at.get(origin, 0) > _time.monotonic():
+            continue
+        state.action(f"queue={queue_position} query_ref={query_ref} origin={origin}")
+        attempt_timeout = timeout_ms if site else min(timeout_ms, _SITE_SEARCH_TIMEOUT_MS)
+        try:
+            result = await _process_one(
+                page=page,
+                state=state,
+                query_ref=query_ref,
+                queue_position=queue_position,
+                artist=artist,
+                title=title,
+                download_dir=download_dir,
+                result_limit=result_limit,
+                timeout_ms=attempt_timeout,
+                max_bytes=max_bytes,
+                should_download=should_download,
+                reuse_current_page=False,
+                site=site,
+            )
+        except _HitmoError as error:
+            code = str(error)
+            if code not in _UNAVAILABLE_TRANSFER and not code.startswith(("site_", "search_")):
+                raise
+            _retry_site_at[origin] = _time.monotonic() + _SITE_RECOVERY_SECONDS
+            result = {"query_ref": query_ref, "status": code}
+
+        status = result["status"]
+        state.action(f"queue={queue_position} query_ref={query_ref} origin_status={status}")
+        if status in {"matched", "downloaded"}:
+            return result
+        if status == "exact_match_not_found":
+            miss = result
+            continue
+        if status in _UNAVAILABLE_SEARCH or status in _UNAVAILABLE_TRANSFER:
+            _retry_site_at[origin] = _time.monotonic() + _SITE_RECOVERY_SECONDS
+        failed = failed or result
+    return failed or miss or {"query_ref": query_ref, "status": "origins_unavailable"}
+
+
+async def _process_one(
+    *,
+    page: _Any,
+    state: _RunState,
+    query_ref: str,
+    queue_position: int,
+    artist: str,
+    title: str,
+    download_dir: _Path,
+    result_limit: int,
+    timeout_ms: float,
+    max_bytes: int,
+    should_download: bool,
+    reuse_current_page: bool,
+    site: _SearchSite | None = None,
+) -> dict[str, object]:
+    if site is not None:
+        search_status = await _open_search(page, site, f"{title} {artist}", timeout_ms)
+    else:
+        search_status = await _search_legacy(
+            page, state, query_ref, queue_position, artist, title, timeout_ms, reuse_current_page
+        )
+    if search_status is not None:
+        return {"query_ref": query_ref, "status": search_status}
+
+    state.action(f"queue={queue_position} query_ref={query_ref} submitted search")
+    await _screenshot(page, state, "search_results")
+    candidates = await _extract_candidates(page, result_limit, site=site)
+    return await _complete_match(
+        page=page,
+        state=state,
+        query_ref=query_ref,
+        queue_position=queue_position,
+        artist=artist,
+        title=title,
+        candidates=candidates,
+        download_dir=download_dir,
+        result_limit=result_limit,
+        timeout_ms=timeout_ms,
+        max_bytes=max_bytes,
+        should_download=should_download,
+        site=site,
+    )
+
+
+async def _open_search(page: _Any, site: _SearchSite, query: str, timeout_ms: float) -> str | None:
+    url = site.search_url(query)
+    try:
+        response = await page.goto(
+            url, wait_until="domcontentloaded", timeout=min(timeout_ms, _SITE_SEARCH_TIMEOUT_MS)
+        )
+        if response is None or page.url != url:
+            return "result_structure_unsupported"
+        if site.query_in_path and response.status == 404:
+            return "exact_match_not_found"
+        if response.status >= 400:
+            return "results_timeout"
+        if (
+            site.empty_page
+            and await page.locator(site.empty_page).count()
+            and not await page.locator(".track-list").count()
+        ):
+            return "exact_match_not_found"
+    except _PlaywrightError:
+        return "results_timeout"
+    return None
+
+
+async def _search_legacy(
+    page: _Any,
+    state: _RunState,
+    query_ref: str,
+    queue_position: int,
+    artist: str,
+    title: str,
+    timeout_ms: float,
+    reuse_current_page: bool,
+) -> str | None:
+    provider = _urlsplit(_START_URL)
     if reuse_current_page:
-        if _urlsplit(page.url).hostname != _urlsplit(_START_URL).hostname:
+        current = _urlsplit(page.url)
+        if (current.scheme, current.netloc) != (provider.scheme, provider.netloc):
             state.final({"error": "cdp_provider_page_missing", "query_ref": query_ref})
             raise _HitmoError("cdp_provider_page_missing")
         state.action(f"queue={queue_position} query_ref={query_ref} reuse provider page")
@@ -499,6 +683,9 @@ async def _process_one(
             await _screenshot(page, state, f"provider_http_{response.status}")
             state.final({"error": f"site_http_{response.status}", "query_ref": query_ref})
             raise _HitmoError(f"site_http_{response.status}")
+        current = _urlsplit(page.url)
+        if (current.scheme, current.netloc) != (provider.scheme, provider.netloc):
+            raise _HitmoError("site_redirected")
 
     search = page.get_by_placeholder(_re.compile(r"^(поиск|search)$", _re.IGNORECASE))
     if await search.count() == 0:
@@ -553,10 +740,13 @@ async def _process_one(
             )
         state.action(f"queue={queue_position} query_ref={query_ref} results_timeout")
         await _screenshot(page, state, "results_timeout")
-        return {"query_ref": query_ref, "status": "results_timeout"}
+        return "results_timeout"
     except _PlaywrightError as error:
         state.final({"error": "search_submit_failed", "query_ref": query_ref})
         raise _HitmoError("search_submit_failed") from error
+    current = _urlsplit(page.url)
+    if (current.scheme, current.netloc) != (provider.scheme, provider.netloc):
+        raise _HitmoError("site_redirected")
     tracks_heading = page.get_by_role(
         "heading", name=_re.compile(r"^(треки|tracks)$", _re.IGNORECASE)
     ).first
@@ -569,15 +759,30 @@ async def _process_one(
     except _PlaywrightTimeoutError:
         state.action(f"queue={queue_position} query_ref={query_ref} results_timeout")
         await _screenshot(page, state, "results_timeout")
-        return {"query_ref": query_ref, "status": "results_timeout"}
+        return "results_timeout"
     if await empty_heading.is_visible():
         state.action(f"queue={queue_position} query_ref={query_ref} explicit_empty_results")
-        return {"query_ref": query_ref, "status": "exact_match_not_found"}
+        return "exact_match_not_found"
     await page.wait_for_timeout(250)
-    state.action(f"queue={queue_position} query_ref={query_ref} submitted visible search")
-    await _screenshot(page, state, "search_results")
+    return None
 
-    candidates = await _extract_candidates(page, result_limit)
+
+async def _complete_match(
+    *,
+    page: _Any,
+    state: _RunState,
+    query_ref: str,
+    queue_position: int,
+    artist: str,
+    title: str,
+    candidates: list[dict[str, object]],
+    download_dir: _Path,
+    result_limit: int,
+    timeout_ms: float,
+    max_bytes: int,
+    should_download: bool,
+    site: _SearchSite | None,
+) -> dict[str, object]:
     if state.candidate_sink is not None:
         state.candidate_sink.extend(candidates)
     state.action(
@@ -615,15 +820,26 @@ async def _process_one(
         return {"query_ref": query_ref, "status": "download_control_missing"}
 
     control = page.locator(f'[data-autplay-hitmo-download="{position}"]').first
+    if site is not None:
+        try:
+            await control.scroll_into_view_if_needed(timeout=min(timeout_ms, 2_000))
+        except _PlaywrightError:
+            return {"query_ref": query_ref, "status": "download_control_not_actionable"}
     download_click_point = await _actionable_click_point(control)
     if download_click_point is None:
         return {"query_ref": query_ref, "status": "download_control_not_actionable"}
     transfer = None
+    popups: list[_Any] = []
     try:
         async with _asyncio.timeout(timeout_ms / 1_000):
-            async with page.expect_download(timeout=timeout_ms) as download_info:
-                await page.mouse.click(download_click_point["x"], download_click_point["y"])
-            transfer = await download_info.value
+            event_timeout = min(timeout_ms, _DOWNLOAD_EVENT_TIMEOUT_MS) if site else timeout_ms
+            transfer = await _click_for_download(
+                page,
+                download_click_point,
+                event_timeout,
+                popups=popups,
+                popup_domain=site.download_popup_domain if site else None,
+            )
             failure = await transfer.failure()
             if failure is not None:
                 state.final({"error": "download_failed", "query_ref": query_ref})
@@ -641,11 +857,16 @@ async def _process_one(
         await _cancel_transfer(transfer)
         state.final({"error": str(error), "query_ref": query_ref})
         raise
+    finally:
+        for popup in popups:
+            with _contextlib.suppress(_PlaywrightError):
+                await popup.close()
     try:
-        file_ref = _content_ref(saved_path)
+        digest = _content_sha256(saved_path)
     except OSError as error:
         state.final({"error": "downloaded_content_hash_failed", "query_ref": query_ref})
         raise _HitmoError("downloaded_content_hash_failed") from error
+    file_ref = f"sha256:{digest[:12]}"
     state.action(
         f"queue={queue_position} query_ref={query_ref} completed_download file_ref={file_ref}"
     )
@@ -655,7 +876,53 @@ async def _process_one(
         "position": position,
         "file_ref": file_ref,
         "expected_duration_seconds": match.get("duration_seconds"),
+        "content_sha256": digest,
+        "matched_title": match.get("title"),
+        "matched_artist": match.get("artist"),
     }
+
+
+async def _click_for_download(
+    page: _Any,
+    point: dict[str, float],
+    timeout_ms: float,
+    *,
+    popups: list[_Any],
+    popup_domain: str | None,
+) -> _Any:
+    if popup_domain is None:
+        async with page.expect_download(timeout=timeout_ms) as download_info:
+            await page.mouse.click(point["x"], point["y"])
+        return await download_info.value
+
+    finished: _asyncio.Future[_Any] = _asyncio.get_running_loop().create_future()
+
+    def receive(download: _Any) -> None:
+        url = _urlsplit(download.url)
+        host = url.hostname or ""
+        if (
+            not finished.done()
+            and url.scheme == "https"
+            and (host == popup_domain or host.endswith(f".{popup_domain}"))
+        ):
+            finished.set_result(download)
+
+    def watch(popup: _Any) -> None:
+        popups.append(popup)
+        popup.on("download", receive)
+
+    page.on("popup", watch)
+    page.on("download", receive)
+    try:
+        await page.mouse.click(point["x"], point["y"])
+        return await _asyncio.wait_for(finished, timeout_ms / 1_000)
+    except TimeoutError as error:
+        raise _PlaywrightTimeoutError("download_event_timeout") from error
+    finally:
+        page.remove_listener("popup", watch)
+        page.remove_listener("download", receive)
+        for popup in popups:
+            popup.remove_listener("download", receive)
 
 
 async def _actionable_click_point(locator: _Any) -> dict[str, float] | None:
@@ -700,9 +967,12 @@ async def _wait_for_fresh_results(
         await _asyncio.sleep(min(0.1, remaining))
 
 
-async def _extract_candidates(page: _Any, result_limit: int) -> list[dict[str, object]]:
+async def _extract_candidates(
+    page: _Any, result_limit: int, *, site: _SearchSite | None = None
+) -> list[dict[str, object]]:
     script = r"""
-    ({ limit }) => {
+    ({ limit, rowsSelector, titleSelector, artistSelector, durationSelector,
+       controlSelector }) => {
       const visible = (element) => {
         const style = window.getComputedStyle(element);
         const rect = element.getBoundingClientRect();
@@ -743,24 +1013,24 @@ async def _extract_candidates(page: _Any, result_limit: int) -> list[dict[str, o
         );
         return followsHeading && precedesBoundary;
       };
-      const providerRows = [...document.querySelectorAll('.tracks__item')]
+      const providerRows = [...document.querySelectorAll(rowsSelector)]
         .filter((element) => insideTrackSection(element) && visible(element));
       const candidateRows = providerRows.slice(0, limit);
       if (candidateRows.length === 0) return [];
       const rows = [];
       for (let index = 0; index < candidateRows.length; index += 1) {
         const row = candidateRows[index];
-        const title = (row.querySelector('.track__title')?.innerText || '').trim();
-        const artist = (row.querySelector('.track__desc')?.innerText || '').trim();
+        const title = (row.querySelector(titleSelector)?.innerText || '').trim();
+        const artist = (row.querySelector(artistSelector)?.innerText || '').trim();
         if (!title || !artist) continue;
-        const control = [...row.querySelectorAll('a,button,[role="button"]')]
+        const control = [...row.querySelectorAll(controlSelector)]
           .find((element) =>
             visible(element) && /(скач|загруз|download|\bdl\b)/i.test(signature(element))
           ) || null;
         const position = index + 1;
         if (control) control.setAttribute('data-autplay-hitmo-download', String(position));
-        const timeNode = row.querySelector('.track__fulltime,.track__time');
-        const timeText = (timeNode?.innerText || '').trim();
+        const timeNode = row.querySelector(durationSelector);
+        const timeText = (timeNode?.textContent || '').trim();
         const timeParts = /^\d{1,2}:\d{2}(?::\d{2})?$/.test(timeText)
           ? timeText.split(':').map(Number) : [];
         const duration_seconds = timeParts.length
@@ -771,7 +1041,14 @@ async def _extract_candidates(page: _Any, result_limit: int) -> list[dict[str, o
       return rows;
     }
     """
-    value = await page.evaluate(script, {"limit": result_limit})
+    selectors = {
+        "rowsSelector": site.rows if site else ".tracks__item",
+        "titleSelector": site.title if site else ".track__title",
+        "artistSelector": site.artist if site else ".track__desc",
+        "durationSelector": site.duration if site else ".track__fulltime,.track__time",
+        "controlSelector": site.download if site else 'a,button,[role="button"]',
+    }
+    value = await page.evaluate(script, {"limit": result_limit, **selectors})
     return list(value)
 
 
@@ -921,14 +1198,14 @@ def _query_ref(artist: str, title: str) -> str:
     return _hashlib.sha256(payload).hexdigest()[:12]
 
 
-def _content_ref(path: _Path) -> str:
-    """Return a bounded correlation fingerprint of the downloaded bytes."""
+def _content_sha256(path: _Path) -> str:
+    """Compute the content identity without retaining a provider download URL."""
 
     digest = _hashlib.sha256()
     with path.open("rb") as handle:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
-    return f"sha256:{digest.hexdigest()[:12]}"
+    return digest.hexdigest()
 
 
 def _private_value(value: str) -> str:

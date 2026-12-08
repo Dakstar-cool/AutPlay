@@ -10,14 +10,15 @@ from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
+from autplay.application.backup_control import BackupControlService
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import LoginChallenge
-from autplay.domain.admin_commands import AdminCommand
+from autplay.domain.admin_commands import WAITING_JOB_CANCELLED, AdminCommand
 from autplay.domain.admin_views import (
     AdminConfirmationTarget,
     AdminDashboard,
@@ -32,6 +33,8 @@ from autplay.domain.web_admin import (
     WebAdminError,
     WebSessionCredentials,
 )
+from autplay.runtime.api_metrics_peers import ApiMetricsPeers
+from autplay.runtime.metrics import RuntimeMetrics
 from autplay.runtime.web_security import (
     WebCookieProfile,
     apply_admin_security_headers,
@@ -44,7 +47,10 @@ from autplay.runtime.web_security import (
 )
 from autplay.web.presentation import (
     NavigationItem,
+    api_traffic_context,
     dashboard_context,
+    job_queue_context,
+    job_title_key,
     jobs_context,
     navigation,
     page_context,
@@ -82,6 +88,7 @@ class AdminCommandsHttp(Protocol):
     """Narrow command surface; the HTTP adapter never accesses persistence directly."""
 
     def cancel_enrollment_invitation(self, command: AdminCommand) -> dict[str, object]: ...
+    def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]: ...
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]: ...
     def revoke_android_session(self, command: AdminCommand) -> dict[str, object]: ...
 
@@ -248,19 +255,27 @@ def create_admin_web_router(
     name_jobs: VaultNameJobs | None = None,
     device_admission: DeviceAdmissionWebHttp | None = None,
     passkeys_enabled: bool = False,
+    users_enabled: bool = False,
+    quotas_enabled: bool = False,
+    backups: BackupControlService | None = None,
+    vault_low_disk_bytes: int = 0,
+    metrics: RuntimeMetrics | None = None,
+    metrics_peers: ApiMetricsPeers | None = None,
 ) -> APIRouter:
     if len(source_secret) < 32:
         raise ValueError("admin Web source secret must be at least 32 bytes")
     cookies = WebCookieProfile.for_origin(origin)
     router = APIRouter(prefix="/admin")
 
-    def admin_navigation(surface: str) -> tuple[NavigationItem, ...]:
+    def admin_navigation(surface: str, actor: WebActor) -> tuple[NavigationItem, ...]:
         return navigation(
             surface,
             discovery_enabled=discovery_enabled,
             acquisition_enabled=acquisition_enabled,
             discovery_automation_enabled=discovery_automation_enabled,
             passkeys_enabled=passkeys_enabled,
+            users_enabled=users_enabled and actor.role is AccountRole.OWNER,
+            quotas_enabled=quotas_enabled and actor.role is AccountRole.OWNER,
         )
 
     def render(template: str, request: Request | None = None, **context: object) -> str:
@@ -463,6 +478,8 @@ def create_admin_web_router(
             )
             actor = authenticated.actor
             dashboard_value = views.dashboard(actor)
+        except OperationalError:
+            return error("database_unavailable", 503, retry_after=3)
         except WebAdminError:
             value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
             cookies.clear_session(value)
@@ -471,6 +488,18 @@ def create_admin_web_router(
             request.query_params.get("lang"), request.headers.get("accept-language")
         )
         health_only = request.query_params.get("fragment") == "health"
+        missing_metrics_peers = 0
+        if metrics_peers is not None:
+            traffic, missing_metrics_peers = metrics_peers.read()
+        else:
+            traffic = metrics.api_history() if metrics is not None else ()
+        backup_at = None
+        backup_error = False
+        if backups is not None and actor.role is AccountRole.OWNER:
+            try:
+                backup_at = backups.last_successful_backup_at(actor)
+            except WebAdminError:
+                backup_error = True
         name_status = None
         can_normalize = name_jobs is not None and actor.role == AccountRole.OWNER
         if not health_only and name_jobs is not None:
@@ -481,10 +510,11 @@ def create_admin_web_router(
                 can_normalize = False
         value = response(
             render(
-                "dashboard_health.html" if health_only else "dashboard.html",
+                "dashboard_live.html" if health_only else "dashboard.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("dashboard"),
+                navigation=admin_navigation("dashboard", actor),
+                discovery_enabled=discovery_enabled,
                 web_origin=origin,
                 mobile_api_origin=mobile_api_origin,
                 name_status=name_status,
@@ -493,7 +523,18 @@ def create_admin_web_router(
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
                 normalize_operation_id=str(uuid4()),
                 download_operation_id=str(uuid4()),
-                **dashboard_context(dashboard_value, actor, locale=locale),
+                api_traffic=api_traffic_context(traffic, locale=locale),
+                api_traffic_missing_peers=missing_metrics_peers,
+                api_traffic_combined=metrics_peers is not None,
+                **dashboard_context(
+                    dashboard_value,
+                    actor,
+                    locale=locale,
+                    backups_configured=backups is not None,
+                    backup_at=backup_at,
+                    backup_error=backup_error,
+                    vault_low_disk_bytes=vault_low_disk_bytes,
+                ),
             )
         )
         if authenticated.rotated_bearer is not None:
@@ -555,6 +596,7 @@ def create_admin_web_router(
                     "cancel",
                     "/admin/invitations",
                 ),
+                "job": (WAITING_JOB_CANCELLED, "queue_remove_job", "/admin/job-queue"),
                 "device": ("web.android_device_revoked", "revoke", "/admin/devices"),
                 "session": ("web.android_session_revoked", "revoke", "/admin/sessions"),
                 "browser-session": ("REVOKE_BROWSER_SESSION", "revoke", "/admin/sessions"),
@@ -584,24 +626,26 @@ def create_admin_web_router(
                 "confirm.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("sessions"),
-                consequence_key=(
-                    "confirm_cancel"
-                    if action == "invitation"
-                    else (
-                        "logout_current_consequence"
-                        if action == "logout-current"
-                        else (
-                            "logout_all_consequence" if action == "logout-all" else "confirm_revoke"
-                        )
-                    )
+                navigation=admin_navigation(
+                    "jobs" if action == "job" else "sessions", authenticated.actor
                 ),
+                consequence_key={
+                    "invitation": "confirm_cancel",
+                    "job": "queue_remove_consequence",
+                    "logout-current": "logout_current_consequence",
+                    "logout-all": "logout_all_consequence",
+                }.get(action, "confirm_revoke"),
                 confirm_label_key=label_key,
                 action_url=f"/admin/confirm/{action}/{target_id}",
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
                 operation_id=str(uuid4()),
                 target_name=target.label,
+                target_detail=target.detail,
+                target_name_label=(
+                    job_title_key(target.label) if action == "job" and target.label else None
+                ),
                 target_name_key={
+                    "JOB": "queue_target_job",
                     "ANDROID_DEVICE": "target_android_device",
                     "ENROLLMENT_INVITATION": "target_enrollment_invitation",
                     "ANDROID_SESSION": "target_android_session",
@@ -635,6 +679,11 @@ def create_admin_web_router(
             request_hash = canonical_form_request_hash("POST", request.url.path, form)
         except ValueError, WebAdminError:
             return error("request_validation_failed", 400)
+        if action == "job":
+            locale = resolve_locale(
+                request.query_params.get("lang"), request.headers.get("accept-language")
+            )
+            redirect_url += "?" + urlencode({"lang": locale})
         bearer = request.cookies.get(cookies.session_name, "").encode()
         try:
             authenticated = web.authenticate(bearer, mutation=True)
@@ -662,6 +711,8 @@ def create_admin_web_router(
             )
             if action == "invitation":
                 commands.cancel_enrollment_invitation(command)
+            elif action == "job":
+                await run_in_threadpool(commands.cancel_waiting_job, command)
             elif action == "device":
                 commands.revoke_android_device(command)
             elif action == "session":
@@ -674,7 +725,13 @@ def create_admin_web_router(
                 web.logout_current(actor, operation_id, request_hash, form["reason_code"])
             else:
                 web.logout_all_browser(actor, operation_id, request_hash, form["reason_code"])
-        except ValueError, WebAdminError:
+        except WebAdminError as failure:
+            if action == "job" and failure.code == "operation_conflict":
+                return apply_admin_security_headers(
+                    RedirectResponse(redirect_url + "&changed=1", status_code=303)
+                )
+            return error("admin_command_unavailable", 403)
+        except ValueError:
             return error("admin_command_unavailable", 403)
         value = apply_admin_security_headers(RedirectResponse(redirect_url, status_code=303))
         if (
@@ -746,7 +803,7 @@ def create_admin_web_router(
                 "sona_collection.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("sona-collection"),
+                navigation=admin_navigation("sona-collection", authenticated.actor),
                 window=window,
                 field=field,
                 clock_label="UTC" if zone == UTC else "UTC+03:00",
@@ -847,7 +904,7 @@ def create_admin_web_router(
                 authenticated=True,
                 mobile_api_origin=mobile_api_origin,
                 web_origin=origin,
-                navigation=admin_navigation("connection-requests"),
+                navigation=admin_navigation("connection-requests", authenticated.actor),
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
                 operation_id=str(uuid4()),
                 pending_requests=pending,
@@ -950,7 +1007,7 @@ def create_admin_web_router(
                 "connection_request_review.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("connection-requests"),
+                navigation=admin_navigation("connection-requests", authenticated.actor),
                 review=review,
                 csrf_token=encode_request_integrity_token(authenticated.csrf),
                 operations={
@@ -1050,7 +1107,7 @@ def create_admin_web_router(
                 "trusted_devices.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("trusted-devices"),
+                navigation=admin_navigation("trusted-devices", authenticated.actor),
                 items=items,
                 sort_key=sort_key,
                 sort_direction=sort_direction,
@@ -1201,14 +1258,17 @@ def create_admin_web_router(
                 return error("forbidden", 403)
             status = None
         context = vault_context(
-            status, locale=locale, scope=request.query_params.get("scope", "all")
+            status,
+            locale=locale,
+            scope=request.query_params.get("scope", "all"),
+            can_acquire=acquisition_enabled and authenticated.actor.role is AccountRole.OWNER,
         )
         value = response(
             render(
                 "vault.html",
                 request,
                 authenticated=True,
-                navigation=admin_navigation("vault"),
+                navigation=admin_navigation("vault", authenticated.actor),
                 **context,
             ),
             200 if isinstance(status, AdminVaultStatus) else 503,
@@ -1226,6 +1286,8 @@ def create_admin_web_router(
                 request.cookies.get(cookies.session_name, "").encode()
             )
             actor = authenticated.actor
+        except OperationalError:
+            return error("database_unavailable", 503, retry_after=3)
         except WebAdminError:
             value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
             cookies.clear_session(value)
@@ -1249,7 +1311,7 @@ def create_admin_web_router(
             return value
         try:
             if surface in {"accounts", "music", "server"}:
-                context = section_context(surface, admin_navigation(surface))
+                context = section_context(surface, admin_navigation(surface, actor))
                 template = "section.html"
             elif surface in {"vault", "recovery"}:
                 context = status_context(views.status(actor, surface), surface, locale=locale)
@@ -1276,11 +1338,17 @@ def create_admin_web_router(
                         live=after is None and request.query_params.get("live") == "1",
                     )
                     template = "jobs.html"
+                elif surface == "job-queue":
+                    context = job_queue_context(page_value, locale=locale)
+                    context["changed"] = request.query_params.get("changed") == "1"
+                    template = "job_queue.html"
                 else:
                     context = page_context(
                         page_value, surface, locale=locale, session_filters=session_filters
                     )
                     template = "table.html"
+        except OperationalError:
+            return error("database_unavailable", 503, retry_after=3)
         except ValueError, WebAdminError:
             return error("admin_surface_unavailable", 404)
         value = response(
@@ -1288,7 +1356,12 @@ def create_admin_web_router(
                 template,
                 request,
                 authenticated=True,
-                navigation=admin_navigation(surface),
+                navigation=admin_navigation("jobs" if surface == "job-queue" else surface, actor),
+                import_history=surface == "imports",
+                can_download=surface == "imports"
+                and acquisition_enabled
+                and actor.role is AccountRole.OWNER,
+                discovery_enabled=discovery_enabled,
                 **context,
             )
         )
@@ -1302,6 +1375,10 @@ def create_admin_web_router(
         try:
             web.authenticate_safe_get(
                 request.cookies.get(cookies.session_name, "").encode(), head=True
+            )
+        except OperationalError:
+            return apply_admin_security_headers(
+                Response(status_code=503, headers={"Retry-After": "3"})
             )
         except WebAdminError:
             value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))

@@ -45,7 +45,7 @@ from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.domain.resource_execution import ExecutionState, ExitKind, ProcessExitEvidence
 from autplay.entrypoints import worker_cpu
 from autplay.entrypoints.ingest_composition import IngestWorkerRuntime
-from autplay.runtime.settings import WorkerSettings
+from autplay.runtime.settings import WorkerSettings, load_worker_settings
 from process_tree_support import process_tree_factory
 from pydantic import SecretStr
 from sqlalchemy import func, select, text
@@ -334,6 +334,10 @@ def test_actual_cpu_worker_once_uses_contained_work_and_cleanup(
         AUTPLAY_PROFILE="test",
         AUTPLAY_VAULT_ROOT=str(tmp_path),
         AUTPLAY_WORKER_CGROUP_ROOT=os.environ["AUTPLAY_TEST_CGROUP_ROOT"],
+    )
+    reserve = load_worker_settings(environ=environment).vault_low_disk_bytes
+    assert ingest.storage.available_bytes() >= reserve, (
+        "Run pytest with --basetemp on a filesystem with enough free space for the Vault reserve"
     )
     result = subprocess.run(
         [sys.executable, "-m", "autplay.entrypoints.worker_cpu", "--once"],

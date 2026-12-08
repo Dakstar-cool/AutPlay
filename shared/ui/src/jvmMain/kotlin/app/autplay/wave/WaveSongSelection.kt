@@ -88,10 +88,22 @@ internal fun waveVersion(row: WaveRecordingRow): WaveVersion {
     return WaveVersion(alternate, key, performance, kind)
 }
 
+internal const val WAVE_DAY_MS = 86_400_000L
+internal const val WAVE_FAVORITE_SPACING = 10
+
+internal data class WaveRepeatPolicy(
+    val recent: List<Pair<WaveRecordingRow, Long>>,
+    val favorites: Set<String>,
+    val nowMs: Long,
+    val queueSize: Int,
+    val balanceArtists: Boolean = false,
+)
+
 /** Match known works and source recordings across titles. Ambiguous text never joins two known works. */
 internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecordingRow>, wave: Boolean,
-    sources: List<WaveRecordingRow> = emptyList(), previousArtists: List<String?> = emptyList()): List<String> {
-    val rows = (ranked + history + sources).distinctBy { it.refId }
+    sources: List<WaveRecordingRow> = emptyList(), previousArtists: List<String?> = emptyList(),
+    repeatPolicy: WaveRepeatPolicy? = null): List<String> {
+    val rows = (ranked + history + sources + repeatPolicy?.recent.orEmpty().map { it.first }).distinctBy { it.refId }
     val versions = rows.associate { it.refId to waveVersion(it) }
     val worksByTitle = rows.filter { it.performanceRole != null && it.workMbid != null }
         .groupBy { versions.getValue(it.refId).song }.mapValues { (_, same) -> same.mapNotNull { it.workMbid }.distinct() }
@@ -125,21 +137,52 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
         }
     }
     val seen = history.mapTo(mutableSetOf()) { root(TrackRef(it.refId)) }
-    val selected = mutableListOf<String>()
-    val deferred = ArrayDeque<Pair<String, WaveOrigin>>()
-    var ordinarySinceVariant = 0
-    fun addPendingVariant() {
-        while (ordinarySinceVariant >= 19 && deferred.isNotEmpty()) {
-            val (id, family) = deferred.removeFirst()
-            if (seen.add(family)) {
-                selected.add(id)
-                ordinarySinceVariant = 0
-            }
+    val lastPlayed = mutableMapOf<WaveOrigin, Long>()
+    for ((row, time) in repeatPolicy?.recent.orEmpty()) {
+        val family = root(TrackRef(row.refId))
+        lastPlayed[family] = maxOf(lastPlayed[family] ?: Long.MIN_VALUE, time)
+    }
+    val cutoff = repeatPolicy?.let { policy ->
+        val available = ranked.asSequence().filterNot { row -> versions.getValue(row.refId).alternate }
+            .map { row -> root(TrackRef(row.refId)) }.filterNot(seen::contains).distinct().toList()
+        val target = minOf(20, (available.size + 1) / 2)
+        val days = listOf(7L, 3L).firstOrNull { days ->
+            available.count { family -> (lastPlayed[family] ?: Long.MIN_VALUE) <= policy.nowMs - days * WAVE_DAY_MS } >= target
+        } ?: 1L
+        policy.nowMs - days * WAVE_DAY_MS
+    } ?: Long.MAX_VALUE
+    val favorites = ArrayDeque<Pair<String, WaveOrigin>>()
+    if (repeatPolicy != null && repeatPolicy.favorites.isNotEmpty()) {
+        val favoriteCutoff = repeatPolicy.nowMs - WAVE_DAY_MS / 4
+        for (row in ranked) {
+            if (row.refId !in repeatPolicy.favorites || versions.getValue(row.refId).alternate) continue
+            val family = root(TrackRef(row.refId))
+            val played = lastPlayed[family] ?: continue
+            if (family !in seen && played > cutoff && played <= favoriteCutoff) favorites.addLast(row.refId to family)
         }
     }
+    val selected = mutableListOf<String>()
+    val reserved = mutableSetOf<String>()
+    val deferred = ArrayDeque<Pair<String, WaveOrigin>>()
+    var ordinarySinceVariant = 0
+    fun addPending() {
+        while (true) {
+            val (id, family) = when {
+                ordinarySinceVariant >= 19 && deferred.isNotEmpty() -> deferred.removeFirst()
+                repeatPolicy != null && favorites.isNotEmpty() &&
+                    (repeatPolicy.queueSize + selected.size + 1) % WAVE_FAVORITE_SPACING == 0 -> favorites.removeFirst()
+                else -> return
+            }
+            if (!seen.add(family)) continue
+            selected.add(id)
+            reserved.add(id)
+            if (versions.getValue(id).alternate) ordinarySinceVariant = 0 else ordinarySinceVariant++
+        }
+    }
+    addPending()
     for (row in ranked) {
         val family = root(TrackRef(row.refId))
-        if (family in seen) continue
+        if (family in seen || (lastPlayed[family] ?: Long.MIN_VALUE) > cutoff) continue
         if (wave && versions.getValue(row.refId).alternate) {
             deferred.addLast(row.refId to family)
         } else {
@@ -147,18 +190,19 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
             seen.add(family)
             ordinarySinceVariant++
         }
-        addPendingVariant()
+        addPending()
     }
     if (!wave) return selected
-    // Space performers after deduplication and leave each variation in its reserved slot.
+    // Space performers after deduplication while preserving reserved slots.
     val byId = ranked.associateBy(WaveRecordingRow::refId)
     val choices = selected.map { id -> id to waveArtistKey(byId.getValue(id).artist) }
-    val ordinary = choices.filterNot { versions.getValue(it.first).alternate }.toMutableList()
+    val ordinary = choices.filterNot { it.first in reserved }.toMutableList()
     val artistCounts = ordinary.groupingBy { it.second }.eachCount().toMutableMap()
     var lastArtist = waveArtistKey(previousArtists.lastOrNull())
     var earlierArtist = waveArtistKey(previousArtists.getOrNull(previousArtists.size - 2))
+    val exposure = history.groupingBy { waveArtistKey(it.artist) }.eachCount().toMutableMap()
     return choices.map { choice ->
-        val (id, artist) = if (versions.getValue(choice.first).alternate) choice else {
+        val (id, artist) = if (choice.first in reserved) choice else {
             val dominant = artistCounts.entries.firstOrNull { (artist, count) ->
                 artist != null && artist != lastArtist && count * 2 > ordinary.size
             }?.key
@@ -166,6 +210,16 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
                 artist != null && artist != lastArtist && artist != earlierArtist
             }
             val next = when {
+                repeatPolicy?.balanceArtists == true -> ordinary.indices.minWithOrNull(
+                    compareBy<Int> { index ->
+                        val candidate = ordinary[index].second
+                        when {
+                            candidate != null && candidate == lastArtist -> 2
+                            candidate != null && candidate == earlierArtist -> 1
+                            else -> 0
+                        }
+                    }.thenBy { exposure[ordinary[it].second] ?: 0 },
+                ) ?: 0
                 dominant != null -> ordinary.indexOfFirst { it.second == dominant }
                 spaced >= 0 -> spaced
                 else -> ordinary.indexOfFirst { (_, artist) -> artist != lastArtist }
@@ -174,6 +228,7 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
                 artistCounts[artist] = artistCounts.getValue(artist) - 1
             }
         }
+        exposure[artist] = (exposure[artist] ?: 0) + 1
         earlierArtist = lastArtist
         lastArtist = artist
         id

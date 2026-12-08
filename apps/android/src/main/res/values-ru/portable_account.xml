@@ -6,11 +6,9 @@
     <string name="portable_account_password">Пароль</string>
     <string name="portable_account_password_repeat">Повторите пароль</string>
     <string name="portable_account_password_rules">7–128 символов и хотя бы один спецсимвол, например !, @ или _. Пробел не считается.</string>
-    <string name="portable_account_existing">У меня уже есть аккаунт</string>
     <string name="portable_account_create">Создать аккаунт</string>
     <string name="portable_account_connect">Подключить этот аккаунт</string>
     <string name="portable_account_sign_in">Войти в существующий аккаунт</string>
-    <string name="portable_account_copy_to_server">Сохранить аккаунт на сервере</string>
     <string name="portable_account_save_recovery">Сохранить файл восстановления</string>
     <string name="portable_account_recovery_unsaved">Сохраните файл или код восстановления отдельно от телефона. Файл также сохраняет доступ к серверам, на которых ещё действует прежний ключ аккаунта.</string>
     <string name="portable_account_show_code">Показать код восстановления</string>

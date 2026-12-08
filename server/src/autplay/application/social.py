@@ -58,6 +58,8 @@ class WavePush(Protocol):
     def subscription(
         self, endpoint: str, public_key: str, auth_secret: str
     ) -> tuple[str, bytes, bytes]: ...
+    @property
+    def origin(self) -> str: ...
     def send(
         self,
         topic: str,
@@ -66,6 +68,9 @@ class WavePush(Protocol):
         ttl: int,
         invitation_id: UUID,
         expires_at: datetime,
+    ) -> int: ...
+    def wake_for_friend_request(
+        self, topic: str, public_key: bytes, auth_secret: bytes, ttl: int
     ) -> int: ...
 
 
@@ -123,29 +128,43 @@ class SocialService:
         return {"registered": parsed is not None}
 
     def dispatch_wave_push(self, now: datetime) -> bool:
+        return self._dispatch_push(now, friend_request=False)
+
+    def dispatch_friend_push(self, now: datetime) -> bool:
+        return self._dispatch_push(now, friend_request=True)
+
+    def _dispatch_push(self, now: datetime, *, friend_request: bool) -> bool:
         sender = self.wave_push
         if sender is None:
             return False
+        table = "friend_request_push_delivery" if friend_request else "wave_push_delivery"
+        event_id = "request_id" if friend_request else "invitation_id"
+        event_table = "friend_request" if friend_request else "friend_room_invitation"
+        room_join = "" if friend_request else "JOIN wave.room room ON room.room_id=i.room_id"
+        live_room = (
+            ""
+            if friend_request
+            else ("AND room.state='OPEN' AND room.room_epoch=i.room_epoch AND room.expires_at>:now")
+        )
         with self._sessions.begin() as s:
             delivery = (
                 s.execute(
-                    text("""
-                SELECT q.invitation_id, q.device_id, q.attempts, i.expires_at, sub.topic,
+                    text(f"""
+                SELECT q.{event_id} AS event_id, q.device_id, q.attempts, i.expires_at, sub.topic,
                     sub.public_key, sub.auth_secret,
-                    (i.state='PENDING' AND i.expires_at>:now AND room.state='OPEN'
-                    AND room.room_epoch=i.room_epoch AND room.expires_at>:now
+                    (i.state='PENDING' AND i.expires_at>:now {live_room}
                     AND dev.revoked_at IS NULL AND owner.status='ACTIVE'
                     AND EXISTS (SELECT FROM account.user_session auth
                         WHERE auth.device_id=dev.device_id AND auth.user_id=dev.user_id
                         AND auth.revoked_at IS NULL AND auth.expires_at>:now)) AS live
-                FROM social.wave_push_delivery q
+                FROM social.{table} q
                 JOIN social.wave_push_subscription sub ON sub.device_id=q.device_id
-                JOIN social.friend_room_invitation i ON i.invitation_id=q.invitation_id
-                JOIN wave.room room ON room.room_id=i.room_id
+                JOIN social.{event_table} i ON i.{event_id}=q.{event_id}
+                {room_join}
                 JOIN account.device dev ON dev.device_id=q.device_id
                 JOIN account.user_account owner ON owner.user_id=dev.user_id
                 WHERE q.next_attempt_at<=:now
-                ORDER BY q.next_attempt_at,q.invitation_id,q.device_id
+                ORDER BY q.next_attempt_at,q.{event_id},q.device_id
                 LIMIT 1 FOR UPDATE OF sub SKIP LOCKED
             """),
                     {"now": now},
@@ -155,17 +174,16 @@ class SocialService:
             )
             if delivery is None:
                 return False
-            key = {"invitation": delivery["invitation_id"], "device": delivery["device_id"]}
+            key = {"event": delivery["event_id"], "device": delivery["device_id"]}
             if delivery["live"]:
                 ttl = max(1, int((delivery["expires_at"] - now).total_seconds()))
-                status = sender.send(
-                    delivery["topic"],
-                    delivery["public_key"],
-                    delivery["auth_secret"],
-                    ttl,
-                    delivery["invitation_id"],
-                    delivery["expires_at"],
-                )
+                address = (delivery["topic"], delivery["public_key"], delivery["auth_secret"])
+                if friend_request:
+                    status = sender.wake_for_friend_request(*address, min(ttl, 900))
+                else:
+                    status = sender.send(
+                        *address, ttl, delivery["event_id"], delivery["expires_at"]
+                    )
                 if status in (404, 410):
                     s.execute(
                         text("DELETE FROM social.wave_push_subscription WHERE device_id=:device"),
@@ -178,16 +196,16 @@ class SocialService:
                         now + timedelta(seconds=5 * 2 ** delivery["attempts"]),
                     )
                     s.execute(
-                        text("""
-                        UPDATE social.wave_push_delivery SET attempts=attempts+1, next_attempt_at=:retry
-                        WHERE invitation_id=:invitation AND device_id=:device
+                        text(f"""
+                        UPDATE social.{table} SET attempts=attempts+1, next_attempt_at=:retry
+                        WHERE {event_id}=:event AND device_id=:device
                     """),
                         {**key, "retry": retry_at},
                     )
                     return True
             s.execute(
-                text("""DELETE FROM social.wave_push_delivery
-                WHERE invitation_id=:invitation AND device_id=:device"""),
+                text(f"""DELETE FROM social.{table}
+                WHERE {event_id}=:event AND device_id=:device"""),
                 key,
             )
         return True
@@ -433,7 +451,11 @@ class SocialService:
             return {
                 "friends": [account_view(x, friend=True) for x in friend_ids if x in accounts],
                 "incoming_requests": [
-                    account_view(x.requester_user_id)
+                    {
+                        **account_view(x.requester_user_id),
+                        "request_id": str(x.request_id),
+                        "expires_at": x.expires_at.isoformat(),
+                    }
                     for x in pending
                     if x.target_user_id == principal.user_id and x.requester_user_id in accounts
                 ],
@@ -458,6 +480,7 @@ class SocialService:
                     if x.host_user_id in accounts
                 ],
                 "presence_settings": self._settings_view(settings),
+                "push_origin": self.wave_push.origin if self.wave_push is not None else None,
             }
 
     def wave_shares(self, principal: Principal, now: datetime) -> dict[str, object]:
@@ -658,9 +681,10 @@ class SocialService:
                         )
                     )
                     if existing is None:
+                        request_id = uuid4()
                         s.add(
                             FriendRequestRow(
-                                request_id=uuid4(),
+                                request_id=request_id,
                                 requester_user_id=principal.user_id,
                                 target_user_id=target,
                                 state="PENDING",
@@ -669,6 +693,17 @@ class SocialService:
                                 created_at=now,
                             )
                         )
+                        if self.wave_push is not None:
+                            s.flush()
+                            s.execute(
+                                text("""
+                                    INSERT INTO social.friend_request_push_delivery
+                                        (request_id,device_id,next_attempt_at)
+                                    SELECT :request, device_id, :now
+                                    FROM social.wave_push_subscription WHERE user_id=:target
+                                """),
+                                {"request": request_id, "now": now, "target": target},
+                            )
                     result = {"operation_id": str(op), "state": "PENDING_OUTGOING"}
             elif action == "ACCEPT_REQUEST":
                 row = s.scalar(

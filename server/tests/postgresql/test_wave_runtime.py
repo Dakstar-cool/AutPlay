@@ -12,11 +12,15 @@ from autplay.adapters.postgresql.models import (
     RecordingRow,
     UserAccountRow,
 )
+from autplay.adapters.postgresql.shared_catalog import enable_bridge_catalog
 from autplay.adapters.postgresql.wave import SqlAlchemyWaveService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.wave import Availability, WaveConflict, WaveForbidden
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
+
+from .test_track_metadata import setup
+from .test_track_metadata_acquisition import publish_audio
 
 
 def _principal(session: Session, name: str) -> Principal:
@@ -34,6 +38,88 @@ def _principal(session: Session, name: str) -> Principal:
     )
     session.flush()
     return Principal(user_id, device_id, uuid4(), AccountRole.USER)
+
+
+def test_wave_seeds_published_audio_and_keeps_manual_requests_in_order(database_url: str) -> None:
+    engine, sessions, owner, track, _ = setup(database_url)
+    try:
+        variant = publish_audio(sessions, owner, track)
+        with sessions.begin() as s:
+            published = s.scalar(
+                text("SELECT recording_id FROM vault.audio_variant WHERE audio_variant_id=:id"),
+                {"id": variant},
+            )
+            assert published is not None
+            s.execute(
+                text(
+                    "UPDATE vault.recording_canonical_variant "
+                    "SET policy_version='acquisition-verified-upload-v1' "
+                    "WHERE audio_variant_id=:id"
+                ),
+                {"id": variant},
+            )
+            assert enable_bridge_catalog(s) >= 1
+            credit = ArtistCreditRow(display_name="Requests", normalized_name="requests")
+            s.add(credit)
+            s.flush()
+            requests = [
+                RecordingRow(
+                    artist_credit_id=credit.artist_credit_id, title=title, normalized_title=title
+                )
+                for title in ("private", "programmed", "first", "second")
+            ]
+            s.add_all(requests)
+            s.flush()
+            private, programmed, first, second = [recording.recording_id for recording in requests]
+
+        now = datetime.now(UTC)
+        service = SqlAlchemyWaveService(sessions)
+        room = service.create(owner, now, initial_recordings=(private, published, published))
+        assert room.code
+        assert [entry.recording_id for entry in room.queue] == [published]
+
+        entry = room.queue[0]
+        service.timing(room.room_id, owner, 0, 60, 25, 30, now)
+        service.preflight(
+            room.room_id,
+            owner,
+            entry.queue_entry_id,
+            published,
+            room.version,
+            Availability.LOCAL,
+            True,
+            now,
+        )
+        assert service.start(
+            room.room_id, owner, entry.queue_entry_id, published, room.version, 0, now
+        )["started"]
+        for kind, recording in (
+            ("QUEUE", programmed),
+            ("QUEUE_NEXT", first),
+            ("QUEUE_NEXT", second),
+        ):
+            snapshot = service.snapshot(room.room_id, owner, now)
+            service.command(
+                room.room_id,
+                owner,
+                kind,
+                str(recording),
+                b"q" * 32,
+                snapshot.version,
+                snapshot.command_sequence,
+                recording,
+                now,
+            )
+        snapshot = service.snapshot(room.room_id, owner, now)
+        assert [entry.recording_id for entry in snapshot.queue] == [
+            published,
+            first,
+            second,
+            programmed,
+        ]
+        assert [entry.position for entry in snapshot.queue] == [0, 1, 2, 3]
+    finally:
+        engine.dispose()
 
 
 def test_wave_code_acl_and_idempotency(database_url: str) -> None:
@@ -63,6 +149,8 @@ def test_wave_code_acl_and_idempotency(database_url: str) -> None:
         with pytest.raises(WaveForbidden):
             service.join(room.code, stranger, now)
         service.join(room.code, member, now)
+        code_room = service.create(owner, now, allow_code_join=True)
+        assert service.join(code_room.code, stranger, now).self_role == "MEMBER"
         assert service.snapshot(room.room_id, owner, now).host_user_id == owner.user_id
         queued = service.command(
             room.room_id,

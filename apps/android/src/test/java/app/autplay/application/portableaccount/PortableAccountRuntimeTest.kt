@@ -79,7 +79,7 @@ class PortableAccountRuntimeTest {
         }
     }
 
-    @Test fun signOutRequiresPasswordRetainsIdentityAndSurvivesRestart() = runBlocking {
+    @Test fun signOutOnDeviceRetainsIdentityAndSurvivesRestart() = runBlocking {
         MockWebServer().use { server ->
             server.start()
             val h = Harness(server)
@@ -87,9 +87,8 @@ class PortableAccountRuntimeTest {
             try {
                 assertTrue(h.runtime.create("local_owner", password))
                 val before = requireNotNull(h.store.read())
-                assertFalse(h.runtime.signOut("local_owner", "wrong!7".toCharArray()))
                 assertFalse(h.settings.settings.value.accountSignedOut)
-                assertTrue(h.runtime.signOut("local_owner", password))
+                assertTrue(h.runtime.signOut())
                 assertTrue(h.settings.settings.value.accountSignedOut)
                 h.restart()
                 assertEquals(before.fields, h.store.read()?.fields)
@@ -98,6 +97,23 @@ class PortableAccountRuntimeTest {
                 assertTrue(h.runtime.signInLocal("local_owner", password))
                 assertFalse(h.settings.settings.value.accountSignedOut)
             } finally { password.fill('\u0000') }
+        }
+    }
+
+    @Test fun currentDeviceCanSignOutWhileTheServerIsOffline() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val h = Harness(server)
+            h.bindLegacy()
+            val bound = h.settings.settings.value
+            assertTrue(h.runtime.signOut())
+            val signedOut = h.settings.settings.value
+            assertTrue(signedOut.accountSignedOut)
+            assertEquals(bound.serverBaseUrl, signedOut.serverBaseUrl)
+            assertEquals(null, signedOut.activeUserId)
+            assertEquals(null, signedOut.m5Binding)
+            assertEquals(null, h.credentials.read(requireNotNull(bound.activeServerProfileId)))
+            assertTrue(h.lifecycleCalls.isEmpty())
         }
     }
 

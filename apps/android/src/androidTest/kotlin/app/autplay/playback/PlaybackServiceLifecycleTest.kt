@@ -5,6 +5,9 @@ import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
@@ -16,6 +19,10 @@ import androidx.room3.withWriteTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.AutPlayRuntime
+import app.autplay.OfflineCoreDetailState
+import app.autplay.application.artist.RoomArtistCatalogPort
+import app.autplay.application.artist.artistScope
+import app.autplay.application.playback.ActiveQueueContextRepository
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.data.local.entity.LocalAudioStateEntity
@@ -25,6 +32,11 @@ import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
+import app.autplay.playback.presentation.PlaybackConnectionState
+import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.PlaybackPresentationAdapter
+import app.autplay.ui.core.DetailKind
+import app.autplay.ui.core.DetailTarget
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -59,6 +71,73 @@ class PlaybackServiceLifecycleTest {
             button.sessionCommand?.customAction in setOf(PlaybackNotification.ACTION_LIKE, PlaybackNotification.ACTION_DISLIKE)
         }
 
+    @Test fun backgroundPlaybackKeepsControlsAndPreloadsTheNextCurrentArtist() = runBlocking {
+        val fixture = Fixture(2)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val presentationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val artistPort = RoomArtistCatalogPort(fixture.database)
+        var adapter: PlaybackPresentationAdapter? = null
+        try {
+            fixture.start(listOf("readable", "readable")) {
+                val dao = fixture.database.libraryDao()
+                for (trackId in fixture.tracks) {
+                    val track = requireNotNull(dao.trackRef(trackId))
+                    dao.upsertTrackRef(track.copy(rawArtist = "Fixture artist $trackId"))
+                }
+            }
+            val owner = fixture.main {
+                object : LifecycleOwner {
+                    override val lifecycle = LifecycleRegistry(this)
+                }.also { it.lifecycle.currentState = Lifecycle.State.STARTED }
+            }
+            val presentation = fixture.main {
+                PlaybackPresentationAdapter(
+                    context, owner.lifecycle,
+                    ActiveQueueContextRepository.fromDatabase(fixture.database, presentationScope),
+                )
+            }.also { adapter = it }
+            val secondArtist = withTimeout(5_000) {
+                artistPort.observeTrackArtists(artistScope(null), fixture.tracks[1]).first { it.isNotEmpty() }.single()
+            }
+            fixture.await("first track ready") {
+                presentation.state.value.let {
+                    it.localTrackRefId == fixture.tracks[0] && it.isPlaying && it.controls == PlaybackControlGate.Allowed
+                }
+            }
+            fixture.main {
+                owner.lifecycle.currentState = Lifecycle.State.CREATED
+                assertEquals(PlaybackConnectionState.Connected, presentation.state.value.connection)
+                assertNull(AutPlayRuntime.artistPages(context).page(null, secondArtist.key))
+            }
+            fixture.owner.dispatch(PlaybackCommand.Next)
+            fixture.await("second track and preloaded artist while stopped") {
+                fixture.main {
+                    presentation.state.value.let { it.localTrackRefId == fixture.tracks[1] && it.isPlaying } &&
+                        AutPlayRuntime.artistPages(context).page(null, secondArtist.key)?.completedRevision != null
+                }
+            }
+            fixture.await("second track controls ready") { presentation.state.value.controls == PlaybackControlGate.Allowed }
+            fixture.main {
+                owner.lifecycle.currentState = Lifecycle.State.STARTED
+                assertEquals(PlaybackConnectionState.Connected, presentation.state.value.connection)
+                assertEquals(PlaybackControlGate.Allowed, presentation.state.value.controls)
+                val detail = OfflineCoreDetailState(AutPlayRuntime.artistPages(context))
+                detail.restoreArtist(null, "standalone", DetailTarget(DetailKind.Artist, secondArtist.key.artistId.value))
+                assertEquals(secondArtist.key, detail.artist?.summary?.key)
+                assertFalse(detail.artistContentLoading)
+                owner.lifecycle.currentState = Lifecycle.State.CREATED
+            }
+            fixture.owner.dispatch(PlaybackCommand.Pause)
+            fixture.await("UI controller released after background pause") {
+                presentation.state.value.connection == PlaybackConnectionState.Disconnected
+            }
+        } finally {
+            fixture.main { adapter?.close() }
+            presentationScope.cancel()
+            fixture.close()
+        }
+    }
+
     @Test fun wavePauseCancelsScheduledStartAndAllowsANewExplicitStart() = runBlocking {
         val fixture = Fixture()
         try {
@@ -81,7 +160,10 @@ class PlaybackServiceLifecycleTest {
         try {
             fixture.start(listOf("readable", "readable"), sourceContextId = wave.queueContext(null),
                 queueIndices = listOf(0)) {
-                fixture.database.libraryDao().upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(
+                val library = fixture.database.libraryDao()
+                val successor = requireNotNull(library.trackRef(fixture.tracks[1]))
+                library.upsertTrackRef(successor.copy(rawTitle = "Wave successor"))
+                library.upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(
                     LocalId.random().value, null, fixture.tracks[1], 1, "LOCAL", "LOCAL", "CLEAN", null, 0, null, 1,
                 ))
                 fixture.database.useWriterConnection { connection ->
@@ -575,6 +657,97 @@ class PlaybackServiceLifecycleTest {
         } finally { fixture.close() }
     }
 
+    @Test fun skippingPastMissingAudioResumesTheSelectedQueueEntry() = runBlocking {
+        val fixture = Fixture(3)
+        try {
+            fixture.start(listOf("readable", "missing", "readable"))
+            fixture.await { fixture.main { fixture.controller?.isPlaying == true } }
+            fixture.owner.dispatch(PlaybackCommand.Next)
+            fixture.await {
+                fixture.main { fixture.controller?.currentMediaItem?.mediaId == fixture.entries[1].value &&
+                    fixture.controller?.playbackState == Player.STATE_IDLE } &&
+                    PlaybackRuntimeState.state.value.unavailableReason.isMissingPlaybackAudio()
+            }
+            fixture.owner.dispatch(PlaybackCommand.Next)
+            fixture.await {
+                fixture.main { fixture.controller?.currentMediaItem?.mediaId == fixture.entries[2].value &&
+                    fixture.controller?.isPlaying == true }
+            }
+        } finally { fixture.close() }
+    }
+
+    @Test fun personalWaveSkipsAStaleMissingTrackAndPlaysTheNextEntry() = runBlocking {
+        val fixture = Fixture(2)
+        val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL")
+        try {
+            fixture.start(listOf("missing", "readable"), sourceContextId = wave.queueContext(null))
+            fixture.await {
+                fixture.main { fixture.controller?.currentMediaItem?.mediaId == fixture.entries[1].value &&
+                    fixture.controller?.isPlaying == true }
+            }
+            assertEquals(wave.queueContext(null), fixture.database.queueDao().activeSnapshotOnce()?.sourceContextId)
+        } finally { fixture.close() }
+    }
+
+    @Test fun missingAudioRecoveryQueuesTheMatchedVariantForTheOriginalTrack() = runBlocking {
+        val fixture = Fixture(1)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val work = androidx.work.WorkManager.getInstance(context)
+        val searchId = UUID.randomUUID().toString()
+        val acquisitionId = UUID.randomUUID().toString()
+        val variant = fixture.audioIds.single()
+        val track = fixture.tracks.single()
+        val searchPath = "/api/v1/music/internet/search"
+        val selectPath = "/api/v1/music/internet/acquisitions"
+        val statusPath = "$selectPath/$acquisitionId"
+        val streamPath = "/api/v1/stream/audio-variants/$variant"
+        val networkCalls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val binding = fixture.binding()
+        val name = app.autplay.work.TrackAudioRecoveryWork.name(binding, track)
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.requestUrl?.encodedPath.orEmpty()
+                    networkCalls += path
+                    return when (path) {
+                        searchPath -> MockResponse().setBody("""{
+                            "contract_version":"internet-music-v1","search_id":"$searchId",
+                            "candidates":[{"candidate_id":"abcdefghijk","title":"Queue Up For Infinity",
+                            "artist":"April Rain","provider":"fixture","duration_ms":341000}]
+                        }""")
+                        selectPath, statusPath -> MockResponse().setBody("""{
+                            "contract_version":"internet-music-v1","acquisition_id":"$acquisitionId",
+                            "state":"READY","audio_variant_id":"$variant","user_track_ref_id":null
+                        }""")
+                        streamPath -> MockResponse().setBody("fixture audio")
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                }
+            }, extraPaths = setOf(searchPath, selectPath, statusPath))
+            fixture.database.libraryDao().upsertTrackRef(UserTrackRefEntity(
+                track, null, null, null, "UNRESOLVED", "Queue Up For Infinity", "April Rain",
+                null, 341_000, null, "LOCAL_ONLY", null, 0, 1, 1, null, binding.serverProfileId.value,
+            ))
+            app.autplay.work.TrackAudioRecoveryWork.enqueue(context, binding, track)
+            val finished = withTimeout(15_000) {
+                work.getWorkInfosForUniqueWorkFlow(name).first { it.any { job -> job.state.isFinished } }
+            }
+            assertEquals(androidx.work.WorkInfo.State.SUCCEEDED, finished.single().state)
+            val download = fixture.database.localAudioDao().downloadIntentsForTrack(track, 1).single()
+            assertEquals(variant, download.serverAudioVariantId)
+            assertEquals(binding.serverProfileId.value, download.serverProfileId)
+            assertTrue(networkCalls.containsAll(listOf(searchPath, selectPath, statusPath)))
+        } finally {
+            work.cancelUniqueWork(name)
+            fixture.database.localAudioDao().downloadIntentsForTrack(track, 10).forEach { download ->
+                androidx.media3.exoplayer.offline.DownloadService.sendRemoveDownload(
+                    context, app.autplay.download.AutPlayDownloadService::class.java, download.downloadIntentId, false,
+                )
+            }
+            fixture.close()
+        }
+    }
+
     @Test fun blockedRemoteNextNeverDelaysCurrentAndCannotEnterReplacementQueue() = runBlocking {
         val fixture = Fixture()
         try {
@@ -669,7 +842,11 @@ class PlaybackServiceLifecycleTest {
             AndroidKeystoreCredentialStore(context).write(profile, "a".repeat(64).toByteArray())
         }
 
-        suspend fun vaultServer(dispatcher: Dispatcher) {
+        fun binding() = app.autplay.application.sync.ClientEventBinding(
+            app.autplay.domain.UserId(ids[13]), app.autplay.domain.DeviceId(ids[14]), profile,
+        )
+
+        suspend fun vaultServer(dispatcher: Dispatcher, extraPaths: Set<String> = emptySet()) {
             original = settings.settings.first()
             val audioPaths = audioIds.map { "/api/v1/stream/audio-variants/$it" }.toSet()
             val variantPath = "/api/v1/vault/user-tracks/${ids[9]}/playback-variant"
@@ -679,7 +856,7 @@ class PlaybackServiceLifecycleTest {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.requestUrl?.encodedPath.orEmpty()
                     val audio = path in audioPaths && (request.method == "GET" || request.method == "HEAD")
-                    if (audio || (path == variantPath && request.method == "GET")) {
+                    if (audio || (path == variantPath && request.method == "GET") || path in extraPaths) {
                         return dispatcher.dispatch(request)
                     }
                     return MockResponse().setResponseCode(404)
@@ -837,7 +1014,7 @@ class PlaybackServiceLifecycleTest {
                 for (snapshot in snapshots) connection.usePrepared("DELETE FROM queue_snapshot WHERE queue_snapshot_id = ?") { it.bindText(1, snapshot); it.step() }
                 for (track in tracks) {
                     connection.usePrepared("DELETE FROM local_mutation_outbox WHERE aggregate_local_id = ?") { it.bindText(1, track); it.step() }
-                    for (table in listOf("user_track_preference", "listening_event", "library_entry", "local_audio_state", "user_track_ref")) {
+                    for (table in listOf("user_track_preference", "listening_event", "library_entry", "local_audio_state", "download_intent", "user_track_ref")) {
                         connection.usePrepared("DELETE FROM $table WHERE local_user_track_ref_id = ?") { it.bindText(1, track); it.step() }
                     }
                 }

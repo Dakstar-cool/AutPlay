@@ -1,15 +1,15 @@
 package app.autplay
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import app.autplay.data.local.dao.RecentRelevantReleaseRow
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import app.autplay.application.artist.ArtistAppearance
 import app.autplay.application.artist.ArtistCatalogPort
@@ -17,20 +17,33 @@ import app.autplay.application.artist.ArtistCredit
 import app.autplay.application.artist.ArtistDetail
 import app.autplay.application.artist.ArtistId
 import app.autplay.application.artist.ArtistKey
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
-import app.autplay.application.artist.ArtistLocalTarget
+import app.autplay.application.library.PlaylistViewport
+import app.autplay.application.library.page
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CoreTrackDetail
+import app.autplay.application.sync.ClientEventBinding
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
 import app.autplay.domain.ServerProfileId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val DETAIL_READ_TIMEOUT_MS = 8_000L
 
 internal data class OfflineDetailRequestKey(
     val generation: Long,
@@ -51,29 +64,21 @@ internal class OfflineDetailRequestGuard(initialGeneration: Long = 0L) {
 
 private val artistDetailKinds = setOf(DetailKind.Artist, DetailKind.ArtistTracks, DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums)
 
-internal data class CachedArtistPage(
-    val artist: ArtistDetail,
-    val appearances: List<ArtistAppearance> = emptyList(),
-    val albums: List<CoreReleaseSummary> = emptyList(),
-    val completedRevision: Long? = null,
-)
-
-internal class ArtistPageCache {
-    val pages = object : LinkedHashMap<ArtistKey, CachedArtistPage>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ArtistKey, CachedArtistPage>?): Boolean = size > 8
-    }
-    var revision by mutableLongStateOf(0L)
-        private set
-
-    fun invalidate() { revision++ }
-}
-
 /** Keeps detail loading data-flow out of the root Compose declaration. */
 @Stable
-internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache = ArtistPageCache()) {
+internal class OfflineCoreDetailState(
+    private val artistCache: ArtistPageCache = ArtistPageCache(),
+    private val owner: ClientEventBinding? = null,
+) {
     var track: CoreTrackDetail? by mutableStateOf(null)
     var release: CoreReleaseDetail? by mutableStateOf(null)
     var playlist: CorePlaylistDetail? by mutableStateOf(null)
+        private set
+    private val playlistViewport = MutableStateFlow(PlaylistViewport())
+
+    fun updatePlaylistViewport(anchorId: String?, firstIndex: Int, lastIndex: Int) {
+        playlistViewport.value = PlaylistViewport(anchorId, firstIndex, lastIndex)
+    }
     var artist: ArtistDetail? by mutableStateOf(null)
     var artistAlbums: List<CoreReleaseSummary> by mutableStateOf(emptyList())
     var artistAppearances: List<ArtistAppearance> by mutableStateOf(emptyList())
@@ -85,22 +90,37 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
     private val requestGuard = OfflineDetailRequestGuard()
     var artistContentLoading by mutableStateOf(false)
         private set
+    var retryGeneration by mutableIntStateOf(0)
+        private set
+
+    fun retry() {
+        error = false
+        loading = playlist == null && artist == null
+        retryGeneration++
+    }
 
     private fun showArtist(page: CachedArtistPage, contextKey: String, target: DetailTarget) {
         artist = page.artist
         artistAppearances = page.appearances
         artistAlbums = page.albums
-        artistContentLoading = page.completedRevision == null
+        artistContentLoading = page.loading
         loading = false
         error = false
         loadedContextKey = contextKey
         loadedTarget = target
     }
 
+    fun rememberArtistPreview(target: DetailTarget, artists: List<ArtistSummary>) {
+        if (target.kind != DetailKind.Artist) return
+        artists.firstOrNull { it.key.artistId.value == target.stableId }?.let {
+            artistCache.rememberArtistSummary(owner, it)
+        }
+    }
+
     fun restoreArtist(profileId: String?, contextKey: String, target: DetailTarget?) {
         if (target == null || target.kind !in artistDetailKinds) return
         val key = runCatching { ArtistKey(app.autplay.application.artist.artistScope(profileId), ArtistId(target.stableId)) }.getOrNull()
-        key?.let { artistCache.pages[it] }?.let { showArtist(it, contextKey, target) }
+        key?.let { artistCache.page(owner, it) }?.let { showArtist(it, contextKey, target) }
     }
 
     private fun reset(target: DetailTarget?) {
@@ -153,45 +173,14 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
                         subjectArtistCredits = credits
                     }
                 }
-                DetailKind.Playlist -> {
-                    val loadedPlaylist = repository.playlistDetail(target.stableId, profileId)
-                    if (requestGuard.accepts(request)) playlist = loadedPlaylist
-                }
+                DetailKind.Playlist -> error("Use observePlaylist for playlist details")
                 DetailKind.Artist, DetailKind.ArtistTracks, DetailKind.ArtistCollaborations, DetailKind.ArtistAlbums -> {
                     val key = ArtistKey(app.autplay.application.artist.artistScope(profileId), ArtistId(target.stableId))
-                    val revision = artistCache.revision
-                    val previous = artistCache.pages[key]
-                    if (previous != null) showArtist(previous, contextKey, target)
-                    if (previous?.completedRevision == revision) return
-
-                    var detail: ArtistDetail? = null
-                    val appearances = artistCatalogPort.loadArtistPage(key, MAX_ARTIST_CREDITS, MAX_ARTIST_CREDIT_MEMBERS) {
-                        detail = it
-                        if (previous?.completedRevision == null && requestGuard.accepts(request)) {
-                            val header = CachedArtistPage(it, previous?.appearances.orEmpty())
-                            artistCache.pages[key] = header
-                            showArtist(header, contextKey, target)
-                        }
+                    val page = artistCache.load(repository, artistCatalogPort, owner, key, profileId) {
+                        if (requestGuard.accepts(request)) showArtist(it, contextKey, target)
                     }
                     if (!requestGuard.accepts(request)) return
-                    if (appearances == null) {
-                        artistCache.pages.remove(key)
-                        reset(target)
-                    } else {
-                        val partial = CachedArtistPage(requireNotNull(detail), appearances)
-                        if (previous?.completedRevision == null) {
-                            artistCache.pages[key] = partial
-                            showArtist(partial, contextKey, target)
-                        }
-                        val albums = withContext(Dispatchers.Default) {
-                            val tracks = appearances.mapNotNull { (it.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }.toSet()
-                            repository.artistReleases(profileId ?: "legacy-unscoped", tracks)
-                        }
-                        if (!requestGuard.accepts(request)) return
-                        val page = partial.copy(albums = albums, completedRevision = revision)
-                        artistCache.pages[key] = page
-                        showArtist(page, contextKey, target)
-                    }
+                    if (page == null) reset(target)
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -221,6 +210,85 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
         loading = false
     }
 
+    internal suspend fun observePlaylist(
+        repository: CoreProductRepository,
+        target: DetailTarget,
+        profileId: String?,
+        contextKey: String,
+        reportError: (String) -> Unit,
+    ) = coroutineScope {
+        fun present(detail: CorePlaylistDetail?) {
+            playlist = detail
+            loading = false
+            error = detail == null
+            loadedContextKey = contextKey
+            loadedTarget = target
+        }
+        var viewportJob: Job? = null
+        suspend fun refresh() {
+            viewportJob?.cancelAndJoin()
+            try {
+                val preview = if (playlist == null) {
+                    val firstPage = readPlaylistPage { repository.playlistBrowse(target.stableId, profileId, completeOrder = false) }
+                    present(firstPage)
+                    if (firstPage == null) return
+                    firstPage
+                } else null
+                val current = if (preview != null && preview.order.size == preview.totalEntries) preview else readPlaylistPage {
+                    repository.playlistBrowse(target.stableId, profileId, completeOrder = true,
+                        viewport = playlistViewport.value, previewRows = preview?.rowsById.orEmpty())
+                }
+                present(current)
+                if (current == null) return
+                viewportJob = launch { observePlaylistRows(repository, current, profileId, reportError, ::present) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (playlist == null) present(null)
+                reportError("DETAIL_UNAVAILABLE")
+            }
+        }
+        // Opening the playlist must not wait for Room's invalidation observer to subscribe.
+        // The observer's initial event then refreshes any updates made during the first read.
+        refresh()
+        repository.playlistChanges().conflate().collect { refresh() }
+    }
+
+    private suspend fun readPlaylistPage(read: suspend () -> CorePlaylistDetail?): CorePlaylistDetail? {
+        val result = withDatabaseTimeoutOrNull(DETAIL_READ_TIMEOUT_MS) { Result.success(read()) } ?: throw PlaylistReadTimeout()
+        return result.getOrThrow()
+    }
+
+    private class PlaylistReadTimeout : Exception()
+
+    private suspend fun observePlaylistRows(
+        repository: CoreProductRepository,
+        current: CorePlaylistDetail,
+        profileId: String?,
+        reportError: (String) -> Unit,
+        present: (CorePlaylistDetail) -> Unit,
+    ) {
+        var cached = current.rowsById
+        playlistViewport.map { viewport -> viewport.aroundAnchor(current.order).pages(current.order.size) }
+            .distinctUntilChanged().collectLatest { pages ->
+                val wanted = pages.flatMap { current.order.page(it) }
+                if (wanted.size == cached.size && wanted.all { it.localPlaylistEntryId in cached }) return@collectLatest
+                try {
+                    val missing = wanted.filter { it.localPlaylistEntryId !in cached }
+                    val loaded = withDatabaseTimeoutOrNull(DETAIL_READ_TIMEOUT_MS) {
+                        repository.playlistRows(missing, profileId).associateBy { it.localPlaylistEntryId }
+                    } ?: throw PlaylistReadTimeout()
+                    val rows = wanted.mapNotNull { cached[it.localPlaylistEntryId] ?: loaded[it.localPlaylistEntryId] }
+                    cached = rows.associateBy { it.localPlaylistEntryId }
+                    present(current.copy(entries = rows))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    reportError("DETAIL_UNAVAILABLE")
+                }
+            }
+    }
+
     internal fun matches(contextKey: String, target: DetailTarget?): Boolean =
         loadedContextKey == contextKey && (loadedTarget == target ||
             (target != null && target.kind in artistDetailKinds && loadedTarget?.kind in artistDetailKinds &&
@@ -239,7 +307,7 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
             app.autplay.domain.ServerId(subjectId),
             MAX_SUBJECT_CREDITS,
         ).mapNotNull { link ->
-            artistCatalogPort.credit(activeProfile, link.creditId, MAX_ARTIST_CREDIT_MEMBERS)
+            artistCatalogPort.credit(activeProfile, link.creditId, MAX_SUBJECT_CREDIT_MEMBERS)
         }
     }
 
@@ -247,8 +315,7 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
         const val SUBJECT_RECORDING = "RECORDING"
         const val SUBJECT_RELEASE = "RELEASE"
         const val MAX_SUBJECT_CREDITS = 8
-        const val MAX_ARTIST_CREDITS = 100
-        const val MAX_ARTIST_CREDIT_MEMBERS = 50
+        const val MAX_SUBJECT_CREDIT_MEMBERS = 50
     }
 }
 
@@ -256,29 +323,30 @@ internal class OfflineCoreDetailState(private val artistCache: ArtistPageCache =
 internal fun rememberOfflineCoreDetailState(
     repository: CoreProductRepository,
     artistCatalogPort: ArtistCatalogPort,
+    cache: ArtistPageCache,
     target: DetailTarget?,
     profileId: String?,
     contextKey: String,
-    ownerKey: String,
+    owner: ClientEventBinding?,
     weeklyRelease: RecentRelevantReleaseRow? = null,
     reportError: (String) -> Unit,
 ): OfflineCoreDetailState {
-    val cache = remember(ownerKey, profileId, repository, artistCatalogPort) { ArtistPageCache() }
-    LaunchedEffect(cache) { repository.artistChanges().collect { cache.invalidate() } }
     val route = if (target != null && target.kind in artistDetailKinds) DetailTarget(DetailKind.Artist, target.stableId) else target
-    val state = remember(cache, contextKey, route) {
-        OfflineCoreDetailState(cache).also { it.restoreArtist(profileId, contextKey, route) }
+    val state = remember(cache, owner, contextKey, route) {
+        OfflineCoreDetailState(cache, owner).also { it.restoreArtist(profileId, contextKey, route) }
     }
-    LaunchedEffect(state, weeklyRelease) {
+    LaunchedEffect(state, weeklyRelease, state.retryGeneration) {
         if (route?.kind == DetailKind.Artist) {
-            snapshotFlow { cache.revision }.conflate().collect {
+            cache.revision.collect {
                 state.load(repository, artistCatalogPort, route, profileId, contextKey, reportError = reportError)
             }
         } else if (target?.kind == DetailKind.Track) {
             repository.trackMetadataChanges(target.stableId, profileId).collectLatest {
                 state.load(repository, artistCatalogPort, target, profileId, contextKey, reportError = reportError)
             }
-        } else if (target?.kind in setOf(DetailKind.Release, DetailKind.Playlist)) {
+        } else if (target?.kind == DetailKind.Playlist) {
+            state.observePlaylist(repository, target, profileId, contextKey, reportError)
+        } else if (target?.kind == DetailKind.Release) {
             repository.releaseChanges().collectLatest {
                 state.load(repository, artistCatalogPort, target, profileId, contextKey, weeklyRelease, reportError)
             }
@@ -295,6 +363,8 @@ internal data class ArtistPopularity(
     val loading: Boolean = false,
 )
 
+internal fun artistRankingCacheKey(user: String, artist: String): String = "ranking-v2:$user:$artist"
+
 @Composable
 internal fun rememberArtistRanking(context: android.content.Context, binding: app.autplay.application.sync.ClientEventBinding?,
     artist: String?, summary: app.autplay.application.artist.ArtistSummary? = null, name: String? = summary?.name): ArtistPopularity {
@@ -309,7 +379,7 @@ internal fun rememberArtistRanking(context: android.content.Context, binding: ap
             return@LaunchedEffect
         }
         val dao = AutPlayRuntime.database(context).catalogProjectionDao()
-        val key = "ranking-v2:${binding.userId.value}:$artist"
+        val key = artistRankingCacheKey(binding.userId.value, artist)
         val profile = binding.serverProfileId.value
         fun decode(value: kotlinx.serialization.json.JsonObject): ArtistPopularity {
             fun counts(field: String) = (value[field] as? kotlinx.serialization.json.JsonObject).orEmpty()
@@ -326,8 +396,8 @@ internal fun rememberArtistRanking(context: android.content.Context, binding: ap
             recent.put(artist, android.os.SystemClock.elapsedRealtime() to value)
         }
         try {
-            val cached = dao.catalogPage(profile, key)
-            val previous = cached ?: dao.catalogPage(profile, "ranking:${binding.userId.value}:$artist")
+            val cached = tryCatalogCache { dao.catalogPage(profile, key) }
+            val previous = cached ?: tryCatalogCache { dao.catalogPage(profile, "ranking:${binding.userId.value}:$artist") }
             val prior = previous?.let { row -> withContext(Dispatchers.Default) {
                 runCatching {
                     val json = kotlinx.serialization.json.Json.parseToJsonElement(row.document) as kotlinx.serialization.json.JsonObject
@@ -341,8 +411,14 @@ internal fun rememberArtistRanking(context: android.content.Context, binding: ap
                     return@LaunchedEffect
                 }
             }
-            val document = AutPlayRuntime.serverFeatures(context, binding).artistRanking(artist, name,
-                summary?.countryCode, summary?.disambiguation)
+            val document = withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                AutPlayRuntime.serverFeatures(context, binding).artistRanking(artist, name,
+                    summary?.countryCode, summary?.disambiguation)
+            }
+            if (document == null) {
+                counts = counts.copy(loading = false)
+                return@LaunchedEffect
+            }
             if (document["ranking_available"]?.toString() == "false") {
                 val identity = withContext(Dispatchers.Default) { decode(document) }
                 val sameArtist = counts.artistMbid == identity.artistMbid

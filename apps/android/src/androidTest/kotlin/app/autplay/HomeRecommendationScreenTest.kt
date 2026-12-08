@@ -6,11 +6,13 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ActivityScenario
@@ -55,6 +57,7 @@ class HomeRecommendationScreenTest {
     fun setUp() = runBlocking {
         AutPlayRuntime.closeDatabaseForTests()
         context.deleteDatabase(AutPlayDatabase.DATABASE_NAME)
+        context.deleteSharedPreferences("home-education")
         applicationNonSecretSettingsStore(context).update(
             NonSecretSettings(
                 activeServerProfileId = ServerProfileId(PROFILE),
@@ -91,6 +94,17 @@ class HomeRecommendationScreenTest {
         composeRule.onNode(releaseTile).assertIsDisplayed()
         scrollHomeTo(hasTestTag("home-recommendation"))
         composeRule.onAllNodesWithTag("home-recommendation")[0].performScrollTo().assertIsDisplayed()
+        val home = composeRule.onNodeWithTag("home-product-list")
+        val indexForKey = home.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]
+        assertTrue(indexForKey("home:recommendations-heading") in 0 until indexForKey("home:recent-heading"))
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        val hint = composeRule.onNodeWithText(strings.getString(R.string.home_recommendation_hint))
+        scrollHomeTo(hasText(strings.getString(R.string.home_recommendation_hint)))
+        hint.assertIsDisplayed()
+        val hintPrefs = context.getSharedPreferences("home-education", android.content.Context.MODE_PRIVATE)
+        composeRule.waitUntil(5_000) { hintPrefs.getBoolean("recommendation-feedback-seen", false) }
+        composeRule.onNodeWithText(strings.getString(R.string.home_recommendation_hint_dismiss)).performScrollTo().performClick()
+        hint.assertDoesNotExist()
         composeRule.waitUntil(timeoutMillis = 10_000) {
             runBlocking { AutPlayRuntime.database(context).journalDao().eventCount() == 1 }
         }
@@ -100,6 +114,8 @@ class HomeRecommendationScreenTest {
         waitForHome()
         scrollHomeTo(hasTestTag("home-recommendation"))
         composeRule.onAllNodesWithTag("home-recommendation")[0].performScrollTo().assertIsDisplayed()
+        hint.assertDoesNotExist()
+        org.junit.Assert.assertEquals(-1, home.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]("home:recommendations-hint"))
         composeRule.waitUntil(timeoutMillis = 10_000) {
             runBlocking { AutPlayRuntime.database(context).journalDao().eventCount() == 1 }
         }

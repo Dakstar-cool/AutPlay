@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -51,7 +52,7 @@ class CgroupWorkerSampler:
         value = self._read(name)
         return int(value) if value is not None and value.isdecimal() else None
 
-    def _cpu_limit(self) -> float | None:
+    def cpu_limit(self) -> float | None:
         limits: list[float] = []
         quota = (self._read("cpu.max") or "").split()
         if (
@@ -83,7 +84,7 @@ class CgroupWorkerSampler:
             key, _, value = line.partition(" ")
             if key == "usage_usec" and value.isdecimal():
                 usage = int(value)
-        limit = self._cpu_limit()
+        limit = self.cpu_limit()
         percent = None
         if usage is not None and limit is not None:
             if self._previous is not None:
@@ -99,6 +100,14 @@ class CgroupWorkerSampler:
         return WorkerSample(
             percent, self._integer("memory.current"), memory_limit or None, self._busy()
         )
+
+
+def catalog_bulk_slots() -> int:
+    """Size a small background budget using CPU affinity and the container quota."""
+    available = os.process_cpu_count() or 1
+    quota = CgroupWorkerSampler().cpu_limit()
+    effective = min(available, quota) if quota is not None else available
+    return max(1, min(4, int(effective // 2)))
 
 
 class WorkerHealthReporter:

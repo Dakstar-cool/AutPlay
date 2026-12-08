@@ -4,11 +4,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="dark light">
   <title>{{ page_title }} · {{ t("app_name") }}</title>
-  <link rel="stylesheet" href="/admin/static/admin-v2.css?v=11">
-  <script src="/admin/static/admin-forms-v1.js?v=2" defer></script>
-  <link rel="stylesheet" href="/admin/static/vault-disk-v1.css?v=1">
+  <link rel="stylesheet" href="/admin/static/admin-v2.css?v=16">
+  <script src="/admin/static/admin-forms-v1.js?v=3" defer></script>
+  <link rel="stylesheet" href="/admin/static/vault-disk-v1.css?v=2">
   <script src="/admin/static/admin-local-time-v1.js?v=1" defer></script>
   {% block head %}{% endblock %}
 </head>
@@ -18,7 +18,10 @@
   <header class="site-header">
     <a class="brand" href="/admin/?lang={{ locale }}" aria-label="{{ t('nav_dashboard') }}"><span class="brand-mark">{{ icon('brand') }}</span>AutPlay <span class="brand-label">Admin</span></a>
     {% if authenticated %}<div class="header-location">{% for item in navigation %}{% if item.current %}{{ icon(item.label) }}<span>{{ t(item.label) }}</span>{% endif %}{% endfor %}</div>{% endif %}
-    <a class="language" href="{{ language_url }}" lang="{{ other_locale }}" hreflang="{{ other_locale }}">{{ icon('globe') }}{{ t("language_switch") }}</a>
+    <div class="header-actions">
+      <a class="language" href="{{ language_url }}" lang="{{ other_locale }}" hreflang="{{ other_locale }}">{{ icon('globe') }}{{ t("language_switch") }}</a>
+      <button type="button" class="button secondary theme-toggle" data-theme-toggle aria-pressed="false" hidden>{{ t("light_theme") }}</button>
+    </div>
   </header>
   <div class="admin-layout{% if not authenticated %} admin-layout-public{% endif %}">
     {% if authenticated %}

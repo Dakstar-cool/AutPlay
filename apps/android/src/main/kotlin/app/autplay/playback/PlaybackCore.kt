@@ -68,6 +68,14 @@ enum class PlaybackUnavailableReason {
     NO_AUDIO_SOURCE,
 }
 
+internal fun String?.isMissingPlaybackAudio(): Boolean = when (this) {
+    PlaybackUnavailableReason.NO_AUDIO_SOURCE.name,
+    PlaybackUnavailableReason.LOCAL_MISSING_AND_VAULT_UNAVAILABLE.name,
+    PlaybackUnavailableReason.LOCAL_PERMISSION_REVOKED_AND_VAULT_UNAVAILABLE.name,
+    PlaybackUnavailableReason.LOCAL_UNREADABLE_AND_VAULT_UNAVAILABLE.name -> true
+    else -> false
+}
+
 /** A URI is runtime-only and must be freshly read before each source selection. */
 data class ReadableLocalSource(val runtimeUri: String) {
     init { require(runtimeUri.isNotBlank()) }

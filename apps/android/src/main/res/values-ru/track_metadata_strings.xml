@@ -4,6 +4,7 @@
     <string name="metadata_title_field">Название</string>
     <string name="metadata_artist">Исполнитель</string>
     <string name="metadata_composer">Композитор</string>
+    <string name="metadata_genres_value">Жанры: %1$s</string>
     <string name="metadata_album_artist">Исполнитель альбома</string>
     <string name="metadata_release_date">Дата выпуска издания</string>
     <string name="metadata_first_release">Первый выпуск</string>

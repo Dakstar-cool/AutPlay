@@ -354,6 +354,8 @@ data class QueueSnapshotEntity(
     @ColumnInfo(name = "active_session_server_profile_id") val activeSessionServerProfileId: String? = null,
     @ColumnInfo(name = "session_excluded_from_taste", defaultValue = "0") val sessionExcludedFromTaste: Boolean = false,
     @ColumnInfo(name = "active_listen_excluded_from_taste", defaultValue = "0") val activeListenExcludedFromTaste: Boolean = false,
+    @ColumnInfo(name = "room_return_snapshot_id") val roomReturnSnapshotId: String? = null,
+    @ColumnInfo(name = "room_return_autoplay", defaultValue = "0") val roomReturnAutoplay: Boolean = false,
 )
 
 @Entity(tableName = "queue_entry", foreignKeys = [ForeignKey(entity = QueueSnapshotEntity::class, parentColumns = ["queue_snapshot_id"], childColumns = ["queue_snapshot_id"], onDelete = ForeignKey.CASCADE), ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["queue_snapshot_id", "position"], unique = true), Index(value = ["local_user_track_ref_id"])])
@@ -484,7 +486,7 @@ data class GuestWaveQueueProjectionEntity(
     @ColumnInfo(name = "ready") val ready: Boolean,
 )
 
-@Entity(tableName = "listening_event", foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["started_at_ms"]), Index(value = ["sync_state", "created_at_ms"]), Index(value = ["local_user_track_ref_id"]), Index(value = ["server_profile_id"])])
+@Entity(tableName = "listening_event", foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["started_at_ms"]), Index(value = ["sync_state", "created_at_ms"]), Index(value = ["local_user_track_ref_id"]), Index(value = ["server_profile_id"]), Index(value = ["server_profile_id", "started_at_ms", "listening_event_id"])])
 data class ListeningEventEntity(
     @PrimaryKey @ColumnInfo(name = "listening_event_id") val listeningEventId: String,
     @ColumnInfo(name = "local_user_track_ref_id") val localUserTrackRefId: String,
@@ -854,7 +856,7 @@ data class TrackSearchContentEntity(@PrimaryKey(autoGenerate = true) @ColumnInfo
 data class TrackSearchFtsEntity(@PrimaryKey @ColumnInfo(name = "rowid") val rowId: Long, val title: String, val artist: String, val album: String, val aliases: String, val transliterations: String)
 
 @Entity(tableName = "applied_server_event", primaryKeys = ["server_profile_id", "server_event_id"], indices = [Index(value = ["server_profile_id", "server_sequence"], unique = true)])
-data class AppliedServerEventEntity(@ColumnInfo(name = "server_profile_id") val serverProfileId: String, @ColumnInfo(name = "server_event_id") val serverEventId: String, @ColumnInfo(name = "server_sequence") val serverSequence: Long, @ColumnInfo(name = "applied_at_ms") val appliedAtMs: Long)
+data class AppliedServerEventEntity(@ColumnInfo(name = "server_profile_id") val serverProfileId: String, @ColumnInfo(name = "server_event_id") val serverEventId: String, @ColumnInfo(name = "server_sequence") val serverSequence: Long?, @ColumnInfo(name = "applied_at_ms") val appliedAtMs: Long)
 
 @Entity(tableName = "deferred_server_event", primaryKeys = ["server_profile_id", "server_event_id"], indices = [Index(value = ["server_profile_id", "server_sequence"], unique = true)])
 data class DeferredServerEventEntity(@ColumnInfo(name = "server_profile_id") val serverProfileId: String, @ColumnInfo(name = "server_event_id") val serverEventId: String, @ColumnInfo(name = "server_sequence") val serverSequence: Long, @ColumnInfo(name = "event_type") val eventType: String, @ColumnInfo(name = "schema_version") val schemaVersion: Int, @ColumnInfo(name = "payload_json") val payloadJson: String, @ColumnInfo(name = "deferred_at_ms") val deferredAtMs: Long, @ColumnInfo(name = "reason_code") val reasonCode: String)

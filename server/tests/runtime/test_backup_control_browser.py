@@ -127,7 +127,7 @@ def test_backup_control_is_responsive_localized_and_keyboard_accessible(
                 page.locator(
                     "link[rel='stylesheet'][href^='/admin/static/admin-v2.css']"
                 ).get_attribute("href")
-                == "/admin/static/admin-v2.css?v=11"
+                == "/admin/static/admin-v2.css?v=16"
             )
             _assert_no_horizontal_overflow(page)
             assert page.locator("select").evaluate_all(

@@ -50,6 +50,21 @@ class WaveRecordingVersionsTest {
         assertEquals(4, selectSongs(mixes, emptyList(), wave = false).size)
     }
 
+    @Test fun largeDownloadedDiscographyDoesNotTakeMostOfTheEarlyWave() {
+        val dominant = (1..100).map { WaveRecordingRow("a$it", "Song $it", "A", null, null) }
+        val others = (1..12).flatMap { index ->
+            listOf(
+                WaveRecordingRow("b$index", "Song $index", "B", null, null),
+                WaveRecordingRow("c$index", "Song $index", "C", null, null),
+            )
+        }
+        val result = selectSongs(dominant + others, emptyList(), true,
+            repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 0, balanceArtists = true))
+        assertEquals(4, result.take(12).count { it.startsWith("a") })
+        assertEquals(4, result.take(12).count { it.startsWith("b") })
+        assertEquals(4, result.take(12).count { it.startsWith("c") })
+    }
+
     @Test fun waveDistributesAnImportedArtistAcrossOtherCreditsAndAcrossBatches() {
         val tracks = listOf("Joji", "joji", "Joji feat. Guest", "Other", "Third")
             .mapIndexed { index, artist -> WaveRecordingRow("$index", "Song $index", artist, null, null) }
@@ -58,6 +73,41 @@ class WaveRecordingVersionsTest {
             selectSongs(tracks, emptyList(), wave = true, previousArtists = listOf("Joji")))
         assertEquals(listOf("0", "1", "2"), selectSongs(tracks.take(3), emptyList(), wave = true))
         assertEquals(listOf("0", "1", "2", "3", "4"), selectSongs(tracks, emptyList(), wave = false))
+    }
+
+    @Test fun waveUsesTheLongestCooldownWithEnoughDistinctSongs() {
+        val now = 30 * WAVE_DAY_MS
+        val tracks = (1..5).map { WaveRecordingRow("$it", "Song $it", "Artist", null, null) }
+
+        fun pick(agesInDays: List<Double>): List<String> {
+            val recent = tracks.zip(agesInDays).map { (track, age) ->
+                track to now - (age * WAVE_DAY_MS).toLong()
+            }
+            return selectSongs(tracks, emptyList(), wave = true,
+                repeatPolicy = WaveRepeatPolicy(recent, emptySet(), now, 0))
+        }
+
+        assertEquals(listOf("1", "2", "3"), pick(listOf(8.0, 7.0, 9.0, 4.0, 2.0)))
+        assertEquals(listOf("1", "2", "3"), pick(listOf(8.0, 4.0, 3.0, 2.0, 0.1)))
+        assertEquals(listOf("1", "2", "3"), pick(listOf(4.0, 2.0, 1.0, 0.5, 0.1)))
+        assertTrue(pick(List(tracks.size) { 0.5 }).isEmpty())
+    }
+
+    @Test fun waveFavoritesKeepTheirSlotsAcrossBatchesAndRespectHardExclusions() {
+        val now = 30 * WAVE_DAY_MS
+        fun song(id: String) = WaveRecordingRow(id, "Song $id", "Artist $id", null, null)
+        val ordinary = (1..12).map { song("$it") }
+        val favorites = listOf("favorite1", "favorite2", "tooSoon", "queued").map(::song)
+        val queuedAlias = favorites.last().copy(refId = "queued-other-copy")
+        val recent = favorites.map {
+            it to now - if (it.refId == "tooSoon") WAVE_DAY_MS / 8 else WAVE_DAY_MS / 4
+        }
+        val policy = WaveRepeatPolicy(recent, favorites.mapTo(hashSetOf()) { it.refId }, now, queueSize = 8)
+        val selected = selectSongs(favorites + ordinary, listOf(queuedAlias), wave = true, repeatPolicy = policy)
+
+        assertEquals("favorite1", selected[1])
+        assertEquals("favorite2", selected[11])
+        assertEquals(2, selected.count { it in policy.favorites })
     }
 
     @Test fun retitledVersionsShareCooldownAndOneSlotRegardlessOfCredit() {

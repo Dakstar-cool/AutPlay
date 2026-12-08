@@ -3,6 +3,7 @@
 (() => {
   const grid = document.querySelector("[data-health-refresh]");
   if (!grid) return;
+  const staleNotice = grid.parentElement.querySelector("[data-health-stale]");
   let stopped = false;
   let lastSuccess = performance.now();
   let expiration = null;
@@ -21,6 +22,7 @@
     const badge = card.querySelector(".pill");
     badge.textContent = grid.dataset.staleLabel;
     badge.className = "pill pill-warn";
+    card.dataset.tone = "warn";
     card.querySelector(".health-detail").textContent = grid.dataset.staleDetail;
     card.querySelector(".health-metrics")?.remove();
   }
@@ -33,18 +35,45 @@
       const result = await fetch(grid.dataset.healthRefresh, {
         credentials: "same-origin", cache: "no-store", signal: controller.signal,
       });
-      if (!result.ok || result.redirected) { expire(); stopped = true; return; }
-      const documentValue = new DOMParser().parseFromString(await result.text(), "text/html");
-      const updated = documentValue.querySelectorAll("[data-component]");
-      if (updated.length !== 4) throw new Error("health response unavailable");
-      for (const card of updated) {
-        const current = grid.querySelector(`[data-component="${card.dataset.component}"]`);
-        if (current && !current.contains(document.activeElement)) current.replaceWith(card);
+      if (result.redirected || result.status === 401 || result.status === 403) {
+        expire();
+        staleNotice.hidden = false;
+        stopped = true;
+        return;
       }
+      if (!result.ok) throw new Error("health response unavailable");
+      const documentValue = new DOMParser().parseFromString(await result.text(), "text/html");
+      const currentCards = new Map([...grid.querySelectorAll("[data-component]")]
+        .map((card) => [card.dataset.component, card]));
+      const updated = [...documentValue.querySelectorAll("[data-component]")];
+      const keys = new Set(updated.map((card) => card.dataset.component));
+      if (updated.length !== currentCards.size || keys.size !== currentCards.size
+          || updated.some((card) => !currentCards.has(card.dataset.component))) {
+        throw new Error("health response unavailable");
+      }
+      for (const card of updated) {
+        const current = currentCards.get(card.dataset.component);
+        const currentDetails = current.querySelector("[data-queue-details]");
+        const nextDetails = card.querySelector("[data-queue-details]");
+        const focusedSummary = currentDetails?.querySelector("summary") === document.activeElement;
+        if (!current.contains(document.activeElement) || (focusedSummary && nextDetails)) {
+          if (currentDetails && nextDetails) nextDetails.open = currentDetails.open;
+          current.replaceWith(card);
+          if (focusedSummary) nextDetails?.querySelector("summary").focus({preventScroll: true});
+        }
+      }
+      const currentTraffic = document.querySelector("[data-api-traffic]");
+      const updatedTraffic = documentValue.querySelector("[data-api-traffic]");
+      if (currentTraffic && updatedTraffic && !currentTraffic.contains(document.activeElement)
+          && !currentTraffic.querySelector("details[open]")) currentTraffic.replaceWith(updatedTraffic);
+      staleNotice.hidden = true;
       lastSuccess = performance.now();
       scheduleExpiry();
     } catch (_) {
-      if (performance.now() - lastSuccess >= 30000) expire();
+      if (performance.now() - lastSuccess >= 30000) {
+        expire();
+        staleNotice.hidden = false;
+      }
     } finally {
       clearTimeout(timeout);
       if (!stopped) setTimeout(refresh, 10000);

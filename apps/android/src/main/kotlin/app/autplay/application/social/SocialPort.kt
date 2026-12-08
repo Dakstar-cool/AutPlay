@@ -154,9 +154,27 @@ sealed interface FriendProfileStatisticsState {
 enum class AggregatePresence { OFFLINE, ONLINE, AVAILABLE_TO_INVITE, IN_ROOM }
 enum class FriendshipStatus { PENDING_OUTBOUND, PENDING_INBOUND, FRIEND, BLOCKED }
 enum class RoomInvitationStatus { PENDING, ACCEPTED, EXPIRED, CANCELLED, FULL, UNAVAILABLE }
-data class FriendSummary(val accountId: String, val displayNameHint: String?, val status: FriendshipStatus, val presence: AggregatePresence = AggregatePresence.OFFLINE) { init { validateUuid(accountId) } }
+data class FriendSummary(
+    val accountId: String,
+    val displayNameHint: String?,
+    val status: FriendshipStatus,
+    val presence: AggregatePresence = AggregatePresence.OFFLINE,
+    val requestId: String? = null,
+    val requestExpiresAt: String? = null,
+) {
+    init {
+        validateUuid(accountId)
+        requestId?.let(::validateUuid)
+    }
+}
 data class RoomInvitationSummary(val invitationId: String, val roomId: String, val roomEpoch: String, val status: RoomInvitationStatus, val expiresAt: String) { init { validateUuid(invitationId); validateUuid(roomId); require(roomEpoch.length in 1..128) } }
-data class SocialSnapshot(val friends: List<FriendSummary> = emptyList(), val sentInvitations: List<RoomInvitationSummary> = emptyList(), val receivedInvitations: List<RoomInvitationSummary> = emptyList(), val presence: PresenceSettings = PresenceSettings(false, false, false)) {
+data class SocialSnapshot(
+    val friends: List<FriendSummary> = emptyList(),
+    val sentInvitations: List<RoomInvitationSummary> = emptyList(),
+    val receivedInvitations: List<RoomInvitationSummary> = emptyList(),
+    val presence: PresenceSettings = PresenceSettings(false, false, false),
+    val pushOrigin: String? = null,
+) {
     init {
         require(friends.size <= 500)
         require(sentInvitations.size <= 100)

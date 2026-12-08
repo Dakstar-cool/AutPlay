@@ -28,16 +28,19 @@ class DiscoveryIoExecutor:
         limits: VaultLimits,
         tree_factory: ProcessTreeFactory,
         client_id: str,
+        download_proxy: str | None = None,
         max_download_bytes: int = 150 * 1024**2,
         launch: ChildLaunch | None = None,
     ) -> None:
         if type(max_download_bytes) is not int or not 1 <= max_download_bytes <= 1024**3:
             raise ValueError("discovery_download_limit_invalid")
-        discovery_child_launch(client_id)
+        discovery_child_launch(client_id, download_proxy=download_proxy)
         self._coordinator, self._root, self._limits = coordinator, root, limits
         self._maximum = min(limits.max_object_bytes, max_download_bytes)
         self._tree_factory = tree_factory
-        self._launch = launch or (lambda: discovery_child_launch(client_id))
+        self._launch = launch or (
+            lambda: discovery_child_launch(client_id, download_proxy=download_proxy)
+        )
 
     def execute(
         self, claim: AcquisitionClaim, fence: ActivationFence, target: DiscoveryAcquisitionTarget

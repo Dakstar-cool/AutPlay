@@ -14,6 +14,7 @@ data class PersonalWaveSession(
     val date: LocalDate,
     val hour: Int,
     val genre: String? = null,
+    val album: AlbumWave? = null,
 ) {
     init {
         require(mode in MODES && hour in 0..23 && (genre == null || GENRE.matches(genre)))
@@ -29,7 +30,11 @@ data class PersonalWaveSession(
     internal fun queueContext(binding: ClientEventBinding?): String = listOf(
         PREFIX, binding?.userId?.value.orEmpty(), binding?.deviceId?.value.orEmpty(),
         binding?.journalEpoch?.value.orEmpty(), id.value, mode, date.toString(), hour.toString(),
-    ).let { if (genre == null) it else it + genre }.joinToString("|")
+    ).let { fields ->
+        if (album != null) fields + listOf(genre.orEmpty(), album.encode())
+        else if (genre != null) fields + genre
+        else fields
+    }.joinToString("|")
 
     companion object {
         private const val PREFIX = "PERSONAL_WAVE_V1"
@@ -37,21 +42,26 @@ data class PersonalWaveSession(
         private val GENRE = Regex("[a-z_]{1,24}")
         private val MODES = setOf("GENERAL", "SLEEP", "WORK")
 
-        fun start(context: String?, now: LocalDateTime = LocalDateTime.now(), genre: String? = null) = PersonalWaveSession(
-            LocalId.random(), context?.takeIf(MODES::contains) ?: "GENERAL", now.toLocalDate(), now.hour, genre,
-        )
+        fun start(context: String?, now: LocalDateTime = LocalDateTime.now(), genre: String? = null, album: AlbumWave? = null) =
+            PersonalWaveSession(LocalId.random(), context?.takeIf(MODES::contains) ?: "GENERAL",
+                now.toLocalDate(), now.hour, genre, album)
 
         internal fun genreOf(raw: String?): String? =
-            raw?.takeIf(::isPersonalQueue)?.split('|', limit = 9)?.getOrNull(8)?.takeIf(GENRE::matches)
+            raw?.takeIf(::isPersonalQueue)?.split('|', limit = 10)?.getOrNull(8)?.takeIf(GENRE::matches)
+
+        internal fun albumOf(raw: String?): AlbumWave? = raw?.takeIf { it.length <= 6_000 && isPersonalQueue(it) }
+            ?.split('|', limit = 10)?.getOrNull(9)?.let(AlbumWave::decode)
 
         internal fun restore(raw: String?, binding: ClientEventBinding?): PersonalWaveSession? {
-            if (raw == null || raw.length > 256 || !raw.startsWith("$PREFIX|")) return null
+            if (raw == null || raw.length > 6_000 || !raw.startsWith("$PREFIX|")) return null
             val parts = raw.split('|')
-            if (parts.size !in 8..9 || parts[1] != binding?.userId?.value.orEmpty() ||
+            if (parts.size !in 8..10 || parts[1] != binding?.userId?.value.orEmpty() ||
                 parts[2] != binding?.deviceId?.value.orEmpty() ||
                 (parts[3].isNotEmpty() && parts[3] != binding?.journalEpoch?.value)) return null
             return try {
-                PersonalWaveSession(LocalId(parts[4]), parts[5], LocalDate.parse(parts[6]), parts[7].toInt(), parts.getOrNull(8))
+                val album = if (parts.size == 10) AlbumWave.decode(parts[9]) ?: return null else null
+                val genre = parts.getOrNull(8)?.takeIf(String::isNotEmpty)
+                PersonalWaveSession(LocalId(parts[4]), parts[5], LocalDate.parse(parts[6]), parts[7].toInt(), genre, album)
             } catch (_: java.time.DateTimeException) {
                 null
             } catch (_: IllegalArgumentException) {

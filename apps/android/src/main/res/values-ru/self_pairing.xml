@@ -30,4 +30,5 @@
     <string name="self_pairing_unavailable">На этом сервере привязка телефонов пока не включена.</string>
     <string name="self_pairing_cancel_other">Отмените привязку на другом телефоне, затем проверьте её состояние здесь.</string>
     <string name="self_pairing_key_lost">Сохранённый ключ телефона недоступен. Требуется восстановление аккаунта.</string>
+    <string name="self_pairing_reuse_sign_in">Войдите с ID и паролем аккаунта, чтобы использовать прежнюю привязку этого телефона.</string>
 </resources>

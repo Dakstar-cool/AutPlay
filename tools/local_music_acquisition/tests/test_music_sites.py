@@ -70,6 +70,13 @@ def test_source_identity_requires_exact_extractor_and_numeric_id():
     assert worker._candidate(_info(), "bandcamp") is None
 
 
+def test_native_candidate_rejects_editorial_media_using_its_own_labels():
+    assert worker._candidate(_info(title="Chemical Reaction", duration=15), "soundcloud")
+    assert worker._candidate(_info(title="Reaction", duration=15), "soundcloud")
+    assert worker._candidate(_info(title="Song (Teaser)", duration=15), "soundcloud") is None
+    assert worker._candidate(_info(album="Official Preview"), "soundcloud") is None
+
+
 @pytest.mark.parametrize(
     "message,code",
     [

@@ -25,6 +25,7 @@ from autplay.application.collection_projection import (
     recording_matches,
     refresh_saved_collection,
 )
+from autplay.application.playlist_vault import enqueue_collection_tracks, enqueue_favorites_plan
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.domain.external_collections import (
     CollectionError,
@@ -535,6 +536,10 @@ class ExternalCollections:
                 project_collection(session, row)
             session.flush()
             refresh_saved_collection(session, row)
+            if row.action in {"PLAYLIST", "FAVORITES"} and row.import_job_id is not None:
+                enqueue_collection_tracks(session, row.owner, row.import_job_id)
+                if row.action == "FAVORITES":
+                    enqueue_favorites_plan(session, row.owner, row.import_job_id)
             if (
                 previous
                 and self._complete(row)
@@ -582,12 +587,21 @@ class ExternalCollections:
             row.state, row.revision = "READING", row.revision + 1
 
     @staticmethod
+    def _expected(row: CollectionImportRow) -> int | None:
+        doc = row.snapshot
+        likes = doc.get("likes_count")
+        if row.provider == "yandex" and row.action == "FAVORITES" and likes is not None:
+            return int(likes)
+        expected = doc.get("expected")
+        return int(expected) if expected is not None else None
+
+    @staticmethod
     def _complete(row: CollectionImportRow) -> bool:
         doc = row.snapshot
         count = len(doc.get("tracks", []))
         return (
             row.state in {"PREVIEW", "SAVED"}
-            and doc.get("expected") in {None, count}
+            and ExternalCollections._expected(row) in {None, count}
             and doc.get("likes_count") in {None, count}
         )
 
@@ -595,27 +609,38 @@ class ExternalCollections:
     def _view(session: Session, row: CollectionImportRow, offset: int = 0) -> dict[str, Any]:
         doc = row.snapshot
         tracks = doc.get("tracks", [])
-        expected, likes = doc.get("expected"), doc.get("likes_count")
-        matches, available = recording_matches(session, row)
-        identified = sum(t["track_id"] in matches for t in tracks)
-        playable = sum(matches.get(t["track_id"]) in available for t in tracks)
+        expected, likes = ExternalCollections._expected(row), doc.get("likes_count")
         if row.import_job_id:
-            counts = session.execute(
+            identified, playable = session.execute(
                 text(f"""
-                WITH visible AS (SELECT recording_id FROM ({PUBLISHED_AUDIO}) pub UNION
-                    SELECT recording_id FROM ({OWNER_AUDIO}) own WHERE user_id=:owner)
-                SELECT count(r.id), count(v.recording_id) FROM importing.import_entry e
-                LEFT JOIN library.user_track_ref u ON u.user_track_ref_id=e.user_track_ref_id
-                    AND u.user_id=:owner
-                LEFT JOIN playlist.imported_track_reference i
-                    ON i.user_track_ref_id=u.user_track_ref_id
-                CROSS JOIN LATERAL (SELECT coalesce(e.selected_recording_id,u.recording_id,
-                    i.source_recording_id) AS id) r
-                LEFT JOIN visible v ON v.recording_id=r.id WHERE e.import_job_id=:job
+                WITH occurrences AS MATERIALIZED (
+                    SELECT r.id AS recording_id, count(*) AS entries
+                    FROM importing.import_entry e
+                    LEFT JOIN library.user_track_ref u ON u.user_track_ref_id=e.user_track_ref_id
+                        AND u.user_id=:owner
+                    LEFT JOIN playlist.imported_track_reference i
+                        ON i.user_track_ref_id=u.user_track_ref_id
+                    CROSS JOIN LATERAL (SELECT coalesce(e.selected_recording_id,u.recording_id,
+                        i.source_recording_id) AS id) r
+                    WHERE e.import_job_id=:job AND r.id IS NOT NULL
+                    GROUP BY r.id
+                ), visible AS MATERIALIZED (
+                    SELECT recording_id FROM ({PUBLISHED_AUDIO}) pub
+                    WHERE recording_id IN (SELECT recording_id FROM occurrences)
+                    UNION
+                    SELECT recording_id FROM ({OWNER_AUDIO}) own WHERE user_id=:owner
+                    AND recording_id IN (SELECT recording_id FROM occurrences)
+                )
+                SELECT coalesce(sum(o.entries),0)::bigint,
+                       coalesce(sum(o.entries) FILTER (WHERE v.recording_id IS NOT NULL),0)::bigint
+                FROM occurrences o LEFT JOIN visible v USING(recording_id)
             """),
                 {"owner": row.owner, "job": row.import_job_id},
             ).one()
-            identified, playable = counts
+        else:
+            matches, available = recording_matches(session, row)
+            identified = sum(t["track_id"] in matches for t in tracks)
+            playable = sum(matches.get(t["track_id"]) in available for t in tracks)
         return {
             "operation_id": str(row.operation_id),
             "collection_id": str(row.collection_id),

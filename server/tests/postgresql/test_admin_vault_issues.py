@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from autplay.adapters.postgresql.admin_views import PostgreSqlAdminViews
 from autplay.domain.admin_vault import VAULT_ERROR_REASONS
@@ -21,6 +21,7 @@ def test_vault_error_groups_are_account_scoped_bounded_and_redacted(
     connection = database_connection
     owner, other = _insert_user(connection), _insert_user(connection)
     recording = _insert_recording(connection)
+    ids: dict[UUID, set[UUID]] = {owner: set(), other: set()}
     for user, codes in (
         (
             owner,
@@ -41,6 +42,7 @@ def test_vault_error_groups_are_account_scoped_bounded_and_redacted(
                 device_id=device,
                 recording_id=recording,
             )
+            ids[user].add(upload)
             job = uuid4()
             connection.execute(
                 "INSERT INTO jobs.job (job_id,job_type,schema_version,user_id) "
@@ -70,6 +72,7 @@ def test_vault_error_groups_are_account_scoped_bounded_and_redacted(
             "job_id=%s, sealed_at=now(), completed_at=now() WHERE upload_session_id=%s",
             (job, failed),
         )
+        ids[user].add(failed)
     object_id = uuid4()
     connection.execute(
         "INSERT INTO vault.vault_object "
@@ -101,6 +104,8 @@ def test_vault_error_groups_are_account_scoped_bounded_and_redacted(
             assert upload_groups["media_validation_failed"].count == 1
             assert upload_groups["vault_storage_unavailable"].count == 1
             assert "source_authorization_unavailable" not in upload_groups
+            shown = {case.upload_id for group in upload_groups.values() for case in group.uploads}
+            assert shown == ids[owner] and shown.isdisjoint(ids[other])
             assert "secret" not in repr(report) and "private" not in repr(report)
             assert all(item.last_occurred_at is not None for item in report.issues)
     finally:

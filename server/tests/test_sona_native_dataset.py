@@ -40,7 +40,11 @@ from autplay.domain.recommendations import (
     SnapshotTrack,
 )
 from autplay.domain.sona import SonaInferenceRequest, SonaSemanticId
-from autplay.domain.sona_training import SonaTeacherSnapshot, SonaTeacherTarget
+from autplay.domain.sona_training import (
+    SONA_MAX_LABEL_DELAY_MS,
+    SonaTeacherSnapshot,
+    SonaTeacherTarget,
+)
 
 OWNER, DEVICE, RECORDING, REQUEST, IMPRESSION, LISTEN = (UUID(int=i) for i in range(1, 7))
 START = datetime(2026, 11, 1, tzinfo=UTC)
@@ -57,6 +61,7 @@ def capture(
     status: str = "COLLECTED",
     identity_status: str = "ACTIVE",
     policy_version: str = "1",
+    seed: int = 0,
 ) -> NativeCaptureRow:
     created = START + timedelta(days=days)
     tracks = tuple(
@@ -64,7 +69,8 @@ def capture(
             recording_id=recording,
             user_track_ref_id=UUID(int=110) if policy_version == "2" else None,
             artist_key="artist",
-            artist_acts=("lead", "guest") if policy_version == "3" else (),
+            artist_acts=("lead", "guest") if policy_version in {"3", "4", "5"} else (),
+            diversity_artist_key="lead" if policy_version == "5" else None,
             release_key=None,
             metadata_tokens=("rock",),
             availability="LOCAL",
@@ -80,6 +86,9 @@ def capture(
             release_date_ordinal=None,
             owner_identity_decision_id=UUID(int=111) if policy_version == "2" else None,
             verified_audio_variant_id=UUID(int=112) if policy_version == "2" else None,
+            favorites_play_age_ms=86_400_000
+            if policy_version in {"4", "5"} and recording == RECORDING
+            else None,
         )
         for recording in (RECORDING, UUID(int=99))
     )
@@ -100,7 +109,7 @@ def capture(
     baseline = RecommendationInputSnapshot(
         reference, tracks, created + timedelta(days=180), policy_version
     )
-    query = RecommendationQuery(OWNER, RecommendationSurface.RECOMMENDATIONS, limit=2)
+    query = RecommendationQuery(OWNER, RecommendationSurface.RECOMMENDATIONS, limit=2, seed=seed)
     pipeline = baseline_pipeline_definition(policy_version)
     request = request_document(query, pipeline, reference)
     ranking = RecommendationPipelineRunner().run(query, baseline, pipeline)
@@ -154,6 +163,24 @@ def test_v2_native_capture_replays_owner_verified_provisional_universe() -> None
 def test_v3_native_capture_replays_ordered_artist_acts() -> None:
     parsed = decode(capture([], policy_version="3"))
     assert parsed.baseline.tracks[0].artist_acts == ("lead", "guest")
+
+
+def test_v4_native_capture_replays_the_frozen_favorites_boost() -> None:
+    row = capture([], policy_version="4")
+    parsed = decode(row)
+    assert parsed.baseline.tracks[0].favorites_play_age_ms == 86_400_000
+    ranking = json.loads(row.payload)["ranking"]["items"]
+    assert ranking[0]["recording_id"] == str(RECORDING)
+    short_term = next(
+        c for c in ranking[0]["contributions"] if c["source_key"] == "short_term_interest"
+    )
+    assert short_term["raw_score"] == 0.15
+
+
+def test_v5_native_capture_replays_the_frozen_artist_group() -> None:
+    parsed = decode(capture([], policy_version="5"))
+    assert parsed.baseline.policy_version == "5"
+    assert parsed.baseline.tracks[0].diversity_artist_key == "lead"
 
 
 def facts_for(first: NativeCaptureRow) -> list[dict[str, Any]]:
@@ -304,9 +331,17 @@ def test_envelope_rejections(mutation: str, reason: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "mutation", ["missing_impression", "foreign_device", "unserved", "future", "search", "excluded"]
+    ("mutation", "reason"),
+    [
+        ("missing_impression", "IMPRESSION_NOT_RETAINED"),
+        ("foreign_device", "IMPRESSION_CAUSALITY_MISMATCH"),
+        ("unserved", "OUTCOME_NOT_SERVED"),
+        ("future", "FACT_OUTSIDE_CAPTURE"),
+        ("search", "NO_ATTRIBUTED_OUTCOME"),
+        ("excluded", "EXCLUDED_TEST_OUTCOME"),
+    ],
 )
-def test_noncausal_or_operator_outcomes_never_become_labels(mutation: str) -> None:
+def test_noncausal_or_operator_outcomes_never_become_labels(mutation: str, reason: str) -> None:
     first = capture([])
     facts = facts_for(first)
     excluded = frozenset({LISTEN}) if mutation == "excluded" else frozenset()
@@ -322,13 +357,19 @@ def test_noncausal_or_operator_outcomes_never_become_labels(mutation: str) -> No
         facts[1]["payload"]["recommendation"] = None
         facts[1]["payload"]["event_origin"] = "SEARCH"
     later = capture(facts, number=10, days=1)
-    cases, _ = build_native_training_cases(
+    cases, report = build_native_training_cases(
         [decode(first), decode(later)],
         train_end_ms=TRAIN_END,
         validation_end_ms=VALIDATION_END,
         excluded_event_ids=excluded,
     )
     assert not cases
+    rejections = report["rejection_counts"]
+    assert isinstance(rejections, dict)
+    count = rejections[reason]
+    assert isinstance(count, int) and count >= 1
+    if mutation == "excluded":
+        assert rejections["EXCLUDED_TEST_EVENT_IN_HISTORY"] == 1
 
 
 def test_provenance_gaps_count_once_and_quarantine_entire_history() -> None:
@@ -350,15 +391,18 @@ def test_provenance_gaps_count_once_and_quarantine_entire_history() -> None:
 def test_purge_entire_label_window_and_require_complete_tokenizer() -> None:
     first = capture([])
     captures = [decode(first), decode(capture(facts_for(first), number=10, days=1))]
-    cases, report = build_native_training_cases(
-        captures, train_end_ms=TRAIN_END - 5 * 86400000, validation_end_ms=VALIDATION_END
-    )
-    assert not cases
-    rejections = report["rejection_counts"]
-    assert isinstance(rejections, dict) and rejections["PURGED_LABEL_WINDOW"] == 1
+    label_end = int(START.timestamp() * 1000) + SONA_MAX_LABEL_DELAY_MS
+    for boundary in (label_end - 1, label_end):
+        cases, report = build_native_training_cases(
+            captures, train_end_ms=boundary, validation_end_ms=VALIDATION_END
+        )
+        assert not cases
+        rejections = report["rejection_counts"]
+        assert isinstance(rejections, dict) and rejections["PURGED_LABEL_WINDOW"] == 1
     cases, _ = build_native_training_cases(
-        captures, train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+        captures, train_end_ms=label_end + 1, validation_end_ms=VALIDATION_END
     )
+    assert len(cases) == 1 and cases[0].split == "train"
     with pytest.raises(NativeDatasetRejected, match="INCOMPLETE_TOKENIZER_COVERAGE"):
         materialize_native_training_example(
             cases[0],
@@ -367,6 +411,13 @@ def test_purge_entire_label_window_and_require_complete_tokenizer() -> None:
             model_manifest_sha256="b" * 64,
             teacher=teacher,
         )
+
+
+def test_negative_replay_seed_is_rejected_at_native_capture_admission() -> None:
+    first = capture([], seed=-1)
+    assert json.loads(first.payload)["request"]["seed"] == -1
+    with pytest.raises(NativeDatasetRejected, match=r"^INVALID_INTEGER$"):
+        decode(first)
 
 
 def test_provisional_catalog_and_portable_facts_are_explicit_blockers() -> None:

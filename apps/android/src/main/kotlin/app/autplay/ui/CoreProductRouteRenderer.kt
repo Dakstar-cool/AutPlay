@@ -4,6 +4,14 @@ import app.autplay.application.recommendation.HomeWheelMix
 
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import app.autplay.playback.PlaybackCommand
+import app.autplay.playback.PlaybackRuntimeState
+import app.autplay.playback.PlaybackSessionOwner
+import kotlinx.coroutines.launch
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.application.artist.ArtistSummary
 import app.autplay.ui.core.DetailTarget
@@ -43,6 +51,7 @@ internal data class CoreProductRouteActions(
     val changeLibraryFilter: (LibraryFilter) -> Unit,
     val openCollection: (LibrarySection, String) -> Unit,
     val openDetail: (DetailTarget) -> Unit,
+    val openSearchArtist: (String) -> Unit = { openDetail(DetailTarget(DetailKind.Artist, it)) },
     val openReview: () -> Unit,
     val changeLibraryAnchor: (ListAnchor) -> Unit,
     val playTrack: (String) -> Unit,
@@ -56,7 +65,11 @@ internal data class CoreProductRouteActions(
     val changeSearchKind: (LibrarySearchKind) -> Unit = {},
     val playWheelMix: (HomeWheelMix) -> Unit = {},
     val startMyWave: () -> Unit = {},
+    val startLibraryWave: () -> Unit = {},
+    val libraryWaveStarting: Boolean = false,
     val myWaveAllowed: Boolean = true,
+    val firstWaveGuide: Boolean = false,
+    val firstWaveSyncing: Boolean = false,
     val searchPersonal: ((LibrarySection, LibraryFilter, String) -> kotlinx.coroutines.flow.Flow<LibraryScreenUiState>)? = null,
     val openHeroArtist: (() -> Unit)? = null,
     val playReleaseEntry: ((String) -> Unit)? = null,
@@ -64,6 +77,8 @@ internal data class CoreProductRouteActions(
     val observeHomeTimeline: (Boolean) -> Unit = {},
     val openHistory: (() -> Unit)? = null,
     val heroArtists: List<ArtistSummary> = emptyList(),
+    val playFavorite: (String) -> Unit = playTrack,
+    val onlinePlaybackOwner: PlaybackSessionOwner? = null,
 )
 
 @Composable
@@ -87,7 +102,13 @@ internal fun CoreProductRouteRenderer(
     onPreviousTrack: () -> Unit = {},
     onNextTrack: () -> Unit = {},
     homeSwipeTargets: HomeSwipeTargets = HomeSwipeTargets(),
+    onArtistCollapsed: (Boolean) -> Unit = {},
 ) {
+    val online by PlaybackRuntimeState.online.collectAsState()
+    val playbackOwner = actions.onlinePlaybackOwner
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(playbackOwner) { playbackOwner?.dispatch(PlaybackCommand.ObserveOnline) }
+    val onlinePlayback = online.takeIf { actions.myWaveAllowed && playbackOwner != null }
     when (destination) {
         UiDestination.Home -> HomeProductScreen(
             state = homeState,
@@ -105,6 +126,8 @@ internal fun CoreProductRouteRenderer(
             onSeek = actions.seekHome,
             onTimelineObserving = actions.observeHomeTimeline,
             myWaveAllowed = actions.myWaveAllowed,
+            firstWaveGuide = actions.firstWaveGuide,
+            firstWaveSyncing = actions.firstWaveSyncing,
             onAddLocal = actions.addLocal,
             importingLocalTrack = libraryState.importingLocalTrack,
             onOpenOffline = actions.openOffline,
@@ -120,6 +143,10 @@ internal fun CoreProductRouteRenderer(
             onLikeHeroTrack = actions.likeTrack,
             onPreviousTrack = onPreviousTrack,
             onNextTrack = onNextTrack,
+            otherPlaybackDevice = onlinePlayback?.otherDevice,
+            transferringOnlinePlayback = onlinePlayback?.transferring == true,
+            onlinePlaybackError = onlinePlayback?.error,
+            onTransferOnlinePlayback = { scope.launch { playbackOwner?.dispatch(PlaybackCommand.TransferOnline) } },
             swipeTargets = homeSwipeTargets,
             onOpenRelease = { actions.openDetail(DetailTarget(DetailKind.Release, it)) },
         )
@@ -129,7 +156,7 @@ internal fun CoreProductRouteRenderer(
             onQueryChange = actions.changeQuery,
             onSearchKindChange = actions.changeSearchKind,
             onOpenCatalog = actions.openDetail,
-            onOpenArtist = { actions.openDetail(DetailTarget(DetailKind.Artist, it)) },
+            onOpenArtist = actions.openSearchArtist,
             onSearch = actions.submitSearch,
             onPlay = actions.playSearchResult,
             onPlayVault = actions.playVaultSearchResult,
@@ -161,6 +188,7 @@ internal fun CoreProductRouteRenderer(
                 onDownload = actions.downloadTrack,
                 onRepairAccess = actions.repairAccess,
                 onOpenReview = actions.openReview,
+                onArtistCollapsed = onArtistCollapsed,
                 onOpenDetail = { target ->
                     if (target.kind == DetailKind.Track) actions.playTrack(target.stableId)
                     else actions.openDetail(target)
@@ -174,7 +202,9 @@ internal fun CoreProductRouteRenderer(
                 }),
                 contentPadding = contentPadding,
                 onAddLocal = actions.addLocal,
-                onSelect = actions.playTrack,
+                onSelect = if (libraryState.section == LibrarySection.Tracks && libraryState.filter == LibraryFilter.Loved) {
+                    actions.playFavorite
+                } else actions.playTrack,
                 onRemoveOrRestore = actions.removeOrRestore,
                 onLike = actions.likeTrack,
                 onSectionChange = actions.changeLibrarySection,
@@ -185,6 +215,9 @@ internal fun CoreProductRouteRenderer(
                 listAnchor = libraryListAnchor,
                 onListAnchorChange = actions.changeLibraryAnchor,
                 onOpenDownloads = actions.openOffline,
+                onStartLibraryWave = actions.startLibraryWave,
+                libraryWaveStarting = actions.libraryWaveStarting,
+                libraryWaveAllowed = actions.myWaveAllowed,
                 onPlayNext = actions.playNext,
                 onAddToQueue = actions.addToQueue,
                 onDownload = actions.downloadTrack,

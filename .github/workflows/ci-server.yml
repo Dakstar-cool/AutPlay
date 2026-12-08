@@ -17,8 +17,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  server-linux:
-    name: Server / Linux
+  server-tests:
+    name: Server tests / Linux / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, device, sync]
     runs-on: ubuntu-24.04
     # D1/B1 history and migration qualification runs the complete PostgreSQL suite.
     timeout-minutes: 120
@@ -29,7 +33,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned uv and Python
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.3"
           python-version: "3.14.7"
@@ -44,5 +48,19 @@ jobs:
       - name: Install pinned ffmpeg and ffprobe
         run: bash scripts/install-ci-ffmpeg.sh
 
-      - name: Run canonical server gate
-        run: bash scripts/check.sh --server-only
+      - name: Run server checks for this shard
+        env:
+          SERVER_SHARD: ${{ matrix.shard }}
+        run: bash scripts/check.sh --server-shard "$SERVER_SHARD"
+
+  server-linux:
+    name: Server / Linux
+    needs: server-tests
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all server shards to pass
+        env:
+          SERVER_RESULT: ${{ needs.server-tests.result }}
+        run: test "$SERVER_RESULT" = success

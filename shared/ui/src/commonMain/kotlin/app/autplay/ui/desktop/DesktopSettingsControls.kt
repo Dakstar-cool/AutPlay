@@ -49,6 +49,7 @@ public data class DesktopSettingsCallbacks(
     public val onExport: () -> Unit = {},
     public val onCancelTransfer: () -> Unit = {},
     public val onSmoothTrackTransitions: (Boolean) -> Unit = {},
+    public val onEditArtistChoices: (() -> Unit)? = null,
 )
 
 /** Rendering fallbacks do not modify the source preference or normalize future values. */
@@ -272,6 +273,13 @@ internal fun DesktopSettingsControls(
                         Text(DesktopText.SmoothTransitionsHint.inLanguage(language), style = MaterialTheme.typography.bodySmall)
                     }
                     Switch(checked = stored.smoothTrackTransitions, onCheckedChange = null, enabled = writeEnabled)
+                }
+            }
+            if (page == DesktopSettingsPage.Music && callbacks.onEditArtistChoices != null) {
+                val ru = language == DesktopLanguage.Russian
+                Text(if (ru) "Рекомендации" else "Recommendations", style = MaterialTheme.typography.titleMedium)
+                OutlinedButton(onClick = { currentCallbacks.onEditArtistChoices?.invoke() }) {
+                    Text(if (ru) "Изменить выбор исполнителей" else "Change your artist choices")
                 }
             }
             if (page == DesktopSettingsPage.Application && stored != null) {

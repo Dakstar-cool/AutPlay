@@ -77,7 +77,7 @@
     </section>
     <section class="acquisition-card" aria-labelledby="acquisition-track-title">
       <h2 id="acquisition-track-title">{{ t("acquisition_track_title") }}</h2>
-      <form method="post" action="/admin/acquisition/track" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ track_operation_id }}"><label>{{ t("artist") }} <input name="artist" required maxlength="200" autocomplete="off"></label><label>{{ t("name") }} <input name="title" required maxlength="200" autocomplete="off"></label>{{ concurrency() }}<button type="submit">{{ t("acquisition_enqueue") }}</button></form>
+      <form method="post" action="/admin/acquisition/track" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ track_operation_id }}"><label>{{ t("artist") }} <input name="artist" required maxlength="200" autocomplete="off" value="{{ track_artist|default('') }}"></label><label>{{ t("name") }} <input name="title" required maxlength="200" autocomplete="off" value="{{ track_title|default('') }}"></label>{{ concurrency() }}<button type="submit">{{ t("acquisition_enqueue") }}</button></form>
     </section>
     <section class="acquisition-card" aria-labelledby="acquisition-group-title">
       <h2 id="acquisition-group-title">{{ t("acquisition_group_title") }}</h2><p>{{ t("acquisition_group_intro") }}</p>

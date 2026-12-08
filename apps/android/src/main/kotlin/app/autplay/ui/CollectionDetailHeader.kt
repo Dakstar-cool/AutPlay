@@ -21,7 +21,8 @@ import app.autplay.R
 @Composable
 internal fun CollectionDetailHeader(
     title: String, subtitle: String?, date: String?, count: Int?, artworkTrackId: String?,
-    onListen: (() -> Unit)?, catalogCoverId: String? = null, onOpenArtist: (() -> Unit)? = null, secondaryAction: (@Composable () -> Unit)? = null,
+    onListen: (() -> Unit)?, catalogCoverId: String? = null, onOpenArtist: (() -> Unit)? = null,
+    iconOnlyPlay: Boolean = false, secondaryAction: (@Composable () -> Unit)? = null,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -40,7 +41,10 @@ internal fun CollectionDetailHeader(
             }
         }
         FlowRow(itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { onListen?.invoke() }, enabled = onListen != null, modifier = Modifier.testTag("collection-listen")) {
+            if (iconOnlyPlay) {
+                AutPlayIconButton(AutPlayIcon.Play, R.string.detail_collection_listen,
+                    onClick = { onListen?.invoke() }, enabled = onListen != null, modifier = Modifier.testTag("collection-listen"))
+            } else Button(onClick = { onListen?.invoke() }, enabled = onListen != null, modifier = Modifier.testTag("collection-listen")) {
                 AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.detail_collection_listen))
@@ -52,7 +56,8 @@ internal fun CollectionDetailHeader(
 
 @Composable
 internal fun CollectionTrackRow(number: String, title: String, artist: String?, durationMs: Long?, onPlay: (() -> Unit)?, tag: String,
-    onAdd: (() -> Unit)? = null, status: String? = null, albumTitle: String? = null, artwork: Painter? = null) {
+    onAdd: (() -> Unit)? = null, status: String? = null, albumTitle: String? = null, artwork: Painter? = null,
+    showUnavailable: Boolean = true) {
     Surface(onClick = { onPlay?.invoke() }, enabled = onPlay != null, modifier = Modifier.fillMaxWidth().testTag(tag),
         color = AutPlayTokens.colors.raisedSurface, shape = MaterialTheme.shapes.medium) {
         Row(Modifier.heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 6.dp),
@@ -69,7 +74,7 @@ internal fun CollectionTrackRow(number: String, title: String, artist: String?, 
                 if (!artist.isNullOrBlank()) Text(artist, style = MaterialTheme.typography.bodyMedium,
                     color = AutPlayTokens.colors.mutedText, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (status != null) Text(status, style = MaterialTheme.typography.labelSmall)
-                else if (onPlay == null) Text(stringResource(R.string.search_vault_playback_unavailable), style = MaterialTheme.typography.labelSmall)
+                else if (onPlay == null && showUnavailable) Text(stringResource(R.string.search_vault_playback_unavailable), style = MaterialTheme.typography.labelSmall)
             }
             if (durationMs != null) Text(formatDuration(durationMs), style = MaterialTheme.typography.labelMedium,
                 color = AutPlayTokens.colors.mutedText)

@@ -92,11 +92,11 @@ internal fun clearWaveInvitationNotification(context: Context) {
     context.getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
 }
 
-private fun canPostNotifications(context: Context): Boolean = Build.VERSION.SDK_INT < 33 ||
+internal fun canPostNotifications(context: Context): Boolean = Build.VERSION.SDK_INT < 33 ||
     ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
 @Composable
-internal fun WaveInviteNotificationControl(profile: String?) {
+internal fun WaveInviteNotificationControl(profile: String?, pushOrigin: String?) {
     val context = LocalContext.current
     var granted by remember(context) { mutableStateOf(canPostNotifications(context)) }
     val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
@@ -136,7 +136,8 @@ internal fun WaveInviteNotificationControl(profile: String?) {
             else -> R.string.wave_push_pending
         }))
         val distributor = remember(registration, status) { UnifiedPush.getAckDistributor(context) }
-        if (distributor == "io.heckel.ntfy") {
+        if (status == "failed" && distributor == "io.heckel.ntfy") {
+            pushOrigin?.let { Text(stringResource(R.string.wave_push_server_hint, it)) }
             TextButton(onClick = {
                 context.packageManager.getLaunchIntentForPackage(distributor)?.let(context::startActivity)
             }) { Text(stringResource(R.string.wave_push_open_distributor)) }

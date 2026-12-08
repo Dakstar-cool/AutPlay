@@ -1,5 +1,6 @@
 package app.autplay.desktop.presentation
 
+import app.autplay.application.library.ArtistWelcomeStatus
 import app.autplay.application.library.WelcomeArtist
 import app.autplay.application.library.ExternalCollection
 import app.autplay.application.recommendation.*
@@ -45,7 +46,8 @@ internal sealed interface PlaylistTrackTarget {
     data class Catalogue(val selection: MusicCatalogueContextRequest) : PlaylistTrackTarget
 }
 
-internal data class CatalogJob(val id: AccountUuid, val phase: String, val counts: Map<String, Int>, val issues: List<Pair<String, String>> = emptyList())
+internal data class CatalogJob(val id: AccountUuid, val phase: String, val counts: Map<String, Int>,
+    val issues: List<Pair<String, String>> = emptyList(), val retryAfterSeconds: Int = 0)
 
 internal class DesktopOnlineMusic(
     private val services: DesktopAccountServices,
@@ -315,7 +317,7 @@ internal class DesktopOnlineMusic(
         }
         return CatalogJob(id, phase, listOf("vault", "queued", "available", "missing", "failed").associateWith {
             counts[it]?.jsonPrimitive?.intOrNull?.also { n -> require(n >= 0) } ?: 0
-        }, issues)
+        }, issues, value["retry_after_seconds"]?.jsonPrimitive?.intOrNull?.coerceIn(0, 86_400) ?: 0)
     }
 
     suspend fun stream(lease: AccountLease, hit: VaultHit, page: List<VaultHit>) {
@@ -674,14 +676,21 @@ internal class DesktopOnlineMusic(
         return ids.mapNotNull(matches::get)
     }
 
-    suspend fun artistWelcomePending(lease: AccountLease): Boolean =
-        request(lease, DomainRoute.ArtistWelcome()).getValue("pending").jsonPrimitive.boolean
+    suspend fun artistWelcomeStatus(lease: AccountLease): ArtistWelcomeStatus =
+        ArtistWelcomeStatus.decode(request(lease, DomainRoute.ArtistWelcome()))
 
     suspend fun welcomeArtists(lease: AccountLease, parent: String?, query: String, seen: List<String>): List<WelcomeArtist> =
         WelcomeArtist.decode(request(lease, DomainRoute.BrowseArtists(), WelcomeArtist.browse(parent, query, seen)))
 
-    suspend fun finishArtistWelcome(lease: AccountLease, selected: List<String>) {
-        request(lease, DomainRoute.FinishArtistWelcome(), WelcomeArtist.choices(selected))
+    suspend fun finishArtistWelcome(lease: AccountLease, selected: List<String>, requireMinimum: Boolean) {
+        request(lease, DomainRoute.FinishArtistWelcome(), WelcomeArtist.choices(selected, requireMinimum))
+    }
+
+    suspend fun savedWelcomeArtists(lease: AccountLease): List<WelcomeArtist> =
+        WelcomeArtist.decode(request(lease, DomainRoute.SavedWelcomeArtists()))
+
+    suspend fun updateWelcomeArtists(lease: AccountLease, selected: List<String>) {
+        request(lease, DomainRoute.UpdateWelcomeArtists(), WelcomeArtist.choices(selected, requireMinimum = false))
     }
 
     suspend fun startCollection(lease: AccountLease, link: String, favorites: Boolean, operation: String, copy: Boolean): ExternalCollection =

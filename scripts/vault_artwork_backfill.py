@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -13,10 +14,12 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid5
 
 import requests
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine, Row
 from sqlalchemy.orm import Session
 
 from autplay.adapters.media.tools import SubprocessExecutableRunner
@@ -24,7 +27,7 @@ from autplay.adapters.media.track_metadata import FfmpegMetadataReader
 from autplay.adapters.postgresql.catalog_images import retain_public_artwork
 from autplay.adapters.postgresql.models import UserTrackRefRow
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
-from autplay.application.catalog_artwork import attach_images, store_image
+from autplay.application.catalog_artwork import attach_images, legacy_cover_status, store_image
 from autplay.adapters.public_track_metadata import PublicMetadataHttp, retry_after_seconds
 from autplay.ports.track_metadata import MetadataProviderError
 from autplay.application.sync import _acquire_sync_owner_publish_lock
@@ -42,6 +45,7 @@ SELECT DISTINCT u.user_track_ref_id AS ref, u.user_id AS owner, u.recording_id,c
        u.raw_title, u.raw_artist, u.raw_album, v.duration_ms,
        m.document->'fields' AS fields, m.artwork_sha256 AS sha, m.candidates,
        m.document->'artwork_source' AS artwork_source, m.document->'musicbrainz_performance_v1' AS performance,
+       m.document->'selection' AS selection, m.document->'provenance' AS provenance,
        r.recording_kind, r.version_text,
        m.document->'catalog_artist_image_v1' AS portrait
 FROM vault.recording_canonical_variant c JOIN vault.audio_variant v USING(recording_id,audio_variant_id)
@@ -74,14 +78,31 @@ def cache_bytes(path, data):
         tmp.unlink(missing_ok=True)
 
 
+def target_cover_status(target: Row[Any]) -> str:
+    return legacy_cover_status(
+        target.sha,
+        {
+            "selection": target.selection,
+            "provenance": target.provenance,
+            "artwork_source": target.artwork_source,
+        },
+    )
+
+
 class Collector:
-    def __init__(self, directory, engine, workers, *, cached_searches=False, offline=False, yandex=False, publisher=False, archive=False):
+    def __init__(
+        self, directory, engine, workers, *,
+        cached_searches=False, offline=False, yandex=False, publisher=False, archive=False,
+        replace_legacy: bool = False, rejected_cover_sha: str | None = None,
+    ):
         self.path, self.engine, self.workers = directory, engine, workers
         self.offline = offline
         self.cached_searches = cached_searches or offline
         self.yandex = yandex
         self.publisher = publisher
         self.archive = archive
+        self.replace_legacy = replace_legacy
+        self.rejected_cover_sha = rejected_cover_sha
         directory.mkdir(exist_ok=True, parents=True)
         self.gate = threading.Lock()
         self.locks = defaultdict(threading.Lock)
@@ -323,23 +344,59 @@ class Collector:
             if row is None:
                 row = TrackMetadataRow(user_track_ref_id=target.ref, revision=0, generation=1, candidates=[], state="READY", document={})
             prior_sha, prior_portrait = row.artwork_sha256, doc.get("catalog_artist_image_v1")
-            replaceable = not prior_sha or original_artwork_source(doc.get("artwork_source"))
+            prior_source = doc.get("artwork_source")
+            fields = doc.get("fields") or {}
+            if self.rejected_cover_sha and (
+                prior_sha is not None
+                or not cover
+                or doc.get("rejected_artwork_sha256") != self.rejected_cover_sha
+                or hashlib.sha256(cover).hexdigest() == self.rejected_cover_sha
+            ):
+                return
+            if self.replace_legacy and (
+                not cover
+                or prior_sha != target.sha
+                or prior_source != target.artwork_source
+                or fields.get("mb_release_id") != (target.fields or {}).get("mb_release_id")
+                or (self.archive and row.candidates != target.candidates)
+                or legacy_cover_status(prior_sha, doc) != "eligible"
+            ):
+                return
+            replaceable = self.replace_legacy or not prior_sha or original_artwork_source(prior_source)
             if release:
-                if (not cover or not replaceable or (doc.get("fields") or {}).get("mb_release_id") != release
-                        or (doc.get("artwork_source") or {}).get("locked")):
+                if (not cover or not replaceable or fields.get("mb_release_id") != release
+                        or (prior_source or {}).get("locked")):
                     return
-                row.artwork_sha256 = store_image(session, cover)
-                evidence = (doc.get("provenance") or {}).get("mb_release_id") or {}
-                row.document = {**doc, "artwork_source": {"source": "MUSICBRAINZ", "source_id": evidence.get("source_id") or release,
-                                "observed_at": datetime.now(UTC).isoformat(), "locked": bool(evidence.get("locked"))}}
+                if self.replace_legacy:
+                    title, artist, album = identity
+                    match = ArtMatch(
+                        None, artist, fields.get("mb_recording_id") or release, release,
+                        f"https://coverartarchive.org/release/{release}/front-500", None, title,
+                        album or "", artist, "COVER_ART_ARCHIVE", "release", "selected_release",
+                    )
+                    if not attach_images(session, row, match, cover, None, replace_legacy=True):
+                        return
+                else:
+                    row.artwork_sha256 = store_image(session, cover)
+                    evidence = (doc.get("provenance") or {}).get("mb_release_id") or {}
+                    row.document = {**doc, "artwork_source": {"source": "MUSICBRAINZ", "source_id": evidence.get("source_id") or release,
+                                    "observed_at": datetime.now(UTC).isoformat(), "locked": bool(evidence.get("locked"))}}
             else:
                 if match.basis in ORIGINAL_BASES and (
                     doc.get("selection") or (doc.get("fields") or {}).get("mb_recording_id") != (target.fields or {}).get("mb_recording_id")
                     or doc.get("musicbrainz_performance_v1") != target.performance
                 ):
                     return
-                if not attach_images(session, row, match, cover, portrait):
+                if not attach_images(session, row, match, cover, portrait, replace_legacy=self.replace_legacy):
                     return
+            if self.rejected_cover_sha and row.artwork_sha256:
+                row.document = {
+                    **row.document,
+                    "artwork_source": {
+                        **(row.document.get("artwork_source") or {}),
+                        "replaces_legacy_cover": self.rejected_cover_sha,
+                    },
+                }
             session.add(row)
             TrackMetadataService._publish(session, ref, row)
             new_cover = bool(row.artwork_sha256 and (not prior_sha or (
@@ -368,7 +425,7 @@ class Collector:
         except Exception as exc:
             self.count(type(exc).__name__)
             batch = []
-        if self.publisher or self.archive:
+        if (self.publisher or self.archive) and not self.replace_legacy:
             with Session(self.engine) as session:
                 done = set(session.scalars(text("""SELECT user_track_ref_id FROM library.track_metadata
                       WHERE user_track_ref_id=ANY(:ids) AND artwork_sha256 IS NOT NULL
@@ -380,7 +437,7 @@ class Collector:
                 continue
             title, credited, album = identity
             had_error = False
-            needs_cover = not target.sha or original_artwork_source(target.artwork_source)
+            needs_cover = self.replace_legacy or not target.sha or original_artwork_source(target.artwork_source)
             release = (target.fields or {}).get("mb_release_id")
             if release and needs_cover and not self.yandex and not self.publisher and not self.archive:
                 try:
@@ -424,7 +481,7 @@ class Collector:
                             return None
 
                     cover = read_image(hit.cover) if needs_cover and not release else None
-                    portrait = read_image(hit.portrait) if not target.portrait else None
+                    portrait = read_image(hit.portrait) if not (self.replace_legacy or self.rejected_cover_sha or target.portrait) else None
                     if cover or portrait:
                         self.apply(target, identity, hit, cover, portrait)
                 elif not hit:
@@ -444,10 +501,14 @@ class Collector:
         groups = defaultdict(list)
         with Session(self.engine) as session:
             inventory = _INVENTORY + (" AND m.user_track_ref_id IS NULL" if missing_metadata else "")
-            for target in session.execute(text(inventory)):
+            if self.rejected_cover_sha:
+                inventory += " AND m.artwork_sha256 IS NULL AND m.document->>'rejected_artwork_sha256'=:rejected_sha"
+            for target in session.execute(text(inventory), {"rejected_sha": self.rejected_cover_sha}):
+                if self.replace_legacy and target_cover_status(target) != "eligible":
+                    continue
                 identity = names(target.raw_title, target.raw_artist, target.raw_album, target.fields)
                 title, artist, _ = identity
-                own_cover = target.sha and not original_artwork_source(target.artwork_source)
+                own_cover = target.sha and not self.replace_legacy and not original_artwork_source(target.artwork_source)
                 if (self.publisher or self.archive) and (own_cover or (target.fields or {}).get("mb_release_id")):
                     continue
                 if self.archive and not archived_editions(target.candidates, title, artist, identity[2], target.duration_ms):
@@ -537,6 +598,15 @@ def index_saved_catalog_artwork(engine):
     print("saved Vault artwork references checked", visited, flush=True)
 
 
+def audit_legacy_covers(engine: Engine) -> None:
+    counts = Counter()
+    with Session(engine) as session:
+        for target in session.execute(text(_INVENTORY)):
+            status = target_cover_status(target)
+            counts[status] += 1
+    print("Vault cover audit", sum(counts.values()), dict(counts), flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--database-url-file", type=Path, required=True)
@@ -550,12 +620,35 @@ if __name__ == "__main__":
     parser.add_argument("--catalog-handles-only", action="store_true", help="Publish available images for existing account catalog references")
     parser.add_argument("--index-saved-artwork-only", action="store_true", help="Expose verified saved images to catalogue pages without network requests")
     parser.add_argument("--missing-metadata", action="store_true", help="Only index recordings without a metadata row")
+    parser.add_argument("--rejected-cover-sha", help="Fill only covers withdrawn by reject_embedded_cover.py for this digest")
+    parser.add_argument(
+        "--legacy-covers",
+        choices=("audit", "replace"),
+        help="Count covers by provenance, or replace eligible covers with verified catalog images",
+    )
     args = parser.parse_args()
+    if args.legacy_covers and (args.missing_metadata or args.catalog_handles_only or args.index_saved_artwork_only):
+        parser.error("--legacy-covers requires the full Vault inventory")
+    if args.rejected_cover_sha and (
+        not re.fullmatch(r"[a-f0-9]{64}", args.rejected_cover_sha)
+        or args.legacy_covers or args.missing_metadata or args.catalog_handles_only or args.index_saved_artwork_only
+    ):
+        parser.error("--rejected-cover-sha requires a SHA-256 digest and a cover collection run")
     engine = create_engine(args.database_url_file.read_text().strip(), pool_size=4)
+    if args.legacy_covers == "audit":
+        audit_legacy_covers(engine)
+        raise SystemExit(0)
     if not args.catalog_handles_only and not args.index_saved_artwork_only:
         available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         workers = min(64, max(1, args.workers or available * 6))
-        Collector(args.cache, engine, workers, cached_searches=args.cached_searches, offline=args.offline, yandex=args.yandex, publisher=args.publisher, archive=args.archive_candidates).run(missing_metadata=args.missing_metadata)
+        Collector(
+            args.cache, engine, workers,
+            cached_searches=args.cached_searches, offline=args.offline,
+            yandex=args.yandex, publisher=args.publisher, archive=args.archive_candidates,
+            replace_legacy=args.legacy_covers == "replace", rejected_cover_sha=args.rejected_cover_sha,
+        ).run(missing_metadata=args.missing_metadata)
+    if args.legacy_covers == "replace" or args.rejected_cover_sha:
+        raise SystemExit(0)
     if not args.missing_metadata and not args.index_saved_artwork_only:
         refresh_catalog_handles(engine)
     if args.index_saved_artwork_only or (not args.missing_metadata and not args.catalog_handles_only):

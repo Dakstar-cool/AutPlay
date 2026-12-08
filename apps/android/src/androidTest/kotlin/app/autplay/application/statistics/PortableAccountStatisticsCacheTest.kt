@@ -40,6 +40,11 @@ class PortableAccountStatisticsCacheTest {
             val wrongOwner = remote.copy(accountId = other, listenedMs = 8_000_000)
             assertEquals(90_000L, repository.refresh(owner, profile, AccountStatisticsPort { _, _ -> wrongOwner }).listenedMs)
             assertEquals(90_000L, decodeAccountStatistics(db.portableAccountDao().statistics(owner, profile.value)!!.documentJson.toByteArray(), owner).listenedMs)
+
+            data.mergeRecords(owner, listOf(listening(12, 120_000, "Jazz")))
+            val commonServerSnapshot = remote.copy(throughMs = 950)
+            assertEquals(commonServerSnapshot, repository.refresh(owner, profile, AccountStatisticsPort { _, _ -> commonServerSnapshot }))
+            assertEquals(210_000L, repository.refresh(owner, profile, AccountStatisticsPort { _, _ -> throw IOException("offline") }).listenedMs)
         } finally {
             db.close()
             context.deleteDatabase(name)

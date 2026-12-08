@@ -1,0 +1,17 @@
+{% macro queue_jobs(jobs) %}
+<ol class="queue-job-list" role="list">
+  {% for job in jobs %}
+  <li>
+    <div class="queue-job-title"><strong>{{ t(job.title) }}</strong><span>{{ t(job.status) }}</span></div>
+    {% if job.track %}<p class="queue-track-name">{{ job.track }}</p>{% endif %}
+    <code class="queue-job-id">{{ job.kind }} · {{ job.id }}</code>
+    <dl class="health-metrics">
+      <div><dt>{{ t("created") }}</dt><dd>{{ job.created_at }}</dd></div>
+      <div><dt>{{ t("dashboard_queue_scheduled") }}</dt><dd>{{ job.scheduled_at }}</dd></div>
+      <div><dt>{{ t("dashboard_queue_attempts") }}</dt><dd>{{ job.attempts }}</dd></div>
+    </dl>
+    {% if job.can_cancel %}<a class="health-link" href="/admin/confirm/job/{{ job.id }}?lang={{ locale }}">{{ t("queue_remove_job") }}</a>{% endif %}
+  </li>
+  {% endfor %}
+</ol>
+{% endmacro %}

@@ -54,6 +54,14 @@ class JamendoProvider:
                 if _identity(candidate.artist) == _identity(item.artist)
                 and _identity(candidate.title) == _identity(item.title)
             ]
+            duration = item.expected_duration_seconds
+            if duration is not None:
+                exact = [
+                    candidate
+                    for candidate in exact
+                    if abs(candidate.duration_seconds - duration) <= 2
+                ]
+                exact.sort(key=lambda candidate: abs(candidate.duration_seconds - duration))
             if not exact:
                 raise ProviderMiss(self.name, "exact_match_not_found")
             result = jamendo.download_track(

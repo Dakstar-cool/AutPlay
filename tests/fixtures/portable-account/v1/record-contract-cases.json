@@ -64,6 +64,29 @@
     },
     {
       "record_id": "00000000-0000-0000-0000-000000000001",
+      "kind": "ARTIST_PREFERENCE",
+      "document": {
+        "version": 1,
+        "updated_at_ms": 1000,
+        "artist_key": "mb:b2d122f9-eadb-4930-a196-8f221eeb0c66",
+        "name": "Fixture artist",
+        "liked": false
+      }
+    },
+    {
+      "record_id": "00000000-0000-0000-0000-000000000001",
+      "kind": "ARTIST_PREFERENCE",
+      "document": {
+        "version": 1,
+        "updated_at_ms": 2000,
+        "artist_key": "mb:b2d122f9-eadb-4930-a196-8f221eeb0c66",
+        "name": "Fixture artist",
+        "liked": true,
+        "artist_aliases": ["00000000-0000-0000-0000-000000000002/00000000-0000-0000-0000-000000000003"]
+      }
+    },
+    {
+      "record_id": "00000000-0000-0000-0000-000000000001",
       "kind": "TASTE",
       "document": {
         "version": 1,
@@ -75,6 +98,21 @@
     }
   ],
   "invalid": [
+    {
+      "case": "artist aliases require a MusicBrainz key",
+      "record": {
+        "record_id": "00000000-0000-0000-0000-000000000001",
+        "kind": "ARTIST_PREFERENCE",
+        "document": {
+          "version": 1,
+          "updated_at_ms": 2000,
+          "artist_key": "tag:fixture artist",
+          "name": "Fixture artist",
+          "liked": true,
+          "artist_aliases": ["00000000-0000-0000-0000-000000000002/00000000-0000-0000-0000-000000000003"]
+        }
+      }
+    },
     {
       "case": "private passport field",
       "record": {

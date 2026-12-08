@@ -34,7 +34,22 @@ data class PlaybackPresentationState(
     /** Explicit dismissal survives queue/status refresh until a new user play request. */
     val miniPlayerDismissed: Boolean = false,
     val repeatOnce: Boolean = false,
+    /** Media3 still intends to play while it buffers or retries the current item. */
+    val playWhenReady: Boolean = false,
+    val vaultNetworkUnavailable: Boolean = false,
+    val audioMissing: Boolean = false,
+    val canContinueWave: Boolean = false,
 )
+
+val PlaybackPresentationState.hasPlayIntent: Boolean
+    get() = playbackStatus != PlaybackStatus.Ended && (playWhenReady || isPlaying)
+
+val PlaybackPresentationState.canTogglePlayPause: Boolean
+    get() = controls is PlaybackControlGate.Allowed || (hasPlayIntent && dismissEnabled)
+
+val PlaybackPresentationState.canNavigateQueue: Boolean
+    get() = controls is PlaybackControlGate.Allowed ||
+        (audioMissing && controls == PlaybackControlGate.Locked(PlaybackControlLockReason.SOURCE_UNAVAILABLE))
 
 val PlaybackPresentationState.canSeek: Boolean
     get() = seekEnabled && isSeekable && durationMs != null && !isLive
@@ -66,6 +81,19 @@ enum class PlaybackControlLockReason {
 /** Pure fail-closed policy shared by direct platform playback controls. */
 object PlaybackCommandGate {
     private val ordinaryQueueTypes = setOf("USER", "SEARCH", "LIBRARY", "PLAYLIST")
+
+    /** The player can advance inside an ordinary queue before its selection is persisted. */
+    fun reconcileCurrentMedia(
+        context: ActiveQueueContext,
+        mediaId: String?,
+        mediaSnapshotId: String?,
+    ): ActiveQueueContext {
+        val queue = context as? ActiveQueueContext.Loaded ?: return context
+        if (queue.queueType !in ordinaryQueueTypes || queue.currentEntryId == null ||
+            mediaSnapshotId != queue.snapshotId || mediaId.isNullOrBlank() || mediaId == queue.currentEntryId
+        ) return queue
+        return queue.copy(currentEntryId = mediaId)
+    }
 
     fun evaluateDismissal(
         context: ActiveQueueContext,

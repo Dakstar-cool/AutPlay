@@ -22,6 +22,7 @@ import httpx2
 from autplay.domain.catalog_artwork import (
     ArtMatch,
     catalogue_api_url,
+    commons_thumbnail,
     discogs_thumbnail,
     image_url,
     label,
@@ -83,6 +84,8 @@ USER_AGENT = "AutPlay/0.3.7 (personal music library; https://github.com/Dakstar-
 
 
 def is_cover_url(url: str) -> bool:
+    if commons_thumbnail(url):
+        return True
     try:
         parsed = urlsplit(url)
         host, port = parsed.hostname or "", parsed.port
@@ -134,6 +137,7 @@ def validate_public_url(url: str, *, artwork: bool = False) -> None:
                 or image_url(url, "artist")
                 or native_image_host(url)
                 or discogs_thumbnail(url)
+                or commons_thumbnail(url)
             )
         )
     if (

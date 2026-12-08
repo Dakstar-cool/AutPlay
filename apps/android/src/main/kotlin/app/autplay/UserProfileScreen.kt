@@ -3,6 +3,7 @@ package app.autplay
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -16,7 +17,7 @@ import app.autplay.ui.profilepairing.ProfilePairingUiState
 import app.autplay.application.publicaccess.PublicAccountRegistrationState
 import app.autplay.ui.social.SocialPanel
 import app.autplay.ui.social.SocialPublicIdPanel
-import app.autplay.ui.statistics.OwnerProfileStatisticsCard
+import app.autplay.ui.UiDestination
 
 @androidx.annotation.StringRes
 internal fun settingsAccountSummary(profile: ProfilePairingUiState, linked: Boolean): Int = when {
@@ -49,12 +50,16 @@ internal fun UserProfileScreen(state: LegacySecondaryRouteState, actions: Legacy
         PreferenceSection(stringResource(R.string.profile_friends), AutPlayIcon.Wave, stringResource(R.string.profile_friends_summary)) {
             if (state.socialAvailable) {
                 SocialPanel(state.social, actions.social)
+                WaveInviteNotificationControl(state.settings.activeServerProfileId?.value, state.social.snapshot.pushOrigin)
             } else {
                 Text(stringResource(R.string.profile_friends_local), color = AutPlayTokens.colors.mutedText)
                 SocialPublicIdPanel(state.social, actions.social, serverAvailable = false)
             }
         }
-        OwnerProfileStatisticsCard(state.ownerStatisticsState, actions.refreshOwnerStatistics)
+        OutlinedButton(
+            onClick = { actions.navigate(UiDestination.Statistics) },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text(stringResource(R.string.statistics_title)) }
         if (connected && app.autplay.ui.LocalDeveloperMode.current) {
             SonaCollectionStatistics(state.settings, state.trainingConsent)
         }

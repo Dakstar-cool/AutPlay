@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block content %}
+<header class="page-heading"><div><h1>{{ t('nav_users') }}</h1><p class="page-summary">{{ t('users_intro') }}</p></div></header>
+<form class="session-filters" method="get" action="/admin/users" role="search">
+  <input type="hidden" name="lang" value="{{ locale }}">
+  {% if sort %}<input type="hidden" name="sort" value="{{ sort.value }}"><input type="hidden" name="order" value="{{ direction }}">{% endif %}
+  <div><label for="user-query">{{ t('users_identity') }}</label><input id="user-query" name="q" value="{{ identity }}" maxlength="36" autocomplete="off" spellcheck="false"></div>
+  <div class="session-filter-actions"><button type="submit">{{ t('users_find') }}</button>
+  {% if identity %}<a class="button secondary" href="{{ clear_search_url }}">{{ t('users_all') }}</a>{% endif %}</div>
+</form>
+{% if accounts.accounts %}
+{% macro sort_link(column, mobile=false) -%}
+  <a href="{{ column.href }}"{% if mobile and column.selected %} aria-current="true"{% endif %}>{{ t(column.label) }} <span aria-hidden="true">{{ ('↑' if direction == 'asc' else '↓') if column.selected else '↕' }}</span></a>
+{%- endmacro %}
+<nav class="user-sort-mobile" aria-label="{{ t('users_sort') }}">
+  {% for column in columns %}{{ sort_link(column, mobile=true) }}{% endfor %}
+</nav>
+<div class="table-scroll users-table" role="region" aria-label="{{ t('nav_users') }}" tabindex="0">
+  <table>
+    <thead><tr>{% for column in columns %}<th scope="col"{% if column.selected %} aria-sort="{{ 'ascending' if direction == 'asc' else 'descending' }}"{% endif %}>{{ sort_link(column) }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for account in accounts.accounts %}
+      <tr>
+        <td data-label="{{ t('users_identity') }}"><a href="/admin/users/{{ account.user_id }}?lang={{ locale }}"><code>{{ account.label }}</code></a></td>
+        <td data-label="{{ t('role') }}">{{ t('role_' ~ account.role|lower) }}</td>
+        <td data-label="{{ t('status') }}"><span class="pill {% if account.status == 'ACTIVE' %}pill-good{% else %}pill-warn{% endif %}">{{ t('account_state_' ~ account.status|lower) }}</span></td>
+        <td data-label="{{ t('created') }}">{{ local_time(account.created_at) }}</td>
+      </tr>
+    {% endfor %}</tbody>
+  </table>
+</div>
+{% else %}<section class="empty"><h2>{{ t('users_no_match' if identity else 'empty_title') }}</h2></section>{% endif %}
+{% if next_url %}<nav class="pagination" aria-label="{{ t('nav_users') }}"><a href="{{ next_url }}">{{ t('next') }}</a></nav>{% endif %}
+{% endblock %}

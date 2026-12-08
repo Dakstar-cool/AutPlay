@@ -22,11 +22,11 @@ internal fun stripSourceSite(value: String): String {
 }
 private val bandAlias = Regex("""25\s*(?:[/‐‑–—-]|\s)\s*17""")
 private val bandInCredit = Regex("""(?<![\p{L}\p{N}_])25\s*(?:[/‐‑–—-]|\s)\s*17(?![\p{L}\p{N}_])""")
-private val separators = Regex("""\s*[,;]\s*|\s+(?:feat\.?|ft\.?|featuring)\s+""", RegexOption.IGNORE_CASE)
+private val featuredJoin = Regex("""\s+(?:feat\.?|ft\.?|featuring)\s+""", RegexOption.IGNORE_CASE)
 private val adjacentPartner = Regex("""^(25/17)\s*/\s*(.+)$|^(.+?)\s*/\s*(25/17)$""")
 
 private val featuredCredit = Regex("""\b(?:feat(?:uring)?|ft)\.?\s+([^()\[\]]+)""", RegexOption.IGNORE_CASE)
-private val guestSeparator = Regex("""\s+(?:&|and|x|×)\s+""", RegexOption.IGNORE_CASE)
+private val guestSeparator = Regex("""\s*,\s*|\s+(?:&|and|x|×)\s+""", RegexOption.IGNORE_CASE)
 
 internal fun hasFeaturedCredit(name: String, vararg labels: String?): Boolean {
     val wanted = artistSearchKey(name)
@@ -58,9 +58,22 @@ internal fun musicDisplayCredit(raw: String): String = StageCredits.display(musi
 
 internal fun artistSearchKey(raw: String): String = musicSearchKey(raw).replace(bandInCredit, "25/17")
 
-// Only parse unstructured credits. A slash can belong to an artist's name (e.g. AC/DC).
+// A comma in a bare credit may be part of an artist name. Treat it as a separator
+// in explicit guest lists and in enumerations ending with a distinct final performer.
 internal fun displayArtists(credit: String): List<String> =
-    musicDisplayCredit(Normalizer.normalize(credit, Normalizer.Form.NFKC)).split(separators).flatMap { part ->
+    musicDisplayCredit(Normalizer.normalize(credit, Normalizer.Form.NFKC)).split(';').flatMap { label ->
+        val parts = featuredJoin.split(label)
+        val primary = parts.first()
+        val listed = primary.split(',').map(String::trim)
+        val finalPair = listed.last().split(" & ")
+        val leads = when {
+            "25/17" in listed -> listed
+            listed.size >= 3 && finalPair.size == 2 && listed.all(String::isNotEmpty) &&
+                finalPair.all(String::isNotBlank) -> listed.dropLast(1) + finalPair
+            else -> listOf(primary)
+        }
+        leads + parts.drop(1).flatMap { it.split(',') }
+    }.flatMap { part ->
         val name = part.trim().replace(bandInCredit, "25/17")
         val pair = adjacentPartner.matchEntire(name)
         if (pair == null) listOf(name) else pair.groupValues.drop(1).filter { it.isNotEmpty() }
@@ -70,6 +83,33 @@ internal data class TrackNames(val title: String?, val artist: String?)
 
 private val audioExtension = Regex("""\.(?:mp3|flac|m4a|aac|ogg|oga|opus|wav|aif|aiff|alac|wma|aifc)$""", RegexOption.IGNORE_CASE)
 private val possibleDecoration = Regex("""[_@|–—\[\]()"”»-]""")
+private const val premiereLabel =
+    "(?:(?:официальная )?премьера (?:трека|песни|сингла|клипа)|официальная премьера|official track premiere)"
+private const val videoLabel = "(?:официальное аудио|официальный видеоклип|лирик[-–—]видео|текст песни|видео с текстом)"
+private const val promoLabel = "(?:новый трек|новая песня|новинка (?:19|20)[0-9]{2}|new song)"
+private const val titleNoticeSeparator = """(?:\s*[–—|]\s*|\s+(?:-|//)\s+)"""
+private val auditedTitleNotices = requireNotNull(TrackNames::class.java.getResourceAsStream("/autplay-title-notices.tsv"))
+    .bufferedReader(Charsets.UTF_8).useLines { lines ->
+        lines.map { it.split('\t', limit = 2) }.groupBy({ it[0] }, { it[1] })
+    }
+
+private fun titleNoticePattern(rules: List<String>, allowMixedGroups: Boolean): Regex {
+    val label = rules.joinToString("|", "(?:", ")")
+    val groupSeparator = """(?:\s*[/|,]\s*|$titleNoticeSeparator)"""
+    val group = if (allowMixedGroups) """$label(?:$groupSeparator$label)*""" else label
+    return Regex(
+        """(?:$titleNoticeSeparator)?(?:\(\s*$group\s*[!.]*\s*\)|\[\s*$group\s*[!.]*\s*])|""" +
+            """(?:$titleNoticeSeparator$label|(?:\s*-\s*|\s+)$premiereLabel|(?<leadingPremiere>^$premiereLabel))""" +
+            """\s*[!.]*(?:\s*\|(?=\s*$))?(?=\s*(?:$|[\[(]|$titleNoticeSeparator))""",
+        RegexOption.IGNORE_CASE,
+    )
+}
+
+private val sourceTitleNotices = listOf(premiereLabel, videoLabel, promoLabel) + auditedTitleNotices.getValue("source")
+private val titleNotice = titleNoticePattern(sourceTitleNotices, allowMixedGroups = false)
+private val displayTitleNotice = titleNoticePattern(
+    sourceTitleNotices + auditedTitleNotices.getValue("display"), allowMixedGroups = true,
+)
 private val encodedSeparator = Regex("_[-–—]_")
 private val channelVideoCredit = Regex(
     """\s+[-–—|]\s*HC WORLDWIDE\s*\(OFFICIAL (?:FULL HD|HD|4K) VERSION HCWW\)\s*$""", RegexOption.IGNORE_CASE)
@@ -130,18 +170,42 @@ private fun unpackWords(label: String): String {
     return if (words.count { it.any(Char::isLetter) } >= 2) words.joinToString(" ") else label
 }
 
+private val captionedLyrics = Regex(
+    """(\(\s*lyrics?\s*\)|\[\s*lyrics?\s*])\s*\[\s*cc\s*]""", RegexOption.IGNORE_CASE,
+)
+
+private fun stripTitleNotices(title: String, pattern: Regex = titleNotice): String {
+    val normalized = musicDisplayTitle(title)
+    var current = normalized
+    while (true) {
+        val withoutCaptionTag = captionedLyrics.replace(current) { it.groupValues[1] }
+        val stripped = musicDisplayTitle(pattern.replace(withoutCaptionTag) { match ->
+            if (match.groups["leadingPremiere"] != null) match.value else " "
+        })
+        if (stripped.isEmpty()) return title
+        if (stripped == current) return if (current == normalized) title else current
+        current = stripped
+    }
+}
+
 private fun sourceNames(raw: String?, artist: String?, inferArtist: Boolean): TrackNames {
     val name = raw?.let(::musicDisplayTitle)?.let(::stripSourceSite)?.takeIf { it.isNotEmpty() }
     var credit = artist?.let(::stripSourceSite)?.takeIf { it.isNotBlank() }?.let(::musicDisplayCredit)
     if (name.isNullOrEmpty()) return TrackNames(name, credit)
     val file = isAudioFilename(name)
     var stage = StageCredits.single(credit) ?: StageCredits.declared(artist)
-    if (stage == null && !file && !possibleDecoration.containsMatchIn(name)) return TrackNames(sourceEditTitle(name), credit)
     var stem = if (file) stripSourceSite(musicDisplayTitle(name.replace(audioExtension, "").replace('_', ' '))) else name
     if (stem.isEmpty()) return TrackNames(null, credit)
     if (!file && encodedSeparator.containsMatchIn(stem)) {
         stem = stem.split(encodedSeparator).joinToString(" - ", transform = ::unpackWords)
     }
+    val withoutLabels = stripTitleNotices(stem)
+    if (withoutLabels != stem && (credit == null ||
+            (stage?.matches(withoutLabels) != true && artistSearchKey(withoutLabels) != artistSearchKey(credit)))
+    ) {
+        stem = withoutLabels
+    }
+    if (stage == null && !file && !possibleDecoration.containsMatchIn(name)) return TrackNames(sourceEditTitle(stem), credit)
     stem = stem.replace(channelVideoCredit, "").ifEmpty { stem }
     stem = explicitVideoCredit.replace(stem) { it.groupValues[1] + it.groupValues[2] + it.groupValues[3] }
     val groups = groupNoticeAfterDetail.replace(groupNotice.replace(stem, ::retainedNoticeDetail), ::retainedNoticeDetail)
@@ -177,16 +241,24 @@ private fun sourceNames(raw: String?, artist: String?, inferArtist: Boolean): Tr
 internal fun trackNames(
     rawTitle: String?, artist: String?, title: String? = rawTitle,
     hasTitle: Boolean = false, hasArtist: Boolean = false, cleanSourceTitle: Boolean = false, cleanSourceArtist: Boolean = false,
+    projectedSourceTitle: Boolean = false,
+    displayOnly: Boolean = false,
 ): TrackNames {
     val inferArtist = !hasArtist || artist.isNullOrBlank() || cleanSourceArtist
     val fallback = sourceNames(rawTitle, artist, inferArtist)
     val source = when {
         !hasTitle -> fallback
-        !cleanSourceTitle || title == null -> TrackNames(title, fallback.artist)
+        !cleanSourceTitle || title == null -> TrackNames(
+            if (projectedSourceTitle) title?.let(::stripTitleNotices) else title,
+            fallback.artist,
+        )
         title == rawTitle -> fallback
         else -> sourceNames(title, artist, inferArtist)
     }
     val names = source.copy(artist = if (hasArtist && !cleanSourceArtist) artist else
         source.artist?.takeUnless { artistSearchKey(it) in unknownCredit } ?: fallback.artist)
-    return if (hasTitle && !cleanSourceTitle) names else names.withFeaturedArtists(!hasArtist || cleanSourceArtist)
+    val credited = if (hasTitle && !cleanSourceTitle) names else names.withFeaturedArtists(!hasArtist || cleanSourceArtist)
+    return if (displayOnly && (!hasTitle || cleanSourceTitle || projectedSourceTitle)) {
+        credited.copy(title = credited.title?.let { stripTitleNotices(it, displayTitleNotice) })
+    } else credited
 }

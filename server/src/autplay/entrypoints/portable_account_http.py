@@ -92,6 +92,7 @@ def create_portable_account_router(
         try:
             if source not in {
                 "records",
+                "artist_preferences",
                 "history",
                 "preferences",
                 "playlists",

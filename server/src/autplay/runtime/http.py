@@ -189,6 +189,7 @@ class RequestRuntimeMiddleware:
                 route=route,
                 status_code=status_code,
                 duration_seconds=duration_seconds,
+                api_request=route != "unmatched" and scope["path"].startswith("/api/v1/"),
             )
             _LOGGER.info(
                 "request_completed",

@@ -65,12 +65,12 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
     scripts = ScriptDirectory.from_config(config)
     heads = scripts.get_heads()
 
-    assert heads == ["0083_wave_shares"]
+    assert heads == ["0088_online_playback"]
     assert heads == [EXPECTED_MIGRATION_HEAD]
 
     database_harness.upgrade(empty_database_name)
     assert _current_revision(database_harness, empty_database_name) == heads[0]
-    assert _object_count(database_harness, empty_database_name) == 194
+    assert _object_count(database_harness, empty_database_name) == 196
 
     database_harness.downgrade(empty_database_name, "base")
     assert _current_revision(database_harness, empty_database_name) is None
@@ -78,7 +78,7 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
 
     database_harness.upgrade(empty_database_name)
     assert _current_revision(database_harness, empty_database_name) == heads[0]
-    assert _object_count(database_harness, empty_database_name) == 194
+    assert _object_count(database_harness, empty_database_name) == 196
 
 
 def test_artist_welcome_only_for_new_accounts(
@@ -259,6 +259,11 @@ def test_every_revision_has_one_linear_predecessor(database_harness: DatabaseHar
         "0081_artist_onboarding",
         "0082_wave_invitation_push",
         "0083_wave_shares",
+        "0084_account_suspension",
+        "0085_artist_preferences",
+        "0086_wave_code_join",
+        "0087_friend_request_push",
+        "0088_online_playback",
     ]
     assert all(not isinstance(revision.down_revision, tuple) for revision in revisions)
 

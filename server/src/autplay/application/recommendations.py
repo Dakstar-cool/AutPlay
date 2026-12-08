@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from itertools import pairwise
@@ -18,7 +18,10 @@ import rfc8785
 
 from autplay.domain.artist_affinity import liked_credit_weights
 from autplay.domain.recommendations import (
+    FAVORITES_PLAYBACK_SOURCE,
     MAX_PACK_BYTES,
+    SHORT_TERM_EXPIRY_MS,
+    SHORT_TERM_PRIMARY_MS,
     Candidate,
     CandidateContribution,
     ComponentVersionRef,
@@ -58,12 +61,15 @@ DEFAULT_PIPELINE_KEY: Final = "cpu-baseline"
 DEFAULT_PIPELINE_VERSION: Final = "1"
 RECOMMENDATION_MAX_SNAPSHOT_TRACKS: Final = 5_000
 _COMPONENT_CONFIG_SHA256: Final = sha256(b"{}").hexdigest()
+_SHORT_TERM_PEAK_BOOST: Final = 0.30
+_SHORT_TERM_SOURCE: Final = "short_term_interest"
 _SOURCE_REASON: Final = {
     "preferences": "LIKED_TRACK",
     "history": "LISTENING_HISTORY",
     "artist_release_metadata": "RELATED_ARTIST_RELEASE_METADATA",
     "freshness": "FRESH_CATALOG_ITEM",
     "exploration": "CONTROLLED_EXPLORATION",
+    _SHORT_TERM_SOURCE: "RECENT_FAVORITES_PLAY",
 }
 
 
@@ -156,6 +162,44 @@ class PreferenceCandidateGenerator(_BaseGenerator):
             ),
             limit,
         )
+
+
+class ShortTermInterestCandidateGenerator(_BaseGenerator):
+    key = _SHORT_TERM_SOURCE
+
+    def generate(
+        self,
+        query: RecommendationQuery,
+        snapshot: RecommendationInputSnapshot,
+        representation: PreparedUserRepresentation,
+        limit: int,
+    ) -> Sequence[Candidate]:
+        del representation
+        if query.surface is RecommendationSurface.OFFLINE_PACK:
+            return ()
+        rows: list[tuple[SnapshotTrack, float, dict[str, JsonValue]]] = []
+        for track in snapshot.tracks:
+            age = track.favorites_play_age_ms
+            if age is None or not 0 <= age < SHORT_TERM_EXPIRY_MS:
+                continue
+            if age <= SHORT_TERM_PRIMARY_MS:
+                strength = 1.0 - 0.5 * age / SHORT_TERM_PRIMARY_MS
+            else:
+                strength = (
+                    0.5
+                    * (SHORT_TERM_EXPIRY_MS - age)
+                    / (SHORT_TERM_EXPIRY_MS - SHORT_TERM_PRIMARY_MS)
+                )
+            rows.append(
+                (
+                    track,
+                    _SHORT_TERM_PEAK_BOOST * strength,
+                    {
+                        "playback_source": FAVORITES_PLAYBACK_SOURCE,
+                    },
+                )
+            )
+        return self._batch(rows, limit)
 
 
 class HistoryCandidateGenerator(_BaseGenerator):
@@ -400,6 +444,7 @@ class DeterministicHeuristicRanker:
         "artist_release_metadata": 0.8,
         "freshness": 0.5,
         "exploration": 0.35,
+        _SHORT_TERM_SOURCE: 1.0,
     }
 
     def _source_weight(self, source_key: str) -> float:
@@ -449,19 +494,23 @@ class DeterministicDiversityReranker:
                 sha256(f"{query.seed}:{item.candidate.recording_id}".encode()).hexdigest(),
             ),
         )
+        group_performers = any(
+            c.kind == "reranker" and c.version == "2" for c in pipeline.components
+        )
         artist_counts: Counter[str] = Counter()
         release_counts: Counter[str] = Counter()
         selected: list[ScoredCandidate] = []
         for item in ordered:
             track = item.candidate.track
-            if artist_counts[track.artist_key] >= pipeline.max_artist_repeat:
+            artist = (track.diversity_artist_key if group_performers else None) or track.artist_key
+            if artist_counts[artist] >= pipeline.max_artist_repeat:
                 continue
             if track.release_key is not None and (
                 release_counts[track.release_key] >= pipeline.max_release_repeat
             ):
                 continue
             selected.append(item)
-            artist_counts[track.artist_key] += 1
+            artist_counts[artist] += 1
             if track.release_key is not None:
                 release_counts[track.release_key] += 1
             if len(selected) == limit:
@@ -495,7 +544,7 @@ class StaticRecommendationVersionRegistry:
             return self._pipeline
         if (
             pipeline_key == DEFAULT_PIPELINE_KEY
-            and version in {"1", "2", "3"}
+            and version in {"1", "2", "3", "4", "5"}
             and self._pipeline.pipeline_key == DEFAULT_PIPELINE_KEY
         ):
             return baseline_pipeline_definition(version)
@@ -509,9 +558,9 @@ class StaticRecommendationVersionRegistry:
 def baseline_pipeline_definition(version: str = "1") -> PipelineDefinition:
     """Return the immutable manifest identity for the initial CPU graph."""
     budget = 1_000 if version == "1" else recommendation_snapshot_limit(version)
-    credit_version = "2" if version == "3" else "1"
+    credit_version = "2" if version in {"3", "4", "5"} else "1"
     filter_version = "1" if version == "1" else "2"
-    component_specs = (
+    component_specs: tuple[tuple[str, str, str], ...] = (
         ("preferences", "candidate_generator", "1"),
         ("history", "candidate_generator", "1"),
         ("artist_release_metadata", "candidate_generator", credit_version),
@@ -519,9 +568,22 @@ def baseline_pipeline_definition(version: str = "1") -> PipelineDefinition:
         ("exploration", "candidate_generator", "1"),
         ("mandatory-filters", "filter", filter_version),
         ("deterministic-heuristic-ranker", "ranker", "1"),
-        ("deterministic-diversity-reranker", "reranker", "1"),
+        ("deterministic-diversity-reranker", "reranker", "2" if version == "5" else "1"),
         ("baseline-user-representation", "representation", credit_version),
     )
+    if version in {"4", "5"}:
+        component_specs += ((_SHORT_TERM_SOURCE, "candidate_generator", "1"),)
+    short_term_config_sha256 = sha256(
+        _canonical_bytes(
+            {
+                "source": FAVORITES_PLAYBACK_SOURCE,
+                "peak_boost": _SHORT_TERM_PEAK_BOOST,
+                "primary_ms": SHORT_TERM_PRIMARY_MS,
+                "expiry_ms": SHORT_TERM_EXPIRY_MS,
+                "decay": "piecewise_linear_half_at_primary",
+            }
+        )
+    ).hexdigest()
     components = tuple(
         ComponentVersionRef(
             key,
@@ -537,6 +599,8 @@ def baseline_pipeline_definition(version: str = "1") -> PipelineDefinition:
                 )
             ).hexdigest()
             if kind == "filter" and filter_version == "2"
+            else short_term_config_sha256
+            if key == _SHORT_TERM_SOURCE
             else _COMPONENT_CONFIG_SHA256,
         )
         for key, kind, component_version in component_specs
@@ -608,6 +672,7 @@ class RecommendationPipelineRunner:
             ArtistReleaseMetadataCandidateGenerator(),
             FreshnessCandidateGenerator(),
             ExplorationCandidateGenerator(),
+            ShortTermInterestCandidateGenerator(),
         )
         self._generators = {generator.key: generator for generator in configured}
         self._composer = composer or DeterministicCandidatePoolComposer()
@@ -619,7 +684,7 @@ class RecommendationPipelineRunner:
     def _mandatory_filter(self, version: str) -> RecommendationFilter:
         if self._filter is not None:
             return self._filter
-        if version in {"2", "3"}:
+        if version in {"2", "3", "4", "5"}:
             return OwnerVerifiedRecommendationFilter()
         if version != "1":
             raise ReplayInputUnavailable
@@ -650,7 +715,10 @@ class RecommendationPipelineRunner:
     ) -> tuple[SnapshotTrack, ...]:
         """Apply the production mandatory filter to an external model's snapshot universe."""
 
-        candidates = tuple(Candidate(track, ()) for track in snapshot.tracks)
+        excluded = set(query.excluded_recording_ids)
+        candidates = tuple(
+            Candidate(track, ()) for track in snapshot.tracks if track.recording_id not in excluded
+        )
         return tuple(
             candidate.track
             for candidate in self._mandatory_filter(snapshot.policy_version).apply(
@@ -691,7 +759,11 @@ class RecommendationPipelineRunner:
             )
             for source_rank, (recording_id, score) in enumerate(scores, 1)
         )
-        allowed = self._mandatory_filter(snapshot.policy_version).apply(query, candidates)
+        excluded = set(query.excluded_recording_ids)
+        allowed = self._mandatory_filter(snapshot.policy_version).apply(
+            query,
+            tuple(candidate for candidate in candidates if candidate.recording_id not in excluded),
+        )
         score_by_id = dict(scores)
         scored = tuple(
             ScoredCandidate(candidate, score_by_id[candidate.recording_id], ("SONA_SHADOW_SCORE",))
@@ -710,13 +782,25 @@ class RecommendationPipelineRunner:
             next(c.version for c in pipeline.components if c.kind == "representation")
         )
         representation = provider.prepare(query, snapshot)
+        # Keep the full taste representation, but let each generator spend its budget on new tracks.
+        excluded = set(query.excluded_recording_ids)
+        candidate_snapshot = snapshot
+        if excluded and pipeline.pipeline_key == DEFAULT_PIPELINE_KEY and pipeline.version == "5":
+            candidate_snapshot = replace(
+                snapshot,
+                tracks=tuple(
+                    track for track in snapshot.tracks if track.recording_id not in excluded
+                ),
+            )
         batches: list[Sequence[Candidate]] = []
         for key, budget in pipeline.generator_budgets:
             generator = self._generators.get(key)
             if generator is None:
                 raise ReplayInputUnavailable
-            batches.append(generator.generate(query, snapshot, representation, budget))
+            batches.append(generator.generate(query, candidate_snapshot, representation, budget))
         pool = self._composer.compose(batches)
+        if excluded and candidate_snapshot is snapshot:
+            pool = tuple(candidate for candidate in pool if candidate.recording_id not in excluded)
         filter_version = next(c.version for c in pipeline.components if c.kind == "filter")
         filtered = self._mandatory_filter(filter_version).apply(query, pool)
         scored = self._ranker.score(query, filtered)
@@ -768,18 +852,25 @@ class RecommendationService:
     ) -> RecommendationResponse:
         now = self._clock()
         pipeline = self._registry.resolve(pipeline_key, pipeline_version)
+        include_short_term_interest = (
+            query.surface is not RecommendationSurface.OFFLINE_PACK
+            and any(component.key == _SHORT_TERM_SOURCE for component in pipeline.components)
+        )
         if self._atomic_writer is not None:
             self._traces.ensure_pipeline(pipeline)
             request_id = self._ids()
             return self._atomic_writer.serve_atomic(
                 query,
                 retained_until=now + self._snapshot_retention,
+                include_short_term_interest=include_short_term_interest,
                 serve=lambda snapshot: self._serve(
                     query, pipeline, snapshot, request_id, now, persist=False
                 ),
             )
         snapshot = self._snapshots.capture(
-            query.user_id, retained_until=now + self._snapshot_retention
+            query.user_id,
+            retained_until=now + self._snapshot_retention,
+            include_short_term_interest=include_short_term_interest,
         )
         return self._serve(query, pipeline, snapshot, self._ids(), now, persist=True)
 
@@ -948,6 +1039,11 @@ def request_document(
         "exploration": query.exploration,
         "seed": query.seed,
         "shadow": query.shadow,
+        **(
+            {"exclude_recording_ids": [str(item) for item in query.excluded_recording_ids]}
+            if query.excluded_recording_ids
+            else {}
+        ),
         "pipeline": {
             "key": pipeline.pipeline_key,
             "version": pipeline.version,
@@ -968,7 +1064,7 @@ def recommendation_snapshot_limit(policy_version: str) -> int:
     """Versioned capture bound; V2 freezes the complete Sona-sized universe."""
     if policy_version == "1":
         return RECOMMENDATION_MAX_SNAPSHOT_TRACKS
-    if policy_version in {"2", "3"}:
+    if policy_version in {"2", "3", "4", "5"}:
         return 1024
     raise ValueError("unsupported recommendation snapshot policy")
 
@@ -985,15 +1081,18 @@ def recommendation_input_snapshot_document(
     limit = recommendation_snapshot_limit(policy_version)
     if interaction_watermark < 0 or len(tracks) > limit:
         raise ValueError("recommendation snapshot bounds are invalid")
+    selection_policy = (
+        f"starter_artist_then_recent_added_v{policy_version}"
+        if any(track.starter_artist_weight for track in tracks)
+        else f"most_recent_added_then_recording_id_v{policy_version}"
+    )
+    if any(track.favorites_play_age_ms is not None for track in tracks):
+        selection_policy = "recent_favorites_then_" + selection_policy
     return {
         "schema_version": int(policy_version),
         "user_id": str(owner_user_id),
         "interaction_watermark": interaction_watermark,
-        "selection_policy": (
-            f"starter_artist_then_recent_added_v{policy_version}"
-            if any(track.starter_artist_weight for track in tracks)
-            else f"most_recent_added_then_recording_id_v{policy_version}"
-        ),
+        "selection_policy": selection_policy,
         "max_tracks": limit,
         "tracks": [recommendation_snapshot_track_document(track) for track in tracks],
     }
@@ -1046,6 +1145,16 @@ def recommendation_snapshot_track_document(track: SnapshotTrack) -> dict[str, Js
         ),
         "artist_key": track.artist_key,
         **({"artist_acts": list(track.artist_acts)} if track.artist_acts else {}),
+        **(
+            {"diversity_artist_key": track.diversity_artist_key}
+            if track.diversity_artist_key
+            else {}
+        ),
+        **(
+            {"favorites_play_age_ms": track.favorites_play_age_ms}
+            if track.favorites_play_age_ms is not None
+            else {}
+        ),
         **(
             {"starter_artist_weight": track.starter_artist_weight}
             if track.starter_artist_weight

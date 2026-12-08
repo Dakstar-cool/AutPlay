@@ -85,6 +85,7 @@ public class SearchResultStore<T> {
 }
 
 public enum class LibrarySection {
+    Overview,
     Tracks,
     Artists,
     Albums,

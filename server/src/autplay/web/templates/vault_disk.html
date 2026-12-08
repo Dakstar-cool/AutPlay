@@ -2,7 +2,7 @@
   {% if disk.available %}
   <div class="vault-disk-heading"><span>{{ t('vault_disk_title') }}</span><strong>{{ disk.percent_text }}</strong></div>
   <progress max="100" value="{{ disk.percent }}" aria-label="{{ t('vault_disk_title') }}">{{ disk.percent_text }}</progress>
-  <p>{{ t('vault_disk_used') }} {{ disk.used }} / {{ disk.total }} · {{ t('vault_disk_free') }} {{ disk.free }}</p>
-  <p class="vault-disk-note">{{ t('vault_disk_note') }}</p>
+  <p>{{ t('vault_disk_used') }} {{ disk.used }} / {{ disk.total }} · {{ t('vault_disk_free') }} {{ disk.free }}{% if disk.reserved %} · {{ t('vault_disk_reserved') }} {{ disk.reserved }}{% endif %}</p>
+  <p class="vault-disk-note">{{ t('vault_disk_note') }} · {{ t('vault_disk_measured_at') }} {{ disk.observed_at }}</p>
   {% else %}<p class="vault-disk-note">{{ t('vault_disk_unavailable') }}</p>{% endif %}
 </section>

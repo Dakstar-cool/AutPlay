@@ -8,6 +8,7 @@ from pathlib import Path
 from ..matching import SEARCH_LIMIT
 from ..models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMiss
 from ..related import RelatedCandidate
+from ..source_metadata import native_metadata
 from . import hitmo
 
 _SAFE_CODE = re.compile(r"[a-z0-9_.-]{1,100}")
@@ -110,6 +111,16 @@ class HitmoProvider:
         ):
             raise ProviderFailure(self.name, "result_invalid")
         expected = result.get("expected_duration_seconds")
+        digest = result.get("content_sha256")
+        evidence = (
+            native_metadata(
+                self.name,
+                "sha256:" + digest,
+                {"title": result.get("matched_title"), "artist": result.get("matched_artist")},
+            )
+            if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            else None
+        )
         return AcquiredArtifact(
             self.name,
             artifact_ref,
@@ -117,4 +128,5 @@ class HitmoProvider:
             expected_duration_seconds=float(expected)
             if isinstance(expected, (int, float))
             else None,
+            source_metadata=evidence,
         )

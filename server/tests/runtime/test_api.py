@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass
+from time import time
 from typing import cast
 from uuid import UUID
 
@@ -14,7 +15,9 @@ from autplay.adapters.postgresql.readiness import ReadinessResult
 from autplay.entrypoints.api import create_app
 from autplay.entrypoints.composition import build_public_access_service
 from autplay.entrypoints.privacy_deletion import DeletionEvidenceRuntime
+from autplay.runtime.api_metrics_peers import METRICS_HEADER, METRICS_PATH, metrics_window_proof
 from autplay.runtime.http import MAX_REQUEST_BODY_BYTES, MAX_REQUEST_BODY_FRAMES
+from autplay.runtime.metrics import RuntimeMetrics, api_window_points
 from autplay.runtime.settings import ApiSettings
 from fastapi import FastAPI
 from pydantic import SecretStr
@@ -70,6 +73,57 @@ def _admin_settings() -> ApiSettings:
 
 def _app(result: ReadinessResult) -> FastAPI:
     return create_app(_settings(), readiness_probe=StaticProbe(result))
+
+
+def test_api_history_has_p95_errors_gaps_and_bounded_retention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1800.0
+    monkeypatch.setattr("autplay.runtime.metrics.time", lambda: now)
+    metrics = RuntimeMetrics()
+    for _ in range(19):
+        metrics.observe_http(
+            method="GET", route="/api/v1/example", status_code=200, duration_seconds=0.1
+        )
+    metrics.observe_http(
+        method="GET", route="/api/v1/example", status_code=503, duration_seconds=0.75
+    )
+    metrics.observe_http(method="GET", route="/admin/", status_code=500, duration_seconds=5)
+    points = metrics.api_history()
+    assert len(points) == 30
+    assert points[-2].p95_ms is None
+    assert (points[-1].requests, points[-1].server_errors) == (20, 1)
+    assert points[-1].p95_ms == pytest.approx(100.0)
+    now += 60
+    assert metrics.api_history()[-2] == points[-1]
+    assert metrics.api_history()[-1].requests == 0
+    now += 29 * 60
+    assert all(point.requests == 0 for point in metrics.api_history())
+    rendered, _ = metrics.render()
+    assert b'status_code="503"' in rendered
+
+
+def test_internal_window_auth_and_histogram_merge() -> None:
+    primary = RuntimeMetrics()
+    mobile = RuntimeMetrics()
+    primary.observe_http(method="GET", route="/api/v1/test", status_code=200, duration_seconds=0.1)
+    mobile.observe_http(method="GET", route="/api/v1/test", status_code=503, duration_seconds=0.5)
+    point = api_window_points((*primary.api_window_buckets(), *mobile.api_window_buckets()))[-1]
+    assert (point.requests, point.server_errors, point.p95_ms) == (2, 1, 500.0)
+    app = create_app(
+        _settings(),
+        metrics=primary,
+        readiness_probe=StaticProbe(ReadinessResult(ready=True, component="postgresql")),
+    )
+    with TestClient(app) as client:
+        assert client.get(METRICS_PATH).status_code == 404
+        assert client.get("/api/v1/account/devices").status_code == 401
+        assert client.get("/api/v1/unmatched-test-route").status_code == 404
+        proof = metrics_window_proof(AUTH_SECRET.encode(), int(time()) // 60)
+        response = client.get(METRICS_PATH, headers={METRICS_HEADER: proof})
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert sum(sum(row["counts"]) for row in response.json()) == 2
 
 
 def test_public_access_composition_uses_the_dedicated_source_hmac_secret() -> None:
@@ -240,11 +294,16 @@ def test_admin_web_is_absent_when_disabled_and_bundled_when_enabled() -> None:
     )
     with TestClient(disabled, base_url="https://admin.test") as client:
         missing = client.get("/admin/static/admin-v1.css")
+        missing_users = client.get("/admin/users", follow_redirects=False)
     with TestClient(enabled, base_url="https://admin.test") as client:
         asset = client.get("/admin/static/admin-v1.css")
         missing_admin = client.get("/admin/not-a-real-surface/extra")
+        users = client.get("/admin/users", follow_redirects=False)
 
     assert missing.status_code == 404
+    assert missing_users.status_code == 404
+    assert users.status_code == 303 and users.headers["location"] == "/admin/login"
+    assert users.headers["cache-control"] == "no-store"
     assert asset.status_code == 200 and "immutable" in asset.headers["cache-control"]
     assert missing_admin.status_code == 404
     assert missing_admin.headers["cache-control"] == "no-store"

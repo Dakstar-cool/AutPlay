@@ -12,6 +12,9 @@ import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -52,8 +55,8 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
             is PlaybackCommand.NextIfCurrent -> intent.setAction(AutPlayPlaybackService.ACTION_NEXT_IF_CURRENT)
                 .putExtra(AutPlayPlaybackService.EXTRA_EXPECTED_QUEUE_ENTRY_ID, command.expectedQueueEntryId.value)
             PlaybackCommand.Previous -> intent.action = AutPlayPlaybackService.ACTION_PREVIOUS
-            is PlaybackCommand.RetryPhoneAudio -> intent.setAction(AutPlayPlaybackService.ACTION_RESUME)
-                .putExtra(AutPlayPlaybackService.EXTRA_EXPECTED_QUEUE_ENTRY_ID, command.expectedEntry.value)
+            PlaybackCommand.ObserveOnline -> intent.action = AutPlayPlaybackService.ACTION_OBSERVE_ONLINE
+            PlaybackCommand.TransferOnline -> intent.action = AutPlayPlaybackService.ACTION_TRANSFER_ONLINE
             PlaybackCommand.Resume -> intent.action = AutPlayPlaybackService.ACTION_RESUME
             PlaybackCommand.Pause -> intent.action = AutPlayPlaybackService.ACTION_PAUSE
             PlaybackCommand.Stop -> intent.action = AutPlayPlaybackService.ACTION_STOP
@@ -105,8 +108,20 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
 
     override suspend fun seekPreparedTo(positionMs: Long) = dispatch(PlaybackCommand.SeekTo(positionMs))
 
-    override suspend fun restoreQueueAfterRoom(snapshotId: String?) =
-        dispatch(if (snapshotId == null) PlaybackCommand.Stop else PlaybackCommand.PrepareQueue(LocalId(snapshotId)))
+    override suspend fun restoreQueueAfterRoom(snapshotId: String?) = restoreQueueAfterRoom(snapshotId, resume = false)
+
+    override suspend fun restoreQueueAfterRoom(snapshotId: String?, resume: Boolean) = dispatch(when {
+        snapshotId == null -> PlaybackCommand.Stop
+        resume -> PlaybackCommand.StartQueue(LocalId(snapshotId))
+        else -> PlaybackCommand.PrepareQueue(LocalId(snapshotId))
+    })
+
+    override fun hasPlayIntentFor(snapshotId: String): Boolean =
+        PlaybackRuntimeState.state.value.let { it.queueSnapshotId == snapshotId && it.playWhenReady && !it.ended }
+
+    override val endedQueues: kotlinx.coroutines.flow.Flow<String>
+        get() = PlaybackRuntimeState.state.map { if (it.ended) it.queueSnapshotId else null }
+            .distinctUntilChanged().filterNotNull()
 
     override suspend fun prepareWaveQueue(
         queueSnapshotId: String,
@@ -168,6 +183,8 @@ data class PlaybackUiState(
     val listenExcludedFromTaste: Boolean = false,
     val sessionExcludedFromTaste: Boolean = false,
     val tasteExclusionError: String? = null,
+    val playWhenReady: Boolean = false,
+    val ended: Boolean = false,
 )
 
 /** Process-local projection for Compose; Media3/Room remain the execution and persistence owners. */
@@ -175,10 +192,13 @@ object PlaybackRuntimeState {
     private val mutable = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = mutable.asStateFlow()
     internal fun publish(value: PlaybackUiState) { mutable.value = value }
+    internal val online = MutableStateFlow(OnlinePlaybackUi())
 }
 
 /** Commands describe user intent using durable local identities, never paths or media URLs. */
 sealed interface PlaybackCommand {
+    data object ObserveOnline : PlaybackCommand
+    data object TransferOnline : PlaybackCommand
     data class StartQueue(
         val queueSnapshotId: LocalId,
         val queueEntryId: LocalId? = null,
@@ -195,7 +215,6 @@ sealed interface PlaybackCommand {
 
     data object Previous : PlaybackCommand
 
-    data class RetryPhoneAudio(val expectedEntry: LocalId) : PlaybackCommand
 
     data object Resume : PlaybackCommand
 

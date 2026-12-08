@@ -2,17 +2,24 @@ package app.autplay.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
 import android.util.LruCache
 import app.autplay.data.settings.NonSecretSettings
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.LocalContext
 import app.autplay.AutPlayRuntime
+import app.autplay.application.artist.ArtistSummary
+import app.autplay.application.artist.ArtistPortraitCredit
+import app.autplay.application.artist.ArtistPortraitStore
 import app.autplay.application.artist.musicSearchKey
+import app.autplay.application.server.ArtistPortraitTarget
 import app.autplay.application.server.CatalogArtworkPending
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.application.library.TrackMetadataRepository
+import app.autplay.networkAvailability
+import app.autplay.rememberArtistRanking
 import kotlinx.serialization.json.*
 import java.io.File
 import java.util.UUID
@@ -23,6 +30,9 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 
 private val coverRequests = Semaphore(2)
 private val coverWrites = java.util.concurrent.atomic.AtomicInteger()
@@ -60,9 +70,10 @@ internal fun rememberCatalogCover(id: String?, portrait: Boolean = false): Paint
 
 @Composable
 internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, discogs: Boolean = false): Bitmap? {
+    if (portrait) return if (discogs) null else rememberCatalogArtistPortrait(id)?.bitmap
     if (id == null) return null
     if (discogs) {
-        if (portrait || !id.matches(Regex("[1-9][0-9]{0,15}"))) return null
+        if (!id.matches(Regex("[1-9][0-9]{0,15}"))) return null
     } else if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
     val context = LocalContext.current
     val settings = artworkSettings()
@@ -70,7 +81,6 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
     val device = settings?.deviceId ?: return null
     val profile = settings?.activeServerProfileId ?: return null
     val name = when {
-        portrait -> "artist-$id"
         discogs -> "discogs-$id"
         else -> id
     }
@@ -108,7 +118,6 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
                         val api = AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
                         val bytes = awaitCatalogArtwork {
                             when {
-                                portrait -> api.catalogArtistPortrait(id)
                                 discogs -> api.discogsCover(id)
                                 else -> api.catalogCover(id)
                             }
@@ -142,7 +151,7 @@ private suspend fun awaitCatalogArtwork(fetch: suspend () -> ByteArray): ByteArr
     return null
 }
 
-private fun decodeCover(bytes: ByteArray): Bitmap? {
+internal fun decodeCover(bytes: ByteArray): Bitmap? {
     if (bytes.size !in 1..1_048_576) return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -155,7 +164,174 @@ private fun decodeCover(bytes: ByteArray): Bitmap? {
 }
 
 @Composable
-internal fun rememberLibraryPortrait(name: String, tracks: List<String>, artists: List<String> = emptyList()): Painter? {
+internal fun rememberArtistPortrait(
+    name: String, tracks: List<String>, artists: List<String>, libraryArtistId: String? = null,
+): Painter? = rememberArtworkPainter(
+    rememberChosenArtistPortrait(artistPortraitTarget(libraryArtistId, false))
+        ?: rememberLibraryPortraitBitmap(name, tracks, artists),
+)
+
+internal data class ArtistPortraitImage(
+    val bitmap: Bitmap,
+    val credit: ArtistPortraitCredit?,
+    val serverOverride: Boolean = false,
+)
+
+private data class PortraitCheck(val revision: Long, val atMs: Long)
+private val portraitChecks = LruCache<String, PortraitCheck>(256)
+private val portraitRevision = MutableStateFlow(0L)
+
+internal fun invalidateChosenArtistPortraits() = portraitRevision.update { it + 1 }
+
+internal fun artistPortraitTarget(id: String?, musicbrainz: Boolean): ArtistPortraitTarget? =
+    id?.takeIf { runCatching { UUID.fromString(it).toString() }.getOrNull() == it }
+        ?.let { ArtistPortraitTarget(it, musicbrainz) }
+
+@Composable
+internal fun portraitBinding(): ClientEventBinding? {
+    val settings = artworkSettings()?.takeIf { it.accountSignedOut != true } ?: return null
+    return ClientEventBinding(
+        settings.activeUserId ?: return null,
+        settings.deviceId ?: return null,
+        settings.activeServerProfileId ?: return null,
+    )
+}
+
+@Composable
+internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap? {
+    if (target == null) return null
+    val binding = portraitBinding() ?: return null
+    val context = LocalContext.current.applicationContext
+    val revision by portraitRevision.collectAsState()
+    val name = "${binding.serverProfileId.value}-${if (target.musicbrainz) "mb" else "library"}-${target.id}"
+    val cacheKey = "sona-portrait:$name"
+    return key(binding, target) {
+        produceState(initialValue = decodedImages.get(cacheKey)?.bitmap, revision) {
+            withContext(Dispatchers.IO) {
+                val directory = File(context.cacheDir, "sona-artist-portraits")
+                val file = File(directory, name)
+                val lock = downloadLocks[(name.hashCode() and Int.MAX_VALUE) % downloadLocks.size]
+                lock.withLock {
+                    try {
+                        val memory = decodedImages.get(cacheKey)
+                        value = memory?.bitmap ?: file.takeIf { it.isFile && it.length() in 1..1_048_576 }
+                            ?.readBytes()?.let(::decodeCover)?.also {
+                                decodedImages.put(cacheKey, CachedBitmap(it, file.lastModified()))
+                            }
+                        val checked = portraitChecks.get(cacheKey)
+                        if (checked?.revision == revision &&
+                            System.currentTimeMillis() - checked.atMs in 0 until 60_000L) return@withLock
+                        val bytes = coverRequests.withPermit {
+                            AutPlayRuntime.serverFeatures(context, binding).artistPortraitOverride(target)
+                        }
+                        val savedAt = System.currentTimeMillis()
+                        if (bytes == null) {
+                            file.delete()
+                            decodedImages.remove(cacheKey)
+                            value = null
+                        } else {
+                            val bitmap = decodeCover(bytes) ?: return@withLock
+                            directory.mkdirs()
+                            val temp = File.createTempFile("portrait-", ".tmp", directory)
+                            try {
+                                temp.writeBytes(bytes)
+                                temp.renameTo(file)
+                            } finally {
+                                temp.delete()
+                            }
+                            decodedImages.put(cacheKey, CachedBitmap(bitmap, savedAt))
+                            trimCoverFiles(directory)
+                            value = bitmap
+                        }
+                        portraitChecks.put(cacheKey, PortraitCheck(revision, savedAt))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Keep the last server portrait available when the connection drops.
+                    }
+                }
+            }
+        }.value
+    }
+}
+
+@Composable
+internal fun rememberCatalogArtistPortrait(id: String?): ArtistPortraitImage? {
+    if (id == null || runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
+    rememberChosenArtistPortrait(artistPortraitTarget(id, true))?.let {
+        return ArtistPortraitImage(it, null, serverOverride = true)
+    }
+    val context = LocalContext.current.applicationContext
+    val settings = artworkSettings()
+    val user = settings?.activeUserId
+    val profile = settings?.activeServerProfileId
+    val device = settings?.deviceId
+    val binding = if (user != null && profile != null && device != null) ClientEventBinding(user, device, profile) else null
+    return key(id, binding) {
+        produceState<ArtistPortraitImage?>(initialValue = null) {
+            val store = ArtistPortraitStore(context)
+            withContext(Dispatchers.IO) {
+                val cached = store.saved(id)?.let { photo ->
+                    decodeCover(photo.bytes)?.let { ArtistPortraitImage(it, photo.credit) }
+                }
+                value = cached ?: store.legacyBytes(id)?.let(::decodeCover)?.let { ArtistPortraitImage(it, null) }
+                if (binding != null && cached == null) {
+                    suspend fun fetch(): Boolean = try {
+                        val photo = store.load(id, AutPlayRuntime.serverFeatures(context, binding))
+                        val image = photo?.let { decodeCover(it.bytes) }
+                        if (photo != null && image != null) value = ArtistPortraitImage(image, photo.credit)
+                        image != null
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!fetch() && value != null) {
+                        networkAvailability(context.getSystemService(ConnectivityManager::class.java))
+                            .first { connected -> connected && fetch() }
+                    }
+                }
+            }
+        }.value
+    }
+}
+
+@Composable
+internal fun rememberPlaybackArtistPortrait(name: String, artist: ArtistSummary?, trackId: String?): Painter? {
+    rememberChosenArtistPortrait(artistPortraitTarget(artist?.key?.artistId?.value, false))?.let {
+        return rememberArtworkPainter(it)
+    }
+    val tracks = remember(trackId, artist) { listOfNotNull(trackId) + artist?.portraitTrackIds.orEmpty() }
+    val library = rememberLibraryPortraitBitmap(name, tracks, artist?.portraitArtistIds.orEmpty())
+    if (library != null) return rememberArtworkPainter(library)
+    if (artist == null) return null
+    val settings = artworkSettings() ?: return null
+    val user = settings.activeUserId ?: return null
+    val device = settings.deviceId ?: return null
+    val profile = settings.activeServerProfileId?.takeIf { it == artist.key.profileId } ?: return null
+    val identity = rememberArtistRanking(
+        LocalContext.current, ClientEventBinding(user, device, profile), artist.key.artistId.value, artist,
+    )
+    return rememberCatalogCover(identity.artistMbid, portrait = true)
+}
+
+@Composable
+internal fun rememberTrackOrArtistArtworkBitmap(
+    trackId: String?,
+    artistName: String?,
+    artist: ArtistSummary? = null,
+    artistMbid: String? = null,
+    releaseMbid: String? = null,
+): Bitmap? {
+    (rememberTrackArtworkBitmap(trackId) ?: rememberCatalogBitmap(releaseMbid))?.let { return it }
+    val name = (artist?.name ?: artistName)?.takeIf { it.isNotBlank() } ?: return null
+    val trackIds = remember(trackId, artist) { listOfNotNull(trackId) + artist?.portraitTrackIds.orEmpty() }
+    return rememberLibraryPortraitBitmap(name, trackIds, artist?.portraitArtistIds.orEmpty())
+        ?: rememberCatalogBitmap(artistMbid, portrait = true)
+}
+
+@Composable
+internal fun rememberLibraryPortraitBitmap(name: String, tracks: List<String>, artists: List<String>): Bitmap? {
     if (tracks.isEmpty() && artists.isEmpty()) return null
     val context = LocalContext.current
     val settings = artworkSettings()
@@ -191,17 +367,24 @@ internal fun rememberLibraryPortrait(name: String, tracks: List<String>, artists
     val byProvider = portraits.groupBy { it.second.first }
     if (byProvider.values.any { group -> group.map { it.second.second }.distinct().size > 1 }) return null
     val (ref, _, sha) = byProvider.values.maxBy { it.size }.first()
-    return rememberArtworkPainter(rememberMetadataBitmap(profile.value, sha, ref, ClientEventBinding(user, device, profile)))
+    return rememberMetadataBitmap(profile.value, sha, ref, ClientEventBinding(user, device, profile))
 }
 
 private val downloadLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }
 
 @Composable
-internal fun rememberMetadataBitmap(profile: String, sha: String, ref: String?, binding: ClientEventBinding?, path: String? = null): Bitmap? {
+internal fun rememberMetadataBitmap(
+    profile: String,
+    sha: String,
+    ref: String?,
+    binding: ClientEventBinding?,
+    path: String? = null,
+    previewOnly: Boolean = false,
+): Bitmap? {
     val context = LocalContext.current
     val database = remember(context) { AutPlayRuntime.database(context) }
     val cacheKey = "metadata:$profile:${binding?.userId?.value}:$sha"
-    return key(profile, sha, ref, binding, path) {
+    return key(profile, sha, ref, binding, path, previewOnly) {
         produceState(initialValue = decodedImages.get(cacheKey)?.bitmap) {
             decodedImages.get(cacheKey)?.let { value = it.bitmap; return@produceState }
             value = withContext(Dispatchers.IO) {
@@ -219,8 +402,13 @@ internal fun rememberMetadataBitmap(profile: String, sha: String, ref: String?, 
                         val image = decodeCached(path ?: dao.artwork(profile, sha)?.filePath) ?: if (binding != null && ref != null) {
                             coverRequests.withPermit {
                                 val bytes = AutPlayRuntime.serverFeatures(context, binding).metadataArtwork(ref, sha)
-                                TrackMetadataRepository(context, database).storeArtwork(profile, bytes, sha)
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                if (previewOnly) {
+                                    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+                                    if (digest == sha) decodeCover(bytes) else null
+                                } else {
+                                    TrackMetadataRepository(context, database).storeArtwork(profile, bytes, sha)
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                }
                             }
                         } else null
                         image?.also { decodedImages.put(cacheKey, CachedBitmap(it, 0L)) }

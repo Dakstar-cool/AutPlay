@@ -1,5 +1,6 @@
 """Real PostgreSQL proof: identity, owner access, revision replay, fencing and history."""
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -17,6 +18,7 @@ from autplay.application.music_library import MusicError
 from autplay.application.sync import _bootstrap_projections
 from autplay.application.track_metadata import METADATA_JOB, TrackMetadataService
 from autplay.domain.auth import Principal
+from autplay.domain.catalog_artwork import ArtMatch
 from autplay.domain.track_metadata import FieldEvidence
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import Engine
@@ -168,6 +170,43 @@ def test_background_merge_preserves_manual_and_stale_generation_is_fenced(
     with sessions() as session:
         metadata = session.get(TrackMetadataRow, ref_id)
         assert metadata is not None and metadata.generation == 2
+    engine.dispose()
+
+
+def test_verified_legacy_cover_replacement_survives_embedded_artwork_refresh(
+    database_url: str,
+) -> None:
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    assert service.enqueue_missing() == 1
+    with sessions.begin() as session:
+        lease = PostgresJobRepository(session).claim(
+            worker_id="metadata-test",
+            supported=(METADATA_JOB,),
+            lease_interval=timedelta(seconds=60),
+            limit=1,
+        )[0]
+    context = JobExecutionContext(
+        uow_factory=SqlAlchemyJobUnitOfWorkFactory(sessions),
+        fence=lease.fence,
+        lease_interval=timedelta(seconds=60),
+    )
+    old_image = b"embedded"
+    new_image = b"verified"
+    embedded = FieldEvidence("EMBEDDED", "sha256:audio", datetime.now(UTC).isoformat())
+    match = ArtMatch(1, "Artist", 2, 3, "catalog-image", None, "Original", "Album", "Artist")
+    service.apply_worker(ref_id, 1, context, artwork=old_image, evidence=embedded)
+    with sessions.begin() as session:
+        from autplay.application.catalog_artwork import attach_images
+
+        row = session.get(TrackMetadataRow, ref_id, with_for_update=True)
+        ref = session.get(UserTrackRefRow, ref_id, with_for_update=True)
+        assert row is not None and ref is not None
+        assert attach_images(session, row, match, new_image, None, replace_legacy=True)
+        service._publish(session, ref, row)
+    service.apply_worker(ref_id, 1, context, artwork=old_image, evidence=embedded, state="READY")
+    view = service.get(principal, ref_id)
+    assert view["artwork_sha256"] == hashlib.sha256(new_image).hexdigest()
+    assert view["artwork_source"]["replaces_legacy_cover"] == hashlib.sha256(old_image).hexdigest()
     engine.dispose()
 
 

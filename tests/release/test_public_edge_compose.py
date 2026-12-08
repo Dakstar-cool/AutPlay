@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any, cast
 
@@ -99,6 +101,23 @@ def test_optional_discogs_file_only_reaches_the_two_api_services(tmp_path: Path)
         assert mounts == (previous | {name} if expected else previous)
         path = definition.get("environment", {}).get("AUTPLAY_DISCOGS_TOKEN_FILE")
         assert path == (f"/run/secrets/{name}" if expected else None)
+
+
+def test_music_token_service_matches_the_locked_plugin(tmp_path: Path) -> None:
+    config = cast(dict[str, Any], _config(tmp_path))
+    image = config["services"]["music-po-token"]["image"]
+    match = re.fullmatch(
+        r"brainicism/bgutil-ytdlp-pot-provider:([^@]+)@sha256:[0-9a-f]{64}",
+        image,
+    )
+    assert match, "Pin the music token service by release version and digest"
+
+    with (REPOSITORY_ROOT / "server" / "uv.lock").open("rb") as stream:
+        packages = tomllib.load(stream)["package"]
+    (plugin,) = (package for package in packages if package["name"] == "bgutil-ytdlp-pot-provider")
+    assert plugin["version"] == match.group(1), (
+        "Update the token service and Python plugin together"
+    )
 
 
 def test_public_edge_is_the_only_non_loopback_listener(tmp_path: Path) -> None:
@@ -360,17 +379,15 @@ def test_caddy_adapt_preserves_private_route_before_api_proxy() -> None:
     assert config["apps"]["http"]["servers"]["srv0"]["strict_sni_host"] is True
 
     api_routes = _site_group_routes(config, "api.autplay.win")
-    assert api_routes[0]["match"][0]["path"] == [
-        "/admin*",
-        "/health*",
-        "/metrics",
-        "/api/v1/wave*",
-    ]
-    assert _contains(api_routes[0], key="status_code", expected=404)
-    assert api_routes[1]["match"][0]["path"] == ["/api/v1/*"]
-    assert _contains(api_routes[1], key="dial", expected="mobile-api:8787")
-    assert "match" not in api_routes[2]
-    assert _contains(api_routes[2], key="status_code", expected=404)
+    assetlinks, private, proxy, fallback = api_routes
+    assert assetlinks["match"][0]["path"] == ["/.well-known/assetlinks.json"]
+    assert _contains(assetlinks, key="handler", expected="static_response")
+    assert private["match"][0]["path"] == ["/admin*", "/health*", "/metrics", "/api/v1/wave*"]
+    assert _contains(private, key="status_code", expected=404)
+    assert proxy["match"][0]["path"] == ["/api/v1/*"]
+    assert _contains(proxy, key="dial", expected="mobile-api:8787")
+    assert "match" not in fallback
+    assert _contains(fallback, key="status_code", expected=404)
 
     stream_routes = _site_group_routes(config, "stream.autplay.win")
     assert stream_routes[0]["match"][0]["path"] == ["/api/v1/stream/*"]

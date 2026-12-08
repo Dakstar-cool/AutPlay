@@ -4,23 +4,27 @@ import hashlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from threading import Barrier
+from threading import Barrier, Event
 from typing import Any
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+import rfc8785
 from autplay.adapters.internet_music import InternetMusicProvider
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
 from autplay.adapters.postgresql.models import (
     AudioVariantRow,
+    LibraryEntryRow,
     ListeningEventRow,
     RecordingCanonicalVariantRow,
     RecordingRow,
     UserSessionRow,
     UserTrackRefRow,
+    VaultObjectRow,
 )
 from autplay.adapters.postgresql.models.catalogue_context import (
     CatalogBrowsePageRow,
@@ -31,13 +35,16 @@ from autplay.adapters.postgresql.models.internet_music import (
     InternetAcquisitionRow,
     InternetSearchRow,
 )
+from autplay.adapters.postgresql.models.jobs import JobRow
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
+from autplay.application.catalog_downloads import CatalogDownloads
 from autplay.application.catalogue_context import CatalogueContextService
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
+from autplay.domain.music_search import SEARCH_POLICY
 from autplay.ports.track_metadata import MetadataProviderError
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -114,6 +121,46 @@ def test_live_edition_admits_only_the_matching_recording(admission: AdmissionHar
     provider.search.assert_not_called()
 
 
+def test_editorial_candidates_cannot_be_queued_from_a_legacy_snapshot(
+    admission: AdmissionHarness,
+) -> None:
+    principal = admission.actor()
+    provider = Mock(spec_set=InternetMusicProvider)
+    track: dict[str, Any] = {
+        "candidate_id": "candidate00",
+        "provider": "YouTube",
+        "artist": "Artist",
+        "rank": 1,
+        "duration_ms": 15000,
+        "title": "Chemical Reaction",
+    }
+    teaser = {**track, "candidate_id": "candidate01", "title": "Chemical Reaction (Teaser)"}
+    provider.search.return_value = [teaser, track]
+    service = InternetMusicService(admission.sessions, object(), provider)
+    search_id = uuid4()
+    query = "Artist Chemical Reaction"
+    assert service.search(principal, query, search_id)["candidates"] == [track]
+
+    legacy_id = uuid4()
+    candidates = [dict(item, policy=SEARCH_POLICY) for item in (teaser, track)]
+    with admission.sessions.begin() as session:
+        session.add(
+            InternetSearchRow(
+                search_id=legacy_id,
+                user_id=principal.user_id,
+                query=query,
+                candidates=candidates,
+                snapshot_sha256=hashlib.sha256(rfc8785.dumps(candidates)).digest(),
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        )
+    assert service.search(principal, query, legacy_id)["candidates"] == [track]
+    with pytest.raises(MusicError) as expired:
+        service.select(principal, legacy_id, "candidate01")
+    assert expired.value.code == "music_search_expired"
+    assert service.select(principal, legacy_id, "candidate00")["state"] == "QUEUED"
+
+
 def test_private_catalogue_handle_without_audio_is_idempotent(admission: AdmissionHarness) -> None:
     actor = admission.actor()
     other = admission.actor()
@@ -134,10 +181,84 @@ def test_private_catalogue_handle_without_audio_is_idempotent(admission: Admissi
         )
 
 
-@pytest.mark.parametrize("explicit_download", [False, True])
+def test_operator_receipt_reuses_owned_vault_bytes_with_matching_recording_evidence(
+    admission: AdmissionHarness,
+) -> None:
+    actor, other = admission.actor(), admission.actor()
+    selection = card()
+    different_artist = replace(selection, recording_mbid=uuid4(), artist="Different Artist")
+    variant_id = admission.variant(actor)
+    with admission.sessions.begin() as session:
+        variant = session.get_one(AudioVariantRow, variant_id)
+        variant.duration_ms = 180000
+        session.add(
+            RecordingCanonicalVariantRow(
+                recording_id=variant.recording_id,
+                audio_variant_id=variant_id,
+                policy_version="owner-verified-upload-v1",
+                reason={"test": "operator-reuse"},
+            )
+        )
+        ref = session.scalars(
+            select(UserTrackRefRow).where(
+                UserTrackRefRow.recording_id == variant.recording_id,
+                UserTrackRefRow.user_id == actor.user_id,
+            )
+        ).one()
+        ref.raw_title, ref.raw_artist = selection.title, selection.artist
+        entry = session.scalars(
+            select(LibraryEntryRow).where(
+                LibraryEntryRow.user_track_ref_id == ref.user_track_ref_id
+            )
+        ).one()
+        entry.availability_status = "VAULT"
+        digest = session.get_one(VaultObjectRow, variant.vault_object_id).sha256.hex()
+    control = Mock()
+    control.catalogue_receipts.return_value = (
+        1.0,
+        {
+            str(target.recording_mbid): {
+                "sha256": digest,
+                "title": target.title,
+                "artist": target.artist,
+                "duration_ms": target.duration_ms,
+            }
+            for target in (selection, different_artist)
+        },
+    )
+    downloads = CatalogDownloads(
+        admission.sessions, Mock(), Mock(), Mock(), catalogue_acquisition=control
+    )
+
+    def items() -> dict[str, dict[str, Any]]:
+        return {
+            str(target.recording_mbid): {
+                "state": "available",
+                "operator_card": target.document(),
+                "title": target.title,
+                "artist": target.artist,
+                "duration_ms": target.duration_ms,
+            }
+            for target in (selection, different_artist)
+        }
+
+    own_items = items()
+    assert not downloads._operator_pass(
+        actor, uuid4(), {"operator_submitted": True, "recordings": own_items}
+    )
+    assert own_items[str(selection.recording_mbid)]["operator_ref"] == str(ref.user_track_ref_id)
+    assert own_items[str(different_artist.recording_mbid)]["state"] == "pending"
+    other_items = items()
+    assert not downloads._operator_pass(
+        other, uuid4(), {"operator_submitted": True, "recordings": other_items}
+    )
+    assert other_items[str(selection.recording_mbid)]["state"] == "pending"
+
+
+@pytest.mark.parametrize("association", ["metadata", "native", "operator"])
 def test_saved_catalogue_target_changes_with_owner_audio_and_stays_private(
     admission: AdmissionHarness,
-    explicit_download: bool,
+    association: str,
 ) -> None:
     from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
     from autplay.adapters.postgresql.confirmed_edition import musicbrainz_reference
@@ -177,14 +298,14 @@ def test_saved_catalogue_target_changes_with_owner_audio_and_stays_private(
                 reason={"test": "catalog"},
             )
         )
-        if not explicit_download:
+        if association == "metadata":
             musicbrainz_reference(
                 session, "RECORDING", str(selection.recording_mbid)
             ).recording_id = variant.recording_id
-    from autplay.adapters.postgresql.models import CatalogDownloadRow
+    from autplay.adapters.postgresql.models import CatalogDownloadRow, LibraryEntryRow
 
     acq_id = None
-    if explicit_download:
+    if association == "native":
         sources = InternetMusicService(admission.sessions, object(), Provider())
         lookup = sources.search(actor, "Artist Song", uuid4(), receipts[0])
         selected = sources.select(actor, UUID(lookup["search_id"]), "candidate00")
@@ -210,6 +331,43 @@ def test_saved_catalogue_target_changes_with_owner_audio_and_stays_private(
                     document={"recordings": {mbid: {"acquisition": str(acq_id)}}},
                 )
             )
+    if association == "operator":
+        mbid = str(selection.recording_mbid)
+        pages = CatalogPageCache(admission.sessions)
+        assert pages.available_recordings(actor.user_id, [mbid]) == {}
+        invalid_mbid = str(uuid4())
+        with admission.sessions.begin() as session:
+            variant = session.get_one(AudioVariantRow, variant_id)
+            entry = session.scalars(
+                select(LibraryEntryRow)
+                .join(
+                    UserTrackRefRow,
+                    UserTrackRefRow.user_track_ref_id == LibraryEntryRow.user_track_ref_id,
+                )
+                .where(
+                    LibraryEntryRow.user_id == actor.user_id,
+                    UserTrackRefRow.recording_id == variant.recording_id,
+                )
+            ).one()
+            entry.availability_status = "VAULT"
+            verified_item = {"state": "vault", "operator_ref": str(entry.user_track_ref_id)}
+            for principal in (actor, other):
+                session.add(
+                    CatalogDownloadRow(
+                        operation_id=uuid4(),
+                        user_id=principal.user_id,
+                        document={
+                            "phase": "complete",
+                            "recordings": {
+                                mbid: verified_item,
+                                invalid_mbid: {"state": "vault", "operator_ref": "invalid"},
+                            },
+                        },
+                    )
+                )
+        assert pages.available_recordings(actor.user_id, [mbid, invalid_mbid]) == {
+            mbid: str(variant.recording_id)
+        }
     with admission.sessions.begin() as session:
         refresh_playlist_catalog_handles(session, actor.user_id)
         refresh_playlist_catalog_handles(session, actor.user_id)
@@ -257,7 +415,7 @@ def test_saved_catalogue_target_changes_with_owner_audio_and_stays_private(
         )
     downloads = CatalogDownloads(
         admission.sessions,
-        Mock(spec=MusicDiscoveryService),
+        Mock(spec=MusicDiscoveryService, page_cache=CatalogPageCache(admission.sessions)),
         service,
         InternetMusicService(admission.sessions, object(), Provider()),
     )
@@ -273,6 +431,7 @@ def test_saved_catalogue_target_changes_with_owner_audio_and_stays_private(
     assert not pages.available_recordings(other.user_id, [str(selection.recording_mbid)])
     with admission.sessions.begin() as session:
         session.get_one(AudioVariantRow, variant_id).deleted_at = datetime.now(UTC)
+    assert not pages.available_recordings(actor.user_id, [str(selection.recording_mbid)])
     assert downloads.device_files(actor, operation, 0)["unavailable"] == [selection.title]
     with admission.sessions.begin() as session:
         refresh_playlist_catalog_handles(session, actor.user_id)
@@ -280,6 +439,45 @@ def test_saved_catalogue_target_changes_with_owner_audio_and_stays_private(
             playlist_catalog_handles(session, actor.user_id)[private_refs[0]]["resolution_status"]
             == "CATALOG_ONLY"
         )
+
+    if association == "metadata":
+        from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
+
+        recording_mbid = str(selection.recording_mbid)
+        release_mbid = str(uuid4())
+        with admission.sessions.begin() as session:
+            variant = session.get_one(AudioVariantRow, variant_id)
+            variant.deleted_at = None
+            musicbrainz_reference(session, "RECORDING", recording_mbid).recording_id = None
+            owner_ref = session.scalars(
+                select(UserTrackRefRow).where(
+                    UserTrackRefRow.user_id == actor.user_id,
+                    UserTrackRefRow.recording_id == variant.recording_id,
+                )
+            ).one()
+            tags = TrackMetadataRow(
+                user_track_ref_id=owner_ref.user_track_ref_id,
+                document={
+                    "fields": {"mb_recording_id": recording_mbid, "mb_release_id": release_mbid},
+                    "provenance": {"mb_recording_id": {"source": "EMBEDDED"}},
+                },
+            )
+            session.add(tags)
+        assert downloads.device_files(actor, operation, 0)["unavailable"] == [selection.title]
+        with admission.sessions.begin() as session:
+            session.get_one(TrackMetadataRow, tags.user_track_ref_id).document = {
+                **tags.document,
+                "provenance": {
+                    "mb_recording_id": {
+                        "source": "MUSICBRAINZ",
+                        "source_id": f"musicbrainz:release:{release_mbid}",
+                    },
+                },
+            }
+        legacy = downloads.device_files(actor, operation, 0)
+        assert legacy["unavailable"] == []
+        assert legacy["files"][0]["audio_variant_id"] == str(variant_id)
+        assert legacy["files"][0]["user_track_ref_id"] == str(owner_ref.user_track_ref_id)
 
 
 def test_idle_catalogue_downloads_release_capacity_and_resume_at_the_saved_offset(
@@ -323,6 +521,55 @@ def test_idle_catalogue_downloads_release_capacity_and_resume_at_the_saved_offse
     assert downloads.command(actor, fresh, "start")["phase"] == "downloading"
 
 
+def test_discography_pause_resume_and_cancel_preserve_checkpoint(
+    admission: AdmissionHarness,
+) -> None:
+    from autplay.adapters.postgresql.models import CatalogDownloadRow
+    from autplay.application.catalog_downloads import CatalogDownloads
+
+    actor, other, artist, operation = admission.actor(), admission.actor(), uuid4(), uuid4()
+    discovery = Mock()
+    downloads = CatalogDownloads(admission.sessions, discovery, Mock(), Mock())
+    downloads.preview(actor, operation, "artist", artist, False)
+    with admission.sessions.begin() as session:
+        row = session.get_one(CatalogDownloadRow, operation)
+        wait = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+        row.document = {
+            **row.document,
+            "offset": 50,
+            "queued_at": wait,
+            "retry_at": wait,
+            "wait_reason": "music_catalogue_busy",
+        }
+
+    with pytest.raises(MusicError, match="catalog_download_missing"):
+        downloads.command(other, operation, "pause")
+    for action in ("pause", "pause", "advance", "start", "status"):
+        paused = downloads.command(actor, operation, action)
+        assert paused["phase"] == "paused" and "retry_after_seconds" not in paused
+        assert "wait_reason" not in paused
+    discovery.artist_tracks.assert_not_called()
+
+    active = [uuid4() for _ in range(20)]
+    for competing in active:
+        downloads.preview(actor, competing, "artist", artist, False)
+    with pytest.raises(MusicError, match="music_catalogue_busy"):
+        downloads.command(actor, operation, "resume")
+    assert downloads.command(actor, operation, "status")["phase"] == "paused"
+    assert downloads.command(actor, active[0], "cancel")["phase"] == "cancelled"
+    assert downloads.command(actor, operation, "resume")["phase"] == "discovery"
+    assert downloads.command(actor, operation, "resume")["phase"] == "discovery"
+    discovery.artist_tracks.return_value = {"items": [], "next_offset": None}
+    assert downloads.command(actor, operation, "advance")["phase"] == "discovery"
+    discovery.artist_tracks.assert_called_once_with(actor, artist, limit=50, offset=50)
+
+    for action in ("cancel", "cancel", "resume", "advance", "start"):
+        assert downloads.command(actor, operation, action)["phase"] == "cancelled"
+    assert downloads.preview(actor, operation, "artist", artist, False)["phase"] == "cancelled"
+    assert downloads.preview(actor, uuid4(), "artist", artist, False)["phase"] == "discovery"
+    discovery.artist_tracks.assert_called_once()
+
+
 def test_discography_leaves_capacity_for_an_interactive_track_selection(
     admission: AdmissionHarness,
 ) -> None:
@@ -360,14 +607,181 @@ def test_discography_leaves_capacity_for_an_interactive_track_selection(
     assert downloads.command(actor, operation, "advance")["phase"] == "inspect"
     for _ in range(12):
         downloads.command(actor, operation, "advance")
-    with pytest.raises(MusicError, match="music_catalogue_busy"):
-        downloads.command(actor, operation, "advance")
-    assert downloads.command(actor, operation, "status")["counts"]["pending"] == 1
+    waiting = downloads.command(actor, operation, "advance")
+    assert waiting["retry_after_seconds"] > 0
+    assert waiting["wait_reason"] == "music_catalogue_busy"
+    assert downloads.command(actor, operation, "status")["wait_reason"] == waiting["wait_reason"]
+    assert waiting["counts"]["pending"] == 1
+    assert downloads.command(actor, operation, "advance")["counts"]["pending"] == 1
     selected = contexts.create(actor, CatalogueContextEntity.RECORDING, recording)
     result = sources.search(
         actor, "Artist Song", uuid4(), UUID(str(selected["catalogue_context_id"]))
     )
     assert result["candidates"] == []
+
+
+def test_discographies_take_turns_when_the_server_has_one_slot(
+    admission: AdmissionHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from autplay.adapters.postgresql.models import CatalogDownloadRow
+    from autplay.application.catalog_downloads import _BULK_LOCK_NAMESPACE, CatalogDownloads
+
+    actor = admission.actor()
+    artist_ids, operations = [uuid4(), uuid4()], [uuid4(), uuid4()]
+    recording, single_operation = uuid4(), uuid4()
+
+    def card(identity: UUID) -> dict[str, Any]:
+        return {
+            "recording_id": str(identity),
+            "title": "Song",
+            "artist": "Artist",
+            "duration_ms": 150000,
+        }
+
+    cards = {artist: [card(uuid4()) for _ in range(51)] for artist in artist_ids}
+
+    def artist_tracks(actor: Principal, artist: UUID, *, limit: int, offset: int) -> dict[str, Any]:
+        items = cards[artist]
+        end = offset + limit
+        return {"items": items[offset:end], "next_offset": end if end < len(items) else None}
+
+    discovery = Mock()
+    discovery.artist_tracks.side_effect = artist_tracks
+    discovery.artist_releases.return_value = {"items": [], "next_offset": None}
+    discovery.page_cache.available_recordings.side_effect = lambda owner, keys: set(keys)
+    contexts = Mock()
+    contexts.create.return_value = {"lookup_metadata": card(recording)}
+    downloads = CatalogDownloads(admission.sessions, discovery, contexts, Mock(), bulk_slots=1)
+    for operation, artist in zip(operations, artist_ids, strict=True):
+        downloads.preview(actor, operation, "artist", artist, False)
+    downloads.preview(actor, single_operation, "recording", recording, False)
+    with admission.sessions.begin() as occupied:
+        occupied.execute(select(func.pg_advisory_xact_lock(_BULK_LOCK_NAMESPACE, 0)))
+        for operation in operations:
+            view = downloads.command(actor, operation, "advance")
+            assert view["retry_after_seconds"] > 0
+            assert view["wait_reason"] == "catalog_download_waiting_for_turn"
+        for action, phase in (
+            ("advance", "inspect"),
+            ("advance", "inspect"),
+            ("advance", "preview"),
+            ("start", "downloading"),
+            ("advance", "complete"),
+        ):
+            single = downloads.command(actor, single_operation, action)
+            assert single["phase"] == phase and "wait_reason" not in single
+        assert single["counts"]["vault"] == 1
+    discovery.artist_tracks.assert_not_called()
+
+    def make_due(*identities: UUID) -> None:
+        with admission.sessions.begin() as session:
+            for identity in identities:
+                row = session.get_one(CatalogDownloadRow, identity)
+                row.document = {
+                    **row.document,
+                    "retry_at": (datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+                }
+
+    make_due(*operations)
+    first, second = operations
+    second_yielded, allow_wait_to_commit = Event(), Event()
+    wait = downloads._wait
+
+    def pause_second_wait(
+        state: dict[str, Any], seconds: int, now: datetime, reason: str
+    ) -> dict[str, Any]:
+        if state["scope"]["id"] == str(artist_ids[1]):
+            second_yielded.set()
+            assert allow_wait_to_commit.wait(timeout=5)
+        return wait(state, seconds, now, reason)
+
+    monkeypatch.setattr(downloads, "_wait", pause_second_wait)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        later = executor.submit(downloads.command, actor, second, "advance")
+        try:
+            assert second_yielded.wait(timeout=5)
+            advanced = downloads.command(actor, first, "advance")
+            assert "retry_after_seconds" not in advanced and "wait_reason" not in advanced
+        finally:
+            allow_wait_to_commit.set()
+        assert later.result(timeout=5)["retry_after_seconds"] > 0
+    make_due(second)
+    assert "retry_after_seconds" not in downloads.command(actor, second, "advance")
+    assert [call.args[1] for call in discovery.artist_tracks.call_args_list] == artist_ids
+    restarted = CatalogDownloads(admission.sessions, discovery, contexts, Mock(), bulk_slots=1)
+    for action, phase in (
+        ("advance", "discovery"),
+        ("advance", "inspect"),
+        ("advance", "inspect"),
+        ("advance", "inspect"),
+        ("advance", "preview"),
+        ("start", "downloading"),
+        ("advance", "complete"),
+    ):
+        for operation in operations:
+            current = restarted.command(actor, operation, action)
+            assert current["phase"] == phase and "wait_reason" not in current
+            assert current["total"] == 51
+            if phase == "complete":
+                assert current["counts"]["vault"] == 51
+
+
+def test_discography_reuses_only_a_matching_recent_search_for_its_owner(
+    admission: AdmissionHarness,
+) -> None:
+    from dataclasses import replace
+
+    actor = admission.actor()
+    other = admission.actor()
+    selection = card()
+    identity, receipt = uuid4(), uuid4()
+    with admission.sessions.begin() as session:
+        PostgresCatalogueContextRepository(session).create(
+            actor.user_id, receipt, selection, datetime.now(UTC)
+        )
+    provider = Mock(spec_set=InternetMusicProvider)
+    provider.search.return_value = [
+        {
+            "candidate_id": "candidate00",
+            "provider": "YouTube",
+            "title": "Song",
+            "artist": "Artist",
+            "duration_ms": 180000,
+        }
+    ]
+    service = InternetMusicService(admission.sessions, object(), provider)
+    response = service.search(actor, "Artist Song", identity, receipt)
+    assert (
+        service.reusable_catalogue_search(actor, " Artist  Song ", selection, frozenset())
+        == response
+    )
+    assert service.reusable_catalogue_search(other, "Artist Song", selection, frozenset()) is None
+    assert (
+        service.reusable_catalogue_search(
+            actor, "Artist Song", replace(selection, title="Song (Live)"), frozenset()
+        )
+        is None
+    )
+    assert (
+        service.reusable_catalogue_search(
+            actor, "Artist Song", selection, frozenset({"candidate00"})
+        )
+        is None
+    )
+    selected = service.select(
+        actor, identity, "candidate00", recording_mbid=selection.recording_mbid, bulk=True
+    )
+    acquisition_id = UUID(selected["acquisition_id"])
+    with admission.sessions.begin() as session:
+        acquisition = session.get_one(InternetAcquisitionRow, acquisition_id)
+        acquisition.state = "DOWNLOADING"
+        job = session.get_one(JobRow, acquisition.job_id)
+        job.state = "FAILED"
+        job.error_code = "job.retry_exhausted"
+        job.completed_at = datetime.now(UTC)
+    assert service.status(actor, acquisition_id)["state"] == "FAILED"
+    assert service.reusable_catalogue_search(actor, "Artist Song", selection, frozenset()) is None
+    provider.search.assert_called_once_with("Artist Song")
 
 
 def test_artist_download_pages_all_recordings_and_editions_before_idempotent_start(
@@ -507,7 +921,10 @@ def test_artist_download_pages_all_recordings_and_editions_before_idempotent_sta
     with admission.sessions() as session:
         selected = session.scalars(select(InternetAcquisitionRow)).one()
         assert selected.selected_snapshot["title"] == "Track 0"
-    assert service().command(actor, operation, "advance")["counts"]["queued"] == 2
+    queued = service().command(actor, operation, "advance")
+    assert queued["counts"]["queued"] == 2
+    assert queued["wait_reason"] == "catalog_download_waiting_for_acquisition"
+    assert service().command(actor, operation, "status")["wait_reason"] == queued["wait_reason"]
     repeated = uuid4()
     service().preview(actor, repeated, "release", edition, False)
     for _ in range(28):
@@ -955,7 +1372,7 @@ def test_migration_preserves_old_snapshot_and_refuses_receipt_loss(
             (search_id, owner, b"r" * 32),
         )
         head_before = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert head_before == ("0083_wave_shares",)
+        assert head_before == ("0088_online_playback",)
         purge_before = conn.execute(
             "SELECT pg_get_functiondef('account.purge_account(uuid,uuid)'::regprocedure)"
         ).fetchone()

@@ -1,6 +1,8 @@
 package app.autplay.ui
 
 import androidx.annotation.StringRes
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
@@ -56,6 +58,7 @@ internal fun homeWaveGenreLabel(genre: String): Int? = cards[genre]?.label
 @Composable
 internal fun HomeWaveWheel(
     order: List<String>, mixes: Map<String, HomeWheelMix>, playbackAllowed: Boolean, playing: Boolean,
+    playingGenre: String? = null,
     onPlay: (HomeWheelMix) -> Unit,
 ) {
     // Keep the visible order as soon as the listener engages, including across lazy item disposal.
@@ -64,6 +67,7 @@ internal fun HomeWaveWheel(
     val initial = (Int.MAX_VALUE / 2 / choices.size) * choices.size
     val wheel = rememberLazyListState(initialFirstVisibleItemIndex = initial)
     val scope = rememberCoroutineScope()
+    val animateScroll = rememberInterfaceAnimationsEnabled()
     val centerIndex by remember(wheel) {
         derivedStateOf {
             val layout = wheel.layoutInfo
@@ -71,8 +75,8 @@ internal fun HomeWaveWheel(
             layout.visibleItemsInfo.minByOrNull { abs(it.offset + it.size / 2 - middle) }?.index
         }
     }
-    LaunchedEffect(wheel.isScrollInProgress, playing) {
-        if (frozen == null && (wheel.isScrollInProgress || playing)) frozen = order.toList()
+    LaunchedEffect(wheel.isScrollInProgress) {
+        if (frozen == null && wheel.isScrollInProgress) frozen = order.toList()
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -86,6 +90,11 @@ internal fun HomeWaveWheel(
                 items(Int.MAX_VALUE) { index ->
                     val choice = choices[index % choices.size]
                     val selected = index == centerIndex
+                    val playbackLift by animateFloatAsState(
+                        targetValue = if (selected && playing && choice.id == playingGenre) 1f else 0f,
+                        animationSpec = tween(if (animateScroll) 280 else 0),
+                        label = "wave-wheel-playing",
+                    )
                     Box(
                         Modifier.width(width).graphicsLayer {
                             val layout = wheel.layoutInfo
@@ -93,15 +102,17 @@ internal fun HomeWaveWheel(
                             val middle = (layout.viewportStartOffset + layout.viewportEndOffset) * .5f
                             val distance = if (cell == null) 0f else ((cell.offset + cell.size * .5f - middle) / size.width).coerceIn(-1.5f, 1.5f)
                             rotationZ = distance * 8f
-                            translationY = abs(distance) * 14.dp.toPx()
-                            scaleX = 1f - abs(distance) * .09f
+                            translationY = (abs(distance) * 14f - playbackLift * 4f).dp.toPx()
+                            scaleX = 1f - abs(distance) * .09f + playbackLift * .035f
                             scaleY = scaleX
                         }.clip(CircleShape)
                             .background(Brush.linearGradient(listOf(choice.tint, Color(0xFF242230)), start = Offset.Zero))
                             .then(if (selected) Modifier.border(2.dp, lerp(choice.tint, Color.White, .5f), CircleShape) else Modifier)
                             .selectable(selected, role = Role.RadioButton, onClick = {
                                 if (frozen == null) frozen = order.toList()
-                                scope.launch { wheel.animateScrollToItem(index) }
+                                scope.launch {
+                                    if (animateScroll) wheel.animateScrollToItem(index) else wheel.scrollToItem(index)
+                                }
                             })
                             .heightIn(min = 84.dp).padding(horizontal = 6.dp, vertical = 14.dp),
                         contentAlignment = Alignment.Center,

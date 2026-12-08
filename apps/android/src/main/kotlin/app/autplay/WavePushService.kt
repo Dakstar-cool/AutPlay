@@ -25,6 +25,7 @@ import org.unifiedpush.android.connector.data.PushEndpoint
 import org.unifiedpush.android.connector.data.PushMessage
 
 private const val INVITATION_MESSAGE = "autplay.wave.invitation.v1"
+private const val FRIEND_REQUEST_MESSAGE = "autplay.social.friend_request.v1"
 private const val PROFILE = "profile"
 private const val SUBSCRIPTION = "subscription"
 private const val INVITATION = "invitation"
@@ -40,7 +41,12 @@ class WavePushService : PushService() {
 
     override fun onMessage(message: PushMessage, instance: String) {
         if (!message.decrypted || message.content.size > 100 || !WavePushRegistration(this, instance).enabled) return
-        val fields = message.content.decodeToString().split(' ')
+        val payload = message.content.decodeToString()
+        if (payload == FRIEND_REQUEST_MESSAGE) {
+            queueWavePushWork(this, instance, subscription = false)
+            return
+        }
+        val fields = payload.split(' ')
         if (fields.size != 3 || fields[0] != INVITATION_MESSAGE) return
         val invitation = runCatching { UUID.fromString(fields[1]) }.getOrNull() ?: return
         val expiry = fields[2].toLongOrNull() ?: return
@@ -151,11 +157,24 @@ class WavePushWorker(context: Context, parameters: WorkerParameters) : Coroutine
             }
         }
         if (!registration.enabled) return Result.success()
-        val invitation = inputData.getString(INVITATION) ?: return Result.success()
-        val expiry = inputData.getLong(EXPIRY, 0)
-        if (validExpiry(expiry)) {
-            postWaveInvitationNotification(applicationContext, profile.value, mapOf(invitation to Instant.ofEpochSecond(expiry)))
+        if (inputData.getString(INVITATION) != null && !validExpiry(inputData.getLong(EXPIRY, 0))) {
+            return Result.success()
         }
-        return Result.success()
+        val origin = settings.serverBaseUrl ?: return Result.success()
+        val port = AutPlayRuntime.socialPort(applicationContext, origin)
+        return when (val result = port.snapshot(profile)) {
+            is SocialResult.Success -> {
+                val latest = settingsStore.settings.first()
+                if (latest.accountSignedOut || latest.activeServerProfileId != profile ||
+                    latest.activeUserId != settings.activeUserId || latest.deviceId != settings.deviceId ||
+                    latest.serverBaseUrl != origin || !registration.enabled) return Result.success()
+                publishWaveInvitationNotification(applicationContext, profile.value, result.value.receivedInvitations)
+                publishFriendRequestNotifications(applicationContext, profile.value, result.value.friends)
+                Result.success()
+            }
+            is SocialResult.Failure -> {
+                if (result.code == "server_unavailable" && runAttemptCount < 3) Result.retry() else Result.success()
+            }
+        }
     }
 }

@@ -92,7 +92,7 @@ class PhoneMusicLiveAcceptanceTest {
     @Test fun uploadFromPhonePublishesPlayableVault() = runBlocking {
         val owner = binding()
         val audioId = checkNotNull(preferences.getString("audio", null))
-        PhoneVaultUploadWork.enqueue(context, audioId, owner.serverProfileId.value)
+        PhoneVaultUploadWork.enqueue(context, audioId, owner.serverProfileId.value, owner.userId.value)
         val manager = WorkManager.getInstance(context)
         var done = false
         repeat(120) {

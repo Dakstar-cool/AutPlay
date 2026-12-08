@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% set account = view.account %}
+{% set can_manage = account.role != 'OWNER' and account.status == 'ACTIVE' %}
+{% block content %}
+<p><a href="/admin/users?lang={{ locale }}">{{ t('nav_users') }}</a></p>
+<header class="page-heading">
+  <div class="user-identity">
+    <h1>{{ account.label }}</h1>
+    <p class="page-summary">{{ t('role_' ~ account.role|lower) }} · {{ t('account_state_' ~ account.status|lower) }}</p>
+    {% if account.public_id %}<details><summary>{{ t('user_internal_id') }}</summary><code>{{ account.user_id }}</code></details>{% endif %}
+  </div>
+  {% if can_manage %}<a class="button secondary" href="/admin/users/{{ account.user_id }}/suspend?lang={{ locale }}">{{ t('user_suspend_account') }}</a>
+  {% elif account.status == 'SUSPENDED' %}<a class="button" href="/admin/users/{{ account.user_id }}/restore?lang={{ locale }}">{{ t('user_restore_account') }}</a>{% endif %}
+</header>
+<section class="section-card" aria-labelledby="usage-title">
+  <h2 id="usage-title">{{ t('nav_quotas') }}</h2>
+  {% if view.limits and view.usage %}
+  <div class="user-overview">
+    {% for kind in ('devices', 'playbacks', 'transfers') %}
+    <dl class="facts"><div><dt>{{ t('quota_' ~ kind) }}</dt><dd>{% if resource_io_enabled or kind == 'devices' %}{{ format_count(view.usage|attr(kind)) }} / {% endif %}{{ format_count(view.limits|attr(kind)) }}</dd></div></dl>
+    {% endfor %}
+  </div>
+  {% if not resource_io_enabled %}<p class="page-summary">{{ t('user_quota_policy_only') }}</p>{% endif %}
+  {% else %}<p>{{ t('quota_unconfigured') }}</p>{% endif %}
+</section>
+<section aria-labelledby="devices-title">
+  <h2 id="devices-title">{{ t('nav_devices') }}</h2>
+  {% if view.devices %}
+  <div class="table-scroll" tabindex="0" role="region" aria-labelledby="devices-title">
+    <table>
+      <thead><tr><th scope="col">{{ t('name') }}</th><th scope="col">{{ t('status') }}</th><th scope="col">{{ t('users_last_seen') }}</th><th scope="col">{{ t('action') }}</th></tr></thead>
+      <tbody>{% for device in view.devices %}
+        <tr>
+          <td data-label="{{ t('name') }}"><span><strong>{{ device.name }}</strong> · {{ device.platform }}</span></td>
+          <td data-label="{{ t('status') }}"><span class="pill {% if device.revoked or account.status != 'ACTIVE' %}pill-warn{% else %}pill-good{% endif %}">{{ t('session_revoked' if device.revoked else 'account_state_' ~ account.status|lower) }}</span></td>
+          <td data-label="{{ t('users_last_seen') }}">{% if device.last_seen_at %}{{ local_time(device.last_seen_at) }}{% else %}—{% endif %}</td>
+          <td class="actions">{% if can_manage and not device.revoked %}<a class="button secondary" href="/admin/users/{{ account.user_id }}/devices/{{ device.device_id }}/revoke?lang={{ locale }}">{{ t('revoke_access') }}</a>{% else %}—{% endif %}</td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p>{{ t('empty_title') }}</p>{% endif %}
+  {% if view.next_device %}<nav class="pagination" aria-label="{{ t('nav_devices') }}"><a href="?lang={{ locale }}&amp;device_after={{ view.next_device }}{% if session_after %}&amp;session_after={{ session_after }}{% endif %}#devices-title">{{ t('next') }}</a></nav>{% endif %}
+</section>
+<section aria-labelledby="sessions-title">
+  <h2 id="sessions-title">{{ t('nav_sessions') }}</h2>
+  {% if view.sessions %}
+  <div class="table-scroll" tabindex="0" role="region" aria-labelledby="sessions-title">
+    <table>
+      <thead><tr><th scope="col">{{ t('type') }}</th><th scope="col">{{ t('status') }}</th><th scope="col">{{ t('created') }}</th><th scope="col">{{ t('expires') }}</th></tr></thead>
+      <tbody>{% for session in view.sessions %}
+        <tr>
+          <td data-label="{{ t('type') }}">{{ t('users_browser_session') if session.kind == 'BROWSER' else (session.device_name or session.kind) }}</td>
+          <td data-label="{{ t('status') }}"><span class="pill {% if session.status == 'active' %}pill-good{% else %}pill-warn{% endif %}">{{ t('session_' ~ session.status) }}</span></td>
+          <td data-label="{{ t('created') }}">{{ local_time(session.issued_at) }}</td>
+          <td data-label="{{ t('expires') }}">{{ local_time(session.expires_at) }}</td>
+        </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p>{{ t('empty_title') }}</p>{% endif %}
+  {% if view.next_session %}<nav class="pagination" aria-label="{{ t('nav_sessions') }}"><a href="?lang={{ locale }}&amp;session_after={{ view.next_session }}{% if device_after %}&amp;device_after={{ device_after }}{% endif %}#sessions-title">{{ t('next') }}</a></nav>{% endif %}
+</section>
+{% if can_manage %}<section aria-label="{{ t('user_disable_account') }}" class="danger-zone"><a class="button secondary danger-outline" href="/admin/users/{{ account.user_id }}/disable?lang={{ locale }}">{{ t('user_disable_account') }}</a></section>{% endif %}
+{% endblock %}

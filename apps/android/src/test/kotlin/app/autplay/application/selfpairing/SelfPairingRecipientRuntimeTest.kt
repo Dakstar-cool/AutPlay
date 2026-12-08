@@ -68,6 +68,17 @@ class SelfPairingRecipientRuntimeTest {
         assertUncertainBindingFinishesLocally(this, CancellationException("settings committed before cancellation"))
     }
 
+    @Test fun existingSignInStopsQrBeforeCreatingAnotherDeviceKey() = runBlocking {
+        val h = Harness()
+        val runtime = h.runtime { it == h.identity }
+        runtime.inspectQr(h.qr())
+
+        assertEquals(SelfPairingRecipientState.Blocked("SELF_PAIRING_REUSE_SIGN_IN", false), runtime.state.value)
+        assertEquals(0, h.calls)
+        assertEquals(0, h.keys.created)
+        assertFalse(h.gate.isReservedBy(FirstBindCeremonyOwner.SELF_DEVICE_PAIRING))
+    }
+
     @Test fun inspectRejectsEveryReservedServerBeforeDiscoveryOrJournalOverwrite() = runBlocking {
         for (slot in CredentialJournalSlots.all) {
             val h = Harness(serverId = slot.value)
@@ -290,8 +301,10 @@ class SelfPairingRecipientRuntimeTest {
         val exchanges = mutableListOf<String>()
         var claimed: JsonObject? = null
         fun qr(): ByteArray = SelfPairingQr(CEREMONY, identity, expiry, SelfPairingProof.secret()).use { it.encode() }
-        fun runtime() = SelfPairingRecipientRuntime(store, keys, transport, discovery, binding(),
-            ActiveProfileGate { bound || activeForeign || settings.settings.value.activeServerProfileId != null }, gate, "New phone", "fixture-1", { clock })
+        fun runtime(hasPreviousSignIn: suspend (SelfPairingIdentity) -> Boolean = { false }) =
+            SelfPairingRecipientRuntime(store, keys, transport, discovery, binding(),
+                ActiveProfileGate { bound || activeForeign || settings.settings.value.activeServerProfileId != null },
+                gate, "New phone", "fixture-1", { clock }, hasPreviousSignIn = hasPreviousSignIn)
         fun restart(): SelfPairingRecipientRuntime { gate = FirstBindCeremonyGate(); return runtime() }
         suspend fun ready(): SelfPairingRecipientRuntime = runtime().also {
             it.inspectQr(qr()); it.confirmTrust(); approved = true; it.poll()

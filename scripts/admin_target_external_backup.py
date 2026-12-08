@@ -185,6 +185,7 @@ class RemoteControlReporter:
         self.helper_image = helper_image
         self.trigger = "manual"
         self.schedule_slot: str | None = None
+        self._published_status = False
 
     def _read_text(self, path: str) -> str:
         arguments: tuple[str, ...] = ("cat", path)
@@ -236,8 +237,8 @@ class RemoteControlReporter:
             str(PurePosixPath(self.root) / f".{name}.{self.backup_id}.tmp")
         )
         write_script = (
-            f"umask 077; mkdir -p {root}; printf %s {shlex.quote(encoded)} "
-            f"| base64 -d > {temporary}; mv -f {temporary} {destination}"
+            f"umask 077 && mkdir -p {root} && printf %s {shlex.quote(encoded)} "
+            f"| base64 -d > {temporary} && mv -f {temporary} {destination}"
         )
         command = write_script
         if self.helper_image is not None:
@@ -375,6 +376,14 @@ class RemoteControlReporter:
         warning_percent: int,
         message_code: str | None,
     ) -> None:
+        updated_at = _utc_now()
+        if state == "COMPLETED":
+            self._write_document(
+                "last-success.json", {"schema_version": 1, "completed_at": updated_at}
+            )
+        elif not self._published_status:
+            # Retain a completion published by an older agent before replacing its status.
+            self._carry_forward_success()
         payload = {
             "schema_version": 1,
             "state": state,
@@ -387,9 +396,27 @@ class RemoteControlReporter:
             "message_code": message_code,
             "trigger": self.trigger,
             "schedule_slot": self.schedule_slot,
-            "updated_at": _utc_now(),
+            "updated_at": updated_at,
         }
         self._write_document("status.json", payload)
+        self._published_status = True
+
+    def _carry_forward_success(self) -> None:
+        try:
+            previous = self._read_optional_document("status.json")
+            if not previous or previous.get("state") != "COMPLETED" or not previous.get("backup_id"):
+                return
+            updated_at = previous.get("updated_at")
+            if not isinstance(updated_at, str) or len(updated_at) > 64:
+                return
+            completed_at = datetime.fromisoformat(updated_at)
+            if completed_at.tzinfo is None or self._read_optional_document("last-success.json"):
+                return
+        except (ExternalBackupError, ValueError):
+            return
+        self._write_document(
+            "last-success.json", {"schema_version": 1, "completed_at": completed_at.isoformat()}
+        )
 
 
 def _utc_now() -> str:

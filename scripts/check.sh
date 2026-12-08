@@ -1,15 +1,42 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-server_only=0
-if [[ "${1:-}" == "--server-only" ]]; then
-  server_only=1
-elif [[ $# -gt 0 ]]; then
-  echo "usage: bash scripts/check.sh [--server-only]" >&2
+usage() {
+  echo "usage: bash scripts/check.sh [--android-only|--server-only|--server-shard {core|device|sync}]" >&2
   exit 2
-fi
+}
+
+mode="${1:-}"
+shard="${2:-}"
+case "$mode" in
+  "") [[ $# -eq 0 ]] || usage ;;
+  --android-only|--server-only) [[ $# -eq 1 ]] || usage ;;
+  --server-shard)
+    [[ $# -eq 2 ]] || usage
+    case "$shard" in
+      core|device|sync) ;;
+      *) usage ;;
+    esac
+    ;;
+  *) usage ;;
+esac
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+check_android() {
+  ./gradlew "-Dorg.gradle.java.home=$JAVA_HOME" --no-daemon --console=plain \
+    --max-workers=1 --dependency-verification=strict \
+    :shared:domain:jvmTest :shared:application:jvmTest :shared:ui:jvmTest \
+    lintDebug testDebugUnitTest assembleDebug assembleTrustedLan assembleRelease
+}
+
+if [[ $mode == --android-only ]]; then
+  bash scripts/bootstrap.sh --android-only
+  check_android
+  exit 0
+fi
+
 compose_file="deploy/compose/compose.yaml"
 compose_test_file="deploy/compose/compose.test.yaml"
 compose_runtime_file="deploy/compose/compose.runtime.yaml"
@@ -73,27 +100,28 @@ finish() {
 }
 
 trap finish EXIT
-cd "$repo_root"
 
-if [[ $server_only -eq 1 ]]; then
-  bash scripts/bootstrap.sh --server-only
-else
+if [[ -z $mode ]]; then
   bash scripts/bootstrap.sh
+else
+  bash scripts/bootstrap.sh --server-only
 fi
 
-uv lock --check
-uv run --frozen ruff check tests/contract tests/release
-uv run --frozen ruff format --check tests/contract tests/release
-uv run --frozen python -m mypy tests/contract tests/release
-uv run --frozen python -m pytest tests/contract tests/release
+check_server_static() {
+  local dependency_tree_json prohibited_packages
+  uv lock --check
+  uv run --frozen ruff check tests/contract tests/release
+  uv run --frozen ruff format --check tests/contract tests/release
+  uv run --frozen python -m mypy tests/contract tests/release
+  uv run --frozen python -m pytest tests/contract tests/release
 
-uv lock --project server --check
-uv run --project server --frozen python -c "import autplay"
-uv run --project server --frozen ruff check --config server/pyproject.toml server
-uv run --project server --frozen ruff format --check --config server/pyproject.toml server
-uv run --project server --frozen python -m mypy --config-file server/pyproject.toml server/src server/tests
-dependency_tree_json="$(uv tree --project server --frozen --universal --format json --preview-features json-output)"
-prohibited_packages="$(printf '%s' "$dependency_tree_json" | uv run --project server --frozen python -c '
+  uv lock --project server --check
+  uv run --project server --frozen python -c "import autplay"
+  uv run --project server --frozen ruff check --config server/pyproject.toml server
+  uv run --project server --frozen ruff format --check --config server/pyproject.toml server
+  uv run --project server --frozen python -m mypy --config-file server/pyproject.toml server/src server/tests
+  dependency_tree_json="$(uv tree --project server --frozen --universal --format json --preview-features json-output)"
+  prohibited_packages="$(printf '%s' "$dependency_tree_json" | uv run --project server --frozen python -c '
 import json
 import re
 import sys
@@ -102,18 +130,23 @@ document = json.load(sys.stdin)
 pattern = re.compile(r"^(cupy|jax|jaxlib|tensorflow|torch|torchvision|torchaudio|nvidia($|-)|cuda($|-)|onnxruntime($|-)|transformers$|scikit-learn$)")
 names = sorted({entry.get("name", "") for entry in document["resolution"].values() if pattern.match(entry.get("name", ""))})
 print(", ".join(names))
-')"
-if [[ -n "$prohibited_packages" ]]; then
-  echo "CPU dependency graph contains prohibited GPU or ML packages: $prohibited_packages" >&2
-  exit 1
+  ')"
+  if [[ -n "$prohibited_packages" ]]; then
+    echo "CPU dependency graph contains prohibited GPU or ML packages: $prohibited_packages" >&2
+    exit 1
+  fi
+
+  export AUTPLAY_RUNTIME_AUTH_SECRET_FILE="$repo_root/server/pyproject.toml"
+  export AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE="$repo_root/pyproject.toml"
+  docker compose -p "$compose_project" -f "$compose_file" -f "$compose_runtime_file" \
+    --profile runtime config --quiet
+}
+
+if [[ -z $shard || $shard == core ]]; then
+  check_server_static
 fi
 
-export AUTPLAY_RUNTIME_AUTH_SECRET_FILE="$repo_root/server/pyproject.toml"
-export AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE="$repo_root/pyproject.toml"
-docker compose -p "$compose_project" -f "$compose_file" -f "$compose_runtime_file" \
-  --profile runtime config --quiet
-
-if [[ $server_only -eq 0 ]]; then
+if [[ -z $mode ]]; then
   uv lock --project gpu --check
   uv run --project gpu --frozen python -m ruff check --config gpu/pyproject.toml gpu/src gpu/tests
   uv run --project gpu --frozen python -m ruff format --check --config gpu/pyproject.toml gpu/src gpu/tests
@@ -137,10 +170,7 @@ if [[ $server_only -eq 0 ]]; then
   uv run --project tools/local_music_acquisition --frozen python -m pytest \
     -c tools/local_music_acquisition/pyproject.toml tools/local_music_acquisition/tests
 
-  ./gradlew "-Dorg.gradle.java.home=$JAVA_HOME" --no-daemon --console=plain \
-    --max-workers=1 --dependency-verification=strict \
-    :shared:domain:jvmTest :shared:application:jvmTest :shared:ui:jvmTest \
-    lintDebug testDebugUnitTest assembleDebug assembleTrustedLan assembleRelease
+  check_android
 fi
 
 if [[ -n "$(docker ps -a --filter "label=com.docker.compose.project=$compose_project" --format '{{.ID}}')" ]] || \
@@ -195,9 +225,13 @@ if (( published_port < 1 || published_port > 65535 )); then
 fi
 export AUTPLAY_TEST_DATABASE_URL="postgresql+psycopg://autplay:autplay_dev_only@127.0.0.1:${published_port}/autplay"
 
-if [[ $server_only -eq 0 ]]; then
+if [[ -z $mode ]]; then
   uv run --project gpu/training --frozen python -m pytest \
     -c gpu/training/pyproject.toml gpu/training/tests
 fi
 
-uv run --project server --frozen python -m pytest -c server/pyproject.toml server/tests
+pytest_options=()
+if [[ -n $shard ]]; then
+  pytest_options=(--ci-shard "$shard" --durations=25)
+fi
+uv run --project server --frozen python -m pytest -c server/pyproject.toml server/tests "${pytest_options[@]}"

@@ -1,6 +1,8 @@
 package app.autplay
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import android.content.Context
+import android.database.SQLException
 import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -18,6 +20,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
 data class ArtistOverview(
@@ -48,6 +51,17 @@ internal fun decodeArtistOverview(artist: String, json: JsonObject, saved: Artis
 
 internal data class ArtistOverviewState(val page: ArtistOverview?, val loading: Boolean)
 
+internal fun artistOverviewCacheKey(user: String, artist: String) = "$user:ARTIST-OVERVIEW-1:$artist"
+
+internal const val ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS = 8_000L
+
+// Catalogue requests can continue when sync or a library query occupies the local database.
+internal suspend fun <T> tryCatalogCache(access: suspend () -> T): T? = try {
+    withDatabaseTimeoutOrNull(1_500L) { access() }
+} catch (_: SQLException) {
+    null
+}
+
 @Composable
 internal fun rememberArtistOverview(context: Context, binding: ClientEventBinding?, artist: String?): ArtistOverviewState {
     val recent = remember(binding) { LruCache<String, Pair<Long, ArtistOverview>>(8) }
@@ -59,10 +73,10 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
     LaunchedEffect(binding, artist) {
         if (binding == null || artist == null) return@LaunchedEffect
         val profile = binding.serverProfileId.value
-        val key = "${binding.userId.value}:ARTIST-OVERVIEW-1:$artist"
+        val key = artistOverviewCacheKey(binding.userId.value, artist)
         val dao = AutPlayRuntime.database(context).catalogProjectionDao()
         try {
-            val cached = saved ?: dao.catalogPage(profile, key)?.let { row ->
+            val cached = saved ?: tryCatalogCache { dao.catalogPage(profile, key) }?.let { row ->
                 withContext(Dispatchers.Default) {
                     runCatching { row.observedAtMs to decodeArtistOverview(artist, Json.parseToJsonElement(row.document).jsonObject) }.getOrNull()
                 }
@@ -87,7 +101,9 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
                 val previous = state.page
                 val updated = withContext(Dispatchers.Default) {
                     val json = try {
-                        server.artistOverview(artist, previous?.baselineId)
+                        withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                            server.artistOverview(artist, previous?.baselineId)
+                        } ?: return@withContext null
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) {
                         if (error !is java.io.IOException && (error !is ServerFeatureHttpException ||
@@ -108,8 +124,10 @@ internal fun rememberArtistOverview(context: Context, binding: ClientEventBindin
                 val (page, document) = updated
                 val now = System.currentTimeMillis()
                 publish(now, page)
-                dao.putCatalogPage(CatalogPage(profile, key, document, now))
-                dao.trimCatalogPages(profile)
+                tryCatalogCache {
+                    dao.putCatalogPage(CatalogPage(profile, key, document, now))
+                    dao.trimCatalogPages(profile)
+                }
                 if (!page.refreshing) {
                     delay(3_600_000L)
                     retryDelay = 15_000L

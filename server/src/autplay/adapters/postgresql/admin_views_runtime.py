@@ -31,6 +31,10 @@ class SqlAlchemyAdminViewService:
         self._sessions = sessions
         self._disk = VaultDiskSampler(vault_root) if vault_root is not None else None
 
+    async def keep_disk_sample_fresh(self) -> None:
+        if self._disk is not None:
+            await self._disk.keep_fresh()
+
     def dashboard(self, actor: WebActor) -> AdminDashboard:
         with self._sessions() as session:
             value = AdminViewService(PostgreSqlAdminViews(session)).dashboard(actor)

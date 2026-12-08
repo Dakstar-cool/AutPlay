@@ -9,7 +9,7 @@ import app.autplay.playback.isResolvedPlaybackSource
 internal interface PlaybackCommandPort {
     val mediaId: String?
     val sourceAvailable: Boolean
-    val isPlaying: Boolean
+    val hasPlayIntent: Boolean
     var shuffleModeEnabled: Boolean
     fun cycleTrackRepeat(entry: String)
 
@@ -28,8 +28,8 @@ internal class MediaControllerCommandPort(
         get() = controller.currentMediaItem?.mediaId
     override val sourceAvailable: Boolean
         get() = controller.currentMediaItem.isResolvedPlaybackSource()
-    override val isPlaying: Boolean
-        get() = controller.isPlaying
+    override val hasPlayIntent: Boolean
+        get() = controller.playWhenReady && controller.playbackState != Player.STATE_ENDED
     override var shuffleModeEnabled: Boolean
         get() = controller.shuffleModeEnabled
         set(value) {
@@ -72,8 +72,9 @@ internal object PlaybackCommandBoundary {
     }
 
     fun togglePlayPause(port: PlaybackCommandPort, context: ActiveQueueContext): Boolean {
+        if (port.hasPlayIntent) return pauseForDismissal(port, context)
         if (!isAllowed(port, context, Player.COMMAND_PLAY_PAUSE)) return false
-        if (port.isPlaying) port.pause() else port.play()
+        port.play()
         return true
     }
 

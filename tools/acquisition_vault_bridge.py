@@ -177,15 +177,16 @@ def verify_audio(receipt: Receipt) -> None:
         raise ReceiptError("receipt_changed_during_validation")
 
 
-def save(path: Path, value: dict[str, Any]) -> None:
+def save(path: Path, value: dict[str, Any], *, durable: bool = True) -> None:
     temporary = path.with_suffix(".tmp")
     with temporary.open("w", encoding="utf-8") as handle:
         json.dump(value, handle, sort_keys=True)
-        handle.flush()
-        os.fsync(handle.fileno())
+        if durable:
+            handle.flush()
+            os.fsync(handle.fileno())
     temporary.replace(path)
-    if sys.platform == "win32":
-        return  # Directory fsync is unavailable; the file and atomic replace are durable.
+    if not durable or sys.platform == "win32":
+        return
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)
@@ -666,7 +667,10 @@ class PlaylistCatalogPublisher:
         self.backend.authorize()
         return self.provider.search(query)
 
-    def acquire(self, candidate, context, *, supplemental, original_guard=None):
+    def acquire(
+        self, candidate, context, *, supplemental, original_guard=None,
+        release_recording_mbid: str | None = None,
+    ):
         from autplay.adapters.internet_music import InternetMusicProviderError
         from autplay.application.playlist_vault import catalog_match, in_vault
         from autplay.adapters.postgresql.shared_catalog import publish_bridge_catalog, PUBLISHED_AUDIO
@@ -687,6 +691,12 @@ class PlaylistCatalogPublisher:
             try:
                 if original_guard:
                     original_guard()
+                elif release_recording_mbid:
+                    from autplay.adapters.postgresql.popular_releases import published_release_recording
+
+                    with self.backend.sessions() as session:
+                        if found := published_release_recording(session, release_recording_mbid):
+                            return found
                 else:
                     with self.backend.sessions() as session:
                         found = catalog_match(session, artist, title, candidate["duration_ms"])
@@ -810,18 +820,57 @@ class PlaylistCatalogPublisher:
         })
 
 
-def playlist_worker(backend, root, stop, watcher):
+def playlist_worker(backend, root, stop, watcher, release_config=None):
     from autplay.application.music_preservation import PRESERVE
     from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
     from autplay.adapters.system import Uuid7Generator
-    from autplay.application.playlist_vault import PLAYLIST_ARTIST, PLAYLIST_PLAN, PLAYLIST_TRACK, PlaylistVaultHandler
+    from autplay.application.playlist_vault import (
+        COLLECTION_TRACK, FAVORITES_ARTIST, FAVORITES_PLAN, PLAYLIST_ARTIST, PLAYLIST_PLAN,
+        PLAYLIST_TRACK, PlaylistVaultHandler,
+    )
     from autplay.entrypoints.worker_cpu import build_cpu_worker
     from sqlalchemy import text
     from sqlalchemy.exc import OperationalError
 
     publisher = PlaylistCatalogPublisher(backend, root, stop)
     handler = PlaylistVaultHandler(backend.sessions, publisher.search, publisher.acquire)
-    handlers = {key: handler for key in (PLAYLIST_TRACK, PLAYLIST_ARTIST, PLAYLIST_PLAN)}
+    handlers = {
+        key: handler for key in (
+            COLLECTION_TRACK, FAVORITES_PLAN, FAVORITES_ARTIST, PLAYLIST_TRACK, PLAYLIST_ARTIST,
+            PLAYLIST_PLAN,
+        )
+    }
+    release_worker = None
+    if release_config is not None:
+        from autplay.adapters.postgresql.popular_releases import PostgresPopularReleaseQueue
+        from autplay.application.popular_releases import (
+            POPULAR_RELEASE_JOB, PopularReleaseHandler, read_release_settings,
+        )
+
+        def release_enabled():
+            try:
+                return read_release_settings(release_config).auto_download
+            except (OSError, ValueError, TypeError, KeyError):
+                return False
+
+        release_queue = PostgresPopularReleaseQueue(backend.sessions, backend.owner)
+
+        def acquire_release(candidate, context, *, track):
+            return publisher.acquire(
+                candidate, context, supplemental=True, release_recording_mbid=track.recording_mbid,
+            )
+
+        release_handler = PopularReleaseHandler(
+            owner=backend.owner, search=publisher.provider.search_for_popular_release,
+            acquire=acquire_release,
+            present=release_queue.present, authorize=backend.authorize,
+            enabled=release_enabled,
+            policy=lambda: read_release_settings(release_config).policy,
+        )
+        release_worker = build_cpu_worker(
+            uow_factory=SqlAlchemyJobUnitOfWorkFactory(backend.sessions, claim_owner=backend.owner),
+            ids=Uuid7Generator(), handlers={POPULAR_RELEASE_JOB: release_handler},
+        )
     worker = build_cpu_worker(uow_factory=SqlAlchemyJobUnitOfWorkFactory(backend.sessions),
                               ids=Uuid7Generator(), handlers=handlers)
     originals_worker = build_cpu_worker(
@@ -835,7 +884,9 @@ def playlist_worker(backend, root, stop, watcher):
                 enabled = session.scalar(text("""SELECT EXISTS(SELECT FROM identity.source_provider
                     WHERE provider_key='autplay.server-catalog' AND enabled AND deleted_at IS NULL AND 'STREAM'=ANY(capabilities))"""))
             if originals_worker.run_once().outcome.value == "IDLE" and enabled:
-                worker.run_once()
+                if (worker.run_once().outcome.value == "IDLE" and release_worker is not None
+                        and release_enabled()):
+                    release_worker.run_once()
         except OperationalError:
             enabled = False
             print("playlist catalog database unavailable", file=sys.stderr, flush=True)
@@ -852,6 +903,25 @@ def preservation_scans(watcher, stop):
         stop.wait(60)
 
 
+def popular_release_scans(backend, config, report, stop):
+    from autplay.adapters.postgresql.popular_releases import PostgresPopularReleaseQueue
+    from autplay.application.popular_releases import PopularReleaseWatcher, scan_releases
+    from sqlalchemy.exc import SQLAlchemyError
+
+    watcher = PopularReleaseWatcher(
+        config, report, PostgresPopularReleaseQueue(backend.sessions, backend.owner),
+        backend.authorize,
+        scan=lambda settings, today: scan_releases(settings, today, stop=stop.is_set),
+        downloads_enabled=lambda: backend.playlist_downloads_enabled,
+    )
+    while not stop.is_set():
+        try:
+            watcher.tick()
+        except (OSError, ValueError, TypeError, KeyError, SQLAlchemyError):
+            print("popular release scan unavailable", file=sys.stderr, flush=True)
+        stop.wait(60)
+
+
 def main() -> int:
     if sys.platform == "win32":
         raise ReceiptError("bridge_platform_unsupported")
@@ -864,7 +934,11 @@ def main() -> int:
     parser.add_argument("--provision-device", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--max-active", type=int, default=16, choices=range(1, 65))
+    parser.add_argument("--popular-releases-config", type=Path)
     args = parser.parse_args()
+    if args.popular_releases_config is not None:
+        from autplay.application.popular_releases import read_release_settings
+        read_release_settings(args.popular_releases_config)
     os.umask(0o077)
     args.state.mkdir(parents=True, exist_ok=True)
     lock = (args.state / "bridge.lock").open("a")
@@ -877,11 +951,20 @@ def main() -> int:
     from autplay.application.music_preservation import PreservationWatcher
 
     watcher = PreservationWatcher(backend.sessions, backend.owner, args.state / "preservation")
-    playlist_executor = ThreadPoolExecutor(max_workers=2)
+    playlist_executor = ThreadPoolExecutor(max_workers=3)
     monitor = None if args.once else playlist_executor.submit(preservation_scans, watcher, playlist_stop)
+    release_monitor = None
+    if args.popular_releases_config is not None and not args.once:
+        release_monitor = playlist_executor.submit(
+            popular_release_scans, backend, args.popular_releases_config,
+            args.state / "popular-releases" / "report.json", playlist_stop,
+        )
     playlist_task = None
     if backend.playlist_downloads_enabled and not args.once:
-        playlist_task = playlist_executor.submit(playlist_worker, backend, args.state / "playlist-audio", playlist_stop, watcher)
+        playlist_task = playlist_executor.submit(
+            playlist_worker, backend, args.state / "playlist-audio", playlist_stop, watcher,
+            args.popular_releases_config,
+        )
     stopping = False
 
     def stop(_signal: int, _frame: Any) -> None:
@@ -900,15 +983,23 @@ def main() -> int:
     ready_at: dict[str, float] = {}
     once_submitted: set[str] = set()
     once_keys: list[str] | None = None
-    next_scan = next_summary = scan_seconds = 0.0
+    selected: list[str] = []
+    refresh_selection = True
+    logged_status: dict[str, Any] | None = None
+    next_scan = next_summary = next_status_log = scan_seconds = 0.0
     invalid = 0
     while not stopping or in_flight:
         if monitor is not None and monitor.done():
             monitor.result()
+        if release_monitor is not None and release_monitor.done():
+            release_monitor.result()
         if playlist_task is not None and playlist_task.done():
             playlist_task.result()
         now = time.monotonic()
-        for key, updated in completed_work(in_flight).items():
+        completed = completed_work(in_flight)
+        if completed:
+            refresh_selection = True
+        for key, updated in completed.items():
             # Persist each result immediately. A slow sibling cannot delay playback
             # publication, checkpoint durability, or an already finished import.
             unchanged = checkpoints[key] == updated
@@ -936,7 +1027,12 @@ def main() -> int:
                         invalid += 1
             scan_seconds = time.monotonic() - scan_started
             next_scan = time.monotonic() + 2.0
-        active = select_work(receipts, checkpoints, args.max_active)
+            # The next scan also picks up metadata retries whose delay expired.
+            refresh_selection = True
+        if refresh_selection:
+            selected = select_work(receipts, checkpoints, args.max_active)
+            refresh_selection = False
+        active = selected
         if args.once:
             if once_keys is None:
                 once_keys = active
@@ -964,8 +1060,7 @@ def main() -> int:
         if args.once and once_keys is not None and set(once_keys) <= once_submitted:
             stopping = True
         if now >= next_summary or stopping:
-            summary = {
-                "observed_at": time.time(),
+            status = {
                 "receipts": len(receipts),
                 "invalid_receipts": invalid,
                 "waiting": sum(key not in checkpoints for key in receipts),
@@ -977,11 +1072,15 @@ def main() -> int:
                         if v["state"] == "PUBLISHED"
                     )
                 ),
-                "scan_seconds": round(scan_seconds, 3),
                 "in_flight": len(in_flight),
             }
-            save(args.state / "status.json", summary)
-            print(json.dumps(summary), flush=True)
+            summary = {"observed_at": time.time(), "scan_seconds": round(scan_seconds, 3), **status}
+            # This snapshot is regenerated from the durable checkpoints on startup.
+            save(args.state / "status.json", summary, durable=False)
+            if stopping or status != logged_status or now >= next_status_log:
+                print(json.dumps(summary), flush=True)
+                logged_status = status
+                next_status_log = now + 30.0
             next_summary = now + 2.0
         if in_flight:
             wait(tuple(in_flight.values()), timeout=0.25, return_when=FIRST_COMPLETED)

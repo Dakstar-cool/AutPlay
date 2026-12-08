@@ -5,12 +5,18 @@ import app.autplay.data.local.AutPlayDatabase
 import kotlinx.serialization.json.*
 
 /** Read the full ordered list and its labels within the same Room snapshot. */
-suspend fun playlistPublication(database: AutPlayDatabase, playlistId: String, profile: String): JsonObject =
+suspend fun playlistPublication(
+    database: AutPlayDatabase,
+    playlistId: String,
+    profile: String,
+    hiddenEntries: Set<String> = emptySet(),
+): JsonObject =
     database.withReadTransaction {
         val detail = checkNotNull(CoreProductRepository(database).playlistDetail(
             playlistId, profile, SharedPlaylist.MAX_ENTRIES + 1))
         require(detail.playlistType == "MANUAL" && detail.entries.size <= SharedPlaylist.MAX_ENTRIES)
-        val unique = detail.entries.distinctBy { it.localUserTrackRefId }
+        val entries = detail.entries.filterNot { it.localPlaylistEntryId in hiddenEntries }
+        val unique = entries.distinctBy { it.localUserTrackRefId }
         val indices = unique.mapIndexed { index, row -> row.localUserTrackRefId to index }.toMap()
         val refs = indices.keys.chunked(500).flatMap { database.libraryDao().trackRefs(it, it.size) }
             .filter { it.serverProfileId == profile && it.deletedAtMs == null }.associateBy { it.localUserTrackRefId }
@@ -29,6 +35,6 @@ suspend fun playlistPublication(database: AutPlayDatabase, playlistId: String, p
                     })
                 }
             }
-            putJsonArray("entries") { detail.entries.forEach { add(indices.getValue(it.localUserTrackRefId)) } }
+            putJsonArray("entries") { entries.forEach { add(indices.getValue(it.localUserTrackRefId)) } }
         }
     }

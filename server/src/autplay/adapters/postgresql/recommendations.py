@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -26,6 +26,8 @@ from autplay.application.recommendations import (
 )
 from autplay.domain.artist_affinity import snapshot_artist_acts
 from autplay.domain.recommendations import (
+    FAVORITES_PLAYBACK_SOURCE,
+    SHORT_TERM_EXPIRY_MS,
     CandidateContribution,
     ComponentVersionRef,
     JsonValue,
@@ -38,6 +40,7 @@ from autplay.domain.recommendations import (
     RecommendationSnapshotRef,
     RecommendationSurface,
     SnapshotTrack,
+    decode_recommendation_exclusions,
 )
 
 from .artist_onboarding import starter_evidence
@@ -48,11 +51,17 @@ from .models import (
     RecommendationPipelineVersionRow,
     RecommendationRequestRow,
 )
-from .recommendation_credits import credit_acts
+from .recommendation_credits import credit_acts, unstructured_credit_keys
 from .sona_native_capture import SqlAlchemySonaNativeCapture
 
 _MAX_SNAPSHOT_TRACKS = RECOMMENDATION_MAX_SNAPSHOT_TRACKS
 _SNAPSHOT_CLEANUP_BATCH = 100
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturedSnapshot:
+    snapshot: RecommendationInputSnapshot
+    canonical_input: bytes
 
 
 class SqlAlchemyRecommendationRuntime:
@@ -69,24 +78,38 @@ class SqlAlchemyRecommendationRuntime:
         self._snapshot_policy_version = snapshot_policy_version
         self._snapshot_limit = recommendation_snapshot_limit(snapshot_policy_version)
 
-    def capture(self, user_id: UUID, *, retained_until: datetime) -> RecommendationInputSnapshot:
+    def capture(
+        self, user_id: UUID, *, retained_until: datetime, include_short_term_interest: bool = False
+    ) -> RecommendationInputSnapshot:
         """Capture one bounded immutable ACL/catalog/history snapshot."""
         with self._sessions() as session:
             # Keep the catalog/history rows and their watermark on one MVCC view.
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-            snapshot = self._capture_in_session(session, user_id, retained_until=retained_until)
+            captured = self._capture_in_session(
+                session,
+                user_id,
+                retained_until=retained_until,
+                include_short_term_interest=include_short_term_interest,
+            )
             session.commit()
-            return snapshot
+            return captured.snapshot
 
     def preview_snapshot(self, user_id: UUID, now: datetime) -> RecommendationInputSnapshot:
         """Use the same snapshot inputs without retaining sharing activity or training traces."""
         with self._sessions() as session:
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-            return self._capture_in_session(session, user_id, retained_until=now, persist=False)
+            captured = self._capture_in_session(session, user_id, retained_until=now, persist=False)
+            return captured.snapshot
 
     def _capture_in_session(
-        self, session: Session, user_id: UUID, *, retained_until: datetime, persist: bool = True
-    ) -> RecommendationInputSnapshot:
+        self,
+        session: Session,
+        user_id: UUID,
+        *,
+        retained_until: datetime,
+        persist: bool = True,
+        include_short_term_interest: bool = False,
+    ) -> _CapturedSnapshot:
         if persist:
             session.execute(
                 text(_PURGE_EXPIRED_TEMPORAL_SNAPSHOTS_SQL),
@@ -96,10 +119,14 @@ class SqlAlchemyRecommendationRuntime:
                 text(_PURGE_EXPIRED_SNAPSHOTS_SQL),
                 {"user_id": user_id, "limit": _SNAPSHOT_CLEANUP_BATCH},
             )
-        rows = session.execute(
-            text(_SNAPSHOT_SQL if self._snapshot_policy_version == "1" else _SNAPSHOT_SQL_V2),
-            {"user_id": user_id, "limit": self._snapshot_limit},
-        ).mappings()
+        params: dict[str, object] = {"user_id": user_id, "limit": self._snapshot_limit}
+        sql = _SNAPSHOT_SQL if self._snapshot_policy_version == "1" else _SNAPSHOT_SQL_V2
+        if self._snapshot_policy_version in {"4", "5"} and include_short_term_interest:
+            sql = _SNAPSHOT_SQL_V4
+            params.update(
+                favorites_source=FAVORITES_PLAYBACK_SOURCE, expiry_ms=SHORT_TERM_EXPIRY_MS
+            )
+        rows = session.execute(text(sql), params).mappings()
         tracks = tuple(_track_from_mapping(row) for row in rows)
         # Historical V1 captures can run before the artist onboarding schema exists.
         weights, published = (
@@ -113,6 +140,9 @@ class SqlAlchemyRecommendationRuntime:
             prioritized = sorted(
                 by_id.values(),
                 key=lambda track: (
+                    track.favorites_play_age_ms
+                    if track.favorites_play_age_ms is not None
+                    else SHORT_TERM_EXPIRY_MS,
                     -weights.get(track.artist_key, 0),
                     -track.added_at_ms,
                     track.recording_id,
@@ -122,9 +152,21 @@ class SqlAlchemyRecommendationRuntime:
                 replace(track, starter_artist_weight=weights.get(track.artist_key, 0))
                 for track in sorted(prioritized, key=lambda track: track.recording_id)
             )
-        if self._snapshot_policy_version == "3":
-            acts = credit_acts(session, {track.artist_key for track in tracks})
+        if self._snapshot_policy_version in {"3", "4", "5"}:
+            credits = {track.artist_key for track in tracks}
+            acts = credit_acts(session, credits)
             tracks = tuple(replace(t, artist_acts=acts.get(t.artist_key, ())) for t in tracks)
+            if self._snapshot_policy_version == "5":
+                fallback = unstructured_credit_keys(session, credits - acts.keys())
+                tracks = tuple(
+                    replace(
+                        track,
+                        diversity_artist_key=track.artist_acts[0]
+                        if track.artist_acts
+                        else fallback.get(track.artist_key),
+                    )
+                    for track in tracks
+                )
         watermark = int(
             session.scalar(
                 text(
@@ -168,7 +210,7 @@ class SqlAlchemyRecommendationRuntime:
             )
             session.add(row)
             session.flush()
-        return RecommendationInputSnapshot(
+        snapshot = RecommendationInputSnapshot(
             RecommendationSnapshotRef(
                 snapshot_id,
                 input_digest.hexdigest(),
@@ -181,6 +223,7 @@ class SqlAlchemyRecommendationRuntime:
             retained_until,
             self._snapshot_policy_version,
         )
+        return _CapturedSnapshot(snapshot, encoded)
 
     def load(self, user_id: UUID, snapshot_id: UUID) -> RecommendationInputSnapshot | None:
         """Load an unexpired retained snapshot without substituting current state."""
@@ -321,6 +364,7 @@ class SqlAlchemyRecommendationRuntime:
         *,
         retained_until: datetime,
         serve: Callable[[RecommendationInputSnapshot], RecommendationResponse],
+        include_short_term_interest: bool = False,
     ) -> RecommendationResponse:
         """A failure leaves no original-request trace or partial capture behind."""
         with self._sessions() as session, session.begin():
@@ -331,13 +375,22 @@ class SqlAlchemyRecommendationRuntime:
                 if capture is not None and not query.shadow
                 else None
             )
-            snapshot = self._capture_in_session(
-                session, query.user_id, retained_until=retained_until
+            captured = self._capture_in_session(
+                session,
+                query.user_id,
+                retained_until=retained_until,
+                include_short_term_interest=include_short_term_interest,
             )
-            response = serve(snapshot)
+            response = serve(captured.snapshot)
             self._save_in_session(session, response)
             if capture is not None and revision is not None:
-                capture.save(session, response, snapshot, revision)
+                capture.save(
+                    session,
+                    response,
+                    captured.snapshot,
+                    revision,
+                    canonical_input=captured.canonical_input,
+                )
             return response
 
     def exact(self, user_id: UUID, request_id: UUID) -> RecommendationResponse | None:
@@ -513,6 +566,9 @@ def _query_from_document(value: Mapping[str, JsonValue]) -> RecommendationQuery:
         schema_version=_integer(value, "schema_version"),
         canonicalization_version=_integer(value, "canonicalization_version"),
         shadow=_boolean(value, "shadow"),
+        excluded_recording_ids=decode_recommendation_exclusions(
+            value.get("exclude_recording_ids", [])
+        ),
     )
 
 
@@ -631,6 +687,7 @@ def _track_from_mapping(value: RowMapping) -> SnapshotTrack:
         ),
         owner_identity_decision_id=cast(UUID | None, value.get("owner_identity_decision_id")),
         verified_audio_variant_id=cast(UUID | None, value.get("verified_audio_variant_id")),
+        favorites_play_age_ms=cast(int | None, value.get("favorites_play_age_ms")),
     )
 
 
@@ -661,6 +718,8 @@ def _track_from_document(value: Mapping[str, JsonValue]) -> SnapshotTrack:
         _optional_uuid(value, "verified_audio_variant_id"),
         _integer(value, "starter_artist_weight") if "starter_artist_weight" in value else 0,
         snapshot_artist_acts(value.get("artist_acts", [])),
+        _optional_integer(value, "favorites_play_age_ms"),
+        _string(value, "diversity_artist_key") if "diversity_artist_key" in value else None,
     )
 
 
@@ -716,7 +775,7 @@ def _canonical_bytes(value: dict[str, JsonValue]) -> bytes:
         raise ValueError("recommendation persistence document is invalid") from error
 
 
-_SNAPSHOT_SQL = """
+_SNAPSHOT_CATALOG_SQL = """
 WITH portable_preferences AS (
     SELECT DISTINCT ON (ref.recording_id)
            ref.recording_id, signal.updated_at,
@@ -866,7 +925,13 @@ WITH portable_preferences AS (
            added_at_ms, release_date_ordinal
     FROM combined
     ORDER BY recording_id, source_priority, added_at_ms DESC
-), selected AS (
+)
+"""
+
+_SNAPSHOT_SQL = (
+    _SNAPSHOT_CATALOG_SQL
+    + """,
+selected AS (
     SELECT *
     FROM deduped
     ORDER BY added_at_ms DESC, recording_id
@@ -880,13 +945,42 @@ SELECT
 FROM selected
 ORDER BY recording_id
 """
+)
+
+_SNAPSHOT_SQL_WITH_FAVORITES = (
+    _SNAPSHOT_CATALOG_SQL
+    + """,
+favorite_recency AS (
+    SELECT coalesce(listen.recording_id, ref.recording_id) AS recording_id,
+           floor(extract(epoch FROM (transaction_timestamp() - max(listen.started_at)))
+                 * 1000)::bigint AS favorites_play_age_ms
+    FROM library.listening_event listen
+    JOIN sync.sync_event event ON event.event_id = listen.listening_event_id
+                              AND event.user_id = listen.user_id
+    JOIN library.user_track_ref ref ON ref.user_track_ref_id = listen.user_track_ref_id
+                                   AND ref.user_id = listen.user_id AND ref.deleted_at IS NULL
+    WHERE listen.user_id = :user_id
+      AND listen.started_at > transaction_timestamp()
+                              - CAST(:expiry_ms AS bigint) * interval '1 millisecond'
+      AND listen.started_at <= transaction_timestamp()
+      AND listen.event_origin = 'ORGANIC' AND listen.recommendation_request_id IS NULL
+      AND NOT listen.excluded_from_taste
+      AND event.event_type = 'LISTENING_EVENT_RECORDED'
+      AND event.payload ->> 'playback_source' = :favorites_source
+    GROUP BY coalesce(listen.recording_id, ref.recording_id)
+)
+SELECT deduped.*, recency.favorites_play_age_ms
+FROM deduped
+LEFT JOIN favorite_recency recency ON recency.recording_id = deduped.recording_id
+                                 AND NOT deduped.excluded AND deduped.preference <> 'DISLIKED'
+ORDER BY recency.favorites_play_age_ms NULLS LAST, deduped.added_at_ms DESC, deduped.recording_id
+LIMIT :limit
+"""
+)
 
 # Preserve V1 selection and ordering verbatim for historical replay. Evidence is
 # evaluated in the same MVCC snapshot, only for the explicitly bounded V2 universe.
-_SNAPSHOT_SQL_V2 = (
-    "WITH selected_tracks AS ("
-    + _SNAPSHOT_SQL
-    + """
+_SNAPSHOT_VERIFIED_AUDIO_SQL = """
 )
 SELECT selected_tracks.*, decision.decision_id AS owner_identity_decision_id,
        audio.audio_variant_id AS verified_audio_variant_id
@@ -932,6 +1026,10 @@ LEFT JOIN LATERAL (
 ) audio ON true
 ORDER BY selected_tracks.recording_id
 """
+
+_SNAPSHOT_SQL_V2 = "WITH selected_tracks AS (" + _SNAPSHOT_SQL + _SNAPSHOT_VERIFIED_AUDIO_SQL
+_SNAPSHOT_SQL_V4 = (
+    "WITH selected_tracks AS (" + _SNAPSHOT_SQL_WITH_FAVORITES + _SNAPSHOT_VERIFIED_AUDIO_SQL
 )
 
 _PURGE_EXPIRED_TEMPORAL_SNAPSHOTS_SQL = """

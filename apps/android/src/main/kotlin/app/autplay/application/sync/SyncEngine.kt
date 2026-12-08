@@ -1,5 +1,6 @@
 package app.autplay.application.sync
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import androidx.room3.withWriteTransaction
 import app.autplay.application.search.refreshTrackSearch
 import app.autplay.application.library.projectMetadata
@@ -61,7 +62,7 @@ data class SyncStatus(
 }
 
 /** Transport values deliberately retain unknown event strings for safe deferred persistence. */
-data class SyncAck(val eventId: String, val outcome: String, val errorCode: String? = null, val retryAfterMs: Long? = null, val retryable: Boolean = false, val originalOutcome: String? = null, val aggregateType: String? = null, val aggregateLocalId: String? = null, val aggregateServerId: String? = null, val serverRowVersion: Long? = null, val redirectAliasServerId: String? = null, val redirectCanonicalServerId: String? = null)
+data class SyncAck(val eventId: String, val outcome: String, val errorCode: String? = null, val retryAfterMs: Long? = null, val retryable: Boolean = false, val originalOutcome: String? = null, val aggregateType: String? = null, val aggregateLocalId: String? = null, val aggregateServerId: String? = null, val serverRowVersion: Long? = null, val redirectAliasServerId: String? = null, val redirectCanonicalServerId: String? = null, val conflictServerSnapshot: String? = null)
 data class RemoteEvent(val eventId: String, val sequence: Long, val eventType: String, val schemaVersion: Int, val payloadJson: String, val aggregateType: String = "UNKNOWN", val aggregateServerId: String? = null, val serverRowVersion: Long? = null, val operation: String = "UPSERT", val tombstoneId: String? = null, val retainUntilMs: Long? = null, val redirectServerId: String? = null, val publishedAtMs: Long? = null)
 data class PullPage(val nextCursor: String, val hasMore: Boolean, val events: List<RemoteEvent>, val personalLibraryVersion: Int = 0)
 data class BootstrapPage(val snapshotId: String, val nextPageToken: String?, val snapshotCursor: String?, val hasMore: Boolean, val events: List<RemoteEvent>, val personalLibraryVersion: Int = 0)
@@ -96,6 +97,13 @@ class SyncCoordinator(
 
     suspend fun runForWorker(binding: ClientEventBinding): SyncRunOutcome {
         val cursor = requireCursor(binding)
+        val attemptStartedAt = nowMs()
+        val profile = binding.serverProfileId.value
+        val previousStatus = database.syncDao().runtimeStatus(profile)
+        val lastSuccess = lastSuccessfulExchange(previousStatus, cursor.lastSyncAtMs)
+        suspend fun recordAttempt(error: String? = null, successAt: Long? = lastSuccess) =
+            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(profile, error, attemptStartedAt, successAt))
+
         try {
             transport.bind(binding)
             database.withWriteTransaction {
@@ -112,13 +120,16 @@ class SyncCoordinator(
             do {
                 val refreshed = requireCursor(binding)
                 val outcome = if (refreshed.bootstrapState != "READY") bootstrap(binding, refreshed) else pull(binding, refreshed)
-                if (!outcome.completed) return SyncRunOutcome.RETRY
+                if (outcome.retryReason != null) {
+                    recordAttempt(outcome.retryReason)
+                    return SyncRunOutcome.RETRY
+                }
                 hasMore = outcome.hasMore
                 pages++
             } while (hasMore && pages < MAX_DRAIN_PAGES)
             if (hasMore) {
                 // A healthy bounded page drain must not enter WorkManager's exponential retry.
-                database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, null, nowMs(), null))
+                recordAttempt()
                 return SyncRunOutcome.CONTINUE
             }
             compact(binding)
@@ -126,26 +137,22 @@ class SyncCoordinator(
             // until both pending intents and in-flight leases have drained.
             val pending = database.journalDao().observePendingCount(cursor.journalLineageId).first() > 0
             if (pending) {
-                database.syncDao().upsertRuntimeStatus(
-                    SyncRuntimeStatusEntity(
-                        binding.serverProfileId.value,
-                        "PUSH_DRAIN_PENDING",
-                        nowMs(),
-                        null,
-                    ),
-                )
+                recordAttempt("PUSH_DRAIN_PENDING")
                 return SyncRunOutcome.RETRY
             }
-            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, null, nowMs(), nowMs()))
+            recordAttempt(successAt = nowMs())
             afterSync(binding)
             return SyncRunOutcome.COMPLETE
         } catch (error: CancellationException) {
             throw error
         } catch (error: java.io.IOException) {
-            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, "NETWORK_UNAVAILABLE", nowMs(), null))
+            recordAttempt("NETWORK_UNAVAILABLE")
             throw error
         } catch (error: IllegalStateException) {
-            database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, error.message?.take(100), nowMs(), null))
+            recordAttempt(error.message?.take(100) ?: "SYNC_ERROR")
+            throw error
+        } catch (error: Exception) {
+            recordAttempt("SYNC_ERROR")
             throw error
         }
     }
@@ -163,7 +170,7 @@ class SyncCoordinator(
             // Covers cancellation after the lease commit and during ACK application too.
             // ACKED rows are excluded by the lease predicate; a lost ACK is safe to replay.
             withContext(NonCancellable) {
-                kotlinx.coroutines.withTimeoutOrNull(5_000) {
+                withDatabaseTimeoutOrNull(5_000) {
                     database.withWriteTransaction { journal.releaseCancelledLease(cursor.journalLineageId, lease) }
                 }
             }
@@ -195,7 +202,8 @@ class SyncCoordinator(
                 if (error is IllegalStateException && error.message in setOf("SYNC_PROFILE_NOT_ACTIVE", "SYNC_NETWORK_POLICY_BLOCKED")) {
                     journal.releaseCancelledLease(cursor.journalLineageId, lease)
                 } else {
-                    leased.forEach { retry(cursor, it, lease, "NETWORK_UNAVAILABLE", null) }
+                    val connectionLost = error is java.io.IOException
+                    leased.forEach { retry(cursor, it, lease, "NETWORK_UNAVAILABLE", null, connectionLost) }
                 }
             }
             throw error
@@ -222,7 +230,15 @@ class SyncCoordinator(
                     "CONFLICT" -> {
                         // A conflict is recoverable user intent, not a dead letter and never retried blindly.
                         journal.finishAttempt(cursor.journalLineageId, event.eventId, lease, "CONFLICT", null, ack.errorCode ?: "POLICY_REVIEW")
-                        database.syncDao().upsertConflict(SyncConflictEntity(conflictId(binding.serverProfileId.value, event.eventId), binding.serverProfileId.value, event.aggregateType, event.aggregateLocalId, event.eventId, null, ack.errorCode ?: "POLICY_REVIEW", null, null, "OPEN", null, nowMs(), null))
+                        val profile = binding.serverProfileId.value
+                        val recordedOrder = event.eventType == "PLAYLIST_ENTRY_MOVED" && ack.aggregateServerId != null &&
+                            storePlaylistOrderConflict(profile, event.aggregateLocalId, ack.aggregateServerId,
+                                RemotePlaylistPosition.decode(ack.conflictServerSnapshot), event.eventId, null)
+                        if (!recordedOrder) {
+                            database.syncDao().upsertConflict(SyncConflictEntity(conflictId(profile, event.eventId),
+                                profile, event.aggregateType, event.aggregateLocalId, event.eventId, null,
+                                ack.errorCode ?: "POLICY_REVIEW", null, null, "OPEN", null, nowMs(), null))
+                        }
                     }
                     "REJECTED" -> if (!ack.retryable) {
                         journal.finishAttempt(cursor.journalLineageId, event.eventId, lease, "DEAD_LETTER", null, ack.errorCode)
@@ -239,13 +255,13 @@ class SyncCoordinator(
             transport.pull(binding, cursor.opaqueCursor)
         } catch (_: InvalidCursorException) {
             resetSnapshot(cursor)
-            return DrainOutcome(false, false)
+            return DrainOutcome(false, "SNAPSHOT_RESTART_PENDING")
         }
         if (minOf(2, page.personalLibraryVersion) > cursor.personalLibraryVersion) {
             resetSnapshot(cursor)
-            return DrainOutcome(true, true)
+            return DrainOutcome(true)
         }
-        return DrainOutcome(applyPage(binding, cursor, page), page.hasMore)
+        return DrainOutcome(page.hasMore, applyPage(binding, cursor, page))
     }
 
     private suspend fun resetSnapshot(cursor: SyncCursorEntity) {
@@ -274,14 +290,13 @@ class SyncCoordinator(
                     bootstrapSnapshotId = null, bootstrapState = "RESET_REQUIRED", updatedAtMs = nowMs(),
                 ))
             }
-            return DrainOutcome(false, false)
+            return DrainOutcome(false, "SNAPSHOT_RESTART_PENDING")
         }
         if (page.events.any { !isProjectionSupported(it) }) {
             database.withWriteTransaction {
                 page.events.filterNot(::isProjectionSupported).forEach { event -> database.syncDao().defer(DeferredServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, event.eventType, event.schemaVersion, event.payloadJson, nowMs(), "UPGRADE_REQUIRED")) }
-                database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, "UPGRADE_REQUIRED", nowMs(), null))
             }
-            return DrainOutcome(false, false)
+            return DrainOutcome(false, "UPGRADE_REQUIRED")
         }
         val applied = database.withWriteTransaction {
             if (awaitsCreateAck(cursor, page.events)) return@withWriteTransaction false
@@ -302,10 +317,13 @@ class SyncCoordinator(
             true
         }
         // Drain events committed after the snapshot high-water before declaring sync complete.
-        return DrainOutcome(applied, applied && (page.hasMore || page.personalLibraryVersion >= 2))
+        return DrainOutcome(
+            hasMore = applied && (page.hasMore || page.personalLibraryVersion >= 2),
+            retryReason = if (applied) null else "PUSH_DRAIN_PENDING",
+        )
     }
 
-    private suspend fun applyPage(binding: ClientEventBinding, cursor: SyncCursorEntity, page: PullPage): Boolean {
+    private suspend fun applyPage(binding: ClientEventBinding, cursor: SyncCursorEntity, page: PullPage): String? {
         val unsupported = page.events.filterNot(::isProjectionSupported)
         if (unsupported.isNotEmpty()) {
             // Preserve evidence but fail closed: cursor must not skip a page this client cannot apply.
@@ -313,19 +331,18 @@ class SyncCoordinator(
                 unsupported.forEach { event ->
                     database.syncDao().defer(DeferredServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, event.eventType, event.schemaVersion, event.payloadJson, nowMs(), "UNKNOWN_EVENT_VERSION"))
                 }
-                database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(binding.serverProfileId.value, "UPGRADE_REQUIRED", nowMs(), null))
             }
-            return false
+            return "UPGRADE_REQUIRED"
         }
         return database.withWriteTransaction {
-            if (awaitsCreateAck(cursor, page.events)) return@withWriteTransaction false
+            if (awaitsCreateAck(cursor, page.events)) return@withWriteTransaction "PUSH_DRAIN_PENDING"
             applyEvents(binding, page.events)
             database.syncDao().upsertCursor(cursor.copy(
                 opaqueCursor = page.nextCursor,
                 lastPulledServerSequence = maxOf(cursor.lastPulledServerSequence, page.events.maxOfOrNull { it.sequence } ?: cursor.lastPulledServerSequence),
                 lastSyncAtMs = nowMs(), updatedAtMs = nowMs(),
             ))
-            true
+            null
         }
     }
 
@@ -347,25 +364,32 @@ class SyncCoordinator(
     /** Unknown schema/type survives as deferred evidence; known event application is idempotent. */
     private suspend fun applyEvents(binding: ClientEventBinding, events: List<RemoteEvent>) {
         require(events.size <= PULL_BATCH_LIMIT)
+        val profile = binding.serverProfileId.value
+        val sync = database.syncDao()
+        val appliedIds = mutableListOf<String>()
         var previous = 0L
         events.forEach { event ->
             if (event.sequence > 0) {
                 // Server sequences are global; events filtered for this owner may legitimately gap.
                 require(event.sequence > previous) { "SERVER_SEQUENCE_NOT_ASCENDING" }
                 previous = event.sequence
+                // Deferred events must be replayed once a client supports them.
+                if (sync.isServerEventApplied(profile, event.eventId)) return@forEach
             }
+            check(applyProjection(binding, event)) { "PROJECTION_INCOMPLETE" }
             // Snapshot IDs identify aggregates. A track and its preference can have the same ID.
-            if (event.sequence > 0 && database.syncDao().isServerEventKnown(binding.serverProfileId.value, event.eventId)) return@forEach
-            if (isProjectionSupported(event)) {
-                check(applyProjection(binding, event)) { "PROJECTION_INCOMPLETE" }
-                if (event.sequence > 0) database.syncDao().markApplied(AppliedServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, nowMs()))
-            } else {
-                database.syncDao().defer(DeferredServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, event.eventType, event.schemaVersion, event.payloadJson, nowMs(), "UNKNOWN_EVENT_VERSION"))
+            if (event.sequence > 0) {
+                sync.markApplied(AppliedServerEventEntity(profile, event.eventId, event.sequence, nowMs()))
+                appliedIds += event.eventId
             }
         }
+        if (appliedIds.isNotEmpty()) sync.clearDeferred(profile, appliedIds)
     }
 
-    private fun isProjectionSupported(event: RemoteEvent): Boolean = event.schemaVersion == 1 && KNOWN_EVENT_TYPES.contains(event.eventType)
+    private fun isProjectionSupported(event: RemoteEvent): Boolean = event.schemaVersion == 1 && (
+        event.eventType in KNOWN_EVENT_TYPES || (event.eventType == COLLECTION_PROJECTED &&
+            event.operation == "UPSERT" && event.aggregateType in COLLECTION_AGGREGATES)
+        )
 
     /** Only CLEAN rows accept a remote projection. DIRTY rows retain local intent and get a conflict. */
     private suspend fun applyProjection(binding: ClientEventBinding, event: RemoteEvent): Boolean {
@@ -374,7 +398,9 @@ class SyncCoordinator(
             database.syncDao().insertInteractionFact(app.autplay.data.local.entity.RecommendationInteractionFactEntity(binding.serverProfileId.value, event.eventId, event.eventType, event.payloadJson, nowMs()))
             return true
         }
-        if (event.eventType == "USER_TRACK_PREFERENCE_SET" || event.eventType == "PORTABLE_TRACK_PREFERENCE_PROJECTED") {
+        if (event.eventType == "USER_TRACK_PREFERENCE_SET" || event.eventType == "PORTABLE_TRACK_PREFERENCE_PROJECTED" ||
+            (event.eventType == COLLECTION_PROJECTED && event.aggregateType == "USER_TRACK_PREFERENCE")
+        ) {
             return applyPreferenceProjection(binding, event)
         }
         if (event.eventType == "LISTENING_EVENT_RECORDED") return applyListeningProjection(binding, event)
@@ -404,12 +430,53 @@ class SyncCoordinator(
         }
         val local = localIdFor(binding.serverProfileId.value, event.aggregateType, serverId) ?: adoptServerAggregate(binding, event) ?: return false
         val dirty = isDirty(event.aggregateType, local)
+        if (event.aggregateType == "PLAYLIST_ENTRY" && event.operation == "UPSERT") {
+            val current = database.playlistDao().entry(local)?.serverRowVersion
+            val incoming = event.serverRowVersion
+            if (current != null && incoming != null) {
+                if (incoming < current) return true
+                if (dirty && incoming == current &&
+                    (event.sequence != 0L || !database.syncDao().hasLegacyPlaylistOrderConflict(profile, local))
+                ) return true
+            }
+            if (dirty && storePlaylistOrderConflict(profile, local, serverId,
+                    RemotePlaylistPosition.decode(event.payloadJson, incoming), null, event.eventId)
+            ) return true
+        }
         if (dirty) {
             database.syncDao().upsertConflict(SyncConflictEntity(conflictId(profile, event.eventId), profile, event.aggregateType, local, null, event.eventId, if (event.operation == "DELETE") "DELETE_VS_EDIT" else "STALE_VERSION", null, event.payloadJson, "OPEN", null, nowMs(), null))
             return true
         }
         if (event.operation == "UPSERT" && !applyPayloadProjection(event.aggregateType, local, event.payloadJson)) return false
         updateCleanVersion(event.aggregateType, local, event.serverRowVersion)
+        return true
+    }
+
+    private suspend fun storePlaylistOrderConflict(
+        profile: String,
+        entryId: String,
+        serverId: String,
+        position: RemotePlaylistPosition?,
+        localEventId: String?,
+        serverEventId: String?,
+    ): Boolean {
+        position ?: return false
+        val row = database.playlistDao().entry(entryId) ?: return false
+        if (row.serverProfileId != profile || row.serverPlaylistEntryId != serverId ||
+            row.removedAtMs != null || row.syncState != "DIRTY"
+        ) return false
+        val id = conflictId(profile, "playlist-order:$entryId")
+        val dao = database.syncDao()
+        val previous = dao.conflict(profile, id)
+        val oldPosition = RemotePlaylistPosition.decode(previous?.serverSnapshotJson)
+        if (oldPosition != null && (oldPosition.version > position.version ||
+                (oldPosition.version == position.version && previous?.status == "OPEN"))
+        ) return true
+        if (row.serverRowVersion?.let { position.version < it } == true) return true
+        val now = nowMs()
+        dao.upsertConflict(SyncConflictEntity(id, profile, "PLAYLIST_ENTRY", entryId, localEventId, serverEventId,
+            "PLAYLIST_ORDER", null, position.encode(), "OPEN", null, now, null))
+        dao.supersedeLegacyPlaylistOrderConflicts(profile, entryId, now)
         return true
     }
 
@@ -588,7 +655,15 @@ class SyncCoordinator(
             "USER_TRACK_REF" -> database.libraryDao().trackRef(local)?.let { database.libraryDao().upsertTrackRef(it.copy(serverUserTrackRefId = server ?: it.serverUserTrackRefId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
             "LIBRARY_ENTRY" -> database.libraryDao().entry(local)?.let { database.libraryDao().upsertEntry(it.copy(serverLibraryEntryId = server ?: it.serverLibraryEntryId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
             "PLAYLIST" -> database.playlistDao().playlist(local)?.let { database.playlistDao().upsertPlaylist(it.copy(serverPlaylistId = server ?: it.serverPlaylistId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
-            "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { database.playlistDao().upsertEntry(it.copy(serverPlaylistEntryId = server ?: it.serverPlaylistEntryId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
+            "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { row ->
+                val version = listOfNotNull(row.serverRowVersion, ack.serverRowVersion).maxOrNull()
+                database.playlistDao().upsertEntry(row.copy(
+                    serverPlaylistEntryId = server ?: row.serverPlaylistEntryId,
+                    serverRowVersion = version,
+                    syncState = if (row.lastLocalSequence == event.deviceSequence) "CLEAN" else row.syncState,
+                    serverProfileId = binding.serverProfileId.value,
+                ))
+            }
         }
         if (ack.redirectAliasServerId != null && ack.redirectCanonicalServerId != null) {
             database.syncDao().upsertRedirect(AggregateRedirectEntity(binding.serverProfileId.value, type, local, ack.redirectAliasServerId, local, ack.redirectCanonicalServerId, 0, nowMs()))
@@ -794,7 +869,8 @@ class SyncCoordinator(
     }
     private suspend fun applyListeningProjection(binding: ClientEventBinding, event: RemoteEvent): Boolean {
         val profile = binding.serverProfileId.value
-        if (database.historyDao().event(profile, event.eventId) != null) return true
+        if (database.historyDao().event(profile, event.eventId) != null ||
+            database.syncDao().isServerEventApplied(profile, event.eventId)) return true
         val library = database.libraryDao()
         val serverRef = payloadString(event.payloadJson, "server_user_track_ref_id")
         val track = serverRef?.let { library.trackRefByServerId(profile, it)?.localUserTrackRefId }
@@ -821,8 +897,15 @@ class SyncCoordinator(
         return true
     }
 
-    private suspend fun retry(cursor: SyncCursorEntity, event: OfflineJournalEventEntity, lease: String, code: String, retryAfterMs: Long?) {
-        val decision = SyncAttemptPolicy.afterRetry(event.attemptCount, retryAfterMs)
+    private suspend fun retry(
+        cursor: SyncCursorEntity,
+        event: OfflineJournalEventEntity,
+        lease: String,
+        code: String,
+        retryAfterMs: Long?,
+        connectionLost: Boolean = false,
+    ) {
+        val decision = SyncAttemptPolicy.afterRetry(event.attemptCount, retryAfterMs, connectionLost)
         database.journalDao().finishAttempt(cursor.journalLineageId, event.eventId, lease, decision.state, if (decision.state == "PENDING") nowMs() + decision.delayMs else null, code)
     }
 
@@ -856,12 +939,20 @@ class SyncCoordinator(
         const val MAX_ARTIST_CREDIT_NAMES = 1_000
         const val MAX_OWNER_RECORDING_PAGE = 100
         val OWNER_SCOPE_PATTERN = Regex("^[a-f0-9]{64}$")
+        const val COLLECTION_PROJECTED = "EXTERNAL_COLLECTION_PROJECTED"
+        val COLLECTION_AGGREGATES = setOf("USER_TRACK_REF", "LIBRARY_ENTRY", "USER_TRACK_PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY")
         val CATALOG_ARTIST_EVENT_TYPES = setOf("CATALOG_EDITION_TRACK_UPSERTED", "CATALOG_ARTIST_UPSERTED", "CATALOG_ARTIST_CREDIT_UPSERTED", "CATALOG_RECORDING_CREDIT_LINK_UPSERTED", "CATALOG_RELEASE_CREDIT_LINK_UPSERTED")
         val KNOWN_EVENT_TYPES = setOf("USER_TRACK_REF_CREATED", "USER_TRACK_REF_PATCHED", "LIBRARY_ENTRY_UPSERTED", "USER_TRACK_PREFERENCE_SET", "PORTABLE_TRACK_PREFERENCE_PROJECTED", "PLAYLIST_CREATED", "PLAYLIST_METADATA_PATCHED", "PLAYLIST_ENTRY_UPSERTED", "PLAYLIST_ENTRY_MOVED", "AGGREGATE_DELETED", "AGGREGATE_REDIRECT", "LISTENING_EVENT_RECORDED", "RECOMMENDATION_IMPRESSION_RECORDED", "RECOMMENDATION_FEEDBACK_RECORDED") + CATALOG_ARTIST_EVENT_TYPES
     }
 }
 
-private data class DrainOutcome(val completed: Boolean, val hasMore: Boolean)
+private data class DrainOutcome(val hasMore: Boolean, val retryReason: String? = null)
+
+private fun lastSuccessfulExchange(runtime: SyncRuntimeStatusEntity?, cursorSyncAt: Long?): Long? =
+    runtime?.lastSuccessAtMs ?: cursorSyncAt?.takeIf {
+        val attemptedAt = runtime?.lastAttemptAtMs
+        attemptedAt == null || it < attemptedAt
+    }
 
 /** Pure deterministic retry policy covered by host tests; immutable event ID/hash are never changed. */
 object SyncAttemptPolicy {
@@ -869,11 +960,12 @@ object SyncAttemptPolicy {
     private const val BASE_BACKOFF_MS = 1_000L
     private const val MAX_BACKOFF_MS = 3_600_000L
     data class Decision(val state: String, val delayMs: Long)
-    fun afterRetry(previousAttempts: Int, retryAfterMs: Long?): Decision {
+    fun afterRetry(previousAttempts: Int, retryAfterMs: Long?, connectionLost: Boolean = false): Decision {
         require(previousAttempts >= 0)
-        val attempt = previousAttempts + 1
-        val delay = retryAfterMs ?: min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * (1L shl min(attempt, 12)))
-        return Decision(if (attempt >= MAX_ATTEMPTS) "DEAD_LETTER" else "PENDING", delay)
+        val exponent = min(previousAttempts, 11) + 1
+        val delay = retryAfterMs ?: min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * (1L shl exponent))
+        val exhausted = !connectionLost && previousAttempts >= MAX_ATTEMPTS - 1
+        return Decision(if (exhausted) "DEAD_LETTER" else "PENDING", delay)
     }
 }
 
@@ -888,7 +980,7 @@ class SyncStatusRepository(private val database: AutPlayDatabase) {
                 database.syncDao().observeOpenConflictCount(binding.serverProfileId.value),
                 database.syncDao().observeRuntimeStatus(binding.serverProfileId.value),
             ) { pending, dead, conflicts, runtime ->
-                SyncStatus(pending, dead, conflicts, runtime?.lastSuccessAtMs ?: cursor.lastSyncAtMs,
+                SyncStatus(pending, dead, conflicts, lastSuccessfulExchange(runtime, cursor.lastSyncAtMs),
                     cursor.bootstrapState, runtime?.lastErrorCode, runtime?.lastAttemptAtMs)
             }
         }

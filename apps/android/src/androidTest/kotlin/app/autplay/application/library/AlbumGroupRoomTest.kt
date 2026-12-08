@@ -282,6 +282,24 @@ class AlbumGroupRoomTest {
         } finally { collection.cancelAndJoin(); updates.close() }
     }
 
+    @Test fun rawTagsAndSourceLabelsDoNotCreateAlbums(): Unit = runBlocking {
+        seed("verified")
+        seed("tagged")
+        seed("watermark", identity = "other-edition")
+        write("tagged", payload(revision = 2, album = "Untested edition", group = false))
+        write("watermark", payload(identity = "other-edition", revision = 2, album = "[muzmo.ru]"))
+        val core = CoreProductRepository(db)
+        val album = core.releases(profile).first().single()
+        assertEquals("Same album", album.title)
+        val artistAlbums = core.artistReleases(profile, setOf("verified", "tagged", "watermark"))
+        assertEquals(listOf(album.stableId), artistAlbums.map { it.stableId })
+        assertEquals("Untested edition", core.trackDetail("tagged", profile)?.albumName)
+        assertEquals("[muzmo.ru]", core.trackDetail("watermark", profile)?.albumName)
+        assertEquals("verified", core.releaseDetail(album.stableId, profile)?.tracks?.single()?.localUserTrackRefId)
+        val tagKey = UUID.nameUUIDFromBytes("album artist\u0000untested edition".toByteArray())
+        assertNull(core.releaseDetail("tag-album:$tagKey", profile))
+    }
+
     private suspend fun seed(id: String, owner: String = profile, identity: String = "edition-1",
         albumArtist: String? = "Album artist", track: Int? = 1) {
         db.withWriteTransaction {
@@ -306,11 +324,11 @@ class AlbumGroupRoomTest {
         "VAULT", "AVAILABLE", "DIRTY", 1, 8, null, 1, owner)
 
     private fun payload(identity: String = "edition-1", albumArtist: String? = "Album artist", track: Int? = 1,
-        revision: Int = 1, group: Boolean = true, clearAlbum: Boolean = false) = buildJsonObject {
+        revision: Int = 1, group: Boolean = true, clearAlbum: Boolean = false, album: String = "Same album") = buildJsonObject {
         put("revision", revision); put("state", "READY"); put("future_root", "preserve")
         put("fields", buildJsonObject {
             put("title", "Effective title"); put("artist", "Track performer")
-            put("album", if (clearAlbum) JsonNull else JsonPrimitive("Same album"))
+            put("album", if (clearAlbum) JsonNull else JsonPrimitive(album))
             put("album_artist", albumArtist?.let(::JsonPrimitive) ?: JsonNull)
             put("genres", buildJsonArray { add("Rock") }); put("release_date", "2024")
             put("disc_number", 1); put("track_number", track?.let(::JsonPrimitive) ?: JsonNull)
@@ -322,7 +340,7 @@ class AlbumGroupRoomTest {
         })
         if (group) put("album_group_v1", buildJsonObject {
             put("schema_version", 1); put("provider", "BANDCAMP"); put("release_id", identity)
-            put("key", "native:bandcamp:album:$identity"); put("title", "Same album")
+            put("key", "native:bandcamp:album:$identity"); put("title", album)
             put("album_artist", albumArtist?.let(::JsonPrimitive) ?: JsonNull); put("release_date", "2024")
             put("disc_number", 1); put("track_number", track?.let(::JsonPrimitive) ?: JsonNull)
             put("evidence", buildJsonObject { put("source", "SOURCE_NATIVE"); put("source_id", "bandcamp:$identity")

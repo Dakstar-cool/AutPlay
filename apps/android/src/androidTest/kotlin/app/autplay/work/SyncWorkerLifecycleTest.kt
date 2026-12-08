@@ -87,13 +87,13 @@ class SyncWorkerLifecycleTest {
     @Test fun syncRunsOnMeteredNetworkWhenOfflineDownloadsAreWifiOnly() = runBlocking {
         val fixture = Fixture()
         assumeTrue(
-            "Changing the system Wi-Fi transport requires a disposable emulator",
+            "Changing the system Wi-Fi policy requires a disposable emulator",
             fixture.isDisposableEmulator(),
         )
         try {
             fixture.start()
             fixture.settings.update(fixture.settings.settings.first().copy(downloadOnMeteredNetwork = false))
-            fixture.wifi(false)
+            fixture.markEmulatorWifiMetered()
             fixture.await { fixture.network.activeNetworkInfo?.isConnected == true && fixture.network.isActiveNetworkMetered }
             val event = fixture.record()
             fixture.awaitAck(event)
@@ -162,7 +162,7 @@ class SyncWorkerLifecycleTest {
         val pullEntered = CountDownLatch(1)
         val sentIds = CopyOnWriteArrayList<String>()
         val sentHashes = CopyOnWriteArrayList<String>()
-        private var wifiChanged = false
+        private var previousWifiMetering: String? = null
 
         suspend fun start() {
             original = settings.settings.first()
@@ -226,10 +226,13 @@ class SyncWorkerLifecycleTest {
         }
         fun work(): List<WorkInfo> = workManager.getWorkInfosForUniqueWork(workName).get(2, TimeUnit.SECONDS)
         fun isDisposableEmulator(): Boolean = shell("getprop ro.kernel.qemu").trim() == "1"
-        fun wifi(enabled: Boolean) {
+        fun markEmulatorWifiMetered() {
             check(isDisposableEmulator()) { "DISPOSABLE_EMULATOR_REQUIRED" }
-            wifiChanged = true
-            shell("su 0 svc wifi ${if (enabled) "enable" else "disable"}")
+            val previous = shell("cmd netpolicy list wifi-networks").lineSequence()
+                .firstOrNull { it.startsWith("AndroidWifi;") }?.substringAfter(';')
+            assumeTrue("The emulator must be connected to AndroidWifi", previous in setOf("none", "true", "false"))
+            previousWifiMetering = if (previous == "none") "undefined" else previous
+            shell("cmd netpolicy set metered-network AndroidWifi true")
         }
         private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(
             instrumentation.uiAutomation.executeShellCommand(command)).bufferedReader().use { it.readText() }
@@ -237,7 +240,9 @@ class SyncWorkerLifecycleTest {
         suspend fun close() {
             release.countDown()
             workManager.cancelUniqueWork(workName).await()
-            if (wifiChanged) { wifi(true); await { !network.isActiveNetworkMetered } }
+            previousWifiMetering?.let { mode ->
+                shell("cmd netpolicy set metered-network AndroidWifi $mode")
+            }
             if (::original.isInitialized) settings.update(original)
             credentials.clear(profile)
             database.useWriterConnection { connection ->

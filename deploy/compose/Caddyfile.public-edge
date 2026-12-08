@@ -34,6 +34,14 @@ api.autplay.win {
 	import autplay_tls
 
 	route {
+		@android_app_links path /.well-known/assetlinks.json
+		handle @android_app_links {
+			header Content-Type application/json
+			respond <<JSON
+				[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"app.autplay","sha256_cert_fingerprints":["3C:AF:D2:66:AE:EC:37:07:EC:B6:F0:19:C9:B1:06:46:EC:84:BA:16:C3:EF:1A:3B:40:B7:A7:37:FF:F7:B2:0D"]}}]
+				JSON
+		}
+
 		@private path /admin* /health* /metrics /api/v1/wave*
 		handle @private {
 			respond 404

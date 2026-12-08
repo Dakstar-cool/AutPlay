@@ -34,7 +34,12 @@ class InternetMusicProvider:
     def search_released_performance(self, query: str) -> list[dict[str, Any]]:
         return self._search(query, released_performance=True)
 
-    def _search(self, query: str, *, released_performance: bool) -> list[dict[str, Any]]:
+    def search_for_popular_release(self, query: str) -> list[dict[str, Any]]:
+        return self._search(query, released_performance=False, include_explicit=True)
+
+    def _search(
+        self, query: str, *, released_performance: bool, include_explicit: bool = False
+    ) -> list[dict[str, Any]]:
         launcher, environment = provider_child_launch()
         result = subprocess.run(
             [
@@ -44,6 +49,7 @@ class InternetMusicProvider:
                 "autplay.adapters.youtube_music_catalog",
                 query,
                 *(["--released-performance"] if released_performance else []),
+                *(["--include-explicit"] if include_explicit else []),
             ],
             capture_output=True,
             timeout=35,

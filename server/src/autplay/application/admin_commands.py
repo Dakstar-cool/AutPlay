@@ -1,8 +1,15 @@
-"""Application facade for the three accepted M6-C administrative mutations."""
+"""Application facade for audited browser administration commands."""
 
 from __future__ import annotations
 
-from autplay.domain.admin_commands import AdminCommand
+from autplay.domain.admin_commands import (
+    MANAGED_ACCOUNT_DISABLED,
+    MANAGED_ACCOUNT_RESTORED,
+    MANAGED_ACCOUNT_SUSPENDED,
+    MANAGED_DEVICE_REVOKED,
+    WAITING_JOB_CANCELLED,
+    AdminCommand,
+)
 from autplay.ports.admin_commands import AdminCommandRepository
 
 
@@ -17,6 +24,9 @@ class AdminCommandService:
             target_type="ENROLLMENT_INVITATION",
         )
 
+    def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(command, action=WAITING_JOB_CANCELLED, target_type="JOB")
+
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]:
         return self._repository.execute(
             command, action="web.android_device_revoked", target_type="DEVICE"
@@ -25,6 +35,26 @@ class AdminCommandService:
     def revoke_android_session(self, command: AdminCommand) -> dict[str, object]:
         return self._repository.execute(
             command, action="web.android_session_revoked", target_type="USER_SESSION"
+        )
+
+    def revoke_managed_device(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(
+            command, action=MANAGED_DEVICE_REVOKED, target_type="DEVICE"
+        )
+
+    def disable_managed_account(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(
+            command, action=MANAGED_ACCOUNT_DISABLED, target_type="USER_ACCOUNT"
+        )
+
+    def suspend_managed_account(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(
+            command, action=MANAGED_ACCOUNT_SUSPENDED, target_type="USER_ACCOUNT"
+        )
+
+    def restore_managed_account(self, command: AdminCommand) -> dict[str, object]:
+        return self._repository.execute(
+            command, action=MANAGED_ACCOUNT_RESTORED, target_type="USER_ACCOUNT"
         )
 
 

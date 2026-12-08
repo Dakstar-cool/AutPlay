@@ -11,6 +11,7 @@ from autplay.domain.admin_views import (
     AdminUnavailable,
     AdminVaultIssue,
     AdminVaultStatus,
+    AdminVaultUploadCase,
 )
 from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor, WebAdminError
@@ -45,6 +46,11 @@ def _vault() -> AdminVaultStatus:
                 "media_validation_failed",
                 59,
                 datetime(2026, 10, 6, 10, 0, tzinfo=UTC),
+                (
+                    AdminVaultUploadCase(
+                        uuid4(), "Artist & Guest", "Title", datetime(2026, 10, 6, 10, 0, tzinfo=UTC)
+                    ),
+                ),
             ),
             AdminVaultIssue("upload", "FAILED", "private/path?token=secret", 2, None),
         ),
@@ -77,6 +83,20 @@ def test_vault_explains_upload_failures_without_claiming_saved_music_is_corrupt(
     invalid = client.get(f"/admin/vault?lang={locale}&scope=https://untrusted.invalid")
     assert invalid.status_code == 200 and "untrusted.invalid" not in invalid.text
     assert 'aria-current="page"' in invalid.text
+
+
+def test_vault_uses_available_disk_space_and_links_to_a_prefilled_track() -> None:
+    from dataclasses import replace
+
+    vault = _vault()
+    disk = AdminDiskUsage(100, 89, 1, datetime.now(UTC))
+    value = replace(vault, disk=disk)
+    context = vault_context(value, locale="en", can_acquire=True)
+    usage = context["disk"]
+    assert isinstance(usage, dict) and usage["percent_text"] == "98.9%"
+    assert usage["reserved"] == "10 B"
+    assert "?lang=en&track_artist=Artist+%26+Guest&track_title=Title" in str(context["issues"])
+    assert "track_artist" not in str(vault_context(value, locale="en")["issues"])
 
 
 def test_vault_unavailable_response_has_retry_no_secrets_and_rotates_session() -> None:
@@ -174,9 +194,28 @@ def test_dashboard_distinguishes_failed_upload_history_from_integrity_errors() -
         locale="en",
     )
     assert isinstance(context["health"], tuple)
-    vault = context["health"][-1]
+    vault = next(item for item in context["health"] if item["label"] == "component_vault")
     assert vault["detail"] == "vault_upload_attention_detail"
     assert {item["label"] for item in vault["metrics"]} == {
         "uploads_quarantined",
         "vault_uploads_failed",
     }
+
+
+@pytest.mark.parametrize(("extra_reserve", "warns"), [(0, False), (1, True)])
+def test_dashboard_vault_warning_matches_the_upload_reserve(
+    extra_reserve: int, warns: bool
+) -> None:
+    from autplay.domain.admin_views import AdminDashboard
+
+    actor = WebActor(uuid4(), uuid4(), uuid4(), AccountRole.OWNER, 0)
+    storage = _vault()
+    assert storage.disk is not None
+    dashboard = AdminDashboard("Test", True, 1, False, vault_status="HEALTHY", vault=storage)
+    context = dashboard_context(
+        dashboard, actor, locale="en", vault_low_disk_bytes=storage.disk.free_bytes + extra_reserve
+    )
+    assert isinstance(context["health"], tuple)
+    card = next(item for item in context["health"] if item["label"] == "component_vault")
+    assert (card["warning"] is not None) is warns
+    assert card["tone"] == ("warn" if warns else "good")

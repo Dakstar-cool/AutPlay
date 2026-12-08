@@ -44,7 +44,9 @@ class _MemoryRuntime:
         self.snapshot = snapshot
         self.responses: dict[UUID, RecommendationResponse] = {}
 
-    def capture(self, user_id: UUID, *, retained_until: datetime) -> RecommendationInputSnapshot:
+    def capture(
+        self, user_id: UUID, *, retained_until: datetime, include_short_term_interest: bool = False
+    ) -> RecommendationInputSnapshot:
         assert user_id == self.snapshot.tracks[0].recording_id or self.snapshot.tracks == ()
         del retained_until
         return self.snapshot
@@ -185,6 +187,28 @@ def _query(user_id: UUID, *, limit: int = 10, seed: int = 42) -> RecommendationQ
         limit=limit,
         seed=seed,
     )
+
+
+@pytest.mark.parametrize(
+    ("age", "boost"),
+    [(0, 0.30), (86_400_000, 0.15), (172_800_000, 0.075), (259_200_000, 0.0), (None, 0.0)],
+)
+def test_favorites_addition_decays_to_zero_and_stays_out_of_packs(
+    age: int | None, boost: float
+) -> None:
+    track = replace(_track(uuid4(), preference="LIKED"), favorites_play_age_ms=age)
+    snapshot = replace(_snapshot((track,)), policy_version="4")
+    runner = RecommendationPipelineRunner()
+    query = _query(uuid4())
+    old = runner.run(query, snapshot, baseline_pipeline_definition("3"))[0]
+    current = runner.run(query, snapshot, baseline_pipeline_definition("4"))[0]
+    assert current.score - old.score == pytest.approx(boost)
+    pack = runner.run(
+        replace(query, surface=RecommendationSurface.OFFLINE_PACK),
+        snapshot,
+        baseline_pipeline_definition("4"),
+    )[0]
+    assert "RECENT_FAVORITES_PLAY" not in pack.reason_codes
 
 
 @pytest.mark.parametrize("surface", list(RecommendationSurface))
@@ -333,6 +357,26 @@ def test_diversity_caps_artist_and_release_repeats_deterministically() -> None:
     assert sum(item.release_key == "one" for item in ranked) <= 1
 
 
+def test_v5_caps_unstructured_credits_for_the_same_performer_without_changing_v4() -> None:
+    user = uuid4()
+    tracks = tuple(
+        replace(
+            _track(uuid4(), artist=f"credit-{index}", preference="LIKED"),
+            diversity_artist_key="name:joji" if index < 6 else f"act-{index}",
+        )
+        for index in range(10)
+    )
+    runner = RecommendationPipelineRunner()
+    query = _query(user, limit=10)
+    snapshot = _snapshot(tracks)
+    old = runner.run(query, snapshot, baseline_pipeline_definition("4"))
+    new = runner.run(query, snapshot, baseline_pipeline_definition("5"))
+    recordings = {track.recording_id for track in tracks[:6]}
+    assert sum(item.recording_id in recordings for item in old) == 6
+    assert sum(item.recording_id in recordings for item in new) == 2
+    assert len(new) == 6
+
+
 def test_recommended_only_history_is_not_treated_as_organic_affinity() -> None:
     recording_id = uuid4()
     track = _track(recording_id, plays=4, organic=0, recommended=4)
@@ -394,6 +438,23 @@ def test_exact_and_algorithmic_replay_match_and_missing_retained_input_fails() -
     runtime.snapshot = _snapshot(snapshot.tracks)
     with pytest.raises(ReplayInputUnavailable):
         service.algorithmic_replay(user_id, served.request.recommendation_request_id)
+
+
+def test_continuation_excludes_recordings_before_diversity_without_losing_taste() -> None:
+    user_id = uuid4()
+    queued = _track(user_id, artist="liked", release="same-release", preference="LIKED")
+    next_track = _track(uuid4(), artist="liked", release="same-release")
+    snapshot = _snapshot((queued, next_track))
+    runner = RecommendationPipelineRunner()
+    pipeline = baseline_pipeline_definition()
+    query = _query(user_id)
+    first = runner.run(query, snapshot, pipeline)
+    assert [row.recording_id for row in first] == [queued.recording_id]
+
+    continuation = replace(query, excluded_recording_ids=(queued.recording_id,))
+    result = runner.run(continuation, snapshot, pipeline)
+    assert [row.recording_id for row in result] == [next_track.recording_id]
+    assert "RELATED_ARTIST_RELEASE_METADATA" in result[0].reason_codes
 
 
 def test_evaluation_report_is_reproducible_and_includes_candidate_metrics() -> None:

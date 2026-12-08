@@ -28,7 +28,7 @@ def group_artwork_key(group: UUID) -> str:
 
 
 def artist_artwork_key(artist: UUID) -> str:
-    return f"musicbrainz:artist-portrait:{artist}"
+    return f"musicbrainz:artist-portrait-v2:{artist}"
 
 
 def deezer_portrait_key(artist: str) -> str:

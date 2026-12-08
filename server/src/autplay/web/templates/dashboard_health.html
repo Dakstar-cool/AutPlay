@@ -1,14 +1,24 @@
 {% from "icons.html" import icon %}
+{% from "queue_jobs.html" import queue_jobs with context %}
 {% for item in health %}
-<article class="status-card" data-component="{{ item.label }}"{% if item.valid_for is not none %} data-valid-for="{{ item.valid_for }}"{% endif %}>
+<article class="status-card" data-component="{{ item.label }}" data-tone="{{ item.tone }}"{% if item.valid_for is not none %} data-valid-for="{{ item.valid_for }}"{% endif %}>
   {{ icon(item.label) }}
   <div class="status-line"><h3>{{ t(item.label) }}</h3><span class="pill pill-{{ item.tone }}">{{ t(item.status) }}</span></div>
-  <p class="health-detail">{{ t(item.detail) }}</p>
+  {% if item.detail %}<p class="health-detail">{{ t(item.detail) }}</p>{% endif %}
+  {% if item.value %}<p class="health-value"><strong>{{ item.value }}</strong></p>{% endif %}
+  {% if item.warning %}<p class="health-warning"><strong>{{ t(item.warning[0]) }} {{ item.warning[1] }}.</strong></p>{% endif %}
   {% if item.metrics %}
   <dl class="health-metrics">{% for metric in item.metrics %}<div><dt>{{ t(metric.label) }}</dt><dd>{{ metric.value }}</dd></div>{% endfor %}</dl>
   {% endif %}
+  {% if item.queue_details %}
+  <details class="queue-details" data-queue-details>
+    <summary>{{ t("dashboard_queue_oldest") }}</summary>
+    {{ queue_jobs(item.queue_details) }}
+    <a class="health-link" href="/admin/job-queue?lang={{ locale }}">{{ t("queue_open") }}</a>
+  </details>
+  {% endif %}
   {% if item.disk %}{% with disk=item.disk %}{% include "vault_disk.html" %}{% endwith %}{% endif %}
   {% if item.observed_at %}<p class="health-updated">{{ t('worker_last_seen') }} {{ item.observed_at }}</p>{% endif %}
-  {% if item.link %}<a class="health-link" href="{{ item.link }}">{{ t('vault_details') }} {{ icon('arrow') }}</a>{% endif %}
+  {% if item.link %}<a class="health-link" href="{{ item.link }}">{{ t(item.link_label) }} {{ icon('arrow') }}</a>{% endif %}
 </article>
 {% endfor %}

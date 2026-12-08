@@ -17,6 +17,8 @@ object PortableAccountDataCodec {
     const val PAGE_SIZE: Int = 32
     const val MAX_PAYLOAD_BYTES: Int = 524_288
     const val ZERO_ID: String = "00000000-0000-0000-0000-000000000000"
+    const val ARTIST_PREFERENCES_SOURCE: String = "artist_preferences"
+    internal const val ARTIST_PREFERENCE: String = "ARTIST_PREFERENCE"
     val sources: List<String> = listOf("records", "history", "preferences", "playlists", "playlist_entries", "tastes")
     private val common = setOf("version", "updated_at_ms")
 
@@ -54,6 +56,27 @@ object PortableAccountDataCodec {
                 if (d["rating"] != JsonNull) integer(d, "rating", 1, 5)
                 setOf("track_key", "title", "artist", "preference", "rating", "excluded_from_taste")
             }
+            ARTIST_PREFERENCE -> {
+                val key = text(d, "artist_key", 2004)
+                when {
+                    key.startsWith("tag:") -> require(key.removePrefix("tag:").isNotBlank())
+                    key.startsWith("mb:") -> uuid(key.removePrefix("mb:"))
+                    else -> uuid(key)
+                }
+                checkedText(d["name"], 2000, true)
+                flag(d, "liked")
+                val fields = setOf("artist_key", "name", "liked")
+                if ("artist_aliases" in d) {
+                    require(key.startsWith("mb:"))
+                    val aliases = artistAliases(d)
+                    require(aliases.size in 1..PAGE_SIZE && aliases.distinct().size == aliases.size)
+                    aliases.forEach { alias ->
+                        val parts = alias.split('/', limit = 2)
+                        require(parts.size == 2 && artistAlias(parts[0], parts[1]) == alias)
+                    }
+                    fields + "artist_aliases"
+                } else fields
+            }
             "PLAYLIST" -> {
                 text(d, "name", 500); checkedText(d["description"], 2000, true); flag(d, "deleted")
                 setOf("name", "description", "deleted")
@@ -74,7 +97,9 @@ object PortableAccountDataCodec {
         val normalized = if (kind == "LISTENING") JsonObject(d + mapOf(
             "event_ids" to JsonArray(d["event_ids"]!!.jsonArray.sortedBy { it.jsonPrimitive.content }),
             "genres" to JsonArray(d["genres"]!!.jsonArray.distinct().sortedWith { a, b -> compareUnicodeText(a.jsonPrimitive.content, b.jsonPrimitive.content) }),
-        )) else d
+        )) else if (kind == ARTIST_PREFERENCE && "artist_aliases" in d) {
+            JsonObject(d + ("artist_aliases" to JsonArray(artistAliases(d).sorted().map(::JsonPrimitive))))
+        } else d
         return PortableDataRecord(id, kind, normalized)
     }
 
@@ -98,13 +123,28 @@ object PortableAccountDataCodec {
     fun hash(document: JsonObject): String = MessageDigest.getInstance("SHA-256").digest(canonicalAccountRequest(document))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 
-    /** Same LWW ordering as the server, with a deterministic listening alias union. */
+    internal fun artistAlias(profileId: String?, artistId: String?): String? =
+        runCatching { "${uuid(requireNotNull(profileId))}/${uuid(requireNotNull(artistId))}" }.getOrNull()
+
+    internal fun artistAliases(document: JsonObject): List<String> =
+        document["artist_aliases"]?.jsonArray?.map { checkedText(it, 73, false); it.jsonPrimitive.content }.orEmpty()
+
+    internal fun withArtistAliases(record: PortableDataRecord, aliases: List<String>): PortableDataRecord =
+        if (aliases.isEmpty()) record else record.copy(document = JsonObject(record.document +
+            ("artist_aliases" to JsonArray(aliases.distinct().sorted().take(PAGE_SIZE).map(::JsonPrimitive)))))
+
+    /** Same LWW ordering as the server, with deterministic identity alias unions. */
     fun merge(old: PortableDataRecord, incoming: PortableDataRecord): PortableDataRecord {
         require(old.kind == incoming.kind) { "ACCOUNT_RECORD_IDENTITY_CONFLICT" }
         if (old.kind != "LISTENING") {
             val first = old.document["updated_at_ms"]!!.jsonPrimitive.long
             val second = incoming.document["updated_at_ms"]!!.jsonPrimitive.long
-            return if (second > first || second == first && hash(incoming.document) > hash(old.document)) incoming else old
+            fun stateHash(record: PortableDataRecord): String =
+                if (record.kind == ARTIST_PREFERENCE) hash(JsonObject(record.document - "artist_aliases")) else hash(record.document)
+            val winner = if (second > first || second == first && stateHash(incoming) > stateHash(old)) incoming else old
+            return if (old.kind == ARTIST_PREFERENCE) {
+                withArtistAliases(winner, artistAliases(old.document) + artistAliases(incoming.document))
+            } else winner
         }
         require(old.document["played_ms"] == incoming.document["played_ms"]) { "ACCOUNT_RECORD_IDENTITY_CONFLICT" }
         val aliases = (old.document["event_ids"]!!.jsonArray + incoming.document["event_ids"]!!.jsonArray).map { it.jsonPrimitive.content }.distinct().sorted()

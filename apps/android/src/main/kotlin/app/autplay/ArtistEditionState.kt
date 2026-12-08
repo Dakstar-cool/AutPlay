@@ -18,6 +18,7 @@ import app.autplay.application.server.ServerFeatureRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class ArtistCatalogPages(
     val items: List<InternetMetadataDiscoveryCard> = emptyList(),
@@ -72,9 +73,26 @@ internal fun rememberArtistCatalogPages(
             snapshot = ArtistCatalogPages(visible, incomplete = incomplete, loading = loading, hasMore = hasMore, retry = { attempt++ })
         }
         try {
+            // Assemble the contiguous saved pages before waiting for a refresh of the first page.
+            if (resume == null) {
+                val cachedItems = linkedMapOf<String, InternetMetadataDiscoveryCard>()
+                var cachedOffset: Int? = 0
+                while (cachedOffset != null) {
+                    val current = cachedOffset
+                    val key = artistCatalogCacheKey(binding.userId.value, artistMbid, editions, current)
+                    val row = tryCatalogCache { dao.catalogPage(profile, key) } ?: break
+                    val page = withContext(Dispatchers.Default) {
+                        runCatching { InternetMetadataDiscoveryCodec.decode(row.document) }.getOrNull()
+                    }?.takeIf { it.offset == current && it.limit == 25 } ?: break
+                    page.items.forEach { cachedItems.putIfAbsent(it.id, it) }
+                    cachedOffset = page.nextOffset?.takeIf { it > current }
+                    if (firstPageOnly) break
+                }
+                if (cachedItems.isNotEmpty()) display(cachedItems.values.toList(), loading = true, hasMore = cachedOffset != null)
+            }
             while (true) {
                 val key = artistCatalogCacheKey(binding.userId.value, artistMbid, editions, offset)
-                val saved = dao.catalogPage(profile, key)
+                val saved = tryCatalogCache { dao.catalogPage(profile, key) }
                 val cached = saved?.let { row -> withContext(Dispatchers.Default) {
                     runCatching { InternetMetadataDiscoveryCodec.decode(row.document) }.getOrNull()
                 } }?.takeIf { it.offset == offset && it.limit == 25 }
@@ -90,11 +108,15 @@ internal fun rememberArtistCatalogPages(
                     }
                     try {
                         val server = client ?: AutPlayRuntime.serverFeatures(context, binding).also { client = it }
-                        val response = if (editions) server.discoveryArtistReleases(artistMbid, offset = offset)
+                        val response = withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                            if (editions) server.discoveryArtistReleases(artistMbid, offset = offset)
                             else server.discoveryArtistTracks(artistMbid, offset = offset)
+                        } ?: throw java.io.IOException("Artist catalogue request timed out")
                         check(response.offset == offset && response.limit == 25)
-                        dao.putCatalogPage(CatalogPage(profile, key, response.rawPayload.toString(), System.currentTimeMillis()))
-                        dao.trimCatalogPages(profile)
+                        tryCatalogCache {
+                            dao.putCatalogPage(CatalogPage(profile, key, response.rawPayload.toString(), System.currentTimeMillis()))
+                            dao.trimCatalogPages(profile)
+                        }
                         response
                     } catch (cancelled: CancellationException) {
                         throw cancelled

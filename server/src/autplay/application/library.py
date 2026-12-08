@@ -91,6 +91,14 @@ class LibraryService:
         with self._sessions() as session:
             return search_playback_page(session, principal, query, limit, kind, cursor)
 
+    def prepare_room_playback(
+        self, principal: Principal, recording_id: UUID
+    ) -> dict[str, object] | None:
+        from autplay.adapters.postgresql.playback_search import prepare_room_playback
+
+        with self._sessions() as session, session.begin():
+            return prepare_room_playback(session, principal, recording_id)
+
     def prepare_search_playback(self, principal: Principal, publications: list[UUID]) -> list[str]:
         from autplay.adapters.postgresql.playback_search import prepare_playback
 

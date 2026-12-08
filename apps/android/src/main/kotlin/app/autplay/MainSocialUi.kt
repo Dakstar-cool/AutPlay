@@ -40,7 +40,7 @@ internal fun rememberMainSocialUi(
     settings: NonSecretSettings,
     waveCoordinator: WaveCoordinator?,
     navigation: AutPlayNavigationState,
-    pendingWaveOpen: MutableStateFlow<Boolean>?,
+    pendingSocialOpen: MutableStateFlow<UiDestination?>?,
 ): MainSocialUi {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -95,15 +95,18 @@ internal fun rememberMainSocialUi(
         val runtime = socialRuntime ?: return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             runtime.state.collect { state ->
-                if (state.snapshotLoaded) publishWaveInvitationNotification(context, profile, state.snapshot.receivedInvitations)
+                if (state.snapshotLoaded) {
+                    publishWaveInvitationNotification(context, profile, state.snapshot.receivedInvitations)
+                    publishFriendRequestNotifications(context, profile, state.snapshot.friends)
+                }
             }
         }
     }
-    LaunchedEffect(navigation, pendingWaveOpen, socialRuntime) {
+    LaunchedEffect(navigation, pendingSocialOpen, socialRuntime) {
         val runtime = socialRuntime ?: return@LaunchedEffect
-        pendingWaveOpen?.collect { requested ->
-            if (requested && pendingWaveOpen.compareAndSet(true, false)) {
-                navigation.navigate(UiDestination.WaveRooms)
+        pendingSocialOpen?.collect { destination ->
+            if (destination != null && pendingSocialOpen.compareAndSet(destination, null)) {
+                navigation.navigate(destination)
                 runtime.refreshSnapshot()
             }
         }
