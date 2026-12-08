@@ -8,9 +8,6 @@ from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec
-from sqlalchemy import func, select, text
-
 from autplay.adapters.postgresql.models import (
     ListeningEventRow,
     PlaylistEntryRow,
@@ -30,6 +27,8 @@ from autplay.application.portable_account_data import (
 from autplay.application.social import SocialService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.profile_pairing import ProfilePairingError
+from cryptography.hazmat.primitives.asymmetric import ec
+from sqlalchemy import func, select, text
 
 from .conftest import DatabaseHarness
 from .identity_factory import (
