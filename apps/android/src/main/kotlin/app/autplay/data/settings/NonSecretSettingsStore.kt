@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.DeviceId
 import app.autplay.domain.UserId
@@ -88,7 +89,12 @@ data class NonSecretSettings(
     val m5AdmissionCheckpoint: String? = null,
     /** PA2 setup requires a verified explicit document save; existing accounts have no marker. */
     val accountRecoverySetup: AccountRecoverySetupCheckpoint? = null,
+    /** Keystore aliases from verified bindings, scoped to a server identity and account. */
+    val signedInDeviceKeys: Map<String, String> = emptyMap(),
 )
+
+internal fun signedInDeviceKeyScope(serverInstanceId: String, serverThumbprint: String, accountId: UserId): String =
+    "$serverInstanceId:$serverThumbprint:${accountId.value}"
 
 /** Sensitive non-secret local evidence for a single M5 binding; it is never an authority token. */
 data class M5BindingCheckpoint(
@@ -204,6 +210,7 @@ class DataStoreNonSecretSettingsStore(
         settings.pendingPublicId?.let { preferences[PENDING_PUBLIC_ID] = it }
             ?: preferences.remove(PENDING_PUBLIC_ID)
         preferences[ACCOUNT_SIGNED_OUT] = settings.accountSignedOut
+        preferences[SIGNED_IN_DEVICE_KEYS] = settings.signedInDeviceKeys.entries.map { (scope, alias) -> "$scope|$alias" }.toSet()
         settings.portableAccountId?.let { preferences[PORTABLE_ACCOUNT_ID] = it }
             ?: preferences.remove(PORTABLE_ACCOUNT_ID)
         settings.portableAccountKeyThumbprint?.let { preferences[PORTABLE_ACCOUNT_KEY_THUMBPRINT] = it }
@@ -293,6 +300,7 @@ class DataStoreNonSecretSettingsStore(
         m5CancelledPairingGenerationId = preferences[M5_CANCELLED_GENERATION],
         m5AdmissionCheckpoint = preferences[M5_ADMISSION_CHECKPOINT],
         accountRecoverySetup = accountRecoverySetup(preferences),
+        signedInDeviceKeys = preferences[SIGNED_IN_DEVICE_KEYS].orEmpty().associate { it.substringBefore('|') to it.substringAfter('|') },
         )
     }
 
@@ -392,6 +400,7 @@ class DataStoreNonSecretSettingsStore(
     private companion object {
         val PENDING_PUBLIC_ID = stringPreferencesKey("pending_public_id")
         val ACCOUNT_SIGNED_OUT = booleanPreferencesKey("account_signed_out")
+        val SIGNED_IN_DEVICE_KEYS = stringSetPreferencesKey("signed_in_device_keys")
         val PORTABLE_ACCOUNT_ID = stringPreferencesKey("portable_account_id")
         val PORTABLE_ACCOUNT_KEY_THUMBPRINT = stringPreferencesKey("portable_account_key_thumbprint")
         val ACTIVE_SERVER_PROFILE_ID = stringPreferencesKey("active_server_profile_id")

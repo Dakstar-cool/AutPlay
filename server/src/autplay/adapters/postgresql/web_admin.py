@@ -13,7 +13,11 @@ from autplay.domain.web_admin import WebActor, WebAdminError, WebSessionMetadata
 
 from .models import AuditEventRow
 from .models.account import UserAccountRow
-from .models.profile_pairing import ServerInstanceRow
+from .models.profile_pairing import (
+    DeviceAdmissionRow,
+    DeviceAdmissionWebOperationReceiptRow,
+    ServerInstanceRow,
+)
 from .models.web_admin import (
     WebLoginChallengeRow,
     WebLoginRateWindowRow,
@@ -77,6 +81,15 @@ class SqlAlchemyWebAdminRepository:
                     .exists(),
                     ~select(WebTerminalReceiptRow.operation_id)
                     .where(WebTerminalReceiptRow.web_session_id == WebSessionRow.web_session_id)
+                    .exists(),
+                    ~select(DeviceAdmissionRow.request_id)
+                    .where(DeviceAdmissionRow.review_web_session_id == WebSessionRow.web_session_id)
+                    .exists(),
+                    ~select(DeviceAdmissionWebOperationReceiptRow.operation_id)
+                    .where(
+                        DeviceAdmissionWebOperationReceiptRow.web_session_id
+                        == WebSessionRow.web_session_id
+                    )
                     .exists(),
                 ),
             ),

@@ -26,6 +26,7 @@ import app.autplay.data.settings.AccountRecoverySetupCheckpoint
 import app.autplay.data.settings.M5TrustEvidence
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.signedInDeviceKeyScope
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
 import app.autplay.domain.LocalId
@@ -1075,6 +1076,10 @@ class ProfilePairingRuntime(
                         activeUserId = requireNotNull(snapshot.expectedUserId),
                         deviceId = requireNotNull(snapshot.expectedDeviceId),
                         accountSignedOut = false,
+                        signedInDeviceKeys = current.signedInDeviceKeys + (signedInDeviceKeyScope(
+                            snapshot.expectedServerInstanceId, snapshot.expectedIdentityThumbprintSha256,
+                            requireNotNull(snapshot.expectedUserId),
+                        ) to alias),
                         serverBaseUrl = snapshot.apiOrigin,
                         streamBaseUrl = snapshot.streamOrigin,
                         m5Binding = M5BindingCheckpoint(
@@ -1407,7 +1412,13 @@ class ProfilePairingRuntime(
         clearProfileCredentials(profile)
         settings.mutate { current ->
             if (current.activeServerProfileId == profile) {
+                val rememberedKey = current.m5Binding?.let { binding ->
+                    current.activeUserId?.let { account ->
+                        signedInDeviceKeyScope(binding.serverInstanceId, binding.identityThumbprintSha256, account) to binding.deviceKeyAlias
+                    }
+                }
                 current.copy(
+                    signedInDeviceKeys = rememberedKey?.let { current.signedInDeviceKeys + it } ?: current.signedInDeviceKeys,
                     activeServerProfileId = null,
                     activeUserId = null,
                     deviceId = null,

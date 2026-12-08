@@ -310,12 +310,12 @@ class CatalogDeviceAcceptanceTest {
         assertNotNull(android.graphics.BitmapFactory.decodeFile(art.filePath))
         ActivityScenario.launch(ComponentActivity::class.java).use { activity ->
             activity.onActivity { host -> host.setContent { AutPlayTheme {
-                app.autplay.ui.ArtistHeader("AutPlay verification", artworkTrackId = localId, trackCount = 1)
+                app.autplay.ui.ArtistHeader("AutPlay verification", trackCount = 1)
             } } }
             node(hasTestTag("artist-header")).assertIsDisplayed()
             if (InstrumentationRegistry.getArguments().getString("captureArtist") == "true") {
                 val header = compose.onNodeWithTag("artist-header")
-                node(hasTestTag("artist-banner-art")).assertExists()
+                compose.onNodeWithTag("artist-banner-art").assertDoesNotExist()
                 val bitmap = header.captureToImage()
                 File(context.filesDir, "verified-artist.png").outputStream().use {
                     bitmap.asAndroidBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)

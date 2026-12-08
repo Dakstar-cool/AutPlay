@@ -33,6 +33,7 @@ from autplay.domain.profile_pairing import ProfilePairingError, iso8601
 
 MAX_BYTES = 67_108_864
 MAX_RECORDS = 200_000
+ARTIST_PREFERENCE = "ARTIST_PREFERENCE"
 
 
 def _preference_id(owner: UUID, track_key: str) -> UUID:
@@ -138,6 +139,37 @@ def validate_portable_record(record: dict[str, Any]) -> tuple[UUID, str, dict[st
             raise ValueError("preference")
         if document.get("rating") is not None:
             _integer(document["rating"], 1, 5)
+    elif kind == ARTIST_PREFERENCE:
+        expected = common | {"artist_key", "name", "liked"}
+        key = _text(document.get("artist_key"), 2004)
+        assert key is not None
+        if key.startswith("tag:"):
+            if not key[4:].strip():
+                raise ValueError("artist key")
+        else:
+            _uuid(key.removeprefix("mb:"))
+        _text(document.get("name"), 2000, nullable=True)
+        if type(document.get("liked")) is not bool:
+            raise ValueError("artist preference")
+        if "artist_aliases" in document:
+            aliases = document["artist_aliases"]
+            if (
+                not key.startswith("mb:")
+                or not isinstance(aliases, list)
+                or not 1 <= len(aliases) <= 32
+            ):
+                raise ValueError("artist aliases")
+            for alias in aliases:
+                if not isinstance(alias, str):
+                    raise ValueError("artist alias")
+                profile, separator, artist = alias.partition("/")
+                if not separator:
+                    raise ValueError("artist alias")
+                _uuid(profile)
+                _uuid(artist)
+            if len(set(aliases)) != len(aliases):
+                raise ValueError("artist aliases")
+            expected.add("artist_aliases")
     elif kind == "PLAYLIST":
         expected = common | {"name", "description", "deleted"}
         _text(document.get("name"), 500)
@@ -174,7 +206,19 @@ def validate_portable_record(record: dict[str, Any]) -> tuple[UUID, str, dict[st
     if kind == "LISTENING":
         document["event_ids"] = sorted(document["event_ids"])
         document["genres"] = sorted(set(document["genres"]))
+    if kind == ARTIST_PREFERENCE and "artist_aliases" in document:
+        document["artist_aliases"] = sorted(document["artist_aliases"])
     return record_id, kind, document, hashlib.sha256(rfc8785.dumps(document)).digest()
+
+
+def _merge_artist_preference(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    def state_order(document: dict[str, Any]) -> tuple[int, bytes]:
+        state = {key: value for key, value in document.items() if key != "artist_aliases"}
+        return state["updated_at_ms"], hashlib.sha256(rfc8785.dumps(state)).digest()
+
+    winner = max((old, new), key=state_order)
+    aliases = sorted(set(old.get("artist_aliases", [])) | set(new.get("artist_aliases", [])))[:32]
+    return dict(winner, artist_aliases=aliases) if aliases else winner
 
 
 class PortableAccountDataService:
@@ -210,6 +254,10 @@ class PortableAccountDataService:
             changed_at = max(now, latest + timedelta(microseconds=1) if latest else now)
             accepted = []
             for record_id, kind, document, digest in validated:
+                if kind == ARTIST_PREFERENCE and record_id != uuid5(
+                    actor.user_id, "autplay:portable-artist-preference:v1:" + document["artist_key"]
+                ):
+                    raise ProfilePairingError("account_record_identity_conflict")
                 row = session.get(
                     PortableAccountRecordRow, (actor.user_id, record_id), with_for_update=True
                 )
@@ -276,6 +324,9 @@ class PortableAccountDataService:
                     if row is not None and row.record_id != record_id:
                         row.record_id = record_id
                         identity_changed = True
+                if kind == ARTIST_PREFERENCE and row is not None:
+                    document = _merge_artist_preference(row.document, document)
+                    digest = hashlib.sha256(rfc8785.dumps(document)).digest()
                 if row is None:
                     row = PortableAccountRecordRow(
                         user_id=actor.user_id,
@@ -294,7 +345,7 @@ class PortableAccountDataService:
                 elif identity_changed or (
                     row.content_hash != digest
                     and (
-                        kind == "LISTENING"
+                        kind in {"LISTENING", ARTIST_PREFERENCE}
                         or (document["updated_at_ms"], digest)
                         > (row.document["updated_at_ms"], row.content_hash)
                     )
@@ -442,6 +493,8 @@ class PortableAccountDataService:
         now: datetime,
         previous_synced_at: datetime | None = None,
     ) -> None:
+        if row.kind == ARTIST_PREFERENCE:
+            return
         document = cast(dict[str, Any], row.document)
         effective_at = datetime.fromtimestamp(cast(int, document["updated_at_ms"]) / 1000, UTC)
         if row.kind == "LISTENING":
@@ -677,11 +730,17 @@ class PortableAccountDataService:
             self._owner(session, actor, now)
             records: list[dict[str, Any]] = []
             cursor = None
-            if source == "records":
+            if source in {"records", "artist_preferences"}:
+                kind_matches = (
+                    PortableAccountRecordRow.kind == ARTIST_PREFERENCE
+                    if source == "artist_preferences"
+                    else PortableAccountRecordRow.kind != ARTIST_PREFERENCE
+                )
                 rows = session.scalars(
                     select(PortableAccountRecordRow)
                     .where(
                         PortableAccountRecordRow.user_id == actor.user_id,
+                        kind_matches,
                         tuple_(
                             PortableAccountRecordRow.updated_at, PortableAccountRecordRow.record_id
                         )

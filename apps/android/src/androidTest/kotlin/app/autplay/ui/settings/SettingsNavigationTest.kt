@@ -1,11 +1,16 @@
 package app.autplay.ui.settings
 
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import app.autplay.CheckForAndroidUpdate
@@ -13,6 +18,7 @@ import app.autplay.LocalCheckForAndroidUpdate
 import app.autplay.R
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.ui.AutPlayTheme
+import app.autplay.ui.AutPlayNavigationState
 import app.autplay.ui.UiDestination
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
@@ -22,6 +28,54 @@ import org.junit.Test
 
 class SettingsNavigationTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun elevenTapsOpenOneRiddleAndAnswerOrGithubDismissesIt() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val prefsName = "riddle-test-${java.util.UUID.randomUUID()}"
+        val settingsContext = object : ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                super.getSharedPreferences(if (name == "about_riddles") prefsName else name, mode)
+        }
+        val questions = context.resources.getStringArray(R.array.about_riddles)
+        val solutions = context.resources.getStringArray(R.array.about_riddle_answers)
+        var link: String? = null
+        val uri = object : UriHandler {
+            override fun openUri(uri: String) { link = uri }
+        }
+        try {
+            compose.setContent {
+                AutPlayTheme {
+                    CompositionLocalProvider(LocalContext provides settingsContext, LocalUriHandler provides uri) {
+                        SettingsProductScreen(NonSecretSettings(), {}, {}, {}, {}, {}, {},
+                            onNavigate = {}, page = UiDestination.SettingsAbout)
+                    }
+                }
+            }
+            val version = compose.onNodeWithTag("settings-about-version")
+            val answer = compose.onNodeWithTag("settings-about-riddle-answer")
+            val check = compose.onNodeWithText(context.getString(R.string.about_riddle_check))
+            repeat(10) { version.performClick() }
+            answer.assertDoesNotExist()
+            version.performClick()
+            compose.onNodeWithText(questions[0]).assertIsDisplayed()
+            answer.performTextInput("123")
+            check.performClick()
+            compose.onNodeWithText(context.getString(R.string.about_riddle_retry)).assertIsDisplayed()
+            answer.performTextReplacement(solutions[0].substringBefore('|'))
+            check.performClick()
+            answer.assertDoesNotExist()
+            repeat(11) { version.performClick() }
+            compose.onNodeWithText(questions[1]).assertIsDisplayed()
+            compose.onNodeWithText(context.getString(R.string.about_open_github)).performClick()
+            answer.assertDoesNotExist()
+            compose.runOnIdle { assertEquals("https://github.com/Dakstar-cool/AutPlay", link) }
+            assertEquals(UiDestination.Home, AutPlayNavigationState.Saver.restore(
+                listOf("previous-process", UiDestination.Settings.route, UiDestination.SettingsAbout.route),
+            )?.current)
+        } finally {
+            context.deleteSharedPreferences(prefsName)
+        }
+    }
 
     @Test fun aboutChecksForUpdatesAndReportsTheResult() {
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext

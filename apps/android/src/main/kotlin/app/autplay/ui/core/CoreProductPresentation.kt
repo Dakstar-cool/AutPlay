@@ -184,7 +184,7 @@ internal fun buildLibraryScreenUiState(
             mostListenedArtists = mostListenedArtists?.mapNotNull { item ->
                 val name = item.artistName?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                 LibraryOverviewArtistUiItem(
-                    name, item.listenedMs, listenedArtistSummaries[name], item.portraitTrackId,
+                    name, item.listenedMs, listenedArtistSummaries[name], item.portraitTrackId, item.changeMs,
                 )
             },
         )

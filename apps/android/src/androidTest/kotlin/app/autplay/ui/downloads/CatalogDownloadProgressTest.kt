@@ -61,8 +61,8 @@ class CatalogDownloadProgressTest {
         assertEquals(R.string.download_catalog_waiting, catalogWaitLabel("future_reason"))
     }
 
-    @Test fun oneTapDiscographyShowsProgressAndFilledIconAtItsOriginalPosition() = verifyDiscography(partial = false)
-    @Test fun localArtistStartsTheResolvedDiscographyWithOneTap() = verifyDiscography(partial = false, resolveName = true)
+    @Test fun vaultDiscographyShowsProgressAndFilledIconAtItsOriginalPosition() = verifyDiscography(partial = false)
+    @Test fun localArtistStartsTheResolvedDiscographyInVault() = verifyDiscography(partial = false, resolveName = true)
     @Test fun unavailableRecordingsLeaveAnInlineRetry() = verifyDiscography(partial = true)
     @Test fun interruptedDiscographyResumesTheSameOperationAfterAFullWorkerBatch() =
         verifyDiscography(partial = false, interruptAfterBatch = true)
@@ -137,7 +137,11 @@ class CatalogDownloadProgressTest {
                 } }
                 val tag = "download-artist-$artist"
                 compose.waitUntil(10_000) { compose.onAllNodes(androidx.compose.ui.test.hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty() }
-                compose.onNodeWithTag(tag).performClick()
+                fun downloadToVault() {
+                    compose.onNodeWithTag(tag).performClick()
+                    compose.onNodeWithTag("download-target-vault").performClick()
+                }
+                downloadToVault()
                 if (interruptAfterBatch) {
                     compose.waitUntil(60_000) {
                         compose.onAllNodes(hasText(context.getString(R.string.download_retry_inline))).fetchSemanticsNodes().isNotEmpty()
@@ -145,7 +149,7 @@ class CatalogDownloadProgressTest {
                     val original = requireNotNull(batch.operation(storeKey))
                     val jobs = manager.getWorkInfosForUniqueWorkFlow("catalog-download:$original:true").first()
                     assertEquals(setOf(WorkInfo.State.SUCCEEDED, WorkInfo.State.FAILED), jobs.map { it.state }.toSet())
-                    compose.onNodeWithTag(tag).performClick()
+                    downloadToVault()
                     assertEquals(original, batch.operation(storeKey))
                 }
                 waitText(context.getString(R.string.download_catalog_processed, 1, 4))

@@ -17,19 +17,28 @@ interface TrackMetadataDao {
         AND local_user_track_ref_id IN (:ids) AND artwork_sha256 IS NOT NULL""")
     suspend fun tracksWithArtwork(profile: String, ids: List<String>): List<String>
 
-    @Query("""SELECT u.server_user_track_ref_id AS ref, json_extract(m.payload_json,'$.catalog_artist_image_v1') AS image
-        FROM track_metadata_projection m JOIN user_track_ref u USING(server_profile_id,local_user_track_ref_id)
-        WHERE m.server_profile_id=:profile AND u.deleted_at_ms IS NULL AND u.server_user_track_ref_id IS NOT NULL
-          AND json_type(m.payload_json,'$.catalog_artist_image_v1')='object'
-          AND (m.local_user_track_ref_id IN (:tracks) OR u.server_recording_id IN (
-            SELECT l.subject_server_id FROM catalog_artist_credit_link l JOIN artist_credit_name_projection n
-              USING(server_profile_id,server_artist_credit_id)
-            WHERE l.server_profile_id=:profile AND l.subject_type='RECORDING' AND l.deleted_at_ms IS NULL
-              AND l.owner_scope_complete=1 AND n.server_artist_id IN (:artists)
-              AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o WHERE o.server_profile_id=l.server_profile_id
-                AND o.subject_type=l.subject_type AND o.subject_server_id=l.subject_server_id
-                AND o.owner_scope_id=l.owner_scope_id AND o.owner_recording_id=u.server_recording_id)))
-        ORDER BY u.server_user_track_ref_id""")
+    // Look up candidate tracks before reading metadata for an artist portrait.
+    @Query("""WITH candidates AS (
+        SELECT local_user_track_ref_id FROM user_track_ref
+        WHERE server_profile_id=:profile AND local_user_track_ref_id IN (:tracks)
+        UNION
+        SELECT u.local_user_track_ref_id
+        FROM artist_credit_name_projection n
+        CROSS JOIN catalog_artist_credit_link l USING(server_profile_id,server_artist_credit_id)
+        CROSS JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id
+          ON u.server_profile_id=l.server_profile_id AND u.server_recording_id=l.subject_server_id
+        WHERE n.server_profile_id=:profile AND n.server_artist_id IN (:artists)
+          AND l.subject_type='RECORDING' AND l.deleted_at_ms IS NULL AND l.owner_scope_complete=1
+          AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o WHERE o.server_profile_id=l.server_profile_id
+            AND o.subject_type=l.subject_type AND o.subject_server_id=l.subject_server_id
+            AND o.owner_scope_id=l.owner_scope_id AND o.owner_recording_id=l.subject_server_id)
+    )
+    SELECT u.server_user_track_ref_id AS ref, json_extract(m.payload_json,'$.catalog_artist_image_v1') AS image
+    FROM candidates c CROSS JOIN user_track_ref u USING(local_user_track_ref_id)
+    CROSS JOIN track_metadata_projection m ON m.server_profile_id=u.server_profile_id AND m.local_user_track_ref_id=u.local_user_track_ref_id
+    WHERE u.server_profile_id=:profile AND u.deleted_at_ms IS NULL AND u.server_user_track_ref_id IS NOT NULL
+      AND json_type(m.payload_json,'$.catalog_artist_image_v1')='object'
+    ORDER BY u.server_user_track_ref_id""")
     fun portraitSources(profile: String, tracks: List<String>, artists: List<String>): Flow<List<ArtistPortraitSource>>
 
     @Query("""SELECT m.artwork_sha256 AS sha, u.server_user_track_ref_id AS ref, a.file_path AS path,

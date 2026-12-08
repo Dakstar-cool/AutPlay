@@ -82,6 +82,11 @@
     <string name="library_collection_wave">My collection wave</string>
     <string name="library_wave_empty">There are no playable tracks for a wave in your collection yet.</string>
     <string name="library_most_listened_artists">Favorite artists</string>
+    <string name="library_artist_listened_minutes">%d min</string>
+    <string name="library_artist_listened_half_hours">%d.5 hours</string>
+    <string name="library_artist_listened_up">Listened more in the last 7 days</string>
+    <string name="library_artist_listened_down">Listened less in the last 7 days</string>
+    <string name="library_artist_listened_equal">Listening time stayed the same</string>
     <plurals name="library_artist_listened_hours">
         <item quantity="one">%d hour</item>
         <item quantity="other">%d hours</item>
@@ -208,7 +213,23 @@
         <item quantity="other">Up to %1$d recent listens</item>
     </plurals>
     <string name="about_secret_frequency">Secret frequency found</string>
-    <string name="about_secret_frequency_caption">You tuned into the developers’ wave.</string>
+    <string name="about_riddle_answer">Your answer</string>
+    <string name="about_riddle_retry">Try again</string>
+    <string name="about_riddle_check">Check answer</string>
+    <string-array name="about_riddles">
+        <item>What has a face and two hands but no arms?</item>
+        <item>What gets wetter as it dries you?</item>
+        <item>What has many teeth but can’t bite?</item>
+        <item>What can you catch but never throw?</item>
+        <item>What goes up when the rain comes down?</item>
+    </string-array>
+    <string-array name="about_riddle_answers">
+        <item>clock|a clock|watch|a watch</item>
+        <item>towel|a towel</item>
+        <item>comb|a comb</item>
+        <item>cold|a cold</item>
+        <item>umbrella|an umbrella</item>
+    </string-array>
     <string name="about_open_github">AutPlay on GitHub</string>
     <string name="history_loading_more">Loading…</string>
     <string name="import_job_state">Job state: %1$s</string>

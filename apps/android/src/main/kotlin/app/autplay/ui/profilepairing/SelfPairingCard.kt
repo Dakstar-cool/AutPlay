@@ -194,6 +194,7 @@ private fun PairingError(code: String) {
         "capability_missing" -> R.string.self_pairing_unavailable
         "SELF_PAIRING_SOURCE_CANCEL_REQUIRED" -> R.string.self_pairing_cancel_other
         "SELF_PAIRING_KEY_LOST" -> R.string.self_pairing_key_lost
+        "SELF_PAIRING_REUSE_SIGN_IN" -> R.string.self_pairing_reuse_sign_in
         else -> R.string.self_pairing_error
     }
     Text(stringResource(message), color = MaterialTheme.colorScheme.error)

@@ -127,4 +127,5 @@ data class OwnerTopArtist(
     val listenedMs: Long,
     val portraitTrackId: String? = null,
     val representativeTrackId: String? = null,
+    val changeMs: Long? = null,
 )

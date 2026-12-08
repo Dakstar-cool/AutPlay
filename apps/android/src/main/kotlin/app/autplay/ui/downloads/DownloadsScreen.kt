@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.autplay.R
 import app.autplay.application.download.DownloadIntentPresentation
 import app.autplay.application.download.DownloadPresentationAction
@@ -60,7 +61,9 @@ internal fun DownloadsScreen(
     openArtistDownload: (ActiveArtistDownload) -> Unit = {},
 ) {
     val context = LocalContext.current
-    val manager = remember(context) { MediaDownloadComponents.get(context).downloadManager }
+    val media = remember(context) { MediaDownloadComponents.get(context) }
+    val manager = media.downloadManager
+    val transfers by media.transferProgress.collectAsStateWithLifecycle()
     var unmet by remember(manager) { mutableIntStateOf(manager.notMetRequirements) }
     DisposableEffect(manager) {
         val listener = object : DownloadManager.Listener {
@@ -93,6 +96,9 @@ internal fun DownloadsScreen(
                     val progress = download.progress
                     if (!download.target.paused && download.waitReason != null) {
                         Text(stringResource(catalogWaitLabel(download.waitReason)))
+                        if (progress != null && progress.sourceTotal > 0) {
+                            Text(stringResource(R.string.download_catalog_sources_checked, progress.sourceProcessed, progress.sourceTotal))
+                        }
                     }
                     val label = if (download.target.paused) stringResource(R.string.download_state_paused) else when (progress?.phase) {
                         "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
@@ -156,6 +162,16 @@ internal fun DownloadsScreen(
                     Text(download.title ?: stringResource(R.string.track_untitled), style = MaterialTheme.typography.titleMedium)
                     Text(download.artist ?: stringResource(R.string.library_unknown_artist), color = AutPlayTokens.colors.mutedText)
                     Text(downloadStateText(download.state), style = MaterialTheme.typography.labelMedium)
+                    if (download.state == "DOWNLOADING") {
+                        val file = transfers[download.transferId]
+                        val estimate = downloadWaitText(transferWaitMinutes(listOf(file)))
+                        if (estimate != null) Text(estimate, style = MaterialTheme.typography.labelMedium)
+                        file?.fraction?.let { fraction ->
+                            androidx.compose.material3.LinearProgressIndicator(
+                                progress = { fraction.toFloat() }, modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                     download.failureCode?.let { Text(downloadFailureText(it), color = MaterialTheme.colorScheme.error) }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (DownloadPresentationAction.PLAY in allowed) {

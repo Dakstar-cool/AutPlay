@@ -56,6 +56,13 @@ data class PortableLocalListeningRow(val eventId: String, val materializedEventI
 data class PortableLocalPreferenceRow(val id: String, val trackKey: String, val title: String?, val artist: String?,
     val preference: String, val rating: Int?, val excluded: Boolean, val updatedAtMs: Long)
 data class PortableTrackIdentity(val localId: String, val serverId: String)
+data class PortableArtistAliasCandidate(val recordId: String, val artistId: String)
+data class PortableTopArtist(
+    @ColumnInfo(name = "artist_name") val artistName: String,
+    @ColumnInfo(name = "play_session_count") val playSessionCount: Long,
+    @ColumnInfo(name = "listened_ms") val listenedMs: Long,
+    @ColumnInfo(name = "change_ms") val changeMs: Long?,
+)
 data class PortableLocalEntryRow(val id: String, val recordId: String, val playlistId: String, val trackKey: String, val title: String?,
     val artist: String?, val positionKey: String, val deleted: Boolean, val updatedAtMs: Long)
 
@@ -75,6 +82,10 @@ interface PortableAccountDao {
     @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account") suspend fun latestRevision(account: String): Long
     @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account AND kind='LISTENING'")
     fun observeListeningRevision(account: String): kotlinx.coroutines.flow.Flow<Long>
+    @Query("""SELECT EXISTS(SELECT 1 FROM portable_account_record WHERE account_id=:account AND kind='LISTENING')
+        OR EXISTS(SELECT 1 FROM portable_account_cursor WHERE account_id=:account AND complete=1
+            AND source IN ('remote:history', 'history-snapshot') AND (:profile IS NULL OR profile_id=:profile))""")
+    fun observeHistoryAvailable(account: String, profile: String?): kotlinx.coroutines.flow.Flow<Boolean>
     @Query("""SELECT EXISTS(SELECT 1 FROM portable_account_record WHERE account_id=:account)
         OR EXISTS(SELECT 1 FROM portable_account_statistics WHERE account_id=:account)
         OR EXISTS(SELECT 1 FROM portable_account_scope WHERE account_id=:account AND profile_id!='legacy-unscoped')
@@ -90,8 +101,25 @@ interface PortableAccountDao {
     @Upsert suspend fun putRecord(row: PortableAccountRecordEntity)
     @Upsert suspend fun putAliases(rows: List<PortableListeningAliasEntity>)
     @Query("DELETE FROM portable_account_record WHERE account_id=:account AND record_id IN (:records)") suspend fun removeMergedCopies(account: String, records: List<String>)
-    @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND revision>:after ORDER BY revision,record_id LIMIT :limit")
-    suspend fun uploadPage(account: String, after: Long, limit: Int): List<PortableAccountRecordEntity>
+    @Query("""SELECT * FROM portable_account_record WHERE account_id=:account AND revision>:after
+        AND (kind='ARTIST_PREFERENCE')=:artistPreferences ORDER BY revision,record_id LIMIT :limit""")
+    suspend fun uploadPage(account: String, after: Long, limit: Int, artistPreferences: Boolean): List<PortableAccountRecordEntity>
+    @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND kind='ARTIST_PREFERENCE' ORDER BY record_id")
+    fun observeArtistPreferences(account: String): kotlinx.coroutines.flow.Flow<List<PortableAccountRecordEntity>>
+    @Query("""SELECT DISTINCT record.record_id AS recordId, substr(page.pageKey, -36) AS artistId
+        FROM portable_account_record record JOIN catalog_page page ON page.profile=:profile
+            AND page.pageKey GLOB ('ranking-v2:' || :account || ':*')
+            AND length(page.pageKey)=length('ranking-v2:' || :account || ':')+36
+            AND substr(page.pageKey, -36) NOT GLOB '*[^0-9a-f-]*'
+            AND substr(page.pageKey, -36) LIKE '________-____-____-____-____________'
+            AND json_valid(page.document)=1
+        WHERE record.account_id=:account AND record.kind='ARTIST_PREFERENCE'
+            AND json_extract(record.document_json, '$.artist_key')='mb:' || json_extract(page.document, '$.artist_mbid')
+            AND coalesce(json_array_length(record.document_json, '$.artist_aliases'), 0)<32
+            AND NOT EXISTS (SELECT 1 FROM json_each(record.document_json, '$.artist_aliases')
+                WHERE value=:profile || '/' || substr(page.pageKey, -36))
+        ORDER BY recordId, artistId LIMIT :limit""")
+    suspend fun artistAliasCandidates(account: String, profile: String, limit: Int): List<PortableArtistAliasCandidate>
     @Query("""SELECT u.local_user_track_ref_id AS localId,
         coalesce(u.server_recording_id,u.server_user_track_ref_id) AS serverId
         FROM user_track_ref u JOIN portable_account_scope s ON s.profile_id=u.server_profile_id
@@ -108,6 +136,26 @@ interface PortableAccountDao {
     suspend fun cursors(account: String, profile: String): List<PortableAccountCursorEntity>
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND kind='LISTENING' ORDER BY record_id")
     fun observeListening(account: String): kotlinx.coroutines.flow.Flow<List<PortableAccountRecordEntity>>
+    @Query("""
+        WITH history AS (
+            SELECT nullif(trim(json_extract(document_json,'$.artist')), '') AS artist_name,
+                json_extract(document_json,'$.started_at_ms') AS started_at,
+                json_extract(document_json,'$.played_ms') AS played
+            FROM portable_account_record WHERE account_id=:account AND kind='LISTENING'
+        ), eligible AS (
+            SELECT * FROM history WHERE played>0 AND started_at<=:through
+        )
+        SELECT artist_name, count(*) AS play_session_count, sum(played) AS listened_ms,
+            CASE WHEN EXISTS (SELECT 1 FROM eligible WHERE started_at>=:previousStart AND started_at<:currentStart)
+                AND sum(CASE WHEN started_at>=:previousStart THEN 1 ELSE 0 END)>=3
+                THEN sum(CASE WHEN started_at>=:currentStart THEN played ELSE 0 END)
+                    - sum(CASE WHEN started_at>=:previousStart AND started_at<:currentStart THEN played ELSE 0 END)
+            END AS change_ms
+        FROM eligible WHERE artist_name IS NOT NULL GROUP BY artist_name
+        ORDER BY play_session_count DESC, listened_ms DESC, artist_name ASC LIMIT 5
+    """)
+    fun observeTopArtists(account: String, through: Long, currentStart: Long, previousStart: Long):
+        kotlinx.coroutines.flow.Flow<List<PortableTopArtist>>
     @Query("""
         WITH retained AS (
             SELECT server_profile_id,listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,

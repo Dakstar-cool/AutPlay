@@ -25,7 +25,7 @@ from autplay.adapters.postgresql.models import (
     UserTrackRefRow,
 )
 from autplay.application.music_library import MusicLibraryService
-from autplay.application.sync import SyncError, SyncService
+from autplay.application.sync import SyncError, SyncService, cleanup_expired_bootstrap_snapshots
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.profile_pairing import public_spki
 from autplay.domain.recommendations import (
@@ -36,7 +36,7 @@ from autplay.domain.recommendations import (
 from autplay.entrypoints.composition import build_recommendation_service
 from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import create_engine, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 
 def _principal(session: Session, name: str) -> Principal:
@@ -883,8 +883,59 @@ def test_sequence_integrity_partial_rejection_and_timeout_replay(database_url: s
         engine.dispose()
 
 
-def test_cursor_and_bootstrap_are_owner_bound_and_stable(database_url: str) -> None:
+def test_expired_bootstrap_cleanup_is_bounded_and_leaves_valid_snapshots(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine)
+    now = datetime.now(UTC)
+    expired, valid = uuid4(), uuid4()
+    try:
+        with sessions.begin() as session:
+            owner = _principal(session, "bootstrap cleanup")
+            for snapshot_id, expiry in ((expired, now), (valid, now + timedelta(hours=1))):
+                session.add(
+                    BootstrapSessionRow(
+                        snapshot_id=snapshot_id,
+                        user_id=owner.user_id,
+                        device_id=owner.device_id,
+                        journal_epoch=uuid4(),
+                        high_water_server_sequence=0,
+                        created_at=now - timedelta(hours=1),
+                        expires_at=expiry,
+                    )
+                )
+                session.flush()
+                session.add_all(
+                    BootstrapSnapshotItemRow(
+                        snapshot_id=snapshot_id,
+                        ordinal=ordinal,
+                        aggregate_type="USER_TRACK_REF",
+                        aggregate_id=uuid4(),
+                        server_row_version=1,
+                        payload={},
+                    )
+                    for ordinal in range(1, 4)
+                )
+
+        assert cleanup_expired_bootstrap_snapshots(sessions, now=now, limit=2) == 2
+        with sessions() as session:
+            assert session.get(BootstrapSessionRow, expired) is not None
+            assert session.get(BootstrapSnapshotItemRow, (expired, 3)) is not None
+
+        assert cleanup_expired_bootstrap_snapshots(sessions, now=now, limit=2) == 1
+        assert cleanup_expired_bootstrap_snapshots(sessions, now=now, limit=2) == 0
+        with sessions() as session:
+            assert session.get(BootstrapSessionRow, expired) is None
+            assert set(session.scalars(select(BootstrapSnapshotItemRow.snapshot_id))) == {valid}
+            assert len(session.scalars(select(BootstrapSnapshotItemRow)).all()) == 3
+    finally:
+        engine.dispose()
+
+
+def test_cursor_and_bootstrap_are_owner_bound_and_stable(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A page cursor is signed/epoch-bound and bootstrap reads persisted item pages."""
+    monkeypatch.setattr("autplay.application.sync._BOOTSTRAP_INSERT_BATCH", 1)
     engine = create_engine(database_url)
     try:
         with Session(engine) as session:
@@ -928,7 +979,7 @@ def test_cursor_and_bootstrap_are_owner_bound_and_stable(database_url: str) -> N
             },
         )
         assert snapshot["pending_event_directive"] == "PRESERVE_REBASE_RETRY"
-        assert len(snapshot["aggregates"]) == 2
+        assert {item["payload"]["title"] for item in snapshot["aggregates"]} == {"1", "2"}
     finally:
         engine.dispose()
 

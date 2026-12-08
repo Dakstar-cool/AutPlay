@@ -572,6 +572,13 @@ internal fun AutPlayBootstrap(
                     deviceName = android.os.Build.MODEL.ifBlank { "Android device" },
                     appVersion = BuildConfig.VERSION_NAME,
                     allowDevelopmentHttp = allowUnsafePairingHttp,
+                    hasPreviousSignIn = { identity ->
+                        val current = settingsStore.settings.first()
+                        val accountId = current.portableAccountId
+                        accountId != null && app.autplay.data.settings.signedInDeviceKeyScope(
+                            identity.serverInstanceId, identity.thumbprint, app.autplay.domain.UserId(accountId),
+                        ) in current.signedInDeviceKeys
+                    },
                 )
             }
             val publicApprovalGate = remember { ApprovedRegistrationContextGate() }
@@ -1062,7 +1069,7 @@ private fun OfflineLibraryScreen(
     val (socialRuntime, socialState) = rememberMainSocialUi(binding, settings, waveCoordinator, navigation, pendingWaveOpen)
     val resources = LocalResources.current
     val coreProductRepository = remember(context) { CoreProductRepository(AutPlayRuntime.database(context)) }
-    val artistCatalogPort = remember(context) { RoomArtistCatalogPort(AutPlayRuntime.database(context)) }
+    val artistCatalogPort = rememberRoomArtistCatalogPort(context, binding)
     val libraryOwnerUserId = binding?.takeIf { it.serverProfileId.value == activeProfileId }?.userId?.value
     val libraryEntries by key(coreProductRepository, activeProfileId, libraryOwnerUserId) {
         remember { coreProductRepository.libraryEntries(activeProfileId, ownerUserId = libraryOwnerUserId) }.collectAsState(initial = emptyList())
@@ -1599,6 +1606,7 @@ private fun OfflineLibraryScreen(
             coreCommandActions.startTrack(target.stableId, "LIBRARY", "LIBRARY", null)
             return
         }
+        coreDetailState.rememberArtistPreview(target, repositorySnapshot.artists)
         selectedTrackRefId = null
         detailHistory = buildList {
             if (destination == UiDestination.Library ||
@@ -1613,18 +1621,9 @@ private fun OfflineLibraryScreen(
         coreProductState.selectDetail(target)
         navigation.openLibraryDetail()
     }
+    val collectionPreferences = rememberCollectionPreferences(context, binding?.userId?.value ?: settings.portableAccountId, activeProfileId)
     fun openCoreCollection(section: LibrarySection, stableId: String) {
-        if (stableId.startsWith("mb:") && section in setOf(LibrarySection.Albums, LibrarySection.Artists)) {
-            val kind = if (section == LibrarySection.Artists) DetailKind.CatalogArtistTracks else DetailKind.CatalogRelease
-            openCoreDetail(DetailTarget(kind, stableId.removePrefix("mb:")))
-            return
-        }
-        when (section) {
-            LibrarySection.Albums -> openCoreDetail(DetailTarget(DetailKind.Release, stableId))
-            LibrarySection.Artists -> openCoreDetail(DetailTarget(DetailKind.Artist, stableId))
-            LibrarySection.Playlists -> openCoreDetail(DetailTarget(DetailKind.Playlist, stableId))
-            else -> Unit
-        }
+        collectionPreferences.detail(section, stableId)?.let(::openCoreDetail)
     }
     val searchContextIsCurrent = searchResultStore.matchesContext(
         coreProductState.query,
@@ -1704,18 +1703,14 @@ private fun OfflineLibraryScreen(
         unknownArtist = stringResource(R.string.library_unknown_artist),
     ).copy(wheelOrder = homeContent.wheelOrder, wheelOwner = wheelOwner,
         wheelMixes = homeContent.wheel.mixes)
-    val preferenceOwner = binding?.userId?.value ?: settings.portableAccountId ?: "legacy-unscoped"
-    val preferences = remember(context) { AutPlayRuntime.database(context).collectionPreferences() }
-    val favorites = key(preferenceOwner) {
-        remember { preferences.observeFavorites(preferenceOwner) }.collectAsState(initial = emptyList()).value
-    }
     val libraryScreenState = rememberLibraryBrowseState(
         coreProductRepository, activeProfileId, untitledLibraryTrack, allLibraryTrackSummaries, coreProductState,
         selectedTrackRefId, playlists, libraryReleases, repositorySnapshot, importJob?.reviewRequiredCount ?: 0,
-        libraryImportInProgress, lastImportedTitle, libraryError, favorites,
+        libraryImportInProgress, lastImportedTitle, libraryError, collectionPreferences.favorites,
         overviewVisible = destination == UiDestination.Library,
         artistCatalog = artistCatalogPort,
         owner = binding,
+        accountId = collectionPreferences.accountId,
     )
     val detailRequestIsCurrent = coreDetailState.matches(detailContextKey, coreProductState.selectedDetail)
     val presentedTrackDetail = coreDetailState.track.takeIf { detailRequestIsCurrent }
@@ -1801,23 +1796,9 @@ private fun OfflineLibraryScreen(
         if (onArtistOverview || artistSection == DetailKind.ArtistAlbums)
             (overview?.latest?.items.orEmpty() + releases).distinctBy { it.id } else releases
     }
-    val collectionPreference = when (val target = coreProductState.selectedDetail) {
-        null -> null
-        else -> when (target.kind) {
-            DetailKind.Artist -> presentedArtistDetail?.summary?.let { artist ->
-                "artist" to (favorites.firstOrNull { it.kind == "artist" && it.route == target.stableId }?.target
-                    ?: publicArtistId?.let { "mb:$it" } ?: app.autplay.data.local.artistPreferenceTarget(artist))
-            }
-            DetailKind.Release -> presentedReleaseDetail?.let { "album" to (it.releaseMbid?.let { id -> "mb:$id" } ?: target.stableId) }
-            DetailKind.CatalogRelease -> "album" to "mb:${target.stableId}"
-            DetailKind.CatalogArtistTracks -> "artist" to "mb:${target.stableId}"
-            else -> null
-        }
-    }
-    val collectionLiked = collectionPreference?.let { (kind, target) -> key(preferenceOwner, kind, target) {
-        remember { preferences.observe(preferenceOwner, kind, target) }.collectAsState(initial = null).value ?: false
-    } }
     val selectedCollection = coreProductState.selectedDetail
+    val collectionPreference = collectionPreferences.target(selectedCollection, presentedArtistDetail?.summary,
+        presentedReleaseDetail?.localReleaseId, presentedReleaseDetail?.releaseMbid, publicArtistId, overview?.libraryArtistId)
     val publicAlbum = selectedCollection?.takeIf { it.kind == DetailKind.CatalogRelease }
     val tracklist = app.autplay.ui.rememberAlbumTracklist(context, binding,
         publicAlbum?.stableId ?: presentedReleaseDetail?.localReleaseId,
@@ -1828,16 +1809,15 @@ private fun OfflineLibraryScreen(
     val coreDetailUiState = CoreProductDetailUiState(
         albumTracklist = tracklist,
         navigationDepth = detailHistory.size,
-        collectionLiked = collectionLiked,
+        collectionLiked = collectionPreferences.liked(collectionPreference),
         playArtistTracks = { id, name, tracks ->
             coreCommandActions.startArtistTracks(app.autplay.application.playback.ArtistPlayback(id, name, catalogArtist != null), tracks)
         },
-        setCollectionLiked = { liked -> collectionPreference?.let { (kind, target) -> scope.launch {
-            try { preferences.record(app.autplay.data.local.CollectionPreferenceEvent(owner = preferenceOwner,
-                kind = kind, target = target, liked = liked,
-                route = if (selectedCollection?.kind in setOf(DetailKind.CatalogRelease, DetailKind.CatalogArtistTracks)) target else selectedCollection?.stableId,
-                label = presentedArtistDetail?.summary?.name ?: presentedReleaseDetail?.title ?: selectedCollection?.label
-                    ?: favorites.firstOrNull { it.kind == kind && it.target == target }?.label)) }
+        setCollectionLiked = { liked -> collectionPreference?.let { preference -> scope.launch {
+            try {
+                collectionPreferences.record(preference, selectedCollection,
+                    presentedArtistDetail?.summary?.name ?: presentedReleaseDetail?.title, liked, overview?.libraryArtistId)
+            }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (_: Exception) { stableError = "PREFERENCE_UNAVAILABLE" }
         } } },
@@ -1893,9 +1873,9 @@ private fun OfflineLibraryScreen(
         }
     } else emptyList()
     var artistPickerOpen by rememberSaveable(coreBindingKey, playingTrackId) { mutableStateOf(false) }
-    val searchPersonal = remember(context, activeProfileId, libraryOwnerUserId, preferenceOwner, coreProductRepository, artistCatalogPort) {
+    val searchPersonal = remember(context, activeProfileId, libraryOwnerUserId, collectionPreferences.owner, coreProductRepository, artistCatalogPort) {
         PersonalLibrarySearch(AutPlayRuntime.database(context), coreProductRepository, artistCatalogPort,
-            activeProfileId, preferenceOwner, libraryOwnerUserId)::find
+            activeProfileId, collectionPreferences.owner, libraryOwnerUserId)::find
     }
     val queueArtist = app.autplay.application.playback.ArtistPlayback.from(playerState.context, playerState.mediaId)
     val openQueueArtist: (() -> Unit)? = queueArtist?.takeIf { artist ->
@@ -1958,10 +1938,9 @@ private fun OfflineLibraryScreen(
         changeSearchKind = searchCommandActions.changeKind,
         submitSearch = searchCommandActions.submit,
         openSearchArtist = { id ->
-            artistMatches.firstOrNull { it.key.artistId.value == id }?.let {
-                AutPlayRuntime.artistPages(context).rememberSearchResult(binding, it)
-            }
-            openCoreDetail(DetailTarget(DetailKind.Artist, id))
+            val target = DetailTarget(DetailKind.Artist, id)
+            coreDetailState.rememberArtistPreview(target, artistMatches)
+            openCoreDetail(target)
         },
         moreVaultResults = { scope.launch { vaultPager.more() } },
         playSearchResult = coreCommandActions.startSearchTrack,
@@ -2428,6 +2407,10 @@ private fun OfflineLibraryScreen(
         }
     }
 }
+
+@Composable
+private fun rememberRoomArtistCatalogPort(context: Context, binding: ClientEventBinding?): RoomArtistCatalogPort =
+    remember(context, binding) { RoomArtistCatalogPort(AutPlayRuntime.database(context)) }
 
 private data class OfflineActivityLaunchers(
     val addLocalAudio: ManagedActivityResultLauncher<Array<String>, Uri?>,

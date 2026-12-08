@@ -76,6 +76,19 @@ enum class PlaybackControlLockReason {
 object PlaybackCommandGate {
     private val ordinaryQueueTypes = setOf("USER", "SEARCH", "LIBRARY", "PLAYLIST")
 
+    /** The player can advance inside an ordinary queue before its selection is persisted. */
+    fun reconcileCurrentMedia(
+        context: ActiveQueueContext,
+        mediaId: String?,
+        mediaSnapshotId: String?,
+    ): ActiveQueueContext {
+        val queue = context as? ActiveQueueContext.Loaded ?: return context
+        if (queue.queueType !in ordinaryQueueTypes || queue.currentEntryId == null ||
+            mediaSnapshotId != queue.snapshotId || mediaId.isNullOrBlank() || mediaId == queue.currentEntryId
+        ) return queue
+        return queue.copy(currentEntryId = mediaId)
+    }
+
     fun evaluateDismissal(
         context: ActiveQueueContext,
         mediaId: String?,

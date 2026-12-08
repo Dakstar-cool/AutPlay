@@ -1,5 +1,6 @@
 package app.autplay.application.artist
 
+import android.util.LruCache
 import app.autplay.application.library.names
 import app.autplay.application.library.decoded
 import app.autplay.data.local.AutPlayDatabase
@@ -9,6 +10,8 @@ import app.autplay.data.local.entity.ArtistProjectionEntity
 import app.autplay.domain.ServerId
 import app.autplay.domain.ServerProfileId
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.Flow
@@ -38,6 +41,16 @@ internal fun artistScope(profileId: String?): ServerProfileId = profileId?.let(:
 
 private val ServerProfileId.artistStorageScope: String
     get() = if (this == standaloneArtistScope) "legacy-unscoped" else value
+
+private val artistNameSpaces = Regex("[\\s\\p{Z}]+")
+
+internal fun normalizedArtistName(name: String): String =
+    Normalizer.normalize(name, Normalizer.Form.NFKC).trim().replace(artistNameSpaces, " ").lowercase(Locale.ROOT)
+
+internal fun likedArtistKey(profile: ServerProfileId, name: String): ArtistKey {
+    val id = UUID.nameUUIDFromBytes("library-liked-artist:${profile.artistStorageScope}:$name".toByteArray())
+    return ArtistKey(profile, ArtistId(id.toString()))
+}
 
 /** Unknown server strings are retained verbatim instead of being coerced to client enums. */
 data class ArtistSummary(
@@ -136,16 +149,19 @@ interface ArtistCatalogPort {
 class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatalogPort {
     private data class ArtistGroup(val artist: ArtistSummary, val ids: List<String>, val extraTracks: List<LibraryArtistTrack>, val personal: Boolean = true)
 
-    private fun nameKey(name: String): String =
-        Normalizer.normalize(name, Normalizer.Form.NFKC).trim().replace(SPACES, " ").lowercase(Locale.ROOT)
+    // Browse and detail may read the same tags through different collection filters.
+    private val normalizedTrackNames = object : LruCache<LibraryArtistTrack, TrackNames>(8 * 1024 * 1024) {
+        override fun sizeOf(key: LibraryArtistTrack, value: TrackNames): Int {
+            val textLength = (key.nameInput?.length ?: 0) + (key.title?.length ?: 0) +
+                (key.artist?.length ?: 0) + (value.title?.length ?: 0) + (value.artist?.length ?: 0)
+            return 160 + 2 * textLength
+        }
+    }
+
+    private fun nameKey(name: String): String = normalizedArtistName(name)
 
     private fun isUnresolvedArtistName(name: String): Boolean =
         isPlaceholderArtist(name) || nameKey(name) == "unknown"
-
-    private fun likedArtistKey(profile: ServerProfileId, name: String): ArtistKey {
-        val id = UUID.nameUUIDFromBytes("library-liked-artist:${profile.artistStorageScope}:$name".toByteArray())
-        return ArtistKey(profile, ArtistId(id.toString()))
-    }
 
     private fun artistGroups(profile: ServerProfileId, personal: Boolean): Flow<List<ArtistGroup>> {
         val dao = database.catalogProjectionDao()
@@ -160,14 +176,7 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
                         (row.artistType == null || row.artistType == "UNKNOWN")
                 }.map { name -> Triple(name, row, names.size == 1) }
             }.groupBy { nameKey(it.first) }
-            val tags = tracks.flatMap { row ->
-                val names = trackNames(row.nameInput, row.artist, row.title, row.hasTitle, row.hasArtist,
-                    row.cleanSourceTitle, row.cleanSourceArtist,
-                    projectedSourceTitle = row.projectedSourceTitle, displayOnly = true)
-                val track = row.copy(title = names.title, artist = names.artist)
-                displayArtists(track.artist.orEmpty()).filterNot(::isUnresolvedArtistName).map { it to track }
-            }
-                .groupBy { nameKey(it.first) }
+            val tags = groupUncreditedTracks(tracks)
             val result = mutableListOf<ArtistGroup>()
             for (key in catalogNames.keys + tags.keys) {
                 val credits = catalogNames[key].orEmpty()
@@ -214,10 +223,39 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
                 }
             }
             result.map { group ->
-                group.copy(artist = group.artist.copy(portraitTrackIds = group.extraTracks.map { it.trackId },
-                    portraitArtistIds = group.ids))
-            }.sortedWith(compareBy({ nameKey(it.artist.name) }, { it.artist.key.artistId.value }))
+                val artist = group.artist.copy(
+                    portraitTrackIds = group.extraTracks.map { it.trackId }, portraitArtistIds = group.ids,
+                )
+                nameKey(artist.name) to group.copy(artist = artist)
+            }.sortedWith(compareBy({ it.first }, { it.second.artist.key.artistId.value })).map { it.second }
         }.flowOn(Dispatchers.Default)
+    }
+
+    private suspend fun groupUncreditedTracks(
+        tracks: List<LibraryArtistTrack>,
+    ): Map<String, List<Pair<String, LibraryArtistTrack>>> {
+        val artistsByCredit = LruCache<String, List<Pair<String, String>>>(512)
+        val groups = mutableMapOf<String, MutableList<Pair<String, LibraryArtistTrack>>>()
+        val context = currentCoroutineContext()
+        for (row in tracks) {
+            context.ensureActive()
+            // Reuse text normalization across aliases while retaining every original track reference.
+            val metadata = row.copy(trackId = "", recordingId = null)
+            val names = normalizedTrackNames.get(metadata) ?: trackNames(
+                row.nameInput, row.artist, row.title, row.hasTitle, row.hasArtist,
+                row.cleanSourceTitle, row.cleanSourceArtist,
+                projectedSourceTitle = row.projectedSourceTitle, displayOnly = true,
+            ).also { normalizedTrackNames.put(metadata, it) }
+            val credit = names.artist.orEmpty()
+            val artists = artistsByCredit.get(credit) ?: displayArtists(credit)
+                .filterNot(::isUnresolvedArtistName).map { nameKey(it) to it }
+                .also { artistsByCredit.put(credit, it) }
+            val track = row.copy(title = names.title, artist = names.artist)
+            for ((key, name) in artists) {
+                groups.getOrPut(key, ::mutableListOf).add(name to track)
+            }
+        }
+        return groups
     }
 
     private suspend fun group(key: ArtistKey): ArtistGroup? = group(key, artistGroups(key.profileId, personal = false).first())
@@ -521,7 +559,6 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
     )
 
     private companion object {
-        val SPACES = Regex("[\\s\\p{Z}]+")
         const val MAX_PAGE = 500
         const val MAX_MEMBERS = 1_000
         const val MAX_DETAIL_MEMBERS = 5_000L

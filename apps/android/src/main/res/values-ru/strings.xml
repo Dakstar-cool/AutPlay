@@ -84,6 +84,11 @@
     <string name="library_collection_wave">Моя волна по коллекции</string>
     <string name="library_wave_empty">В коллекции пока нет доступных треков для волны.</string>
     <string name="library_most_listened_artists">Любимые исполнители</string>
+    <string name="library_artist_listened_minutes">%d мин</string>
+    <string name="library_artist_listened_half_hours">%d,5 часа</string>
+    <string name="library_artist_listened_up">За последние 7 дней слушали больше</string>
+    <string name="library_artist_listened_down">За последние 7 дней слушали меньше</string>
+    <string name="library_artist_listened_equal">Время прослушивания не изменилось</string>
     <plurals name="library_artist_listened_hours">
         <item quantity="one">%d час</item>
         <item quantity="few">%d часа</item>
@@ -216,7 +221,23 @@
         <item quantity="other">До %1$d последних прослушиваний</item>
     </plurals>
     <string name="about_secret_frequency">Секретная частота найдена</string>
-    <string name="about_secret_frequency_caption">Вы поймали волну разработчиков.</string>
+    <string name="about_riddle_answer">Ваш ответ</string>
+    <string name="about_riddle_retry">Попробуйте ещё раз</string>
+    <string name="about_riddle_check">Проверить ответ</string>
+    <string-array name="about_riddles">
+        <item>Идут, идут, а с места не сойдут.</item>
+        <item>Что становится мокрым, когда вытирает тебя насухо?</item>
+        <item>У кого много зубьев, но он не кусается?</item>
+        <item>Кто носит домик на спине?</item>
+        <item>Что раскрывают, когда начинается дождь?</item>
+    </string-array>
+    <string-array name="about_riddle_answers">
+        <item>часы</item>
+        <item>полотенце</item>
+        <item>расческа|гребень</item>
+        <item>улитка|черепаха</item>
+        <item>зонт|зонтик</item>
+    </string-array>
     <string name="about_open_github">AutPlay на GitHub</string>
     <string name="history_loading_more">Загрузка…</string>
     <string name="import_job_state">Состояние задачи: %1$s</string>

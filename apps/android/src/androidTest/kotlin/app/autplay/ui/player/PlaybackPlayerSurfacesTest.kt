@@ -776,7 +776,7 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithText(context.getString(R.string.queue_editor_empty)).assertIsDisplayed()
     }
 
-    @Test fun queueOpensAtExactEntryBeyondFirstHundredAndKeepsUserScroll() {
+    @Test fun queueCentersCurrentAndKeepsUserScrollWithinWindow() {
         val currentIndex = androidx.compose.runtime.mutableIntStateOf(142)
         var openedHistory = false
         composeRule.setContent {
@@ -797,7 +797,7 @@ class PlaybackPlayerSurfacesTest {
         assertEquals((list.top + list.height / 2).value, (row.top + row.height / 2).value, 2f)
         listNode.performScrollToIndex(5)
         composeRule.runOnIdle { currentIndex.intValue++ }
-        composeRule.onNodeWithTag("queue-entry-entry-5").assertIsDisplayed()
+        composeRule.onNodeWithTag("queue-entry-entry-137").assertIsDisplayed()
         composeRule.onNodeWithText(context.getString(R.string.nav_history)).performClick()
         composeRule.runOnIdle { org.junit.Assert.assertTrue(openedHistory) }
     }

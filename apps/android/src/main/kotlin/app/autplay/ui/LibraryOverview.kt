@@ -25,6 +25,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -43,6 +45,7 @@ public data class LibraryOverviewArtistUiItem(
     public val listenedMs: Long,
     public val artist: ArtistSummary?,
     public val portraitTrackId: String? = null,
+    public val changeMs: Long? = null,
 )
 
 @Composable
@@ -194,11 +197,28 @@ private fun LibraryOverviewArtist(item: LibraryOverviewArtistUiItem, onOpenArtis
             item.name, style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center,
             maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
-        val hours = (item.listenedMs / 3_600_000L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-        Text(
-            pluralStringResource(R.plurals.library_artist_listened_hours, hours, hours),
-            style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText,
-        )
+        val minutes = item.listenedMs / 60_000L
+        val duration = when {
+            minutes < 60 -> stringResource(R.string.library_artist_listened_minutes, minutes)
+            minutes % 60 >= 30 -> stringResource(R.string.library_artist_listened_half_hours, minutes / 60)
+            else -> {
+                val hours = (minutes / 60).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                pluralStringResource(R.plurals.library_artist_listened_hours, hours, hours)
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(duration, style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText)
+            item.changeMs?.let { change ->
+                val (symbol, color, label) = when {
+                    change > 0 -> Triple("▲", AutPlayTokens.colors.success, R.string.library_artist_listened_up)
+                    change < 0 -> Triple("▼", MaterialTheme.colorScheme.error, R.string.library_artist_listened_down)
+                    else -> Triple("–", AutPlayTokens.colors.mutedText, R.string.library_artist_listened_equal)
+                }
+                val description = stringResource(label)
+                Text(symbol, Modifier.semantics { contentDescription = description },
+                    style = MaterialTheme.typography.bodySmall, color = color)
+            }
+        }
     }
 }
 

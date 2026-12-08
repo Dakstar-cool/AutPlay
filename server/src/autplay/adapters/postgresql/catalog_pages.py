@@ -235,9 +235,14 @@ class CatalogPageCache:
             page = session.get(CatalogBrowsePageRow, key)
             return (image_bytes(session, page.document), page.observed_at) if page else None
 
-    def read_artwork(self, key: str, refresh: Callable[[], bytes | None]) -> bytes | None:
+    def read_artwork(
+        self, key: str, refresh: Callable[[], bytes | tuple[bytes, dict[str, str]] | None]
+    ) -> bytes | None:
         def prepare(session: Session, document: dict[str, object]) -> dict[str, object]:
             data = document.get("bytes")
+            if isinstance(data, tuple):
+                image, credit = data
+                return {"image_sha256": store_image(session, image), "credit": credit}
             return {"image_sha256": store_image(session, data)} if isinstance(data, bytes) else {}
 
         def keep(document: dict[str, object]) -> bool:

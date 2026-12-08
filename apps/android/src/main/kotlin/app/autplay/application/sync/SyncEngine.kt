@@ -1,5 +1,6 @@
 package app.autplay.application.sync
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import androidx.room3.withWriteTransaction
 import app.autplay.application.search.refreshTrackSearch
 import app.autplay.application.library.projectMetadata
@@ -163,7 +164,7 @@ class SyncCoordinator(
             // Covers cancellation after the lease commit and during ACK application too.
             // ACKED rows are excluded by the lease predicate; a lost ACK is safe to replay.
             withContext(NonCancellable) {
-                kotlinx.coroutines.withTimeoutOrNull(5_000) {
+                withDatabaseTimeoutOrNull(5_000) {
                     database.withWriteTransaction { journal.releaseCancelledLease(cursor.journalLineageId, lease) }
                 }
             }
@@ -195,7 +196,8 @@ class SyncCoordinator(
                 if (error is IllegalStateException && error.message in setOf("SYNC_PROFILE_NOT_ACTIVE", "SYNC_NETWORK_POLICY_BLOCKED")) {
                     journal.releaseCancelledLease(cursor.journalLineageId, lease)
                 } else {
-                    leased.forEach { retry(cursor, it, lease, "NETWORK_UNAVAILABLE", null) }
+                    val connectionLost = error is java.io.IOException
+                    leased.forEach { retry(cursor, it, lease, "NETWORK_UNAVAILABLE", null, connectionLost) }
                 }
             }
             throw error
@@ -888,8 +890,15 @@ class SyncCoordinator(
         return true
     }
 
-    private suspend fun retry(cursor: SyncCursorEntity, event: OfflineJournalEventEntity, lease: String, code: String, retryAfterMs: Long?) {
-        val decision = SyncAttemptPolicy.afterRetry(event.attemptCount, retryAfterMs)
+    private suspend fun retry(
+        cursor: SyncCursorEntity,
+        event: OfflineJournalEventEntity,
+        lease: String,
+        code: String,
+        retryAfterMs: Long?,
+        connectionLost: Boolean = false,
+    ) {
+        val decision = SyncAttemptPolicy.afterRetry(event.attemptCount, retryAfterMs, connectionLost)
         database.journalDao().finishAttempt(cursor.journalLineageId, event.eventId, lease, decision.state, if (decision.state == "PENDING") nowMs() + decision.delayMs else null, code)
     }
 
@@ -938,11 +947,12 @@ object SyncAttemptPolicy {
     private const val BASE_BACKOFF_MS = 1_000L
     private const val MAX_BACKOFF_MS = 3_600_000L
     data class Decision(val state: String, val delayMs: Long)
-    fun afterRetry(previousAttempts: Int, retryAfterMs: Long?): Decision {
+    fun afterRetry(previousAttempts: Int, retryAfterMs: Long?, connectionLost: Boolean = false): Decision {
         require(previousAttempts >= 0)
-        val attempt = previousAttempts + 1
-        val delay = retryAfterMs ?: min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * (1L shl min(attempt, 12)))
-        return Decision(if (attempt >= MAX_ATTEMPTS) "DEAD_LETTER" else "PENDING", delay)
+        val exponent = min(previousAttempts, 11) + 1
+        val delay = retryAfterMs ?: min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * (1L shl exponent))
+        val exhausted = !connectionLost && previousAttempts >= MAX_ATTEMPTS - 1
+        return Decision(if (exhausted) "DEAD_LETTER" else "PENDING", delay)
     }
 }
 

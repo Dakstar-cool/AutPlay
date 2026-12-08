@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -21,7 +22,9 @@ from sqlalchemy.orm import sessionmaker
 from .test_sync_runtime import _principal
 
 
-def test_preview_confirm_replay_and_owner_edits(database_url: str) -> None:
+def test_preview_confirm_replay_and_owner_edits(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, expire_on_commit=False)
     track = {"id": "12", "title": "Home", "artists": [{"name": "Example"}], "durationMs": 1234}
@@ -57,6 +60,11 @@ def test_preview_confirm_replay_and_owner_edits(database_url: str) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: service.confirm(owner, op, first["revision"]), range(2)))
     assert results[0]["import_job_id"] == results[1]["import_job_id"]
+    with monkeypatch.context() as saved_report:
+        match = Mock(side_effect=AssertionError("Saved reports must use committed import entries"))
+        saved_report.setattr("autplay.application.external_collections.recording_matches", match)
+        assert service.report(owner, op) == results[0]
+        match.assert_not_called()
     with sessions() as session:
         rows = session.scalars(
             select(PlaylistEntryRow).order_by(PlaylistEntryRow.position_key)

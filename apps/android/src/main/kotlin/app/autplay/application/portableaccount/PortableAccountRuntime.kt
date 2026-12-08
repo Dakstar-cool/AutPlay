@@ -6,6 +6,7 @@ import app.autplay.application.selfpairing.hasSelfDevicePairingPendingRecipient
 import app.autplay.application.social.normalizeSocialPublicId
 import app.autplay.data.security.*
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.data.settings.signedInDeviceKeyScope
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
@@ -153,8 +154,11 @@ class PortableAccountRuntime(
             snapshot.expectedIdentityThumbprintSha256, snapshot.apiOrigin, snapshot.streamOrigin, purpose)
         PortableAccountCrypto.unlock(document, password).use { unlocked ->
             store.adopt(document, password)
-            val alias = "autplay-portable-device-${document.accountId}"
-            keys.ensure(alias)
+            val scope = signedInDeviceKeyScope(
+                snapshot.expectedServerInstanceId, snapshot.expectedIdentityThumbprintSha256, UserId(document.accountId),
+            )
+            val alias = settings.settings.first().signedInDeviceKeys[scope]
+                ?: "autplay-portable-device-${document.accountId}".also(keys::ensure)
             val refresh = ByteArray(32).also(SecureRandom()::nextBytes).let { raw ->
                 try { Base64.getUrlEncoder().withoutPadding().encode(raw) } finally { raw.fill(0) }
             }

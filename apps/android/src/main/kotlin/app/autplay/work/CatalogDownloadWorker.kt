@@ -303,10 +303,19 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
         fun enqueue(context: Context, profile: String, user: String, operation: String, kind: String, id: String,
                     alternatives: Boolean, start: Boolean, resolveArtist: app.autplay.application.artist.ArtistSummary? = null,
                     vaultStage: Boolean = false): Operation {
-            val work = request(workDataOf("profile" to profile, "user" to user, "operation" to operation,
+            val data = workDataOf("profile" to profile, "user" to user, "operation" to operation,
                 "kind" to kind, "id" to id, "alternatives" to alternatives, "start" to start, "vaultStage" to vaultStage,
-                "artist_name" to resolveArtist?.name, "country" to resolveArtist?.countryCode, "note" to resolveArtist?.disambiguation)).build()
-            return WorkManager.getInstance(context).enqueueUniqueWork(workName(operation, start), ExistingWorkPolicy.KEEP, work)
+                "artist_name" to resolveArtist?.name, "country" to resolveArtist?.countryCode, "note" to resolveArtist?.disambiguation)
+            val manager = WorkManager.getInstance(context)
+            val download = manager.enqueueUniqueWork(workName(operation, start), ExistingWorkPolicy.KEEP, request(data).build())
+            if (start && kind == "artist") {
+                val portrait = OneTimeWorkRequestBuilder<ArtistPortraitWorker>()
+                    .setInputData(data)
+                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                    .build()
+                manager.enqueueUniqueWork("autplay-artist-portrait-$profile-$user-$id", ExistingWorkPolicy.KEEP, portrait)
+            }
+            return download
         }
     }
 }

@@ -8,6 +8,9 @@ from typing import Any, cast
 from uuid import UUID, uuid4, uuid5
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
+from sqlalchemy import func, select, text
+
 from autplay.adapters.postgresql.models import (
     ListeningEventRow,
     PlaylistEntryRow,
@@ -27,8 +30,6 @@ from autplay.application.portable_account_data import (
 from autplay.application.social import SocialService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.profile_pairing import ProfilePairingError
-from cryptography.hazmat.primitives.asymmetric import ec
-from sqlalchemy import func, select, text
 
 from .conftest import DatabaseHarness
 from .identity_factory import (
@@ -94,10 +95,10 @@ def test_two_signed_in_devices_share_one_portable_preference(
     )
     engine, account, _ = services(database_url, tmp_path)
 
-    def bind(purpose: str, **credentials: Any) -> Principal:
+    def bind(purpose: str, device_key: ec.EllipticCurvePrivateKey, **credentials: Any) -> Principal:
         command = binding_body(
             account.challenge(purpose, "test-source", **credentials),
-            ec.generate_private_key(ec.SECP256R1()),
+            device_key,
         )
         result = account.complete(command, proof(root, command))
         return Principal(
@@ -121,8 +122,9 @@ def test_two_signed_in_devices_share_one_portable_preference(
         }
 
     try:
-        first = bind("REGISTER", document=passport(root, owner))
-        second = bind("LOGIN", login="portable_test")
+        first_key = ec.generate_private_key(ec.SECP256R1())
+        first = bind("REGISTER", first_key, document=passport(root, owner))
+        second = bind("LOGIN", ec.generate_private_key(ec.SECP256R1()), login="portable_test")
         assert first.device_id != second.device_id
         data = PortableAccountDataService(account.sessions)
         original_time = datetime.now(UTC) - timedelta(minutes=5)
@@ -150,6 +152,58 @@ def test_two_signed_in_devices_share_one_portable_preference(
             changed = session.get(UserTrackPreferenceRow, projected)
             assert changed is not None and changed.preference == "NEUTRAL"
             assert session.scalar(select(func.count()).select_from(SyncEventRow)) == 3
+
+        signed_in_again = bind("LOGIN", first_key, login="portable_test")
+        assert signed_in_again.device_id == first.device_id
+        assert signed_in_again.session_id != first.session_id
+        assert data.get(signed_in_again, "records", EPOCH, UUID(int=0)) == page
+
+        artist_key = "mb:b2d122f9-eadb-4930-a196-8f221eeb0c66"
+        artist_id = str(uuid5(owner, f"autplay:portable-artist-preference:v1:{artist_key}"))
+        artist_heart = {
+            "record_id": artist_id,
+            "kind": "ARTIST_PREFERENCE",
+            "document": {
+                "version": 1,
+                "updated_at_ms": 0,
+                "artist_key": artist_key,
+                "name": "Rammstein",
+                "liked": True,
+                "artist_aliases": [f"{UUID(int=1)}/{UUID(int=2)}"],
+            },
+        }
+        heart_batch = {"account_id": str(owner), "records": [artist_heart]}
+        data.put(signed_in_again, heart_batch)
+        received = data.get(second, "artist_preferences", EPOCH, UUID(int=0))
+        assert received["records"] == [artist_heart]
+        assert data.get(second, "records", EPOCH, UUID(int=0)) == page
+
+        unlike_artist = dict(
+            artist_heart,
+            document=dict(
+                cast(dict[str, Any], artist_heart["document"]),
+                updated_at_ms=2,
+                liked=False,
+                artist_aliases=[f"{UUID(int=3)}/{UUID(int=4)}"],
+            ),
+        )
+        data.put(second, {"account_id": str(owner), "records": [unlike_artist]})
+        data.put(signed_in_again, heart_batch)
+        cursor = cast(dict[str, str], received["cursor"])
+        assert data.get(
+            signed_in_again,
+            "artist_preferences",
+            datetime.fromisoformat(cursor["time"]),
+            UUID(cursor["id"]),
+        )["records"] == [
+            dict(
+                unlike_artist,
+                document=dict(
+                    unlike_artist["document"],
+                    artist_aliases=[f"{UUID(int=1)}/{UUID(int=2)}", f"{UUID(int=3)}/{UUID(int=4)}"],
+                ),
+            )
+        ]
     finally:
         engine.dispose()
 

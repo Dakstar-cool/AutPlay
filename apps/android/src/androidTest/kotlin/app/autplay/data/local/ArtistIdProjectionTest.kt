@@ -1,11 +1,14 @@
 package app.autplay.data.local
 
+import androidx.room3.withWriteTransaction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import app.autplay.ArtistPageCache
 import app.autplay.application.artist.ArtistId
 import app.autplay.application.artist.ArtistKey
 import app.autplay.application.artist.ArtistLocalTarget
 import app.autplay.application.artist.RoomArtistCatalogPort
+import app.autplay.application.library.CoreProductRepository
 import app.autplay.data.local.entity.ArtistCreditNameProjectionEntity
 import app.autplay.data.local.entity.ArtistCreditProjectionEntity
 import app.autplay.data.local.entity.ArtistProjectionEntity
@@ -14,9 +17,11 @@ import app.autplay.data.local.entity.CatalogArtistCreditLinkOwnerEntity
 import app.autplay.data.local.entity.RecordingProjectionEntity
 import app.autplay.data.local.entity.ReleaseProjectionEntity
 import app.autplay.data.local.entity.ReleaseTrackProjectionEntity
+import app.autplay.data.local.entity.TrackMetadataEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.domain.ServerId
 import app.autplay.domain.ServerProfileId
+import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -307,6 +312,57 @@ class ArtistIdProjectionTest {
         } finally { db.close() }
     }
 
+    @Test
+    fun artistPageCompletesInLargeLibrary() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val dbName = "large-artist-${System.nanoTime()}.db"
+        val db = AutPlayDatabase.open(context, dbName)
+        try {
+            val catalog = db.catalogProjectionDao()
+            val library = db.libraryDao()
+            val recordingIds = List(6_000) { UUID(2, it.toLong()).toString() }
+            val creditIds = List(recordingIds.size) { UUID(3, it.toLong()).toString() }
+            db.withWriteTransaction {
+                library.upsertTrackRefs(List(25_522) { index ->
+                    track("unresolved-$index", "", "", PROFILE_ONE).copy(
+                        localRecordingId = null, serverRecordingId = null, resolutionStatus = "UNRESOLVED",
+                        rawTitle = "Other track", rawArtist = "Other artist",
+                    )
+                })
+                library.upsertTrackRefs(recordingIds.mapIndexed { index, recordingId ->
+                    track("ref-$index", "", recordingId, PROFILE_ONE).copy(localRecordingId = null)
+                })
+                catalog.upsertArtists(listOf(
+                    artist("target", PROFILE_ONE, ARTIST_ONE, "Target", null),
+                    artist("other", PROFILE_ONE, ARTIST_TWO, "Other", null),
+                ))
+                catalog.upsertArtistCredits(creditIds.mapIndexed { index, id ->
+                    credit("credit-$index", PROFILE_ONE, id, if (index == 0) "Target" else "Other")
+                })
+                catalog.upsertArtistCreditNames(creditIds.mapIndexed { index, id ->
+                    if (index == 0) name("name-$index", PROFILE_ONE, id, ARTIST_ONE, "Target")
+                    else name("name-$index", PROFILE_ONE, id, ARTIST_TWO, "Other")
+                })
+                catalog.upsertArtistCreditLinks(recordingIds.mapIndexed { index, id ->
+                    link("link-$index", PROFILE_ONE, "RECORDING", id, creditIds[index], SCOPE_ONE)
+                })
+                catalog.upsertArtistCreditLinkOwners(recordingIds.mapIndexed { index, id ->
+                    owner("owner-$index", PROFILE_ONE, "RECORDING", id, SCOPE_ONE, id)
+                })
+            }
+            val key = ArtistKey(ServerProfileId(PROFILE_ONE), ArtistId(ARTIST_ONE))
+            val page = requireNotNull(ArtistPageCache().load(
+                CoreProductRepository(db), RoomArtistCatalogPort(db), null, key, PROFILE_ONE,
+            ))
+            assertFalse(page.loading)
+            assertEquals(0L, requireNotNull(page.completedRevision))
+            assertEquals(ArtistLocalTarget.Track("ref-0"), page.appearances.single().localTarget)
+        } finally {
+            db.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
     @Test fun likedTrackWithoutCatalogCreditCreatesAnArtistAndPlayableTrack() = runBlocking {
         val db = AutPlayDatabase.open(ApplicationProvider.getApplicationContext(), "liked-artist-${System.nanoTime()}.db")
         try {
@@ -350,6 +406,46 @@ class ArtistIdProjectionTest {
             db.close()
             context.deleteDatabase(name)
         }
+    }
+
+    @Test fun portraitsKeepDirectTracksAndOnlyCompleteRecordingOwners() = runBlocking {
+        val db = AutPlayDatabase.open(ApplicationProvider.getApplicationContext(), "artist-portraits-${System.nanoTime()}.db")
+        try {
+            val catalog = db.catalogProjectionDao()
+            catalog.upsertArtistCreditNames(listOf(name("portrait-name", PROFILE_ONE, CREDIT_ONE, ARTIST_ONE, "Artist")))
+            catalog.upsertArtistCreditLinks(listOf(
+                link("portrait-owned", PROFILE_ONE, "RECORDING", RECORDING_ONE, CREDIT_ONE, SCOPE_ONE),
+                link("portrait-wrong-owner", PROFILE_ONE, "RECORDING", RECORDING_TWO, CREDIT_ONE, SCOPE_TWO),
+                link("portrait-incomplete", PROFILE_ONE, "RECORDING", RECORDING_PRIVATE, CREDIT_ONE, SCOPE_THREE)
+                    .copy(ownerScopeComplete = false),
+            ))
+            catalog.upsertArtistCreditLinkOwners(listOf(
+                owner("portrait-owner", PROFILE_ONE, "RECORDING", RECORDING_ONE, SCOPE_ONE, RECORDING_ONE),
+                owner("wrong-portrait-owner", PROFILE_ONE, "RECORDING", RECORDING_TWO, SCOPE_TWO, RECORDING_ONE),
+                owner("incomplete-portrait-owner", PROFILE_ONE, "RECORDING", RECORDING_PRIVATE, SCOPE_THREE, RECORDING_PRIVATE),
+            ))
+            val tracks = listOf(
+                track("owned", "unused", RECORDING_ONE, PROFILE_ONE),
+                track("owned-second", "unused", RECORDING_ONE, PROFILE_ONE),
+                track("direct", "unused", RECORDING_TWO, PROFILE_ONE),
+                track("wrong-owner", "unused", RECORDING_TWO, PROFILE_ONE),
+                track("incomplete", "unused", RECORDING_PRIVATE, PROFILE_ONE),
+                track("other-profile", "unused", RECORDING_ONE, PROFILE_TWO),
+                track("deleted", "unused", RECORDING_ONE, PROFILE_ONE).copy(deletedAtMs = 1),
+                track("missing-image", "unused", RECORDING_ONE, PROFILE_ONE),
+            ).map { it.copy(localRecordingId = null, serverUserTrackRefId = "ref-${it.localUserTrackRefId}") }
+            db.libraryDao().upsertTrackRefs(tracks)
+            val metadata = db.trackMetadataDao()
+            for (track in tracks) {
+                val image = if (track.localUserTrackRefId == "missing-image") "{}" else """{"catalog_artist_image_v1":{"artist_id":1}}"""
+                metadata.upsert(TrackMetadataEntity(track.serverProfileId, track.localUserTrackRefId, 1, image, null, 1))
+            }
+
+            val refs = metadata.portraitSources(PROFILE_ONE, listOf("direct", "owned"), listOf(ARTIST_ONE)).first()
+                .map { it.ref }
+            assertEquals(listOf("ref-direct", "ref-owned", "ref-owned-second"), refs)
+            assertTrue(metadata.portraitSources(PROFILE_ONE, emptyList(), emptyList()).first().isEmpty())
+        } finally { db.close() }
     }
 
     private fun recording(localId: String, serverId: String, title: String) = RecordingProjectionEntity(

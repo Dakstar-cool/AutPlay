@@ -78,8 +78,7 @@
     <string name="download_wait_under_minute">Under a minute remaining</string>
     <string name="download_wait_range">%1$d–%2$d min</string>
     <string name="download_wait_remaining">Approx. %1$s remaining</string>
-    <string name="download_wait_sources">Source search · approx. %1$s remaining</string>
-    <string name="download_wait_sources_under_minute">Source search · under a minute remaining</string>
+    <string name="download_catalog_sources_checked">Sources checked: %1$d of %2$d</string>
     <string name="download_retry_inline">Download failed · Retry</string>
     <string name="download_bytes_of">%1$s of %2$s</string>
     <string name="download_catalog_found">Searching the catalog · Tracks found: %1$d</string>

@@ -11,16 +11,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
@@ -30,29 +27,14 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.autplay.R
-import app.autplay.rememberArtistCatalogPages
-import app.autplay.application.sync.ClientEventBinding
-import app.autplay.data.settings.applicationNonSecretSettingsStore
 
 @Composable
-internal fun CatalogArtistHeader(name: String, artistId: String, artworkAlpha: () -> Float, controls: @Composable () -> Unit) {
-    val context = LocalContext.current
-    val settings by remember(context) { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
-    val active = settings
-    val binding = if (active?.activeUserId != null && active.deviceId != null && active.activeServerProfileId != null)
-        ClientEventBinding(active.activeUserId, active.deviceId, active.activeServerProfileId) else null
-    val releases = rememberArtistCatalogPages(context, binding, artistId, editions = true, firstPageOnly = true)
-    ArtistHeader(name, artistMbid = artistId, releaseId = releases.items.firstNotNullOfOrNull { it.releaseId },
-        artworkAlpha = artworkAlpha, controls = controls)
-}
-
-@Composable
-internal fun ArtistHeader(name: String, subtitle: String? = null, artworkTrackId: String? = null,
-    releaseId: String? = null, trackCount: Int? = null, artistMbid: String? = null,
+internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: Int? = null, artistMbid: String? = null,
     artistTracks: List<String> = emptyList(), artistCredits: List<String> = emptyList(),
     artworkAlpha: () -> Float = { 1f }, controls: @Composable () -> Unit = {}) {
-    val portrait = rememberArtistPortrait(name, artistTracks, artistCredits, artistMbid)
-    val image = portrait ?: rememberTrackArtwork(artworkTrackId) ?: rememberCatalogCover(releaseId)
+    val catalog = rememberCatalogArtistPortrait(artistMbid)
+    val image = if (artistMbid == null) rememberArtistPortrait(name, artistTracks, artistCredits)
+        else rememberArtworkPainter(catalog?.bitmap)
     val colors = MaterialTheme.colorScheme
     val foreground = Color(0xFFFFF3E9)
     val floor = if (colors.background == Color(0xFF19191D)) colors.background else Color(0xFF261B25)
@@ -88,6 +70,19 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, artworkTrackId
                     modifier = Modifier.semantics { heading() })
                 if (details.isNotEmpty()) Text(details, color = foreground.copy(alpha = .83f),
                     style = MaterialTheme.typography.bodyMedium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                catalog?.credit?.let { credit ->
+                    val uri = LocalUriHandler.current
+                    Row(horizontalArrangement = Arrangement.Center) {
+                        androidx.compose.material3.TextButton(onClick = { uri.openUri(credit.source) }) {
+                            Text(credit.author ?: credit.provider, color = foreground, style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (credit.license != null && credit.licenseUrl != null) {
+                            androidx.compose.material3.TextButton(onClick = { uri.openUri(credit.licenseUrl) }) {
+                                Text(credit.license, color = foreground, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
                 CompositionLocalProvider(LocalContentColor provides foreground) { controls() }
             }
         }

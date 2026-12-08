@@ -79,6 +79,8 @@ private const val TRACK_LISTENS = """
 """
 
 @Dao
+// Credit owner lookups are keyed by recording. The profile-only index can rescan
+// the device's track references for every candidate credit.
 interface CatalogProjectionDao {
     @Query("SELECT local_user_track_ref_id AS trackId, sum(plays) AS plays FROM " + TRACK_LISTENS + """
         WHERE server_profile_id = :profileId AND local_user_track_ref_id IN (:trackIds)
@@ -117,7 +119,7 @@ interface CatalogProjectionDao {
             JOIN catalog_artist_credit_link_owner o ON o.server_profile_id = l.server_profile_id
                 AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id
                 AND o.owner_scope_id = l.owner_scope_id
-            JOIN user_track_ref owned ON owned.server_profile_id = o.server_profile_id
+            JOIN user_track_ref owned INDEXED BY index_user_track_ref_server_recording_id ON owned.server_profile_id = o.server_profile_id
                 AND owned.server_recording_id = o.owner_recording_id AND owned.deleted_at_ms IS NULL
             WHERE l.server_profile_id = :profileId AND l.subject_type = 'RECORDING'
               AND l.subject_server_id = u.server_recording_id AND l.owner_scope_complete = 1 AND l.deleted_at_ms IS NULL)
@@ -233,7 +235,7 @@ interface CatalogProjectionDao {
         WHERE playing.server_profile_id = :profile AND playing.local_user_track_ref_id = :trackId
           AND playing.deleted_at_ms IS NULL AND a.deleted_at_ms IS NULL
           AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (
-            SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref owned
+            SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref owned INDEXED BY index_user_track_ref_server_recording_id
                 ON owned.server_profile_id = o.server_profile_id AND owned.server_recording_id = o.owner_recording_id
             WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type
               AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id
@@ -254,13 +256,13 @@ interface CatalogProjectionDao {
     @Query("SELECT * FROM artist_projection WHERE server_profile_id = :profileId AND server_artist_id = :artistId LIMIT 1") suspend fun artist(profileId: String, artistId: String): ArtistProjectionEntity?
     @Query("SELECT * FROM artist_credit_projection WHERE server_profile_id = :profileId AND server_artist_credit_id = :creditId LIMIT 1") suspend fun artistCredit(profileId: String, creditId: String): ArtistCreditProjectionEntity?
     @Query("SELECT * FROM catalog_artist_credit_link WHERE server_profile_id = :profileId AND subject_type = :subjectType AND subject_server_id = :subjectId LIMIT 1") suspend fun artistCreditLink(profileId: String, subjectType: String, subjectId: String): CatalogArtistCreditLinkEntity?
-    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") suspend fun ownedArtists(profileId: String, limit: Int): List<ArtistProjectionEntity>
-    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") fun observeAccessibleArtists(profileId: String, limit: Int): Flow<List<ArtistProjectionEntity>>
-    @Query(LIBRARY_MEMBERSHIP + "SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL JOIN members ON members.local_user_track_ref_id = u.local_user_track_ref_id WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") fun observeOwnedArtists(profileId: String, limit: Int): Flow<List<ArtistProjectionEntity>>
-    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.server_artist_id = :artistId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT 1") suspend fun ownedArtist(profileId: String, artistId: String): ArtistProjectionEntity?
-    @Query("SELECT DISTINCT c.* FROM artist_credit_projection c JOIN artist_credit_name_projection n ON n.server_profile_id = c.server_profile_id AND n.server_artist_credit_id = c.server_artist_credit_id JOIN catalog_artist_credit_link l ON l.server_profile_id = c.server_profile_id AND l.server_artist_credit_id = c.server_artist_credit_id WHERE c.server_profile_id = :profileId AND n.server_artist_id IN (:artistIds) AND c.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY c.server_artist_credit_id LIMIT :limit") suspend fun ownedCreditsForArtist(profileId: String, artistIds: List<String>, limit: Int): List<ArtistCreditProjectionEntity>
-    @Query("SELECT DISTINCT c.* FROM artist_credit_projection c JOIN catalog_artist_credit_link l ON l.server_profile_id = c.server_profile_id AND l.server_artist_credit_id = c.server_artist_credit_id WHERE c.server_profile_id = :profileId AND c.server_artist_credit_id = :creditId AND c.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT 1") suspend fun ownedArtistCredit(profileId: String, creditId: String): ArtistCreditProjectionEntity?
-    @Query("SELECT l.* FROM catalog_artist_credit_link l WHERE l.server_profile_id = :profileId AND l.subject_type = :subjectType AND l.subject_server_id = :subjectId AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT :limit") suspend fun creditLinksForSubject(profileId: String, subjectType: String, subjectId: String, limit: Int): List<CatalogArtistCreditLinkEntity>
+    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") suspend fun ownedArtists(profileId: String, limit: Int): List<ArtistProjectionEntity>
+    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") fun observeAccessibleArtists(profileId: String, limit: Int): Flow<List<ArtistProjectionEntity>>
+    @Query(LIBRARY_MEMBERSHIP + "SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL JOIN members ON members.local_user_track_ref_id = u.local_user_track_ref_id WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY COALESCE(a.sort_name, a.name), a.server_artist_id LIMIT :limit") fun observeOwnedArtists(profileId: String, limit: Int): Flow<List<ArtistProjectionEntity>>
+    @Query("SELECT DISTINCT a.* FROM artist_projection a JOIN artist_credit_name_projection n ON n.server_profile_id = a.server_profile_id AND n.server_artist_id = a.server_artist_id JOIN catalog_artist_credit_link l ON l.server_profile_id = n.server_profile_id AND l.server_artist_credit_id = n.server_artist_credit_id WHERE a.server_profile_id = :profileId AND a.server_artist_id = :artistId AND a.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT 1") suspend fun ownedArtist(profileId: String, artistId: String): ArtistProjectionEntity?
+    @Query("SELECT DISTINCT c.* FROM artist_credit_projection c JOIN artist_credit_name_projection n ON n.server_profile_id = c.server_profile_id AND n.server_artist_credit_id = c.server_artist_credit_id JOIN catalog_artist_credit_link l ON l.server_profile_id = c.server_profile_id AND l.server_artist_credit_id = c.server_artist_credit_id WHERE c.server_profile_id = :profileId AND n.server_artist_id IN (:artistIds) AND c.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) ORDER BY c.server_artist_credit_id LIMIT :limit") suspend fun ownedCreditsForArtist(profileId: String, artistIds: List<String>, limit: Int): List<ArtistCreditProjectionEntity>
+    @Query("SELECT DISTINCT c.* FROM artist_credit_projection c JOIN catalog_artist_credit_link l ON l.server_profile_id = c.server_profile_id AND l.server_artist_credit_id = c.server_artist_credit_id WHERE c.server_profile_id = :profileId AND c.server_artist_credit_id = :creditId AND c.deleted_at_ms IS NULL AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT 1") suspend fun ownedArtistCredit(profileId: String, creditId: String): ArtistCreditProjectionEntity?
+    @Query("SELECT l.* FROM catalog_artist_credit_link l WHERE l.server_profile_id = :profileId AND l.subject_type = :subjectType AND l.subject_server_id = :subjectId AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id AND u.deleted_at_ms IS NULL WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id) LIMIT :limit") suspend fun creditLinksForSubject(profileId: String, subjectType: String, subjectId: String, limit: Int): List<CatalogArtistCreditLinkEntity>
     @Query(LIBRARY_MEMBERSHIP + """, owned AS (
             SELECT DISTINCT l.local_catalog_artist_credit_link_id AS linkId, l.subject_type AS kind,
                 l.subject_server_id AS subjectId
@@ -268,7 +270,7 @@ interface CatalogProjectionDao {
               ON n.server_profile_id = l.server_profile_id AND n.server_artist_credit_id = l.server_artist_credit_id
             WHERE l.server_profile_id = :profileId AND n.server_artist_id IN (:artistIds)
               AND l.deleted_at_ms IS NULL AND l.owner_scope_complete = 1 AND EXISTS (
-                SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u
+                SELECT 1 FROM catalog_artist_credit_link_owner o JOIN user_track_ref u INDEXED BY index_user_track_ref_server_recording_id
                   ON u.server_profile_id = o.server_profile_id AND u.server_recording_id = o.owner_recording_id
                 WHERE (:personal = 0 OR u.local_user_track_ref_id IN (SELECT local_user_track_ref_id FROM members))
                   AND o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type
@@ -276,7 +278,7 @@ interface CatalogProjectionDao {
                   AND u.deleted_at_ms IS NULL)
         ), counted AS (
             SELECT owned.*, CASE WHEN kind = 'RECORDING' THEN (
-                SELECT coalesce(sum(e.plays), 0) FROM user_track_ref u JOIN """ + TRACK_LISTENS + """ e
+                SELECT coalesce(sum(e.plays), 0) FROM user_track_ref u INDEXED BY index_user_track_ref_server_recording_id JOIN """ + TRACK_LISTENS + """ e
                   ON e.local_user_track_ref_id = u.local_user_track_ref_id
                 WHERE u.server_profile_id = :profileId AND u.server_recording_id = owned.subjectId
                   AND e.server_profile_id = :profileId
@@ -1127,6 +1129,22 @@ interface HistoryDao {
     @Query(OWNER_TOP_ARTISTS)
     fun observeOwnerTopArtists(profileId: String, throughInclusiveMs: Long, limit: Int): Flow<List<OwnerTopArtistProjection>>
 
+    @Query("""
+        WITH recent AS (
+            SELECT nullif(trim(u.raw_artist), '') AS artist_name, e.started_at_ms, e.played_ms
+            FROM listening_event e JOIN user_track_ref u ON u.local_user_track_ref_id=e.local_user_track_ref_id
+                AND u.server_profile_id=e.server_profile_id
+            WHERE e.server_profile_id=:profileId AND e.played_ms>0
+                AND e.started_at_ms BETWEEN :previousStart AND :through
+        )
+        SELECT artist_name, count(*) AS play_session_count, sum(played_ms) AS listened_ms,
+            sum(CASE WHEN started_at_ms>=:currentStart THEN played_ms ELSE -played_ms END) AS change_ms
+        FROM recent WHERE artist_name IS NOT NULL AND EXISTS (SELECT 1 FROM recent WHERE started_at_ms<:currentStart)
+        GROUP BY artist_name HAVING count(*)>=3
+    """)
+    fun observeArtistChanges(profileId: String, through: Long, currentStart: Long, previousStart: Long):
+        Flow<List<app.autplay.data.local.PortableTopArtist>>
+
     /** Page by stable track identity, not event count; no archive horizon or top-track cutoff. */
     @Query(
         OWNER_LISTENS + """
@@ -1275,7 +1293,18 @@ interface JournalDao {
     @Query("UPDATE local_mutation_outbox SET materialization_state = 'MATERIALIZED', materialized_event_id = :eventId, materialized_at_ms = :materializedAtMs WHERE local_change_id = :localChangeId AND materialization_state = 'UNMATERIALIZED' AND materialized_event_id IS NULL")
     suspend fun linkOutboxMaterialized(localChangeId: String, eventId: String, materializedAtMs: Long): Int
 
-    @Query("SELECT * FROM offline_journal_event WHERE journal_lineage_id = :lineageId AND state = 'PENDING' AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= :nowMs) ORDER BY device_sequence ASC LIMIT :limit")
+    @Query("""
+        WITH first_blocked AS (
+            SELECT min(device_sequence) AS sequence
+            FROM offline_journal_event
+            WHERE journal_lineage_id = :lineageId
+              AND (state = 'SENDING' OR (state = 'PENDING' AND next_attempt_at_ms > :nowMs))
+        )
+        SELECT event.* FROM offline_journal_event AS event CROSS JOIN first_blocked
+        WHERE event.journal_lineage_id = :lineageId AND event.state = 'PENDING'
+          AND (first_blocked.sequence IS NULL OR event.device_sequence < first_blocked.sequence)
+        ORDER BY event.device_sequence ASC LIMIT :limit
+    """)
     suspend fun nextPending(lineageId: String, nowMs: Long, limit: Int): List<OfflineJournalEventEntity>
 
     @Query("UPDATE offline_journal_event SET state = 'PENDING', lease_token = NULL, lease_expires_at_ms = NULL WHERE journal_lineage_id = :lineageId AND state = 'SENDING' AND lease_expires_at_ms <= :nowMs")

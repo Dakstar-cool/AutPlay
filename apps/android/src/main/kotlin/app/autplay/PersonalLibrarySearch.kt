@@ -6,6 +6,7 @@ import app.autplay.application.artist.RoomArtistCatalogPort
 import app.autplay.application.artist.TrackTitleQuery
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.observeCollectionFavorites
 import app.autplay.application.artist.artistScope
 import app.autplay.ui.CoreArtistUiItem
 import app.autplay.ui.CoreCollectionUiItem
@@ -62,7 +63,7 @@ internal class PersonalLibrarySearch(
             }
             else -> flowOf(state)
         }
-        return kotlinx.coroutines.flow.combine(results, database.collectionPreferences().observeFavorites(preferenceOwner)) { rows, saved ->
+        return kotlinx.coroutines.flow.combine(results, database.observeCollectionFavorites(preferenceOwner, profile)) { rows, saved ->
             rows.withSavedCollections(saved.filter {
                 if (it.kind == "artist") app.autplay.application.artist.artistNameMatches(it.label.orEmpty(), query) else matches(it.label)
             })

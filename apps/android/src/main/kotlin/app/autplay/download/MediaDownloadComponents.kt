@@ -1,6 +1,7 @@
 package app.autplay.download
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -8,6 +9,7 @@ import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.offline.DownloadManager
+import androidx.media3.exoplayer.offline.Download
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -88,10 +90,17 @@ object MediaDownloadComponents {
         // Media3 reports state transitions to listeners, while byte counters advance between callbacks.
         internal val transferProgress by lazy {
             flow {
+                val rates = mutableMapOf<String, TransferRate>()
                 while (true) {
                     val downloads = downloadManager.currentDownloads
+                    val now = SystemClock.elapsedRealtime()
+                    rates.keys.retainAll(downloads.filter { it.state == Download.STATE_DOWNLOADING }.map { it.request.id }.toSet())
                     emit(downloads.associate { download ->
-                        download.request.id to TransferProgress(download.bytesDownloaded, download.contentLength)
+                        val id = download.request.id
+                        val speed = if (download.state == Download.STATE_DOWNLOADING) {
+                            rates.getOrPut(id, ::TransferRate).sample(now, download.bytesDownloaded)
+                        } else null
+                        id to TransferProgress(download.bytesDownloaded, download.contentLength, speed)
                     })
                     delay(if (downloadManager.isIdle) 1_500L else 500L)
                 }
@@ -104,6 +113,20 @@ object MediaDownloadComponents {
     private const val STREAM_CACHE_BYTES = 128L * 1024 * 1024
 }
 
-internal data class TransferProgress(val bytes: Long, val total: Long) {
+internal data class TransferProgress(val bytes: Long, val total: Long, val bytesPerSecond: Double? = null) {
     val fraction: Double? get() = if (bytes >= 0 && total > 0) bytes.coerceAtMost(total).toDouble() / total else null
+}
+
+internal class TransferRate {
+    private val samples = ArrayDeque<Pair<Long, Long>>()
+
+    fun sample(nowMs: Long, bytes: Long): Double? {
+        if (bytes < 0 || bytes < (samples.lastOrNull()?.second ?: 0L)) samples.clear()
+        if (bytes < 0) return null
+        samples.addLast(nowMs to bytes)
+        while (nowMs - samples.first().first > 8_000L) samples.removeFirst()
+        val (started, initialBytes) = samples.first()
+        val elapsed = nowMs - started
+        return if (elapsed < 2_000L || bytes <= initialBytes) null else (bytes - initialBytes) * 1_000.0 / elapsed
+    }
 }

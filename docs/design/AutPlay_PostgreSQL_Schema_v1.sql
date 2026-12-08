@@ -3512,7 +3512,7 @@ COMMIT;
 -- |  record_id UUID NOT NULL, kind TEXT NOT NULL, document JSONB NOT NULL, content_hash BYTEA NOT NULL,
 -- |  created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, PRIMARY KEY(user_id,record_id),
 -- |  CONSTRAINT portable_record_kind_check
--- |   CHECK(kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY','TASTE')),
+-- |   CHECK(kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY','TASTE','ARTIST_PREFERENCE')),
 -- |  CONSTRAINT portable_record_document_check CHECK(octet_length(content_hash)=32
 -- |   AND jsonb_typeof(document)='object' AND octet_length(document::text)<=16384)
 -- | );

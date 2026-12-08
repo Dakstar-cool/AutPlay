@@ -1,5 +1,6 @@
 package app.autplay.playback
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import app.autplay.application.library.names
 import app.autplay.application.library.decoded
 import app.autplay.application.library.TrackMetadata
@@ -61,6 +62,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
@@ -196,9 +198,11 @@ class AutPlayPlaybackService : MediaSessionService() {
                 try {
                     val ref = database.libraryDao().trackRef(trackId) ?: return@collectLatest
                     if (ref.deletedAtMs != null || ref.serverProfileId != (profile ?: "legacy-unscoped")) return@collectLatest
-                    val artists = catalog.observeTrackArtists(artistScope(profile), trackId).first { it.isNotEmpty() }
-                    for (artist in artists.take(MAX_PREFETCH_ARTISTS)) {
-                        cache.load(repository, catalog, owner, artist.key, profile)
+                    withDatabaseTimeoutOrNull(ARTIST_PREFETCH_TIMEOUT_MS) {
+                        val artists = catalog.observeTrackArtists(artistScope(profile), trackId).first { it.isNotEmpty() }
+                        for (artist in artists.take(MAX_PREFETCH_ARTISTS)) {
+                            cache.load(repository, catalog, owner, artist.key, profile)
+                        }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -935,7 +939,7 @@ class AutPlayPlaybackService : MediaSessionService() {
         if (active.accountSignedOut || profile.value != source.runtimeUri.authority || profile.value != track.serverProfileId) return null
         val binding = ClientEventBinding(active.activeUserId ?: return null, active.deviceId ?: return null, profile)
         return try {
-            kotlinx.coroutines.withTimeoutOrNull(1_200) {
+            withDatabaseTimeoutOrNull(1_200) {
                 val payload = AutPlayRuntime.serverFeatures(applicationContext, binding).trackMetadata(reference)
                 TrackMetadataRepository(applicationContext).project(profile.value, track.localUserTrackRefId, payload)
                 serverLoudness(payload, source, profile.value)
@@ -1730,6 +1734,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             ACTION_SET_SESSION_TASTE_EXCLUDED,
         )
         private const val PERIODIC_CHECKPOINT_MS = 15_000L
+        private const val ARTIST_PREFETCH_TIMEOUT_MS = 8_000L
         private const val MAX_PREFETCH_ARTISTS = 3
         private const val TRANSITION_VOLUME_UPDATE_MS = 50L
         private const val MAX_CHECKPOINT_DELTA_MS = 300_000L

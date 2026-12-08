@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -14,10 +15,12 @@ from uuid import UUID, uuid4
 import pytest
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.artist_overview import artist_overview_view, build_artist_overview
+from autplay.application.artist_portraits import RAMMSTEIN, wikidata_portrait
 from autplay.application.catalog_downloads import CatalogDownloads
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import AccountRole, Principal
+from autplay.domain.catalog_artwork import catalogue_api_url, commons_thumbnail
 from autplay.domain.catalogue_context import CatalogueContextEntity, CatalogueTrackCard
 from autplay.domain.music_discovery import (
     MusicDiscoveryCard,
@@ -619,7 +622,18 @@ def test_artist_portrait_uses_linked_profile_and_rejects_ambiguous_links() -> No
     owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
     artist = uuid4()
     cache = Mock(spec_set=CatalogPageCache)
-    cache.read_artwork.side_effect = lambda key, load: load()
+    credits: dict[str, dict[str, object]] = {}
+
+    def cached(key: str, load: Callable[[], object]) -> object:
+        value = load()
+        if isinstance(value, tuple):
+            image, credit = value
+            credits[key] = {"credit": credit, "image_sha256": hashlib.sha256(image).hexdigest()}
+            return image
+        return value
+
+    cache.read_artwork.side_effect = cached
+    cache.saved.side_effect = lambda key: (credits[key], datetime.now(UTC))
     relations = [{"url": {"resource": "https://www.deezer.com/artist/42"}}]
     cdn = "https://cdn-images.dzcdn.net/images/artist/" + "a" * 32 + "/500x500-000000-80-0-0.jpg"
     jpeg = bytes.fromhex("ffd8ffe0")
@@ -637,8 +651,67 @@ def test_artist_portrait_uses_linked_profile_and_rejects_ambiguous_links() -> No
 
     service = MusicDiscoveryService(lambda _: nullcontext(Provider()), cache, read)
     assert service.artist_portrait(owner, artist) == jpeg and len(calls) == 3
+    assert service.artist_portrait_credit(artist, jpeg) == {
+        "provider": "Deezer",
+        "source": "https://www.deezer.com/artist/42",
+    }
+    assert service.artist_portrait_credit(artist, b"old image") is None
     relations.append({"url": {"resource": "https://www.deezer.com/artist/43"}})
     calls.clear()
     with pytest.raises(MusicError) as failure:
         service.artist_portrait(owner, artist)
     assert failure.value.code == "catalog_cover_missing" and len(calls) == 1
+
+
+def test_commons_portrait_requires_matching_wikidata_identity_and_attribution() -> None:
+    artist = uuid4()
+    claim = {"mainsnak": {"datavalue": {"value": str(artist)}}}
+    photo = {"mainsnak": {"datavalue": {"value": "Portrait.jpg"}}}
+    image = (
+        "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Portrait.jpg/960px-Portrait.jpg"
+    )
+    links = ["https://www.wikidata.org/wiki/Q123"]
+
+    def public(url: str) -> dict[str, Any]:
+        assert catalogue_api_url(url)
+        if url.startswith("https://www.wikidata.org/"):
+            return {"entities": {"Q123": {"claims": {"P434": [claim], "P18": [photo]}}}}
+        return {
+            "query": {
+                "pages": [
+                    {
+                        "title": "File:Portrait.jpg",
+                        "imageinfo": [
+                            {
+                                "thumburl": image,
+                                "extmetadata": {
+                                    "Artist": {"value": "<a>Photographer</a>"},
+                                    "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                                },
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+
+    assert commons_thumbnail(image)
+    assert not commons_thumbnail(
+        image.replace("thumb.wikimedia.org", "thumb.wikimedia.org.example.org")
+    )
+    assert wikidata_portrait(artist, links, public) == (
+        image,
+        {
+            "provider": "Wikimedia Commons",
+            "source": "https://commons.wikimedia.org/wiki/File:Portrait.jpg",
+            "author": "Photographer",
+            "license": "CC BY-SA 4.0",
+            "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+        },
+    )
+    assert wikidata_portrait(uuid4(), links, public) is None
+    rammstein = wikidata_portrait(
+        RAMMSTEIN, [], lambda _: pytest.fail("Curated photo needs no search")
+    )
+    assert rammstein is not None
+    assert commons_thumbnail(rammstein[0]) and rammstein[1]["author"] == "Tilly antoine"

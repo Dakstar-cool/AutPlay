@@ -33,6 +33,8 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.isEnabled
@@ -176,14 +178,14 @@ class OfflineLibraryScreenTest {
 
     @Test
     @SdkSuppress(minSdkVersion = 29)
-    fun libraryOverviewRanksArtistsByPlayCountAndShowsWholeHours(): Unit = runBlocking {
+    fun libraryOverviewRanksArtistsByPlayCountAndRoundsListeningTimeDown(): Unit = runBlocking {
         val short = importPlayableSample("Short play", artist = "Multiple Sessions")
         val long = importPlayableSample("Long play", artist = "More Listening")
         val database = AutPlayRuntime.database(context)
         val library = LibraryVerticalSliceRepository(database)
         val now = System.currentTimeMillis()
         repeat(2) {
-            library.recordListening(null, LocalId.random(), short, 20_000, 180_000, false, "ORGANIC", now = now)
+            library.recordListening(null, LocalId.random(), short, 1_770_000, 1_800_000, false, "ORGANIC", now = now)
         }
         library.recordListening(null, LocalId.random(), long, 7_200_000, 7_200_000, false, "ORGANIC", now = now)
         library.setPlaybackPreference(null, long, LocalId.random(), "LIKED", null, now)
@@ -206,20 +208,35 @@ class OfflineLibraryScreenTest {
         val multiple = composeRule.onNode(hasText("Multiple Sessions") and hasAnyAncestor(artistSection), useUnmergedTree = true)
         composeRule.waitUntil(10_000) { more.isDisplayed() && multiple.isDisplayed() }
         org.junit.Assert.assertTrue(multiple.getUnclippedBoundsInRoot().left < more.getUnclippedBoundsInRoot().left)
-        for (hours in listOf(1, 2)) {
-            val label = strings.resources.getQuantityString(R.plurals.library_artist_listened_hours, hours, hours)
+        val durations = listOf(strings.getString(R.string.library_artist_listened_minutes, 59),
+            strings.resources.getQuantityString(R.plurals.library_artist_listened_hours, 2, 2))
+        for (label in durations) {
             composeRule.onNode(hasText(label) and hasAnyAncestor(artistSection), useUnmergedTree = true).assertIsDisplayed()
         }
         val prepared = app.autplay.application.artist.RoomArtistCatalogPort(database)
             .search(app.autplay.application.artist.artistScope(null), "Multiple Sessions").first().single()
+        composeRule.waitUntil(10_000) {
+            AutPlayRuntime.artistPages(context).page(null, prepared.key)?.appearances?.any {
+                (it.localTarget as? app.autplay.application.artist.ArtistLocalTarget.Track)?.localUserTrackRefId == short.value
+            } == true
+        }
         composeRule.runOnIdle {
             val page = requireNotNull(AutPlayRuntime.artistPages(context).page(null, prepared.key))
             org.junit.Assert.assertTrue(page.appearances.any {
                 (it.localTarget as? app.autplay.application.artist.ArtistLocalTarget.Track)?.localUserTrackRefId == short.value
             })
         }
-        composeRule.onNode(hasText("Multiple Sessions") and hasAnyAncestor(artistSection)).performClick()
-        composeRule.onNodeWithTag("artist-header").assertIsDisplayed()
+        val artistButton = hasText("Multiple Sessions") and hasAnyAncestor(artistSection) and hasClickAction()
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodes(artistButton).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNode(artistButton).performSemanticsAction(SemanticsActions.OnClick)
+        val header = composeRule.onNodeWithTag("artist-header")
+        try {
+            composeRule.waitUntil(10_000) { header.isDisplayed() }
+        } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
+            throw AssertionError(composeRule.onRoot().printToString(), failure)
+        }
         composeRule.onNodeWithTag("collection-details").performScrollToNode(hasText("Short play"))
         androidx.test.espresso.Espresso.pressBack()
         overview.assertIsDisplayed()

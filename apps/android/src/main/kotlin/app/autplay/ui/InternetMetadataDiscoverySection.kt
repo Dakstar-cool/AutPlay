@@ -406,7 +406,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                 val card = artistCards[heard.mbid]
                 AutPlayTrackRow(heard.title ?: card?.title ?: stringResource(R.string.detail_artist_recording),
                     heard.artist ?: card?.artist, heard.trackId, { onPlayHeardTrack(heard.trackId) },
-                    artworkArtistMbid = initialTarget?.entityId.takeIf { artistPage })
+                    artworkReleaseMbid = card?.releaseId)
             }
             if (heardTracks.size > heardLimit) TextButton(onClick = { heardLimit += 25 }) {
                 Text(stringResource(R.string.music_catalogue_more))

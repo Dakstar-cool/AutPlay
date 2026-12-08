@@ -608,11 +608,8 @@ class ExternalCollections:
         doc = row.snapshot
         tracks = doc.get("tracks", [])
         expected, likes = ExternalCollections._expected(row), doc.get("likes_count")
-        matches, available = recording_matches(session, row)
-        identified = sum(t["track_id"] in matches for t in tracks)
-        playable = sum(matches.get(t["track_id"]) in available for t in tracks)
         if row.import_job_id:
-            counts = session.execute(
+            identified, playable = session.execute(
                 text(f"""
                 WITH occurrences AS MATERIALIZED (
                     SELECT r.id AS recording_id, count(*) AS entries
@@ -638,7 +635,10 @@ class ExternalCollections:
             """),
                 {"owner": row.owner, "job": row.import_job_id},
             ).one()
-            identified, playable = counts
+        else:
+            matches, available = recording_matches(session, row)
+            identified = sum(t["track_id"] in matches for t in tracks)
+            playable = sum(matches.get(t["track_id"]) in available for t in tracks)
         return {
             "operation_id": str(row.operation_id),
             "collection_id": str(row.collection_id),

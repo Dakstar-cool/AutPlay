@@ -72,7 +72,9 @@ OWNER_AUDIO = """
 
 # A catalog download confirms the owner's choice of audio for this public recording.
 # A free-form source search by itself does not establish that association.
-def owner_catalog_download(owner_sql: str, mbids_sql: str) -> str:
+def owner_catalog_download(
+    owner_sql: str, mbids_sql: str, *, owner_audio: str = OWNER_AUDIO
+) -> str:
     return f"""
     WITH operator_matches AS MATERIALIZED (
         SELECT op.user_id, item.mbid, (item.download->>'operator_ref')::uuid AS ref_id
@@ -91,7 +93,7 @@ def owner_catalog_download(owner_sql: str, mbids_sql: str) -> str:
       JOIN discovery.internet_catalogue_context ctx USING (user_id, context_id)
       JOIN library.user_track_ref source ON source.user_track_ref_id=a.user_track_ref_id
         AND source.user_id=a.user_id AND source.deleted_at IS NULL
-      JOIN ({OWNER_AUDIO}) own ON own.user_id=a.user_id AND own.recording_id=source.recording_id
+      JOIN ({owner_audio}) own ON own.user_id=a.user_id AND own.recording_id=source.recording_id
     WHERE a.user_id={owner_sql} AND ctx.card->>'recording_mbid'=ANY({mbids_sql})
       AND a.state='READY' AND EXISTS (
         SELECT FROM discovery.catalog_download op WHERE op.user_id=a.user_id
@@ -107,7 +109,7 @@ def owner_catalog_download(owner_sql: str, mbids_sql: str) -> str:
         AND entry.user_id=match.user_id AND entry.removed_at IS NULL
         AND entry.availability_status='VAULT'
       JOIN LATERAL (
-        SELECT recording_id, audio_variant_id FROM ({OWNER_AUDIO}) own
+        SELECT recording_id, audio_variant_id FROM ({owner_audio}) own
         WHERE own.user_id=match.user_id AND own.recording_id=source.recording_id
         LIMIT 1
       ) own ON true
@@ -365,29 +367,61 @@ def published_playback_handles(session: Session, owner: UUID) -> dict[UUID, dict
 
 def playlist_catalog_handles(session: Session, owner: UUID) -> dict[UUID, dict[str, Any]]:
     """Resolution hints for saved tracks, scoped to currently authorized audio."""
+    # Compute authorized audio and download matches once for this owner's handles.
+    download = owner_catalog_download(
+        ":owner",
+        "ARRAY(SELECT DISTINCT mbid FROM import_evidence)",
+        owner_audio="SELECT * FROM owned",
+    )
     rows = session.execute(
         text(f"""
-        WITH handles AS MATERIALIZED (
-            SELECT u.user_track_ref_id, x.external_id AS mbid
-            FROM library.user_track_ref u
+        WITH unresolved_refs AS MATERIALIZED (
+            SELECT user_track_ref_id FROM library.user_track_ref
+            WHERE user_id=:owner AND deleted_at IS NULL AND recording_id IS NULL
+        ), import_evidence AS MATERIALIZED (
+            SELECT r.user_track_ref_id, x.external_id AS mbid, x.recording_id
+            FROM unresolved_refs r
             JOIN library.user_track_ref_external_reference link USING(user_track_ref_id)
             JOIN identity.external_reference x USING(external_reference_id)
             JOIN identity.source_provider sp USING(provider_id)
-            WHERE u.user_id=:owner AND u.deleted_at IS NULL AND u.recording_id IS NULL
-              AND link.relation_role='IMPORT_EVIDENCE' AND x.deleted_at IS NULL
+            WHERE link.relation_role='IMPORT_EVIDENCE' AND x.deleted_at IS NULL
               AND x.external_entity_type='RECORDING' AND sp.provider_key='musicbrainz'
               AND sp.deleted_at IS NULL
+        ), imported AS MATERIALIZED (
+            SELECT r.user_track_ref_id, i.source_recording_id
+            FROM unresolved_refs r JOIN playlist.imported_track_reference i USING(user_track_ref_id)
+        ), handles AS MATERIALIZED (
+            SELECT user_track_ref_id, mbid FROM import_evidence
+            UNION ALL SELECT user_track_ref_id, NULL FROM imported
+        ), published AS MATERIALIZED (
+            {PUBLISHED_AUDIO}
+        ), owned AS MATERIALIZED (
+            SELECT * FROM ({OWNER_AUDIO}) own WHERE own.user_id=:owner
+        ), playable AS MATERIALIZED (
+            SELECT recording_id, audio_variant_id FROM owned
+            UNION ALL SELECT recording_id, audio_variant_id FROM published
+        ), downloaded AS MATERIALIZED (
+            {download}
+        ), candidates AS (
+            SELECT h.user_track_ref_id, p.recording_id, p.audio_variant_id
+            FROM handles h
+            JOIN library.user_track_ref_external_reference x USING(user_track_ref_id)
+            JOIN published p USING(external_reference_id)
+            WHERE x.relation_role='PRIMARY_SOURCE'
             UNION ALL
-            SELECT u.user_track_ref_id, NULL
-            FROM playlist.imported_track_reference i
-            JOIN library.user_track_ref u USING(user_track_ref_id)
-            WHERE u.user_id=:owner AND u.deleted_at IS NULL AND u.recording_id IS NULL
+            SELECT i.user_track_ref_id, p.recording_id, p.audio_variant_id
+            FROM import_evidence i JOIN playable p USING(recording_id)
+            UNION ALL
+            SELECT i.user_track_ref_id, d.recording_id, d.audio_variant_id
+            FROM import_evidence i
+            JOIN downloaded d ON d.mbid=i.mbid
+                AND (i.recording_id IS NULL OR i.recording_id=d.recording_id)
+            UNION ALL
+            SELECT i.user_track_ref_id, p.recording_id, p.audio_variant_id
+            FROM imported i JOIN playable p ON p.recording_id=i.source_recording_id
         ), visible AS (
-            SELECT DISTINCT ON (a.user_track_ref_id) a.user_track_ref_id, a.recording_id
-            FROM ({ACCOUNT_CATALOG}) a
-            WHERE a.user_id=:owner
-              AND a.user_track_ref_id IN (SELECT user_track_ref_id FROM handles)
-            ORDER BY a.user_track_ref_id, a.recording_id, a.audio_variant_id
+            SELECT DISTINCT ON (user_track_ref_id) user_track_ref_id, recording_id
+            FROM candidates ORDER BY user_track_ref_id, recording_id, audio_variant_id
         )
         SELECT DISTINCT ON (h.user_track_ref_id) h.user_track_ref_id, h.mbid, v.recording_id
         FROM handles h LEFT JOIN visible v USING(user_track_ref_id)

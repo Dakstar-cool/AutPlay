@@ -5,9 +5,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.rememberOverscrollEffect
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,12 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
@@ -35,37 +30,26 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
 import app.autplay.R
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CorePlaylistDetailEntry
@@ -76,9 +60,13 @@ import app.autplay.ui.AutPlayIconButton
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.CatalogDownloadAction
 import app.autplay.ui.CollectionDetailHeader
+import app.autplay.ui.ListReorderHandle
+import app.autplay.ui.ListReorderState
+import app.autplay.ui.ReorderListRow
+import app.autplay.ui.listReorderModifier
+import app.autplay.ui.rememberListReorderState
 import app.autplay.ui.SharePlaylistAction
 import app.autplay.ui.formatDuration
-import kotlin.math.abs
 import kotlinx.coroutines.flow.collect
 
 private const val PLAYLIST_ROW = "playlist-row"
@@ -100,13 +88,11 @@ internal fun PlaylistDetailScreen(
     val listState = rememberLazyListState(cacheWindow = cacheWindow)
     val playLabel = stringResource(R.string.action_play)
     val editor = if (editing) {
-        val handle = painterResource(R.drawable.ic_autplay_drag)
         val remove = painterResource(R.drawable.ic_autplay_close)
-        val handleLabel = stringResource(R.string.playlist_drag_entry)
         val removeLabel = stringResource(R.string.action_remove)
-        remember(handle, remove, handleLabel, removeLabel) { PlaylistEditorControls(handle, remove, handleLabel, removeLabel) }
+        remember(remove, removeLabel) { PlaylistEditorControls(remove, removeLabel) }
     } else null
-    val dragState = remember(listState) { PlaylistDragState(listState) }
+    val dragState = rememberListReorderState(listState, PLAYLIST_ROW)
     val text = localizedPlaylistText()
     val hidden = removals?.hiddenEntries(playlistId).orEmpty()
     val visible = remember(detail.order, hidden) {
@@ -117,8 +103,6 @@ internal fun PlaylistDetailScreen(
         if (complete) visible.map { entry -> entry.localUserTrackRefId.takeUnless { entry.unavailable } } else null
     }
     val update = rememberUpdatedState(updateViewport)
-    val order = rememberUpdatedState(visible)
-    val currentMove = rememberUpdatedState(actions.moveEntryBefore)
     val originalIndices = remember(detail.order, hidden) {
         if (hidden.isEmpty()) emptyMap()
         else detail.order.withIndex().associate { it.value.localPlaylistEntryId to it.index }
@@ -139,59 +123,18 @@ internal fun PlaylistDetailScreen(
         if (complete && hidden.isNotEmpty()) removals?.reconcile(playlistId,
             detail.order.mapTo(mutableSetOf()) { it.localPlaylistEntryId })
     }
-    LaunchedEffect(dragState.activeId) {
-        while (dragState.activeId != null) {
-            withFrameNanos { }
-            val scroll = dragState.edgeScroll()
-            if (scroll != 0f) listState.scrollBy(scroll)
-            dragState.findTarget()
-        }
-    }
     val top = contentPadding.calculateTopPadding()
     val bottom = contentPadding.calculateBottomPadding()
-    val touch = if (editing && complete) Modifier
-        .pointerInput(dragState) {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                // Only the handle hit by Compose marks this down. Keep the gesture here so
-                // autoscrolling the source row out of composition does not cancel the drag.
-                dragState.pressedHandle = null
-                awaitPointerEvent(PointerEventPass.Main)
-                val entryId = dragState.pressedHandle ?: return@awaitEachGesture
-                if (!dragState.start(entryId, down.position.y)) return@awaitEachGesture
-                down.consume()
-                try {
-                    var dropped = false
-                    // Handle grip events before the list can turn the same gesture into a scroll.
-                    while (true) {
-                        val change = awaitPointerEvent(PointerEventPass.Initial).changes
-                            .firstOrNull { it.id == down.id } ?: break
-                        if (change.changedToUpIgnoreConsumed()) {
-                            change.consume()
-                            dropped = true
-                            break
-                        }
-                        if (!change.pressed || change.isConsumed) break
-                        dragState.move(change.positionChange().y)
-                        change.consume()
-                    }
-                    val entries = order.value
-                    val from = entries.indexOfFirst { it.localPlaylistEntryId == entryId }
-                    val target = dragState.destination
-                    if (dropped && from >= 0 && target != null) {
-                        val to = entries.indexOfFirst { it.localPlaylistEntryId == target.id }
-                        if (to >= 0) {
-                            val beforeIndex = to + if (target.after) 1 else 0
-                            if (beforeIndex != from && beforeIndex != from + 1) {
-                                currentMove.value(entryId, entries.getOrNull(beforeIndex)?.localPlaylistEntryId)
-                            }
-                        }
-                    }
-                } finally {
-                    dragState.finish()
-                }
+    val touch = Modifier.listReorderModifier(dragState, editing && complete) { entryId, target ->
+        val from = visible.indexOfFirst { it.localPlaylistEntryId == entryId }
+        val to = visible.indexOfFirst { it.localPlaylistEntryId == target.id }
+        if (from >= 0 && to >= 0) {
+            val beforeIndex = to + if (target.after) 1 else 0
+            if (beforeIndex != from && beforeIndex != from + 1) {
+                actions.moveEntryBefore(entryId, visible.getOrNull(beforeIndex)?.localPlaylistEntryId)
             }
-        } else Modifier
+        }
+    }
     Box(Modifier.padding(top = top, bottom = bottom).fillMaxWidth()) {
         LazyColumn(
             state = listState,
@@ -222,11 +165,9 @@ internal fun PlaylistDetailScreen(
             itemsIndexed(visible, key = { _, entry -> entry.localPlaylistEntryId }, contentType = { _, _ -> PLAYLIST_ROW }) { index, entry ->
                 val row = detail.rowsById[entry.localPlaylistEntryId]
                 val id = entry.localPlaylistEntryId
-                val drop = dragState.destination?.takeIf { it.id == id }
-                val dragging = dragState.activeId == id
-                Box(if (dragging) Modifier.zIndex(1f) else Modifier) {
+                ReorderListRow(dragState, id) { rowModifier ->
                     PlaylistTrackRow(
-                        modifier = if (dragging) Modifier.graphicsLayer { translationY = dragState.translation(id) } else Modifier,
+                        modifier = rowModifier,
                         entry = entry, row = row, position = index + 1, editor = editor, playLabel = playLabel,
                         text = text, play = { actions.playEntry(id) },
                         remove = removals?.let { { it.request(playlistId, id) } },
@@ -238,10 +179,6 @@ internal fun PlaylistDetailScreen(
                         moveDown = if (complete && index < visible.lastIndex) {
                             { actions.moveEntryBefore(id, visible.getOrNull(index + 2)?.localPlaylistEntryId) }
                         } else null,
-                    )
-                    if (drop != null) HorizontalDivider(
-                        Modifier.align(if (drop.after) Alignment.BottomCenter else Alignment.TopCenter),
-                        thickness = 3.dp, color = MaterialTheme.colorScheme.primary,
                     )
                 }
             }
@@ -261,7 +198,7 @@ internal fun PlaylistDetailScreen(
     }
 }
 
-private class PlaylistEditorControls(val handle: Painter, val remove: Painter, val handleLabel: String, val removeLabel: String)
+private class PlaylistEditorControls(val remove: Painter, val removeLabel: String)
 
 @Composable
 private fun PlaylistTrackRow(
@@ -274,7 +211,7 @@ private fun PlaylistTrackRow(
     text: ManualPlaylistText,
     play: () -> Unit,
     remove: (() -> Unit)?,
-    drag: PlaylistDragState,
+    drag: ListReorderState,
     reorderEnabled: Boolean,
     moveUp: (() -> Unit)?,
     moveDown: (() -> Unit)?,
@@ -316,21 +253,7 @@ private fun PlaylistTrackRow(
         if (editor != null) {
             val id = entry.localPlaylistEntryId
             if (reorderEnabled) {
-                Box(Modifier.size(48.dp).pointerInput(drag, id) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                        drag.pressedHandle = id
-                    }
-                }
-                    .testTag("playlist-drag-$id").semantics {
-                        contentDescription = editor.handleLabel
-                        customActions = listOfNotNull(
-                            moveUp?.let { move -> CustomAccessibilityAction(text.moveUp) { move(); true } },
-                            moveDown?.let { move -> CustomAccessibilityAction(text.moveDown) { move(); true } },
-                        )
-                    }, contentAlignment = Alignment.Center) {
-                    Icon(editor.handle, null, Modifier.size(24.dp))
-                }
+                ListReorderHandle(drag, id, "playlist-drag-$id", moveUp, moveDown, text.moveUp, text.moveDown)
             }
             if (remove != null) {
                 Box(Modifier.size(48.dp).testTag("playlist-remove-$id")
@@ -351,61 +274,5 @@ private fun PlaylistSleeve() {
         drawRoundRect(sleeve, cornerRadius = CornerRadius(4.dp.toPx()))
         drawCircle(record, radius = size.minDimension * 0.34f)
         drawCircle(sleeve, radius = size.minDimension * 0.10f)
-    }
-}
-
-private data class PlaylistDropTarget(val id: String, val after: Boolean)
-
-private class PlaylistDragState(private val list: LazyListState) {
-    var pressedHandle: String? = null
-    var activeId by mutableStateOf<String?>(null)
-        private set
-    var destination by mutableStateOf<PlaylistDropTarget?>(null)
-        private set
-    private var pointerY by mutableFloatStateOf(0f)
-    private var initialCenterOffset = 0f
-
-    fun start(id: String, y: Float): Boolean {
-        val item = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id } ?: return false
-        activeId = id
-        pointerY = y
-        initialCenterOffset = y - (item.offset + item.size / 2f - list.layoutInfo.viewportStartOffset)
-        return true
-    }
-
-    fun move(delta: Float) {
-        pointerY += delta
-        findTarget()
-    }
-
-    fun findTarget() {
-        val source = activeId ?: return
-        val center = pointerY - initialCenterOffset + list.layoutInfo.viewportStartOffset
-        val nearest = list.layoutInfo.visibleItemsInfo.asSequence()
-            .filter { it.contentType == PLAYLIST_ROW && it.key != source }
-            .minByOrNull { abs(center - (it.offset + it.size / 2f)) }
-        destination = nearest?.let { PlaylistDropTarget(it.key as String, center >= it.offset + it.size / 2f) }
-    }
-
-    fun translation(id: String): Float {
-        if (activeId != id) return 0f
-        val item = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id } ?: return 0f
-        return pointerY - initialCenterOffset - (item.offset + item.size / 2f - list.layoutInfo.viewportStartOffset)
-    }
-
-    fun edgeScroll(): Float {
-        val height = list.layoutInfo.viewportSize.height
-        val zone = height * 0.12f
-        if (zone <= 0f) return 0f
-        return when {
-            pointerY < zone -> -24f * ((zone - pointerY) / zone).coerceIn(0f, 1f)
-            pointerY > height - zone -> 24f * ((pointerY - height + zone) / zone).coerceIn(0f, 1f)
-            else -> 0f
-        }
-    }
-
-    fun finish() {
-        activeId = null
-        destination = null
     }
 }

@@ -148,7 +148,7 @@ class PlaybackPresentationAdapter(
         val current = controller ?: run { publishFromController(); return }
         PlaybackCommandBoundary.commitSeek(
             port = commandPort(current),
-            context = queueContextRepository.context.value,
+            context = commandContext(current),
             commit = commit,
             seekable = current.isCurrentMediaItemSeekable && !current.isCurrentMediaItemLive,
         )
@@ -157,7 +157,7 @@ class PlaybackPresentationAdapter(
 
     fun resumeIfPaused(snapshotId: String) {
         val current = controller ?: return
-        val context = queueContextRepository.context.value as? ActiveQueueContext.Loaded ?: return
+        val context = commandContext(current) as? ActiveQueueContext.Loaded ?: return
         if (context.snapshotId == snapshotId && !commandPort(current).hasPlayIntent &&
             gateFor(current, context, Player.COMMAND_PLAY_PAUSE) is PlaybackControlGate.Allowed
         ) {
@@ -171,7 +171,7 @@ class PlaybackPresentationAdapter(
         val current = controller ?: return
         PlaybackCommandBoundary.togglePlayPause(
             commandPort(current),
-            queueContextRepository.context.value,
+            commandContext(current),
         )
         publishFromController()
     }
@@ -180,7 +180,7 @@ class PlaybackPresentationAdapter(
     fun dismissMiniPlayer() {
         val current = controller ?: return
         if (PlaybackCommandBoundary.pauseForDismissal(
-                commandPort(current), queueContextRepository.context.value,
+                commandPort(current), commandContext(current),
             )) {
             setMiniPlayerDismissed(true)
             publishFromController()
@@ -199,7 +199,7 @@ class PlaybackPresentationAdapter(
         val current = controller ?: return
         PlaybackCommandBoundary.toggleShuffle(
             commandPort(current),
-            queueContextRepository.context.value,
+            commandContext(current),
         )
         publishFromController()
     }
@@ -212,7 +212,7 @@ class PlaybackPresentationAdapter(
         val current = controller ?: return
         PlaybackCommandBoundary.cycleRepeatMode(
             commandPort(current),
-            queueContextRepository.context.value,
+            commandContext(current),
         )
         publishFromController()
     }
@@ -246,7 +246,7 @@ class PlaybackPresentationAdapter(
             updateTicker()
             return
         }
-        val context = queueContextRepository.context.value
+        val context = commandContext(current)
         val item = current.currentMediaItem ?: run {
             publishWithoutCurrentItem(context, PlaybackConnectionState.Connected)
             updateTicker()
@@ -401,6 +401,16 @@ class PlaybackPresentationAdapter(
         val connection =
             if (connectionFuture != null) PlaybackConnectionState.Connecting else PlaybackConnectionState.Disconnected
         publishWithoutCurrentItem(queueContextRepository.context.value, connection)
+    }
+
+    private fun commandContext(controller: MediaController): ActiveQueueContext {
+        val item = controller.currentMediaItem
+        return PlaybackCommandGate.reconcileCurrentMedia(
+            queueContextRepository.context.value,
+            item?.mediaId,
+            item?.takeIf { it.isResolvedPlaybackSource() }?.mediaMetadata?.extras
+                ?.getString(AutPlayPlaybackService.EXTRA_QUEUE_SNAPSHOT_ID),
+        )
     }
 
     private fun publishWithoutCurrentItem(context: ActiveQueueContext, connection: PlaybackConnectionState) {

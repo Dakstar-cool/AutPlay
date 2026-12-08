@@ -1,14 +1,19 @@
 package app.autplay
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.application.artist.ArtistDetail
 import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.artist.RoomArtistCatalogPort
@@ -27,7 +32,9 @@ import app.autplay.ui.core.LibrarySection
 import app.autplay.ui.core.buildLibraryScreenUiState
 import app.autplay.ui.core.buildLibraryTrackSummaries
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flow
+import app.autplay.application.statistics.OwnerTopArtist
 
 @Composable
 internal fun rememberLibraryBrowseState(
@@ -48,13 +55,25 @@ internal fun rememberLibraryBrowseState(
     overviewVisible: Boolean,
     artistCatalog: RoomArtistCatalogPort,
     owner: ClientEventBinding?,
+    accountId: String?,
 ): LibraryScreenUiState {
     val section = state.librarySection
     val sort = state.librarySort
     val filter = state.libraryFilter
     val mostListenedArtists = if (overviewVisible && section == LibrarySection.Overview) {
-        key(library, profile) {
-            remember { library.mostListenedArtists(profile) }.collectAsState(initial = null).value
+        key(library, profile, accountId) {
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            produceState<List<OwnerTopArtist>?>(initialValue = null, lifecycle) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    val clock = flow {
+                        while (true) {
+                            emit(System.currentTimeMillis())
+                            delay(60_000L)
+                        }
+                    }
+                    library.mostListenedArtists(profile, accountId, clock).collect { value = it }
+                }
+            }.value
         }
     } else null
     val listenedArtists = rememberListenedArtistPages(library, artistCatalog, owner, profile, mostListenedArtists
@@ -90,7 +109,7 @@ internal fun rememberLibraryBrowseState(
             importingLocalTrack = importing,
             lastImportedTitle = lastImportedTitle,
             error = error,
-            mostListenedArtists = mostListenedArtists.takeIf { listenedArtists != null },
+            mostListenedArtists = mostListenedArtists,
             listenedArtistSummaries = listenedArtists.orEmpty(),
         ).withSavedCollections(favorites)
     }
@@ -116,7 +135,7 @@ private fun rememberListenedArtistPages(
             return@LaunchedEffect
         }
         val previews = try {
-            withTimeoutOrNull(8_000L) { catalog.listenedArtistPreviews(artistScope(profile), trackByArtist) }.orEmpty()
+            withDatabaseTimeoutOrNull(8_000L) { catalog.listenedArtistPreviews(artistScope(profile), trackByArtist) }.orEmpty()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

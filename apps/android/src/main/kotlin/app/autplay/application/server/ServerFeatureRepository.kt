@@ -244,20 +244,22 @@ class ServerFeatureRepository(
 
     suspend fun catalogCover(id: String): ByteArray {
         catalogueUuid(id)
-        return catalogueArtwork("releases/$id/cover")
+        return checkNotNull(catalogueArtwork("releases/$id/cover").bytes)
     }
 
     suspend fun discogsCover(id: String): ByteArray {
         require(id.matches(Regex("[1-9][0-9]{0,15}")))
-        return catalogueArtwork("discogs/releases/$id/cover")
+        return checkNotNull(catalogueArtwork("discogs/releases/$id/cover").bytes)
     }
 
-    suspend fun catalogArtistPortrait(id: String): ByteArray {
+    internal suspend fun catalogArtistPortrait(id: String): Pair<ByteArray, String?> {
         catalogueUuid(id)
-        return catalogueArtwork("artists/$id/portrait")
+        val result = catalogueArtwork("artists/$id/portrait")
+        val credit = result.headers.entries.firstOrNull { it.key.equals("X-AutPlay-Image-Credit", ignoreCase = true) }?.value
+        return checkNotNull(result.bytes) to credit
     }
 
-    private suspend fun catalogueArtwork(path: String): ByteArray {
+    private suspend fun catalogueArtwork(path: String): HttpResult {
         val request = Request.Builder().url("$apiBaseUrl/music/discovery/$path?deferred=true").get().build()
         val result = authorizedRaw(request, expectBody = true, binary = true)
         if (result.status == 202) {
@@ -265,7 +267,7 @@ class ServerFeatureRepository(
                 ?.value?.toLongOrNull()?.coerceIn(1, 6) ?: 2
             throw CatalogArtworkPending(seconds * 1_000L)
         }
-        return checkNotNull(result.bytes)
+        return result
     }
 
     suspend fun metadataArtwork(refId: String, sha: String): ByteArray {

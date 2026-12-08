@@ -34,11 +34,12 @@ import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.download.CollectionDownloadStore
 import app.autplay.download.DownloadBatchResult
 import app.autplay.download.MediaDownloadComponents
+import app.autplay.download.TransferProgress
 import app.autplay.ui.downloads.DownloadProgressRing
-import app.autplay.ui.downloads.CollectionWaitSample
-import app.autplay.ui.downloads.CollectionWaitStage
 import app.autplay.ui.downloads.catalogWaitLabel
 import app.autplay.ui.downloads.collectionWaitLabel
+import app.autplay.ui.downloads.downloadWaitText
+import app.autplay.ui.downloads.transferWaitMinutes
 import app.autplay.ui.downloads.waitSample
 import app.autplay.work.CatalogDownloadProgress
 import app.autplay.work.CatalogDownloadWorker
@@ -63,16 +64,18 @@ private fun deviceBatch(db: AutPlayDatabase, profile: String, refs: Set<String>)
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
-private fun transferShare(activeIds: Set<String>, total: Int): Double? {
-    if (activeIds.isEmpty()) return 0.0
+private fun transferFiles(activeIds: Set<String>): List<TransferProgress?> {
+    if (activeIds.isEmpty()) return emptyList()
     val context = LocalContext.current
-    return key(activeIds, total) {
+    return key(activeIds) {
         remember(context) { MediaDownloadComponents.get(context).transferProgress.map { live ->
-            val shares = activeIds.map { live[it]?.fraction }
-            if (total == 1) shares.singleOrNull() else shares.sumOf { it ?: 0.0 }
-        }.distinctUntilChanged() }.collectAsStateWithLifecycle(initialValue = null).value
+            activeIds.map { live[it] }
+        }.distinctUntilChanged() }.collectAsStateWithLifecycle(initialValue = emptyList()).value
     }
 }
+
+private fun List<TransferProgress?>.transferShare(total: Int): Double? =
+    if (total == 1 && isNotEmpty()) firstOrNull()?.fraction else sumOf { it?.fraction ?: 0.0 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
@@ -147,7 +150,8 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             else refs.size + (if (requested != null) missing else result?.unavailable ?: 0)
         val ready = if (vaultMode) result?.saved ?: 0 else device?.ready ?: 0
         val activeIds = device?.active.orEmpty()
-        val transferShare = transferShare(activeIds, total)
+        val transfers = transferFiles(activeIds)
+        val transferShare = transfers.transferShare(total)
         var starting by remember { mutableStateOf<String?>(null) }
         var chooseDestination by remember { mutableStateOf(false) }
         LaunchedEffect(work, operation) { if (work != null && starting == operation) starting = null }
@@ -156,13 +160,11 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         val complete = !busy && total > 0 && ready == total
         val progress = work?.progress?.let(CatalogDownloadProgress::from)
         val waitReason = CatalogDownloadProgress.currentWait(work, progress)
-        val estimate = collectionWaitLabel(operation, when {
-            phase == "paused" || !busy -> null
-            vaultMode -> progress?.waitSample(waitReason)
-            kind == "playlist" && device?.running == true && transferShare != null ->
-                CollectionWaitSample(CollectionWaitStage.Device, ready + transferShare, result?.refs?.size ?: refs.size)
-            else -> null
-        })
+        val estimate = if (vaultMode) {
+            collectionWaitLabel(operation, progress?.waitSample(waitReason).takeIf { phase != "paused" && busy })
+        } else {
+            downloadWaitText(if (device?.running == true) transferWaitMinutes(transfers) else null)
+        }
         val fraction = when {
             workerBusy && result == null && (requested == null || vaultMode) -> if (vaultMode) progress?.savedFraction else null
             total > 0 && transferShare != null -> (ready + transferShare) / total
@@ -179,7 +181,14 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                 stringResource(R.string.download_no_vault_audio)
             partial -> stringResource(R.string.download_partial, ready, total)
             complete && vaultMode -> stringResource(R.string.download_saved_count, ready, total)
-            busy && waitReason != null -> stringResource(catalogWaitLabel(waitReason))
+            busy && waitReason != null -> listOfNotNull(
+                stringResource(catalogWaitLabel(waitReason)),
+                progress?.takeIf { it.sourceTotal > 0 }?.let {
+                    stringResource(R.string.download_catalog_sources_checked, it.sourceProcessed, it.sourceTotal)
+                } ?: progress?.takeIf { it.total > 0 }?.let {
+                    stringResource(R.string.download_catalog_processed, it.processed, it.total)
+                },
+            ).joinToString(" · ")
             busy && result == null && (requested == null || vaultMode) -> when (progress?.phase) {
                 "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
                 "inspect", "preview" -> stringResource(R.string.download_catalog_checked, progress.processed, progress.total)
@@ -192,7 +201,8 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         val label = when {
             complete && vaultMode -> stringResource(R.string.catalog_download_vault_complete)
             complete -> stringResource(R.string.music_saved_offline)
-            busy -> stringResource(R.string.music_downloading)
+            busy -> stringResource(if (vaultMode && work?.state == WorkInfo.State.RUNNING || device?.running == true)
+                R.string.music_downloading else R.string.download_state_queued)
             else -> title
         }
         val enabled = phase != "paused" && !busy && (!complete || vaultMode) && tracks?.isEmpty() != true && (refs.isEmpty() || device != null)
@@ -315,10 +325,10 @@ private fun PhoneDownloadAction(profile: String, user: String, vaultOperation: S
     val busy = activeWork || device.active.isNotEmpty()
     val complete = refs.isNotEmpty() && device.ready == refs.size
     val failed = !busy && result == null && work.any { it.state == WorkInfo.State.FAILED }
-    val share = transferShare(device.active, total)
+    val transfers = transferFiles(device.active)
+    val share = transfers.transferShare(total)
     val fraction = share?.takeIf { refs.isNotEmpty() }?.let { (device.ready + it) / refs.size }
-    val estimate = collectionWaitLabel(operation,
-        if (device.running && share != null) CollectionWaitSample(CollectionWaitStage.Device, device.ready + share, refs.size) else null)
+    val estimate = downloadWaitText(if (device.running) transferWaitMinutes(transfers) else null)
     val label = when {
         vault == null && paused -> stringResource(R.string.download_state_paused)
         vault == null -> stringResource(R.string.catalog_download_artist_phone_after_vault)

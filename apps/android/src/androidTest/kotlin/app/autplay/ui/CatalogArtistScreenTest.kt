@@ -70,7 +70,7 @@ class CatalogArtistScreenTest {
     @Test fun iceNineKillsPortraitUsesInitialsThenSurvivesARepeatOpen() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val id = UUID.randomUUID().toString()
-        val file = java.io.File(context.cacheDir, "catalog-art/artist-$id")
+        val file = java.io.File(context.filesDir, "artist-portraits/$id")
         val mounted = mutableStateOf(true)
         val settings = app.autplay.data.settings.NonSecretSettings(
             activeServerProfileId = ServerProfileId(UUID.randomUUID().toString()),
@@ -85,16 +85,29 @@ class CatalogArtistScreenTest {
             compose.waitForIdle()
             file.parentFile!!.mkdirs()
             val image = android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
-            file.outputStream().use { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            val bytes = java.io.ByteArrayOutputStream().use { output ->
+                image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output)
+                output.toByteArray()
+            }
+            val credit = """{"provider":"Wikimedia Commons","source":"https://commons.wikimedia.org/wiki/File:Portrait.jpg","author":"Test photographer","license":"CC BY-SA 4.0","license_url":"https://creativecommons.org/licenses/by-sa/4.0/"}"""
+            java.io.DataOutputStream(file.outputStream()).use {
+                it.writeLong(System.currentTimeMillis())
+                it.writeUTF(java.util.Base64.getEncoder().encodeToString(credit.toByteArray()))
+                it.writeInt(bytes.size)
+                it.write(bytes)
+            }
             compose.runOnIdle { mounted.value = true }
             compose.waitUntil(8_000) {
                 compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
+            compose.onNodeWithText("Test photographer").assertIsDisplayed()
             compose.runOnIdle { mounted.value = false }
             compose.waitForIdle()
-            org.junit.Assert.assertTrue(file.delete())
             compose.runOnIdle { mounted.value = true }
+            compose.waitUntil(8_000) {
+                compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
+            }
             compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
         } finally { file.delete() }
     }

@@ -1,5 +1,6 @@
 package app.autplay
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import app.autplay.data.local.dao.RecentRelevantReleaseRow
 
 import androidx.compose.runtime.Composable
@@ -16,6 +17,7 @@ import app.autplay.application.artist.ArtistCredit
 import app.autplay.application.artist.ArtistDetail
 import app.autplay.application.artist.ArtistId
 import app.autplay.application.artist.ArtistKey
+import app.autplay.application.artist.ArtistSummary
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.PlaylistViewport
@@ -106,6 +108,13 @@ internal class OfflineCoreDetailState(
         error = false
         loadedContextKey = contextKey
         loadedTarget = target
+    }
+
+    fun rememberArtistPreview(target: DetailTarget, artists: List<ArtistSummary>) {
+        if (target.kind != DetailKind.Artist) return
+        artists.firstOrNull { it.key.artistId.value == target.stableId }?.let {
+            artistCache.rememberArtistSummary(owner, it)
+        }
     }
 
     fun restoreArtist(profileId: String?, contextKey: String, target: DetailTarget?) {
@@ -246,7 +255,7 @@ internal class OfflineCoreDetailState(
     }
 
     private suspend fun readPlaylistPage(read: suspend () -> CorePlaylistDetail?): CorePlaylistDetail? {
-        val result = withTimeoutOrNull(DETAIL_READ_TIMEOUT_MS) { Result.success(read()) } ?: throw PlaylistReadTimeout()
+        val result = withDatabaseTimeoutOrNull(DETAIL_READ_TIMEOUT_MS) { Result.success(read()) } ?: throw PlaylistReadTimeout()
         return result.getOrThrow()
     }
 
@@ -266,7 +275,7 @@ internal class OfflineCoreDetailState(
                 if (wanted.size == cached.size && wanted.all { it.localPlaylistEntryId in cached }) return@collectLatest
                 try {
                     val missing = wanted.filter { it.localPlaylistEntryId !in cached }
-                    val loaded = withTimeoutOrNull(DETAIL_READ_TIMEOUT_MS) {
+                    val loaded = withDatabaseTimeoutOrNull(DETAIL_READ_TIMEOUT_MS) {
                         repository.playlistRows(missing, profileId).associateBy { it.localPlaylistEntryId }
                     } ?: throw PlaylistReadTimeout()
                     val rows = wanted.mapNotNull { cached[it.localPlaylistEntryId] ?: loaded[it.localPlaylistEntryId] }

@@ -1,6 +1,23 @@
 package app.autplay.application.portableaccount
 
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.MainCollectionPreferences
+import app.autplay.application.artist.ArtistId
+import app.autplay.application.artist.ArtistKey
+import app.autplay.application.artist.ArtistSummary
+import app.autplay.data.local.entity.CatalogPage
+import app.autplay.data.local.entity.ListeningEventEntity
+import app.autplay.data.local.observeCollectionFavoriteState
+import app.autplay.domain.ServerProfileId
+import app.autplay.ui.core.DetailKind
+import app.autplay.ui.core.DetailTarget
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withTimeout
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.PortableLocalListeningRow
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
@@ -8,9 +25,13 @@ import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.application.library.AddLocalTrackCommand
 import app.autplay.application.library.LocalLibraryCommandRepository
 import app.autplay.application.library.LibraryVerticalSliceRepository
+import app.autplay.application.library.CoreProductRepository
+import app.autplay.data.local.CollectionPreferenceEvent
+import app.autplay.data.local.observeCollectionFavorites
 import app.autplay.domain.LocalId
 import kotlinx.serialization.json.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -21,8 +42,16 @@ class PortableAccountDataSyncTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val name = "portable-data-sync-test.db"
     private lateinit var db: AutPlayDatabase
-    @Before fun setup() { context.deleteDatabase(name); db = AutPlayDatabase.open(context, name) }
-    @After fun cleanup() { db.close(); context.deleteDatabase(name) }
+    @Before fun setup() {
+        context.deleteDatabase(name)
+        context.deleteDatabase("${name}.second")
+        db = AutPlayDatabase.open(context, name)
+    }
+    @After fun cleanup() {
+        db.close()
+        context.deleteDatabase(name)
+        context.deleteDatabase("${name}.second")
+    }
 
     @Test fun portablePreferenceKeepsServerIdentityWhenItIsCapturedAgain() = runBlocking {
         val repository = PortableAccountDataRepository(db)
@@ -81,6 +110,129 @@ class PortableAccountDataSyncTest {
         assertEquals(account, db.portableAccountDao().scope(PortableAccountDataRepository.STANDALONE_PROFILE)?.accountId)
     }
 
+    @Test fun legacyArtistHeartAndOfflineUnlikeConvergeAcrossTwoDatabases(): Unit = runBlocking {
+        val account = id(1)
+        val profile = id(2)
+        val first = PortableAccountDataRepository(db)
+        val original = CollectionPreferenceEvent(owner = account, kind = "artist", target = "mb:${id(51)}",
+            liked = true, label = "Band", route = id(50))
+        db.collectionPreferences().record(original)
+        db.collectionPreferences().record(original.copy(owner = id(3), target = "mb:${id(52)}"))
+        assertTrue(first.captureLegacyArtistPreferences(account))
+        val migrated = checkNotNull(first.uploadPage(account, profile, artistPreferences = true)).records.single()
+        assertNull(first.uploadPage(account, profile))
+        val other = AutPlayDatabase.open(context, "${name}.second")
+        try {
+            val second = PortableAccountDataRepository(other)
+            second.mergeRecords(account, listOf(migrated))
+            val visible = other.observeCollectionFavorites(account, profile).first().single()
+            assertEquals(original.target, visible.route)
+            second.setArtistPreference(account, original.copy(liked = false), 2)
+            val removed = checkNotNull(second.uploadPage(account, profile, artistPreferences = true)).records.single()
+            first.mergeRecords(account, listOf(removed, migrated))
+            assertTrue(db.observeCollectionFavorites(account, profile).first().isEmpty())
+            assertTrue(other.observeCollectionFavorites(account, profile).first().isEmpty())
+            assertEquals(1, db.observeCollectionFavorites(id(3), profile).first().size)
+        } finally {
+            other.close()
+        }
+    }
+
+    @Test fun cachedProfileAliasMakesAnExistingMusicBrainzHeartWorkOfflineOnAnotherPhone(): Unit = runBlocking {
+        val account = id(1)
+        val profile = id(2)
+        val route = id(50)
+        val mbid = id(51)
+        val key = "mb:$mbid"
+        val first = PortableAccountDataRepository(db)
+        val original = CollectionPreferenceEvent(owner = account, kind = "artist", target = key,
+            liked = true, label = "Band", route = route)
+        first.setArtistPreference(account, original, 5)
+        db.catalogProjectionDao().putCatalogPage(CatalogPage(profile, "ranking-v2:$account:$route",
+            """{"artist_mbid":"$mbid"}""", 6))
+        assertTrue(first.captureArtistAliases(account, profile))
+        val liked = checkNotNull(first.uploadPage(account, profile, artistPreferences = true)).records.single()
+        assertEquals(listOf("$profile/$route"), PortableAccountDataCodec.artistAliases(liked.document))
+
+        val other = AutPlayDatabase.open(context, "${name}.second")
+        try {
+            val second = PortableAccountDataRepository(other)
+            second.mergeRecords(account, listOf(liked))
+            val detail = DetailTarget(DetailKind.Artist, route)
+            val band = ArtistSummary(ArtistKey(ServerProfileId(profile), ArtistId(route)), "Band",
+                null, null, null, null, null)
+            suspend fun checkHeart(expected: Boolean) {
+                val state = other.observeCollectionFavoriteState(account, profile).first()
+                val controls = MainCollectionPreferences(context, other, second, account, profile, state)
+                val target = controls.target(detail, band, null, null, null, null)
+                assertEquals("artist" to key, target)
+                assertEquals(expected, controls.liked(target))
+            }
+            assertTrue(other.observeCollectionFavoriteState(account, id(3)).first().artistKeysByRoute.isEmpty())
+            checkHeart(true)
+            second.setArtistPreference(account, original.copy(liked = false), 7)
+            checkHeart(false)
+            val removed = checkNotNull(second.uploadPage(account, profile, artistPreferences = true)).records.single()
+            assertEquals(liked.recordId, removed.recordId)
+            assertEquals(listOf("$profile/$route"), PortableAccountDataCodec.artistAliases(removed.document))
+            first.mergeRecords(account, listOf(removed, liked))
+            assertTrue(db.observeCollectionFavorites(account, profile).first().isEmpty())
+        } finally {
+            other.close()
+        }
+    }
+
+    @Test fun linkedProfileUsesLocalRankingUntilAnAccountHistorySnapshotArrives() = runBlocking {
+        val account = id(1)
+        val profile = id(2)
+        val track = id(51)
+        val now = 90 * 86_400_000L
+        db.libraryDao().upsertTrackRef(UserTrackRefEntity(track, null, null, null, "UNRESOLVED", "Song",
+            "Local band", null, 60_000, null, "CLEAN", 1, 0, 1, 1, null, profile))
+        db.historyDao().insert(ListeningEventEntity(id(10), track, null, now, 45_000, 60_000,
+            null, "ORGANIC", "GENERAL", null, "NONE", false, "CLEAN", now, serverProfileId = profile))
+
+        val repository = PortableAccountDataRepository(db)
+        val ranking = CoreProductRepository(db).mostListenedArtists(profile, account, now)
+        assertEquals("Local band", ranking.first().single().artistName)
+        repository.applyPage(id(3), profile, "history", PortableDataPage(id(3), emptyList(), null, null))
+        assertEquals("Local band", ranking.first().single().artistName)
+        repository.applyPage(account, profile, "history", PortableDataPage(account, emptyList(), null, null))
+        assertTrue(ranking.first().isEmpty())
+        repository.beginPass(account, profile)
+        assertTrue(ranking.first().isEmpty())
+    }
+
+    @Test fun libraryRankingUsesOnlyAccountHistoryAndComparesTwoWeeks() = runBlocking {
+        val account = id(1)
+        val day = 86_400_000L
+        val now = 90 * day
+        val first = PortableAccountDataRepository(db)
+        fun play(event: Int, age: Int, ms: Int, artist: String = "Band", alias: Int? = null) =
+            PortableAccountDataCodec.listening(PortableLocalListeningRow(id(event), alias?.let(::id), id(50),
+                "Track", artist, null, now - age * day, ms.toLong(), 60000, false, "ORGANIC", "GENERAL", now))
+        first.mergeRecords(account, listOf(play(10, 14, 10000), play(11, 7, 20000, alias = 12),
+            play(12, 7, 20000), play(13, 1, 20000), play(14, 3, 10000, "New band"), play(16, 15, 40000)))
+        first.mergeRecords(id(3), listOf(play(15, 2, 60000, "Another account")))
+        val ranking = CoreProductRepository(db).mostListenedArtists(id(2), account, now).first()
+        assertEquals(listOf("Band", "New band"), ranking.map { it.artistName })
+        assertEquals(90000L, ranking.first().listenedMs)
+        assertEquals(30000L, ranking.first().changeMs)
+        assertNull(ranking.last().changeMs)
+
+        val clock = MutableStateFlow(now)
+        val displayed = CompletableDeferred<Unit>()
+        val updates = async {
+            CoreProductRepository(db).mostListenedArtists(id(2), account, clock)
+                .onEach { displayed.complete(Unit) }.take(2).toList()
+        }
+        withTimeout(5_000) {
+            displayed.await()
+            clock.value += day
+            assertEquals(listOf(30000L, null), updates.await().map { it.first().changeMs })
+        }
+    }
+
     @Test fun aliasesCutoffsCrashRetryAndLastPageContinuationPreserveOneLogicalEvent() = runBlocking {
         val account = id(1); val profile = id(2)
         val repository = PortableAccountDataRepository(db)
@@ -121,9 +273,9 @@ class PortableAccountDataSyncTest {
                 else PortableDataPage(account, emptyList(), null, null)
             }
         }
-        // Ten empty local stages, one upload, and six sources: the last remote page exactly
+        // Artist download/backfill, ten local stages, one upload, and six sources: the last remote page exactly
         // consumes the budget. Its newly imported row still needs a final upload continuation.
-        assertTrue(runCatching { PortableAccountDataSync(repository, transport, maxPages = 17).run(account, profile) }.isFailure)
+        assertTrue(runCatching { PortableAccountDataSync(repository, transport, maxPages = 19).run(account, profile) }.isFailure)
         assertEquals(0L, repository.cursor(account, profile, "upload").uploadedRevision)
         assertEquals(PortableAccountDataSyncOutcome.CONTINUE, PortableAccountDataSync(repository, transport, maxPages = 7).run(account, profile))
         assertFalse(repository.cursor(account, profile, "pass").complete)

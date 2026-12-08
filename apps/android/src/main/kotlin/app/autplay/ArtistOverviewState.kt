@@ -1,5 +1,6 @@
 package app.autplay
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import android.content.Context
 import android.database.SQLException
 import android.util.LruCache
@@ -54,7 +55,7 @@ internal const val ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS = 8_000L
 
 // Catalogue requests can continue when sync or a library query occupies the local database.
 internal suspend fun <T> tryCatalogCache(access: suspend () -> T): T? = try {
-    withTimeoutOrNull(1_500L) { access() }
+    withDatabaseTimeoutOrNull(1_500L) { access() }
 } catch (_: SQLException) {
     null
 }

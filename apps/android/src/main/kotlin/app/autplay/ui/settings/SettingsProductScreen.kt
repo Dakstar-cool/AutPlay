@@ -17,12 +17,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import kotlinx.coroutines.launch
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.stringArrayResource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -32,6 +33,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import app.autplay.CheckForAndroidUpdate
 import app.autplay.LocalCheckForAndroidUpdate
 import app.autplay.R
@@ -284,36 +286,62 @@ internal fun SettingsProductScreen(
 @Composable
 private fun AboutVersion() {
     val github = LocalUriHandler.current
-    var taps by rememberSaveable { mutableIntStateOf(0) }
-    var frequencyFound by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val store = remember(context) { context.getSharedPreferences("about_riddles", android.content.Context.MODE_PRIVATE) }
+    val riddles = stringArrayResource(R.array.about_riddles)
+    val solutions = stringArrayResource(R.array.about_riddle_answers)
+    var taps by remember { mutableIntStateOf(0) }
+    var riddle by remember { mutableIntStateOf(-1) }
+    var answer by remember(riddle) { mutableStateOf("") }
+    var incorrect by remember(riddle) { mutableStateOf(false) }
     androidx.compose.material3.TextButton(
         onClick = {
             taps++
             if (taps == 11) {
                 taps = 0
-                frequencyFound = true
+                riddle = store.getInt("next", 0).coerceIn(riddles.indices)
+                store.edit { putInt("next", (riddle + 1) % riddles.size) }
             }
         },
         modifier = Modifier.testTag("settings-about-version"),
     ) { Text(stringResource(R.string.settings_app_version, app.autplay.BuildConfig.VERSION_NAME)) }
-    if (frequencyFound) {
+    if (riddle in riddles.indices) {
         AutPlayDialog(
-            onDismissRequest = { frequencyFound = false },
+            onDismissRequest = { riddle = -1 },
             title = {
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     AutPlayPlatformIcon(AutPlayIcon.Wave, null, Modifier.size(32.dp))
                     Text(stringResource(R.string.about_secret_frequency))
                 }
             },
-            text = { Text(stringResource(R.string.about_secret_frequency_caption)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(riddles[riddle])
+                    androidx.compose.material3.OutlinedTextField(
+                        value = answer, onValueChange = { answer = it; incorrect = false },
+                        singleLine = true, isError = incorrect,
+                        label = { Text(stringResource(R.string.about_riddle_answer)) },
+                        supportingText = if (incorrect) {
+                            { Text(stringResource(R.string.about_riddle_retry)) }
+                        } else null,
+                        modifier = Modifier.fillMaxWidth().testTag("settings-about-riddle-answer"),
+                    )
+                }
+            },
             confirmButton = {
-                androidx.compose.material3.TextButton(onClick = { github.openUri("https://github.com/Dakstar-cool/AutPlay") }) {
-                    Text(stringResource(R.string.about_open_github))
+                androidx.compose.material3.TextButton(enabled = answer.isNotBlank(), onClick = {
+                    val normalized = answer.trim().lowercase(java.util.Locale.ROOT).replace('ё', 'е')
+                    if (normalized in solutions[riddle].split('|')) riddle = -1 else incorrect = true
+                }) {
+                    Text(stringResource(R.string.about_riddle_check))
                 }
             },
             dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { frequencyFound = false }) {
-                    Text(stringResource(android.R.string.cancel))
+                androidx.compose.material3.TextButton(onClick = {
+                    riddle = -1
+                    github.openUri("https://github.com/Dakstar-cool/AutPlay")
+                }) {
+                    Text(stringResource(R.string.about_open_github))
                 }
             },
         )

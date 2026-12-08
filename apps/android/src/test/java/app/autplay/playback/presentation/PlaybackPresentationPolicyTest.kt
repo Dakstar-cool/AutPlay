@@ -33,6 +33,40 @@ class PlaybackPresentationPolicyTest {
         assertEquals(1, port.totalLocalCalls)
     }
 
+    @Test
+    fun confirmedSelectionInSameQueueCanPlayAndSeekBeforeRoomCatchesUp() {
+        val context = PlaybackCommandGate.reconcileCurrentMedia(ordinary, "entry-2", "queue")
+        val port = FakePlaybackCommandPort(mediaId = "entry-2")
+        assertEquals(ordinary.copy(currentEntryId = "entry-2"), context)
+        assertTrue(PlaybackCommandBoundary.togglePlayPause(port, context))
+        assertTrue(PlaybackCommandBoundary.commitSeek(
+            port, context, TimelineSeekGesture.Commit("entry-2", 500), seekable = true,
+        ))
+        assertFalse(PlaybackCommandBoundary.commitSeek(
+            port, context, TimelineSeekGesture.Commit("entry-1", 500), seekable = true,
+        ))
+        assertEquals(listOf(500L), port.seekPositions)
+    }
+
+    @Test
+    fun unconfirmedSelectionAndWaveStayLocked() {
+        val port = FakePlaybackCommandPort(mediaId = "entry-2")
+        val contexts = listOf(
+            ordinary to "different-queue",
+            ordinary to null,
+            ordinary.copy(currentEntryId = null) to "queue",
+            ordinary.copy(queueType = "WAVE") to "queue",
+            ordinary.copy(queueType = "GUEST_WAVE") to "queue",
+            ActiveQueueContext.Loading to "queue",
+        )
+        for ((previous, snapshot) in contexts) {
+            val context = PlaybackCommandGate.reconcileCurrentMedia(previous, port.mediaId, snapshot)
+            assertEquals(previous, context)
+            assertFalse(PlaybackCommandBoundary.togglePlayPause(port, context))
+        }
+        assertEquals(0, port.totalLocalCalls)
+    }
+
     @Test fun dismissedSurfaceReturnsOnlyForUserPlayIntent() {
         assertFalse(shouldRestoreDismissedMiniPlayer(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST))
         assertFalse(shouldRestoreDismissedMiniPlayer(true, Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS))
@@ -206,8 +240,8 @@ class PlaybackPresentationPolicyTest {
 
     private class FakePlaybackCommandPort(
         override val sourceAvailable: Boolean = true,
+        override val mediaId: String = "entry-1",
     ) : PlaybackCommandPort {
-        override val mediaId: String = "entry-1"
         override var hasPlayIntent: Boolean = false
         override var shuffleModeEnabled: Boolean = false
             set(value) {

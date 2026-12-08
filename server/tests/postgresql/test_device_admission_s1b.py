@@ -757,6 +757,57 @@ def test_user_cannot_consume_locator_and_account_binding_limit_is_five(
     ).fetchone() == (5,)
 
 
+def test_web_cleanup_preserves_device_admission_evidence(
+    admission_runtime: _Runtime, database_connection: Connection[Any]
+) -> None:
+    owner = _web_actor(admission_runtime, database_connection)
+    receipt_actor = _web_actor(admission_runtime, database_connection, user_id=owner.user_id)
+    unused = _web_actor(admission_runtime, database_connection, user_id=owner.user_id)
+    _, admission, _, _ = _admission(admission_runtime)
+    request_hash = b"r" * 32
+    admission_runtime.service.bind_device_admission_review(
+        actor=owner,
+        web_session_id=owner.web_session_id,
+        locator=str(admission["review_locator"]),
+        operation_id=uuid4(),
+        request_sha256=request_hash,
+    )
+    admission_runtime.clock.advance(timedelta(days=2))
+    now = admission_runtime.clock.value
+    cleanup_expired_pairing_receipts(admission_runtime.sessions, now=now)
+    assert database_connection.execute(
+        "SELECT count(*) FROM account.device_admission_web_operation_receipt"
+    ).fetchone() == (0,)
+
+    database_connection.execute(
+        """
+        INSERT INTO account.device_admission_web_operation_receipt (
+          operation_id, actor_user_id, web_session_id, action, target_sha256,
+          request_sha256, terminal_at, receipt_expires_at
+        ) VALUES (%s, %s, %s, 'admission.review.bind', %s, %s, %s, %s)
+        """,
+        (
+            uuid4(),
+            owner.user_id,
+            receipt_actor.web_session_id,
+            b"t" * 32,
+            request_hash,
+            now - timedelta(minutes=1),
+            now + timedelta(hours=1),
+        ),
+    )
+    database_connection.commit()
+
+    web = WebAdminService(SqlAlchemyWebAdminUnitOfWorkFactory(admission_runtime.sessions))
+    assert web.cleanup_expired(100, now=now) == 1
+    assert web.cleanup_expired(100, now=now) == 0
+    retained = database_connection.execute(
+        "SELECT web_session_id FROM account.web_session"
+    ).fetchall()
+    assert {row[0] for row in retained} == {owner.web_session_id, receipt_actor.web_session_id}
+    assert (unused.web_session_id,) not in retained
+
+
 def test_submit_rate_limits_are_exact_and_transactional(
     admission_runtime: _Runtime, database_connection: Connection[Any]
 ) -> None:

@@ -1,5 +1,6 @@
 package app.autplay
 
+import app.autplay.data.local.withDatabaseTimeoutOrNull
 import app.autplay.application.artist.ArtistAppearance
 import app.autplay.application.artist.ArtistCatalogPort
 import app.autplay.application.artist.ArtistDetail
@@ -17,7 +18,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class CachedArtistPage(
     val artist: ArtistDetail,
@@ -53,7 +53,7 @@ internal class ArtistPageCache(changes: Flow<Unit>? = null) {
 
     fun page(owner: ClientEventBinding?, key: ArtistKey): CachedArtistPage? = pages[CacheKey(owner, key)]
 
-    fun rememberSearchResult(owner: ClientEventBinding?, summary: ArtistSummary) {
+    fun rememberArtistSummary(owner: ClientEventBinding?, summary: ArtistSummary) {
         pages.putIfAbsent(CacheKey(owner, summary.key), CachedArtistPage(ArtistDetail(summary, emptyList())))
     }
 
@@ -101,7 +101,7 @@ internal class ArtistPageCache(changes: Flow<Unit>? = null) {
 
             try {
                 var detail: ArtistDetail? = null
-                val completed = withTimeoutOrNull(ARTIST_PAGE_TIMEOUT_MS) {
+                val completed = withDatabaseTimeoutOrNull(ARTIST_PAGE_TIMEOUT_MS) {
                     val appearances = catalog.loadArtistPage(key, 100, 50) {
                         detail = it
                         if (previous?.completedRevision == null) {
@@ -140,6 +140,6 @@ internal class ArtistPageCache(changes: Flow<Unit>? = null) {
     private class ArtistPageTimeout : Exception()
 
     private companion object {
-        const val ARTIST_PAGE_TIMEOUT_MS = 8_000L
+        const val ARTIST_PAGE_TIMEOUT_MS = 25_000L
     }
 }

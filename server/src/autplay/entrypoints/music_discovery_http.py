@@ -1,5 +1,7 @@
 """Metadata-only catalogue cards and track navigation, separate from download snapshots."""
 
+import json
+from base64 import b64encode
 from collections.abc import Callable
 from typing import Annotated, Literal
 from uuid import UUID
@@ -120,11 +122,17 @@ def create_music_discovery_router(
         request: Request, artist_id: UUID, background_tasks: BackgroundTasks, deferred: bool = False
     ) -> Response:
         service, owner = available(), principal(request)
-        return image_response(
+        data = (
             service.deferred_artwork(owner, "artist", artist_id, background_tasks.add_task)
             if deferred
             else service.artist_portrait(owner, artist_id)
         )
+        response = image_response(data)
+        if data and (credit := service.artist_portrait_credit(artist_id, data)):
+            response.headers["X-AutPlay-Image-Credit"] = b64encode(
+                json.dumps(credit, ensure_ascii=False).encode()
+            ).decode("ascii")
+        return response
 
     @router.get("/artist-identity")
     def artist_identity(

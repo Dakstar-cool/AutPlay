@@ -3,13 +3,12 @@
 import hashlib
 import json
 import logging
-import re
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, suppress
 from datetime import UTC, datetime, timedelta
 from threading import BoundedSemaphore
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 from uuid import UUID
 
 from autplay.adapters.discogs_tracklist import (
@@ -28,9 +27,15 @@ from autplay.adapters.postgresql.catalog_images import (
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.public_track_metadata import _lucene, is_cover_url
 from autplay.application.artist_overview import artist_overview_view, build_artist_overview
+from autplay.application.artist_portraits import (
+    RAMMSTEIN,
+    active_artist_links,
+    deezer_artist_link,
+    wikidata_portrait,
+)
 from autplay.application.music_library import MusicError
 from autplay.domain.auth import Principal
-from autplay.domain.catalog_artwork import discogs_thumbnail, image_url
+from autplay.domain.catalog_artwork import commons_thumbnail, discogs_thumbnail, image_url
 from autplay.domain.music_discovery import (
     MAX_BROWSE_OFFSET,
     MAX_DISCOVERY_OFFSET,
@@ -70,8 +75,13 @@ class MusicDiscoveryService:
     def _image(self, principal: Principal, url: str) -> bytes | None:
         assert self.read_public is not None
         is_portrait = bool(image_url(url, "artist"))
+        commons = commons_thumbnail(url)
         for _ in range(5):
-            if not is_cover_url(url) or bool(image_url(url, "artist")) != is_portrait:
+            if (
+                not is_cover_url(url)
+                or commons_thumbnail(url) != commons
+                or bool(image_url(url, "artist")) != is_portrait
+            ):
                 break
             data = self.read_public(principal, url)
             if data is None:
@@ -103,7 +113,9 @@ class MusicDiscoveryService:
     def _missing_image() -> MusicError:
         return MusicError("catalog_cover_missing", "Image unavailable.", 404)
 
-    def _cached_image(self, key: str, refresh: Callable[[], bytes | None]) -> bytes:
+    def _cached_image(
+        self, key: str, refresh: Callable[[], bytes | tuple[bytes, dict[str, str]] | None]
+    ) -> bytes:
         if self.page_cache is None:
             raise self._missing_image()
         try:
@@ -278,39 +290,18 @@ class MusicDiscoveryService:
         return self._cached_image(f"discogs:release-thumb:{release}", refresh)
 
     def artist_portrait(self, principal: Principal, artist: UUID) -> bytes:
-        def refresh() -> bytes | None:
+        def refresh() -> tuple[bytes, dict[str, str]] | None:
             if self.read_public is None:
                 return None
-            doc = self._public_document(
-                principal, f"https://musicbrainz.org/ws/2/artist/{artist}?inc=url-rels&fmt=json"
-            )
-            if doc.get("id") != str(artist):
-                return None
-            ids = set()
-            relations = doc.get("relations", [])
-            if not isinstance(relations, list):
-                raise MetadataProviderError("metadata_response_invalid", retryable=False)
-            for relation in relations:
-                if (
-                    not isinstance(relation, dict)
-                    or not isinstance(relation.get("url"), dict)
-                    or relation.get("ended")
-                ):
-                    continue
-                try:
-                    link = urlsplit(str(relation["url"].get("resource", "")))
-                except ValueError:
-                    continue
-                match = re.fullmatch(r"/(?:[a-z]{2}/)?artist/([1-9][0-9]{0,16})/?", link.path)
-                if (
-                    link.scheme in {"https", "http"}
-                    and link.netloc in {"deezer.com", "www.deezer.com"}
-                    and match
-                ):
-                    ids.add(match[1])
-            if len(ids) != 1:
-                return None
-            identity = ids.pop()
+            links: list[str] = []
+            if artist != RAMMSTEIN:
+                doc = self._public_document(
+                    principal, f"https://musicbrainz.org/ws/2/artist/{artist}?inc=url-rels&fmt=json"
+                )
+                if doc.get("id") != str(artist):
+                    return None
+                links = active_artist_links(doc.get("relations"))
+            ids = {identity for link in links if (identity := deezer_artist_link(link))}
 
             def profile_portrait() -> bytes | None:
                 entry = self._public_document(
@@ -321,10 +312,42 @@ class MusicDiscoveryService:
                     return None
                 return self._image(principal, photo)
 
-            assert self.page_cache is not None
-            return self.page_cache.read_artwork(deezer_portrait_key(identity), profile_portrait)
+            deezer_error: MetadataProviderError | None = None
+            if len(ids) == 1:
+                identity = ids.pop()
+                assert self.page_cache is not None
+                try:
+                    image = self.page_cache.read_artwork(
+                        deezer_portrait_key(identity), profile_portrait
+                    )
+                except MetadataProviderError as exc:
+                    deezer_error = exc
+                else:
+                    if image is not None:
+                        return image, {
+                            "provider": "Deezer",
+                            "source": f"https://www.deezer.com/artist/{identity}",
+                        }
+            commons = wikidata_portrait(
+                artist, links, lambda url: self._public_document(principal, url)
+            )
+            if commons is not None:
+                url, credit = commons
+                image = self._image(principal, url)
+                if image is not None:
+                    return image, credit
+            if deezer_error is not None:
+                raise deezer_error
+            return None
 
         return self._cached_image(artist_artwork_key(artist), refresh)
+
+    def artist_portrait_credit(self, artist: UUID, image: bytes) -> dict[str, object] | None:
+        saved = self.page_cache.saved(artist_artwork_key(artist)) if self.page_cache else None
+        if saved is None or saved[0].get("image_sha256") != hashlib.sha256(image).hexdigest():
+            return None
+        credit = saved[0].get("credit")
+        return credit if isinstance(credit, dict) else None
 
     def artist_by_name(
         self, principal: Principal, name: str, country: str | None, note: str | None

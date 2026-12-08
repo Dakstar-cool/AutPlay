@@ -258,13 +258,9 @@ public fun CoreProductDetailScreen(
                 if (!release && !target.label.isNullOrBlank()) item(key = "artist-header") {
                     val controls = @Composable { ArtistPlaybackControls(state, target.stableId, target.label) }
                     val overview = state.serverOverview
-                    if (overview != null || state.overviewLoading) {
-                        ArtistHeader(target.label, artistMbid = target.stableId,
-                            trackCount = overview?.tracks?.totalCount?.takeUnless { overview.tracks.truncated },
-                            releaseId = overview?.latest?.items?.firstOrNull()?.releaseId
-                                ?: overview?.releases?.items?.firstOrNull()?.releaseId,
-                            artworkAlpha = artistArtworkAlpha, controls = controls)
-                    } else CatalogArtistHeader(target.label, target.stableId, artistArtworkAlpha, controls)
+                    ArtistHeader(target.label, artistMbid = target.stableId,
+                        trackCount = overview?.tracks?.totalCount?.takeUnless { overview.tracks.truncated },
+                        artworkAlpha = artistArtworkAlpha, controls = controls)
                 } else item { CollectionLike(state) }
                 item { InternetMetadataDiscoverySection(target.stableId,
                     if (release) LibrarySearchKind.Album else LibrarySearchKind.Artist, 1,
@@ -477,9 +473,7 @@ public fun CoreProductDetailScreen(
                             stringResource(R.string.artist_track_heard) else null,
                         modifier = modifier.testTag("$section-track-${row.displayKey}"),
                         showPlayIcon = section != "artist" || collaborations,
-                        artworkArtist = performers.firstOrNull() ?: detail.summary,
-                        artworkArtistMbid = row.catalogPerformers.firstOrNull()?.first
-                            ?: state.artistMbid.takeIf { performers.isEmpty() || performers.first().key == detail.summary.key },
+                        artworkReleaseMbid = row.card?.releaseId,
                         artistLinks = if (performers.size > 1 || row.catalogPerformers.size > 1) { {
                             val links = if (performers.size > 1) performers.map {
                                 it.name to DetailTarget(DetailKind.Artist, it.key.artistId.value)
@@ -510,16 +504,12 @@ public fun CoreProductDetailScreen(
                     }
                     return@LazyColumn
                 }
-                val first = tracks.firstNotNullOfOrNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId }
                 item(key = "artist-header") {
-                    val album = albums.firstOrNull { state.albumArtwork[it.localId] != null }
-                        ?: albums.firstOrNull { it.mbid != null }
                     ArtistHeader(detail.summary.name, detail.summary.disambiguation,
-                        artworkTrackId = state.albumArtwork[album?.localId] ?: first,
                         artistMbid = state.artistMbid,
                         artistCredits = detail.summary.portraitArtistIds,
                         artistTracks = tracks.mapNotNull { (it.local?.localTarget as? ArtistLocalTarget.Track)?.localUserTrackRefId },
-                        releaseId = album?.mbid, trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings },
+                        trackCount = tracks.size.takeUnless { state.recordingsLoading || state.recordingsIncomplete || state.moreArtistRecordings },
                         artworkAlpha = artistArtworkAlpha) {
                         ArtistPlaybackControls(state, detail.summary.key.artistId.value, detail.summary.name, detail.summary, state.artistMbid)
                     }

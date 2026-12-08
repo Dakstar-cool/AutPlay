@@ -74,7 +74,11 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         val marker = dao.cursor(accountId, profileId, PASS)
         if (marker == null || marker.complete) {
             dao.cursors(accountId, profileId).filter { it.source.startsWith("local:") || it.source.startsWith("remote:") }
-                .forEach { old -> dao.putCursor(if (old.source.startsWith("local:")) old.copy(cursorId = "", complete = false) else old.copy(complete = false)) }
+                .forEach { old ->
+                    if (old.source == "remote:history" && old.complete) markHistoryAvailable(accountId, profileId)
+                    dao.putCursor(if (old.source.startsWith("local:")) old.copy(cursorId = "", complete = false)
+                        else old.copy(complete = false))
+                }
             dao.putCursor(PortableAccountCursorEntity(accountId, profileId, PASS))
         }
     }
@@ -136,8 +140,9 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         complete
     }
 
-    suspend fun uploadPage(accountId: String, profileId: String): PortableUploadPage? = database.withReadTransaction {
-        val rows = dao.uploadPage(accountId, cursor(accountId, profileId, UPLOAD).uploadedRevision, 32)
+    suspend fun uploadPage(accountId: String, profileId: String, artistPreferences: Boolean = false): PortableUploadPage? = database.withReadTransaction {
+        val source = if (artistPreferences) ARTIST_UPLOAD else UPLOAD
+        val rows = dao.uploadPage(accountId, cursor(accountId, profileId, source).uploadedRevision, 32, artistPreferences)
         val through = rows.lastOrNull()?.revision ?: return@withReadTransaction null
         val records = rows.map(::decode)
         val preferenceKeys = records.filter { it.kind == "PREFERENCE" }.map(::trackKey)
@@ -158,24 +163,84 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
 
     private fun trackKey(record: PortableDataRecord): String = record.document.getValue("track_key").jsonPrimitive.content
 
-    suspend fun acknowledgeUpload(accountId: String, profileId: String, revision: Long): Unit = database.withWriteTransaction {
-        val state = cursor(accountId, profileId, UPLOAD)
+    suspend fun acknowledgeUpload(accountId: String, profileId: String, revision: Long, artistPreferences: Boolean = false): Unit = database.withWriteTransaction {
+        val state = cursor(accountId, profileId, if (artistPreferences) ARTIST_UPLOAD else UPLOAD)
         dao.putCursor(state.copy(uploadedRevision = maxOf(state.uploadedRevision, revision)))
     }
 
     suspend fun applyPage(accountId: String, profileId: String, source: String, page: PortableDataPage): Unit = database.withWriteTransaction {
         PortableAccountDataCodec.uuid(accountId); PortableAccountDataCodec.uuid(profileId)
-        require(source in PortableAccountDataCodec.sources && page.records.size <= 32) { "ACCOUNT_DATA_INVALID" }
+        val artistSource = source == PortableAccountDataCodec.ARTIST_PREFERENCES_SOURCE
+        require((source in PortableAccountDataCodec.sources || artistSource) && page.records.size <= 32 &&
+            page.records.all { (it.kind == PortableAccountDataCodec.ARTIST_PREFERENCE) == artistSource }) { "ACCOUNT_DATA_INVALID" }
         check(page.accountId == accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
         val state = cursor(accountId, profileId, "remote:$source")
         page.records.forEach { upsert(accountId, it) }
         dao.putCursor(state.copy(cursorTime = page.cursor?.time ?: state.cursorTime, cursorId = page.cursor?.id ?: state.cursorId, complete = page.next == null))
+        if (source == "history" && page.next == null) markHistoryAvailable(accountId, profileId)
+    }
+
+    private suspend fun markHistoryAvailable(accountId: String, profileId: String) {
+        dao.putCursor(PortableAccountCursorEntity(accountId, profileId, "history-snapshot", complete = true))
     }
 
     /** Public import seam; ownership comes from authenticated transport, never the record document. */
     suspend fun mergeRecords(accountId: String, records: List<PortableDataRecord>): Unit = database.withWriteTransaction {
         PortableAccountDataCodec.uuid(accountId); require(records.size <= 32)
         records.forEach { upsert(accountId, PortableAccountDataCodec.decode(it.wire())) }
+    }
+
+    suspend fun captureLegacyArtistPreferences(accountId: String): Boolean = database.withWriteTransaction {
+        val state = cursor(accountId, STANDALONE_PROFILE, ARTIST_BACKFILL)
+        if (state.complete) return@withWriteTransaction true
+        val page = database.collectionPreferences().legacyArtistPage(accountId, state.uploadedRevision, PortableAccountDataCodec.PAGE_SIZE)
+        page.forEach { event ->
+            // Older rows have sequence numbers local to the phone and no timestamps.
+            // Keep each phone's latest state. An existing unlike takes precedence over a legacy like.
+            if (event.target.isNotBlank()) {
+                val record = runCatching { artistPreferenceRecord(accountId, event, if (event.liked) 0 else 1) }.getOrNull()
+                if (record != null) upsert(accountId, record)
+            }
+        }
+        val complete = page.size < PortableAccountDataCodec.PAGE_SIZE
+        dao.putCursor(state.copy(uploadedRevision = page.lastOrNull()?.sequence ?: state.uploadedRevision, complete = complete))
+        complete
+    }
+
+    suspend fun legacyArtistPreferencesCaptured(accountId: String): Boolean =
+        cursor(accountId, STANDALONE_PROFILE, ARTIST_BACKFILL).complete
+
+    /** Upgrade existing MusicBrainz preferences where this phone already cached the resolved profile identity. */
+    suspend fun captureArtistAliases(accountId: String, profileId: String): Boolean = database.withWriteTransaction {
+        val page = dao.artistAliasCandidates(accountId, profileId, PortableAccountDataCodec.PAGE_SIZE)
+        for ((recordId, candidates) in page.groupBy { it.recordId }) {
+            val record = dao.record(accountId, recordId)?.let(::decode) ?: continue
+            val aliases = candidates.mapNotNull { PortableAccountDataCodec.artistAlias(profileId, it.artistId) }
+            upsert(accountId, PortableAccountDataCodec.withArtistAliases(record,
+                PortableAccountDataCodec.artistAliases(record.document) + aliases))
+        }
+        page.size < PortableAccountDataCodec.PAGE_SIZE
+    }
+
+    suspend fun setArtistPreference(accountId: String, event: CollectionPreferenceEvent, nowMs: Long,
+        aliases: List<String> = emptyList()): Unit = database.withWriteTransaction {
+        val record = artistPreferenceRecord(accountId, event, nowMs)
+        val previousMs = dao.record(accountId, record.recordId)?.let(::decode)
+            ?.document?.getValue("updated_at_ms")?.jsonPrimitive?.long ?: 1L
+        val updated = if (nowMs > previousMs) record else artistPreferenceRecord(accountId, event, previousMs + 1)
+        upsert(accountId, PortableAccountDataCodec.withArtistAliases(updated, aliases))
+    }
+
+    private fun artistPreferenceRecord(accountId: String, event: CollectionPreferenceEvent, timestamp: Long): PortableDataRecord {
+        require(event.owner == accountId && event.kind == "artist")
+        val id = stableId(accountId, "artist-preference:v1:" + event.target)
+        return PortableAccountDataCodec.checked(id, PortableAccountDataCodec.ARTIST_PREFERENCE, buildJsonObject {
+            put("version", 1)
+            put("updated_at_ms", timestamp)
+            put("artist_key", event.target)
+            putNullable("name", PortableAccountDataCodec.safeDescription(event.label, 2000))
+            put("liked", event.liked)
+        })
     }
 
     private suspend fun upsert(accountId: String, record: PortableDataRecord) {
@@ -200,6 +265,8 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         const val STANDALONE_PROFILE: String = "legacy-unscoped"
         internal const val PASS: String = "pass"
         internal const val UPLOAD: String = "upload"
+        private const val ARTIST_UPLOAD: String = "artist-upload"
+        private const val ARTIST_BACKFILL: String = "artist-preference-backfill"
         val localKinds: List<String> = listOf("LISTENING", "PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY", "TASTE")
         fun decode(row: PortableAccountRecordEntity): PortableDataRecord = PortableAccountDataCodec.checked(row.recordId, row.kind, Json.parseToJsonElement(row.documentJson).jsonObject)
 

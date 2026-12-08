@@ -12,6 +12,7 @@ import app.autplay.domain.ServerId
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
@@ -98,12 +99,35 @@ class CoreProductRepository(
         return database.historyDao().recentForProfile(effectiveProfile(profileId), limit).map { it.size }
     }
 
-    fun mostListenedArtists(profileId: String?): Flow<List<OwnerTopArtist>> =
-        database.historyDao().observeOwnerTopArtists(effectiveProfile(profileId), Long.MAX_VALUE, 5)
-            .map { rows -> rows.map {
-                OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs, it.portraitTrackId, it.representativeTrackId)
-            } }
-            .distinctUntilChanged()
+    fun mostListenedArtists(profileId: String?, accountId: String?, clock: Flow<Long>): Flow<List<OwnerTopArtist>> =
+        clock.flatMapLatest { now -> mostListenedArtists(profileId, accountId, now) }.distinctUntilChanged()
+
+    fun mostListenedArtists(profileId: String?, accountId: String?, nowMs: Long = System.currentTimeMillis()): Flow<List<OwnerTopArtist>> {
+        val week = java.time.Duration.ofDays(7).toMillis()
+        val currentStart = nowMs - week
+        val previousStart = currentStart - week
+        val local = profileTopArtists(profileId, currentStart, previousStart)
+        if (accountId == null) return local
+        val account = database.portableAccountDao()
+        return account.observeHistoryAvailable(accountId, profileId).distinctUntilChanged().flatMapLatest { available ->
+            if (available) account.observeTopArtists(accountId, Long.MAX_VALUE, currentStart, previousStart)
+                .map { rows -> rows.map { OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs, changeMs = it.changeMs) } }
+            else local
+        }.distinctUntilChanged()
+    }
+
+    private fun profileTopArtists(profileId: String?, currentStart: Long, previousStart: Long): Flow<List<OwnerTopArtist>> {
+        val profile = effectiveProfile(profileId)
+        val history = database.historyDao()
+        return combine(history.observeOwnerTopArtists(profile, Long.MAX_VALUE, 5),
+            history.observeArtistChanges(profile, Long.MAX_VALUE, currentStart, previousStart)) { ranking, changes ->
+            val byArtist = changes.associateBy { it.artistName }
+            ranking.map {
+                OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs, it.portraitTrackId, it.representativeTrackId,
+                    byArtist[it.artistName]?.changeMs)
+            }
+        }.distinctUntilChanged()
+    }
 
     /** A new personal queue cannot take authority from a group or an unknown queue type. */
     suspend fun ordinaryPlaybackReplacementGuard(profileId: String?): OrdinaryQueueReplacementGuard? {
