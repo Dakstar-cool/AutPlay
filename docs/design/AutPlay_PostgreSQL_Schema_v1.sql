@@ -3512,7 +3512,7 @@ COMMIT;
 -- |  record_id UUID NOT NULL, kind TEXT NOT NULL, document JSONB NOT NULL, content_hash BYTEA NOT NULL,
 -- |  created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, PRIMARY KEY(user_id,record_id),
 -- |  CONSTRAINT portable_record_kind_check
--- |   CHECK(kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY','TASTE','ARTIST_PREFERENCE')),
+-- |   CHECK(kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY','TASTE')),
 -- |  CONSTRAINT portable_record_document_check CHECK(octet_length(content_hash)=32
 -- |   AND jsonb_typeof(document)='object' AND octet_length(document::text)<=16384)
 -- | );
@@ -3638,3 +3638,9 @@ COMMIT;
 -- |  EXECUTE FUNCTION ml.erase_sona_native_capture();
 -- | REVOKE ALL ON FUNCTION ml.guard_sona_native_capture(),ml.erase_sona_native_capture() FROM PUBLIC;
 -- END SONA COLLECTION 0067 REFERENCE
+
+-- BEGIN ARTIST PREFERENCES 0085 REFERENCE
+-- | ALTER TABLE account.portable_record DROP CONSTRAINT portable_record_kind_check;
+-- | ALTER TABLE account.portable_record ADD CONSTRAINT portable_record_kind_check
+-- |  CHECK(kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY','TASTE','ARTIST_PREFERENCE'));
+-- END ARTIST PREFERENCES 0085 REFERENCE
