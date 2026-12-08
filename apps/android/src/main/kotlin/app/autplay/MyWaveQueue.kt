@@ -32,6 +32,7 @@ import app.autplay.playback.SelectedAudioSource
 import app.autplay.playback.warmStreamPrefix
 
 @Composable
+@androidx.annotation.OptIn(UnstableApi::class)
 internal fun rememberPreparedPersonalWaveQueue(
     context: Context,
     binding: ClientEventBinding?,

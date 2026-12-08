@@ -17,6 +17,7 @@ private const val CHANNEL_ID = "friend_requests"
 private const val NOTIFICATION_ID = 4202
 
 @SuppressLint("MissingPermission")
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Synchronized
 internal fun publishFriendRequestNotifications(context: Context, profile: String, friends: List<FriendSummary>) {
     val now = Instant.now()

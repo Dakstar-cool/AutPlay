@@ -12,7 +12,6 @@
     <string name="wave_room_track_available">Available on this device</string>
     <string name="wave_room_track_unavailable">Unavailable on this device. Add or download this track first.</string>
     <string name="wave_room_library_empty">No matching tracks in your library.</string>
-    <string name="wave_room_track_needs_sync">Sync this track with the server before adding it to the room.</string>
     <string name="wave_room_action_failed">The room could not complete this action. Check the connection and try again.</string>
     <string name="wave_room_paused">Room playback paused</string>
     <string name="wave_room_retry">Refresh room</string>

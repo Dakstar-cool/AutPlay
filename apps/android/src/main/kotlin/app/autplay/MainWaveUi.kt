@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -459,7 +460,7 @@ private fun WaveTrackPicker(entries: List<CoreLibraryEntrySummary>, onDismiss: (
     var internet by remember(term) { mutableStateOf<InternetMusicSearch?>(null) }
     var searching by remember(term) { mutableStateOf(false) }
     var failed by remember(term) { mutableStateOf(false) }
-    var attempt by remember(term) { mutableStateOf(0) }
+    var attempt by remember(term) { mutableIntStateOf(0) }
     LaunchedEffect(term, attempt) {
         if (term.length < 2) return@LaunchedEffect
         searching = true

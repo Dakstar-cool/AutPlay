@@ -12,7 +12,6 @@
     <string name="wave_room_track_available">Доступен на этом устройстве</string>
     <string name="wave_room_track_unavailable">Недоступен на этом устройстве. Сначала добавьте или загрузите этот трек.</string>
     <string name="wave_room_library_empty">В медиатеке нет подходящих треков.</string>
-    <string name="wave_room_track_needs_sync">Синхронизируйте трек с сервером перед добавлением в комнату.</string>
     <string name="wave_room_action_failed">Не удалось выполнить действие в комнате. Проверьте подключение и повторите попытку.</string>
     <string name="wave_room_paused">Воспроизведение в комнате приостановлено</string>
     <string name="wave_room_retry">Обновить комнату</string>
