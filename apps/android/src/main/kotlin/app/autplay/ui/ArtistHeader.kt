@@ -102,9 +102,14 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
                 }
                 CompositionLocalProvider(LocalContentColor provides foreground) {
                     controls()
-                    ArtistPortraitEditButton(libraryTarget ?: catalogTarget, catalogTarget.takeIf { libraryTarget != null })
                 }
             }
+            ArtistPortraitEditButton(
+                libraryTarget ?: catalogTarget,
+                catalogTarget.takeIf { libraryTarget != null },
+                modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
+                locked = portrait?.serverOverride == true,
+            )
         }
     }
 }

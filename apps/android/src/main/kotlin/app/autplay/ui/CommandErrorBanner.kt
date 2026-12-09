@@ -31,6 +31,7 @@ internal fun CommandErrorBanner(errorCode: String?, onDismiss: () -> Unit) {
             "WHEEL_MIX_EMPTY" -> R.string.home_wheel_unavailable
             "MY_WAVE_SYNCING" -> R.string.home_my_wave_syncing
             "NO_AUDIO_SOURCE" -> R.string.player_source_unavailable
+            "PLAYER_ALBUM_UNAVAILABLE" -> R.string.player_track_album_unavailable
             else -> R.string.action_failed_friendly
         }))
     }

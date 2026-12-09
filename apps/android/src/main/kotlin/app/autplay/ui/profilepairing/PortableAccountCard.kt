@@ -43,6 +43,7 @@ internal data class PortableAccountActions(
     val recover: suspend (String, CharArray, CharArray) -> Boolean = { _, _, _ -> false },
     val recoveryCode: suspend () -> CharArray? = { null },
     val acknowledgeCode: suspend (CharArray) -> Unit = {},
+    val musicReset: MusicResetActions? = null,
 )
 
 @Composable
@@ -134,6 +135,7 @@ internal fun PortableAccountCard(state: PortableAccountUiState, actions: Portabl
                 OutlinedButton(onClick = { showSignOut = true }, enabled = !working && !status.busy) {
                     Text(stringResource(R.string.account_sign_out))
                 }
+                actions.musicReset?.let { MusicResetControl(it, enabled = !working && !status.busy) }
             }
             if (!hasAccount && !state.bound && !status.pendingEnrollment) {
                 OutlinedButton(onClick = {

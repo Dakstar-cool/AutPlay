@@ -20,6 +20,7 @@
     <string name="wave_push_failed">Служба фоновых уведомлений не подключилась. Проверьте её настройки и попробуйте снова.</string>
     <string name="wave_push_disable">Выключить фоновые уведомления</string>
     <string name="android_update_title">Доступно обновление AutPlay</string>
+    <string name="android_update_highlights">Что нового</string>
     <string name="android_update_message">Вышла версия %1$s. Установить обновление?</string>
     <string name="android_update_download">Обновиться</string>
     <string name="android_update_stay">Остаться на текущей версии</string>

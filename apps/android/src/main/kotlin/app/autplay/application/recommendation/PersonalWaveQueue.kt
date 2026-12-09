@@ -76,7 +76,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         fetch: suspend (ClientEventBinding, PersonalWaveSession) -> ServerRecommendationResult,
     ): LocalId? {
         val profile = binding?.serverProfileId?.value
-        if (mix != null && binding == null) return null
+        if (mix?.packId != null && binding == null) return null
         val current = if (mix == null) newSession(profile) else PersonalWaveSession.start("GENERAL", genre = mix.genre)
         val slot = if (mix != null) null else synchronized(this) {
             pending.also { pending = null }?.takeIf {
@@ -105,14 +105,20 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 val remoteEntries = if (binding != null && remoteRanking != null) {
                     rankedEntries(binding, wave, remoteRanking, online, now)
                 } else emptyList()
-                val cached = if (binding != null && remoteEntries.isEmpty()) cachedOrder(binding, now) else null
-                if (mix != null && cached?.pack?.value != mix.packId) return@withWriteTransaction null
+                val cached = if (binding != null && remoteEntries.isEmpty() && (mix == null || mix.packId != null)) {
+                    cachedOrder(binding, now)
+                } else null
                 val recommended = remoteEntries.ifEmpty {
-                    if (binding != null && cached != null) rankedEntries(binding, wave, cached, false, now, mix)
-                    else emptyList()
+                    if (binding != null && cached != null && (mix == null || cached.pack?.value == mix.packId)) {
+                        rankedEntries(binding, wave, cached, false, now, mix)
+                    } else emptyList()
                 }
-                if (mix != null && recommended.size < 2) return@withWriteTransaction null
-                val entries = recommended.ifEmpty {
+                val selected = if (mix != null && recommended.size < HomeWheelRanking.MIN_MIX_TRACKS) {
+                    val available = if (mix.packId == null) mix.trackIds else mix.libraryFallbackIds
+                    libraryMixEntries(profile, binding, online, mix.genre, available, now)
+                        .takeIf { it.size >= HomeWheelRanking.MIN_MIX_TRACKS } ?: return@withWriteTransaction null
+                } else recommended
+                val entries = selected.ifEmpty {
                     val owner = profile ?: "legacy-unscoped"
                     val library = database.libraryDao()
                     // A successful ranking without playable matches can still leave streamable account tracks.
@@ -139,6 +145,26 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 wave.id
             }
         }
+    }
+
+    private suspend fun libraryMixEntries(
+        profileId: String?, binding: ClientEventBinding?, online: Boolean, genre: String,
+        trackIds: Set<String>, now: Long,
+    ): List<NewPlaybackQueueEntry> {
+        if (trackIds.size < HomeWheelRanking.MIN_MIX_TRACKS) return emptyList()
+        val profile = profileId ?: "legacy-unscoped"
+        val library = database.libraryDao()
+        val candidates = library.playbackCandidates(
+            profile, binding != null && online, trackIds.size, balanceArtists = true, requireWaveAudio = true,
+            onlyTrackIds = trackIds.toList(),
+        )
+        val matching = database.trackMetadataDao().forTracks(profile, candidates)
+            .filter { genre in HomeWheelRanking.cardGenres(it.payloadJson) }
+            .mapTo(hashSetOf()) { it.localUserTrackRefId }
+        val account = binding?.userId?.value ?: database.portableAccountDao().scope(profile)?.accountId ?: profile
+        val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
+        return library.selectSongRefs(profile, preferred, now, wave = true, balanceArtists = true)
+            .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
     }
 
     suspend fun startShared(

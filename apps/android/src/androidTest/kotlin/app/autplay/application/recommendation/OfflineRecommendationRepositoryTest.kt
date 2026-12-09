@@ -603,7 +603,7 @@ class OfflineRecommendationRepositoryTest {
         } finally { preparation.cancelAndJoin() }
     }
 
-    @Test fun wheelBuildsPlayableGenresOnlyFromTaggedRecommendationsAndRechecksBeforeReplacingQueue() = runBlocking {
+    @Test fun wheelPrefersTaggedRecommendationsAndRechecksBeforeReplacingQueue() = runBlocking {
         val now = System.currentTimeMillis()
         val second = LocalId.random().value
         val third = LocalId.random().value
@@ -626,7 +626,11 @@ class OfflineRecommendationRepositoryTest {
         val baseline = HomeWheelRanking.suggestions(database, PROFILE, feed)
         assertEquals(setOf("rock"), baseline.mixes.keys)
         val mix = baseline.mixes.getValue("rock")
+        assertEquals(feed.packId, mix.packId)
         assertEquals(setOf(TRACK, second), mix.trackIds)
+        val libraryMix = HomeWheelRanking.suggestions(database, PROFILE, null).mixes.getValue("rock")
+        assertEquals(null, libraryMix.packId)
+        assertEquals(mix.trackIds, libraryMix.trackIds)
         val pref = UserTrackPreferenceEntity(TRACK, "LIKED", null, false, "SYNCED", 0, now, PROFILE)
         database.libraryDao().upsertPreference(pref)
         assertTrue(HomeWheelRanking.suggestions(database, PROFILE, feed).weights.getValue("rock") > baseline.weights.getValue("rock"))
@@ -639,7 +643,14 @@ class OfflineRecommendationRepositoryTest {
         val next = guard.copy(snapshotId = started.value, queueType = "USER")
         tag(second, "Jazz")
         assertEquals(null, queue.start(BINDING, next, true, { true }, mix) { _, _ -> error("unexpected fetch") })
+        assertEquals(null, queue.start(BINDING, next, false, { true }, libraryMix) { _, _ -> error("unexpected fetch") })
         assertEquals(started.value, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+        tag(second, "Rock")
+        val stale = mix.copy(packId = LocalId.random().value)
+        val fallback = requireNotNull(queue.start(BINDING, next, false, { true }, stale) { _, _ -> error("unexpected fetch") })
+        val entries = database.queueDao().entries(fallback.value, 10)
+        assertEquals(mix.libraryFallbackIds, entries.map { it.localUserTrackRefId }.toSet())
+        assertTrue(entries.all { it.recommendationAttributionJson == null })
     }
 
     @Test fun startingWaveReplacesFiveFavoritesWithTheRankedCatalogQueue() = runBlocking {

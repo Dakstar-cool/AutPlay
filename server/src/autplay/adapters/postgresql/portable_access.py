@@ -7,6 +7,7 @@ import hashlib
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
@@ -439,8 +440,20 @@ class SqlAlchemyPortableAccessReader:
             and claims.expires_at == _seconds(expires)
         ):
             raise InvalidAccessTokenError
+        reset_ids = s.execute(
+            text("""SELECT to_jsonb(a)->>'music_reset_id', to_jsonb(d)->>'music_reset_id'
+                FROM account.user_account a JOIN account.device d USING(user_id)
+                WHERE a.user_id=:owner AND d.device_id=:device"""),
+            {"owner": claims.user_id, "device": claims.device_id},
+        ).one()
+        reset = UUID(reset_ids[0]) if reset_ids[0] else None
         principal = Principal(
-            claims.user_id, claims.device_id, claims.session_id, AccountRole(account.role)
+            claims.user_id,
+            claims.device_id,
+            claims.session_id,
+            AccountRole(account.role),
+            reset,
+            reset if reset_ids[0] != reset_ids[1] else None,
         )
         admission = PortableAccessAdmission(
             principal,

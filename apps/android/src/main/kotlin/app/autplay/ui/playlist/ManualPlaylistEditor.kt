@@ -5,6 +5,9 @@ import androidx.compose.ui.res.stringResource
 import app.autplay.ui.AutPlayDialog
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
+import app.autplay.ui.AutPlayArtwork
+import app.autplay.ui.AutPlayPlatformIcon
+import androidx.compose.foundation.selection.selectable
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,22 +20,35 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 
 public data class ManualPlaylistUi(
     public val playlistId: String,
     public val name: String,
     public val description: String? = null,
+    public val artworkTrackId: String? = null,
 )
 
 /** Stable commands for the local-first playlist mutation boundary. */
@@ -44,6 +60,9 @@ public data class ManualPlaylistActions(
     public val moveEntryBefore: (entryId: String, beforeEntryId: String?) -> Unit = { _, _ -> },
     public val playEntry: (entryId: String) -> Unit = {},
     public val createWithTrack: (operationId: String, name: String, description: String?, trackRefId: String) -> Unit = { _, _, _, _ -> },
+    public val containingPlaylists: (trackRefId: String) -> Flow<Set<String>> = { flowOf(emptySet()) },
+    public val trackTitle: suspend (trackRefId: String) -> String? = { null },
+    public val playShuffled: ((playlistId: String) -> Unit)? = null,
 )
 
 public data class ManualPlaylistText(
@@ -129,6 +148,7 @@ internal fun PlaylistMetadataActions(
 
 /** Target chooser used when adding a selected track; callers must provide the exact playlist ID. */
 @Composable
+@OptIn(ExperimentalMaterial3Api::class)
 public fun AddTrackToPlaylistDialog(
     trackRefId: String,
     playlists: List<ManualPlaylistUi>,
@@ -139,6 +159,14 @@ public fun AddTrackToPlaylistDialog(
     val operationId = rememberSaveable(trackRefId) { java.util.UUID.randomUUID().toString() }
     var creating by rememberSaveable(trackRefId) { mutableStateOf(false) }
     var selectedId by rememberSaveable(trackRefId) { mutableStateOf<String?>(null) }
+    var submitted by remember(trackRefId) { mutableStateOf(false) }
+    val title = key(trackRefId, actions.trackTitle) {
+        produceState<String?>(null) { value = actions.trackTitle(trackRefId) }.value
+    }
+    val containingIds = key(trackRefId, actions.containingPlaylists) {
+        val membership = remember { actions.containingPlaylists(trackRefId) }
+        membership.collectAsStateWithLifecycle(initialValue = null).value
+    }
     if (creating) {
         PlaylistMetadataDialog(
             initialName = "", initialDescription = null,
@@ -146,37 +174,75 @@ public fun AddTrackToPlaylistDialog(
             cancelLabel = text.cancel, nameLabel = text.name, descriptionLabel = text.description,
             onDismiss = { creating = false },
             onConfirm = { metadata ->
-                actions.createWithTrack(operationId, metadata.name, metadata.description, trackRefId)
-                onDismiss()
+                if (!submitted) {
+                    submitted = true
+                    actions.createWithTrack(operationId, metadata.name, metadata.description, trackRefId)
+                    onDismiss()
+                }
             },
         )
         return
     }
-    AutPlayDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(text.selectPlaylist) },
-        text = {
-            LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-                item { OutlinedButton(onClick = { creating = true }) { Text(text.create) } }
+    val selected = playlists.firstOrNull { it.playlistId == selectedId }
+    val addingAgain = selected != null && containingIds?.contains(selected.playlistId) == true
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(
+            Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(text.selectPlaylist, style = MaterialTheme.typography.titleLarge)
+            title?.takeIf(String::isNotBlank)?.let {
+                Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            OutlinedButton(onClick = { creating = true }, modifier = Modifier.fillMaxWidth()) {
+                AutPlayPlatformIcon(AutPlayIcon.Playlist, null)
+                Text(text.create, modifier = Modifier.padding(start = 8.dp))
+            }
+            if (containingIds == null && playlists.isNotEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 items(playlists, key = ManualPlaylistUi::playlistId) { playlist ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().testTag("playlist-target-${playlist.playlistId}"),
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    val isSelected = selectedId == playlist.playlistId
+                    val alreadyAdded = containingIds?.contains(playlist.playlistId) == true
+                    Surface(
+                        color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
+                        shape = MaterialTheme.shapes.medium,
                     ) {
-                        RadioButton(selected = selectedId == playlist.playlistId, onClick = { selectedId = playlist.playlistId })
-                        Text(playlist.name, modifier = Modifier.padding(start = 8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().testTag("playlist-target-${playlist.playlistId}")
+                                .selectable(isSelected, role = Role.RadioButton, onClick = { selectedId = playlist.playlistId })
+                                .heightIn(min = 60.dp).padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AutPlayArtwork(playlist.name, size = 40.dp, trackId = playlist.artworkTrackId)
+                            Column(Modifier.weight(1f)) {
+                                Text(playlist.name, style = MaterialTheme.typography.titleSmall)
+                                if (alreadyAdded) Text(stringResource(R.string.playlist_already_contains_track),
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (alreadyAdded) AutPlayPlatformIcon(AutPlayIcon.Check, null, tint = MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                enabled = playlists.any { it.playlistId == selectedId },
-                onClick = { selectedId?.let { actions.addTrack(it, trackRefId) }; onDismiss() },
-            ) { Text(text.add) }
-        },
-        dismissButton = { OutlinedButton(onClick = onDismiss) { Text(text.cancel) } },
-    )
+            if (playlists.isNotEmpty()) Button(
+                enabled = selected != null && containingIds != null && !submitted,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    if (!submitted && selected != null) {
+                        submitted = true
+                        actions.addTrack(selected.playlistId, trackRefId)
+                        onDismiss()
+                    }
+                },
+            ) {
+                Text(if (addingAgain) stringResource(R.string.playlist_add_again) else text.add)
+            }
+        }
+    }
 }
 
 @Composable
@@ -253,6 +319,7 @@ private fun PlaylistMetadataDialog(
     val metadata = normalizeManualPlaylistMetadata(name, description)
     AutPlayDialog(
         onDismissRequest = onDismiss,
+        title = { Text(stringResource(if (initialName.isEmpty()) R.string.playlist_create else R.string.playlist_rename)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(nameLabel) }, singleLine = true)

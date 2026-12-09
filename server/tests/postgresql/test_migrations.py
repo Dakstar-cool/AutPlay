@@ -65,7 +65,7 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
     scripts = ScriptDirectory.from_config(config)
     heads = scripts.get_heads()
 
-    assert heads == ["0088_online_playback"]
+    assert heads == ["0089_account_music_reset"]
     assert heads == [EXPECTED_MIGRATION_HEAD]
 
     database_harness.upgrade(empty_database_name)
@@ -264,6 +264,7 @@ def test_every_revision_has_one_linear_predecessor(database_harness: DatabaseHar
         "0086_wave_code_join",
         "0087_friend_request_push",
         "0088_online_playback",
+        "0089_account_music_reset",
     ]
     assert all(not isinstance(revision.down_revision, tuple) for revision in revisions)
 
@@ -549,7 +550,7 @@ def test_platform_upgrade_and_downgrade_preserve_legacy_rows(
             (b"r" * 32, b"i" * 32, b"p256", b"k" * 32, b"l" * 32, b"b" * 32),
         )
         before_devices = connection.execute(
-            "SELECT * FROM account.device ORDER BY device_id"
+            "SELECT to_jsonb(d) FROM account.device d ORDER BY device_id"
         ).fetchall()
         before_admissions = connection.execute(LEGACY_DEVICE_ADMISSION_SELECT).fetchall()
         assert len(before_admissions) == 1
@@ -558,9 +559,14 @@ def test_platform_upgrade_and_downgrade_preserve_legacy_rows(
     database_harness.upgrade(empty_database_name)
     with database_harness.connect(empty_database_name) as connection:
         assert (
-            connection.execute("SELECT * FROM account.device ORDER BY device_id").fetchall()
+            connection.execute(
+                "SELECT to_jsonb(d) - 'music_reset_id' FROM account.device d ORDER BY device_id"
+            ).fetchall()
             == before_devices
         )
+        assert connection.execute(
+            "SELECT count(*) FROM account.device WHERE music_reset_id IS NOT NULL"
+        ).fetchone() == (0,)
         assert connection.execute(LEGACY_DEVICE_ADMISSION_SELECT).fetchall() == before_admissions
         assert connection.execute(
             "SELECT contract_version,original_document_sha256,original_request_evidence,"
@@ -569,7 +575,9 @@ def test_platform_upgrade_and_downgrade_preserve_legacy_rows(
     database_harness.downgrade(empty_database_name, "0066_portable_local_account")
     with database_harness.connect(empty_database_name) as connection:
         assert (
-            connection.execute("SELECT * FROM account.device ORDER BY device_id").fetchall()
+            connection.execute(
+                "SELECT to_jsonb(d) FROM account.device d ORDER BY device_id"
+            ).fetchall()
             == before_devices
         )
         assert connection.execute(LEGACY_DEVICE_ADMISSION_SELECT).fetchall() == before_admissions
@@ -658,8 +666,9 @@ def test_capability_evidence_upgrade_preserves_v1_and_blocks_lossy_downgrade(
         legacy_queries = {
             **{
                 table: "SELECT * FROM account." + table
-                for table in ("device", "user_session", "server_instance")
+                for table in ("user_session", "server_instance")
             },
+            "device": "SELECT to_jsonb(d) - 'music_reset_id' FROM account.device d",
             "device_admission": LEGACY_DEVICE_ADMISSION_SELECT,
         }
         legacy = {

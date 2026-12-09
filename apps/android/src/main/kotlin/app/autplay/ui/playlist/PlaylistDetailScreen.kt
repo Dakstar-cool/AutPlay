@@ -150,6 +150,14 @@ internal fun PlaylistDetailScreen(
                     (detail.totalEntries - hidden.count { id -> detail.order.any { it.localPlaylistEntryId == id } }).coerceAtLeast(0),
                     detail.artworkTrackId, onListen = first?.let { { actions.playEntry(it.localPlaylistEntryId) } },
                     iconOnlyPlay = true) {
+                    actions.playShuffled?.let { playShuffled ->
+                        AutPlayIconButton(
+                            AutPlayIcon.Shuffle, R.string.playlist_play_shuffled,
+                            onClick = { playShuffled(playlistId) },
+                            enabled = first != null || !complete,
+                            modifier = Modifier.testTag("playlist-shuffle"),
+                        )
+                    }
                     if (downloadTracks != null) CatalogDownloadAction("playlist", playlistId, detail.name, tracks = downloadTracks)
                     else AutPlayIconButton(AutPlayIcon.Download, R.string.download_playlist, onClick = {}, enabled = false)
                     if (detail.playlistType == "MANUAL") {

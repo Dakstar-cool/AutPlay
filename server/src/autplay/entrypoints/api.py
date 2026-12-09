@@ -46,6 +46,7 @@ from autplay.application.discovery_automation import DiscoveryAutomationService
 from autplay.application.external_collections import ExternalCollections
 from autplay.application.guest_room import GuestRoomService
 from autplay.application.internet_music import InternetMusicService
+from autplay.application.music_account_reset import MusicAccountReset
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.playlist_shares import PlaylistShares
 from autplay.application.profile_pairing import ProfilePairingService
@@ -143,6 +144,7 @@ from autplay.entrypoints.media_source_http import (
     create_media_source_router,
 )
 from autplay.entrypoints.metadata_http import create_metadata_router
+from autplay.entrypoints.music_account_reset_http import create_music_account_reset_router
 from autplay.entrypoints.music_catalogue_context_http import create_catalogue_context_router
 from autplay.entrypoints.music_discovery_http import create_music_discovery_router
 from autplay.entrypoints.music_http import create_music_router
@@ -428,6 +430,12 @@ def create_app(
     app.add_middleware(SyncBindingV2IngressMiddleware)
     api_router = APIRouter(prefix=API_V1_PREFIX)
     api_router.include_router(create_auth_router(authentication))
+    api_router.include_router(
+        create_music_account_reset_router(
+            MusicAccountReset(sessionmaker(engine)),
+            bearer_authentication(authentication, allow_music_reset=True),
+        )
+    )
     api_router.include_router(
         artist_onboarding_router(
             ArtistOnboarding(sessionmaker(engine)), bearer_authentication(authentication)

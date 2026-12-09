@@ -69,6 +69,7 @@ internal data class CoreCommandActions(
     val startReleaseEntry: (CoreReleaseDetail, String) -> Unit,
     val startAlbum: (app.autplay.application.recommendation.AlbumWave, List<String>, suspend () -> List<String>) -> Unit,
     val startPlaylistEntry: (String) -> Unit,
+    val startShuffledPlaylist: (String) -> Unit,
     val updateLibraryMembership: (String, Boolean) -> Unit,
     val likeTrack: (String) -> Unit,
     val downloadTrack: (String, Boolean) -> Unit,
@@ -209,8 +210,8 @@ internal fun buildCoreCommandActions(
         playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
     }
 
-    fun playCollection(queueType: String, collectionId: String, entryId: String, loadRows: suspend () -> List<Pair<String, String>>) {
-        val actionKey = "play:$queueType:$collectionId:$entryId"
+    fun playCollection(queueType: String, collectionId: String, entryId: String?, loadRows: suspend () -> List<Pair<String, String>>) {
+        val actionKey = "play:$queueType:$collectionId:${entryId.orEmpty()}"
         if (!actionGate.begin(actionKey)) return
         val owner = binding()
         val request = playbackSelection.incrementAndGet()
@@ -218,8 +219,8 @@ internal fun buildCoreCommandActions(
             try {
                 runCatching {
                     val rows = loadRows()
-                    val selected = rows.indexOfFirst { it.first == entryId }
-                    check(selected >= 0)
+                    val selected = if (entryId == null) 0 else rows.indexOfFirst { it.first == entryId }
+                    check(selected in rows.indices)
                     val entries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
                         rows.map { (_, trackId) ->
                             NewPlaybackQueueEntry(queueEntryId = LocalId.random(), trackRefId = LocalId(trackId),
@@ -234,6 +235,16 @@ internal fun buildCoreCommandActions(
             } finally {
                 actionGate.complete(actionKey)
             }
+        }
+    }
+
+    fun playPlaylist(playlistId: String, entryId: String?) {
+        val profile = binding()?.serverProfileId?.value
+        val hidden = hiddenPlaylistEntries(playlistId)
+        playCollection("PLAYLIST", playlistId, entryId) {
+            app.autplay.application.library.playlistPlaybackOrder(
+                coreProductRepository.playlistOrder(playlistId, profile), hidden, shuffle = entryId == null,
+            )
         }
     }
 
@@ -523,16 +534,10 @@ internal fun buildCoreCommandActions(
             }
         },
         startPlaylistEntry = { entryId ->
-            playlistDetail()?.let { detail ->
-                val profile = binding()?.serverProfileId?.value
-                val hidden = hiddenPlaylistEntries(detail.localPlaylistId)
-                playCollection("PLAYLIST", detail.localPlaylistId, entryId) {
-                    coreProductRepository.playlistOrder(detail.localPlaylistId, profile).mapNotNull { entry ->
-                        if (entry.unavailable || entry.localPlaylistEntryId in hidden) null
-                        else entry.localPlaylistEntryId to entry.localUserTrackRefId
-                    }
-                }
-            }
+            playlistDetail()?.let { playPlaylist(it.localPlaylistId, entryId) }
+        },
+        startShuffledPlaylist = { playlistId ->
+            if (playlistDetail()?.localPlaylistId == playlistId) playPlaylist(playlistId, null)
         },
         updateLibraryMembership = membership@{ trackRefId, restoreRemoved ->
             val fromDetail = selectedDetail() == DetailTarget(DetailKind.Track, trackRefId)

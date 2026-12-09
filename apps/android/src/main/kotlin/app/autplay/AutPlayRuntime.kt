@@ -114,19 +114,45 @@ object AutPlayRuntime {
         }
 
     /** Resolves profile-scoped non-secret endpoint and Keystore credential only at sync execution. */
-    suspend fun syncCoordinator(context: Context, binding: ClientEventBinding): SyncCoordinator {
+    private suspend fun syncTransport(context: Context, binding: ClientEventBinding): OkHttpSyncTransport {
         val settings = applicationNonSecretSettingsStore(context.applicationContext).settings.first()
         check(settings.activeServerProfileId == binding.serverProfileId && settings.serverBaseUrl != null) { "SYNC_PROFILE_NOT_ACTIVE" }
-        return SyncCoordinator(database(context), OkHttpSyncTransport(
+        return OkHttpSyncTransport(
             apiV1BaseUrl(settings.serverBaseUrl),
             AndroidKeystoreCredentialStore(context.applicationContext),
             m5Rotation = m5Rotation(context),
             beforeRequest = {
                 checkActiveRequestBinding(context, binding, settings, "SYNC_PROFILE_NOT_ACTIVE")
             },
-        ), afterSync = { completed ->
+        )
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun musicAccountReset(context: Context, transport: OkHttpSyncTransport) =
+        app.autplay.application.sync.MusicAccountReset(database(context), transport) {
+            releaseWaveCoordinator()
+            ServicePlaybackSessionOwner(context.applicationContext).dispatch(app.autplay.playback.PlaybackCommand.Stop)
+            app.autplay.playback.PlaybackShutdownPersistence.awaitPending()
+        }
+
+    internal suspend fun musicResetStatus(context: Context, binding: ClientEventBinding) =
+        syncTransport(context, binding).musicResetStatus(binding)
+
+    internal suspend fun resetMusicAccount(context: Context, binding: ClientEventBinding, operation: String, expected: String?) {
+        musicAccountReset(context, syncTransport(context, binding)).start(binding, operation, expected)
+        syncScheduler(context).enqueue(app.autplay.work.DeferredWorkRequest(
+            app.autplay.work.DeferredWorkKind.SYNC,
+            app.autplay.work.DeferredWorkSubject.Device(binding.deviceId),
+            binding.serverProfileId,
+        ))
+    }
+
+    suspend fun syncCoordinator(context: Context, binding: ClientEventBinding): SyncCoordinator {
+        val transport = syncTransport(context, binding)
+        val reset = musicAccountReset(context, transport)
+        return SyncCoordinator(database(context), transport, afterSync = { completed ->
             app.autplay.work.TrackMetadataWork.artwork(context.applicationContext, completed.serverProfileId.value)
-        })
+        }, recoverMusicReset = reset::recover)
     }
 
     /** Wave is available only for the active authenticated profile; local playback remains independent. */
@@ -203,8 +229,10 @@ object AutPlayRuntime {
             AndroidKeystoreCredentialStore(context.applicationContext),
             m5Rotation = m5Rotation(context),
         )
-        return repository.refreshPack(binding, transport, nowMs) {
-            isSameRecommendationBinding(settings, settingsStore.settings.first(), binding)
+        return app.autplay.application.sync.musicDataResetBarrier.withLock {
+            repository.refreshPack(binding, transport, nowMs) {
+                isSameRecommendationBinding(settings, settingsStore.settings.first(), binding)
+            }
         }
     }
 

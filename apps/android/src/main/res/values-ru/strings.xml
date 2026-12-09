@@ -288,7 +288,7 @@
     <string name="playlist_description">Описание (необязательно)</string>
     <string name="playlist_rename">Изменить данные</string>
     <string name="playlist_delete">Удалить плейлист</string>
-    <string name="playlist_select_target">Выберите плейлист</string>
+    <string name="playlist_select_target">Добавить в плейлист</string>
     <string name="playlist_move_up">Выше</string>
     <string name="playlist_move_down">Ниже</string>
     <string name="playlist_confirm_delete">Удалить этот плейлист и все его записи?</string>
@@ -714,9 +714,10 @@
     <string name="online_playback_track_unavailable">Текущий трек недоступен на этом устройстве.</string>
     <string name="online_playback_connection">Не удалось подключиться к онлайн-плееру. Попробуйте ещё раз.</string>
     <string name="artist_metadata_loading">Загружаем данные об исполнителе</string>
-    <string name="artist_portrait_choose">Выбрать аватарку</string>
-    <string name="artist_portrait_shared_description">Выбранную обложку увидят все пользователи этого сервера Sona.</string>
-    <string name="artist_portrait_no_saved_covers">У исполнителя пока нет сохранённых обложек.</string>
-    <string name="artist_portrait_save_failed">Не удалось сохранить аватарку. Попробуйте ещё раз.</string>
-    <string name="artist_portrait_restore_automatic">Вернуть автоматическую аватарку</string>
+    <string name="artist_portrait_choose">Выбрать обложку исполнителя</string>
+    <string name="artist_portrait_shared_description">Первый выбор закрепит обложку исполнителя для всех пользователей этого сервера Sona. Изменить её после этого нельзя.</string>
+    <string name="artist_portrait_no_saved_covers">В медиатеке пока нет сохранённых обложек треков этого исполнителя.</string>
+    <string name="artist_portrait_save_failed">Не удалось сохранить обложку. Попробуйте ещё раз.</string>
+    <string name="artist_portrait_confirm">Закрепить обложку</string>
+    <string name="artist_portrait_locked">Обложка уже закреплена для всех пользователей.</string>
 </resources>

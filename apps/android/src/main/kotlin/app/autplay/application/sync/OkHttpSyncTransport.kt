@@ -23,6 +23,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -44,6 +47,34 @@ class OkHttpSyncTransport(
         .callTimeout(bootstrapTimeout)
         .build()
     private val sessionCredentials = RefreshingSessionCredentials(baseUrl, credentials, client, m5Rotation = m5Rotation, beforeRequest = beforeRequest)
+
+    internal suspend fun musicResetStatus(binding: ClientEventBinding): MusicResetStatus =
+        musicResetStatus(execute(binding.serverProfileId, "/account/music-reset", null).jsonObject)
+
+    internal suspend fun startMusicReset(binding: ClientEventBinding, operation: String, expected: String?): MusicResetStatus {
+        val body = buildJsonObject {
+            put("operation_id", operation)
+            if (expected == null) put("expected_reset_id", JsonNull) else put("expected_reset_id", expected)
+        }
+        return musicResetStatus(execute(binding.serverProfileId, "/account/music-reset", body.toString()).jsonObject)
+    }
+
+    internal suspend fun acknowledgeMusicReset(binding: ClientEventBinding, reset: String, epoch: String) {
+        val body = buildJsonObject {
+            put("reset_id", reset)
+            put("journal_epoch", epoch)
+        }
+        val completed = musicResetStatus(execute(binding.serverProfileId, "/account/music-reset", body.toString(), put = true).jsonObject)
+        check(!completed.pending && completed.id == reset) { "ACCOUNT_MUSIC_RESET_ACK_INVALID" }
+    }
+
+    private fun musicResetStatus(root: JsonObject): MusicResetStatus {
+        val id = root.getValue("reset_id").jsonPrimitive.contentOrNull
+        require(id == null || java.util.UUID.fromString(id).toString() == id)
+        val pending = root.getValue("pending").jsonPrimitive.boolean
+        require(!pending || id != null)
+        return MusicResetStatus(id, pending)
+    }
 
     override suspend fun bind(binding: ClientEventBinding) {
         val epoch = binding.journalEpoch?.value ?: error("JOURNAL_EPOCH_REQUIRED")
@@ -130,18 +161,19 @@ class OkHttpSyncTransport(
         path: String,
         body: String?,
         requestClient: OkHttpClient = client,
+        put: Boolean = false,
     ) = withContext(Dispatchers.IO) {
         val url = if (path.startsWith("http")) path else baseUrl.trimEnd('/') + path
         beforeRequest()
         var access = sessionCredentials.access(profileId)
         try {
-            var result = executeOnce(requestClient, url, body, access)
+            var result = executeOnce(requestClient, url, body, access, put)
             if (result.first == 401) {
                 val rejectedGeneration = access.generation
                 access.close()
                 beforeRequest()
                 access = sessionCredentials.refreshAfterRejection(profileId, rejectedGeneration)
-                result = executeOnce(requestClient, url, body, access)
+                result = executeOnce(requestClient, url, body, access, put)
             }
             val (status, text) = result
             if (status == 401 || status == 403) throw SessionRequiredException()
@@ -149,6 +181,7 @@ class OkHttpSyncTransport(
                 val root = Json.parseToJsonElement(text).jsonObject
                 (root["error"]?.jsonObject ?: root)["code"]?.jsonPrimitive?.content
             }.getOrNull() else null
+            if (status == 409 && errorCode == "account_music_reset_required") throw MusicResetRequiredException()
             if (status == 410 || (status == 409 && errorCode in setOf("CURSOR_INVALID", "DEVICE_RESET_REQUIRED"))) throw InvalidCursorException()
             if (status == 422 && path == "/sync/bootstrap" && errorCode == "bootstrap_snapshot_invalid") {
                 throw InvalidBootstrapSnapshotException()
@@ -165,12 +198,14 @@ class OkHttpSyncTransport(
         url: String,
         body: String?,
         access: SessionAccess,
+        put: Boolean,
     ): Pair<Int, String> {
         beforeRequest()
         val builder = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer ${access.token.toString(StandardCharsets.UTF_8)}")
-        if (body != null) builder.post(body.toRequestBody("application/json".toMediaType())) else builder.get()
+        if (body == null) builder.get()
+        else builder.method(if (put) "PUT" else "POST", body.toRequestBody("application/json".toMediaType()))
         return requestClient.newCall(builder.build()).readCancellable { response ->
             val source = response.body.source()
             check(!source.request(MAX_RESPONSE_BYTES + 1)) { "SYNC_RESPONSE_TOO_LARGE" }

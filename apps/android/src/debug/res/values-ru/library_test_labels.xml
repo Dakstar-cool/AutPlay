@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="home_wheel_preview">Предпросмотр подборки</string>
+
     <string name="action_open_settings">Открыть настройки</string>
     <string name="home_context_collections">Подборки под момент</string>
     <string name="home_recently_added">Недавно добавлено</string>

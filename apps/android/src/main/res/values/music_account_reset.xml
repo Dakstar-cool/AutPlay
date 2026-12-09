@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="music_reset_open">Reset account music data</string>
+    <string name="music_reset_confirmation_title">Confirm reset · %1$d of 3</string>
+    <string name="music_reset_warning_data">The reset deletes your library, playlists, listening history, likes, dislikes, and recommendations. You can still sign in to the same account.</string>
+    <string name="music_reset_warning_devices">Sona clears your account’s music data. Android applies the reset at the next sync. Devices without reset support will be blocked from syncing.</string>
+    <string name="music_reset_warning_final">This is the last confirmation. Your music data will be permanently cleared when you tap Reset music data.</string>
+    <string name="music_reset_continue">Continue</string>
+    <string name="music_reset_confirm">Reset music data</string>
+    <string name="music_reset_running">Resetting music data…</string>
+    <string name="music_reset_failed">Could not complete the reset. Check your connection and try again.</string>
+    <string name="music_reset_pending">A reset is already waiting to be applied on this device.</string>
+    <string name="music_reset_complete">Music data was reset on Sona and this device.</string>
+</resources>

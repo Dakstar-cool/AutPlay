@@ -15,6 +15,7 @@ from typing import Any
 REPO = os.environ.get("GITHUB_REPOSITORY", "Dakstar-cool/AutPlay")
 SERVER_LABEL = "Серверный пакет Sona для Linux x86-64"
 FIELDS = "databaseId,tagName,isDraft,isPrerelease,body,assets"
+ANDROID_SONA_RELEASES = frozenset({"v1.1.5"})
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\Z")
 
 
@@ -46,9 +47,10 @@ def packages(tag: str, prerelease: bool) -> dict[str, str]:
     version = tag[1:]
     names = {
         f"autplay-{version}-production.apk": "",
-        f"autplay-{version}-macos-arm64.dmg": "",
         f"autplay-server-{tag}.docker.tar.gz": f"{SERVER_LABEL} (Docker, .tar.gz)",
     }
+    if tag not in ANDROID_SONA_RELEASES:
+        names[f"autplay-{version}-macos-arm64.dmg"] = ""
     if prerelease:
         for suffix in (".apk", "-dev-signed.apk", "-trusted-lan.apk"):
             names[f"autplay-{version}{suffix}"] = ""

@@ -70,26 +70,27 @@ class SharedPlaylistTest {
         assertEquals(listOf("Second", "First", "Second"), detail.entries.map { it.title })
     }
 
-    @Test fun trackPublicationCapturesOneOwnedTrack() = runBlocking {
+    @Test fun musicShareCapturesOneOwnedTrack() = runBlocking {
         val id = LocalId.random()
-        val title = "A".repeat(119) + "🎵 finale"
+        val title = "A".repeat(499) + "🎵 finale"
         LocalLibraryCommandRepository(db).add(AddLocalTrackCommand(recipient, id, LocalId.random(),
             LocalId.random(), title, "Artist", 1))
         val serverRef = LocalId.random().value
         val ref = checkNotNull(db.libraryDao().trackRef(id.value))
         db.libraryDao().upsertTrackRef(ref.copy(serverUserTrackRefId = serverRef, rawDurationMs = 42_000))
 
-        val publication = trackPublication(db, id.value, recipient.serverProfileId.value, "Untitled")
-        assertEquals("A".repeat(119), publication.getValue("name").jsonPrimitive.content)
+        val publication = trackMusicPublication(db, id.value, recipient.serverProfileId.value, "Untitled")
+        assertEquals("SINGLE", publication.getValue("kind").jsonPrimitive.content)
+        assertEquals("A".repeat(499), publication.getValue("name").jsonPrimitive.content)
         val track = publication.getValue("tracks").jsonArray.single().jsonObject
         assertEquals(serverRef, track.getValue("ref").jsonPrimitive.content)
         assertEquals(title, track.getValue("title").jsonPrimitive.content)
         assertEquals("Artist", track.getValue("artist").jsonPrimitive.content)
         assertEquals(42_000, track.getValue("duration_ms").jsonPrimitive.int)
-        assertEquals(0, publication.getValue("entries").jsonArray.single().jsonPrimitive.int)
+        assertEquals("1", track.getValue("position").jsonPrimitive.content)
         assertNull(db.playlistDao().playlist(id.value))
         assertTrue(runCatching {
-            trackPublication(db, id.value, binding().serverProfileId.value, "Untitled")
+            trackMusicPublication(db, id.value, binding().serverProfileId.value, "Untitled")
         }.isFailure)
     }
 
@@ -120,7 +121,10 @@ class SharedPlaylistTest {
         }
         suspend fun share() = api.publishPlaylist(playlistPublication(db, source.value, sender.serverProfileId.value))
         fun download(link: String) = SharedPlaylist.decode(URL("$link/file").readBytes())
-        val singleLink = api.publishPlaylist(trackPublication(db, tracks[1].value, sender.serverProfileId.value, "Untitled"))
+        val oneTrackPlaylist = LocalId.random()
+        repository.createPlaylist(sender, oneTrackPlaylist, LocalId.random(), "Second", null, 3)
+        repository.addPlaylistEntry(sender, oneTrackPlaylist, LocalId.random(), tracks[1], LocalId.random(), null, null, 3)
+        val singleLink = api.publishPlaylist(playlistPublication(db, oneTrackPlaylist.value, sender.serverProfileId.value))
         val single = api.openPlaylistLink(singleLink)
         assertEquals("Second", single.name)
         assertEquals(listOf(0), single.entries)

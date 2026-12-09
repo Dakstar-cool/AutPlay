@@ -408,6 +408,17 @@ class SyncService:
                 raise SyncError("BINDING_MISMATCH")
             if device_has_macos_evidence(session, device):
                 raise SyncError("BINDING_MISMATCH")
+            reset = session.scalar(
+                text(
+                    "SELECT to_jsonb(user_account)->>'music_reset_id' "
+                    "FROM account.user_account WHERE user_id=:id"
+                ),
+                {"id": principal.user_id},
+            )
+            if reset is not None and (
+                device.music_reset_id is None or str(device.music_reset_id) != reset
+            ):
+                raise SyncError("ACCOUNT_MUSIC_RESET_REQUIRED")
             device.device_name, device.platform, device.app_version = (
                 _string(body, "device_name", 200),
                 _enum(body, "platform", {"ANDROID", "WEB", "OTHER"}),

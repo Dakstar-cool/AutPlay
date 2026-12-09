@@ -48,6 +48,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -96,6 +97,38 @@ class SyncCoordinatorAcceptanceTest {
             assertEquals(null, success.lastErrorCode)
             assertEquals(0, success.pending)
         } finally { collector.cancelAndJoin(); updates.close() }
+    }
+
+    @Test fun aRemoteMusicResetClearsTheOfflineJournalBeforeAcknowledging() = runBlocking {
+        seed(profile, "before-reset")
+        val pending = pending(1)
+        db.journalDao().insert(pending)
+        val own = UserTrackRefEntity("owned", null, null, null, "UNRESOLVED", "Song", null, null, null,
+            null, "LOCAL_ONLY", null, 0, 1, 1, null, profile.value)
+        db.libraryDao().upsertTrackRef(own)
+        db.libraryDao().upsertTrackRef(own.copy(localUserTrackRefId = "other", serverProfileId = otherProfile.value))
+        val operation = "c0000000-0000-4000-8000-000000000001"
+        val methods = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            check(request.url.encodedPath == "/api/v1/account/music-reset")
+            methods += request.method
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body("""{"reset_id":"$operation","pending":${request.method == "GET"}}"""
+                    .toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        val transport = OkHttpSyncTransport("https://sona.example/api/v1", StaticCredentialStore("test-access", profile), client)
+        var stops = 0
+        val reset = MusicAccountReset(db, transport) { stops++ }
+        val recovered = reset.recover(binding)
+        assertTrue(recovered.journalEpoch != binding.journalEpoch)
+        assertEquals(recovered.journalEpoch?.value, db.syncDao().cursor(profile.value)?.journalEpoch)
+        assertNull(db.journalDao().event(pending.eventId))
+        assertNull(db.libraryDao().trackRef("owned"))
+        assertNotNull(db.libraryDao().trackRef("other"))
+        assertEquals(recovered, reset.recover(binding))
+        assertEquals(1, stops)
+        assertEquals(listOf("GET", "PUT", "GET", "PUT"), methods)
     }
 
     @Test fun failedEmptyJournalKeepsPreviousSuccessfulExchange() = runBlocking {
@@ -1221,9 +1254,10 @@ class SyncCoordinatorAcceptanceTest {
         val acceptedEventCount: () -> Int?,
     )
 
-    private class StaticCredentialStore(token: String) : CredentialStore {
+    private class StaticCredentialStore(token: String, private val owner: ServerProfileId? = null) : CredentialStore {
         private val tokenBytes = token.toByteArray()
-        override suspend fun read(profileId: ServerProfileId): ByteArray = tokenBytes.copyOf()
+        override suspend fun read(profileId: ServerProfileId): ByteArray? =
+            if (owner == null || profileId == owner) tokenBytes.copyOf() else null
         override suspend fun write(profileId: ServerProfileId, material: ByteArray) = Unit
         override suspend fun clear(profileId: ServerProfileId) = Unit
     }

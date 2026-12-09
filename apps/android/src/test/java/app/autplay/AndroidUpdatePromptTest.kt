@@ -3,6 +3,8 @@ package app.autplay
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -10,8 +12,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class AndroidUpdatePromptTest {
-    @Test fun requiresAStableNewerVersionAndItsExactProductionInstaller() {
-        val release = Json.parseToJsonElement("""
+    private val release = Json.parseToJsonElement("""
             {
               "tag_name": "v1.0.20",
               "draft": false,
@@ -25,6 +26,8 @@ class AndroidUpdatePromptTest {
               }]
             }
         """.trimIndent()).jsonObject
+
+    @Test fun requiresAStableNewerVersionAndItsExactProductionInstaller() {
         assertEquals("1.0.20", androidUpdateFromLatestRelease(release, "1.0.19")?.version)
         assertEquals("a".repeat(64), androidUpdateFromLatestRelease(release, "1.0.19")?.apkSha256)
         assertThrows(IllegalArgumentException::class.java) {
@@ -47,6 +50,41 @@ class AndroidUpdatePromptTest {
             ).jsonObject, "1.0.19")
         }
     }
+
+    @Test fun prefersThreeCuratedHighlightsAndShowsLinksAsPlainText() {
+        val notes = """
+            ## Что нового
+            - Исправили **фиты**.
+            - Обновили [экран альбома](https://example.com/album).
+            - Добавили перемешивание.
+            - Четвёртый пункт.
+            ## Android
+            - Полное описание.
+        """.trimIndent()
+
+        assertEquals(
+            listOf("Исправили фиты.", "Обновили экран альбома.", "Добавили перемешивание."),
+            highlights(notes),
+        )
+    }
+
+    @Test fun usesOnlyAndroidBulletsFromOlderReleaseNotesAndShortensLongText() {
+        val notes = """
+            # AutPlay
+            ## Android
+            1. ${"Улучшили экран альбома. ".repeat(12)}
+            ## Sona
+            - Технические изменения.
+        """.trimIndent()
+        val point = highlights(notes).single()
+        assertEquals(true, point.length <= 110 && point.endsWith("…"))
+        assertEquals(emptyList<String>(), highlights("## Sona\n- Только сервер."))
+        assertEquals(emptyList<String>(), androidUpdateFromLatestRelease(release, "1.0.19")?.highlights)
+    }
+
+    private fun highlights(notes: String): List<String> =
+        requireNotNull(androidUpdateFromLatestRelease(JsonObject(release + ("body" to JsonPrimitive(notes))), "1.0.19"))
+            .highlights
 
     @Test fun automaticCheckCanOfferAReleasePublishedOnTheSameDay() = runBlocking {
         var elapsed = 0L

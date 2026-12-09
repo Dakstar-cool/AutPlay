@@ -387,6 +387,40 @@ class ArtistIdProjectionTest {
         } finally { db.close() }
     }
 
+    @Test fun legacyCommaCollaborationsAppearOnceForEachPerformer(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val name = "collaboration-artists-${System.nanoTime()}.db"
+        val db = AutPlayDatabase.open(context, name)
+        try {
+            val lead = "100 Атмосфер"
+            val first = "enemyofthedream"
+            val second = "Катя Смолина"
+            db.catalogProjectionDao().upsertRecordings(listOf(
+                recording("r1", RECORDING_ONE, "Solo"),
+                recording("r2", RECORDING_TWO, "First duet"),
+                recording("r3", RECORDING_PRIVATE, "Second duet"),
+            ))
+            db.libraryDao().upsertTrackRefs(listOf(
+                track("solo", "r1", RECORDING_ONE, PROFILE_ONE).copy(rawArtist = lead, rawTitle = "Solo"),
+                track("duet1", "r2", RECORDING_TWO, PROFILE_ONE).copy(rawArtist = "$lead, $first", rawTitle = "First duet"),
+                track("duet2", "r3", RECORDING_PRIVATE, PROFILE_ONE).copy(rawArtist = "$lead, $second", rawTitle = "Second duet"),
+            ))
+            val port = RoomArtistCatalogPort(db)
+            val profile = ServerProfileId(PROFILE_ONE)
+            val performers = port.observeTrackArtists(profile, "duet1").first()
+            assertEquals(listOf(lead, first), performers.map { it.name })
+            assertEquals(listOf("First duet", "Second duet", "Solo"), port.allAppearances(performers[0].key).mapNotNull { it.title }.sorted())
+            assertEquals(listOf("First duet"), port.allAppearances(performers[1].key).map { it.title })
+            val artists = port.search(profile, lead).first()
+            assertEquals(listOf(lead), artists.map { it.name })
+            val secondPage = port.search(profile, second).first().single()
+            assertEquals(listOf("Second duet"), port.allAppearances(secondPage.key).map { it.title })
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun trackWithCommaInArtistCreditOpensOneArtistWithTheRecording(): Unit = runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val name = "comma-artist-${System.nanoTime()}.db"

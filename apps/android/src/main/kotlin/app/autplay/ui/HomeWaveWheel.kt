@@ -90,6 +90,8 @@ internal fun HomeWaveWheel(
                 items(Int.MAX_VALUE) { index ->
                     val choice = choices[index % choices.size]
                     val selected = index == centerIndex
+                    val mix = mixes[choice.id]
+                    val playSelected = selected && mix != null
                     val playbackLift by animateFloatAsState(
                         targetValue = if (selected && playing && choice.id == playingGenre) 1f else 0f,
                         animationSpec = tween(if (animateScroll) 280 else 0),
@@ -108,12 +110,21 @@ internal fun HomeWaveWheel(
                         }.clip(CircleShape)
                             .background(Brush.linearGradient(listOf(choice.tint, Color(0xFF242230)), start = Offset.Zero))
                             .then(if (selected) Modifier.border(2.dp, lerp(choice.tint, Color.White, .5f), CircleShape) else Modifier)
-                            .selectable(selected, role = Role.RadioButton, onClick = {
-                                if (frozen == null) frozen = order.toList()
-                                scope.launch {
-                                    if (animateScroll) wheel.animateScrollToItem(index) else wheel.scrollToItem(index)
-                                }
-                            })
+                            .selectable(
+                                selected = selected,
+                                enabled = !playSelected || playbackAllowed,
+                                role = if (playSelected) Role.Button else Role.RadioButton,
+                                onClick = {
+                                    if (frozen == null) frozen = order.toList()
+                                    if (index == centerIndex && !wheel.isScrollInProgress) {
+                                        if (playbackAllowed) mix?.let(onPlay)
+                                    } else {
+                                        scope.launch {
+                                            if (animateScroll) wheel.animateScrollToItem(index) else wheel.scrollToItem(index)
+                                        }
+                                    }
+                                },
+                            )
                             .heightIn(min = 84.dp).padding(horizontal = 6.dp, vertical = 14.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -133,6 +144,13 @@ internal fun HomeWaveWheel(
                 }) {
                     Text(stringResource(R.string.home_wheel_play, stringResource(center.label)))
                 }
+            } else {
+                Text(
+                    stringResource(R.string.home_wheel_unavailable),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center,
+                )
             }
         }
     }

@@ -75,7 +75,8 @@ internal fun PlaybackTrackMetadata(
     val openArtistLabel = stringResource(R.string.detail_open_artist)
     val nameAction = if (onOpenArtists == null) Modifier else Modifier
         .clickable(onClickLabel = openArtistLabel, onClick = onOpenArtists)
-    val titleAction = if (onOpenTitle == null) Modifier else Modifier.clickable(onClick = onOpenTitle)
+    val titleAction = if (onOpenTitle == null) Modifier else Modifier.fillMaxWidth()
+        .clickable(onClickLabel = stringResource(R.string.player_open_track_album), onClick = onOpenTitle)
     Row(
         modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp),

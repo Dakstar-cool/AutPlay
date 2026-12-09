@@ -5,6 +5,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import app.autplay.AutPlayRuntime
 import app.autplay.application.portableaccount.*
+import app.autplay.application.sync.musicDataResetBarrier
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.security.AndroidM5DeviceKeyStore
 import app.autplay.data.security.M5SessionRotationClient
@@ -14,10 +15,13 @@ import app.autplay.domain.ServerProfileId
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.withLock
 
 /** Credentials are read from Keystore at execution; a retired binding stops before further I/O. */
 class PortableAccountDataWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = musicDataResetBarrier.withLock { syncMusicData() }
+
+    private suspend fun syncMusicData(): Result {
         val accountId = inputData.getString(PortableAccountWork.ACCOUNT_ID) ?: return Result.failure()
         val profileId = inputData.getString(PortableAccountWork.PROFILE_ID)
         if (runCatching { PortableAccountDataCodec.uuid(accountId); profileId?.let(PortableAccountDataCodec::uuid) }.isFailure) return Result.failure()

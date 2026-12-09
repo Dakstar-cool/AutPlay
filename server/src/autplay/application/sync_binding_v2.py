@@ -23,6 +23,7 @@ from autplay.adapters.postgresql.sync_binding_v2 import (
     current_deadline,
     require_binding_storage,
 )
+from autplay.application.music_account_reset import pending_music_reset
 from autplay.application.profile_pairing import ProfilePairingService
 from autplay.domain.auth import AccessTokenClaims, Principal
 from autplay.domain.canonical_json import canonical_json_bytes
@@ -162,6 +163,8 @@ class SyncBindingV2Service:
         # session UPDATE. It never calls require_device_capacity or legacy bind.
         authority = SqlAlchemyDeviceCompatibilityRepository(session)
         account, device, credential = authority.lock_actor(principal)
+        if pending_music_reset(session, principal) is not None:
+            raise SyncBindingV2Error("account_music_reset_required", 409)
         require_binding_storage(session)
         evidence = authority.read_actor_evidence(account, device, deadline=budget.check)
         limits = effective_account_limits(session, principal.user_id)

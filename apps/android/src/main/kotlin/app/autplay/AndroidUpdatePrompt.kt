@@ -7,6 +7,10 @@ import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -17,8 +21,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.lifecycle.Lifecycle
@@ -50,7 +56,43 @@ private val stableVersion = Regex("""v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})"
 private val installedVersionPattern = Regex("""v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[A-Za-z0-9.-]{1,40})?""")
 private val sha256Digest = Regex("sha256:[0-9a-f]{64}")
 
-internal data class AndroidRelease(val version: String, val apkUrl: String, val apkBytes: Long, val apkSha256: String)
+private val releaseHeading = Regex("""^#{1,6}\s+(.+?)\s*#*$""")
+private val releaseBullet = Regex("""^(?:[-*+]|\d{1,2}[.)])\s+(.+)$""")
+private val releaseLink = Regex("""\[([^\]]+)\]\([^)]*\)""")
+private const val MAX_HIGHLIGHTS = 3
+private const val MAX_HIGHLIGHT_LENGTH = 110
+
+internal data class AndroidRelease(
+    val version: String,
+    val apkUrl: String,
+    val apkBytes: Long,
+    val apkSha256: String,
+    val highlights: List<String> = emptyList(),
+)
+
+private fun androidReleaseHighlights(notes: String): List<String> {
+    fun section(vararg titles: String): List<String> = notes.lineSequence()
+        .map(String::trim)
+        .dropWhile { line -> releaseHeading.matchEntire(line)?.groupValues?.get(1)?.lowercase() !in titles }
+        .drop(1)
+        .takeWhile { !releaseHeading.matches(it) }
+        .mapNotNull { releaseBullet.matchEntire(it)?.groupValues?.get(1) }
+        .map { line -> releaseLink.replace(line, "$1").replace("**", "").replace("\u0060", "").trim() }
+        .filter(String::isNotBlank)
+        .map { line ->
+            if (line.length <= MAX_HIGHLIGHT_LENGTH) line
+            else {
+                val prefix = line.take(MAX_HIGHLIGHT_LENGTH - 1)
+                val space = prefix.lastIndexOf(' ')
+                (if (space > MAX_HIGHLIGHT_LENGTH / 2) prefix.take(space) else prefix).trimEnd() + "…"
+            }
+        }
+        .distinct()
+        .take(MAX_HIGHLIGHTS)
+        .toList()
+
+    return section("что нового", "what's new", "what’s new").ifEmpty { section("android") }
+}
 
 internal fun androidUpdateFromLatestRelease(document: JsonObject, installedVersion: String): AndroidRelease? {
     require(
@@ -77,7 +119,8 @@ internal fun androidUpdateFromLatestRelease(document: JsonObject, installedVersi
     val bytes = requireNotNull((installer["size"] as? JsonPrimitive)?.longOrNull)
     val digest = requireNotNull((installer["digest"] as? JsonPrimitive)?.contentOrNull)
     require(bytes in 1..MAX_UPDATE_APK_BYTES && sha256Digest.matches(digest))
-    return AndroidRelease(version, expectedUrl, bytes, digest.removePrefix("sha256:"))
+    val notes = (document["body"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull.orEmpty()
+    return AndroidRelease(version, expectedUrl, bytes, digest.removePrefix("sha256:"), androidReleaseHighlights(notes))
 }
 
 internal class AndroidUpdateChecks(private val elapsedRealtime: () -> Long) {
@@ -232,7 +275,15 @@ internal fun AndroidUpdateOfferDialog(
     AutPlayDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.android_update_title)) },
-        text = { Text(status ?: stringResource(R.string.android_update_message, offer.version)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(status ?: stringResource(R.string.android_update_message, offer.version))
+                if (offer.highlights.isNotEmpty()) {
+                    Text(stringResource(R.string.android_update_highlights))
+                    for (line in offer.highlights) Text("• $line")
+                }
+            }
+        },
         confirmButton = {
             TextButton(enabled = !downloading, onClick = { onDownload(offer.apkUrl) }) {
                 Text(stringResource(R.string.android_update_download))

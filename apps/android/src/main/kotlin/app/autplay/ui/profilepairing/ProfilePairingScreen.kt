@@ -85,6 +85,7 @@ internal data class ProfilePairingUiState(
     val portableAccount: PortableAccountUiState? = null,
     val accountRecovery: AccountRecoveryUiState? = null,
     val accountDeletion: AccountDeletionUiState? = null,
+    val connectionIssue: app.autplay.application.profilepairing.PairingConnectionIssue? = null,
 )
 
 internal data class PublicAccountTrustPresentation(
@@ -307,7 +308,9 @@ internal fun ProfilePairingScreen(
                 )
                 is PairingState.Blocked -> {
                     Text(stringResource(R.string.profile_connection_attention), style = MaterialTheme.typography.titleMedium)
-                    Text(stringResource(pairing.code.failureStringRes()))
+                    val diagnostic = state.connectionIssue
+                    if (diagnostic == null) Text(stringResource(pairing.code.failureStringRes()))
+                    else PairingConnectionDiagnostic(diagnostic)
                     Text(stringResource(R.string.profile_local_data_preserved))
                     Button(onClick = actions.retry) { Text(stringResource(R.string.profile_retry)) }
                     OutlinedButton(onClick = actions.cancelPairing) { Text(stringResource(R.string.profile_cancel)) }

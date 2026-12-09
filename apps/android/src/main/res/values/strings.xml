@@ -278,7 +278,7 @@
     <string name="playlist_description">Description (optional)</string>
     <string name="playlist_rename">Edit details</string>
     <string name="playlist_delete">Delete playlist</string>
-    <string name="playlist_select_target">Choose a playlist</string>
+    <string name="playlist_select_target">Add to playlist</string>
     <string name="playlist_move_up">Move up</string>
     <string name="playlist_move_down">Move down</string>
     <string name="playlist_confirm_delete">Delete this playlist and remove all its entries?</string>
@@ -692,9 +692,10 @@
     <string name="online_playback_track_unavailable">The current track is unavailable on this device.</string>
     <string name="online_playback_connection">Could not reach online playback. Try again.</string>
     <string name="artist_metadata_loading">Loading artist metadata</string>
-    <string name="artist_portrait_choose">Choose artist portrait</string>
-    <string name="artist_portrait_shared_description">Everyone on this Sona server will see the selected cover.</string>
-    <string name="artist_portrait_no_saved_covers">This artist has no saved covers yet.</string>
-    <string name="artist_portrait_save_failed">Could not save the portrait. Try again.</string>
-    <string name="artist_portrait_restore_automatic">Restore automatic portrait</string>
+    <string name="artist_portrait_choose">Choose artist cover</string>
+    <string name="artist_portrait_shared_description">The first choice fixes the artist cover for everyone on this Sona server. It cannot be changed afterwards.</string>
+    <string name="artist_portrait_no_saved_covers">There are no saved track covers for this artist in the library yet.</string>
+    <string name="artist_portrait_save_failed">Could not save the cover. Try again.</string>
+    <string name="artist_portrait_confirm">Fix cover</string>
+    <string name="artist_portrait_locked">The cover has already been fixed for everyone.</string>
 </resources>

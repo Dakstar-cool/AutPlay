@@ -9,6 +9,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from autplay.adapters.postgresql.automatic_download_history import automatic_download_history
 from autplay.adapters.postgresql.discovery_automation_runtime import (
     PostgresDiscoveryAutomationRepository,
 )
@@ -807,6 +808,18 @@ def test_real_auto_attempt_is_gated_at_claim_acquire_and_vault_boundaries(
             )
             assert candidate.acquisition_state == "ACQUIRING"
             assert attempt.state == "RUNNING"
+            assert not automatic_download_history(session, owner_id, now=now, page=1).entries
+
+            # The history reads the durable state set by Vault publication.
+            attempt.state = "COMPLETED"
+            attempt.completed_at = now
+            session.flush()
+            (entry,) = automatic_download_history(session, owner_id, now=now, page=1).entries
+            assert (entry.title, entry.artist, entry.source) == (
+                candidate.title,
+                candidate.artist,
+                "artist_discovery",
+            )
     finally:
         engine.dispose()
 

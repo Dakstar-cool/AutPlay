@@ -2,12 +2,14 @@ import hashlib
 import io
 import json
 import wave
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Never
 from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from autplay.adapters.postgresql.automatic_download_history import automatic_download_history
 from autplay.adapters.preservation_sources import archive
 from autplay.application.music_preservation import PreservationWatcher, reports, request_run
 from autplay.domain.vault import AudioTechnicalMetadata, ChromaprintEvidence
@@ -276,6 +278,10 @@ def test_authorized_source_through_real_queue_and_vault(
             assert original_in_vault(session, digest) == (not wrong_edition)
             assert reports(session, identity)[0]["counts"].get("downloaded", 0) == int(
                 not wrong_edition
+            )
+            history = automatic_download_history(session, identity, now=datetime.now(UTC), page=1)
+            assert [entry.source for entry in history.entries] == (
+                [] if wrong_edition else ["preservation"]
             )
             if not wrong_edition:
                 request_run(session, identity, uuid4())

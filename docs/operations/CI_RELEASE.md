@@ -139,21 +139,24 @@ local finalizer passed.
 ## GitHub Release downloads
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
-are the signed Android APK, the Mac Community DMG and one Sona server package for Linux x86-64.
+are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
+accompanies versions released on macOS. AutPlay 1.1.5 publishes the Android APK and Sona package.
 GitHub supplies the ZIP and tar.gz source archives from the version tag. The publisher labels the
 server download and links it separately in the release notes.
 
 1. Complete the existing signing, audit and target acceptance steps. Keep manifests, checksums,
    dependency reports, verification JSON, logs and audit ZIPs in the release evidence directory
    or the CI artifacts.
-2. Create the draft with its user-facing notes and the exact approved source commit. Push the
-   approved version tag before publishing. Give the publisher explicit paths to the verified
-   packages. The paths may be in separate directories.
+2. Create the draft with its user-facing notes and the exact approved source commit. For the Android
+   update dialog, include a `## Что нового` or `## What's new` section with up to three short
+   bullets that describe the changes most useful to listeners. Push the approved version tag before
+   publishing and pass the explicit paths to the verified packages. The command below uses the
+   Android and Sona release set. Include the DMG path for versions released on macOS.
 
    ```sh
    gh release create "$tag" --draft --verify-tag --target "$source_commit" --notes-file "$notes"
    uv run --frozen python scripts/github_release.py publish "$tag" --source-commit "$source_commit" \
-     "$android_apk" "$macos_dmg" "$server_package"
+     "$android_apk" "$server_package"
    ```
 
 3. The publisher checks the remote tag, the complete draft asset list and the uploaded SHA-256

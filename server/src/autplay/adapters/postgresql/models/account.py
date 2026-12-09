@@ -32,6 +32,7 @@ class UserAccountRow(Base):
         nullable=False,
         server_default=text("uuidv7()"),
     )
+    music_reset_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), deferred=True)
     # Account recovery and consent also read this row on schemas predating artist onboarding.
     onboarding_artists: Mapped[list[UUID] | None] = mapped_column(
         ARRAY(PG_UUID(as_uuid=True)), deferred=True
@@ -117,6 +118,7 @@ class DeviceRow(Base):
     """Persistence row for ``account.device``."""
 
     __tablename__ = "device"
+    music_reset_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), deferred=True)
 
     device_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True),

@@ -19,7 +19,19 @@ interface ProfilePairingPort {
     suspend fun lifecycle(profileId: ServerProfileId, command: LifecycleCommand): PairingNetworkResult<Unit>
 }
 
-sealed interface PairingNetworkResult<out T> { data class Success<T>(val value: T) : PairingNetworkResult<T>; data class Failure(val code: String, val retryAfterMs: Long? = null) : PairingNetworkResult<Nothing> }
+sealed interface PairingNetworkResult<out T> {
+    data class Success<T>(val value: T) : PairingNetworkResult<T>
+    data class Failure(val code: String, val retryAfterMs: Long? = null,
+        val connectionIssue: PairingConnectionIssue? = null) : PairingNetworkResult<Nothing>
+}
+
+enum class PairingConnectionFailure { DNS, TLS, TIMEOUT, TRANSPORT, HTTP, RESPONSE }
+
+data class PairingConnectionIssue(
+    val failure: PairingConnectionFailure,
+    val requestId: String,
+    val status: Int? = null,
+)
 data class DiscoveryDocument(val identity: TrustedServerIdentity, val labelHint: String, val apiOrigin: String, val streamOrigin: String, val supportedApiMajors: Set<Int>, val expiresAt: Instant, val identityPublicKeySpki: ByteArray)
 data class CapabilityDocument(val state: CapabilityState, val signedPayload: ByteArray, val payloadSha256: String)
 data class EnrollmentExchangeCommand(val snapshot: PairingFlowSnapshot, val invitationId: String, val invitationSecret: ByteArray, val deviceName: String, val nextRefreshToken: ByteArray, val nextRefreshTokenSha256: String, val clientNonceB64Url: String)

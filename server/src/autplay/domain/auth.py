@@ -33,6 +33,8 @@ class Principal:
     device_id: UUID
     session_id: UUID
     role: AccountRole
+    music_reset_id: UUID | None = None
+    pending_music_reset_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

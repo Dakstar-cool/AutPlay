@@ -14,7 +14,7 @@ from markupsafe import Markup
 
 SUPPORTED_LOCALES: Final = ("en", "ru")
 STATIC_ASSET_DIGESTS: Final = {
-    "admin-local-time-v1.js": "a9b74968e5ee27714bba7a80ae945f6c828bafd8aca29cf3585874e04cf6faac",
+    "admin-local-time-v1.js": "27f22ab590e1c6b170edf6e8a38d6da3e05da943dd8268d2dd4c8c7e2997c6e4",
     "vault-disk-v1.css": "8da59cf38522c55e64bc04b1a47c27845c1abaaac3c8e8a2e762214907cf5c0c",
     "vault-v1.js": "ffd036c58086c095206173342269a616a2911702ef4146ebbe294752c067b7f3",
     "vault-v1.css": "60447f7eb6401441d1144e1759774fc90512cc2350bce9219a92bd111775288f",

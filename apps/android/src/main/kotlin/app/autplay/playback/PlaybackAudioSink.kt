@@ -13,6 +13,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioOutputProvider
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import app.autplay.data.settings.PlaybackAudioSettings
@@ -68,7 +69,9 @@ internal class PlaybackAudioSink private constructor(
                 // Custom processors run after encoder delay/padding trimming and PCM conversion.
                 .setEnableFloatOutput(false)
                 .setAudioProcessors(arrayOf(processor))
-                .apply { outputProvider?.let(::setAudioOutputProvider) }
+                .setAudioOutputProvider(
+                    RhythmAudioOutputProvider(outputProvider ?: AudioTrackAudioOutputProvider.Builder(context).build()),
+                )
                 .build()
             return PlaybackAudioSink(sink, processor)
         }

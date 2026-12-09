@@ -22,6 +22,7 @@ class AndroidUpdateDialogTest {
         val document = Json.parseToJsonElement(
             """
                 {"tag_name":"v1.0.20","draft":false,"prerelease":false,
+                 "body":"## Что нового\n- Improved album playback.\n- Added shuffle.",
                  "assets":[{"name":"autplay-1.0.20-production.apk","state":"uploaded","size":1000,
                             "digest":"sha256:${"a".repeat(64)}","browser_download_url":"$apkUrl"}]}
             """.trimIndent(),
@@ -40,6 +41,9 @@ class AndroidUpdateDialogTest {
         compose.runOnIdle { offer.value = androidUpdateFromLatestRelease(document, "1.0.19") }
         compose.onNodeWithText(title).assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.android_update_message, "1.0.20")).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.android_update_highlights)).assertIsDisplayed()
+        compose.onNodeWithText("• Improved album playback.").assertIsDisplayed()
+        compose.onNodeWithText("• Added shuffle.").assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.android_update_stay)).performClick()
         compose.onNodeWithText(title).assertDoesNotExist()
 

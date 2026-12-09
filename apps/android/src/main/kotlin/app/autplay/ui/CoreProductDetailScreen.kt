@@ -2,7 +2,9 @@ package app.autplay.ui
 
 import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -31,6 +33,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -43,8 +49,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.autplay.application.search.LibrarySearchKind
@@ -57,6 +65,7 @@ import app.autplay.application.artist.ArtistCredit
 import app.autplay.application.artist.ArtistDetail
 import app.autplay.application.artist.ArtistLocalTarget
 import app.autplay.application.library.CorePlaylistDetail
+import app.autplay.application.library.CoreAlbumTrackIdentity
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CoreTrackDetail
 import app.autplay.application.library.CoreTrackDetailCapability
@@ -70,6 +79,7 @@ import app.autplay.ui.playlist.PendingPlaylistRemovals
 import app.autplay.ui.playlist.localizedPlaylistText
 import app.autplay.ui.playlist.ManualPlaylistUi
 import java.text.NumberFormat
+import kotlin.math.ceil
 
 public data class CoreProductDetailUiState(
     public val target: DetailTarget?,
@@ -109,6 +119,8 @@ public data class CoreProductDetailUiState(
     public val expandArtistCatalog: () -> Unit = {},
     public val navigationDepth: Int = 0,
     public val albumTracklist: AlbumTracklistState? = null,
+    public val albumFocusTrack: CoreAlbumTrackIdentity? = null,
+    public val playingAlbumTrack: CoreAlbumTrackIdentity? = null,
     public val retry: (() -> Unit)? = null,
 )
 
@@ -202,6 +214,9 @@ public fun CoreProductDetailScreen(
         return@SaveableStateProvider
     }
     val listState = key(state.target?.kind, state.target?.stableId) { rememberLazyListState() }
+    val density = LocalDensity.current
+    var beforeAlbumPadding by remember(listState) { mutableIntStateOf(0) }
+    var afterAlbumPadding by remember(listState) { mutableIntStateOf(0) }
     val artistPage = state.target?.kind in setOf(DetailKind.Artist, DetailKind.CatalogArtistTracks)
     val collapseDistance = with(LocalDensity.current) { 176.dp.toPx() }
     val reportArtistCollapsed by rememberUpdatedState(onArtistCollapsed)
@@ -228,6 +243,73 @@ public fun CoreProductDetailScreen(
     val albumCover = rememberArtworkPainter(rememberCatalogBitmap(
         edition?.id ?: state.release?.releaseMbid, discogs = edition?.source == "discogs"
     )) ?: rememberTrackArtwork(state.release?.artworkTrackId)
+    val albumTracklist = state.albumTracklist
+    val releaseTracks = state.release?.tracks.orEmpty()
+    val linkedTracks = remember(albumTracklist?.result, releaseTracks) {
+        localEditionRows(albumTracklist?.result, releaseTracks)
+    }
+    val remainingTracks = remember(linkedTracks, releaseTracks) {
+        val represented = linkedTracks.values.mapTo(hashSetOf()) { it.localReleaseTrackId }
+        releaseTracks.filterNot { it.localReleaseTrackId in represented }
+    }
+    val focusedLocal = state.albumFocusTrack?.findIn(releaseTracks)
+    val focusedOnline = focusedLocal?.let { focus ->
+        linkedTracks.entries.firstOrNull { it.value.localReleaseTrackId == focus.localReleaseTrackId }?.key
+    }
+    val playingLocal = state.playingAlbumTrack?.findIn(releaseTracks)
+    val onlinePositions = albumTracklist?.result?.tracks.orEmpty()
+    val playingOnline = if (playingLocal != null) {
+        linkedTracks.entries.firstOrNull { it.value.localReleaseTrackId == playingLocal.localReleaseTrackId }?.key
+    } else {
+        state.playingAlbumTrack?.serverRecordingId?.let { recordingId ->
+            onlinePositions.withIndex().filter { it.value.recording == recordingId }.singleOrNull()?.index
+        }
+    }
+    val focusTarget = if (!state.loading && !state.error && state.release != null && focusedLocal != null) {
+        val result = albumTracklist?.result
+        val headerCount = 1 + if (showCatalogueActions && state.release.releaseMbid != null) 1 else 0
+        val onlineHeaderCount = if (albumTracklist == null) 0 else 1 + result?.choices.orEmpty().size
+        if (focusedOnline != null) {
+            AlbumScrollTarget(headerCount + onlineHeaderCount + focusedOnline, "edition-position-$focusedOnline")
+        } else {
+            val localIndex = remainingTracks.indexOfFirst { it.localReleaseTrackId == focusedLocal.localReleaseTrackId }
+            val localHeading = if (result?.edition != null && remainingTracks.isNotEmpty()) 1 else 0
+            if (localIndex < 0) null else AlbumScrollTarget(
+                headerCount + onlineHeaderCount + result?.tracks.orEmpty().size + localHeading + localIndex,
+                "album-track-${focusedLocal.localReleaseTrackId}",
+            )
+        }
+    } else null
+    LaunchedEffect(listState, focusTarget) {
+        val target = focusTarget ?: return@LaunchedEffect
+        suspend fun rowCenterOffset(): Float = checkNotNull(snapshotFlow {
+            val layout = listState.layoutInfo
+            val row = layout.visibleItemsInfo.firstOrNull { it.key == target.key } ?: return@snapshotFlow null
+            row.offset + row.size / 2f - (layout.viewportStartOffset + layout.viewportEndOffset) / 2f
+        }.first { it != null })
+        snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > target.index }
+        listState.scrollToItem(target.index)
+        val offset = rowCenterOffset()
+        val remaining = offset - listState.scrollBy(offset)
+        // The first and last rows need space beyond the ordinary scroll limits when opened from the player.
+        if (remaining <= -1f) {
+            val extra = ceil(-remaining).toInt()
+            val expected = listState.layoutInfo.beforeContentPadding + extra
+            beforeAlbumPadding += extra
+            snapshotFlow { listState.layoutInfo.beforeContentPadding }.first { it >= expected }
+            listState.scrollBy(rowCenterOffset())
+        } else if (remaining >= 1f) {
+            val layout = listState.layoutInfo
+            val last = layout.visibleItemsInfo.last()
+            val unusedViewport = (layout.viewportEndOffset - last.offset - last.size - layout.afterContentPadding)
+                .coerceAtLeast(0)
+            val extra = ceil(remaining).toInt() + unusedViewport
+            val expected = layout.afterContentPadding + extra
+            afterAlbumPadding += extra
+            snapshotFlow { listState.layoutInfo.afterContentPadding }.first { it >= expected }
+            listState.scrollBy(rowCenterOffset())
+        }
+    }
     LazyColumn(
         state = listState,
         modifier = Modifier.padding(
@@ -236,57 +318,65 @@ public fun CoreProductDetailScreen(
         ).fillMaxWidth().testTag("collection-details"),
         contentPadding = PaddingValues(
             start = AutPlayTokens.dimensions.screenPadding,
-            top = 12.dp,
+            top = 12.dp + with(density) { beforeAlbumPadding.toDp() },
             end = AutPlayTokens.dimensions.screenPadding,
-            bottom = 28.dp,
+            bottom = 28.dp + with(density) { afterAlbumPadding.toDp() },
         ),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(if (state.release != null || state.target?.kind == DetailKind.CatalogRelease) 6.dp else 12.dp),
     ) {
         if (state.target?.kind in setOf(DetailKind.Artist, DetailKind.ArtistTracks,
                 DetailKind.ArtistCollaborations, DetailKind.CatalogArtistTracks)) {
             item(key = "artist-metadata-progress") { ArtistMetadataProgress(state) }
         }
         when {
-            state.target?.kind == DetailKind.CatalogRelease && state.albumTracklist != null && !showCatalogueActions -> {
-                item {
-                    state.target.label?.let { DetailHeading(it, state.target.albumArtist) }
-                    state.playAlbum?.let { play -> Button(onClick = play, modifier = Modifier.testTag("play-album")) {
-                        Text(stringResource(R.string.action_play))
-                    } }
-                    CollectionLike(state)
-                    ShareAlbumAction(state.target.stableId, state.target.label, state.target.albumArtist,
-                        null, state.albumTracklist.result)
-                    OutlinedButton(onClick = { showCatalogueActions = true }) { Text(stringResource(R.string.album_catalog_actions)) }
-                }
-                albumTracklistItems(state.albumTracklist, emptyMap(), state.target.label.orEmpty(), albumCover, {}, {})
-            }
-            state.target?.kind == DetailKind.CatalogRelease || state.target?.kind == DetailKind.CatalogArtistTracks -> {
+            state.target?.kind == DetailKind.CatalogRelease -> {
                 val target = requireNotNull(state.target)
-                val release = target.kind == DetailKind.CatalogRelease
-                if (release && state.albumTracklist != null) item {
-                    OutlinedButton(onClick = { showCatalogueActions = false }) { Text(stringResource(R.string.catalog_edition_tracks)) }
+                val tracklist = state.albumTracklist
+                item(key = "catalog-release-header") {
+                    CollectionDetailHeader(
+                        target.label ?: stringResource(R.string.library_section_albums),
+                        target.albumArtist, null, tracklist?.result?.tracks?.size?.takeIf { it > 0 },
+                        artworkTrackId = null, onListen = state.playAlbum, iconOnlyPlay = true, artwork = albumCover,
+                    ) {
+                        AlbumLike(state)
+                        ShareAlbumAction(target.stableId, target.label, target.albumArtist, null, tracklist?.result)
+                        CatalogDownloadAction("release", target.stableId, target.label, iconOnly = true)
+                        AlbumOptionsMenu(
+                            showCatalogueActions,
+                            tracklist?.let { { showCatalogueActions = !showCatalogueActions } },
+                            tracklist?.let { list -> if (list.selected != null && !list.loading) {
+                                { showCatalogueActions = false; list.choose(null) }
+                            } else null },
+                        )
+                    }
                 }
-                if (!release && !target.label.isNullOrBlank()) item(key = "artist-header") {
+                if (tracklist != null && !showCatalogueActions) {
+                    albumTracklistItems(tracklist, emptyMap(), target.albumArtist, {}, {}, currentIndex = playingOnline)
+                } else item {
+                    InternetMetadataDiscoverySection(target.stableId, LibrarySearchKind.Album, 1,
+                        onPlaylistTrack = { addTrackToPlaylistId = it }, onOpenCatalog = onOpenDetail,
+                        onPlayHeardTrack = onPlayTrack, initialTitle = target.label,
+                        initialTarget = InternetMetadataBrowseTarget(InternetMetadataDiscoveryEntity.RELEASE, target.stableId))
+                }
+            }
+            state.target?.kind == DetailKind.CatalogArtistTracks -> {
+                val target = requireNotNull(state.target)
+                if (!target.label.isNullOrBlank()) item(key = "artist-header") {
                     val controls = @Composable { ArtistPlaybackControls(state, target.stableId, target.label) }
                     val overview = state.serverOverview
                     ArtistHeader(target.label, artistMbid = target.stableId,
                         trackCount = overview?.tracks?.totalCount?.takeUnless { overview.tracks.truncated },
                         artworkAlpha = artistArtworkAlpha, controls = controls)
-                } else item {
-                    CollectionLike(state)
-                    ShareAlbumAction(target.stableId, target.label, target.albumArtist, null,
-                        state.albumTracklist?.result)
                 }
-                item { InternetMetadataDiscoverySection(target.stableId,
-                    if (release) LibrarySearchKind.Album else LibrarySearchKind.Artist, 1,
+                item { InternetMetadataDiscoverySection(target.stableId, LibrarySearchKind.Artist, 1,
                     onPlaylistTrack = { addTrackToPlaylistId = it },
                     onOpenCatalog = onOpenDetail, artistVisits = catalogVisits,
                     onPlayHeardTrack = onPlayTrack,
                     artistOverview = state.serverOverview, overviewLoading = state.overviewLoading,
                     artistPublicCounts = state.publicCounts,
-                    artistHeaderIncludesDownload = !release && !target.label.isNullOrBlank(),
+                    artistHeaderIncludesDownload = !target.label.isNullOrBlank(),
                     initialTitle = target.label, initialTarget = InternetMetadataBrowseTarget(
-                        if (release) InternetMetadataDiscoveryEntity.RELEASE else InternetMetadataDiscoveryEntity.ARTIST, target.stableId)) }
+                        InternetMetadataDiscoveryEntity.ARTIST, target.stableId)) }
             }
             state.loading -> item {
                 AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.detail_loading))
@@ -431,6 +521,7 @@ public fun CoreProductDetailScreen(
             }
             state.release != null -> {
                 val detail = state.release
+                val online = state.albumTracklist
                 val first = detail.tracks.firstOrNull { it.localUserTrackRefId != null }
                 fun play(row: app.autplay.application.library.CoreReleaseDetailTrack) {
                     if (onPlayReleaseEntry != null) onPlayReleaseEntry(row.localReleaseTrackId)
@@ -439,38 +530,40 @@ public fun CoreProductDetailScreen(
                 val artist = state.subjectArtistCredits.singleOrNull()?.members?.singleOrNull()
                 item(key = "release-header") {
                     CollectionDetailHeader(detail.title, detail.artistName, releaseYear(detail.releaseDateText), (state.albumTracklist?.result?.tracks?.size?.takeIf { it > 0 } ?: detail.tracks.size).takeIf { it > 0 },
-                        detail.artworkTrackId, onListen = state.playAlbum ?: first?.let { { play(it) } }, catalogCoverId = detail.releaseMbid,
+                        detail.artworkTrackId, onListen = state.playAlbum ?: first?.let { { play(it) } },
+                        iconOnlyPlay = true, artwork = albumCover,
                         onOpenArtist = artist?.let { { onOpenDetail(DetailTarget(DetailKind.Artist, it.artistId.value)) } }) {
-                        ShareAlbumAction(detail.localReleaseId, detail.title, detail.artistName, detail,
-                            state.albumTracklist?.result)
-                        if (detail.releaseMbid != null) CatalogDownloadAction("release", detail.releaseMbid, detail.title)
+                        AlbumLike(state)
+                        ShareAlbumAction(detail.localReleaseId, detail.title, detail.artistName, detail, online?.result)
+                        if (detail.releaseMbid != null) CatalogDownloadAction("release", detail.releaseMbid, detail.title, iconOnly = true)
                         else CatalogDownloadAction("library_release", detail.localReleaseId, detail.title,
-                            tracks = remember(detail.tracks) { detail.tracks.map { it.localUserTrackRefId } })
+                            tracks = remember(detail.tracks) { detail.tracks.map { it.localUserTrackRefId } }, iconOnly = true)
+                        AlbumOptionsMenu(
+                            showCatalogueActions,
+                            detail.releaseMbid?.let { { showCatalogueActions = !showCatalogueActions } },
+                            if (online?.selected != null && !online.loading) ({ online.choose(null) }) else null,
+                        )
                     }
                 }
-                item { CollectionLike(state) }
-                detail.releaseMbid?.let { mbid ->
+                detail.releaseMbid?.takeIf { showCatalogueActions }?.let { mbid ->
                     item {
-                        OutlinedButton(onClick = { showCatalogueActions = !showCatalogueActions }) {
-                            Text(stringResource(if (showCatalogueActions) R.string.catalog_edition_tracks else R.string.album_catalog_actions))
-                        }
-                        if (showCatalogueActions) InternetMetadataDiscoverySection(detail.title, LibrarySearchKind.Album, 1,
+                        InternetMetadataDiscoverySection(detail.title, LibrarySearchKind.Album, 1,
                             onPlaylistTrack = { addTrackToPlaylistId = it }, onOpenCatalog = onOpenDetail,
                             initialTitle = detail.title, initialTarget = InternetMetadataBrowseTarget(InternetMetadataDiscoveryEntity.RELEASE, mbid))
                     }
                 }
-                val online = state.albumTracklist
-                val linked = localEditionRows(online?.result, detail.tracks)
-                if (online != null) albumTracklistItems(online, linked, detail.title, albumCover, ::play) { addTrackToPlaylistId = it }
-                val represented = linked.values.mapTo(mutableSetOf()) { it.localReleaseTrackId }
-                val remaining = detail.tracks.filterNot { it.localReleaseTrackId in represented }
-                if (online?.result?.edition != null && remaining.isNotEmpty()) item { DetailSectionHeading(stringResource(R.string.album_local_tracks)) }
-                itemsIndexed(remaining, key = { _, track -> track.localReleaseTrackId }) { index, track ->
+                if (online != null) albumTracklistItems(online, linkedTracks, detail.artistName, ::play,
+                    add = { addTrackToPlaylistId = it }, currentIndex = playingOnline)
+                if (online?.result?.edition != null && remainingTracks.isNotEmpty()) item { DetailSectionHeading(stringResource(R.string.album_local_tracks)) }
+                val multipleDiscs = detail.tracks.asSequence().map { it.mediumPosition ?: 1 }.distinct().take(2).count() > 1
+                itemsIndexed(remainingTracks, key = { _, track -> "album-track-${track.localReleaseTrackId}" }) { index, track ->
+                    val disc = track.mediumPosition ?: 1
+                    if (multipleDiscs && (index == 0 || (remainingTracks[index - 1].mediumPosition ?: 1) != disc)) AlbumDiscHeading(disc)
                     CollectionTrackRow(track.numberText ?: (track.sequenceNo ?: index + 1).toString(), track.title,
-                        track.artistName, track.durationMs, track.localUserTrackRefId?.let { { play(track) } },
+                        albumTrackArtist(track.artistName, detail.artistName), track.durationMs, track.localUserTrackRefId?.let { { play(track) } },
                         "album-track-${track.localReleaseTrackId}",
-                        albumTitle = detail.title, artwork = rememberTrackArtwork(track.localUserTrackRefId) ?: albumCover,
-                        onAdd = track.localUserTrackRefId?.let { { addTrackToPlaylistId = it } })
+                        onAdd = track.localUserTrackRefId?.let { { addTrackToPlaylistId = it } },
+                        current = playingOnline == null && playingLocal?.localReleaseTrackId == track.localReleaseTrackId)
                 }
                 if (artist == null || detail.artistName.isNullOrBlank()) artistCreditItems(state.subjectArtistCredits, onOpenDetail)
             }
@@ -616,13 +709,38 @@ private fun androidx.compose.foundation.lazy.LazyListScope.artistCreditItems(
     }
 }
 
+private data class AlbumScrollTarget(val index: Int, val key: String)
+
 @Composable
-private fun CollectionLike(state: CoreProductDetailUiState) {
-    val liked = state.collectionLiked ?: return
-    OutlinedButton(onClick = { state.setCollectionLiked(!liked) }, modifier = Modifier.testTag("collection-like")) {
-        AutPlayPlatformIcon(if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite, null)
-        Text(stringResource(if (liked) R.string.action_liked else R.string.action_like))
+private fun AlbumOptionsMenu(showCatalogue: Boolean, toggleCatalogue: (() -> Unit)?, changeEdition: (() -> Unit)?) {
+    if (toggleCatalogue == null && changeEdition == null) return
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(painterResource(R.drawable.ic_autplay_more_vertical), stringResource(R.string.album_actions))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (toggleCatalogue != null) DropdownMenuItem(
+                text = { Text(stringResource(if (showCatalogue) R.string.catalog_edition_tracks else R.string.album_catalog_actions)) },
+                onClick = { expanded = false; toggleCatalogue() },
+            )
+            if (changeEdition != null) DropdownMenuItem(
+                text = { Text(stringResource(R.string.album_change_edition)) },
+                onClick = { expanded = false; changeEdition() },
+            )
+        }
     }
+}
+
+@Composable
+private fun AlbumLike(state: CoreProductDetailUiState) {
+    val liked = state.collectionLiked ?: return
+    AutPlayIconButton(
+        if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
+        if (liked) R.string.action_liked else R.string.action_like,
+        onClick = { state.setCollectionLiked(!liked) },
+        modifier = Modifier.testTag("collection-like").semantics { selected = liked },
+    )
 }
 
 @Composable

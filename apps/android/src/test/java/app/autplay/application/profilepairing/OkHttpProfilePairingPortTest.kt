@@ -28,8 +28,12 @@ class OkHttpProfilePairingPortTest {
             server.enqueue(MockResponse().setResponseCode(200).setBody("x".repeat(16 * 1024 + 1)))
             val port = port()
             val result = port.discovery(server.url("/").toString().trimEnd('/'))
-            assertEquals(PairingNetworkResult.Failure("server_unavailable"), result)
-            assertEquals("/api/v1/pairing/discovery", server.takeRequest().path)
+            val failure = result as PairingNetworkResult.Failure
+            val request = server.takeRequest()
+            assertEquals("server_unavailable", failure.code)
+            assertEquals(PairingConnectionIssue(PairingConnectionFailure.RESPONSE,
+                requireNotNull(request.getHeader("X-Request-ID")), 200), failure.connectionIssue)
+            assertEquals("/api/v1/pairing/discovery", request.path)
         } finally { server.close() }
     }
 
@@ -52,7 +56,11 @@ class OkHttpProfilePairingPortTest {
                 ),
             )
             val result = port().discovery(server.url("/").toString().trimEnd('/'))
-            assertEquals(PairingNetworkResult.Failure("request_validation_failed"), result)
+            val failure = result as PairingNetworkResult.Failure
+            val requestId = requireNotNull(server.takeRequest().getHeader("X-Request-ID"))
+            assertEquals(requestId, UUID.fromString(requestId).toString())
+            assertEquals("request_validation_failed", failure.code)
+            assertEquals(PairingConnectionIssue(PairingConnectionFailure.HTTP, requestId, 422), failure.connectionIssue)
         } finally {
             server.close()
         }

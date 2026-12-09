@@ -1,6 +1,7 @@
 package app.autplay.ui
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -40,32 +42,58 @@ import app.autplay.R
 import app.autplay.application.server.ArtistPortraitChoices
 import app.autplay.application.server.ArtistPortraitCover
 import app.autplay.application.server.ArtistPortraitTarget
+import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.sync.ClientEventBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun ArtistPortraitEditButton(target: ArtistPortraitTarget?, alternate: ArtistPortraitTarget?) {
+internal fun ArtistPortraitEditButton(
+    target: ArtistPortraitTarget?,
+    alternate: ArtistPortraitTarget?,
+    modifier: Modifier = Modifier,
+    locked: Boolean = false,
+) {
     if (target == null) return
     val binding = portraitBinding() ?: return
     val context = LocalContext.current.applicationContext
-    val canEdit by key(binding) {
-        produceState(false) {
+    val editable by key(binding, target, alternate) {
+        produceState<ArtistPortraitTarget?>(null) {
             value = try {
-                AutPlayRuntime.serverFeatures(context, binding).canEditArtistPortrait()
+                val api = AutPlayRuntime.serverFeatures(context, binding)
+                val access = api.artistPortraitAccess(target)
+                when {
+                    access.locked -> {
+                        if (!locked) invalidateChosenArtistPortraits()
+                        null
+                    }
+                    access.canEdit -> target
+                    else -> alternate?.takeIf { api.artistPortraitAccess(it).canEdit }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                false
+                null
             }
         }
     }
-    if (!canEdit) return
-    var show by remember(binding, target, alternate) { mutableStateOf(false) }
-    TextButton(onClick = { show = true }, modifier = Modifier.testTag("artist-portrait-edit")) {
-        Text(stringResource(R.string.artist_portrait_choose))
+    val editableTarget = editable ?: return
+    var show by remember(binding, editableTarget) { mutableStateOf(false) }
+    var fixed by remember(binding, editableTarget) { mutableStateOf(false) }
+    if (!fixed && !locked) {
+        AutPlayIconButton(
+            icon = AutPlayIcon.Edit,
+            labelRes = R.string.artist_portrait_choose,
+            onClick = { show = true },
+            modifier = modifier.background(MaterialTheme.colorScheme.surface, CircleShape)
+                .testTag("artist-portrait-edit"),
+            tint = MaterialTheme.colorScheme.onSurface,
+        )
     }
-    if (show) ArtistPortraitPicker(binding, target, alternate) { show = false }
+    if (show) ArtistPortraitPicker(
+        binding, editableTarget, alternate.takeIf { editableTarget == target },
+        onLocked = { fixed = true }, onDismiss = { show = false },
+    )
 }
 
 @Composable
@@ -73,6 +101,7 @@ private fun ArtistPortraitPicker(
     binding: ClientEventBinding,
     preferred: ArtistPortraitTarget,
     alternate: ArtistPortraitTarget?,
+    onLocked: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
@@ -86,6 +115,13 @@ private fun ArtistPortraitPicker(
     var saving by remember { mutableStateOf(false) }
     var readFailed by remember { mutableStateOf(false) }
     var saveFailed by remember { mutableStateOf(false) }
+    var locked by remember { mutableStateOf(false) }
+
+    fun applyLock() {
+        locked = true
+        onLocked()
+        invalidateChosenArtistPortraits()
+    }
 
     LaunchedEffect(offset, attempt) {
         loading = true
@@ -94,11 +130,12 @@ private fun ArtistPortraitPicker(
             val api = AutPlayRuntime.serverFeatures(context, binding)
             val page = api.artistPortraitChoices(target, offset)
             val result = if (offset == 0 && target == preferred && alternate != null &&
-                page.items.isEmpty() && page.selectedSha256 == null) {
+                page.items.isEmpty() && !page.locked) {
                 val other = api.artistPortraitChoices(alternate)
                 target = alternate
                 other
             } else page
+            if (result.locked) applyLock()
             choices = if (offset == 0) result else result.copy(
                 items = (choices?.items.orEmpty() + result.items).distinctBy { it.sha256 },
             )
@@ -111,17 +148,19 @@ private fun ArtistPortraitPicker(
         }
     }
 
-    fun save(cover: ArtistPortraitCover?) {
-        if (saving || loading) return
+    fun save(cover: ArtistPortraitCover) {
+        if (saving || loading || locked) return
         saving = true
         saveFailed = false
         scope.launch {
             try {
                 AutPlayRuntime.serverFeatures(context, binding).selectArtistPortrait(target, cover)
-                invalidateChosenArtistPortraits()
+                applyLock()
                 onDismiss()
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (error: ServerFeatureHttpException) {
+                if (error.errorCode == "artist_portrait_locked") applyLock() else saveFailed = true
             } catch (_: Exception) {
                 saveFailed = true
             } finally {
@@ -135,10 +174,14 @@ private fun ArtistPortraitPicker(
         title = { Text(stringResource(R.string.artist_portrait_choose)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (locked) {
+                    Text(stringResource(R.string.artist_portrait_locked))
+                    return@Column
+                }
                 Text(stringResource(R.string.artist_portrait_shared_description))
                 LazyColumn(Modifier.heightIn(max = 320.dp)) {
                     items(choices?.items.orEmpty(), key = { it.sha256 }) { cover ->
-                        val current = (selected?.sha256 ?: choices?.selectedSha256) == cover.sha256
+                        val current = selected?.sha256 == cover.sha256
                         PortraitCoverRow(binding, cover, current, !saving) { selected = cover }
                     }
                     if (loading) item {
@@ -157,19 +200,14 @@ private fun ArtistPortraitPicker(
                 }
                 if (saveFailed) Text(stringResource(R.string.artist_portrait_save_failed),
                     color = MaterialTheme.colorScheme.error)
-                if (choices?.selectedSha256 != null) {
-                    TextButton(onClick = { save(null) }, enabled = !saving && !loading) {
-                        Text(stringResource(R.string.artist_portrait_restore_automatic))
-                    }
-                }
             }
         },
         confirmButton = {
-            TextButton(
+            if (!locked) TextButton(
                 onClick = { selected?.let(::save) },
                 enabled = selected != null && !saving && !loading,
                 modifier = Modifier.testTag("artist-portrait-save"),
-            ) { Text(stringResource(R.string.action_save)) }
+            ) { Text(stringResource(R.string.artist_portrait_confirm)) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss, enabled = !saving) { Text(stringResource(R.string.action_cancel)) }

@@ -81,7 +81,7 @@ private fun List<TransferProgress?>.transferShare(total: Int): Double? =
 @Composable
 internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? = null, tracks: List<String?>? = null,
     libraryArtist: app.autplay.application.artist.ArtistSummary? = null, artistMbid: String? = null,
-    compact: Boolean = false, foreground: Color = MaterialTheme.colorScheme.onSurface) {
+    compact: Boolean = false, foreground: Color = MaterialTheme.colorScheme.onSurface, iconOnly: Boolean = false) {
     val context = LocalContext.current
     val settings by remember(context) { applicationNonSecretSettingsStore(context).settings }.collectAsStateWithLifecycle(initialValue = null)
     val profile = settings?.activeServerProfileId?.value
@@ -241,7 +241,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                                 else MaterialTheme.colorScheme.outline)
                     }
                 }
-                if (vaultMode || caption != null || estimate != null) Column {
+                if (!iconOnly && (vaultMode || caption != null || estimate != null)) Column {
                     val captionColor = if (compact) foreground else Color.Unspecified
                     if (vaultMode) Text(stringResource(R.string.catalog_download_artist_vault_label),
                         style = MaterialTheme.typography.labelSmall, color = captionColor)
@@ -251,7 +251,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
             }
             if (failed) work.outputData.getString("error")?.let { CatalogueErrorText(it) }
             if (vaultMode && operation != null && phase != "cancelled") {
-                PhoneDownloadAction(profile, user, operation, result, phase == "paused", catalogue)
+                PhoneDownloadAction(profile, user, operation, result, phase == "paused", catalogue, iconOnly)
             }
         }
         if (chooseDestination) DownloadDestinationDialog(onDismiss = { chooseDestination = false }) { alsoOnPhone ->
@@ -300,7 +300,8 @@ internal fun DownloadDestinationDialog(onDismiss: () -> Unit, onSelect: (Boolean
 }
 
 @Composable
-private fun PhoneDownloadAction(profile: String, user: String, vaultOperation: String, vault: DownloadBatchResult?, paused: Boolean, catalogue: Boolean) {
+private fun PhoneDownloadAction(profile: String, user: String, vaultOperation: String, vault: DownloadBatchResult?,
+    paused: Boolean, catalogue: Boolean, iconOnly: Boolean) {
     val context = LocalContext.current
     val store = remember(context) { CollectionDownloadStore(context) }
     val operation = remember(vaultOperation) { store.phoneOperation(vaultOperation) }
@@ -339,15 +340,20 @@ private fun PhoneDownloadAction(profile: String, user: String, vaultOperation: S
         else -> stringResource(R.string.catalog_download_artist_phone)
     }
     Row(Modifier.testTag("download-phone-$vaultOperation")
+        .semantics { if (iconOnly) contentDescription = listOfNotNull(label, estimate).joinToString(" · ") }
         .clickable(enabled = inVault > 0 && !busy && !complete, role = Role.Button) {
             store.setPhoneRequested(vaultOperation, true)
             CatalogDownloadWorker.enqueuePhone(context, profile, user, vaultOperation, catalogue)
         }, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(if (iconOnly) 48.dp else 44.dp), contentAlignment = Alignment.Center) {
             if (busy) DownloadProgressRing(fraction, Modifier.size(32.dp))
-            else AutPlayPlatformIcon(if (complete) AutPlayIcon.Downloaded else AutPlayIcon.Download, null, Modifier.size(24.dp))
+            else AutPlayPlatformIcon(when {
+                complete -> AutPlayIcon.Downloaded
+                iconOnly -> AutPlayIcon.Devices
+                else -> AutPlayIcon.Download
+            }, null, Modifier.size(24.dp))
         }
-        Column {
+        if (!iconOnly) Column {
             Text(label, style = MaterialTheme.typography.labelSmall)
             if (estimate != null) Text(estimate, style = MaterialTheme.typography.labelSmall)
         }

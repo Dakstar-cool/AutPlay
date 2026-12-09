@@ -27,6 +27,7 @@ from autplay.adapters.postgresql.models import (
 from autplay.adapters.postgresql.models.portable_taste import PortableTasteSignalRow
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
+from autplay.application.music_account_reset import music_reset_generations
 from autplay.application.portable_account import PortableAccountService
 from autplay.domain.auth import Principal
 from autplay.domain.profile_pairing import ProfilePairingError, iso8601
@@ -229,6 +230,9 @@ class PortableAccountDataService:
     def _owner(session: Session, actor: Principal, now: datetime) -> None:
         lock_resource_admission(session)
         PortableAccountService._actor(session, actor, now)
+        account_reset, device_reset = music_reset_generations(session, actor)
+        if account_reset != device_reset or account_reset != actor.music_reset_id:
+            raise ProfilePairingError("account_music_reset_required")
         if session.get(PortableAccountRow, actor.user_id) is None:
             raise ProfilePairingError("account_password_setup_required")
 

@@ -190,7 +190,7 @@ internal fun LegacySecondaryRouteRenderer(
             "Playlists" -> {
                 Text(stringResource(R.string.playlists_count, state.playlists.size))
                 ManualPlaylistHub(
-                    playlists = state.playlists.map { ManualPlaylistUi(it.stableId, it.title, it.description) },
+                    playlists = state.playlists.map { ManualPlaylistUi(it.stableId, it.title, it.description, it.artworkTrackId) },
                     selectedTrackRefId = state.selectedTrackRefId,
                     actions = actions.manualPlaylists,
                     onOpenPlaylist = actions.openPlaylist,

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pairing_diagnostic_dns">Телефон не смог найти адрес сервера в DNS.</string>
+    <string name="pairing_diagnostic_tls">Телефон не смог установить защищённое HTTPS-соединение с Sona.</string>
+    <string name="pairing_diagnostic_timeout">Ответ Sona по этой сети не пришёл вовремя.</string>
+    <string name="pairing_diagnostic_transport">Телефон не смог подключиться к Sona по этой сети.</string>
+    <string name="pairing_diagnostic_response">Sona ответила, но приложение не смогло проверить данные подключения.</string>
+    <string name="pairing_diagnostic_http">Sona ответила ошибкой HTTP %1$d.</string>
+    <string name="pairing_diagnostic_id">Код попытки %1$s</string>
+</resources>
