@@ -175,7 +175,7 @@ def test_any_member_can_fix_an_artist_cover_exactly_once(database_url: str) -> N
             assert client.put(base, json=selected).status_code == 401
             for headers in (owner_headers, member_headers, admin_headers):
                 assert client.get(
-                    access, headers=headers, params={"artist_id": app_artist}
+                    access, headers=headers, params={"artist_id": str(app_artist)}
                 ).json() == {
                     "can_edit": True,
                     "locked": False,
@@ -209,7 +209,7 @@ def test_any_member_can_fix_an_artist_cover_exactly_once(database_url: str) -> N
                 "next_offset": None,
                 "locked": True,
             }
-            alias = {"artist_id": mbid, "musicbrainz": "true"}
+            alias = {"artist_id": str(mbid), "musicbrainz": "true"}
             for headers in (owner_headers, member_headers, admin_headers):
                 assert client.get(access, headers=headers, params=alias).json() == {
                     "can_edit": False,
