@@ -312,10 +312,40 @@ class OfflineLibraryScreenTest {
 
     @Test
     @SdkSuppress(minSdkVersion = 29)
+    fun homeGenreDiscPlaysMatchingLocalTracksWithoutRecommendations() {
+        val rockOne = importPlayableSample("Северный звук", artist = "Север")
+        val rockTwo = importPlayableSample("Каменный берег", artist = "Берег")
+        val jazz = importPlayableSample("Джаз у окна", artist = "Окно")
+        val database = AutPlayRuntime.database(context)
+        runBlocking {
+            for ((track, genre) in listOf(rockOne to "Rock", rockTwo to "Рок", jazz to "Jazz")) {
+                database.trackMetadataDao().upsert(TrackMetadataEntity(
+                    "legacy-unscoped", track.value, 1,
+                    """{"revision":1,"state":"LOCAL","fields":{"genres":["$genre"]}}""",
+                    null, System.currentTimeMillis(),
+                ))
+            }
+        }
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        val wheel = hasAnyAncestor(hasTestTag("home-wave-wheel"))
+        val rock = hasText(strings.getString(R.string.home_wheel_rock)) and wheel and isSelected()
+        composeRule.onNodeWithTag("home-product-list").performScrollToNode(hasTestTag("home-wave-wheel"))
+        composeRule.waitUntil(15_000) { composeRule.onAllNodes(rock).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNode(rock).assertIsDisplayed().performClick()
+        composeRule.waitUntil(15_000) { PlaybackRuntimeState.state.value.isPlaying }
+        val snapshot = requireNotNull(PlaybackRuntimeState.state.value.queueSnapshotId)
+        val entries = runBlocking { database.queueDao().entries(snapshot, 10) }
+        org.junit.Assert.assertEquals(setOf(rockOne.value, rockTwo.value), entries.map { it.localUserTrackRefId }.toSet())
+        org.junit.Assert.assertTrue(entries.all { it.recommendationAttributionJson == null })
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
     fun homeStartsLocalWaveAndContinuesSameQueueAfterPause() {
         val strings = localizedAppContext(context, AppLanguage.Russian)
         val title = "Ночной берег"
-        val trackId = importPlayableSample(title, artist = "Линия моря")
+        val trackId = importPlayableSample(title, artist = "Линия моря", sample = "tone")
         runBlocking { seedSunsetArtwork(context, AutPlayRuntime.database(context), "legacy-unscoped", trackId.value) }
         scenario = ActivityScenario.launch(MainActivity::class.java)
         val start = hasTestTag("home-my-wave") and isEnabled()
@@ -326,6 +356,12 @@ class OfflineLibraryScreenTest {
         val hero = hasAnyAncestor(hasTestTag("home-playback-hero"))
         val pause = hasContentDescription(strings.getString(R.string.action_pause)) and hero
         composeRule.waitUntil(10_000) { composeRule.onAllNodes(pause).fetchSemanticsNodes().isNotEmpty() }
+        val rhythm = app.autplay.playback.HomePlaybackRhythm
+        if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            composeRule.waitUntil(10_000) { rhythm.state.value.level > .08f }
+        } else {
+            composeRule.runOnIdle { org.junit.Assert.assertFalse(rhythm.isObserved) }
+        }
         val unlockedAt = if (physicalPlaybackProbeEnabled()) physicalPlaybackLockCycle() else {
             requireNotNull(scenario).moveToState(Lifecycle.State.CREATED).moveToState(Lifecycle.State.RESUMED)
             null
@@ -345,6 +381,7 @@ class OfflineLibraryScreenTest {
         saveUiScreenshot("home-artist-glow")
         composeRule.onNode(pause).performClick()
         composeRule.waitUntil(10_000) { !PlaybackRuntimeState.state.value.isPlaying }
+        composeRule.waitUntil(10_000) { rhythm.state.value == app.autplay.playback.PlaybackPulse() }
         composeRule.onNodeWithTag("home-wave-wheel").assertIsDisplayed()
         composeRule.onNode(artist).assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("collection-details").assertExists()
@@ -352,16 +389,19 @@ class OfflineLibraryScreenTest {
         scenario?.close()
         runBlocking { stopPlaybackService() }
         scenario = ActivityScenario.launch(MainActivity::class.java)
-        composeRule.waitUntil(15_000) { composeRule.onAllNodes(start).fetchSemanticsNodes().isNotEmpty() }
-        val resumedSong = hasText(title) and hasTestTag("home-track-title")
+        val titleArea = hasTestTag("home-track-title")
+        val resumedSong = hasText(title) and (titleArea or hasAnyAncestor(titleArea))
         composeRule.waitUntil(15_000) { composeRule.onAllNodes(resumedSong).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("home-product-list").performScrollToNode(resumedSong)
         composeRule.onNode(resumedSong).assertIsDisplayed()
         composeRule.onNodeWithTag("home-wave-wheel").assertIsDisplayed()
-        composeRule.onNodeWithTag("home-track-carousel").assertDoesNotExist()
         composeRule.onNodeWithTag("persistent-mini-player").assertDoesNotExist()
+        org.junit.Assert.assertFalse(PlaybackRuntimeState.state.value.isPlaying)
         saveUiScreenshot("home-review-ready")
-        composeRule.onNode(start).performClick()
+        val play = hasContentDescription(strings.getString(R.string.action_play)) and hero and isEnabled()
+        val resume = start or play
+        composeRule.waitUntil(15_000) { composeRule.onAllNodes(resume).fetchSemanticsNodes().size == 1 }
+        composeRule.onNode(resume).performClick()
         composeRule.waitUntil(15_000) { PlaybackRuntimeState.state.value.isPlaying }
         composeRule.onNode(pause).assertIsDisplayed()
         composeRule.onNodeWithTag("home-track-carousel").assertIsDisplayed()
@@ -722,7 +762,12 @@ class OfflineLibraryScreenTest {
     }
 
     @androidx.annotation.RequiresApi(29)
-    private fun importPlayableSample(title: String, binding: app.autplay.application.sync.ClientEventBinding? = null, artist: String = "AutPlay"): LocalId {
+    private fun importPlayableSample(
+        title: String,
+        binding: app.autplay.application.sync.ClientEventBinding? = null,
+        artist: String = "AutPlay",
+        sample: String? = null,
+    ): LocalId {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val trackId = LocalId.random()
         val resolver = context.contentResolver
@@ -733,7 +778,7 @@ class OfflineLibraryScreenTest {
         }
         val audio = requireNotNull(resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, metadata))
         waveSamples += audio
-        val sampleName = if (physicalPlaybackProbeEnabled()) "physical-lock" else "process-home"
+        val sampleName = if (physicalPlaybackProbeEnabled()) "physical-lock" else sample ?: "process-home"
         val fixture = Uri.parse("content://${instrumentation.context.packageName}.readable/audio/$sampleName")
         requireNotNull(resolver.openInputStream(fixture)).use { input ->
             requireNotNull(resolver.openOutputStream(audio)).use { output -> input.copyTo(output) }
@@ -1218,6 +1263,92 @@ class OfflineLibraryScreenTest {
         }
         composeRule.onNodeWithTag("home-close-wave").assertDoesNotExist()
         Unit
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun shufflePlaylistPlaysAllOccurrencesAndPreservesSavedOrder(): Unit = runBlocking {
+        val names = listOf("Перед поездкой", "В дороге")
+        val tracks = names.map { importPlayableSample(it).value }
+        val db = AutPlayRuntime.database(context)
+        val pages = seedCollectionPages(context, db, "legacy-unscoped", tracks, names)
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        val savedOrder = db.playlistDao().activeEntryList(pages.playlist, 10)
+        val savedTracks = savedOrder.map { it.localUserTrackRefId }
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Playlists")
+        val tile = "library-playlist:${pages.playlist}"
+        composeRule.waitUntil(15_000) { composeRule.onAllNodesWithTag(tile).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag(tile).performClick()
+        composeRule.waitUntil(15_000) { composeRule.onAllNodesWithTag("playlist-shuffle").fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("playlist-shuffle").performClick()
+        composeRule.waitUntil(15_000) {
+            PlaybackRuntimeState.state.value.isPlaying &&
+                runBlocking { db.queueDao().activeSnapshotOnce()?.sourceContextId == pages.playlist }
+        }
+        val snapshot = requireNotNull(db.queueDao().activeSnapshotOnce())
+        val entries = db.queueDao().entries(snapshot.queueSnapshotId, 10)
+        val queuedTracks = entries.map { it.localUserTrackRefId }
+        org.junit.Assert.assertNotEquals(savedTracks, queuedTracks)
+        org.junit.Assert.assertEquals(savedTracks.groupingBy { it }.eachCount(), queuedTracks.groupingBy { it }.eachCount())
+        org.junit.Assert.assertEquals(entries[0].queueEntryId, snapshot.currentEntryId)
+
+        val owner = ServicePlaybackSessionOwner(context)
+        owner.dispatch(PlaybackCommand.Next)
+        composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.queueEntryId == entries[1].queueEntryId }
+        owner.dispatch(PlaybackCommand.Previous)
+        composeRule.waitUntil(10_000) { PlaybackRuntimeState.state.value.queueEntryId == entries[0].queueEntryId }
+        org.junit.Assert.assertEquals(savedOrder, db.playlistDao().activeEntryList(pages.playlist, 10))
+        composeRule.onNodeWithTag("collection-details").assertIsDisplayed()
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun nowPlayingOpensAlbumAndSelectingAnotherTrackStaysInAlbum(): Unit = runBlocking {
+        val names = listOf("Перед рассветом", "После рассвета")
+        val tracks = names.map { importPlayableSample(it).value }
+        val db = AutPlayRuntime.database(context)
+        val pages = seedCollectionPages(context, db, "legacy-unscoped", tracks, names, seedPlaylist = false)
+        val repository = app.autplay.application.library.CoreProductRepository(db)
+        val identity = requireNotNull(repository.albumTrackIdentity(tracks[1], null))
+        org.junit.Assert.assertEquals(pages.album, repository.releaseForPlaybackTrack(identity, null, null)?.localReleaseId)
+        val strings = localizedAppContext(context, AppLanguage.Russian)
+        val active = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,
+            strings.getString(R.string.album_current_track))
+        fun awaitPlaying(index: Int) = composeRule.waitUntil(15_000) {
+            PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == tracks[index] }
+        }
+        fun awaitTag(tag: String) = composeRule.waitUntil(15_000) {
+            composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
+        }
+        val firstTag = "album-track-${pages.albumEntries.first()}"
+        val secondTag = "album-track-${pages.albumEntries.last()}"
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        waitForNavigation(strings.getString(R.string.nav_library)).performClick()
+        openLibraryOverviewSection("Albums")
+        val albumTag = "library-album:${pages.album}"
+        awaitTag(albumTag)
+        composeRule.onNodeWithTag(albumTag).performClick()
+        awaitTag(secondTag)
+        composeRule.onNodeWithTag(secondTag).performClick()
+        awaitPlaying(1)
+        val originalQueue = requireNotNull(PlaybackRuntimeState.state.value.queueSnapshotId)
+        composeRule.onNodeWithTag("mini-player-track", useUnmergedTree = true).performTouchInput { click() }
+        awaitTag("player-track-title")
+        composeRule.onNodeWithTag("player-track-title").performClick()
+        awaitTag(secondTag)
+        composeRule.onNodeWithTag(secondTag).assert(active)
+        org.junit.Assert.assertEquals(originalQueue, PlaybackRuntimeState.state.value.queueSnapshotId)
+
+        val first = composeRule.onNodeWithTag(firstTag)
+        composeRule.onNodeWithTag("collection-details").performScrollToNode(hasTestTag(firstTag))
+        first.performClick()
+        awaitPlaying(0)
+        composeRule.waitUntil(10_000) { composeRule.onAllNodes(hasTestTag(firstTag) and active).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("collection-details").assertIsDisplayed()
+        composeRule.onNodeWithTag("now-playing-panel").assertDoesNotExist()
+        org.junit.Assert.assertEquals(pages.album, db.queueDao().activeSnapshotOnce()?.sourceContextId)
     }
 
     @Test

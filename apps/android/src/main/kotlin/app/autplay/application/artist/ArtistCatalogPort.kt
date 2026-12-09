@@ -168,15 +168,24 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
         val catalog = if (personal) dao.observeOwnedArtists(profile.artistStorageScope, Int.MAX_VALUE)
             else dao.observeAccessibleArtists(profile.artistStorageScope, Int.MAX_VALUE)
         return combine(catalog, dao.libraryTracksWithoutArtistCredit(profile.artistStorageScope, personal)) { rows, tracks ->
+            val context = currentCoroutineContext()
+            val namedTracks = tracks.map { row ->
+                context.ensureActive()
+                namedTrack(row)
+            }
+            val commaArtists = CommaArtistCredits(
+                rows.filter { it.identityStatus != "PROVISIONAL" }.map { it.name },
+                rows.map { it.name } + namedTracks.mapNotNull { it.artist },
+            )
             val catalogNames = rows.flatMap { row ->
-                val names = if (row.identityStatus == "PROVISIONAL") displayArtists(row.name) else listOf(artistDisplayName(row.name))
+                val names = if (row.identityStatus == "PROVISIONAL") displayArtists(row.name, commaArtists) else listOf(artistDisplayName(row.name))
                 names.filterNot { name ->
                     row.identityStatus == "PROVISIONAL" && isUnresolvedArtistName(name) &&
                         row.countryCode.isNullOrBlank() && row.disambiguation.isNullOrBlank() &&
                         (row.artistType == null || row.artistType == "UNKNOWN")
                 }.map { name -> Triple(name, row, names.size == 1) }
             }.groupBy { nameKey(it.first) }
-            val tags = groupUncreditedTracks(tracks)
+            val tags = groupUncreditedTracks(namedTracks, commaArtists)
             val result = mutableListOf<ArtistGroup>()
             for (key in catalogNames.keys + tags.keys) {
                 val credits = catalogNames[key].orEmpty()
@@ -231,26 +240,30 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
         }.flowOn(Dispatchers.Default)
     }
 
+    private fun namedTrack(row: LibraryArtistTrack): LibraryArtistTrack {
+        // Reuse text normalization across aliases while retaining every original track reference.
+        val metadata = row.copy(trackId = "", recordingId = null)
+        val names = normalizedTrackNames.get(metadata) ?: trackNames(
+            row.nameInput, row.artist, row.title, row.hasTitle, row.hasArtist,
+            row.cleanSourceTitle, row.cleanSourceArtist,
+            projectedSourceTitle = row.projectedSourceTitle, displayOnly = true,
+        ).also { normalizedTrackNames.put(metadata, it) }
+        return row.copy(title = names.title, artist = names.artist)
+    }
+
     private suspend fun groupUncreditedTracks(
         tracks: List<LibraryArtistTrack>,
+        commaArtists: CommaArtistCredits,
     ): Map<String, List<Pair<String, LibraryArtistTrack>>> {
         val artistsByCredit = LruCache<String, List<Pair<String, String>>>(512)
         val groups = mutableMapOf<String, MutableList<Pair<String, LibraryArtistTrack>>>()
         val context = currentCoroutineContext()
-        for (row in tracks) {
+        for (track in tracks) {
             context.ensureActive()
-            // Reuse text normalization across aliases while retaining every original track reference.
-            val metadata = row.copy(trackId = "", recordingId = null)
-            val names = normalizedTrackNames.get(metadata) ?: trackNames(
-                row.nameInput, row.artist, row.title, row.hasTitle, row.hasArtist,
-                row.cleanSourceTitle, row.cleanSourceArtist,
-                projectedSourceTitle = row.projectedSourceTitle, displayOnly = true,
-            ).also { normalizedTrackNames.put(metadata, it) }
-            val credit = names.artist.orEmpty()
-            val artists = artistsByCredit.get(credit) ?: displayArtists(credit)
+            val credit = track.artist.orEmpty()
+            val artists = artistsByCredit.get(credit) ?: displayArtists(credit, commaArtists)
                 .filterNot(::isUnresolvedArtistName).map { nameKey(it) to it }
                 .also { artistsByCredit.put(credit, it) }
-            val track = row.copy(title = names.title, artist = names.artist)
             for ((key, name) in artists) {
                 groups.getOrPut(key, ::mutableListOf).add(name to track)
             }
@@ -308,12 +321,11 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
         groups: List<ArtistGroup>,
     ): List<ArtistSummary> {
         val byCredit = credits.flatMap { row ->
-            val names = displayArtists(row.name).map(::nameKey)
-            groups.filter { row.serverArtistId in it.ids }.sortedBy { names.indexOf(nameKey(it.artist.name)) }
+            orderedPerformers(row.name, groups.filter { row.serverArtistId in it.ids }.map { it.artist })
         }
         val tagged = groups.filter { group -> group.extraTracks.any { it.trackId == trackId } }
         val raw = tagged.firstOrNull()?.extraTracks?.firstOrNull { it.trackId == trackId }?.artist
-        return (byCredit.map { it.artist } + orderedPerformers(raw, tagged.map { it.artist })).distinctBy { it.key }
+        return (byCredit + orderedPerformers(raw, tagged.map { it.artist })).distinctBy { it.key }
     }
 
     fun search(profile: ServerProfileId, query: String, personal: Boolean = false): Flow<List<ArtistSummary>> =
@@ -425,7 +437,8 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
 
     private fun orderedPerformers(credit: String?, artists: List<ArtistSummary>): List<ArtistSummary> {
         if (artists.size < 2) return artists
-        val order = displayArtists(credit.orEmpty()).map(::artistSearchKey)
+        val order = displayArtists(credit.orEmpty(), CommaArtistCredits(artists.map { it.name }, emptyList()))
+            .map(::artistSearchKey)
         return artists.sortedBy { order.indexOf(artistSearchKey(it.name)).takeIf { i -> i >= 0 } ?: Int.MAX_VALUE }
     }
 

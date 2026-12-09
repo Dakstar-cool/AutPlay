@@ -148,7 +148,13 @@ internal fun CoreProductRouteRenderer(
             onlinePlaybackError = onlinePlayback?.error,
             onTransferOnlinePlayback = { scope.launch { playbackOwner?.dispatch(PlaybackCommand.TransferOnline) } },
             swipeTargets = homeSwipeTargets,
-            onOpenRelease = { actions.openDetail(DetailTarget(DetailKind.Release, it)) },
+            onOpenRelease = { id ->
+                val release = homeState.releases.firstOrNull { it.id == id }
+                val target = if (release?.catalogueOnly == true) {
+                    DetailTarget(DetailKind.CatalogRelease, id, release.title, release.artist)
+                } else DetailTarget(DetailKind.Release, id)
+                actions.openDetail(target)
+            },
         )
         UiDestination.Search -> SearchProductScreen(
             state = searchState,

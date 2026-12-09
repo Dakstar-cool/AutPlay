@@ -91,22 +91,31 @@ class SyncCoordinator(
     private val transport: SyncTransport,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val token: () -> String = { UUID.randomUUID().toString() },
+    private val recoverMusicReset: (suspend (ClientEventBinding) -> ClientEventBinding)? = null,
     private val afterSync: (ClientEventBinding) -> Unit = {},
 ) {
     suspend fun run(binding: ClientEventBinding): Boolean = runForWorker(binding) == SyncRunOutcome.COMPLETE
 
-    suspend fun runForWorker(binding: ClientEventBinding): SyncRunOutcome {
-        val cursor = requireCursor(binding)
+    suspend fun runForWorker(initialBinding: ClientEventBinding): SyncRunOutcome {
+        val initialCursor = requireCursor(initialBinding)
         val attemptStartedAt = nowMs()
-        val profile = binding.serverProfileId.value
+        val profile = initialBinding.serverProfileId.value
         val previousStatus = database.syncDao().runtimeStatus(profile)
-        val lastSuccess = lastSuccessfulExchange(previousStatus, cursor.lastSyncAtMs)
+        val lastSuccess = lastSuccessfulExchange(previousStatus, initialCursor.lastSyncAtMs)
         suspend fun recordAttempt(error: String? = null, successAt: Long? = lastSuccess) =
             database.syncDao().upsertRuntimeStatus(SyncRuntimeStatusEntity(profile, error, attemptStartedAt, successAt))
 
         try {
-            transport.bind(binding)
+            val binding = try {
+                transport.bind(initialBinding)
+                initialBinding
+            } catch (reset: MusicResetRequiredException) {
+                val recovery = recoverMusicReset ?: throw reset
+                recovery(initialBinding).also { transport.bind(it) }
+            }
+            val cursor = requireCursor(binding)
             database.withWriteTransaction {
+                requireCurrentJournal(cursor)
                 database.journalDao().recoverUnboundJournal(cursor.journalLineageId)
             }
             var pushed: Int
@@ -216,6 +225,7 @@ class SyncCoordinator(
             throw IllegalStateException("JOURNAL_RESET_REQUIRED")
         }
         database.withWriteTransaction {
+            requireCurrentJournal(cursor)
             leased.forEach { event ->
                 val ack = acknowledgements[event.eventId]
                 val outcome = ack?.let { if (it.outcome == "DUPLICATE") it.originalOutcome ?: "REJECTED" else it.outcome }
@@ -266,6 +276,7 @@ class SyncCoordinator(
 
     private suspend fun resetSnapshot(cursor: SyncCursorEntity) {
         database.withWriteTransaction {
+            requireCurrentJournal(cursor)
             database.syncDao().upsertCursor(cursor.copy(bootstrapState = "RESET_REQUIRED", updatedAtMs = nowMs()))
             database.syncDao().upsertBootstrapState(SyncBootstrapStateEntity(
                 cursor.serverProfileId, null, null, null, "RESET_REQUIRED", nowMs(),
@@ -283,6 +294,7 @@ class SyncCoordinator(
             // local Journal facts, but restart this incomplete snapshot from a fresh first page.
             if (bootstrap?.snapshotId == null) throw error
             database.withWriteTransaction {
+                requireCurrentJournal(cursor)
                 database.syncDao().upsertBootstrapState(SyncBootstrapStateEntity(
                     binding.serverProfileId.value, null, null, null, "RESET_REQUIRED", nowMs(),
                 ))
@@ -294,11 +306,13 @@ class SyncCoordinator(
         }
         if (page.events.any { !isProjectionSupported(it) }) {
             database.withWriteTransaction {
+                requireCurrentJournal(cursor)
                 page.events.filterNot(::isProjectionSupported).forEach { event -> database.syncDao().defer(DeferredServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, event.eventType, event.schemaVersion, event.payloadJson, nowMs(), "UPGRADE_REQUIRED")) }
             }
             return DrainOutcome(false, "UPGRADE_REQUIRED")
         }
         val applied = database.withWriteTransaction {
+            requireCurrentJournal(cursor)
             if (awaitsCreateAck(cursor, page.events)) return@withWriteTransaction false
             applyEvents(binding, page.events)
             database.syncDao().upsertBootstrapState(SyncBootstrapStateEntity(
@@ -328,6 +342,7 @@ class SyncCoordinator(
         if (unsupported.isNotEmpty()) {
             // Preserve evidence but fail closed: cursor must not skip a page this client cannot apply.
             database.withWriteTransaction {
+                requireCurrentJournal(cursor)
                 unsupported.forEach { event ->
                     database.syncDao().defer(DeferredServerEventEntity(binding.serverProfileId.value, event.eventId, event.sequence, event.eventType, event.schemaVersion, event.payloadJson, nowMs(), "UNKNOWN_EVENT_VERSION"))
                 }
@@ -335,6 +350,7 @@ class SyncCoordinator(
             return "UPGRADE_REQUIRED"
         }
         return database.withWriteTransaction {
+            requireCurrentJournal(cursor)
             if (awaitsCreateAck(cursor, page.events)) return@withWriteTransaction "PUSH_DRAIN_PENDING"
             applyEvents(binding, page.events)
             database.syncDao().upsertCursor(cursor.copy(
@@ -918,6 +934,12 @@ class SyncCoordinator(
                 .filter { it.deviceSequence <= safeThrough }
             if (rows.isNotEmpty()) database.journalDao().deleteTerminal(rows.map { it.eventId })
             database.syncDao().compactTombstones(binding.serverProfileId.value, nowMs())
+        }
+    }
+
+    private suspend fun requireCurrentJournal(cursor: SyncCursorEntity) {
+        check(database.syncDao().cursor(cursor.serverProfileId)?.journalLineageId == cursor.journalLineageId) {
+            "SYNC_JOURNAL_CHANGED"
         }
     }
 

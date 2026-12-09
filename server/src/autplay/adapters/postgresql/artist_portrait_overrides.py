@@ -1,17 +1,17 @@
-"""Server-wide artist portraits curated from the Sona owner's library."""
+"""Write-once server-wide artist portraits from authenticated users' track covers."""
 
 from datetime import UTC, datetime
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import delete, text
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.catalog_images import image_bytes
 from autplay.adapters.postgresql.models.catalogue_context import CatalogBrowsePageRow
 from autplay.application.music_library import MusicError
-from autplay.domain.auth import AccountRole, Principal
+from autplay.domain.auth import Principal
 from autplay.domain.track_metadata import MUZMO_PLACEHOLDER_ARTWORK_SHA256
 
 
@@ -33,7 +33,6 @@ _COVERS = f"""
       AND md.document#>>'{{artwork_source,source}}' IN
           ('PUBLIC_CATALOG', 'MUSICBRAINZ', 'SOURCE_NATIVE', 'EMBEDDED')
       AND md.artwork_sha256 <> '{MUZMO_PLACEHOLDER_ARTWORK_SHA256}'
-      AND octet_length(art.content)<=1048576
       AND (substring(art.content from 1 for 3)=decode('ffd8ff','hex')
            OR substring(art.content from 1 for 8)=decode('89504e470d0a1a0a','hex'))
 """
@@ -42,13 +41,6 @@ _COVERS = f"""
 class ArtistPortraitOverrides:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self.sessions = sessions
-
-    @staticmethod
-    def _require_owner(actor: Principal) -> None:
-        if actor.role is not AccountRole.OWNER:
-            raise MusicError(
-                "artist_portrait_forbidden", "Only the Sona owner can edit portraits.", 403
-            )
 
     @staticmethod
     def _artist(session: Session, identity: UUID, musicbrainz: bool) -> UUID | None:
@@ -81,6 +73,14 @@ class ArtistPortraitOverrides:
             row = session.get(CatalogBrowsePageRow, _key(artist)) if artist else None
             return image_bytes(session, row.document) if row else None
 
+    def access(self, identity: UUID, musicbrainz: bool) -> dict[str, bool]:
+        with self.sessions() as session:
+            artist = self._artist(session, identity, musicbrainz)
+            locked = (
+                artist is not None and session.get(CatalogBrowsePageRow, _key(artist)) is not None
+            )
+            return {"can_edit": artist is not None and not locked, "locked": locked}
+
     def choices(
         self,
         actor: Principal,
@@ -89,12 +89,18 @@ class ArtistPortraitOverrides:
         offset: int,
         limit: int,
     ) -> dict[str, object]:
-        self._require_owner(actor)
         with self.sessions() as session:
             artist = self._artist(session, identity, musicbrainz)
             if artist is None:
-                return {"items": [], "selected_sha256": None, "next_offset": None}
+                return {"items": [], "selected_sha256": None, "next_offset": None, "locked": False}
             current = session.get(CatalogBrowsePageRow, _key(artist))
+            if current is not None:
+                return {
+                    "items": [],
+                    "selected_sha256": current.document.get("image_sha256"),
+                    "next_offset": None,
+                    "locked": True,
+                }
             rows = (
                 session.execute(
                     text(f"""
@@ -116,8 +122,9 @@ class ArtistPortraitOverrides:
             )
             return {
                 "items": [dict(row) for row in rows[:limit]],
-                "selected_sha256": current.document.get("image_sha256") if current else None,
+                "selected_sha256": None,
                 "next_offset": offset + limit if len(rows) > limit else None,
+                "locked": False,
             }
 
     def choose(
@@ -128,11 +135,13 @@ class ArtistPortraitOverrides:
         track_ref: UUID,
         sha: str,
     ) -> None:
-        self._require_owner(actor)
         with self.sessions.begin() as session:
             artist = self._artist(session, identity, musicbrainz)
             if artist is None:
                 raise self._unavailable()
+            key = _key(artist)
+            if session.get(CatalogBrowsePageRow, key) is not None:
+                raise self.locked()
             match = session.scalar(
                 text(f"""
                 SELECT sha256 FROM ({_COVERS}) matches WHERE track_ref_id=:track AND sha256=:sha
@@ -141,31 +150,22 @@ class ArtistPortraitOverrides:
             )
             if match is None:
                 raise self._unavailable()
-            statement = insert(CatalogBrowsePageRow).values(
-                page_key=_key(artist),
-                document={"image_sha256": match},
-                observed_at=datetime.now(UTC),
-            )
-            session.execute(
-                statement.on_conflict_do_update(
-                    index_elements=[CatalogBrowsePageRow.page_key],
-                    set_={
-                        "document": statement.excluded.document,
-                        "observed_at": statement.excluded.observed_at,
-                    },
+            inserted = session.scalar(
+                insert(CatalogBrowsePageRow)
+                .values(
+                    page_key=key, document={"image_sha256": match}, observed_at=datetime.now(UTC)
                 )
+                .on_conflict_do_nothing(index_elements=[CatalogBrowsePageRow.page_key])
+                .returning(CatalogBrowsePageRow.page_key)
             )
+            if inserted is None:
+                raise self.locked()
 
-    def reset(self, actor: Principal, identity: UUID, musicbrainz: bool) -> None:
-        self._require_owner(actor)
-        with self.sessions.begin() as session:
-            artist = self._artist(session, identity, musicbrainz)
-            if artist is not None:
-                session.execute(
-                    delete(CatalogBrowsePageRow).where(
-                        CatalogBrowsePageRow.page_key == _key(artist)
-                    )
-                )
+    @staticmethod
+    def locked() -> MusicError:
+        return MusicError(
+            "artist_portrait_locked", "This artist cover has already been fixed.", 409
+        )
 
     @staticmethod
     def _unavailable() -> MusicError:

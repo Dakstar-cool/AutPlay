@@ -63,6 +63,7 @@ private val decodedImages = object : LruCache<String, CachedBitmap>(
     override fun sizeOf(key: String, value: CachedBitmap) = value.bitmap.allocationByteCount
 }
 private const val COVER_TTL = 604_800_000L
+private const val METADATA_COVER_MAX_BYTES = 2_097_152
 
 @Composable
 internal fun rememberCatalogCover(id: String?, portrait: Boolean = false): Painter? =
@@ -151,8 +152,8 @@ private suspend fun awaitCatalogArtwork(fetch: suspend () -> ByteArray): ByteArr
     return null
 }
 
-internal fun decodeCover(bytes: ByteArray): Bitmap? {
-    if (bytes.size !in 1..1_048_576) return null
+internal fun decodeCover(bytes: ByteArray, maxBytes: Int = 1_048_576): Bitmap? {
+    if (bytes.size !in 1..maxBytes) return null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth !in 1..2048 || bounds.outHeight !in 1..2048) return null
@@ -214,8 +215,8 @@ internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap
                 lock.withLock {
                     try {
                         val memory = decodedImages.get(cacheKey)
-                        value = memory?.bitmap ?: file.takeIf { it.isFile && it.length() in 1..1_048_576 }
-                            ?.readBytes()?.let(::decodeCover)?.also {
+                        value = memory?.bitmap ?: file.takeIf { it.isFile && it.length() in 1..METADATA_COVER_MAX_BYTES }
+                            ?.readBytes()?.let { decodeCover(it, METADATA_COVER_MAX_BYTES) }?.also {
                                 decodedImages.put(cacheKey, CachedBitmap(it, file.lastModified()))
                             }
                         val checked = portraitChecks.get(cacheKey)
@@ -230,7 +231,7 @@ internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap
                             decodedImages.remove(cacheKey)
                             value = null
                         } else {
-                            val bitmap = decodeCover(bytes) ?: return@withLock
+                            val bitmap = decodeCover(bytes, METADATA_COVER_MAX_BYTES) ?: return@withLock
                             directory.mkdirs()
                             val temp = File.createTempFile("portrait-", ".tmp", directory)
                             try {
@@ -393,7 +394,7 @@ internal fun rememberMetadataBitmap(
                     if (path == null) return null
                     val file = File(path)
                     val root = File(context.filesDir, "metadata-art").canonicalPath + File.separator
-                    return if (file.canonicalPath.startsWith(root) && file.isFile && file.length() in 1..2_097_152)
+                    return if (file.canonicalPath.startsWith(root) && file.isFile && file.length() in 1..METADATA_COVER_MAX_BYTES)
                         BitmapFactory.decodeFile(file.path) else null
                 }
                 try {
@@ -404,7 +405,7 @@ internal fun rememberMetadataBitmap(
                                 val bytes = AutPlayRuntime.serverFeatures(context, binding).metadataArtwork(ref, sha)
                                 if (previewOnly) {
                                     val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
-                                    if (digest == sha) decodeCover(bytes) else null
+                                    if (digest == sha) decodeCover(bytes, METADATA_COVER_MAX_BYTES) else null
                                 } else {
                                     TrackMetadataRepository(context, database).storeArtwork(profile, bytes, sha)
                                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)

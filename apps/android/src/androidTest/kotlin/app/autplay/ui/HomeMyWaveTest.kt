@@ -230,7 +230,7 @@ class HomeMyWaveTest {
         compose.runOnIdle { assertEquals(1, starts) }
     }
 
-    @Test fun wheelMixesCardsAndOnlyExplicitPlayStartsAMix() {
+    @Test fun selectedWheelDiscPlaysAndUnavailableDiscExplainsWhyItCannotPlay() {
         val order = mutableStateOf(listOf("rock", "focus", "sleep", "pop", "energy"))
         val rock = app.autplay.application.recommendation.HomeWheelMix("rock", "pack", setOf("a", "b"))
         val played = mutableListOf<app.autplay.application.recommendation.HomeWheelMix>()
@@ -239,7 +239,7 @@ class HomeMyWaveTest {
         }
         val label = context.getString(R.string.home_wheel_rock)
         compose.onNodeWithText(label).assertIsSelected()
-        compose.onNodeWithText(context.getString(R.string.home_wheel_play, label)).performClick()
+        compose.onNodeWithText(label).performClick()
         compose.runOnIdle {
             assertEquals(listOf(rock), played)
             order.value = order.value.reversed()
@@ -247,7 +247,8 @@ class HomeMyWaveTest {
         val focus = context.getString(R.string.home_context_focus)
         compose.onNodeWithText(focus).performClick()
         compose.onNodeWithText(focus).assertIsSelected()
-        compose.onNodeWithText(context.getString(R.string.home_wheel_preview)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.home_wheel_unavailable)).assertIsDisplayed()
+        compose.onNodeWithText(focus).performClick()
         compose.onNodeWithTag("home-wave-wheel").performTouchInput { swipeLeft() }
         compose.runOnIdle { assertEquals(1, played.size) }
     }

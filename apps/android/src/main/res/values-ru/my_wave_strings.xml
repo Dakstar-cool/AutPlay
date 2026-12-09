@@ -5,7 +5,7 @@
     <string name="home_my_wave_syncing">Библиотека синхронизируется. Попробуйте запустить воспроизведение, когда появятся первые треки.</string>
     <string name="home_wheel_sleep">Перед сном</string>
     <string name="home_wheel_play">Слушать · %1$s</string>
-    <string name="home_wheel_unavailable">Сейчас для этой подборки нет доступных рекомендаций.</string>
+    <string name="home_wheel_unavailable">Для этой подборки пока недостаточно подходящих треков.</string>
     <string name="home_wheel_calm">Спокойствие</string>
     <string name="home_wheel_pop">Поп</string>
     <string name="home_wheel_rock">Рок</string>

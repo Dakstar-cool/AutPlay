@@ -20,6 +20,7 @@
     <string name="wave_push_failed">The background notification service could not connect. Check its settings and try again.</string>
     <string name="wave_push_disable">Turn off background notifications</string>
     <string name="android_update_title">AutPlay update available</string>
+    <string name="android_update_highlights">What’s new</string>
     <string name="android_update_message">Version %1$s is available. Install the update?</string>
     <string name="android_update_download">Update</string>
     <string name="android_update_stay">Stay on this version</string>

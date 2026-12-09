@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -30,6 +31,35 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PlaylistBrowseRoomTest {
+    @Test fun membershipTracksActiveEntriesAndIsScopedToThePlaylistOwner(): Unit = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "playlist-membership-${LocalId.random().value}.db"
+        val db = AutPlayDatabase.open(context, name)
+        try {
+            val playlist = PlaylistEntity("playlist", null, "Playlist", null, "PRIVATE", "MANUAL",
+                null, null, "LOCAL_ONLY", null, 0, 1, 1, null)
+            db.playlistDao().insertPlaylist(playlist)
+            db.libraryDao().upsertTrackRef(UserTrackRefEntity("track", null, null, null, "UNRESOLVED",
+                "Track", "Artist", null, 120_000, null, "LOCAL_ONLY", null, 0, 1, 1, null))
+            val entry = PlaylistEntryEntity("first", null, "playlist", "track", "a", "a", null, 1,
+                "LOCAL_ONLY", null, 0, null)
+            val repo = LibraryVerticalSliceRepository(db)
+            val memberships = repo.containingPlaylists(null, "track")
+            assertTrue(memberships.first().isEmpty())
+            db.playlistDao().upsertEntries(listOf(entry, entry.copy(localPlaylistEntryId = "second",
+                positionKey = "b", activePositionKey = "b")))
+            assertEquals(setOf("playlist"), memberships.first())
+            assertTrue(repo.containingPlaylists("other-account", "track").first().isEmpty())
+            db.playlistDao().upsertEntry(entry.copy(activePositionKey = null, removedAtMs = 2))
+            assertEquals(setOf("playlist"), memberships.first())
+            db.playlistDao().upsertPlaylist(playlist.copy(deletedAtMs = 3))
+            assertTrue(memberships.first().isEmpty())
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun boundedPagesAndCompleteActionsPreserveOccurrences() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "playlist-browse-${LocalId.random().value}.db"

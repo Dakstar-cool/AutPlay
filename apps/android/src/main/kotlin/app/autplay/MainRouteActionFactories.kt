@@ -511,9 +511,13 @@ internal fun buildManualPlaylistActions(
     scope: CoroutineScope,
     binding: () -> ClientEventBinding?,
     sliceRepository: LibraryVerticalSliceRepository,
+    playlistProfileId: String?,
+    trackTitle: suspend (String) -> String?,
     reportError: (String) -> Unit,
     playEntry: (String) -> Unit = {},
 ): ManualPlaylistActions = ManualPlaylistActions(
+    containingPlaylists = { trackId -> sliceRepository.containingPlaylists(playlistProfileId, trackId) },
+    trackTitle = trackTitle,
     create = { name, description ->
         scope.launch {
             runCatching {

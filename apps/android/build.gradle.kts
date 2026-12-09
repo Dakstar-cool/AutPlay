@@ -74,8 +74,8 @@ android {
         manifestPlaceholders["musicShareHost"] = qaAppLinksHost ?: "api.autplay.win"
         minSdk = 26
         targetSdk = 36
-        versionCode = 53
-        versionName = "1.1.4"
+        versionCode = 54
+        versionName = "1.1.5"
         releaseVersionCodeOverride?.let { versionCode = it }
         releaseVersionNameOverride?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

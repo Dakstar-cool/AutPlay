@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
 from autplay.application.catalog_downloads import CatalogDownloads
 from autplay.application.music_discovery import MusicDiscoveryService
-from autplay.domain.auth import AccountRole, Principal
+from autplay.domain.auth import Principal
 from autplay.domain.music_discovery import MusicDiscoveryKind
 from autplay.entrypoints.music_http import MusicRoute
 from autplay.runtime.http import ApiError
@@ -137,8 +137,14 @@ def create_music_discovery_router(
         portrait_store = portraits
 
         @router.get("/artist-portraits/access")
-        def portrait_access(request: Request) -> dict[str, bool]:
-            return {"can_edit": principal(request).role is AccountRole.OWNER}
+        def portrait_access(
+            artist_id: UUID | None = None, musicbrainz: bool = False
+        ) -> dict[str, bool]:
+            return (
+                {"can_edit": True}
+                if artist_id is None
+                else portrait_store.access(artist_id, musicbrainz)
+            )
 
         @router.get("/artist-portraits/{artist_id}/image")
         def chosen_portrait(artist_id: UUID, musicbrainz: bool = False) -> Response:
@@ -166,12 +172,9 @@ def create_music_discovery_router(
             )
             return Response(status_code=204)
 
-        @router.delete("/artist-portraits/{artist_id}", status_code=204)
-        def reset_portrait(
-            request: Request, artist_id: UUID, musicbrainz: bool = False
-        ) -> Response:
-            portrait_store.reset(principal(request), artist_id, musicbrainz)
-            return Response(status_code=204)
+        @router.delete("/artist-portraits/{artist_id}", status_code=409)
+        def reset_portrait(artist_id: UUID) -> Response:
+            raise portrait_store.locked()
 
     @router.get("/artists/{artist_id}/portrait")
     def artist_portrait(

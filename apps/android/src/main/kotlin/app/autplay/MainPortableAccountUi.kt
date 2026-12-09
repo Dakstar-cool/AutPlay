@@ -31,6 +31,13 @@ internal fun rememberPortableAccountUi(runtime: PortableAccountRuntime, settings
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val status by runtime.state.collectAsState()
+    val resetBinding = settings.activeServerProfileId?.let { profile ->
+        val user = settings.activeUserId
+        val device = settings.deviceId
+        if (user != null && device != null && !settings.accountSignedOut) {
+            app.autplay.application.sync.ClientEventBinding(user, device, profile)
+        } else null
+    }
     var recoveryFile by remember(runtime) { mutableStateOf<ByteArray?>(null) }
     DisposableEffect(runtime) { onDispose { recoveryFile?.fill(0); recoveryFile = null } }
     val importFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -76,7 +83,15 @@ internal fun rememberPortableAccountUi(runtime: PortableAccountRuntime, settings
                 finally { bytes?.fill(0); recoveryFile?.fill(0); recoveryFile = null }
             },
             recoveryCode = runtime.store::recoveryCodeExport,
-            acknowledgeCode = { code -> runtime.store.acknowledgeRecoveryCode(code); runtime.refresh() }), runtime)
+            acknowledgeCode = { code -> runtime.store.acknowledgeRecoveryCode(code); runtime.refresh() },
+            musicReset = resetBinding?.let { binding ->
+                app.autplay.ui.profilepairing.MusicResetActions(
+                    status = { AutPlayRuntime.musicResetStatus(context, binding) },
+                    reset = { operation, expected ->
+                        AutPlayRuntime.resetMusicAccount(context, binding, operation, expected)
+                    },
+                )
+            }), runtime)
 }
 
 /** A one-byte oversize sentinel bounds both stream consumption and allocation on Android API 26. */

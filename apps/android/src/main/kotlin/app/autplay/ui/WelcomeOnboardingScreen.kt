@@ -60,6 +60,7 @@ public fun WelcomeOnboardingScreen(
     initialServer: String? = null,
     onOfflineSignIn: (() -> Unit)? = null,
     serverSignInError: () -> String? = { null },
+    serverConnectionIssue: () -> app.autplay.application.profilepairing.PairingConnectionIssue? = { null },
     allowUnsafeServerQr: Boolean = false,
     signInFooter: @Composable () -> Unit = {},
 ) {
@@ -244,7 +245,9 @@ public fun WelcomeOnboardingScreen(
                 serverSignInError() == "ACCOUNT_DEVICE_LIMIT_REACHED" -> R.string.self_pairing_limit
                 else -> R.string.portable_account_operation_failed
             }
-            Text(stringResource(message), color = MaterialTheme.colorScheme.error)
+            val diagnostic = serverConnectionIssue().takeIf { signingIn && message == R.string.portable_account_operation_failed }
+            if (diagnostic == null) Text(stringResource(message), color = MaterialTheme.colorScheme.error)
+            else app.autplay.ui.profilepairing.PairingConnectionDiagnostic(diagnostic)
         }
         Button(onClick = ::submit, enabled = !saving && ready, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(if (signingIn) R.string.portable_account_sign_in else R.string.onboarding_continue_local))

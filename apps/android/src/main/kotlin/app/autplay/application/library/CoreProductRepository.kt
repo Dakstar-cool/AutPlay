@@ -325,6 +325,41 @@ class CoreProductRepository(
         )
     }
 
+    internal suspend fun albumTrackIdentity(trackRefId: String, profileId: String?): CoreAlbumTrackIdentity? =
+        database.libraryDao().trackRef(trackRefId)
+            ?.takeIf { it.serverProfileId == effectiveProfile(profileId) && it.deletedAtMs == null }
+            ?.let { CoreAlbumTrackIdentity(trackRefId, it.localRecordingId, it.serverRecordingId) }
+
+    internal suspend fun releaseForPlaybackTrack(
+        track: CoreAlbumTrackIdentity,
+        profileId: String?,
+        preferredReleaseId: String?,
+    ): CoreReleaseDetail? {
+        suspend fun containing(id: String) = releaseDetail(id, profileId)?.takeIf { track.findIn(it.tracks) != null }
+        preferredReleaseId?.let { containing(it) }?.let { return it }
+
+        val profile = effectiveProfile(profileId)
+        val catalog = database.catalogProjectionDao()
+        val metadata = database.trackMetadataDao().forTracks(profile, listOf(track.trackRefId)).firstOrNull()?.decoded()
+        val group = metadata?.albumGroup()
+        val releaseMbid = metadata?.text("mb_release_id")
+            ?: group?.releaseId?.takeIf { group.provider == "MUSICBRAINZ" }
+        val editions = catalog.editionsForTracks(profile, listOf(track.trackRefId)).distinctBy { it.releaseId }
+        if (releaseMbid != null) {
+            editions.singleOrNull { it.releaseMbid == releaseMbid }
+                ?.let { containing(editionTargetId(it.releaseId)) }?.let { return it }
+        }
+        group?.let { containing(it.stableId) }?.let { return it }
+        if (releaseMbid == null && group == null) {
+            editions.singleOrNull()?.let { containing(editionTargetId(it.releaseId)) }?.let { return it }
+        }
+
+        val releases = catalog.releasesForTrack(profile, track.trackRefId)
+        val albumName = metadata?.text("album") ?: database.libraryDao().trackRef(track.trackRefId)?.rawAlbum
+        val named = albumName?.let { name -> releases.singleOrNull { it.title.trim().equals(name.trim(), ignoreCase = true) } }
+        return (named ?: releases.singleOrNull())?.let { containing(it.localReleaseId) }
+    }
+
     suspend fun releaseDetail(localReleaseId: String, profileId: String?,
         weeklyRelease: app.autplay.data.local.dao.RecentRelevantReleaseRow? = null): CoreReleaseDetail? {
         if (localReleaseId.startsWith(ARTIST_ALBUM_PREFIX)) {
@@ -550,7 +585,8 @@ class CoreProductRepository(
 
 data class CoreReleaseSummary(val stableId: String, val title: String, val artistName: String?,
     val releaseDateText: String? = null, val ownedTrackCount: Int? = null,
-    val artworkTrackId: String? = null, val mbid: String? = null, val releaseGroup: String? = null)
+    val artworkTrackId: String? = null, val mbid: String? = null, val releaseGroup: String? = null,
+    val catalogueOnly: Boolean = false)
 internal fun withoutPortablePreferenceReplays(
     entries: List<CoreLibraryEntrySummary>, ownerUserId: String?,
 ): List<CoreLibraryEntrySummary> {
@@ -628,6 +664,19 @@ data class CoreReleaseDetail(
     val artworkTrackId: String? = null,
     val releaseMbid: String? = null,
 )
+
+data class CoreAlbumTrackIdentity(
+    val trackRefId: String,
+    val localRecordingId: String? = null,
+    val serverRecordingId: String? = null,
+) {
+    internal fun findIn(tracks: List<CoreReleaseDetailTrack>): CoreReleaseDetailTrack? =
+        tracks.firstOrNull { it.localUserTrackRefId == trackRefId }
+            ?: tracks.filter {
+                serverRecordingId != null && it.serverRecordingId == serverRecordingId ||
+                    localRecordingId != null && it.localRecordingId == localRecordingId
+            }.singleOrNull()
+}
 
 data class CoreReleaseDetailTrack(
     val localReleaseTrackId: String,

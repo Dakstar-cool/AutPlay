@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import threading
 from datetime import UTC, datetime
+from importlib.resources import files
 
 import pytest
 import uvicorn
+from autplay.adapters.postgresql.automatic_download_history import (
+    AutomaticDownload,
+    AutomaticDownloadHistory,
+)
 from autplay.domain.admin_views import AdminDashboard, AdminWorkerHealth
 from autplay.web.renderer import AdminTemplateRenderer
 from playwright.sync_api import expect, sync_playwright
@@ -68,3 +73,38 @@ def test_admin_uses_browser_timezone_after_fragment_refresh(
         server.should_exit = True
         thread.join(5)
         assert not thread.is_alive()
+
+
+def test_automatic_download_history_groups_rows_at_local_midnight() -> None:
+    history = AutomaticDownloadHistory(
+        entries=tuple(
+            AutomaticDownload(
+                datetime(2026, 12, 7, hour, 30, tzinfo=UTC), title, "Artist", "release_watcher"
+            )
+            for hour, title in ((23, "Night"), (21, "Midnight"), (20, "Evening"))
+        ),
+        has_older=False,
+    )
+    markup = AdminTemplateRenderer().render(
+        "automatic_download_history.html",
+        locale="ru",
+        context={"history": history, "history_page": 1},
+    )
+    local_time_script = (
+        files("autplay.web").joinpath("static/admin-local-time-v1.js").read_text(encoding="utf-8")
+    )
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        page = browser.new_page(timezone_id="Europe/Moscow")
+        page.set_content(f'<html lang="ru"><body>{markup}</body></html>')
+        expect(page.locator("tbody")).to_have_count(1)
+        page.add_script_tag(content=local_time_script)
+        groups = page.locator("tbody")
+        expect(groups).to_have_count(2)
+        expect(page.locator("th[data-local-day]")).to_contain_text(["8 декабря", "7 декабря"])
+        expect(groups.nth(0).locator("tr[data-download-entry]")).to_have_count(2)
+        expect(groups.nth(0)).to_contain_text("Midnight")
+        expect(groups.nth(0).locator("time").last).to_contain_text("00:30")
+        expect(groups.nth(1)).to_contain_text("Evening")
+        browser.close()

@@ -6,7 +6,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
-data class HomeWheelMix(val genre: String, val packId: String, val trackIds: Set<String>)
+data class HomeWheelMix(
+    val genre: String,
+    val packId: String?,
+    val trackIds: Set<String>,
+    val libraryFallbackIds: Set<String> = emptySet(),
+)
 
 internal data class HomeWheelSuggestions(
     val weights: Map<String, Double> = emptyMap(),
@@ -14,21 +19,27 @@ internal data class HomeWheelSuggestions(
 )
 
 internal object HomeWheelRanking {
+    const val MIN_MIX_TRACKS = 2
+    private const val METADATA_PAGE_SIZE = 200
+    private const val MAX_TRACKS_PER_MIX = 100
+
     fun cardGenres(payload: String): Set<String> = metadataGenres(payload).mapNotNullTo(mutableSetOf()) { genre ->
         WaveWheel.genre(genre)
     }
 
-    suspend fun suggestions(database: AutPlayDatabase, owner: String, feed: HomeFeed?): HomeWheelSuggestions =
+    suspend fun suggestions(
+        database: AutPlayDatabase, owner: String, feed: HomeFeed?, vaultAvailable: Boolean = false,
+    ): HomeWheelSuggestions =
         withContext(Dispatchers.IO) {
             val preferences = database.libraryDao().preferencesForProfile(owner, 100).first()
             val excluded = preferences.filter { it.excludedFromTaste || it.preference == "DISLIKED" }
                 .mapTo(hashSetOf()) { it.localUserTrackRefId }
             val liked = preferences.filter { !it.excludedFromTaste && it.preference == "LIKED" }
                 .mapTo(hashSetOf()) { it.localUserTrackRefId }
-            val ranks = feed?.takeIf { it.ownerProfileId == owner }?.recommendationSections.orEmpty()
+            val ownerFeed = feed?.takeIf { it.ownerProfileId == owner }
+            val ranks = ownerFeed?.recommendationSections.orEmpty()
                 .values.flatten().associate { it.localUserTrackRefId to it.sourceRank }
             val refs = (liked + ranks.keys) - excluded
-            if (refs.isEmpty()) return@withContext HomeWheelSuggestions()
             val genreTracks = mutableMapOf<String, MutableSet<String>>()
             val scores = mutableMapOf<String, Double>()
             for (row in database.trackMetadataDao().forTracks(owner, refs.toList())) {
@@ -39,11 +50,42 @@ internal object HomeWheelRanking {
                     if (id in ranks) genreTracks.getOrPut(genre) { mutableSetOf() }.add(id)
                 }
             }
-            val packId = feed?.takeUnless { it.isStaleFallback }?.packId
-            val mixes = if (packId == null) emptyMap() else genreTracks.filterValues { it.size >= 2 }
-                .mapValues { (genre, refs) -> HomeWheelMix(genre, packId, refs) }
-            HomeWheelSuggestions(scores, mixes)
+            val fromLibrary = libraryMixes(database, owner, vaultAvailable)
+            val packId = ownerFeed?.takeUnless { it.isStaleFallback }?.packId
+            val fromPack = if (packId == null) emptyMap() else genreTracks.filterValues { it.size >= MIN_MIX_TRACKS }
+                .mapValues { (genre, refs) ->
+                    HomeWheelMix(genre, packId, refs, libraryFallbackIds = fromLibrary[genre]?.trackIds.orEmpty())
+                }
+            HomeWheelSuggestions(scores, fromLibrary + fromPack)
         }
+
+    private suspend fun libraryMixes(
+        database: AutPlayDatabase, profile: String, vaultAvailable: Boolean,
+    ): Map<String, HomeWheelMix> {
+        val byGenre = mutableMapOf<String, MutableSet<String>>()
+        var afterTrackId = ""
+        do {
+            val page = database.trackMetadataDao().taggedLibraryTracks(profile, afterTrackId, METADATA_PAGE_SIZE)
+            if (page.isEmpty()) break
+            afterTrackId = page.last().localUserTrackRefId
+            val tags = page.associate { it.localUserTrackRefId to cardGenres(it.payloadJson) }
+                .filterValues { genres -> genres.any { (byGenre[it]?.size ?: 0) < MAX_TRACKS_PER_MIX } }
+            if (tags.isNotEmpty()) {
+                val eligible = database.libraryDao().playbackCandidates(
+                    profile, vaultAvailable, tags.size, randomOrder = false,
+                    requireWaveAudio = true, onlyTrackIds = tags.keys.toList(),
+                )
+                for (id in eligible) {
+                    for (genre in tags.getValue(id)) {
+                        val tracks = byGenre.getOrPut(genre) { linkedSetOf() }
+                        if (tracks.size < MAX_TRACKS_PER_MIX) tracks.add(id)
+                    }
+                }
+            }
+        } while (page.size == METADATA_PAGE_SIZE)
+        return byGenre.filterValues { it.size >= MIN_MIX_TRACKS }
+            .mapValues { (genre, refs) -> HomeWheelMix(genre, packId = null, trackIds = refs) }
+    }
 
     fun ring(hour: Int, genreWeights: Map<String, Double> = emptyMap()): List<String> = WaveWheel.ring(hour, genreWeights)
 }

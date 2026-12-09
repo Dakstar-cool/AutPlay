@@ -45,8 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
+
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -165,7 +164,7 @@ public fun HomePlaybackHero(
     Column(
         modifier = modifier.fillMaxWidth().testTag("home-playback-hero")
             .waveGlow(coverTint, secondaryTint, colors.background)
-            .waveArtworkContour(coverTint, secondaryTint)
+            .waveArtworkContour(coverTint, secondaryTint, playerState.isPlaying)
             .padding(start = 24.dp, end = 24.dp, top = topChromePadding + 12.dp, bottom = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -245,8 +244,11 @@ internal fun HomeWaveStartHero(
     val play = if ((state.hasActivePlayback && state.playPauseEnabled) || (!state.hasActivePlayback && state.trackId != null)) {
         stringResource(R.string.action_play)
     } else waveTitle
+    val accent = Color(0xFFD26539)
+    val secondary = Color(0xFFB85083)
     Column(
-        modifier.fillMaxWidth().waveGlow(Color(0xFFD26539), Color(0xFFB85083), colors.background)
+        modifier.fillMaxWidth().waveGlow(accent, secondary, colors.background)
+            .waveArtworkContour(accent, secondary, playing = false)
             .padding(horizontal = 24.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(22.dp),
@@ -428,26 +430,6 @@ private fun Modifier.waveGlow(accent: Color, secondary: Color, base: Color): Mod
     }
 }
 
-private fun Modifier.waveArtworkContour(accent: Color, secondary: Color): Modifier = drawWithCache {
-    val half = minOf(size.width * .42f, 230.dp.toPx())
-    val center = size.width / 2f
-    val height = size.height
-    val outline = Path().apply {
-        moveTo(center - half * .95f, height * .48f)
-        cubicTo(center - half * .98f, height * .12f, center - half * .5f, height * .04f, center, height * .19f)
-        cubicTo(center + half * .57f, height * .24f, center + half * 1.15f, height * .44f, center + half * .93f, height * .62f)
-        cubicTo(center + half * .71f, height * .84f, center - half * .42f, height * .97f, center - half * .82f, height * .71f)
-        cubicTo(center - half * .92f, height * .63f, center - half * .96f, height * .58f, center - half * .95f, height * .48f)
-        close()
-    }
-    val halo = Brush.linearGradient(listOf(accent.copy(alpha = .09f), secondary.copy(alpha = .12f)))
-    val edge = Brush.linearGradient(listOf(accent.copy(alpha = .44f), secondary.copy(alpha = .53f)))
-    onDrawBehind {
-        drawPath(outline, halo, style = Stroke(width = 13.dp.toPx()))
-        drawPath(outline, halo, style = Stroke(width = 6.dp.toPx()))
-        drawPath(outline, edge, style = Stroke(width = 1.2.dp.toPx()))
-    }
-}
 
 @Composable
 private fun HeroIconButton(

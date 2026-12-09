@@ -117,7 +117,9 @@ def create_auth_router(service: AuthService) -> APIRouter:
     return router
 
 
-def bearer_authentication(service: AuthService) -> Callable[[Request], None]:
+def bearer_authentication(
+    service: AuthService, *, allow_music_reset: bool = False
+) -> Callable[[Request], None]:
     """Return the shared fail-closed Bearer dependency for protected routers."""
 
     def authenticate_request(request: Request) -> None:
@@ -129,7 +131,24 @@ def bearer_authentication(service: AuthService) -> Callable[[Request], None]:
         if separator != " " or scheme.lower() != "bearer" or not credential:
             raise _access_error()
         try:
-            request.state.principal = service.authenticate_access(credential)
+            principal = service.authenticate_access(credential)
+            if (
+                principal.pending_music_reset_id is not None
+                and not allow_music_reset
+                and request.url.path
+                not in {
+                    "/api/v1/profile/capabilities",
+                    "/api/v1/portable-accounts/current",
+                    "/api/v1/auth/me",
+                }
+            ):
+                raise ApiError(
+                    "account_music_reset_required",
+                    "This device must apply the account music reset.",
+                    409,
+                    headers=dict(_NO_STORE_HEADERS),
+                )
+            request.state.principal = principal
             decode_access = getattr(service, "decode_access", None)
             if callable(decode_access):
                 claims = decode_access(credential)

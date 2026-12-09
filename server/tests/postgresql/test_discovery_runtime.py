@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
+from autplay.adapters.postgresql.automatic_download_history import automatic_download_history
 from autplay.adapters.postgresql.discovery_runtime import (
     JAMENDO_PROVIDER_ID,
     BulkDiscoveryError,
@@ -710,6 +711,9 @@ def test_ready_requires_vault_provenance_library_sync_and_analysis_job(
             impressions = session.scalar(
                 select(ListeningEventRow).where(ListeningEventRow.user_id == owner_id).limit(1)
             )
+            assert not automatic_download_history(
+                session, owner_id, now=datetime.now(UTC), page=1
+            ).entries
         assert candidate is not None
         assert candidate.acquisition_state == "READY" and candidate.analysis_state == "QUEUED"
         assert candidate.audio_variant_id is not None and candidate.staging_key is None

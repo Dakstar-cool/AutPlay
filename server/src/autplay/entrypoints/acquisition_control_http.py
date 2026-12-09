@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
@@ -10,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
+from autplay.adapters.postgresql.automatic_download_history import automatic_download_history
 from autplay.application.acquisition_control import MAX_PLAYLIST_BYTES, AcquisitionControlService
 from autplay.application.music_preservation import reports, request_run
 from autplay.domain.auth import AccountRole
@@ -59,9 +61,19 @@ def create_acquisition_control_router(
         selected = locale(request)
         queues = acquisition.queues(authenticated.actor)
         preservation = None
+        history = None
+        raw_page = request.query_params.get("history_page", "")
+        history_page = (
+            max(1, int(raw_page))
+            if 0 < len(raw_page) <= 6 and raw_page.isascii() and raw_page.isdecimal()
+            else 1
+        )
         if preservation_sessions is not None:
             with preservation_sessions() as session:
                 preservation = reports(session, authenticated.actor.user_id)
+                history = automatic_download_history(
+                    session, authenticated.actor.user_id, now=datetime.now(UTC), page=history_page
+                )
         content = renderer.render(
             "acquisition_control.html",
             locale=selected,
@@ -90,6 +102,8 @@ def create_acquisition_control_router(
                 "discovery_enabled": discovery_enabled,
                 "queues": queues,
                 "preservation": preservation,
+                "history": history,
+                "history_page": history_page,
                 "scan_operation_id": str(uuid4()),
                 "agent_online": acquisition.agent_online(authenticated.actor),
                 "agent_sources": acquisition.agent_sources(authenticated.actor),

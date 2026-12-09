@@ -168,9 +168,9 @@ class CatalogDeviceAcceptanceTest {
             assertEquals("PRIVATE", list.visibility)
             val first = entries().single().localPlaylistEntryId
             fromPlayer()
-            val radio = hasAnyAncestor(hasTestTag("playlist-target-${list.localPlaylistId}")) and hasClickAction()
-            node(radio).performClick()
-            action(R.string.playlist_add_selected)
+            node(hasText(strings.getString(R.string.playlist_already_contains_track))).assertIsDisplayed()
+            tapTag("playlist-target-${list.localPlaylistId}")
+            action(R.string.playlist_add_again)
             Espresso.pressBack()
             Espresso.pressBack()
             tile("Playlists", "library-playlist:${list.localPlaylistId}")

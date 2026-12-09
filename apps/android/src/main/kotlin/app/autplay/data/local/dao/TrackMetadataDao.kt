@@ -62,6 +62,20 @@ interface TrackMetadataDao {
     fun changes(profile: String): Flow<Long>
     @Query("SELECT * FROM track_metadata_projection WHERE server_profile_id=:profile AND local_user_track_ref_id IN (:tracks)")
     suspend fun forTracks(profile: String, tracks: List<String>): List<TrackMetadataEntity>
+
+    @Query("""
+        SELECT m.* FROM track_metadata_projection m
+        WHERE m.server_profile_id = :profile AND m.local_user_track_ref_id > :afterTrackId
+          AND EXISTS (SELECT 1 FROM library_entry l
+                      WHERE l.server_profile_id = m.server_profile_id
+                        AND l.local_user_track_ref_id = m.local_user_track_ref_id AND l.removed_at_ms IS NULL)
+          AND CASE WHEN json_valid(m.payload_json) THEN
+              json_type(m.payload_json, '$.fields.genres') = 'array'
+              AND json_array_length(m.payload_json, '$.fields.genres') > 0
+          ELSE 0 END
+        ORDER BY m.local_user_track_ref_id LIMIT :limit
+    """)
+    suspend fun taggedLibraryTracks(profile: String, afterTrackId: String, limit: Int): List<TrackMetadataEntity>
     @Query(LIBRARY_MEMBERSHIP + """
         SELECT m.local_user_track_ref_id AS localUserTrackRefId, m.payload_json AS payloadJson,
                u.local_recording_id AS localRecordingId, u.raw_title AS rawTitle,

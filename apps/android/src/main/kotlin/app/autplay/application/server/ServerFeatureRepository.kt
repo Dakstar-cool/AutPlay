@@ -260,9 +260,14 @@ class ServerFeatureRepository(
         return checkNotNull(result.bytes) to credit
     }
 
-    internal suspend fun canEditArtistPortrait(): Boolean {
-        val request = Request.Builder().url("$apiBaseUrl/music/discovery/artist-portraits/access").build()
-        return authorized(request).jsonObject["can_edit"]?.jsonPrimitive?.booleanOrNull == true
+    internal suspend fun artistPortraitAccess(target: ArtistPortraitTarget): ArtistPortraitAccess {
+        catalogueUuid(target.id)
+        val url = "$apiBaseUrl/music/discovery/artist-portraits/access?artist_id=${target.id}&musicbrainz=${target.musicbrainz}"
+        val root = authorized(Request.Builder().url(url).build()).jsonObject
+        return ArtistPortraitAccess(
+            canEdit = root["can_edit"]?.jsonPrimitive?.booleanOrNull == true,
+            locked = root["locked"]?.jsonPrimitive?.booleanOrNull == true,
+        )
     }
 
     internal suspend fun artistPortraitOverride(target: ArtistPortraitTarget): ByteArray? {
@@ -280,25 +285,21 @@ class ServerFeatureRepository(
                 val sha = row.requiredString("sha256", 64).also { require(SHA256_REGEX.matches(it)) }
                 ArtistPortraitCover(ref, sha, row.requiredString("title", 256))
             },
-            root.optionalString("selected_sha256", 64),
             root["next_offset"]?.jsonPrimitive?.intOrNull?.takeIf { it > offset && it <= 1_000_000 },
+            locked = root.optionalString("selected_sha256", 64) != null ||
+                root["locked"]?.jsonPrimitive?.booleanOrNull == true,
         )
     }
 
-    internal suspend fun selectArtistPortrait(target: ArtistPortraitTarget, cover: ArtistPortraitCover?) {
-        val request = Request.Builder().url(artistPortraitUrl(target))
-        if (cover == null) {
-            request.delete()
-        } else {
-            catalogueUuid(cover.trackRefId)
-            require(SHA256_REGEX.matches(cover.sha256))
-            val body = buildJsonObject {
-                put("track_ref_id", cover.trackRefId)
-                put("sha256", cover.sha256)
-            }
-            request.put(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+    internal suspend fun selectArtistPortrait(target: ArtistPortraitTarget, cover: ArtistPortraitCover) {
+        catalogueUuid(cover.trackRefId)
+        require(SHA256_REGEX.matches(cover.sha256))
+        val body = buildJsonObject {
+            put("track_ref_id", cover.trackRefId)
+            put("sha256", cover.sha256)
         }
-        authorizedRaw(request.build(), expectBody = false)
+        authorizedRaw(Request.Builder().url(artistPortraitUrl(target))
+            .put(body.toString().toRequestBody(JSON_MEDIA_TYPE)).build(), expectBody = false)
     }
 
     private fun artistPortraitUrl(target: ArtistPortraitTarget, action: String = ""): String {
@@ -538,6 +539,13 @@ class ServerFeatureRepository(
             .addQueryParameter("q", normalized).addQueryParameter("kind", kind.wireValue)
             .addQueryParameter("limit", limit.toString()).addQueryParameter("offset", offset.toString()).build()
         return discoveryPage(Request.Builder().url(url).get().build())
+    }
+
+    internal suspend fun discoveryArtistIdentity(name: String): String? {
+        val url = "$apiBaseUrl/music/discovery/artist-identity".toHttpUrl().newBuilder()
+            .addQueryParameter("name", name.take(500)).build()
+        return authorized(Request.Builder().url(url).get().build()).jsonObject
+            .optionalString("artist_mbid", UUID_TEXT_LENGTH)?.let(::catalogueUuid)
     }
 
     override suspend fun discoveryArtistReleases(id: String, limit: Int, offset: Int): InternetMetadataDiscoveryPage =

@@ -7,7 +7,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.graphics.painter.Painter
+
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
@@ -119,8 +119,8 @@ internal fun localEditionRows(result: AlbumTracklist?, local: List<CoreReleaseDe
 }
 
 internal fun LazyListScope.albumTracklistItems(state: AlbumTracklistState, local: Map<Int, CoreReleaseDetailTrack>,
-    albumTitle: String, artwork: Painter?,
-    play: (CoreReleaseDetailTrack) -> Unit, add: (String) -> Unit) {
+    albumArtist: String?,
+    play: (CoreReleaseDetailTrack) -> Unit, add: (String) -> Unit, currentIndex: Int? = null) {
     val result = state.result
     item(key = "online-tracklist-header") {
         Column {
@@ -144,9 +144,7 @@ internal fun LazyListScope.albumTracklistItems(state: AlbumTracklistState, local
                 result?.choices?.isNotEmpty() == true -> Text(stringResource(R.string.album_select_edition))
                 else -> Text(stringResource(R.string.album_no_tracklist))
             }
-            if (state.selected != null && !state.loading) {
-                TextButton(onClick = { state.choose(null) }) { Text(stringResource(R.string.album_change_edition)) }
-            }
+
             if (state.failed || result != null && result.edition == null) {
                 var input by remember { mutableStateOf("") }
                 OutlinedTextField(input, { input = it.take(120) }, singleLine = true,
@@ -164,23 +162,31 @@ internal fun LazyListScope.albumTracklistItems(state: AlbumTracklistState, local
             Text(edition.label + " · " + edition.source + " #" + edition.id)
         }
     }
-    val multipleDiscs = result.tracks.any { (it.disc ?: 1) > 1 }
+    val multipleDiscs = result.tracks.asSequence().map { it.disc ?: 1 }.distinct().take(2).count() > 1
     itemsIndexed(result.tracks, key = { index, _ -> "edition-position-$index" }) { index, row ->
         val match = local[index]?.takeIf { it.localUserTrackRefId != null }
         val number = row.position.ifBlank { (index + 1).toString() }
         val disc = row.disc ?: 1
         if (multipleDiscs && (index == 0 || (result.tracks[index - 1].disc ?: 1) != disc)) {
-            Text(stringResource(R.string.album_disc_heading, disc), Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleSmall)
+            AlbumDiscHeading(disc)
         }
-        CollectionTrackRow(if (multipleDiscs && row.disc != null) "${row.disc}.$number" else number,
-            row.title, row.artist, row.durationMs, match?.let { { play(it) } }, "edition-position-$index",
-            albumTitle = albumTitle, artwork = rememberTrackArtwork(match?.localUserTrackRefId) ?: artwork,
+        CollectionTrackRow(number,
+            row.title, albumTrackArtist(row.artist, albumArtist), row.durationMs, match?.let { { play(it) } }, "edition-position-$index",
             onAdd = match?.localUserTrackRefId?.let { { add(it) } },
-            status = stringResource(when (if (match != null) true else row.inVault) {
+            current = index == currentIndex,
+            status = if (match != null) null else stringResource(when (row.inVault) {
                 true -> R.string.catalogue_in_vault
                 false -> R.string.album_vault_absent
                 null -> R.string.album_vault_unknown
             }))
     }
+}
+
+internal fun albumTrackArtist(trackArtist: String?, albumArtist: String?): String? =
+    trackArtist?.takeUnless { musicSearchKey(it) == musicSearchKey(albumArtist.orEmpty()) }
+
+@Composable
+internal fun AlbumDiscHeading(disc: Int) {
+    Text(stringResource(R.string.album_disc_heading, disc), Modifier.semantics { heading() },
+        style = MaterialTheme.typography.titleSmall)
 }

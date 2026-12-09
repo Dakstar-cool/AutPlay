@@ -15,7 +15,7 @@ from sqlalchemy.exc import (
     TimeoutError,
 )
 
-EXPECTED_MIGRATION_HEAD: Final = "0088_online_playback"
+EXPECTED_MIGRATION_HEAD: Final = "0089_account_music_reset"
 
 
 @dataclass(frozen=True, slots=True)

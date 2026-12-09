@@ -1,0 +1,41 @@
+<section class="acquisition-card" id="automatic-download-history" aria-labelledby="acquisition-history-title">
+  <h2 id="acquisition-history-title">{{ t("acquisition_history_title") }}</h2>
+  <p>{{ t("acquisition_history_period") }}</p>
+  {% if history.entries %}
+  <div class="table-scroll" tabindex="0" role="region" aria-labelledby="acquisition-history-title">
+    <table data-local-days>
+      <thead>
+        <tr>
+          <th scope="col">{{ t("time") }}</th>
+          <th scope="col">{{ t("acquisition_history_track") }}</th>
+          <th scope="col">{{ t("artist") }}</th>
+          <th scope="col">{{ t("acquisition_source") }}</th>
+        </tr>
+      </thead>
+      {% for day in history.entries|groupby("day")|reverse %}
+      <tbody>
+        <tr><th scope="rowgroup" colspan="4" data-local-day>{{ day.grouper.isoformat() }} UTC</th></tr>
+        {% for entry in day.list %}
+        <tr data-download-entry>
+          <td data-label="{{ t('time') }}">{{ local_time(entry.completed_at) }}</td>
+          <td data-label="{{ t('acquisition_history_track') }}">{{ entry.title }}</td>
+          <td data-label="{{ t('artist') }}">{{ entry.artist }}</td>
+          <td data-label="{{ t('acquisition_source') }}">{{ t("acquisition_history_source_" ~ entry.source) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+      {% endfor %}
+    </table>
+  </div>
+  {% else %}<p class="empty">{{ t("acquisition_history_empty") }}</p>{% endif %}
+  {% if history_page > 1 or history.has_older %}
+  <nav class="jobs-controls" aria-labelledby="acquisition-history-title">
+    {% if history_page > 1 %}
+    <a class="button secondary compact-button" href="?lang={{ locale }}&amp;history_page={{ history_page - 1 }}#automatic-download-history">{{ t("acquisition_history_newer") }}</a>
+    {% endif %}
+    {% if history.has_older %}
+    <a class="button secondary compact-button" href="?lang={{ locale }}&amp;history_page={{ history_page + 1 }}#automatic-download-history">{{ t("acquisition_history_older") }}</a>
+    {% endif %}
+  </nav>
+  {% endif %}
+</section>

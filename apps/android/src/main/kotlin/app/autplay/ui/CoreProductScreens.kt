@@ -140,6 +140,7 @@ public data class HomeReleaseUiItem(
     public val artworkTrackId: String? = null,
     public val inLibrary: Boolean = false,
     public val releaseMbid: String? = null,
+    public val catalogueOnly: Boolean = false,
 )
 
 public data class HomeRecommendationUiItem(

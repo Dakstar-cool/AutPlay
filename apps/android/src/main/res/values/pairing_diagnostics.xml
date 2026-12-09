@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pairing_diagnostic_dns">The phone could not look up the server address.</string>
+    <string name="pairing_diagnostic_tls">The phone could not establish a secure HTTPS connection to Sona.</string>
+    <string name="pairing_diagnostic_timeout">Sona did not respond in time on this network.</string>
+    <string name="pairing_diagnostic_transport">The phone could not connect to Sona on this network.</string>
+    <string name="pairing_diagnostic_response">Sona responded, but the app could not verify the connection details.</string>
+    <string name="pairing_diagnostic_http">Sona replied with HTTP %1$d.</string>
+    <string name="pairing_diagnostic_id">Attempt ID %1$s</string>
+</resources>

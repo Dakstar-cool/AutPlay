@@ -1,6 +1,9 @@
 package app.autplay.application.server
 
 import app.autplay.decodeArtistOverview
+import app.autplay.homeCatalogueReleaseCards
+import app.autplay.mergeHomeWeeklyReleases
+import java.time.LocalDate
 import app.autplay.application.search.LibrarySearchKind
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
@@ -103,6 +106,40 @@ class InternetMetadataTransportTest {
             assertTrue(merged.tracks === saved.tracks && merged.releases === saved.releases)
             assertEquals(OTHER_RELEASE, merged.latest.items.single().releaseId)
             assertTrue(runCatching { decodeArtistOverview(ARTIST, patch, saved.copy(baselineId = OTHER_OPERATION)) }.isFailure)
+        }
+    }
+
+    @Test
+    fun homeCatalogueSuppliesANewAlbumWithoutALocalLibraryEntry() = runBlocking {
+        withRepository { server, repository ->
+            server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
+            assertEquals(ARTIST, repository.discoveryArtistIdentity("Example Artist"))
+            val identityRequest = take(server)
+            assertGet(identityRequest, "/api/v1/music/discovery/artist-identity")
+            assertQuery(identityRequest, mapOf("name" to "Example Artist"))
+            val today = LocalDate.parse("2026-12-09")
+            val full = buildJsonObject {
+                put("contract_version", "artist-overview-v1")
+                put("artist_mbid", ARTIST)
+                put("baseline_id", OPERATION)
+                put("tracks", Json.parseToJsonElement(RECORDINGS_PAGE))
+                put("releases", Json.parseToJsonElement(ALBUM_PAGE))
+                put("latest", Json.parseToJsonElement(ALBUM_PAGE.replace("2001", "2026-12-06")))
+                put("latest_complete", true)
+                put("refreshing", false)
+            }
+            server.enqueue(success(full.toString()))
+            val saved = repository.artistOverview(ARTIST, null)
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            val recent = homeCatalogueReleaseCards(saved, setOf("example artist"), today).single()
+            assertEquals(RELEASE, recent.stableId)
+            assertTrue(recent.catalogueOnly)
+            assertTrue(homeCatalogueReleaseCards(saved, setOf("somebody else"), today).isEmpty())
+            assertTrue(homeCatalogueReleaseCards(saved, setOf("example artist"), today.plusWeeks(1)).isEmpty())
+
+            val local = recent.copy(stableId = OTHER_RELEASE, ownedTrackCount = 1, catalogueOnly = false)
+            assertEquals(listOf(recent), mergeHomeWeeklyReleases(emptyList(), listOf(recent)))
+            assertEquals(listOf(local), mergeHomeWeeklyReleases(listOf(local), listOf(recent)))
         }
     }
 

@@ -97,7 +97,7 @@ class ProfilePairingRuntime(
         mutableState.value = ProfilePairingRuntimeState(pairing = PairingState.CheckingDiscovery(pending))
         return when (val result = port.discovery(origin)) {
             is PairingNetworkResult.Failure -> {
-                if (isCurrentDiscovery(pending)) blocked(result.code.failure())
+                if (isCurrentDiscovery(pending)) blocked(result.code.failure(), result.connectionIssue)
                 false
             }
             is PairingNetworkResult.Success -> {
@@ -1739,7 +1739,11 @@ class ProfilePairingRuntime(
     private fun isCurrentExchange(snapshot: PairingFlowSnapshot): Boolean =
         (mutableState.value.pairing as? PairingState.ExchangingInvitation)?.snapshot == snapshot
 
-    private fun blocked(failure: PairingFailure) { mutableState.value = mutableState.value.copy(pairing = PairingState.Blocked(failure), pendingLifecycle = null) }
+    private fun blocked(failure: PairingFailure, issue: PairingConnectionIssue? = null) {
+        mutableState.value = mutableState.value.copy(
+            pairing = PairingState.Blocked(failure), pendingLifecycle = null, connectionIssue = issue,
+        )
+    }
     private fun pendingSnapshot(origin: String) = PairingFlowSnapshot(uuid(), origin, origin, ServerProfileId(uuid()), uuid(), 1, "0".repeat(64), null, null, null, null, null)
     private fun keyAlias(profile: ServerProfileId) = "autplay.m5.${profile.value}"
     private fun uuid() = UUID.randomUUID().toString()
@@ -1815,6 +1819,7 @@ data class ProfilePairingRuntimeState(
     /** Volatile display-once secret envelope; never persist, log, or save. */
     val createdInvitationEnvelope: String? = null,
     val lastUnknownLifecycle: LifecycleCommand? = null,
+    val connectionIssue: PairingConnectionIssue? = null,
     /** In-memory discovery evidence, never sent to presentation. */
     val identityPublicKeySpki: ByteArray? = null,
 )

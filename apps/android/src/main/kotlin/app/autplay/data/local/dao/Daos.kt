@@ -232,6 +232,15 @@ interface CatalogProjectionDao {
     fun releasesForProfile(profileId: String, limit: Int): Flow<List<LibraryReleaseRow>>
     @Query("SELECT * FROM release_track_projection WHERE local_release_id = :localReleaseId ORDER BY medium_position ASC, sequence_no ASC, local_release_track_id ASC LIMIT :limit") suspend fun releaseTracks(localReleaseId: String, limit: Int): List<ReleaseTrackProjectionEntity>
     @Query("""
+        SELECT DISTINCT rel.* FROM user_track_ref u
+        JOIN release_track_projection rt ON rt.local_recording_id = u.local_recording_id
+        JOIN release_projection rel ON rel.local_release_id = rt.local_release_id AND rel.is_deleted = 0
+        WHERE u.local_user_track_ref_id = :trackRefId AND u.server_profile_id = :profile AND u.deleted_at_ms IS NULL
+        ORDER BY rel.local_release_id
+    """)
+    suspend fun releasesForTrack(profile: String, trackRefId: String): List<ReleaseProjectionEntity>
+
+    @Query("""
         SELECT a.* FROM user_track_ref playing
         JOIN catalog_artist_credit_link l ON l.server_profile_id = playing.server_profile_id
             AND l.subject_type = 'RECORDING' AND l.subject_server_id = playing.server_recording_id
@@ -421,6 +430,7 @@ interface LibraryDao {
                ) END AS priority
         FROM user_track_ref u
         WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+          AND (:restrictTrackIds = 0 OR u.local_user_track_ref_id IN (:onlyTrackIds))
           AND (:onlyArtist IS NULL OR lower(trim(u.raw_artist)) = lower(trim(:onlyArtist))
               OR EXISTS (SELECT 1 FROM recording_projection r WHERE r.local_recording_id=u.local_recording_id
                   AND r.is_deleted=0 AND lower(trim(r.display_artist))=lower(trim(:onlyArtist))))
@@ -505,6 +515,8 @@ interface LibraryDao {
         onlyArtist: String? = null,
         balanceArtists: Boolean = false,
         requireWaveAudio: Boolean = false,
+        onlyTrackIds: List<String> = emptyList(),
+        restrictTrackIds: Boolean = onlyTrackIds.isNotEmpty(),
     ): List<String>
 
     @Query(WAVE_RECORDINGS + """
@@ -790,6 +802,14 @@ interface PlaylistDao {
     @Upsert suspend fun upsertEntries(rows: List<PlaylistEntryEntity>)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertPlaylist(row: PlaylistEntity)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertEntry(row: PlaylistEntryEntity)
+    @Query("""
+        SELECT DISTINCT e.local_playlist_id
+        FROM playlist_entry e JOIN playlist p ON p.local_playlist_id = e.local_playlist_id
+        WHERE e.local_user_track_ref_id = :trackRefId AND e.server_profile_id = :profileId
+            AND e.removed_at_ms IS NULL AND p.server_profile_id = :profileId AND p.deleted_at_ms IS NULL
+    """)
+    fun observeContainingPlaylists(profileId: String, trackRefId: String): Flow<List<String>>
+
     @Query("SELECT * FROM playlist_entry WHERE local_playlist_id = :playlistId AND removed_at_ms IS NULL ORDER BY active_position_key ASC LIMIT :limit") fun activeEntries(playlistId: String, limit: Int): Flow<List<PlaylistEntryEntity>>
     @Query("""
         SELECT * FROM playlist_entry

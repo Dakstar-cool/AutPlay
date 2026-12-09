@@ -36,49 +36,67 @@ import kotlinx.serialization.json.*
 import kotlinx.coroutines.flow.first
 import java.util.UUID
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
 class CatalogArtistScreenTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun ownerChoosesASavedCoverAndAnotherAccountUsesItAsThePortrait() {
+    @Test fun memberFixesASavedCoverAndOwnerSeesTheLockedPortrait() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val preferences = applicationNonSecretSettingsStore(context)
         val previous = runBlocking { preferences.settings.first() }
         val credentials = AndroidKeystoreCredentialStore(context)
         val artist = UUID.randomUUID().toString()
         val track = UUID.randomUUID().toString()
+        val width = 640
+        val random = kotlin.random.Random(1)
+        val pixels = IntArray(width * width) { random.nextInt() or 0xff000000.toInt() }
         val bytes = java.io.ByteArrayOutputStream().use { output ->
-            android.graphics.Bitmap.createBitmap(32, 32, android.graphics.Bitmap.Config.ARGB_8888)
+            android.graphics.Bitmap.createBitmap(pixels, width, width, android.graphics.Bitmap.Config.ARGB_8888)
                 .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output)
             output.toByteArray()
         }
+        assertTrue(bytes.size in 1_048_577..2_097_152)
         val sha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
         val chosen = java.util.concurrent.atomic.AtomicBoolean()
-        val memberRead = java.util.concurrent.atomic.AtomicBoolean()
+        val ownerRead = java.util.concurrent.atomic.AtomicBoolean()
         val prefix = "/api/v1/music/discovery/artist-portraits"
         MockWebServer().use { server ->
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
-                    val owner = request.getHeader("Authorization") == "Bearer portrait-owner"
+                    val token = request.getHeader("Authorization")
                     return when (request.method to request.requestUrl?.encodedPath) {
-                        "GET" to "$prefix/access" -> MockResponse().setBody("""{"can_edit":$owner}""")
+                        "GET" to "$prefix/access" -> MockResponse().setBody(
+                            """{"can_edit":${!chosen.get()},"locked":${chosen.get()}}""",
+                        )
                         "GET" to "$prefix/$artist/choices" -> MockResponse().setBody(
-                            """{"items":[{"track_ref_id":"$track","sha256":"$sha","title":"Saved track cover"}],"selected_sha256":null,"next_offset":null}""",
+                            buildJsonObject {
+                                putJsonArray("items") {
+                                    add(buildJsonObject {
+                                        put("track_ref_id", track)
+                                        put("sha256", sha)
+                                        put("title", "Saved track cover")
+                                    })
+                                }
+                                put("selected_sha256", if (chosen.get()) JsonPrimitive(sha) else JsonNull)
+                                put("locked", chosen.get())
+                                put("next_offset", JsonNull)
+                            }.toString(),
                         )
                         "GET" to "/api/v1/music/user-tracks/$track/artwork/$sha" ->
                             MockResponse().setBody(Buffer().write(bytes))
                         "PUT" to "$prefix/$artist" -> {
                             val document = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-                            if (!owner || document["sha256"]?.jsonPrimitive?.content != sha) {
+                            if (token != "Bearer portrait-member" || document["sha256"]?.jsonPrimitive?.content != sha) {
                                 return MockResponse().setResponseCode(403)
                             }
-                            chosen.set(true)
-                            MockResponse().setResponseCode(204)
+                            if (chosen.compareAndSet(false, true)) MockResponse().setResponseCode(204)
+                            else MockResponse().setResponseCode(409)
                         }
                         "GET" to "$prefix/$artist/image" -> if (chosen.get()) {
-                            if (!owner) memberRead.set(true)
+                            if (token == "Bearer portrait-owner") ownerRead.set(true)
                             MockResponse().setBody(Buffer().write(bytes))
                         } else MockResponse().setResponseCode(204)
                         else -> MockResponse().setResponseCode(404)
@@ -94,7 +112,7 @@ class CatalogArtistScreenTest {
             )
             val owner = profile()
             val member = profile()
-            val active = mutableStateOf(owner)
+            val active = mutableStateOf(member)
             fun bind(settings: NonSecretSettings, token: String) = runBlocking {
                 credentials.write(requireNotNull(settings.activeServerProfileId),
                     SessionCredentialEnvelopeCodec.encode(SessionCredentialEnvelope(token, null, 0)))
@@ -102,7 +120,7 @@ class CatalogArtistScreenTest {
             }
 
             try {
-                bind(owner, "portrait-owner")
+                bind(member, "portrait-member")
                 compose.setContent {
                     AutPlayTheme(artworkSettings = active.value) {
                         ArtistHeader("Fixture Artist", libraryArtistId = artist)
@@ -111,7 +129,7 @@ class CatalogArtistScreenTest {
                 compose.waitUntil(8_000) {
                     compose.onAllNodesWithTag("artist-portrait-edit").fetchSemanticsNodes().isNotEmpty()
                 }
-                compose.onNodeWithTag("artist-portrait-edit").performClick()
+                compose.onNodeWithTag("artist-portrait-edit").assertIsDisplayed().performClick()
                 compose.waitUntil(8_000) {
                     compose.onAllNodes(hasText("Saved track cover") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
                 }
@@ -121,10 +139,12 @@ class CatalogArtistScreenTest {
                     chosen.get() && compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
                 }
 
-                bind(member, "portrait-member")
-                compose.runOnIdle { active.value = member }
+                compose.onNodeWithTag("artist-portrait-edit").assertDoesNotExist()
+
+                bind(owner, "portrait-owner")
+                compose.runOnIdle { active.value = owner }
                 compose.waitUntil(8_000) {
-                    memberRead.get() && compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
+                    ownerRead.get() && compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
                 }
                 compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
                 compose.onNodeWithTag("artist-portrait-edit").assertDoesNotExist()

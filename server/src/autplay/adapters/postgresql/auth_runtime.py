@@ -324,7 +324,11 @@ class SqlAlchemyAuthRepository:
         """Read the database-authoritative role and all current revocation gates."""
 
         row = self._session.execute(
-            select(UserAccountRow.role)
+            select(
+                UserAccountRow.role,
+                text("to_jsonb(user_account)->>'music_reset_id'"),
+                text("to_jsonb(device)->>'music_reset_id'"),
+            )
             .join(DeviceRow, DeviceRow.user_id == UserAccountRow.user_id)
             .join(
                 UserSessionRow,
@@ -344,7 +348,9 @@ class SqlAlchemyAuthRepository:
         ).one_or_none()
         if row is None:
             return None
-        return Principal(user_id, device_id, session_id, AccountRole(str(row[0])))
+        reset = UUID(row[1]) if row[1] is not None else None
+        pending = reset if row[1] != row[2] else None
+        return Principal(user_id, device_id, session_id, AccountRole(str(row[0])), reset, pending)
 
     def add_audit_event(self, event: AuditRecord) -> None:
         """Stage an audit row containing only explicitly sanitized metadata."""

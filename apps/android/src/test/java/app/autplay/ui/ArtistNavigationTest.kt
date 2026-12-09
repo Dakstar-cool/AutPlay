@@ -1,12 +1,29 @@
 package app.autplay.ui
 
 import app.autplay.application.artist.ArtistLocalTarget
+import app.autplay.application.artist.CommaArtistCredits
+import app.autplay.application.artist.displayArtists
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ArtistNavigationTest {
+    @Test fun ambiguousCommaPairsRequireCatalogOrRecurringCreditEvidence() {
+        val lead = "100 Атмосфер"
+        val first = "$lead, enemyofthedream"
+        val second = "$lead, Катя Смолина"
+        val verifiedBand = "Artist, The Band"
+        val evidence = CommaArtistCredits(
+            listOf(verifiedBand), listOf(lead, first, second, "Artist", "The Band"),
+        )
+        assertEquals(listOf(lead, "enemyofthedream"), displayArtists(first, evidence))
+        assertEquals(listOf(lead, "Катя Смолина"), displayArtists(second, evidence))
+        assertEquals(listOf(verifiedBand), displayArtists(verifiedBand, evidence))
+        assertEquals(listOf(lead, verifiedBand), displayArtists("$lead feat. $verifiedBand", evidence))
+        assertEquals(listOf(first), displayArtists(first, CommaArtistCredits(emptyList(), listOf(lead, first))))
+    }
+
     @Test fun commasInBareCreditsKeepArtistNamesWhole() {
         val band = "Chunk! No, Captain Chunk!"
         assertEquals(listOf(band), app.autplay.application.artist.displayArtists(band))

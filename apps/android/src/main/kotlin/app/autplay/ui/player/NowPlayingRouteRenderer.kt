@@ -49,6 +49,7 @@ internal data class NowPlayingRouteActions(
     val chooseArtists: (() -> Unit)? = null,
     val openFallbackArtist: (() -> Unit)? = null,
     val toggleRoomPlayback: (() -> Unit)? = null,
+    val openAlbum: (() -> Unit)? = null,
 )
 
 @Composable
@@ -100,6 +101,7 @@ internal fun NowPlayingRouteRenderer(
         onOpenArtist = actions.openArtist,
         onChooseArtists = actions.chooseArtists,
         onOpenFallbackArtist = actions.openFallbackArtist,
+        onOpenAlbum = actions.openAlbum,
         onTogglePlayPause = actions.togglePlayPause,
         onToggleRoomPlayback = actions.toggleRoomPlayback,
         onOpenSettings = onOpenSettings,

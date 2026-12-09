@@ -8,12 +8,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.R
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CorePlaylistDetailEntry
 import app.autplay.ui.AutPlayTheme
 import app.autplay.ui.CoreProductDetailScreen
 import app.autplay.ui.CoreProductDetailUiState
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -21,6 +24,40 @@ import org.junit.Test
 class ManualPlaylistEditorComposeTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun chooserMarksOnlyContainingPlaylistsAndMakesRepeatingExplicit() {
+        val resources = InstrumentationRegistry.getInstrumentation().targetContext.resources
+        val membership = MutableStateFlow(setOf("already"))
+        val additions = mutableListOf<Pair<String, String>>()
+        val text = ManualPlaylistText(add = "Add track")
+        val actions = ManualPlaylistActions(
+            containingPlaylists = { membership },
+            trackTitle = { "Current track" },
+            addTrack = { playlistId, trackId -> additions += playlistId to trackId },
+        )
+        composeRule.setContent {
+            AutPlayTheme {
+                AddTrackToPlaylistDialog(
+                    "track", listOf(ManualPlaylistUi("already", "First"), ManualPlaylistUi("new", "Second")),
+                    actions, onDismiss = {}, text = text,
+                )
+            }
+        }
+        val marked = hasText(resources.getString(R.string.playlist_already_contains_track))
+        val first = hasTestTag("playlist-target-already")
+        val second = hasTestTag("playlist-target-new")
+        composeRule.onNodeWithText("Current track").assertIsDisplayed()
+        composeRule.onNode(marked and hasAnyAncestor(first), useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNode(marked and hasAnyAncestor(second), useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNode(second).performClick()
+        composeRule.onNodeWithText(text.add).assertIsEnabled()
+        composeRule.runOnIdle { membership.value = setOf("already", "new") }
+        val addAgain = composeRule.onNodeWithText(resources.getString(R.string.playlist_add_again))
+        addAgain.assertIsEnabled().performClick()
+        addAgain.assertIsNotEnabled()
+        composeRule.runOnIdle { assertEquals(listOf("new" to "track"), additions) }
+    }
 
     @Test
     fun hubOpensExactExistingPlaylistFromBoundedList() {

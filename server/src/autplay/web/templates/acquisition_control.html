@@ -17,6 +17,7 @@
   <p class="acquisition-scope">{{ t("acquisition_scope") }}</p>
   <nav class="acquisition-jumps" aria-label="{{ t('acquisition_title') }}">
     <a href="#acquisition-dashboard-title">{{ t("acquisition_dashboard_title") }}</a>
+    {% if history is defined and history is not none %}<a href="#automatic-download-history">{{ t("acquisition_history_title") }}</a>{% endif %}
     <a href="#acquisition-upload-title">{{ t("acquisition_upload_title") }}</a>
     <a href="#acquisition-track-title">{{ t("acquisition_track_title") }}</a>
     <a href="#acquisition-group-title">{{ t("acquisition_group_title") }}</a>
@@ -69,6 +70,10 @@
       </div>
     {% else %}<p class="empty">{{ t("acquisition_empty") }}</p>{% endif %}
   </section>
+
+  {% if history is defined and history is not none %}
+  {% include "automatic_download_history.html" %}
+  {% endif %}
 
   <div class="acquisition-grid">
     <section class="acquisition-card" aria-labelledby="acquisition-upload-title">

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="music_reset_open">Сбросить музыкальные данные аккаунта</string>
+    <string name="music_reset_confirmation_title">Подтверждение сброса · %1$d из 3</string>
+    <string name="music_reset_warning_data">Сброс удалит медиатеку, плейлисты, историю прослушиваний, лайки, дизлайки и рекомендации. Вход в тот же аккаунт сохранится.</string>
+    <string name="music_reset_warning_devices">Sona очистит данные аккаунта. Android применит сброс при следующей синхронизации. Устройства без поддержки сброса будут отключены от синхронизации.</string>
+    <string name="music_reset_warning_final">Это последнее подтверждение. После нажатия «Сбросить данные» восстановить удалённые музыкальные данные будет нельзя.</string>
+    <string name="music_reset_continue">Продолжить</string>
+    <string name="music_reset_confirm">Сбросить данные</string>
+    <string name="music_reset_running">Сбрасываем музыкальные данные…</string>
+    <string name="music_reset_failed">Не удалось завершить сброс. Проверьте подключение и повторите.</string>
+    <string name="music_reset_pending">На этом устройстве ещё применяется предыдущий сброс.</string>
+    <string name="music_reset_complete">Музыкальные данные очищены в Sona и на этом устройстве.</string>
+</resources>

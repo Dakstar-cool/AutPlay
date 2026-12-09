@@ -20,6 +20,12 @@ import java.security.Signature
 import java.security.spec.X509EncodedKeySpec
 import java.time.Duration
 import java.time.Instant
+import java.util.UUID
+import java.io.InterruptedIOException
+import java.io.IOException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -166,18 +172,38 @@ class OkHttpProfilePairingPort(
     }
     private suspend fun <T> secretRequest(origin: String, path: String, body: ByteArray, limit: Long, parse: (JsonObject) -> T): PairingNetworkResult<T> = execute(OriginNormalizer.normalize(origin, allowUnsafeDevelopmentHttp), path, body.toString(StandardCharsets.UTF_8), limit, true, parse)
     private suspend fun <T> execute(origin: String, path: String, body: String?, limit: Long, secret: Boolean, parse: (JsonObject) -> T, token: ByteArray? = null): PairingNetworkResult<T> = withContext(Dispatchers.IO) {
+        val requestId = UUID.randomUUID().toString()
+        var responseStatus: Int? = null
         try {
-            val builder = Request.Builder().url(origin.trimEnd('/') + "/api/v1" + path).header("Accept", "application/json").header("Cache-Control", "no-store").header("Pragma", "no-cache")
+            val builder = Request.Builder().url(origin.trimEnd('/') + "/api/v1" + path).header("Accept", "application/json")
+                .header("Cache-Control", "no-store").header("Pragma", "no-cache").header("X-Request-ID", requestId)
             token?.let { builder.header("Authorization", "Bearer ${it.toString(StandardCharsets.UTF_8)}") }
             if (body == null) builder.get() else builder.post(body.toRequestBody(JSON))
             client.newCall(builder.build()).execute().use { response ->
+                responseStatus = response.code
                 val raw = response.body.source().let { source -> if (source.request(limit + 1)) throw Protocol("server_unavailable"); source.readUtf8() }
                 if (secret && (!response.header("Cache-Control").orEmpty().contains("no-store") || !response.header("Pragma").orEmpty().contains("no-cache"))) throw Protocol("server_unavailable")
                 val root = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrElse { throw Protocol("server_unavailable") }
                 if (!response.isSuccessful) throw error(root, response.header("Retry-After"))
                 PairingNetworkResult.Success(parse(root))
             }
-        } catch (e: Protocol) { PairingNetworkResult.Failure(e.code, e.retryAfterMs) } catch (_: Exception) { PairingNetworkResult.Failure("server_unavailable") }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Protocol) {
+            val kind = if (responseStatus?.let { it in 200..299 } == true) {
+                PairingConnectionFailure.RESPONSE
+            } else PairingConnectionFailure.HTTP
+            PairingNetworkResult.Failure(error.code, error.retryAfterMs, PairingConnectionIssue(kind, requestId, responseStatus))
+        } catch (error: Exception) {
+            val kind = when (error) {
+                is UnknownHostException -> PairingConnectionFailure.DNS
+                is SSLException -> PairingConnectionFailure.TLS
+                is InterruptedIOException -> PairingConnectionFailure.TIMEOUT
+                is IOException -> PairingConnectionFailure.TRANSPORT
+                else -> PairingConnectionFailure.RESPONSE
+            }
+            PairingNetworkResult.Failure("server_unavailable", connectionIssue = PairingConnectionIssue(kind, requestId, responseStatus))
+        }
     }
     private fun signedEnvelope(root: JsonObject, domain: String, max: Long): Envelope {
         require(root.string("contract_version") == "v1" && root.int("schema_version") == 1 && root.string("signature_algorithm") == "ES256-P1363")

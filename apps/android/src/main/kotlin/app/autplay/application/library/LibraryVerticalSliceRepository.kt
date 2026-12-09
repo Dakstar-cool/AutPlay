@@ -69,6 +69,9 @@ class LibraryVerticalSliceRepository(
 ) {
     fun playlists(profileId: String? = null, limit: Int = 100): Flow<List<PlaylistEntity>> { require(limit in 1..1000); return profileId?.let { database.playlistDao().activePlaylistsForProfile(it, limit) } ?: database.playlistDao().activeLegacyPlaylists(limit) }
     fun history(profileId: String? = null, limit: Int = 100): Flow<List<ListeningEventEntity>> { require(limit in 1..1000); return profileId?.let { database.historyDao().recentForProfile(it, limit) } ?: database.historyDao().recentLegacy(limit) }
+    internal fun containingPlaylists(profileId: String?, trackRefId: String): Flow<Set<String>> =
+        database.playlistDao().observeContainingPlaylists(profileId ?: LEGACY_PROFILE_ID, trackRefId).map { it.toSet() }
+
     /** Explicit P09 seam: turns one standalone immutable intent into one new Journal event atomically. */
     suspend fun materializeStandalone(binding: ClientEventBinding, outboxChangeId: LocalId, eventId: LocalId, now: Long): SliceMutationResult {
         require(eventId != outboxChangeId)

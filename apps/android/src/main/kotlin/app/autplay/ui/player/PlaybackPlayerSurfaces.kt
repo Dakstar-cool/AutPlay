@@ -260,6 +260,7 @@ public fun NowPlayingScreen(
     onShareTrack: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
     onOpenFallbackArtist: (() -> Unit)? = null,
+    onOpenAlbum: (() -> Unit)? = null,
 ) {
     DisposableEffect(Unit) {
         onObservingChanged(true)
@@ -437,6 +438,7 @@ public fun NowPlayingScreen(
                                 testTagPrefix = "player",
                                 onOpenArtists = openArtists.takeIf { artists.isNotEmpty() || onOpenFallbackArtist != null },
                                 trackId = state.localTrackRefId,
+                                onOpenTitle = onOpenAlbum,
                                 modifier = trackGestures,
                                 actions = if (onShareTrack == null && onAddToPlaylist == null) null else ({
                                     Row {

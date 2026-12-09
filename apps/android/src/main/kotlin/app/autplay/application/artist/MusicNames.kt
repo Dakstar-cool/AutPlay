@@ -60,24 +60,52 @@ internal fun artistSearchKey(raw: String): String = musicSearchKey(raw).replace(
 
 // A comma in a bare credit may be part of an artist name. Treat it as a separator
 // in explicit guest lists and in enumerations ending with a distinct final performer.
-internal fun displayArtists(credit: String): List<String> =
+internal fun displayArtists(credit: String, commaArtists: CommaArtistCredits? = null): List<String> =
     musicDisplayCredit(Normalizer.normalize(credit, Normalizer.Form.NFKC)).split(';').flatMap { label ->
+        if (commaArtists?.isVerifiedName(label) == true) return@flatMap listOf(label)
         val parts = featuredJoin.split(label)
         val primary = parts.first()
         val listed = primary.split(',').map(String::trim)
         val finalPair = listed.last().split(" & ")
         val leads = when {
+            commaArtists?.isVerifiedName(primary) == true -> listOf(primary)
             "25/17" in listed -> listed
             listed.size >= 3 && finalPair.size == 2 && listed.all(String::isNotEmpty) &&
                 finalPair.all(String::isNotBlank) -> listed.dropLast(1) + finalPair
-            else -> listOf(primary)
+            else -> commaArtists?.members(listed) ?: listOf(primary)
         }
-        leads + parts.drop(1).flatMap { it.split(',') }
+        leads + parts.drop(1).flatMap { guest ->
+            if (commaArtists?.isVerifiedName(guest) == true) listOf(guest) else guest.split(',')
+        }
     }.flatMap { part ->
         val name = part.trim().replace(bandInCredit, "25/17")
         val pair = adjacentPartner.matchEntire(name)
         if (pair == null) listOf(name) else pair.groupValues.drop(1).filter { it.isNotEmpty() }
     }.map(String::trim).filter(String::isNotEmpty).distinctBy(::musicSearchKey)
+
+/** Uses independent names and recurring collaborations to resolve ambiguous legacy pairs. */
+internal class CommaArtistCredits(verifiedNames: Collection<String>, credits: Collection<String>) {
+    private val verified = verifiedNames.mapTo(hashSetOf(), ::artistSearchKey)
+    private val parsed = credits.asSequence().distinct().flatMap { displayArtists(it).asSequence() }
+        .map(::artistSearchKey).toSet()
+    private val independent = verified + parsed.filterNot { ',' in it }
+    private val recurringLeads = parsed.asSequence()
+        .filterNot { it in verified }
+        .map { it.split(',').map(String::trim) }
+        .filter { it.size == 2 && it[0] in independent && it[1].isNotEmpty() && '&' !in it[1] }
+        .groupingBy { it[0] }.eachCount().filterValues { it > 1 }.keys
+
+    fun isVerifiedName(credit: String): Boolean = artistSearchKey(credit) in verified
+
+    fun members(parts: List<String>): List<String>? {
+        if (parts.size != 2 || parts.any(String::isBlank)) return null
+        val lead = artistSearchKey(parts[0])
+        val partner = artistSearchKey(parts[1])
+        return parts.takeIf {
+            lead in independent && (partner in independent || (lead in recurringLeads && '&' !in partner))
+        }
+    }
+}
 
 internal data class TrackNames(val title: String?, val artist: String?)
 
