@@ -270,11 +270,11 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "library.metadata_artwork": 3,
     "library.track_metadata": 10,
     "library.track_metadata_revision": 6,
-    "account.user_account": 11,
+    "account.user_account": 12,
     "account.self_device_pairing": 33,
     "account.self_pairing_command": 12,
     "account.self_pairing_rate": 3,
-    "account.device": 12,
+    "account.device": 13,
     "account.user_session": 11,
     "account.server_instance": 10,
     "account.enrollment_invitation": 9,
@@ -603,7 +603,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2166
+EXPECTED_COLUMN_COUNT = 2168
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",
