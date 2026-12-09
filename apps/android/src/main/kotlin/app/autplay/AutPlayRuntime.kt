@@ -127,6 +127,7 @@ object AutPlayRuntime {
         )
     }
 
+    @OptIn(UnstableApi::class)
     private fun musicAccountReset(context: Context, transport: OkHttpSyncTransport) =
         app.autplay.application.sync.MusicAccountReset(database(context), transport) {
             releaseWaveCoordinator()
