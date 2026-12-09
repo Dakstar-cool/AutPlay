@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="home_wheel_preview">Mix preview</string>
+
     <string name="action_open_settings">Open settings</string>
     <string name="home_context_collections">Made for the moment</string>
     <string name="home_recently_added">Recently added</string>
