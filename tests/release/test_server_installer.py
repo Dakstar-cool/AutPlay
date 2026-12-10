@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 INSTALLER_ROOT = REPOSITORY_ROOT / "deploy" / "installer"
@@ -264,9 +265,9 @@ def test_installer_profile_preserves_runtime_settings_and_mounts_secrets(tmp_pat
     ):
         env[key] = str(tmp_path / key)
 
-    def render(overlays: list[str]) -> dict:
+    def render(overlays: list[str]) -> dict[str, dict[str, Any]]:
         files = [arg for file in overlays for arg in ("-f", str(root / file))]
-        return json.loads(
+        model: dict[str, dict[str, dict[str, Any]]] = json.loads(
             subprocess.check_output(
                 [
                     docker,
@@ -282,7 +283,8 @@ def test_installer_profile_preserves_runtime_settings_and_mounts_secrets(tmp_pat
                 ],
                 env=env,
             )
-        )["services"]
+        )
+        return model["services"]
 
     base = ["compose.yaml", "compose.runtime.yaml", "compose.admin-local.yaml"]
     legacy = render([*base, "compose.release.yaml"])
@@ -310,4 +312,6 @@ def test_installer_profile_preserves_runtime_settings_and_mounts_secrets(tmp_pat
             assert "autplay-privacy-ledger-key" in {
                 item["source"] for item in installed[service]["secrets"]
             }
+        if service in {"privacy-ledger-init", "training-consent-ledger-init"}:
+            assert after["AUTPLAY_VAULT_TOOL_MAX_OUTPUT_BYTES"] == "262144"
         assert before == after, service
