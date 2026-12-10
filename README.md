@@ -7,6 +7,9 @@
 
 **[Скачать Android 1.1.5 и Sona][downloads]** · [Mac Community 1.1.4][mac-download] · [Что нового в 1.1.5][notes]
 
+Исходный код AutPlay можно скачать для [версии 1.1.5][source-115] и [версии 1.1.4][source-114].
+Серверные пакеты Sona обеих версий включают FFmpeg и ffprobe 8.1.2 по лицензии GPL версии 3 или более поздней. [Исходники FFmpeg и ffprobe][ffmpeg-source] · [Рецепт сборки FFmpeg со ссылками на исходники библиотек][ffmpeg-build].
+
 Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · Sona для Linux x86-64.
 
 ## Что нового в 1.1.5
@@ -92,6 +95,10 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 [Настройка окружения](docs/operations/FULL_PROJECT_SETUP.md) · [Архитектура](docs/design/AutPlay%20System%20Architecture%20v1.md) · [Развёртывание Sona](docs/operations/DEPLOYMENT.md) · [Резервные копии](docs/operations/BACKUP_RESTORE.md) · [CI и выпуск](docs/operations/CI_RELEASE.md) · [Сообщить об ошибке](https://github.com/Dakstar-cool/AutPlay/issues)
 
 [downloads]: https://github.com/Dakstar-cool/AutPlay/releases/latest
+[source-115]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.5.tar.gz
+[source-114]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.4.tar.gz
+[ffmpeg-source]: https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.bz2
+[ffmpeg-build]: https://github.com/wader/static-ffmpeg/blob/06ed6fd0a3b2be35b1ab277cc0243f144c04072f/Dockerfile
 [mac-download]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.4/autplay-1.1.4-macos-arm64.dmg
 [notes]: docs/release/RELEASE_NOTES_1.1.5.md
 [dev-notes]: docs/design/explorations/AutPlay_1.1.5_Plan.md#результаты-проверок
