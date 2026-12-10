@@ -244,7 +244,7 @@ def test_release_packager_emits_both_apks_and_the_server_installer() -> None:
     ).read_text(encoding="utf-8")
 
 
-def test_installer_database_overlay_only_replaces_database_credentials(tmp_path: Path) -> None:
+def test_installer_profile_preserves_runtime_settings_and_mounts_secrets(tmp_path: Path) -> None:
     docker = shutil.which("docker")
     if docker is None:
         import pytest
@@ -258,6 +258,7 @@ def test_installer_database_overlay_only_replaces_database_credentials(tmp_path:
         "AUTPLAY_RUNTIME_ADMIN_SOURCE_SECRET_FILE",
         "AUTPLAY_RUNTIME_ADMIN_CSRF_SECRET_FILE",
         "AUTPLAY_RUNTIME_PROFILE_IDENTITY_KEY_FILE",
+        "AUTPLAY_INSTALLER_PRIVACY_LEDGER_KEY_FILE",
         "AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE",
         "AUTPLAY_INSTALLER_DATABASE_URL_FILE",
     ):
@@ -299,4 +300,14 @@ def test_installer_database_overlay_only_replaces_database_credentials(tmp_path:
                 assert key not in after, service
                 assert after.pop(key + "_FILE") == "/run/secrets/" + secret, service
                 assert secret in {item["source"] for item in installed[service]["secrets"]}
+        if service in {"api", "mobile-api", "stream", "worker-cpu", "privacy-ledger-init"}:
+            assert after.pop("AUTPLAY_PRIVACY_LEDGER_PATH").endswith("/deletion.sqlite3")
+            assert (
+                after.pop("AUTPLAY_PRIVACY_LEDGER_KEY_FILE")
+                == "/run/secrets/autplay-privacy-ledger-key"
+            )
+            assert after.pop("AUTPLAY_PRIVACY_LEDGER_KEY_ID") == "installer-v1"
+            assert "autplay-privacy-ledger-key" in {
+                item["source"] for item in installed[service]["secrets"]
+            }
         assert before == after, service

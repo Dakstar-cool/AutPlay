@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("start", "start-core", "migrate-db-credential", "stop", "status", "logs", "bootstrap-owner", "invite-browser", "fingerprint")]
+    [ValidateSet("start", "start-core", "migrate-db-credential", "initialize-deletion-ledger", "stop", "status", "logs", "bootstrap-owner", "invite-browser", "fingerprint")]
     [string]$Action,
     [string]$StateDirectory = (Join-Path $env:LOCALAPPDATA "AutPlayServer"),
     [string]$DisplayName,
@@ -68,6 +68,13 @@ $coreServices = @(
 )
 
 switch ($Action) {
+    "initialize-deletion-ledger" {
+        & docker @compose up -d --wait postgres
+        if ($LASTEXITCODE -ne 0) { throw "DATABASE_START_FAILED" }
+        & docker @compose run --rm --no-deps migrate
+        if ($LASTEXITCODE -ne 0) { throw "DATABASE_MIGRATION_FAILED" }
+        & docker @compose run --rm --no-deps privacy-ledger-init python -m autplay.entrypoints.privacy_admin initialize-ledger
+    }
     "migrate-db-credential" {
         & docker @compose up -d --wait postgres
         if ($LASTEXITCODE -ne 0) { throw "DATABASE_START_FAILED" }

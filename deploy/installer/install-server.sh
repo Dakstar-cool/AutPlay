@@ -138,6 +138,7 @@ ensure_private_directory "$database_dir"
 docker run --rm --network none --user "$EUID:$(id -g)" \
   --mount "type=bind,src=$database_dir,dst=/db-state" \
   --entrypoint python -i "$image_tag" - /db-state <"$bundle_root/prepare-database-credentials.py"
+new_secret "$state_dir/secrets/privacy-ledger-key.txt"
 new_secret "$state_dir/secrets/auth-signing.txt"
 new_secret "$state_dir/secrets/public-access-source-hmac.txt"
 new_secret "$state_dir/secrets/admin-source-hmac.txt"
@@ -163,6 +164,7 @@ AUTPLAY_SERVER_IMAGE=$image_tag
 AUTPLAY_RELEASE_TAG=${image_tag#autplay-server:}
 AUTPLAY_SOURCE_COMMIT=$source_commit
 AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE=$database_dir/postgres-password.txt
+AUTPLAY_INSTALLER_PRIVACY_LEDGER_KEY_FILE=$state_dir/secrets/privacy-ledger-key.txt
 AUTPLAY_INSTALLER_DATABASE_URL_FILE=$database_dir/database-url.txt
 AUTPLAY_RUNTIME_AUTH_SECRET_FILE=$state_dir/secrets/auth-signing.txt
 AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE=$state_dir/secrets/public-access-source-hmac.txt

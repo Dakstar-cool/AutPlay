@@ -1,4 +1,9 @@
-# Trusted-LAN installer credentials, layered after runtime/admin-local.
+# Trusted-LAN installer storage, layered after runtime/admin-local.
+x-ledger-env: &ledger-env
+  AUTPLAY_PRIVACY_LEDGER_PATH: /var/lib/autplay/privacy-ledger/deletion.sqlite3
+  AUTPLAY_PRIVACY_LEDGER_KEY_FILE: /run/secrets/autplay-privacy-ledger-key
+  AUTPLAY_PRIVACY_LEDGER_KEY_ID: installer-v1
+
 services:
   postgres:
     environment:
@@ -8,6 +13,9 @@ services:
       - autplay-postgres-password
 
   migrate:
+    depends_on:
+      privacy-ledger-init:
+        condition: service_completed_successfully
     environment:
       AUTPLAY_DATABASE_URL: !reset null
       AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
@@ -18,6 +26,7 @@ services:
   # Replace that map in full, retaining the LAN admin, pairing and Vault settings.
   api:
     environment: !override
+      <<: *ledger-env
       AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
       AUTPLAY_DATABASE_CONNECT_TIMEOUT_SECONDS: "2"
       AUTPLAY_DATABASE_STATEMENT_TIMEOUT_MS: "5000"
@@ -42,27 +51,42 @@ services:
       AUTPLAY_PROFILE_STREAM_ORIGIN: "http://${AUTPLAY_MOBILE_BIND_HOST:-127.0.0.1}:${AUTPLAY_MOBILE_STREAM_PORT:-18788}"
     secrets:
       - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
 
   stream:
     environment:
+      <<: *ledger-env
       AUTPLAY_DATABASE_URL: !reset null
       AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
     secrets:
       - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger:ro
 
   worker-cpu:
     environment:
+      <<: *ledger-env
       AUTPLAY_DATABASE_URL: !reset null
       AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
     secrets:
       - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
 
   mobile-api:
     environment:
+      <<: *ledger-env
       AUTPLAY_DATABASE_URL: !reset null
       AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
     secrets:
       - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
 
   ml-gpu:
     environment:
@@ -73,10 +97,19 @@ services:
 
   privacy-ledger-init:
     environment:
+      <<: *ledger-env
       AUTPLAY_DATABASE_URL: !reset null
       AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
     secrets:
       - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
+    profiles: !override [runtime]
+    command: [python, -m, autplay.entrypoints.privacy_admin, prepare-installer-ledger]
+    depends_on: !override
+      postgres:
+        condition: service_healthy
 
   training-consent-ledger-init:
     environment:
@@ -85,7 +118,12 @@ services:
     secrets:
       - autplay-database-url
 
+volumes:
+  privacy-ledger-data:
+
 secrets:
+  autplay-privacy-ledger-key:
+    file: "${AUTPLAY_INSTALLER_PRIVACY_LEDGER_KEY_FILE:?run the installer to prepare the retained key}"
   autplay-postgres-password:
     file: "${AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE:?run the installer to prepare database credentials}"
   autplay-database-url:
