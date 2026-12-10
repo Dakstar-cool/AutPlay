@@ -29,8 +29,6 @@ internal fun LibraryBrowseControls(
     onSectionChange: (LibrarySection) -> Unit,
     onFilterChange: (LibraryFilter) -> Unit,
     onSortChange: (LibrarySort) -> Unit,
-    onDownloads: () -> Unit,
-    onAdd: () -> Unit,
     likedArtistsOnly: Boolean,
     onArtistFilterChange: (Boolean) -> Unit,
 ) {
@@ -62,8 +60,6 @@ internal fun LibraryBrowseControls(
             onSectionChange(LibrarySection.Tracks)
             onFilterChange(if (onDevice) LibraryFilter.All else LibraryFilter.OnDevice)
         }
-        QuickLibraryAction(stringResource(R.string.nav_downloads), AutPlayIcon.Download, false,
-            Modifier.testTag("library-downloads"), onDownloads)
         if (state.section == LibrarySection.Tracks) {
             var expanded by remember { mutableStateOf(false) }
             val sortLabel = librarySortLabel(state.sort)
@@ -95,7 +91,6 @@ internal fun LibraryBrowseControls(
                 }
             }
         }
-        LibraryAddLocalAction(state.importingLocalTrack, onAdd)
     }
     if (state.section == LibrarySection.Artists) {
         Row(Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding)
@@ -105,14 +100,6 @@ internal fun LibraryBrowseControls(
             AutPlayChip(stringResource(R.string.library_artists_liked), likedArtistsOnly, { onArtistFilterChange(true) },
                 Modifier.testTag("library-artists-liked").semantics { selected = likedArtistsOnly })
         }
-    }
-}
-
-@Composable
-internal fun LibraryAddLocalAction(importing: Boolean, onAdd: () -> Unit) {
-    IconButton(onClick = onAdd, enabled = !importing, modifier = Modifier.size(48.dp).testTag("library-add")) {
-        Icon(painterResource(R.drawable.ic_autplay_add),
-            stringResource(if (importing) R.string.library_adding_local else R.string.library_add_local))
     }
 }
 

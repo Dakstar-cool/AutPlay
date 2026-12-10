@@ -1,4 +1,5 @@
 <resources>
+    <string name="playlist_actions">Действия с плейлистом</string>
     <string name="track_share">Поделиться треком</string>
     <string name="track_share_untitled">Трек без названия</string>
     <string name="library_import">Импорт</string>

@@ -122,6 +122,9 @@ public data class CoreProductDetailUiState(
     public val albumFocusTrack: CoreAlbumTrackIdentity? = null,
     public val playingAlbumTrack: CoreAlbumTrackIdentity? = null,
     public val retry: (() -> Unit)? = null,
+    public val playlistTrackPreference: ((String) -> kotlinx.coroutines.flow.Flow<String?>)? = null,
+    public val playlistOnDevice: Set<String> = emptySet(),
+    public val playlistCanDownload: Boolean = false,
 )
 
 @Composable
@@ -184,7 +187,8 @@ public fun CoreProductDetailScreen(
         key(state.playlist.localPlaylistId) {
             PlaylistDetailScreen(state.playlist, contentPadding,
                 manualPlaylistActions.copy(playEntry = onPlayPlaylistEntry),
-                state.pendingPlaylistRemovals, state.updatePlaylistViewport)
+                state.pendingPlaylistRemovals, state.updatePlaylistViewport,
+                state.playlistTrackPreference, state.playlistOnDevice, state.playlistCanDownload, onLike, onDownload)
         }
         return@SaveableStateProvider
     }
@@ -634,12 +638,8 @@ public fun CoreProductDetailScreen(
                 if (tracks.isNotEmpty() || state.recordingsIncomplete || state.moreArtistRecordings) {
                     item { CollectionListHeading(stringResource(R.string.catalog_popular_tracks)) { openList(DetailKind.ArtistTracks) } }
                     item {
-                        LazyRow(modifier = Modifier.testTag("artist-track-preview"), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(tracks.take(12).chunked(3), key = { it.first().displayKey }) { column ->
-                                Column(Modifier.fillParentMaxWidth(.9f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    column.forEach { trackRow(it) }
-                                }
-                            }
+                        TrackPreviewCarousel(tracks, ArtistRecording::displayKey, Modifier.testTag("artist-track-preview")) {
+                            trackRow(it)
                         }
                     }
                 }
@@ -744,8 +744,8 @@ private fun AlbumLike(state: CoreProductDetailUiState) {
 }
 
 @Composable
-private fun CollectionListHeading(title: String, open: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClick = open).semantics { heading() },
+internal fun CollectionListHeading(title: String, modifier: Modifier = Modifier, open: () -> Unit) {
+    Row(modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClick = open).semantics { heading() },
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
         AutPlayPlatformIcon(AutPlayIcon.ChevronDown, null, Modifier.rotate(-90f))

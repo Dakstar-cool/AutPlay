@@ -127,8 +127,9 @@ class CatalogArtistScreenTest {
                     }
                 }
                 compose.waitUntil(8_000) {
-                    compose.onAllNodesWithTag("artist-portrait-edit").fetchSemanticsNodes().isNotEmpty()
+                    compose.onAllNodesWithTag("artist-portrait-menu").fetchSemanticsNodes().isNotEmpty()
                 }
+                compose.onNodeWithTag("artist-portrait-menu").assertIsDisplayed().performClick()
                 compose.onNodeWithTag("artist-portrait-edit").assertIsDisplayed().performClick()
                 compose.waitUntil(8_000) {
                     compose.onAllNodes(hasText("Saved track cover") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
@@ -139,7 +140,7 @@ class CatalogArtistScreenTest {
                     chosen.get() && compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
                 }
 
-                compose.onNodeWithTag("artist-portrait-edit").assertDoesNotExist()
+                compose.onNodeWithTag("artist-portrait-menu").assertDoesNotExist()
 
                 bind(owner, "portrait-owner")
                 compose.runOnIdle { active.value = owner }
@@ -147,7 +148,7 @@ class CatalogArtistScreenTest {
                     ownerRead.get() && compose.onAllNodesWithTag("artist-banner-art").fetchSemanticsNodes().isNotEmpty()
                 }
                 compose.onNodeWithTag("artist-banner-art").assertIsDisplayed()
-                compose.onNodeWithTag("artist-portrait-edit").assertDoesNotExist()
+                compose.onNodeWithTag("artist-portrait-menu").assertDoesNotExist()
             } finally {
                 runBlocking {
                     preferences.update(previous)
@@ -421,6 +422,14 @@ class CatalogArtistScreenTest {
         compose.onNodeWithTag("collection-details").performScrollToNode(hasTestTag("artist-track-preview"))
         val credit = compose.onNodeWithText("Apashe, Panther", useUnmergedTree = true)
         credit.assertIsDisplayed()
+        val text = credit.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text].single()
+        val links = text.getLinkAnnotations(0, text.length)
+        assertEquals(2, links.size)
+        links.forEach { link ->
+            assertEquals(androidx.compose.ui.text.style.TextDecoration.None, link.item.styles?.style?.textDecoration)
+        }
+        credit.performTouchInput { click(percentOffset(.2f, .5f)) }
+        compose.runOnIdle { assertEquals(DetailTarget(DetailKind.Artist, apashe.key.artistId.value), opened) }
         credit.performTouchInput { click(percentOffset(.8f, .5f)) }
         compose.runOnIdle { assertEquals(DetailTarget(DetailKind.Artist, panther.key.artistId.value), opened) }
     }

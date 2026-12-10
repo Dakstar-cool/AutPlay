@@ -927,7 +927,12 @@ interface QueueDao {
     @Query("SELECT * FROM queue_snapshot WHERE active_slot = 'ACTIVE' LIMIT 1") fun activeSnapshot(): Flow<QueueSnapshotEntity?>
     @Query("SELECT e.* FROM queue_entry e JOIN queue_snapshot s ON s.queue_snapshot_id = e.queue_snapshot_id WHERE s.active_slot = 'ACTIVE' ORDER BY e.position ASC LIMIT :limit") fun activeEntries(limit: Int): Flow<List<QueueEntryEntity>>
     @Query("SELECT * FROM queue_snapshot WHERE active_slot = 'ACTIVE' LIMIT 1") suspend fun activeSnapshotOnce(): QueueSnapshotEntity?
-    @Query("SELECT * FROM queue_snapshot WHERE active_slot IS NULL AND active_listening_event_id IS NOT NULL ORDER BY updated_at_ms ASC LIMIT :limit") suspend fun inactiveSnapshotsWithActiveSessions(limit: Int): List<QueueSnapshotEntity>
+    @Query("""
+        SELECT * FROM queue_snapshot WHERE active_slot IS NULL AND active_listening_event_id IS NOT NULL
+            AND (:liveEventId IS NULL OR active_listening_event_id <> :liveEventId)
+        ORDER BY updated_at_ms ASC LIMIT :limit
+    """)
+    suspend fun inactiveSnapshotsWithActiveSessions(limit: Int, liveEventId: String? = null): List<QueueSnapshotEntity>
     @Query("SELECT * FROM queue_snapshot WHERE queue_snapshot_id = :snapshotId") suspend fun snapshot(snapshotId: String): QueueSnapshotEntity?
     @Query("SELECT * FROM queue_entry WHERE queue_entry_id = :entryId") suspend fun entry(entryId: String): QueueEntryEntity?
     @Query("SELECT * FROM queue_entry WHERE queue_snapshot_id = :snapshotId ORDER BY position ASC LIMIT :limit") suspend fun entries(snapshotId: String, limit: Int): List<QueueEntryEntity>
@@ -1187,8 +1192,16 @@ interface HistoryDao {
     @Query(OWNER_TOP_ARTISTS)
     suspend fun ownerTopArtistsSnapshot(profileId: String, throughInclusiveMs: Long, limit: Int): List<OwnerTopArtistProjection>
 
-    @Query(OWNER_TOP_ARTISTS)
-    fun observeOwnerTopArtists(profileId: String, throughInclusiveMs: Long, limit: Int): Flow<List<OwnerTopArtistProjection>>
+    @Query("""
+        WITH owner_listens AS (
+            SELECT server_profile_id, local_user_track_ref_id, 1 AS plays, played_ms
+            FROM listening_event
+            WHERE server_profile_id = :profileId AND played_ms > 0
+                AND started_at_ms BETWEEN :currentStart AND :throughInclusiveMs
+        )
+    """ + ARTIST_LISTEN_TOTALS + " ORDER BY listened_ms DESC, artist_name ASC LIMIT :limit")
+    fun observeTopArtists(profileId: String, currentStart: Long, throughInclusiveMs: Long,
+                          limit: Int): Flow<List<OwnerTopArtistProjection>>
 
     @Query("""
         WITH recent AS (
@@ -1236,7 +1249,7 @@ private const val OWNER_LISTENS = """
     )
 """
 
-private const val OWNER_TOP_ARTISTS = OWNER_LISTENS + """
+private const val ARTIST_LISTEN_TOTALS = """
     SELECT TRIM(u.raw_artist) AS artist_name, SUM(e.plays) AS play_session_count, SUM(e.played_ms) AS listened_ms,
            MIN(CASE WHEN u.server_user_track_ref_id IS NOT NULL AND u.deleted_at_ms IS NULL AND json_valid(m.payload_json) THEN
                CASE WHEN json_type(m.payload_json, '$.catalog_artist_image_v1') = 'object'
@@ -1249,6 +1262,8 @@ private const val OWNER_TOP_ARTISTS = OWNER_LISTENS + """
                                          AND m.local_user_track_ref_id = u.local_user_track_ref_id
     WHERE NULLIF(TRIM(u.raw_artist), '') IS NOT NULL
     GROUP BY TRIM(u.raw_artist)
+"""
+private const val OWNER_TOP_ARTISTS = OWNER_LISTENS + ARTIST_LISTEN_TOTALS + """
     ORDER BY play_session_count DESC, listened_ms DESC, artist_name ASC
     LIMIT :limit
 """

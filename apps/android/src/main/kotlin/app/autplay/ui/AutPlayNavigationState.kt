@@ -61,6 +61,7 @@ public class AutPlayNavigationState internal constructor(
             save = { state -> listOf(process) + state.savedRoutes() },
             restore = { routes ->
                 val destinations = routes.mapNotNull(UiDestination::fromRoute)
+                    .map { if (it == UiDestination.Search) UiDestination.Library else it }
                 if (routes.firstOrNull() != process && destinations.any(UiDestination::isSettingsDestination)) {
                     AutPlayNavigationState(UiDestination.Home, emptyList())
                 } else AutPlayNavigationState(

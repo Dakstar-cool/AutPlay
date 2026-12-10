@@ -62,6 +62,9 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
             PlaybackCommand.Stop -> intent.action = AutPlayPlaybackService.ACTION_STOP
             is PlaybackCommand.SeekTo -> intent.setAction(AutPlayPlaybackService.ACTION_SEEK)
                 .putExtra(AutPlayPlaybackService.EXTRA_POSITION_MS, command.positionMs)
+                .also { command.expectedEntry?.let { entry ->
+                    it.putExtra(AutPlayPlaybackService.EXTRA_EXPECTED_QUEUE_ENTRY_ID, entry.value)
+                } }
             is PlaybackCommand.SetShuffleEnabled -> intent.setAction(AutPlayPlaybackService.ACTION_SET_SHUFFLE)
                 .putExtra(AutPlayPlaybackService.EXTRA_SHUFFLE_ENABLED, command.enabled)
             is PlaybackCommand.CycleTrackRepeat -> intent.setAction(AutPlayPlaybackService.ACTION_SET_REPEAT)
@@ -222,7 +225,7 @@ sealed interface PlaybackCommand {
 
     data object Stop : PlaybackCommand
 
-    data class SeekTo(val positionMs: Long) : PlaybackCommand {
+    data class SeekTo(val positionMs: Long, val expectedEntry: LocalId? = null) : PlaybackCommand {
         init {
             require(positionMs >= 0) { "Playback position must not be negative." }
         }

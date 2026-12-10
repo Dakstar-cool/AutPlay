@@ -17,7 +17,7 @@ data class PersonalWaveSession(
     val album: AlbumWave? = null,
 ) {
     init {
-        require(mode in MODES && hour in 0..23 && (genre == null || GENRE.matches(genre)))
+        require(mode in MODES && hour in 0..23 && (genre == null || isGenre(genre)))
     }
 
     fun requestContext() = buildJsonObject {
@@ -40,6 +40,7 @@ data class PersonalWaveSession(
         private const val PREFIX = "PERSONAL_WAVE_V1"
         internal fun isPersonalQueue(context: String?) = context?.startsWith("$PREFIX|") == true
         private val GENRE = Regex("[a-z_]{1,24}")
+        private fun isGenre(value: String) = GENRE.matches(value) || HomeWheelTags.customLabel(value) != null
         private val MODES = setOf("GENERAL", "SLEEP", "WORK")
 
         fun start(context: String?, now: LocalDateTime = LocalDateTime.now(), genre: String? = null, album: AlbumWave? = null) =
@@ -47,7 +48,7 @@ data class PersonalWaveSession(
                 now.toLocalDate(), now.hour, genre, album)
 
         internal fun genreOf(raw: String?): String? =
-            raw?.takeIf(::isPersonalQueue)?.split('|', limit = 10)?.getOrNull(8)?.takeIf(GENRE::matches)
+            raw?.takeIf(::isPersonalQueue)?.split('|', limit = 10)?.getOrNull(8)?.takeIf(::isGenre)
 
         internal fun albumOf(raw: String?): AlbumWave? = raw?.takeIf { it.length <= 6_000 && isPersonalQueue(it) }
             ?.split('|', limit = 10)?.getOrNull(9)?.let(AlbumWave::decode)

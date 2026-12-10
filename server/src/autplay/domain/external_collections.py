@@ -89,6 +89,7 @@ class SourceTrack:
     liked_at: str | None = None
     unavailable: bool = False
     aliases: tuple[str, ...] = ()
+    genre: str | None = None
 
 
 @dataclass

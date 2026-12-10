@@ -160,6 +160,17 @@ def artists(items: Any) -> str | None:
     return label(", ".join(v for i in (items or []) if (v := label(i.get("name")))))
 
 
+_YANDEX_GENRE_LABELS = {
+    "rusrock": "Russian rock",
+    "rusrap": "Russian rap",
+    "foreignrap": "Rap",
+    "ruspop": "Russian pop",
+    "foreignpop": "Pop",
+    "alternativerock": "Alternative rock",
+    "alternativemetal": "Alternative metal",
+}
+
+
 def yandex_track(
     item: dict[str, Any],
     album: dict[str, Any] | None = None,
@@ -174,6 +185,10 @@ def yandex_track(
         edition = albums[0] if len(albums) == 1 and not album_id else {}
     pos = edition.get("trackPosition") or {}
     explicit = track.get("contentWarning")
+    meta = track.get("metaData")
+    genre = (label(meta.get("genre"), 100) if isinstance(meta, dict) else None) or label(
+        edition.get("genre"), 100
+    )
     aliases = [
         track.get("realId"),
         *(d.get("id") for d in (track.get("duplicates") or []) if isinstance(d, dict)),
@@ -194,6 +209,7 @@ def yandex_track(
         timestamp(item.get("timestamp")),
         track.get("available") is False or track.get("error") == "no-rights",
         tuple(dict.fromkeys(v for a in aliases if (v := identifier(a)))),
+        genre=_YANDEX_GENRE_LABELS.get(genre.casefold(), genre) if genre else None,
     )
 
 
@@ -343,6 +359,7 @@ class CollectionReader:
                     isrc=track.isrc or detail.isrc,
                     unavailable=track.unavailable or detail.unavailable,
                     aliases=tuple(dict.fromkeys((*track.aliases, *detail.aliases))),
+                    genre=track.genre or detail.genre,
                 )
             hydrated.append(track)
         return hydrated

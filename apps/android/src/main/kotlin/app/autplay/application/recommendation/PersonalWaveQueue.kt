@@ -159,7 +159,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
             onlyTrackIds = trackIds.toList(),
         )
         val matching = database.trackMetadataDao().forTracks(profile, candidates)
-            .filter { genre in HomeWheelRanking.cardGenres(it.payloadJson) }
+            .filter { genre in HomeWheelRanking.mixTags(it.payloadJson) }
             .mapTo(hashSetOf()) { it.localUserTrackRefId }
         val account = binding?.userId?.value ?: database.portableAccountDao().scope(profile)?.accountId ?: profile
         val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
@@ -261,7 +261,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
             val refs = candidates.map { row -> row.localUserTrackRefId }
                 .filter { mix == null || it in mix.trackIds }
             database.trackMetadataDao().forTracks(binding.serverProfileId.value, refs)
-                .filter { row -> genre in HomeWheelRanking.cardGenres(row.payloadJson) }
+                .filter { row -> genre in HomeWheelRanking.mixTags(row.payloadJson) }
                 .mapTo(hashSetOf()) { row -> row.localUserTrackRefId }
         }
         val byRecording = candidates.filter { genreRefs == null || it.localUserTrackRefId in genreRefs }

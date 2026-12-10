@@ -7,6 +7,7 @@ from threading import Barrier
 from uuid import UUID, uuid4
 
 from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
+from autplay.adapters.postgresql.catalog_images import artist_artwork_key
 from autplay.adapters.postgresql.models import (
     ArtistRow,
     LibraryEntryRow,
@@ -171,6 +172,24 @@ def test_any_member_can_fix_an_artist_cover_exactly_once(database_url: str) -> N
             assert [item["sha256"] for item in member_choices["items"]] == [private["sha256"]]
             assert member_choices["locked"] is False
             access = prefix + "/artist-portraits/access"
+            with sessions.begin() as s:
+                s.add(
+                    CatalogBrowsePageRow(
+                        page_key=artist_artwork_key(mbid),
+                        document={"image_sha256": selected["sha256"]},
+                        observed_at=datetime.now(UTC),
+                    )
+                )
+            for identity, alias in ((app_artist, False), (mbid, True)):
+                params = {"artist_id": str(identity), "musicbrainz": str(alias).lower()}
+                assert client.get(access, headers=owner_headers, params=params).json() == {
+                    "can_edit": False,
+                    "locked": True,
+                }
+            assert client.get(base + "/choices", headers=owner_headers).json()["items"] == []
+            assert client.put(base, headers=owner_headers, json=secondary).status_code == 409
+            with sessions.begin() as s:
+                s.delete(s.get_one(CatalogBrowsePageRow, artist_artwork_key(mbid)))
             assert client.get(access).status_code == 401
             assert client.put(base, json=selected).status_code == 401
             for headers in (owner_headers, member_headers, admin_headers):
@@ -209,9 +228,9 @@ def test_any_member_can_fix_an_artist_cover_exactly_once(database_url: str) -> N
                 "next_offset": None,
                 "locked": True,
             }
-            alias = {"artist_id": str(mbid), "musicbrainz": "true"}
+            artist_query = {"artist_id": str(mbid), "musicbrainz": "true"}
             for headers in (owner_headers, member_headers, admin_headers):
-                assert client.get(access, headers=headers, params=alias).json() == {
+                assert client.get(access, headers=headers, params=artist_query).json() == {
                     "can_edit": False,
                     "locked": True,
                 }

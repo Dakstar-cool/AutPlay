@@ -96,6 +96,7 @@ internal fun WaveFrontendScreen(
     onPausePlayback: suspend () -> WavePlaybackCommandOutcome,
     onError: (String) -> Unit,
     settings: NonSecretSettings,
+    roomPhotos: WaveRoomPhotosState? = null,
     libraryEntries: List<CoreLibraryEntrySummary> = emptyList(),
     onOpenProfile: () -> Unit = {},
     social: SocialRuntimeState? = null,
@@ -147,6 +148,10 @@ internal fun WaveFrontendScreen(
         socialActions = socialActions,
         notificationControl = {
             WaveInviteNotificationControl(settings.activeServerProfileId?.value, social?.snapshot?.pushOrigin)
+        },
+        participantPhotos = { roomPhotos?.let { WaveRoomPhotoPanel(it) } },
+        roomAvatar = {
+            app.autplay.ui.settings.RoomProfileAvatar(settings, Modifier.size(36.dp).testTag("room-self-avatar"))
         },
         actions = WaveRoomActions(
             create = { ids ->
@@ -256,6 +261,8 @@ internal fun WaveRoomScreen(
     social: SocialRuntimeState? = null,
     socialActions: SocialActions = SocialActions(),
     notificationControl: @Composable () -> Unit = {},
+    roomAvatar: @Composable () -> Unit = {},
+    participantPhotos: @Composable () -> Unit = {},
 ) {
     var inviteIds by remember { mutableStateOf("") }
     var showAccountCodes by remember(state.roomId) { mutableStateOf(false) }
@@ -315,10 +322,15 @@ internal fun WaveRoomScreen(
             }
         } else {
             WaveRoomCard {
-                Text(if (state.message == "WAVE_PAUSED") stringResource(R.string.wave_room_paused) else waveRoomStateText(state.state), style = MaterialTheme.typography.titleLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    roomAvatar()
+                    Text(if (state.message == "WAVE_PAUSED") stringResource(R.string.wave_room_paused) else waveRoomStateText(state.state),
+                        style = MaterialTheme.typography.titleLarge)
+                }
                 if (state.state != WaveRuntimeState.REJOINING) {
                     Text(stringResource(if (state.isHost) R.string.wave_you_control else R.string.wave_host_controls))
                 }
+                participantPhotos()
                 state.roomCode?.let { code ->
                     Text(stringResource(R.string.wave_room_code, code), modifier = Modifier.testTag("wave-room-code"))
                     OutlinedButton(onClick = actions.shareCode, enabled = !pending, modifier = Modifier.fillMaxWidth()) {

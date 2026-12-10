@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.MediaStore
 import android.util.Size
 import androidx.core.graphics.scale
+import androidx.core.net.toUri
 import app.autplay.AutPlayRuntime
 import app.autplay.application.search.refreshTrackSearch
 import app.autplay.application.server.ServerFeatureRepository
@@ -113,13 +114,20 @@ class TrackMetadataRepository(
         val ref = database.libraryDao().trackRef(track) ?: return@withContext
         val existing = database.trackMetadataDao().get(ref.serverProfileId, track)?.decoded()
         val version = existing?.payload?.get("local_reader_version")?.jsonPrimitive?.intOrNull ?: 0
-        if (version >= 3 || (version == 2 && (existing?.payload?.get("local_artwork_sha256") as? JsonPrimitive)?.contentOrNull != null))
-            return@withContext
+        if (version >= LOCAL_READER_VERSION) return@withContext
         val reader = MediaMetadataRetriever()
         try {
-            reader.setDataSource(context, uri)
+            try {
+                reader.setDataSource(context, uri)
+            } catch (error: RuntimeException) {
+                throw java.io.IOException("Cannot open local audio metadata", error)
+            }
             var hasDate = false
             val platformFields = buildJsonObject {
+                reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)?.let {
+                    val genres = embeddedTags(listOf(it), genre = true)
+                    if (genres.isNotEmpty()) put("genres", genres)
+                }
                 mapOf("title" to MediaMetadataRetriever.METADATA_KEY_TITLE, "artist" to MediaMetadataRetriever.METADATA_KEY_ARTIST,
                     "album" to MediaMetadataRetriever.METADATA_KEY_ALBUM, "album_artist" to MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST,
                     "composer" to MediaMetadataRetriever.METADATA_KEY_COMPOSER,
@@ -131,13 +139,15 @@ class TrackMetadataRepository(
                     ?.takeIf { it.matches(Regex("[0-9]{4}")) }?.let { put("release_date", it) }
             }
             val values = JsonObject(platformFields + embeddedId3Fields(context, uri))
-            val artwork = reader.embeddedPicture?.takeIf { it.size <= 4_194_304 && digest(it) != MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
+            val previousArtwork = (existing?.payload?.get("local_artwork_sha256") as? JsonPrimitive)?.contentOrNull
+            val reuseArtwork = version == 3 || (version == 2 && previousArtwork != null)
+            val artwork = if (reuseArtwork) null else reader.embeddedPicture?.takeIf { it.size <= 4_194_304 && digest(it) != MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
                 ?.let { normalizeArtwork(it) }
                 ?: mediaStoreArtwork(uri)
-            val sha = artwork?.takeUnless { digest(it) == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
+            val sha = if (reuseArtwork) previousArtwork else artwork?.takeUnless { digest(it) == MUZMO_PLACEHOLDER_ARTWORK_SHA256 }
                 ?.let { storeArtwork(ref.serverProfileId, it) }
             val root = buildJsonObject {
-                put("revision", 0); put("state", "LOCAL"); put("fields", values); put("local_reader_version", 3)
+                put("revision", 0); put("state", "LOCAL"); put("fields", values); put("local_reader_version", LOCAL_READER_VERSION)
                 put("provenance", buildJsonObject { values.keys.forEach { field -> put(field, buildJsonObject {
                     put("source", "EMBEDDED"); put("source_id", "local-file"); put("locked", false)
                 }) } })
@@ -147,6 +157,21 @@ class TrackMetadataRepository(
         } finally {
             reader.release()
         }
+    }
+
+    /** Older phone imports already have a readable URI. Re-index them in pages on the first Home visits after upgrade. */
+    internal suspend fun refreshLegacyTags(profile: String) = withContext(Dispatchers.IO) {
+        var after = ""
+        do {
+            val rows = database.trackMetadataDao().olderLocalTags(profile, after, LOCAL_READER_VERSION, 32)
+            for (row in rows) {
+                try { readLocal(row.track, row.uri.toUri()) }
+                catch (_: SecurityException) { /* The owner can restore access to this URI later. */ }
+                catch (_: java.io.IOException) { /* Continue with the remaining local files. */ }
+                catch (_: IllegalArgumentException) { /* An unsupported or missing source is not readable. */ }
+            }
+            if (rows.isNotEmpty()) after = rows.last().track
+        } while (rows.size == 32)
     }
 
     private fun mediaStoreArtwork(uri: Uri): ByteArray? {
@@ -186,6 +211,8 @@ class TrackMetadataRepository(
 
     private fun digest(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 }
+
+private const val LOCAL_READER_VERSION = 4
 
 data class ArtworkBatchResult(val remaining: Int, val nextOffset: Int)
 

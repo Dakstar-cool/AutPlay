@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import UTC, datetime, timedelta
+from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -14,10 +16,16 @@ from autplay.adapters.postgresql.models import (
 )
 from autplay.adapters.postgresql.shared_catalog import enable_bridge_catalog
 from autplay.adapters.postgresql.wave import SqlAlchemyWaveService
-from autplay.domain.auth import AccountRole, Principal
+from autplay.application.auth import AuthService
+from autplay.domain.auth import AccountRole, InvalidAccessTokenError, Principal
 from autplay.domain.wave import Availability, WaveConflict, WaveForbidden
+from autplay.entrypoints.auth_http import bearer_authentication
+from autplay.entrypoints.wave_http import create_wave_router
+from autplay.runtime.http import install_error_handlers
+from fastapi import FastAPI
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.testclient import TestClient
 
 from .test_track_metadata import setup
 from .test_track_metadata_acquisition import publish_audio
@@ -405,6 +413,119 @@ def test_wave_transfer_targets_exclude_stale_and_revoked_devices(database_url: s
         with pytest.raises(WaveForbidden):
             service.transfer_host(
                 room.room_id, owner, revoked.device_id, observed_after_presence_timeout
+            )
+    finally:
+        engine.dispose()
+
+
+JPEG_A = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwg"
+    "JC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAADAAQBAREA/8QAFAABAAAAAAAAAAAAAAAA"
+    "AAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AF3//2Q=="
+)
+
+
+JPEG_B = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwg"
+    "JC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAADAAQBAREA/8QAFAABAAAAAAAAAAAAAAAA"
+    "AAAABv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AcP/Z"
+)
+
+
+def test_room_photo_http_requires_joined_account_and_removes_shared_copy(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+    now = datetime.now(UTC)
+    with sessions.begin() as s:
+        accounts = {name: _principal(s, name) for name in ("owner", "member", "outsider")}
+
+    class Auth:
+        def authenticate_access(self, token: str) -> Principal:
+            if token not in accounts:
+                raise InvalidAccessTokenError()
+            return accounts[token]
+
+    auth = Auth()
+    service = SqlAlchemyWaveService(sessions)
+    room = service.create(accounts["owner"], now, (accounts["member"].user_id,))
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(
+        create_wave_router(
+            service, authenticated=bearer_authentication(cast(AuthService, auth)), auth_service=auth
+        )
+    )
+    base = f"/wave/rooms/{room.room_id}"
+    url, listing = base + "/profile-photo", base + "/profile-photos"
+    owner = {"Authorization": "Bearer owner", "Content-Type": "image/jpeg"}
+    member = {"Authorization": "Bearer member", "Content-Type": "image/jpeg"}
+    outsider = {"Authorization": "Bearer outsider", "Content-Type": "image/jpeg"}
+    guest = {"X-AutPlay-Guest-Capability": "fixture"}
+    first = base64.b64decode(JPEG_A)
+    replacement = base64.b64decode(JPEG_B)
+    try:
+        with TestClient(app) as client:
+            assert client.get(listing, headers=owner).json()["photos"] == []
+            assert client.put(url, headers=member, content=first).status_code == 404
+            assert client.get(listing, headers=guest).status_code == 401
+            assert (
+                client.get(listing.replace("/wave/", "/wave/guest/"), headers=guest).status_code
+                == 404
+            )
+            assert client.put(url, headers=owner, content=first).status_code == 204
+            service.join(room.code, accounts["member"], now)
+            fetched = client.get(listing, headers=member)
+            assert fetched.json()["photos"] == [
+                {
+                    "device_id": str(accounts["owner"].device_id),
+                    "display_name": "owner",
+                    "jpeg_base64": JPEG_A,
+                }
+            ]
+            assert "no-store" in fetched.headers["cache-control"]
+            conditional = {"If-None-Match": fetched.headers["etag"]}
+            assert client.get(listing, headers=member | conditional).status_code == 304
+            assert client.get(listing, headers=outsider | conditional).status_code == 404
+            assert client.delete(url, headers=outsider).status_code == 404
+            assert client.put(url, headers=owner, content=replacement).status_code == 204
+            changed = client.get(listing, headers=member | conditional)
+            assert changed.json()["photos"][0]["jpeg_base64"] == JPEG_B
+            assert changed.headers["etag"] != fetched.headers["etag"]
+            assert client.put(url, headers=owner, content=b"x" * 32769).status_code == 413
+            assert client.put(url, headers=owner, content=first[:-2]).status_code == 422
+            with sessions.begin() as s:
+                s.execute(
+                    text(
+                        "INSERT INTO social.user_block(blocker_user_id,blocked_user_id) "
+                        "VALUES(:a,:b)"
+                    ),
+                    {"a": accounts["owner"].user_id, "b": accounts["member"].user_id},
+                )
+            assert client.get(listing, headers=member).json()["photos"] == []
+            assert client.delete(url, headers=owner).status_code == 204
+            assert client.put(url, headers=member, content=first).status_code == 204
+            service.leave(room.room_id, accounts["member"], now)
+            assert client.get(listing, headers=member | conditional).status_code == 404
+            with sessions.begin() as s:
+                s.execute(
+                    text(
+                        "UPDATE social.user_block SET unblocked_at=:now WHERE blocker_user_id=:id"
+                    ),
+                    {"now": now, "id": accounts["owner"].user_id},
+                )
+            service.join(room.code, accounts["member"], now)
+            assert client.get(listing, headers=member).json()["photos"] == []
+            assert client.put(url, headers=owner, content=first).status_code == 204
+            service.close(room.room_id, accounts["owner"], now)
+            assert client.get(listing, headers=owner | conditional).status_code == 404
+            another = service.create(accounts["owner"], now)
+            service.set_profile_photo(another.room_id, accounts["owner"], first, now)
+            assert service.expire_due(now + timedelta(hours=7)) >= 1
+            assert (
+                client.get(
+                    f"/wave/rooms/{another.room_id}/profile-photos", headers=owner
+                ).status_code
+                == 404
             )
     finally:
         engine.dispose()

@@ -245,6 +245,7 @@ public data class LibraryScreenUiState(
     public val lastImportedTitle: String? = null,
     public val error: Boolean = false,
     public val overview: LibraryOverviewUiState = LibraryOverviewUiState(),
+    public val monthlyTopArtists: List<LibraryOverviewArtistUiItem>? = null,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -301,7 +302,7 @@ public fun HomeProductScreen(
         (heroState.playPauseEnabled && !heroState.title.isNullOrBlank()))
     val myWaveTitle = stringResource(R.string.home_my_wave)
     val namedWaveTitle = heroState.albumWave?.let { stringResource(R.string.home_album_wave, it.title) }
-        ?: heroState.waveGenre?.let(::homeWaveGenreLabel)?.let { stringResource(it) }
+        ?: heroState.waveGenre?.let { homeWaveGenreLabel(it) }
         ?: heroState.queueArtist?.let { stringResource(R.string.artist_popular_playing, it) }
     val returnToMyWave = onStartMyWave.takeIf { namedWaveTitle != null }
     val resumeActiveTrack = heroState.hasActivePlayback && heroState.playPauseEnabled
@@ -560,6 +561,11 @@ public fun SearchProductScreen(
     onMoreVault: () -> Unit = {},
     manualPlaylists: List<ManualPlaylistUi> = emptyList(),
     manualPlaylistActions: ManualPlaylistActions = ManualPlaylistActions(),
+    showQueryField: Boolean = true,
+    automaticInternet: Boolean = false,
+    personalAlbums: List<CoreCollectionUiItem> = emptyList(),
+    personalPlaylists: List<CoreCollectionUiItem> = emptyList(),
+    onOpenCollection: (LibrarySection, String) -> Unit = { _, _ -> },
 ) {
     val addScope = androidx.compose.runtime.rememberCoroutineScope()
     var playlistTrackId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -568,8 +574,19 @@ public fun SearchProductScreen(
     }
     var internetRequest by rememberSaveable(state.kind, state.query) { androidx.compose.runtime.mutableIntStateOf(0) }
     var internetQuery by rememberSaveable(state.kind, state.query) { mutableStateOf("") }
+    val submitted = state.searched || state.vaultSearched
+    val automaticRequest = automaticInternet && state.vaultAvailable && state.query.isNotBlank() && submitted
+    val internetActive = automaticRequest || internetRequest > 0 && internetQuery == state.query
     val listContextKey = "search:${state.kind.wireValue}:${state.query.trim().replace(Regex("\\s+"), " ")}:${state.vaultAvailable}"
-    val listKeys = searchListKeys(state)
+    val albums = personalAlbums.takeIf { state.kind in setOf(LibrarySearchKind.All, LibrarySearchKind.Album) }.orEmpty()
+    val playlists = personalPlaylists.takeIf { state.kind == LibrarySearchKind.All }.orEmpty()
+    val count = state.results.size + state.distinctVaultResults.size + albums.size + playlists.size
+    val showCount = submitted && (count > 0 || !automaticRequest)
+    val showEmpty = !automaticRequest && state.results.isEmpty() && state.distinctVaultResults.isEmpty() &&
+        albums.isEmpty() && playlists.isEmpty() && !state.loading && !state.vaultLoading && !state.error && !state.vaultError
+    val showInternetButton = !automaticInternet && state.vaultAvailable && submitted
+    val listKeys = searchListKeys(state, showQueryField, automaticRequest, internetActive, showInternetButton, showCount,
+        showEmpty, albums, playlists)
     val listState = rememberStableAnchorListState(
         contextKey = listContextKey,
         persistedAnchor = listAnchor,
@@ -588,7 +605,7 @@ public fun SearchProductScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item(key = "search:query") {
+        if (showQueryField) item(key = "search:query") {
             OutlinedTextField(
                 value = state.query,
                 onValueChange = onQueryChange,
@@ -612,11 +629,15 @@ public fun SearchProductScreen(
             )
         }
         item(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
+        if (automaticRequest && state.kind != LibrarySearchKind.Artist) {
+            item(key = "search:internet") { InternetMusicSearchSection(state.query, 1, state.kind,
+                vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
+                onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog) }
+        }
         if (state.kind == LibrarySearchKind.Artist) {
             if (state.query.isNotBlank() && (state.searched || state.vaultSearched)) {
-                val internetActive = internetRequest > 0 && internetQuery == state.query
                 if (internetActive) item(key = "search:artist-catalogue") {
-                    InternetMusicSearchSection(internetQuery, internetRequest, state.kind,
+                    InternetMusicSearchSection(state.query, if (automaticRequest) 1 else internetRequest, state.kind,
                         onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog)
                 }
                 items(state.artistMatches, key = { "artist:${it.id}" }) { artist ->
@@ -625,7 +646,7 @@ public fun SearchProductScreen(
                 if (state.artistMatches.isEmpty() && !internetActive) item {
                     Text(stringResource(R.string.search_empty))
                 }
-                if (state.vaultAvailable && !internetActive) item {
+                if (state.vaultAvailable && !internetActive && !automaticInternet) item {
                     OutlinedButton(onClick = {
                         internetQuery = state.query
                         internetRequest++
@@ -667,35 +688,41 @@ public fun SearchProductScreen(
             }
         }
         if (state.searched || state.vaultSearched) {
-            item(key = "search:count") {
+            if (showCount) item(key = "search:count") {
                 Text(
                     pluralStringResource(
                         R.plurals.ui_library_refresh_search_count,
-                        state.results.size + state.distinctVaultResults.size,
-                        state.results.size + state.distinctVaultResults.size,
+                        count,
+                        count,
                     ),
                     color = AutPlayTokens.colors.mutedText,
                 )
             }
-            if (state.results.isEmpty() && state.distinctVaultResults.isEmpty() &&
-                !state.loading && !state.vaultLoading && !state.error && !state.vaultError
-            ) {
+            if (showEmpty) {
                 item(key = "search:empty") {
                     AutPlayStateSurface(AutPlayStateKind.Empty, stringResource(R.string.search_empty))
                 }
             }
         }
-        if (state.vaultAvailable && (state.searched || state.vaultSearched)) {
+        if (showInternetButton) {
             item(key = "search:internet-action") {
                 OutlinedButton(onClick = { internetQuery = state.query; internetRequest++ }) {
                     Text(stringResource(R.string.music_search_internet))
                 }
             }
         }
-        if (internetRequest > 0 && internetQuery == state.query) {
+        if (internetActive && !automaticRequest) {
             item(key = "search:internet") { InternetMusicSearchSection(internetQuery, internetRequest, state.kind,
                 vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
                 onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog) }
+        }
+        for ((section, rows) in listOf(LibrarySection.Albums to albums, LibrarySection.Playlists to playlists)) {
+            items(rows, key = { "search:${section.name}:${it.id}" }) { collection ->
+                AutPlayTrackRow(
+                    title = collection.title, artist = collection.subtitle, trackId = collection.artworkTrackId,
+                    onPlay = { onOpenCollection(section, collection.id) },
+                )
+            }
         }
         items(state.results, key = { "$SEARCH_RESULT_PREFIX${it.id}" }) { track ->
             val offline = track.id in state.offlineTrackIds
@@ -742,6 +769,25 @@ public fun SearchProductScreen(
 }
 
 @Composable
+internal fun LibrarySearchField(query: String, onChange: (String) -> Unit, onSearch: () -> Unit, modifier: Modifier) {
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    OutlinedTextField(
+        value = query,
+        onValueChange = onChange,
+        modifier = modifier.testTag("unified-search-query"),
+        placeholder = { Text(stringResource(R.string.search_hint)) },
+        leadingIcon = { AutPlayPlatformIcon(AutPlayIcon.Search, null) },
+        trailingIcon = if (query.isBlank()) null else { {
+            AutPlayIconButton(AutPlayIcon.Close, R.string.personal_search_clear, onClick = { onChange("") })
+        } },
+        singleLine = true,
+        shape = MaterialTheme.shapes.large,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSearch(); keyboard?.hide() }),
+    )
+}
+
+@Composable
 public fun LibraryProductScreen(
     state: LibraryScreenUiState,
     contentPadding: PaddingValues,
@@ -756,7 +802,6 @@ public fun LibraryProductScreen(
     onOpenReview: () -> Unit = {},
     listAnchor: ListAnchor? = null,
     onListAnchorChange: (ListAnchor) -> Unit = {},
-    onOpenDownloads: () -> Unit = {},
     onPlayNext: (String) -> Unit = {},
     onAddToQueue: (String) -> Unit = {},
     onDownload: (String) -> Unit = {},
@@ -767,8 +812,17 @@ public fun LibraryProductScreen(
     onStartLibraryWave: () -> Unit = {},
     libraryWaveStarting: Boolean = false,
     libraryWaveAllowed: Boolean = true,
+    onPlayFavorites: (String) -> Unit = onSelect,
+    unifiedSearchBar: (@Composable () -> Unit)? = null,
+    unifiedSearchResults: (@Composable (PaddingValues) -> Unit)? = null,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
+    if (state.section == LibrarySection.FavoriteArtists) {
+        FavoriteArtistsScreen(state.monthlyTopArtists, state.likedArtists, contentPadding) {
+            onOpenCollection(LibrarySection.Artists, it)
+        }
+        return
+    }
     val overview = state.section == LibrarySection.Overview
     LaunchedEffect(overview) {
         if (overview) query = ""
@@ -784,16 +838,7 @@ public fun LibraryProductScreen(
     val listContextKey = "library:${displayState.section}:${displayState.sort}:${displayState.filter}"
     val activeListContext = if (displayState.section == LibrarySection.Artists && likedArtistsOnly) "$listContextKey:liked" else listContextKey
     Column(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding() + 4.dp)) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LibraryImportAction(state.importingLocalTrack, onAddLocal, onRepairAccess, onOpenReview)
-            AutPlayIconButton(AutPlayIcon.Download, R.string.nav_downloads, onOpenDownloads,
-                modifier = Modifier.testTag("library-top-downloads"))
-        }
-        Row(
+        if (unifiedSearchBar != null) unifiedSearchBar() else Row(
             Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -817,22 +862,24 @@ public fun LibraryProductScreen(
                     }
                 } },
             )
+            LibraryImportAction(state.importingLocalTrack, onAddLocal, onRepairAccess, onOpenReview)
+        }
+        if (unifiedSearchResults != null) {
+            unifiedSearchResults(PaddingValues(bottom = contentPadding.calculateBottomPadding()))
+            return@Column
         }
         if (overview) {
             LibraryOverview(
                 state = state.overview,
                 contentPadding = contentPadding,
-                waveAllowed = libraryWaveAllowed,
-                waveStarting = libraryWaveStarting,
-                onStartWave = onStartLibraryWave,
                 onOpenFavorites = {
                     onSectionChange(LibrarySection.Tracks)
                     onFilterChange(LibraryFilter.Loved)
                 },
+                onPlayFavorites = onPlayFavorites,
                 onOpenArtist = { onOpenCollection(LibrarySection.Artists, it) },
-                onOpenArtists = { onSectionChange(LibrarySection.Artists) },
+                onOpenArtists = { onSectionChange(LibrarySection.FavoriteArtists) },
                 onSectionChange = onSectionChange,
-                onOpenDownloads = onOpenDownloads,
                 error = state.error,
             )
             return@Column
@@ -847,7 +894,7 @@ public fun LibraryProductScreen(
                 ListAnchor(activeListContext, item.key as String, if (item.index == first) gridState.firstVisibleItemScrollOffset else 0)
             }
         }
-        LibraryBrowseControls(displayState, onSectionChange, onFilterChange, onSortChange, onOpenDownloads, onAddLocal,
+        LibraryBrowseControls(displayState, onSectionChange, onFilterChange, onSortChange,
             likedArtistsOnly, onArtistFilterChange = { likedArtistsOnly = it })
         if (displayState.section == LibrarySection.Tracks && displayState.filter == LibraryFilter.Removed) {
             AutPlayChip(stringResource(R.string.library_removed_tracks), true, { onFilterChange(LibraryFilter.All) },
@@ -877,6 +924,14 @@ public fun LibraryProductScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (displayState.section == LibrarySection.Tracks && displayState.filter == LibraryFilter.Loved) {
+                fullWidthItem(key = "library:favorites-header") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.library_liked_title), style = MaterialTheme.typography.headlineSmall)
+                        CollectionWaveCard(libraryWaveAllowed, libraryWaveStarting, onStartLibraryWave)
+                    }
+                }
+            }
             state.lastImportedTitle?.let { title ->
                 fullWidthItem(key = "library:import-success:$title") {
                     Text(
@@ -900,7 +955,7 @@ public fun LibraryProductScreen(
                 }
             }
             when (displayState.section) {
-                LibrarySection.Overview -> Unit
+                LibrarySection.Overview, LibrarySection.FavoriteArtists -> Unit
                 LibrarySection.Tracks, LibrarySection.Offline, LibrarySection.Unavailable -> {
                     if (state.tracks.isEmpty()) {
                         fullWidthItem(key = "library:tracks-empty") {
@@ -1070,18 +1125,30 @@ private fun searchSourceLabel(offline: Boolean, server: Boolean, playable: Boole
     else -> R.string.search_source_library_metadata
 }
 
-private fun searchListKeys(state: SearchScreenUiState): List<String> = buildList {
-    addAll(listOf("search:query", "search:kind"))
+private fun searchListKeys(
+    state: SearchScreenUiState,
+    showQueryField: Boolean,
+    automaticRequest: Boolean,
+    internetActive: Boolean,
+    showInternetButton: Boolean,
+    showCount: Boolean,
+    showEmpty: Boolean,
+    albums: List<CoreCollectionUiItem>,
+    playlists: List<CoreCollectionUiItem>,
+): List<String> = buildList {
+    if (showQueryField) add("search:query")
+    add("search:kind")
+    if (state.kind == LibrarySearchKind.Artist) return@buildList
+    if (automaticRequest) add("search:internet")
     if (state.loading || (state.vaultAvailable && state.vaultLoading)) add("search:loading")
     if (state.error) add("search:error")
     if (state.vaultAvailable && state.vaultError) add("search:vault-error")
-    if (state.searched || state.vaultSearched) {
-        add("search:count")
-        if (state.results.isEmpty() && state.distinctVaultResults.isEmpty() &&
-            !state.loading && !state.vaultLoading && !state.error && !state.vaultError
-        ) add("search:empty")
-    }
-    if (state.vaultAvailable && (state.searched || state.vaultSearched)) add("search:internet-action")
+    if (showCount) add("search:count")
+    if (showEmpty && (state.searched || state.vaultSearched)) add("search:empty")
+    if (showInternetButton) add("search:internet-action")
+    if (internetActive && !automaticRequest) add("search:internet")
+    albums.forEach { add("search:Albums:${it.id}") }
+    playlists.forEach { add("search:Playlists:${it.id}") }
     state.results.forEach { add("$SEARCH_RESULT_PREFIX${it.id}") }
     state.distinctVaultResults.forEach { add("$SEARCH_VAULT_RESULT_PREFIX${it.id}") }
     if (state.vaultNextCursor != null) add("search:vault-more")
@@ -1092,7 +1159,7 @@ private fun libraryListKeys(state: LibraryScreenUiState): List<String> = buildLi
     if (state.tracks.isEmpty() && state.section == LibrarySection.Tracks && state.filter == LibraryFilter.All) add("library:picker-help")
     if (state.error) add("library:error")
     when (state.section) {
-        LibrarySection.Overview -> Unit
+        LibrarySection.Overview, LibrarySection.FavoriteArtists -> Unit
         LibrarySection.Tracks, LibrarySection.Offline, LibrarySection.Unavailable -> {
             if (state.tracks.isEmpty()) add("library:tracks-empty")
             state.tracks.forEach { add("$LIBRARY_TRACK_PREFIX${it.id}") }
@@ -1247,7 +1314,7 @@ internal fun librarySectionLabel(section: LibrarySection): String = stringResour
     when (section) {
         LibrarySection.Overview -> R.string.library_title
         LibrarySection.Tracks -> R.string.library_section_tracks
-        LibrarySection.Artists -> R.string.library_section_artists
+        LibrarySection.Artists, LibrarySection.FavoriteArtists -> R.string.library_section_artists
         LibrarySection.Albums -> R.string.library_section_albums
         LibrarySection.Playlists -> R.string.library_section_playlists
         LibrarySection.Offline -> R.string.library_section_offline

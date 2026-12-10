@@ -140,7 +140,7 @@ local finalizer passed.
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. AutPlay 1.1.5 publishes the Android APK and Sona package.
+accompanies versions released on macOS. The Android and Sona release set applies to AutPlay 1.1.6.
 GitHub supplies the ZIP and tar.gz source archives from the version tag. The publisher labels the
 server download and links it separately in the release notes.
 

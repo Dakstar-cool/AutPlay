@@ -266,7 +266,9 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
     }
     Column(Modifier.fillMaxWidth().testTag("internet-metadata-discovery"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(stringResource(R.string.music_catalogue_title), style = MaterialTheme.typography.titleLarge)
-        Text(stringResource(R.string.music_catalogue_metadata_only), style = MaterialTheme.typography.bodySmall)
+        if (target?.entity != InternetMetadataDiscoveryEntity.ARTIST) {
+            Text(stringResource(R.string.music_catalogue_metadata_only), style = MaterialTheme.typography.bodySmall)
+        }
         if (target != null && target != initialTarget) TextButton(modifier = Modifier.testTag("catalogue-back"), onClick = {
             target = parentArtist ?: initialTarget; releases = parentArtist != null; parentArtist = null; offset = 0; cards = emptyList(); page = null; selected = null; admitted = null
         }) { Text(stringResource(R.string.music_catalogue_back)) }

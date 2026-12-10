@@ -377,6 +377,16 @@ def _sync(
     )
 
 
+def _native_evidence(key: str, now: datetime) -> dict[str, Any]:
+    return {
+        "source": "SOURCE_NATIVE",
+        "source_id": key,
+        "observed_at": now.isoformat(),
+        "locked": False,
+        "normalization_version": "1",
+    }
+
+
 def _edition(track: dict[str, Any], provider: str, now: datetime) -> dict[str, Any]:
     fields = {
         "title": track["title"],
@@ -387,13 +397,7 @@ def _edition(track: dict[str, Any], provider: str, now: datetime) -> dict[str, A
         "disc_number": track["disc"],
     }
     key = f"native:{provider}:album:{track['album_id']}"
-    proof = {
-        "source": "SOURCE_NATIVE",
-        "source_id": key,
-        "observed_at": now.isoformat(),
-        "locked": False,
-        "normalization_version": "1",
-    }
+    proof = _native_evidence(key, now)
     return {
         "fields": fields,
         "provenance": {k: proof for k, v in fields.items() if v is not None},
@@ -498,10 +502,18 @@ def project_collection(session: Session, row: CollectionImportRow) -> None:
                     user_track_ref_id=ref.user_track_ref_id, source_recording_id=recording
                 )
             )
+        document: dict[str, Any] = {}
         if row.action == "ALBUM" and t["album"] and t["album_id"]:
+            document = _edition(t, evidence_provider, now)
+        if evidence_provider == "yandex" and t.get("genre") and t.get("track_id"):
+            document.setdefault("fields", {})["genres"] = [t["genre"]]
+            document.setdefault("provenance", {})["genres"] = _native_evidence(
+                f"native:yandex:track:{t['track_id']}", now
+            )
+        if document:
             metadata = TrackMetadataRow(
                 user_track_ref_id=ref.user_track_ref_id,
-                document=_edition(t, evidence_provider, now),
+                document=document,
                 state="READY",
                 revision=1,
                 updated_at=now,

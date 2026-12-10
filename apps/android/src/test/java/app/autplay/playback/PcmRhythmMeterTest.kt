@@ -2,52 +2,91 @@ package app.autplay.playback
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executor
+import kotlin.math.PI
+import kotlin.math.sin
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PcmRhythmMeterTest {
-    @Test fun pulsesFollowThePlayedWindowAcrossPartialWritesAndSeeks() {
-        val meter = PcmRhythmMeter(sampleRate = 1000, channels = 2)
-        val pcm = ByteBuffer.allocate(240).order(ByteOrder.nativeOrder())
-        repeat(60) { frame ->
-            val sample = if (frame in 20 until 40) 17000.toShort() else 0.toShort()
-            pcm.putShort(sample).putShort((-sample).toShort())
+    private fun stereo(vararg tones: Int, rate: Int = 48_000): ByteBuffer {
+        val frames = rate / 10
+        val pcm = ByteBuffer.allocate(tones.size * frames * 4).order(ByteOrder.nativeOrder())
+        for (hz in tones) repeat(frames) { i ->
+            val sample = (16_000 * sin(i * 2 * PI * hz / rate)).toInt()
+            pcm.putShort(sample.toShort()).putShort((-sample).toShort())
         }
-        // Split a frame across writes. Measuring must not reposition the PCM buffer.
-        pcm.position(57)
-        meter.record(pcm, start = 0, measure = true)
-        assertEquals(57, pcm.position())
-        assertNull(meter.atPosition(0))
-        pcm.position(240)
-        meter.record(pcm, start = 57, measure = true)
-        assertEquals(240, pcm.position())
-
-        assertEquals(PlaybackPulse(), meter.atPosition(0))
-        assertNull(meter.atPosition(19_999))
-        val pulse = requireNotNull(meter.atPosition(20_000))
-        assertTrue(pulse.level > .4f && pulse.attack > .8f)
-        assertNotEquals(pulse.phase, 0f)
-        val tail = requireNotNull(meter.atPosition(40_000))
-        assertTrue(tail.level < pulse.level && tail.attack < pulse.attack)
-        meter.reset()
-        assertNull(meter.atPosition(0))
-        assertNull(meter.atPosition(40_000))
+        return pcm
     }
 
-    @Test fun observingPlaybackDoesNotReuseWindowsWrittenOffScreen() {
-        val meter = PcmRhythmMeter(sampleRate = 1000, channels = 1)
-        val pcm = ByteBuffer.allocate(120).order(ByteOrder.nativeOrder())
-        repeat(60) { pcm.putShort(17000.toShort()) }
-        pcm.position(40)
-        meter.record(pcm, start = 0, measure = true)
-        pcm.position(80)
-        meter.record(pcm, start = 40, measure = false)
-        pcm.position(120)
-        meter.record(pcm, start = 80, measure = true)
-        assertEquals(PlaybackPulse(), meter.atPosition(0))
-        assertTrue(requireNotNull(meter.atPosition(40_000)).attack > .8f)
+    @Test fun tonesFollowThePlayedHeadAcrossPartialWritesAndSeeks() {
+        for (rate in listOf(8_000, 44_100, 48_000, 96_000)) {
+            val meter = PcmRhythmMeter(rate, 2)
+            val pcm = stereo(0, 80, 1000, 0, rate = rate)
+            pcm.position(57)
+            meter.record(pcm, 0, true)
+            assertEquals(57, pcm.position())
+            assertNull(meter.atPosition(0))
+            pcm.position(pcm.capacity())
+            meter.record(pcm, 57, true)
+            assertEquals(pcm.capacity(), pcm.position())
+            assertEquals(PlaybackPulse(), meter.atPosition(0))
+            assertNull(meter.atPosition(99_999))
+            val bass = requireNotNull(meter.atPosition(100_000))
+            assertTrue(bass.bass > .6f && bass.mid < .03f)
+            val mid = requireNotNull(meter.atPosition(200_000))
+            assertTrue(mid.mid > .6f && mid.bass < .03f && mid.phase > bass.phase)
+            val silence = requireNotNull(meter.atPosition(300_000))
+            assertEquals(mid.phase, silence.phase)
+            assertEquals(0f, silence.level)
+            meter.reset()
+            assertNull(meter.atPosition(0))
+        }
+    }
+
+    @Test fun returningStartsAtTheSameAudibleWindowAsContinuousObservation() {
+        val continuous = PcmRhythmMeter(48_000, 2)
+        val resumed = PcmRhythmMeter(48_000, 2)
+        val seekUs = 17_000_000L
+        for ((i, tone) in listOf(80, 80, 0, 1000, 1000).withIndex()) {
+            val head = i * 100_000L
+            val window = stereo(tone)
+            continuous.record(window, 0, true, seekUs + head)
+            val watching = i == 0 || i == 4
+            resumed.record(window, 0, watching, seekUs + head)
+            val expected = requireNotNull(continuous.atPosition(head))
+            if (watching) {
+                assertEquals(expected, resumed.atPosition(head))
+                assertEquals(((seekUs + head) / 1e6 * .22).toFloat(), expected.phase, .0001f)
+            } else assertNull(resumed.atPosition(head))
+        }
+    }
+
+    @Test fun queuedWindowsKeepTheirOwnTrackTimesAcrossAGaplessTransition() {
+        val meter = PcmRhythmMeter(48_000, 2)
+        meter.record(stereo(80), 0, true, 17_000_000L)
+        meter.record(stereo(1000), 0, true, 0L)
+        val outgoing = requireNotNull(meter.atPosition(0L))
+        val incoming = requireNotNull(meter.atPosition(100_000L))
+        assertTrue(outgoing.bass > .6f && incoming.mid > .6f)
+        assertEquals(17f * .22f, outgoing.phase, .0001f)
+        assertEquals(0f, incoming.phase, .0001f)
+    }
+
+    @Test fun aHiddenViewAndASeekDiscardPendingAnalysis() {
+        val jobs = mutableListOf<Runnable>()
+        val meter = PcmRhythmMeter(48_000, 2, Executor { jobs.add(it) })
+        val pcm = stereo(80)
+        meter.record(pcm, 0, false)
+        assertTrue(jobs.isEmpty())
+        meter.record(pcm, 0, true)
+        meter.reset()
+        jobs.single().run()
+        assertNull(meter.atPosition(0))
+        meter.record(stereo(1000), 0, true)
+        jobs.last().run()
+        assertTrue(requireNotNull(meter.atPosition(0)).mid > .6f)
     }
 }

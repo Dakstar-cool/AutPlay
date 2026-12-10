@@ -22,6 +22,7 @@ internal interface PlaybackCommandPort {
 /** Media3 adapter kept private to the playback-presentation package. */
 internal class MediaControllerCommandPort(
     private val controller: MediaController,
+    private val sendSeek: (String, Long) -> Unit,
     private val sendRepeat: (String) -> Unit,
 ) : PlaybackCommandPort {
     override val mediaId: String?
@@ -39,7 +40,9 @@ internal class MediaControllerCommandPort(
 
     override fun isCommandAvailable(command: Int): Boolean = controller.isCommandAvailable(command)
 
-    override fun seekTo(positionMs: Long) = controller.seekTo(positionMs)
+    override fun seekTo(positionMs: Long) {
+        mediaId?.let { sendSeek(it, positionMs) }
+    }
 
     override fun play() = controller.play()
 

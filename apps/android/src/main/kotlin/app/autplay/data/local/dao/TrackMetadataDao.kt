@@ -9,10 +9,63 @@ import kotlinx.coroutines.flow.Flow
 
 data class CoverSource(val sha: String?, val ref: String?, val path: String?, val releaseMbid: String?)
 
+data class LocalTagSource(val track: String, val uri: String)
+
 data class ArtistPortraitSource(val ref: String, val image: String)
+
+data class WheelListeningTime(val genres: String, val playedMs: Long)
+data class WheelArtistGenres(val artist: String?, val genres: String, val tracks: Long, val liked: Long)
 
 @Dao
 interface TrackMetadataDao {
+    @Query("""
+        WITH portable AS (
+            SELECT p.record_id, p.account_id, p.document_json AS doc,
+                json_extract(p.document_json,'$.genres') AS genres
+            FROM portable_account_record p JOIN portable_account_scope s ON s.account_id=p.account_id
+            WHERE s.profile_id=:profile AND p.kind='LISTENING'
+              AND json_extract(p.document_json,'$.started_at_ms') BETWEEN :since AND :now
+        ), listened AS (
+            SELECT CASE WHEN json_valid(m.payload_json) THEN
+                CASE WHEN json_type(m.payload_json,'$.fields.genres')='array'
+                     THEN json_extract(m.payload_json,'$.fields.genres') END END AS genres, e.played_ms
+            FROM listening_event e JOIN track_metadata_projection m
+              ON m.server_profile_id=e.server_profile_id AND m.local_user_track_ref_id=e.local_user_track_ref_id
+            LEFT JOIN user_track_preference pref ON pref.server_profile_id=e.server_profile_id
+              AND pref.local_user_track_ref_id=e.local_user_track_ref_id
+            LEFT JOIN portable_account_scope s ON s.profile_id=e.server_profile_id
+            LEFT JOIN portable_listening_alias a ON a.account_id=s.account_id AND a.event_id=e.listening_event_id
+            LEFT JOIN portable_account_record copy ON copy.account_id=s.account_id AND copy.kind='LISTENING'
+              AND copy.record_id=coalesce(a.record_id,e.listening_event_id)
+            WHERE e.server_profile_id=:profile AND e.started_at_ms BETWEEN :since AND :now
+              AND e.played_ms>0 AND NOT e.excluded_from_taste
+              AND coalesce(pref.excluded_from_taste,0)=0 AND coalesce(pref.preference,'NEUTRAL')<>'DISLIKED'
+              AND coalesce(json_array_length(copy.document_json,'$.genres'),0)=0
+              AND coalesce(json_extract(copy.document_json,'$.excluded_from_taste'),0)=0
+            UNION ALL
+            SELECT p.genres,json_extract(p.doc,'$.played_ms') FROM portable p
+            WHERE json_extract(p.doc,'$.played_ms')>0 AND json_extract(p.doc,'$.excluded_from_taste')=0
+        ) SELECT genres,sum(played_ms) AS playedMs FROM listened
+          WHERE json_array_length(genres)>0 GROUP BY genres
+    """)
+    suspend fun wheelListening(profile: String, since: Long, now: Long): List<WheelListeningTime>
+
+    @Query("""
+        SELECT coalesce(json_extract(m.payload_json,'$.fields.artist'),u.raw_artist) AS artist,
+               json_extract(m.payload_json,'$.fields.genres') AS genres, count(*) AS tracks,
+               sum(CASE WHEN p.preference='LIKED' THEN 1 ELSE 0 END) AS liked
+        FROM user_track_ref u JOIN track_metadata_projection m USING(server_profile_id,local_user_track_ref_id)
+        LEFT JOIN user_track_preference p USING(server_profile_id,local_user_track_ref_id)
+        WHERE u.server_profile_id=:profile AND u.deleted_at_ms IS NULL
+          AND CASE WHEN json_valid(m.payload_json) THEN json_type(m.payload_json,'$.fields.genres')='array'
+              AND json_array_length(m.payload_json,'$.fields.genres') BETWEEN 1 AND 12 ELSE 0 END
+          AND coalesce(p.excluded_from_taste,0)=0 AND coalesce(p.preference,'NEUTRAL')<>'DISLIKED'
+          AND EXISTS (SELECT 1 FROM library_entry l WHERE l.server_profile_id=u.server_profile_id
+              AND l.local_user_track_ref_id=u.local_user_track_ref_id AND l.removed_at_ms IS NULL)
+        GROUP BY artist, genres
+    """)
+    suspend fun wheelArtistGenres(profile: String): List<WheelArtistGenres>
+
     @Query("""SELECT local_user_track_ref_id FROM track_metadata_projection WHERE server_profile_id=:profile
         AND local_user_track_ref_id IN (:ids) AND artwork_sha256 IS NOT NULL""")
     suspend fun tracksWithArtwork(profile: String, ids: List<String>): List<String>
@@ -64,6 +117,20 @@ interface TrackMetadataDao {
     suspend fun forTracks(profile: String, tracks: List<String>): List<TrackMetadataEntity>
 
     @Query("""
+        SELECT m.local_user_track_ref_id AS track,
+            (SELECT a.content_uri FROM local_audio_state a WHERE a.local_user_track_ref_id = m.local_user_track_ref_id
+             AND a.status = 'AVAILABLE' AND a.content_uri IS NOT NULL ORDER BY a.updated_at_ms DESC LIMIT 1) AS uri
+        FROM track_metadata_projection m
+        WHERE m.server_profile_id = :profile AND m.local_user_track_ref_id > :after AND uri IS NOT NULL
+          AND CASE WHEN json_valid(m.payload_json) THEN
+              json_extract(m.payload_json, '$.local_reader_version') BETWEEN 1 AND :version - 1 ELSE 0 END
+          AND EXISTS (SELECT 1 FROM library_entry l WHERE l.server_profile_id = m.server_profile_id
+              AND l.local_user_track_ref_id = m.local_user_track_ref_id AND l.removed_at_ms IS NULL)
+        ORDER BY track LIMIT :limit
+    """)
+    suspend fun olderLocalTags(profile: String, after: String, version: Int, limit: Int): List<LocalTagSource>
+
+    @Query("""
         SELECT m.* FROM track_metadata_projection m
         WHERE m.server_profile_id = :profile AND m.local_user_track_ref_id > :afterTrackId
           AND EXISTS (SELECT 1 FROM library_entry l
@@ -72,6 +139,7 @@ interface TrackMetadataDao {
           AND CASE WHEN json_valid(m.payload_json) THEN
               json_type(m.payload_json, '$.fields.genres') = 'array'
               AND json_array_length(m.payload_json, '$.fields.genres') > 0
+              OR json_type(m.payload_json, '$.fields.moods') = 'array' AND json_array_length(m.payload_json, '$.fields.moods') > 0
           ELSE 0 END
         ORDER BY m.local_user_track_ref_id LIMIT :limit
     """)

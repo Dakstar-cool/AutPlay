@@ -5,27 +5,26 @@
 
 Добавьте свои аудиофайлы и слушайте их офлайн. Включите **«Мою волну»**, чтобы заново открыть музыку из коллекции. С личным сервером **Sona** можно переносить плейлисты, искать издания альбомов и слушать вместе на Android.
 
-**[Скачать Android 1.1.5 и Sona][downloads]** · [Mac Community 1.1.4][mac-download] · [Что нового в 1.1.5][notes]
+**[Скачать Android и Sona][downloads]** · [Mac Community 1.1.4][mac-download] · [Что нового в 1.1.6][notes]
 
 Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · Sona для Linux x86-64.
 
-## Что нового в 1.1.5
+## Что нового в 1.1.6
 
-- **Альбомы и исполнители.** Из «Сейчас играет» можно открыть альбом на текущем треке. На странице альбома трек запускается сразу, а его строка выделяется. Совместные записи видны у каждого исполнителя.
-- **Плейлисты.** В меню видно, в какие плейлисты трек уже добавлен. У плейлистов появилась кнопка перемешивания.
-- **«Моя волна» и новинки.** Кольца на главной реагируют на музыку. Свежие релизы знакомых исполнителей можно открыть прямо из каталога Sona.
-- **Аккаунт.** На Android можно сбросить медиатеку, плейлисты, историю и рекомендации после трёх подтверждений. Вход в аккаунт сохраняется.
-- **Web Admin.** История успешных автоматических загрузок показывает треки, исполнителей и источники за последние 30 дней.
+- **Моя музыка.** Избранные треки можно листать по три строки и запускать с обложки. Плитки ведут к трекам, альбомам и плейлистам. Нажмите «Любимые исполнители», чтобы увидеть топ месяца и артистов, которым вы поставили лайк.
+- **Плеер.** После перемотки и свайпа главная, мини-плеер и «Сейчас играет» показывают текущий трек. Кольца реагируют на его звук.
+- **Совместное прослушивание.** Комната открывается из нижней навигации. В ней можно показать фото профиля другим участникам с аккаунтом и в любой момент скрыть его.
+- **Настройки.** Нажмите значок профиля слева вверху, чтобы изменить фото или открыть загрузки.
 
 ## Интерфейс
 
 <p align="center">
-  <a href="assets/readme/android-1.1.1-library.webp"><img src="assets/readme/android-1.1.1-library.webp" width="250" alt="Моя музыка на Android с волной по коллекции, избранным и любимыми исполнителями"></a>
-  <a href="assets/readme/android-1.1.1-player.webp"><img src="assets/readme/android-1.1.1-player.webp" width="250" alt="Android-плеер с обложкой и длительностью трека The Loser от Verzache"></a>
-  <a href="assets/readme/android-1.1.1-album.webp"><img src="assets/readme/android-1.1.1-album.webp" width="250" alt="Альбом echoes на Android с обложкой, исполнителем WOODJU, годом выпуска и списком треков"></a>
+  <a href="assets/readme/android-1.1.6-home.png"><img src="assets/readme/android-1.1.6-home.png" width="250" alt="Главная и кольца воспроизведения"></a>
+  <a href="assets/readme/android-1.1.6-library.png"><img src="assets/readme/android-1.1.6-library.png" width="250" alt="Моя музыка с плитками треков, альбомов и плейлистов"></a>
+  <a href="assets/readme/android-1.1.6-artists.png"><img src="assets/readme/android-1.1.6-artists.png" width="250" alt="Топ месяца и понравившиеся исполнители с портретами"></a>
 </p>
 
-**Android 1.1.1 на Galaxy M52.** Моя музыка, плеер и карточка альбома. Нажмите на снимок, чтобы рассмотреть экран.
+**Android 1.1.6.** Главная на Galaxy M52, «Моя музыка» и «Любимые исполнители» на эмуляторе с демонстрационной медиатекой. Нажмите на снимок, чтобы рассмотреть экран. [Авторы и лицензии портретов](assets/readme/PHOTO_CREDITS_1.1.6.md).
 
 ## Возможности
 
@@ -70,7 +69,7 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 
 ## Разработчикам
 
-[План и результаты проверок AutPlay 1.1.5][dev-notes]
+[План и результаты проверок AutPlay 1.1.6][dev-notes]
 
 | Компонент | Технологии и точки входа |
 | --- | --- |
@@ -93,8 +92,8 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 
 [downloads]: https://github.com/Dakstar-cool/AutPlay/releases/latest
 [mac-download]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.4/autplay-1.1.4-macos-arm64.dmg
-[notes]: docs/release/RELEASE_NOTES_1.1.5.md
-[dev-notes]: docs/design/explorations/AutPlay_1.1.5_Plan.md#результаты-проверок
+[notes]: docs/release/RELEASE_NOTES_1.1.6.md
+[dev-notes]: docs/design/explorations/AutPlay_1.1.6_Plan.md#результаты-проверки-на-galaxy-m52-по-usb
 [import]: docs/operations/EXTERNAL_MUSIC_IMPORT.md
 [accounts]: docs/operations/GET_STARTED_1.0.17.md#account
 [rooms]: docs/development/WAVE_ROOMS.md

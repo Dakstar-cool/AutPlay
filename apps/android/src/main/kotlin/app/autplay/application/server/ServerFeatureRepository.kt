@@ -372,6 +372,17 @@ class ServerFeatureRepository(
         musicPost("/artist-onboarding/finish", WelcomeArtist.choices(selected, requireMinimum))
     }
 
+    internal suspend fun wheelProfile(): JsonObject = try {
+        authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/wheel-profile").get().build()).jsonObject
+    } catch (error: IllegalStateException) {
+        if (error.message != "SERVER_HTTP_404") throw error
+        val artists = savedWelcomeArtists()
+        buildJsonObject {
+            put("genres", buildJsonObject {})
+            put("artists", buildJsonObject { artists.forEach { put(it.name, 1) } })
+        }
+    }
+
     suspend fun savedWelcomeArtists(): List<WelcomeArtist> = WelcomeArtist.decode(
         authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/preferences").get().build()).jsonObject,
     )

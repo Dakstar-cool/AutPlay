@@ -73,11 +73,48 @@ class ArtistPortraitOverrides:
             row = session.get(CatalogBrowsePageRow, _key(artist)) if artist else None
             return image_bytes(session, row.document) if row else None
 
+    @staticmethod
+    def _provider_portrait(session: Session, artist: UUID) -> bool:
+        # A cached negative catalogue lookup has no image. A recording's album cover
+        # is likewise distinct from a provider's named artist portrait.
+        return bool(
+            session.scalar(
+                text("""
+            SELECT EXISTS (
+                SELECT 1 FROM identity.external_reference ref
+                JOIN identity.source_provider provider USING (provider_id)
+                JOIN catalog.browse_page page ON page.page_key =
+                    'musicbrainz:artist-portrait-v2:' || ref.external_id
+                WHERE ref.artist_id=:artist AND ref.external_entity_type='ARTIST'
+                  AND ref.market_scope='GLOBAL' AND ref.deleted_at IS NULL
+                  AND provider.provider_key='musicbrainz' AND provider.deleted_at IS NULL
+                  AND (page.document->>'image' <> '' OR EXISTS (
+                      SELECT 1 FROM library.metadata_artwork art
+                      WHERE art.sha256=page.document->>'image_sha256'))
+                UNION ALL
+                SELECT 1 FROM catalog.artist a
+                JOIN catalog.artist_credit_name credit USING (artist_id)
+                JOIN catalog.recording rec USING (artist_credit_id)
+                JOIN library.user_track_ref ref USING (recording_id)
+                JOIN library.track_metadata md USING (user_track_ref_id)
+                JOIN library.metadata_artwork art
+                  ON art.sha256=md.document#>>'{catalog_artist_image_v1,sha256}'
+                WHERE a.artist_id=:artist AND rec.deleted_at IS NULL AND ref.deleted_at IS NULL
+                  AND md.document#>>'{catalog_artist_image_v1,provider}' IN ('DEEZER', 'YANDEX')
+                  AND lower(trim(md.document#>>'{catalog_artist_image_v1,name}'))
+                      =lower(trim(a.name))
+            )
+        """),
+                {"artist": artist},
+            )
+        )
+
     def access(self, identity: UUID, musicbrainz: bool) -> dict[str, bool]:
         with self.sessions() as session:
             artist = self._artist(session, identity, musicbrainz)
-            locked = (
-                artist is not None and session.get(CatalogBrowsePageRow, _key(artist)) is not None
+            locked = artist is not None and (
+                session.get(CatalogBrowsePageRow, _key(artist)) is not None
+                or self._provider_portrait(session, artist)
             )
             return {"can_edit": artist is not None and not locked, "locked": locked}
 
@@ -101,6 +138,8 @@ class ArtistPortraitOverrides:
                     "next_offset": None,
                     "locked": True,
                 }
+            if self._provider_portrait(session, artist):
+                return {"items": [], "selected_sha256": None, "next_offset": None, "locked": True}
             rows = (
                 session.execute(
                     text(f"""
@@ -140,7 +179,9 @@ class ArtistPortraitOverrides:
             if artist is None:
                 raise self._unavailable()
             key = _key(artist)
-            if session.get(CatalogBrowsePageRow, key) is not None:
+            if session.get(CatalogBrowsePageRow, key) is not None or self._provider_portrait(
+                session, artist
+            ):
                 raise self.locked()
             match = session.scalar(
                 text(f"""

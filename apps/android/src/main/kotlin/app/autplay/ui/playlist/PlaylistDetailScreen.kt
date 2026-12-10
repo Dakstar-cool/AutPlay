@@ -3,26 +3,27 @@ package app.autplay.ui.playlist
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberOverscrollEffect
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
@@ -30,6 +31,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -42,14 +44,19 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.autplay.R
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CorePlaylistDetailEntry
@@ -59,14 +66,15 @@ import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayIconButton
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.CatalogDownloadAction
-import app.autplay.ui.CollectionDetailHeader
 import app.autplay.ui.ListReorderHandle
 import app.autplay.ui.ListReorderState
 import app.autplay.ui.ReorderListRow
 import app.autplay.ui.listReorderModifier
 import app.autplay.ui.rememberListReorderState
-import app.autplay.ui.SharePlaylistAction
-import app.autplay.ui.formatDuration
+import app.autplay.ui.SharePlaylistDialog
+import app.autplay.ui.TrackActionsMenu
+import app.autplay.ui.downloads.InlineTrackDownload
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 
 private const val PLAYLIST_ROW = "playlist-row"
@@ -80,9 +88,18 @@ internal fun PlaylistDetailScreen(
     actions: ManualPlaylistActions,
     removals: PendingPlaylistRemovals?,
     updateViewport: (String?, Int, Int) -> Unit,
+    trackPreference: ((String) -> Flow<String?>)? = null,
+    onDevice: Set<String> = emptySet(),
+    canDownload: Boolean = false,
+    onLike: (String) -> Unit = {},
+    onDownload: (String) -> Unit = {},
 ) {
     val playlistId = detail.localPlaylistId
     var editing by rememberSaveable(playlistId) { mutableStateOf(false) }
+    var sharing by rememberSaveable(playlistId) { mutableStateOf(false) }
+    if (sharing) SharePlaylistDialog(playlistId, onDismiss = { sharing = false }) {
+        removals?.hiddenEntries(playlistId).orEmpty()
+    }
     BackHandler(enabled = editing) { editing = false }
     val cacheWindow = remember { LazyLayoutCacheWindow(aheadFraction = 0.75f, behindFraction = 0.25f) }
     val listState = rememberLazyListState(cacheWindow = cacheWindow)
@@ -146,10 +163,11 @@ internal fun PlaylistDetailScreen(
         ) {
             item(key = "playlist-header") {
                 val first = visible.firstOrNull { !it.unavailable }
-                CollectionDetailHeader(detail.name, detail.description, null,
-                    (detail.totalEntries - hidden.count { id -> detail.order.any { it.localPlaylistEntryId == id } }).coerceAtLeast(0),
-                    detail.artworkTrackId, onListen = first?.let { { actions.playEntry(it.localPlaylistEntryId) } },
-                    iconOnlyPlay = true) {
+                val count = if (complete) visible.size else detail.totalEntries
+                PlaylistHeader(detail, count, editing, onShare = { sharing = true }, onEdit = { editing = !editing }) {
+                    AutPlayIconButton(AutPlayIcon.Play, R.string.detail_collection_listen,
+                        onClick = { first?.let { actions.playEntry(it.localPlaylistEntryId) } },
+                        enabled = first != null, modifier = Modifier.testTag("collection-listen"))
                     actions.playShuffled?.let { playShuffled ->
                         AutPlayIconButton(
                             AutPlayIcon.Shuffle, R.string.playlist_play_shuffled,
@@ -158,15 +176,10 @@ internal fun PlaylistDetailScreen(
                             modifier = Modifier.testTag("playlist-shuffle"),
                         )
                     }
-                    if (downloadTracks != null) CatalogDownloadAction("playlist", playlistId, detail.name, tracks = downloadTracks)
+                    if (downloadTracks != null) CatalogDownloadAction("playlist", playlistId, detail.name,
+                        tracks = downloadTracks, iconOnly = true)
                     else AutPlayIconButton(AutPlayIcon.Download, R.string.download_playlist, onClick = {}, enabled = false)
-                    if (detail.playlistType == "MANUAL") {
-                        SharePlaylistAction(playlistId) { removals?.hiddenEntries(playlistId).orEmpty() }
-                        AutPlayIconButton(if (editing) AutPlayIcon.Check else AutPlayIcon.Edit,
-                            if (editing) R.string.detail_finish_edit else R.string.action_edit,
-                            onClick = { editing = !editing }, modifier = Modifier.testTag("playlist-toggle-edit"))
-                        if (editing) PlaylistMetadataActions(playlistId, detail.name, detail.description, actions, text)
-                    }
+                    if (editing) PlaylistMetadataActions(playlistId, detail.name, detail.description, actions, text)
                 }
             }
             if (complete && visible.isEmpty()) item(key = "playlist-empty") { Text(text.empty, color = AutPlayTokens.colors.mutedText) }
@@ -176,8 +189,13 @@ internal fun PlaylistDetailScreen(
                 ReorderListRow(dragState, id) { rowModifier ->
                     PlaylistTrackRow(
                         modifier = rowModifier,
-                        entry = entry, row = row, position = index + 1, editor = editor, playLabel = playLabel,
+                        entry = entry, row = row, editor = editor, playLabel = playLabel,
                         text = text, play = { actions.playEntry(id) },
+                        trackPreference = trackPreference,
+                        savedLocally = entry.localUserTrackRefId in onDevice,
+                        canDownload = canDownload,
+                        onLike = onLike,
+                        onDownload = onDownload,
                         remove = removals?.let { { it.request(playlistId, id) } },
                         drag = dragState,
                         reorderEnabled = complete,
@@ -206,6 +224,55 @@ internal fun PlaylistDetailScreen(
     }
 }
 
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+private fun PlaylistHeader(
+    detail: CorePlaylistDetail,
+    count: Int,
+    editing: Boolean,
+    onShare: () -> Unit,
+    onEdit: () -> Unit,
+    playbackActions: @Composable () -> Unit,
+) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val artworkSize = (maxWidth * 0.63f).coerceIn(112.dp, 224.dp)
+        Column(
+            Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AutPlayArtwork(detail.name, Modifier.testTag("collection-artwork"),
+                size = artworkSize, trackId = detail.artworkTrackId)
+            Text(detail.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center)
+            Text(pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, count, count),
+                color = AutPlayTokens.colors.mutedText, style = MaterialTheme.typography.bodyMedium)
+            detail.description?.takeIf { it.isNotBlank() }?.let {
+                Text(it, color = AutPlayTokens.colors.mutedText, textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) { playbackActions() }
+        }
+        if (detail.playlistType == "MANUAL") {
+            Box(Modifier.align(Alignment.TopEnd)) {
+                if (editing) {
+                    AutPlayIconButton(AutPlayIcon.Check, R.string.detail_finish_edit, onEdit,
+                        modifier = Modifier.testTag("playlist-toggle-edit"))
+                } else TrackActionsMenu(Modifier.testTag("playlist-actions"), R.string.playlist_actions) { dismiss ->
+                    DropdownMenuItem(text = { Text(stringResource(R.string.playlist_share)) },
+                        onClick = { dismiss(); onShare() })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.action_edit)) },
+                        onClick = { dismiss(); onEdit() },
+                        modifier = Modifier.testTag("playlist-toggle-edit"))
+                }
+            }
+        }
+    }
+}
+
 private class PlaylistEditorControls(val remove: Painter, val removeLabel: String)
 
 @Composable
@@ -213,11 +280,15 @@ private fun PlaylistTrackRow(
     modifier: Modifier,
     entry: CorePlaylistOrderEntry,
     row: CorePlaylistDetailEntry?,
-    position: Int,
     editor: PlaylistEditorControls?,
     playLabel: String,
     text: ManualPlaylistText,
     play: () -> Unit,
+    trackPreference: ((String) -> Flow<String?>)?,
+    savedLocally: Boolean,
+    canDownload: Boolean,
+    onLike: (String) -> Unit,
+    onDownload: (String) -> Unit,
     remove: (() -> Unit)?,
     drag: ListReorderState,
     reorderEnabled: Boolean,
@@ -231,14 +302,11 @@ private fun PlaylistTrackRow(
         Modifier.clickable(role = Role.Button, onClickLabel = playLabel, onClick = play)
     } else Modifier
     Row(modifier.fillMaxWidth().testTag("playlist-entry-${entry.localPlaylistEntryId}")
-        .background(AutPlayTokens.colors.raisedSurface, MaterialTheme.shapes.medium)
         .then(if (editor != null) Modifier else playInteraction)
         .heightIn(min = 60.dp).padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).then(if (editor != null) playInteraction else Modifier),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(position.toString(), Modifier.width(44.dp), style = MaterialTheme.typography.labelLarge,
-                color = AutPlayTokens.colors.mutedText)
             if (trackId != null) {
                 AutPlayArtwork(title.orEmpty(), Modifier.clearAndSetSemantics {}, size = 40.dp, trackId = trackId)
             } else {
@@ -254,9 +322,15 @@ private fun PlaylistTrackRow(
                 } else Box(Modifier.height(40.dp))
             }
         }
-        if (editor == null) row?.durationMs?.let { duration ->
-            Text(formatDuration(duration), Modifier.padding(start = 4.dp),
-                style = MaterialTheme.typography.labelMedium, color = AutPlayTokens.colors.mutedText)
+        if (editor == null && row != null) {
+            val id = row.localUserTrackRefId
+            if (!entry.unavailable) InlineTrackDownload(id, savedLocally, available = canDownload) { onDownload(id) }
+            val liked = if (trackPreference == null) false else key(trackPreference, id) {
+                remember { trackPreference(id) }.collectAsStateWithLifecycle(initialValue = null).value == "LIKED"
+            }
+            AutPlayIconButton(if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
+                if (liked) R.string.action_liked else R.string.action_like, onClick = { onLike(id) },
+                modifier = Modifier.testTag("playlist-like-${entry.localPlaylistEntryId}").semantics { selected = liked })
         }
         if (editor != null) {
             val id = entry.localPlaylistEntryId

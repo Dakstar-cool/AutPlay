@@ -105,11 +105,10 @@ class HomeInteractionTest {
     @Test fun topBarActionsStayInPlaceWhenHomeScrolls() {
         render()
         val settings = compose.onNodeWithContentDescription(context.getString(R.string.action_open_profile_settings))
-        val together = compose.onNodeWithTag("home-listen-together")
+        val together = compose.onNodeWithContentDescription(context.getString(R.string.nav_wave_rooms))
         val settingsBounds = settings.fetchSemanticsNode().boundsInRoot
         val togetherBounds = together.fetchSemanticsNode().boundsInRoot
-        org.junit.Assert.assertTrue(togetherBounds.right <= settingsBounds.left)
-        assertEquals(settingsBounds.center.y, togetherBounds.center.y, 1f)
+        org.junit.Assert.assertTrue(settingsBounds.bottom < togetherBounds.top)
         val hero = hasAnyAncestor(hasTestTag("home-playback-hero"))
         compose.onNode(hasContentDescription(context.getString(R.string.action_like)) and hero).performClick()
         compose.onNode(hasContentDescription(context.getString(R.string.action_liked)) and hero).performClick()

@@ -17,6 +17,10 @@ Android backup is deliberately disabled (`android:allowBackup="false"` and
 storage; a revoked URI permission or invalidated device credential fails closed and is repairable
 by re-authorizing the source or reconnecting the profile. No destructive Room fallback is used.
 
+## Wave room photos
+
+Android keeps the profile photo in the account's private, backup-excluded app storage. Sharing is opt-in per room and device. The Sona API holds a JPEG thumbnail of up to 32 KiB in process memory. Authenticated members can read the current roster through a private, no-store response. Guests and blocked peers have no access. Hiding the thumbnail, leaving the room, closing it, expiry or an API process restart deletes the server copy. Ordinary database exports and backups contain no thumbnail bytes.
+
 ## Owner export procedure
 
 RC1 does not expose a one-click production export endpoint. Until that feature is delivered, an

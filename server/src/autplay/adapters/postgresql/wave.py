@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.shared_catalog import PUBLISHED_AUDIO
+from autplay.application.wave_profile_photos import RoomProfilePhoto, WaveProfilePhotos
 from autplay.application.wave_timeline import playback_command
 from autplay.domain.auth import Principal
 from autplay.domain.wave import (
@@ -29,6 +30,7 @@ from autplay.domain.wave import (
 class SqlAlchemyWaveService:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions = sessions
+        self._profile_photos = WaveProfilePhotos()
 
     def create(
         self,
@@ -169,6 +171,58 @@ class SqlAlchemyWaveService:
         with self._sessions.begin() as s:
             return self._snapshot(s, room_id, principal, now)
 
+    def profile_photos(
+        self, room_id: UUID, principal: Principal, now: datetime
+    ) -> list[RoomProfilePhoto]:
+        with self._sessions.begin() as s:
+            self._profile_photo_room(s, room_id, principal, now)
+            members = s.execute(
+                text(
+                    "SELECT m.device_id,left(u.display_name,200) AS name FROM wave.member m "
+                    "JOIN account.device d ON d.device_id=m.device_id AND d.user_id=m.user_id "
+                    "JOIN account.user_account u ON u.user_id=m.user_id "
+                    "WHERE m.room_id=:room AND m.status='JOINED' AND d.revoked_at IS NULL "
+                    "AND u.status='ACTIVE' AND NOT EXISTS ("
+                    "SELECT FROM social.user_block b WHERE b.unblocked_at IS NULL AND ("
+                    "(b.blocker_user_id=:user AND b.blocked_user_id=m.user_id) OR "
+                    "(b.blocker_user_id=m.user_id AND b.blocked_user_id=:user))) "
+                    "ORDER BY m.joined_at,m.device_id LIMIT 8"
+                ),
+                {"room": room_id, "user": principal.user_id},
+            )
+            return self._profile_photos.get_for_members(
+                room_id, [(row.device_id, row.name) for row in members], now
+            )
+
+    def set_profile_photo(
+        self, room_id: UUID, principal: Principal, data: bytes | None, now: datetime
+    ) -> None:
+        with self._sessions.begin() as s:
+            expires_at = self._profile_photo_room(s, room_id, principal, now)
+            if data is None:
+                self._profile_photos.discard(room_id, principal.device_id)
+            else:
+                self._profile_photos.put(room_id, principal.device_id, data, expires_at, now)
+
+    @staticmethod
+    def _profile_photo_room(s: Session, room: UUID, p: Principal, now: datetime) -> datetime:
+        return cast(
+            datetime,
+            s.execute(
+                text(
+                    "SELECT r.expires_at FROM wave.room r "
+                    "JOIN wave.member m ON m.room_id=r.room_id AND m.device_id=:device "
+                    "JOIN account.device d ON d.device_id=m.device_id AND d.user_id=m.user_id "
+                    "JOIN account.user_account u ON u.user_id=m.user_id "
+                    "WHERE r.room_id=:room AND r.expires_at>:now "
+                    "AND d.revoked_at IS NULL AND u.status='ACTIVE' "
+                    "AND r.state NOT IN ('CLOSED','EXPIRED') AND m.user_id=:user AND m.status='JOINED' "
+                    "FOR UPDATE OF r,m"
+                ),
+                {"room": room, "user": p.user_id, "device": p.device_id, "now": now},
+            ).scalar_one(),
+        )
+
     def leave(self, room_id: UUID, principal: Principal, now: datetime) -> None:
         with self._sessions.begin() as s:
             self._snapshot(s, room_id, principal, now)
@@ -206,7 +260,9 @@ class SqlAlchemyWaveService:
                 ),
                 {"now": now, "room": room_id, "device": principal.device_id},
             )
+            self._profile_photos.discard(room_id, principal.device_id)
             if kind == "CLOSE":
+                self._profile_photos.discard(room_id)
                 s.execute(
                     text(
                         "UPDATE wave.room SET state='CLOSED',playback_state='PAUSED',closed_at=:now WHERE room_id=:room"
@@ -232,6 +288,7 @@ class SqlAlchemyWaveService:
                 ),
                 {"now": now, "room": room_id},
             )
+            self._profile_photos.discard(room_id)
 
     def transfer_host(
         self, room_id: UUID, principal: Principal, target_device_id: UUID, now: datetime
@@ -381,6 +438,7 @@ class SqlAlchemyWaveService:
 
     def expire_due(self, now: datetime, limit: int = 100) -> int:
         """Materialize bounded terminal expiry transitions and durable EXPIRE commands."""
+        self._profile_photos.expire(now)
         if not 1 <= limit <= 100:
             raise ValueError("Wave expiry batch must be between 1 and 100")
         with self._sessions.begin() as s:

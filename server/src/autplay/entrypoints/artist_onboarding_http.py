@@ -64,6 +64,10 @@ def artist_onboarding_router(
             raise ApiError("artist_unavailable", "Refresh the available artists.", 409) from error
         return JSONResponse({"pending": False}, headers=headers)
 
+    @router.get("/wheel-profile")
+    def wheel_profile(request: Request) -> JSONResponse:
+        return JSONResponse(service.wheel_profile(request.state.principal.user_id), headers=headers)
+
     @router.get("/preferences")
     def preferences(request: Request) -> JSONResponse:
         return JSONResponse(

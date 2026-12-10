@@ -52,14 +52,12 @@ private fun NonSecretSettings.playlistBinding(): ClientEventBinding? {
 }
 
 @Composable
-internal fun SharePlaylistAction(playlistId: String, hiddenEntries: () -> Set<String> = { emptySet() }) {
-    var confirm by rememberSaveable(playlistId) { mutableStateOf(false) }
-    AutPlayIconButton(AutPlayIcon.Share, R.string.playlist_share, onClick = { confirm = true })
-    if (confirm) SharePublicationDialog(
+internal fun SharePlaylistDialog(playlistId: String, onDismiss: () -> Unit, hiddenEntries: () -> Set<String>) {
+    SharePublicationDialog(
         playlistId,
         R.string.playlist_share,
         R.string.playlist_share_permanent,
-        onDismiss = { confirm = false },
+        onDismiss = onDismiss,
     ) { database, profile -> playlistPublication(database, playlistId, profile, hiddenEntries()) }
 }
 
@@ -167,8 +165,9 @@ internal fun LibraryImportAction(importing: Boolean, onAddAudio: () -> Unit, onC
             uri = selected.toString()
         }
     }
-    Button(onClick = { choosingSource = true }, modifier = Modifier.testTag("library-import")) {
-        Text(stringResource(R.string.library_add_music))
+    IconButton(onClick = { choosingSource = true }, modifier = Modifier.testTag("library-import")) {
+        Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_autplay_add),
+            contentDescription = stringResource(R.string.library_add_music))
     }
     var externalLink by rememberSaveable(recipient) { mutableStateOf<String?>(null) }
     var favorites by rememberSaveable(recipient) { mutableStateOf(false) }

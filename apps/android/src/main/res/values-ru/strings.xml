@@ -89,6 +89,8 @@
     <string name="library_collection_wave">Моя волна по коллекции</string>
     <string name="library_wave_empty">В коллекции пока нет доступных треков для волны.</string>
     <string name="library_most_listened_artists">Любимые исполнители</string>
+    <string name="library_artist_top_month">Ваш топ месяца</string>
+    <string name="library_artist_you_liked">Вам понравились</string>
     <string name="library_artist_listened_minutes">%d мин</string>
     <string name="library_artist_listened_half_hours">%d,5 часа</string>
     <string name="library_artist_listened_up">За последние 7 дней слушали больше</string>
@@ -101,7 +103,6 @@
         <item quantity="other">%d часа</item>
     </plurals>
     <string name="library_most_listened_artists_empty">Исполнители появятся после прослушивания музыки.</string>
-    <string name="library_downloaded_section">Скачанное</string>
     <string name="library_favorites_empty">В избранном пока нет треков</string>
     <string name="library_sort_label">Сортировка</string>
     <string name="library_section_tracks">Треки</string>

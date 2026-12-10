@@ -599,7 +599,16 @@ class AutPlayPlaybackService : MediaSessionService() {
                     stopSelf()
                 }
             }
-            ACTION_SEEK -> player.seekTo(intent.getLongExtra(EXTRA_POSITION_MS, 0).coerceAtLeast(0))
+            ACTION_SEEK -> {
+                val expected = intent.getStringExtra(EXTRA_EXPECTED_QUEUE_ENTRY_ID)
+                // Room synchronization also uses this action, without an ordinary queue target.
+                if (expected == null || (player.currentMediaItem?.mediaId == expected &&
+                        restored?.snapshot?.queueType in ORDINARY_QUEUE_TYPES && player.currentMediaItem.isResolvedPlaybackSource() &&
+                        player.isCurrentMediaItemSeekable && !player.isCurrentMediaItemLive)) {
+                    if (expected != null) recovery.cancel()
+                    player.seekTo(intent.getLongExtra(EXTRA_POSITION_MS, 0).coerceAtLeast(0))
+                }
+            }
             ACTION_SET_SHUFFLE -> player.shuffleModeEnabled = intent.getBooleanExtra(EXTRA_SHUFFLE_ENABLED, false)
             ACTION_SET_REPEAT -> {
                 val entry = intent.getStringExtra(EXTRA_EXPECTED_QUEUE_ENTRY_ID)
@@ -717,7 +726,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             // An older ambient restore must never overwrite a later explicit play/prepare command.
             if (request != queueRestoreRequest) return@withLock null
             audioPreferences.value = applicationNonSecretSettingsStore(applicationContext).settings.first().playbackAudio
-            val queue = persistence.restoreActive() ?: return@withLock null
+            val queue = persistence.restoreActive(liveListeningEventId = logicalSession?.listeningEventId) ?: return@withLock null
             if (!GuestQueueRestorePolicy.allows(queue.snapshot.queueType, requiredSnapshotId)) {
                 return@withLock null
             }
@@ -772,7 +781,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             }
             shuffleSeed = preservedShuffleSeed
             logicalSession?.let { checkpointCurrent(it, currentPositionMs) }
-            val queue = persistence.restoreActive() ?: return@withLock null
+            val queue = persistence.restoreActive(liveListeningEventId = logicalSession?.listeningEventId) ?: return@withLock null
             if (queue.snapshot.queueSnapshotId != requiredSnapshotId || queue.snapshot.currentEntryId != currentId) return@withLock null
             val retainedResolved = resolvedQueueEntryIds.toSet()
             restored = queue

@@ -206,9 +206,13 @@ class PlaybackPresentationAdapter(
         publishFromController()
     }
 
-    private fun commandPort(current: MediaController) = MediaControllerCommandPort(current) { entry ->
-        scope.launch { owner.dispatch(PlaybackCommand.CycleTrackRepeat(LocalId(entry))) }
-    }
+    // Keep the observed controller on the service timeline during seeks. MediaController.seekTo
+    // publishes an optimistic buffering state before the session has completed the command.
+    private fun commandPort(current: MediaController) = MediaControllerCommandPort(
+        current,
+        sendSeek = { entry, position -> scope.launch { owner.dispatch(PlaybackCommand.SeekTo(position, LocalId(entry))) } },
+        sendRepeat = { entry -> scope.launch { owner.dispatch(PlaybackCommand.CycleTrackRepeat(LocalId(entry))) } },
+    )
 
     fun cycleRepeatMode() {
         val current = controller ?: return

@@ -175,6 +175,7 @@ private fun AndroidRelease.dismissalKey(): String = "${LocalDate.now()}/$version
 @Composable
 internal fun rememberAndroidUpdatePrompt(): CheckForAndroidUpdate? {
     val context = LocalContext.current
+    if (showInstalledReleaseNotes(context)) return null
     if (context.packageName != "app.autplay" || context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) return null
     val appContext = context.applicationContext
     val prefs = remember(appContext) { appContext.getSharedPreferences("android-update-check", Context.MODE_PRIVATE) }
@@ -261,6 +262,44 @@ internal fun rememberAndroidUpdatePrompt(): CheckForAndroidUpdate? {
             }
         }
     }
+}
+
+/** The installed APK owns its release notes, including on the first offline launch after an update. */
+@Composable
+private fun showInstalledReleaseNotes(context: Context): Boolean {
+    val prefs = remember(context) { context.getSharedPreferences("android-update-check", Context.MODE_PRIVATE) }
+    val version = BuildConfig.VERSION_NAME
+    val key = "last_acknowledged_version"
+    val previous = remember(prefs) { prefs.getString(key, null) }
+    var pending by remember(prefs, version) {
+        mutableStateOf(version == "1.1.6" && when (previous) {
+            version -> false
+            null -> {
+                // Older releases stored no last-opened version. Android retains firstInstallTime on upgrade.
+                @Suppress("DEPRECATION")
+                val info = context.packageManager.getPackageInfo(context.packageName, 0)
+                info.firstInstallTime < info.lastUpdateTime
+            }
+            else -> true
+        })
+    }
+    if (!pending) {
+        LaunchedEffect(prefs, version) {
+            if (prefs.getString(key, null) != version) prefs.edit { putString(key, version) }
+        }
+        return false
+    }
+    fun acknowledge() {
+        prefs.edit { putString(key, version) }
+        pending = false
+    }
+    AutPlayDialog(
+        onDismissRequest = ::acknowledge,
+        title = { Text(stringResource(R.string.installed_update_title, version)) },
+        text = { Text(stringResource(R.string.installed_update_116_notes, app.autplay.ui.MinCoverRings, app.autplay.ui.MaxCoverRings)) },
+        confirmButton = { TextButton(onClick = ::acknowledge) { Text(stringResource(android.R.string.ok)) } },
+    )
+    return true
 }
 
 @Composable

@@ -87,6 +87,8 @@
     <string name="library_collection_wave">My collection wave</string>
     <string name="library_wave_empty">There are no playable tracks for a wave in your collection yet.</string>
     <string name="library_most_listened_artists">Favorite artists</string>
+    <string name="library_artist_top_month">Your top artists this month</string>
+    <string name="library_artist_you_liked">You liked</string>
     <string name="library_artist_listened_minutes">%d min</string>
     <string name="library_artist_listened_half_hours">%d.5 hours</string>
     <string name="library_artist_listened_up">Listened more in the last 7 days</string>
@@ -97,7 +99,6 @@
         <item quantity="other">%d hours</item>
     </plurals>
     <string name="library_most_listened_artists_empty">Artists will appear after you listen to music.</string>
-    <string name="library_downloaded_section">Downloaded</string>
     <string name="library_favorites_empty">No favorite tracks yet</string>
     <string name="library_sort_label">Sort</string>
     <string name="library_section_tracks">Tracks</string>

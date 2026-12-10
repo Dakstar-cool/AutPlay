@@ -97,10 +97,9 @@ def test_windows_installer_rejects_shared_state_directories() -> None:
             ],
             check=False,
             capture_output=True,
-            text=True,
         )
         assert result.returncode != 0
-        assert "STATE_PATH_UNSAFE" in result.stderr
+        assert b"STATE_PATH_UNSAFE" in result.stderr
 
 
 def test_installer_scripts_have_valid_powershell_syntax() -> None:

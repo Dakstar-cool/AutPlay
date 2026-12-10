@@ -1,9 +1,11 @@
 package app.autplay.ui
 
 import android.content.res.Configuration
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -11,6 +13,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -52,6 +55,49 @@ import org.junit.Test
 class HomePlaybackHeroTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test fun louderPassagesRevealAdditionalContoursAndQuietPassagesReturnToMinimum() {
+        org.junit.Assume.assumeTrue(android.animation.ValueAnimator.areAnimatorsEnabled())
+        val source = Any()
+        val rhythm = app.autplay.playback.HomePlaybackRhythm
+        rhythm.start(source)
+        try {
+            composeRule.setContent {
+                Box(Modifier.size(220.dp).background(Color.Black).testTag("level-rings")
+                    .waveArtworkContour(Color.Magenta, Color.Cyan, playing = true))
+            }
+            composeRule.waitUntil(5_000) { rhythm.isObserved }
+            fun litPixels(level: Float, expected: Int): Int {
+                assertEquals(expected, (0 until MaxCoverRings).count { coverRingOpacity(it, level) > 0f })
+                composeRule.runOnIdle { rhythm.publish(source, app.autplay.playback.PlaybackPulse(level = level)) }
+                composeRule.mainClock.advanceTimeBy(800)
+                val bitmap = composeRule.onNodeWithTag("level-rings").captureToImage().asAndroidBitmap()
+                var lit = 0
+                val hues = mutableSetOf<Int>()
+                val hsv = FloatArray(3)
+                for (y in 0 until bitmap.height step 2) for (x in 0 until bitmap.width step 2) {
+                    android.graphics.Color.colorToHSV(bitmap.getPixel(x, y), hsv)
+                    if (hsv[2] > .08f) lit++
+                    if (expected == MinCoverRings && hsv[1] > .45f && hsv[2] > .22f) {
+                        hues.add(hsv[0].toInt() / 30)
+                    }
+                }
+                if (expected == MinCoverRings) assertTrue("Several hues should be visible even at minimum level", hues.size >= 5)
+                return lit
+            }
+            val quiet = litPixels(0f, MinCoverRings)
+            var previous = quiet
+            for (count in MinCoverRings + 1..MaxCoverRings) {
+                val level = .12f + .55f * (count - MinCoverRings - .25f) / (MaxCoverRings - MinCoverRings)
+                val pixels = litPixels(level, count)
+                assertTrue("The next contour should illuminate more of the cover surround", pixels > previous)
+                previous = pixels
+            }
+            assertEquals(quiet, litPixels(0f, MinCoverRings))
+        } finally {
+            rhythm.stop(source)
+        }
+    }
 
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
@@ -95,6 +141,11 @@ class HomePlaybackHeroTest {
 
         val artist = composeRule.onNodeWithTag("hero-open-artist")
         val cover = composeRule.onNodeWithTag("home-cover-0").getUnclippedBoundsInRoot()
+        val art = composeRule.onNodeWithTag("home-current-artwork", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        val ring = composeRule.onNodeWithTag("home-artwork-ring", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(ring.left < art.left && ring.right > art.right && ring.top < art.top && ring.bottom > art.bottom)
+        assertTrue(kotlin.math.abs((ring.left + ring.right - art.left - art.right).value) <= 2f)
+        assertTrue(kotlin.math.abs((ring.top + ring.bottom - art.top - art.bottom).value) <= 2f)
         val title = composeRule.onNodeWithTag("home-track-title").getUnclippedBoundsInRoot()
         val artistBounds = artist.getUnclippedBoundsInRoot()
         composeRule.onNodeWithTag("hero-artist-avatar", useUnmergedTree = true).assertDoesNotExist()
@@ -358,7 +409,7 @@ class HomePlaybackHeroTest {
         }
 
         composeRule.onNodeWithTag("home-hero-heading").assertDoesNotExist()
-        composeRule.onNodeWithTag("home-listen-together").assertIsDisplayed()
+        composeRule.onNodeWithTag("open-profile-settings").assertIsDisplayed()
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
         composeRule.onNodeWithContentDescription(localizedContext.getString(R.string.action_open_profile_settings))
             .assertIsDisplayed()

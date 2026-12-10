@@ -56,6 +56,13 @@ class M5bProfilePairingE2eTest {
             deviceKeys = AndroidM5DeviceKeyStore(),
             allowUnsafeDevelopmentHttp = true,
         )
+        InstrumentationRegistry.getArguments().getString("m5bPublicDiscoveryOrigin")?.let { origin ->
+            require(origin.startsWith("https://"))
+            val began = android.os.SystemClock.elapsedRealtime()
+            val live = expectSuccess("WIFI_DISCOVERY", discovery.discovery(origin))
+            check(live.apiOrigin == origin && live.expiresAt.isAfter(java.time.Instant.now()))
+            report("Public signed discovery ${android.os.SystemClock.elapsedRealtime() - began} ms")
+        }
         val discovered = (discovery.discovery(base) as PairingNetworkResult.Success<DiscoveryDocument>).value
         val profile = ServerProfileId(UUID.randomUUID().toString())
         val credentials = AndroidKeystoreCredentialStore(targetContext())
@@ -110,6 +117,40 @@ class M5bProfilePairingE2eTest {
                 ClientEventBinding(userId, session.deviceId, profile, LocalId(UUID.randomUUID().toString())), null, null, 0,
             )
             assertTrue(page.snapshotId.isNotBlank())
+            val restarted = OkHttpProfilePairingPort({ base }, AndroidKeystoreCredentialStore(targetContext()),
+                AndroidM5DeviceKeyStore(), allowUnsafeDevelopmentHttp = true)
+            restarted.seedTrustedIdentity(discovered.identity, discovered.identityPublicKeySpki.copyOf())
+            val beforeResume = android.os.SystemClock.elapsedRealtime()
+            expectSuccess("RESUME", restarted.capabilities(profile, bound))
+            val resumedPage = OkHttpSyncTransport("$base/api/v1", AndroidKeystoreCredentialStore(targetContext()), m5Rotation = rotation)
+                .bootstrap(ClientEventBinding(userId, session.deviceId, profile, LocalId(UUID.randomUUID().toString())), null, null, 0)
+            assertTrue(resumedPage.snapshotId.isNotBlank())
+            report("Stored session plus sync ${android.os.SystemClock.elapsedRealtime() - beforeResume} ms")
+            if (InstrumentationRegistry.getArguments().getString("m5bFixtureOutage") == "true") {
+                val disrupted = OkHttpProfilePairingPort({ base }, credentials, keys, allowUnsafeDevelopmentHttp = true,
+                    client = CLIENT.newBuilder().addInterceptor { chain ->
+                        chain.proceed(chain.request().newBuilder().header("X-AutPlay-Fixture-Outage", "once").build())
+                    }.build())
+                val failure = disrupted.capabilities(profile, bound) as PairingNetworkResult.Failure
+                val issue = requireNotNull(failure.connectionIssue)
+                assertTrue(issue.status == 503 && issue.failure == app.autplay.application.profilepairing.PairingConnectionFailure.HTTP)
+                report("Fixture outage HTTP 503 request ${UUID.fromString(issue.requestId)}")
+                expectSuccess("RECOVER", restarted.capabilities(profile, bound))
+            }
+            val wave = app.autplay.application.wave.OkHttpWaveTransport("$base/api", profile, credentials, m5Rotation = rotation)
+            val room = wave.create(emptyList()).roomId
+            try {
+                val bitmap = android.graphics.Bitmap.createBitmap(320, 240, android.graphics.Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(android.graphics.Color.CYAN)
+                val jpeg = app.autplay.data.settings.encodeRoomThumbnail(bitmap)
+                check(requireNotNull(wave.profilePhotos(room, null)).photos.isEmpty())
+                wave.setProfilePhoto(room, jpeg)
+                val visible = requireNotNull(wave.profilePhotos(room, null))
+                check(visible.photos.single().jpeg.contentEquals(jpeg))
+                check(wave.profilePhotos(room, visible.revision) == null)
+                wave.setProfilePhoto(room, null)
+                check(requireNotNull(wave.profilePhotos(room, null)).photos.isEmpty())
+            } finally { wave.close(room) }
             assertTrue(port.lifecycle(profile, LifecycleCommand(LifecycleAction.REVOKE_DEVICE, UUID.randomUUID().toString(), session.deviceId, "user_requested")) is PairingNetworkResult.Success)
             assertTrue(port.capabilities(profile, bound) is PairingNetworkResult.Failure)
         } finally {
@@ -117,6 +158,10 @@ class M5bProfilePairingE2eTest {
             credentials.clear(profile); keys.delete("autplay.m5.${profile.value}")
         }
         }
+    }
+
+    private fun report(message: String) {
+        InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply { putString("stream", message + "\n") })
     }
 
     private fun bindDevice(base: String, access: ByteArray, profile: ServerProfileId, user: UserId, device: String) {

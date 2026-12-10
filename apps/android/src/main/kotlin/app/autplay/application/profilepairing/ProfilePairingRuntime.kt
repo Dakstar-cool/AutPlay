@@ -41,6 +41,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -187,7 +188,7 @@ class ProfilePairingRuntime(
         )
         val document = when (val result = port.discovery(checkpoint.apiOrigin)) {
             is PairingNetworkResult.Failure -> {
-                if (isCurrentDiscovery(pending)) blocked(result.code.failure())
+                if (isCurrentDiscovery(pending)) blocked(result.code.failure(), result.connectionIssue)
                 return false
             }
             is PairingNetworkResult.Success -> result.value
@@ -393,7 +394,7 @@ class ProfilePairingRuntime(
             return
         }
         when (val response = port.exchange(command)) {
-            is PairingNetworkResult.Failure -> if (isCurrentExchange(snapshot)) blocked(response.code.failure())
+            is PairingNetworkResult.Failure -> if (isCurrentExchange(snapshot)) blocked(response.code.failure(), response.connectionIssue)
             is PairingNetworkResult.Success -> {
                 if (!isCurrentExchange(snapshot)) {
                     response.value.accessToken.fill(0); response.value.refreshToken.fill(0)
@@ -1191,7 +1192,7 @@ class ProfilePairingRuntime(
                         )
                     }
                 } else if (isCurrentExchange(snapshot)) {
-                    blocked(response.code.failure())
+                    blocked(response.code.failure(), response.connectionIssue)
                 }
             }
             is PairingNetworkResult.Success -> {
@@ -1209,24 +1210,38 @@ class ProfilePairingRuntime(
                     capabilityRevisionHighWater = maxOf(priorHighWater ?: 0, response.value.state.revision),
                 )) }
                 response.value.signedPayload.fill(0)
-                val devices = (port.devices(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value?.take(100).orEmpty()
-                val sessions = (port.sessions(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value?.take(100).orEmpty()
-                val deviceLabels = devices.associate { it.deviceId to it.label }
                 val accountLabel = mutableState.value.accountLabel
                 mutableState.value = ProfilePairingRuntimeState(
                     pairing = next,
-                    devices = devices.distinctBy { it.deviceId }.map { it.copy(current = it.deviceId == snapshot.expectedDeviceId) },
-                    sessions = sessions.mapNotNull { deviceLabels[it.deviceId] },
                     localDataChoiceRequired = requireLocalDataChoice,
                     canCreateInvitation = "createEnrollmentInvitation" in response.value.state.supportedOperations,
                     canReenrollTrustedDevice = "reenrollTrustedDevice" in response.value.state.supportedOperations,
                     serverLabel = current.m5TrustEvidence?.serverLabelHint,
                     accountLabel = accountLabel,
-                    deviceLabel = devices.firstOrNull { it.deviceId == snapshot.expectedDeviceId }?.label,
                 )
                 firstBindGate.release(FirstBindCeremonyOwner.M5)
                 firstBindGate.release(FirstBindCeremonyOwner.PUBLIC_ACCESS)
+                scope.launch {
+                    try { loadDeviceList(next) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { reportSafeError("PAIRING_DEVICE_LIST_UNAVAILABLE") }
+                }
             }
+        }
+    }
+
+    private suspend fun loadDeviceList(connected: PairingState.Connected) {
+        val snapshot = connected.snapshot
+        val devices = (port.devices(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value.orEmpty().take(100)
+        if (mutableState.value.pairing !== connected) return
+        val sessions = (port.sessions(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value.orEmpty().take(100)
+        val labels = devices.associate { it.deviceId to it.label }
+        mutableState.update { state ->
+            if (state.pairing !== connected) state else state.copy(
+                devices = devices.distinctBy { it.deviceId }.map { it.copy(current = it.deviceId == snapshot.expectedDeviceId) },
+                sessions = sessions.mapNotNull { labels[it.deviceId] },
+                deviceLabel = labels[snapshot.expectedDeviceId] ?: state.deviceLabel,
+            )
         }
     }
 
@@ -1587,7 +1602,7 @@ class ProfilePairingRuntime(
                 if (selected.isNotEmpty()) applyMaterialization(bound, selected)
                 true
             }
-            is PairingNetworkResult.Failure -> { blocked(result.code.failure()); true }
+            is PairingNetworkResult.Failure -> { blocked(result.code.failure(), result.connectionIssue); true }
         }
         } catch (_: Exception) {
             clearPending(pendingProfile)

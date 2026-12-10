@@ -3,6 +3,7 @@ package app.autplay.application.library
 import android.content.Context
 import android.net.Uri
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.extractor.metadata.id3.Id3Util
 import androidx.media3.extractor.metadata.id3.Id3Decoder
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import java.io.DataInputStream
@@ -25,6 +26,10 @@ internal fun embeddedId3Fields(context: Context, uri: Uri): JsonObject = try {
             ?: return@use JsonObject(emptyMap())
         val frames = (0 until decoded.length()).mapNotNull { decoded[it] as? TextInformationFrame }
         val fields = linkedMapOf<String, JsonElement>()
+        for ((key, ids) in mapOf("genres" to setOf("TCON", "TCO"), "moods" to setOf("TMOO"))) {
+            val tags = embeddedTags(frames.filter { it.id in ids }.flatMap { it.values }, genre = key == "genres")
+            if (tags.isNotEmpty()) fields[key] = tags
+        }
         frames.sortedBy { if (it.id in setOf("TYER", "TYE", "TORY")) 0 else 1 }.forEach { frame ->
             val text = when (frame.id) {
                 "TPE1", "TP1", "TCOM", "TCM" -> frame.values.joinToString("; ") { it.trim() }
@@ -49,6 +54,20 @@ internal fun embeddedId3Fields(context: Context, uri: Uri): JsonObject = try {
     } ?: JsonObject(emptyMap())
 } catch (_: java.io.IOException) { JsonObject(emptyMap())
 } catch (_: RuntimeException) { JsonObject(emptyMap()) }
+
+private val numericGenre = Regex("""(?:\((\d{1,3})\)|(\d{1,3}))""")
+
+@androidx.annotation.OptIn(UnstableApi::class)
+internal fun embeddedTags(values: List<String>, genre: Boolean): JsonArray {
+    val result = values.flatMap { it.split(';', '\u0000') }.map(String::trim).mapNotNull { tag ->
+        val code = if (genre) numericGenre.matchEntire(tag)?.let { match ->
+            match.groupValues.drop(1).first(String::isNotEmpty).toInt()
+        } else null
+        if (code != null) Id3Util.resolveV1Genre(code) else tag
+    }.filter { it.length in 1..100 && it.none(Char::isISOControl) }
+        .distinctBy { it.lowercase(java.util.Locale.ROOT) }.take(12)
+    return JsonArray(result.map(::JsonPrimitive))
+}
 
 internal fun validMetadataDate(value: String): Boolean = runCatching {
     require(value.matches(Regex("[0-9]{4}(-[0-9]{2})?(-[0-9]{2})?")))

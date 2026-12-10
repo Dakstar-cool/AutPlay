@@ -12,6 +12,7 @@ import app.autplay.domain.wave.WaveAvailability
 import app.autplay.domain.wave.WaveCommand
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -79,6 +80,47 @@ class OkHttpWaveTransport(
                 },
             ),
         )
+    }
+
+    override suspend fun profilePhotos(roomId: String, revision: String?): WaveRoomProfilePhotos? {
+        val url = "${baseUrl.trimEnd('/')}/v1/wave/rooms/${UUID.fromString(roomId)}/profile-photos"
+        val (status, payload) = executeAuthorized(url, MAX_PHOTO_RESPONSE_BYTES) { target, bearer ->
+            Request.Builder().url(target).header("Authorization", bearer).apply {
+                revision?.let { header("If-None-Match", "\"$it\"") }
+            }.build()
+        }
+        if (status == 304) return null
+        if (status == 401 || status == 403 || status == 404 || status == 410) {
+            throw WaveProfilePhotosUnavailableException()
+        }
+        check(status == 200) { "WAVE_PROFILE_PHOTOS_FAILED" }
+        val value = Json.parseToJsonElement(payload).jsonObject
+        val receivedRevision = value.getValue("revision").jsonPrimitive.content
+        require(PHOTO_REVISION.matches(receivedRevision))
+        val photos = value.getValue("photos").jsonArray
+        require(photos.size <= 8)
+        return WaveRoomProfilePhotos(receivedRevision, photos.map { element ->
+            val photo = element.jsonObject
+            val id = UUID.fromString(photo.getValue("device_id").jsonPrimitive.content).toString()
+            val name = photo.getValue("display_name").jsonPrimitive.content.take(200)
+            val jpeg = Base64.getDecoder().decode(photo.getValue("jpeg_base64").jsonPrimitive.content)
+            require(jpeg.size in 1..MAX_PROFILE_PHOTO_BYTES)
+            WaveRoomProfilePhoto(id, name, jpeg)
+        })
+    }
+
+    override suspend fun setProfilePhoto(roomId: String, jpeg: ByteArray?) {
+        require(jpeg == null || jpeg.size in 1..MAX_PROFILE_PHOTO_BYTES)
+        val url = "${baseUrl.trimEnd('/')}/v1/wave/rooms/${UUID.fromString(roomId)}/profile-photo"
+        val (status, _) = executeAuthorized(url, MAX_PHOTO_RESPONSE_BYTES) { target, bearer ->
+            Request.Builder().url(target).header("Authorization", bearer).apply {
+                if (jpeg == null) delete() else put(jpeg.toRequestBody(JPEG_MEDIA_TYPE))
+            }.build()
+        }
+        if (status == 401 || status == 403 || status == 404 || status == 410) {
+            throw WaveProfilePhotosUnavailableException()
+        }
+        check(status == 204) { "WAVE_PROFILE_PHOTO_UPDATE_FAILED" }
     }
 
     override suspend fun snapshot(roomId: String): WaveSnapshot {
@@ -334,16 +376,17 @@ class OkHttpWaveTransport(
 
     private suspend fun executeAuthorized(
         url: String,
+        maxResponseBytes: Long? = null,
         request: (String, String) -> Request,
     ): Pair<Int, String> {
         var access = sessionCredentials.access(profileId)
         try {
-            var result = executeOnce(request(url, access.bearer()))
+            var result = executeOnce(request(url, access.bearer()), maxResponseBytes)
             if (result.first == 401) {
                 val rejectedGeneration = access.generation
                 access.close()
                 access = sessionCredentials.refreshAfterRejection(profileId, rejectedGeneration)
-                result = executeOnce(request(url, access.bearer()))
+                result = executeOnce(request(url, access.bearer()), maxResponseBytes)
             }
             return result
         } finally {
@@ -351,8 +394,14 @@ class OkHttpWaveTransport(
         }
     }
 
-    private fun executeOnce(request: Request): Pair<Int, String> =
-        client.newCall(request).execute().use { it.code to it.body.string() }
+    private fun executeOnce(request: Request, maxResponseBytes: Long?): Pair<Int, String> =
+        client.newCall(request).execute().use { response ->
+            val body = response.body
+            if (maxResponseBytes != null) {
+                check(!body.source().request(maxResponseBytes + 1)) { "WAVE_RESPONSE_TOO_LARGE" }
+            }
+            response.code to body.string()
+        }
 
     private fun webSocketRequest(url: String): Request {
         val access = runBlocking { sessionCredentials.access(profileId) }
@@ -417,6 +466,10 @@ class OkHttpWaveTransport(
 
     private companion object {
         const val MAX_SNAPSHOT_CHARS = 262_144
+        const val MAX_PROFILE_PHOTO_BYTES = 32_768
+        const val MAX_PHOTO_RESPONSE_BYTES = 384_000L
+        val PHOTO_REVISION = Regex("[0-9a-f]{64}")
+        val JPEG_MEDIA_TYPE = "image/jpeg".toMediaType()
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

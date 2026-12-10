@@ -60,6 +60,7 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
                                 "title": "Familiar track",
                                 "artists": [{"name": "Artist"}],
                                 "durationMs": 180000,
+                                "albums": [{"id": 42, "genre": "Pop"}],
                             }
                         }
                     ],
@@ -76,6 +77,30 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
             new_copy=False,
         )
         importer.confirm(listener, op, preview["revision"])
+        # An imported favorite supplies taste before any listening session or artist selection.
+        assert welcome.wheel_profile(listener)["genres"] == {"pop": 1.0}
+        with sessions.begin() as session:
+            imported_genres = session.scalar(
+                text("""
+                SELECT payload#>'{metadata_v1,fields,genres}' FROM sync.sync_event
+                WHERE user_id=:owner AND aggregate_type='USER_TRACK_REF'
+                  AND payload#>'{metadata_v1,fields,genres}' IS NOT NULL
+            """),
+                {"owner": listener},
+            )
+            assert imported_genres == ["Pop"]
+            # The owner's effective multi-genre metadata supersedes the provider label.
+            session.execute(
+                text("""
+                UPDATE library.track_metadata m SET document=jsonb_set(
+                    m.document,'{fields,genres}','["Soul","Jazz"]'::jsonb)
+                FROM library.user_track_ref r
+                WHERE m.user_track_ref_id=r.user_track_ref_id AND r.user_id=:owner
+            """),
+                {"owner": listener},
+            )
+        assert welcome.wheel_profile(listener)["genres"] == {"soul": 0.5, "jazz": 0.5}
+        assert welcome.wheel_profile(other) == {"genres": {}, "artists": {}}
         roots = welcome.browse(listener, None, "", [])
         assert roots[0]["track"] == "Familiar track"
         chosen = UUID(welcome.browse(listener, None, "Chosen", [])[0]["id"])
@@ -109,6 +134,38 @@ def test_first_wave_from_import_and_explicit_artist(database_url: str) -> None:
         welcome.finish(listener, [chosen, guest], require_minimum=True)
         welcome.finish(listener, [])
         assert not welcome.status(listener)["pending"] and welcome.status(other)["pending"]
+        # A foreign listener's edits do not describe the artist to other accounts.
+        # Embedded genres of the actual published variant can be used on a fresh install.
+        with sessions.begin() as session:
+            session.execute(
+                text("""
+                INSERT INTO library.track_metadata
+                    (user_track_ref_id,revision,generation,state,document,candidates)
+                SELECT u.user_track_ref_id,1,1,'READY',
+                    jsonb_build_object('fields',jsonb_build_object('genres',jsonb_build_array('Rock')),
+                        'provenance',jsonb_build_object('genres',jsonb_build_object(
+                            'source','USER','source_id','sha256:'||encode(o.sha256,'hex')))),
+                    '[]'::jsonb
+                FROM library.user_track_ref u
+                JOIN vault.recording_canonical_variant cv USING(recording_id)
+                JOIN vault.audio_variant v USING(audio_variant_id)
+                JOIN vault.vault_object o USING(vault_object_id)
+                WHERE u.user_track_ref_id=:ref
+                ON CONFLICT(user_track_ref_id) DO UPDATE SET document=EXCLUDED.document
+            """),
+                {"ref": chosen_ref},
+            )
+        assert "rock" not in welcome.wheel_profile(listener)["genres"]
+        assert welcome.wheel_profile(listener)["artists"].get("chosen", 0) > 0
+        with sessions.begin() as session:
+            session.execute(
+                text("""
+                UPDATE library.track_metadata SET document=jsonb_set(document,
+                    '{provenance,genres,source}','"EMBEDDED"') WHERE user_track_ref_id=:ref
+            """),
+                {"ref": chosen_ref},
+            )
+        assert welcome.wheel_profile(listener)["genres"] == {"rock": 2.0, "soul": 0.5, "jazz": 0.5}
         runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="2")
         service = RecommendationService(
             snapshots=runtime,
@@ -231,6 +288,7 @@ def test_artist_welcome_http_uses_authenticated_account(database_url: str) -> No
             "required_count": 0,
             "imported_artist_ids": [],
         }
+        assert client.get(route + "/wheel-profile").json() == {"genres": {}, "artists": {}}
         assert client.get(route + "/preferences").json() == {"artists": []}
         assert (
             client.put(route + "/preferences", json={"artists": [str(uuid4())]}).status_code == 409

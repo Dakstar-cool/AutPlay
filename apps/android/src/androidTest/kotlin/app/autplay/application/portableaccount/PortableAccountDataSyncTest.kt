@@ -216,7 +216,7 @@ class PortableAccountDataSyncTest {
         first.mergeRecords(id(3), listOf(play(15, 2, 60000, "Another account")))
         val ranking = CoreProductRepository(db).mostListenedArtists(id(2), account, now).first()
         assertEquals(listOf("Band", "New band"), ranking.map { it.artistName })
-        assertEquals(90000L, ranking.first().listenedMs)
+        assertEquals(40000L, ranking.first().listenedMs)
         assertEquals(30000L, ranking.first().changeMs)
         assertNull(ranking.last().changeMs)
 
