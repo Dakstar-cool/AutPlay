@@ -13,7 +13,7 @@ from autplay.adapters.postgresql.popular_releases import PostgresPopularReleaseQ
 from autplay.adapters.postgresql.shared_catalog import enable_bridge_catalog
 from autplay.application.popular_releases import POPULAR_RELEASE_JOB
 from autplay.domain.popular_releases import ReleasePolicy, ReleaseSignal, ReleaseTrack
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from .test_track_metadata import setup
@@ -101,9 +101,24 @@ def test_published_title_match_does_not_hide_another_musicbrainz_recording(
         queue = PostgresPopularReleaseQueue(sessions, operator)
         assert queue.present(track)
         assert not queue.present(other)
+        lookups: list[str] = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def observe_sql(
+            conn: object,
+            cursor: object,
+            statement: str,
+            parameters: object,
+            context: object,
+            executemany: bool,
+        ) -> None:
+            if "ref.external_entity_type='RECORDING'" in statement:
+                lookups.append(statement)
+
         assert queue.enqueue([track, other], ReleasePolicy(), now) == {
             track.key: "already_in_vault",
             other.key: "queued",
         }
+        assert len(lookups) == 1
     finally:
         engine.dispose()

@@ -237,8 +237,14 @@ class RemoteControlReporter:
             str(PurePosixPath(self.root) / f".{name}.{self.backup_id}.tmp")
         )
         write_script = (
-            f"umask 077 && mkdir -p {root} && printf %s {shlex.quote(encoded)} "
+            f"printf %s {shlex.quote(encoded)} "
             f"| base64 -d > {temporary} && mv -f {temporary} {destination}"
+        )
+        # Serialize the rename with API-side request publication in the same spool.
+        lock = shlex.quote(str(PurePosixPath(self.root) / ".control.lock"))
+        write_script = (
+            f"umask 077 && mkdir -p {root} && "
+            f"flock -x {lock} sh -c {shlex.quote(write_script)}"
         )
         command = write_script
         if self.helper_image is not None:
@@ -285,10 +291,8 @@ class RemoteControlReporter:
 
     def request_is_pending(self) -> bool:
         value = self._read_optional_document("status.json")
-        if value is None:
-            return False
-        state = value.get("state")
-        target_id = value.get("target_id")
+        state = value.get("state") if value is not None else "IDLE"
+        target_id = value.get("target_id") if value is not None else None
         if state == "REQUESTED":
             if target_id != self.target_id:
                 raise ExternalBackupError("backup_status_target_mismatch")
@@ -301,6 +305,14 @@ class RemoteControlReporter:
             "LIMIT_EXCEEDED",
         }:
             raise ExternalBackupError("backup_status_invalid")
+        if state != "RUNNING":
+            # The API may have stopped between the durable request and its status rename.
+            request = self._read_optional_document("request.json")
+            prior = hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+            if request and request.get("prior_status_sha256") == prior:
+                if request.get("target_id") != self.target_id:
+                    raise ExternalBackupError("backup_status_target_mismatch")
+                return True
         return False
 
     def resolve_run(self, now: datetime) -> AgentRunPolicy | None:

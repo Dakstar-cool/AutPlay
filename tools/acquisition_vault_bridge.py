@@ -915,10 +915,27 @@ def popular_release_scans(backend, config, report, stop):
         downloads_enabled=lambda: backend.playlist_downloads_enabled,
     )
     while not stop.is_set():
+        code = None
         try:
-            watcher.tick()
-        except (OSError, ValueError, TypeError, KeyError, SQLAlchemyError):
-            print("popular release scan unavailable", file=sys.stderr, flush=True)
+            result = watcher.tick()
+            if result is not None:
+                useful = any(
+                    source.get("state") in {"ok", "partial", "empty"}
+                    for source in result["sources"].values()
+                )
+                code = "scan_complete" if useful else "sources_unavailable"
+        except (OSError, ValueError, TypeError, KeyError, SQLAlchemyError) as error:
+            code = "database_unavailable" if isinstance(error, SQLAlchemyError) else "scan_failed"
+        if code is not None:
+            success = watcher.last_success_at
+            age = max(0, int((datetime.now(UTC) - success).total_seconds())) if success else None
+            event = {
+                "event": "popular_release_scan",
+                "stage": "sources" if code == "sources_unavailable" else watcher.stage,
+                "code": code,
+                "last_success_age_seconds": age,
+            }
+            print(json.dumps(event), file=sys.stderr, flush=True)
         stop.wait(60)
 
 

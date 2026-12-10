@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("start", "start-core", "stop", "status", "logs", "bootstrap-owner", "invite-browser", "fingerprint")]
+    [ValidateSet("start", "start-core", "migrate-db-credential", "stop", "status", "logs", "bootstrap-owner", "invite-browser", "fingerprint")]
     [string]$Action,
     [string]$StateDirectory = (Join-Path $env:LOCALAPPDATA "AutPlayServer"),
     [string]$DisplayName,
@@ -52,7 +52,7 @@ if (-not (Test-PrivateIpv4 $stateBindHost)) {
     throw "STATE_ORIGIN_MISMATCH"
 }
 $compose = @("compose", "--project-name", $projectName, "--env-file", $envFile)
-foreach ($file in @("compose.yaml", "compose.runtime.yaml", "compose.admin-local.yaml", "compose.release.yaml")) {
+foreach ($file in @("compose.yaml", "compose.runtime.yaml", "compose.admin-local.yaml", "compose.installer-database.yaml", "compose.release.yaml")) {
     $compose += @("--file", (Join-Path $bundleRoot $file))
 }
 $compose += @("--profile", "runtime")
@@ -68,6 +68,12 @@ $coreServices = @(
 )
 
 switch ($Action) {
+    "migrate-db-credential" {
+        & docker @compose up -d --wait postgres
+        if ($LASTEXITCODE -ne 0) { throw "DATABASE_START_FAILED" }
+        $migration = (Get-Content -Raw -LiteralPath (Join-Path $bundleRoot "migrate-db-credential.sh")).Replace("`r", "")
+        $migration | & docker @compose exec -T postgres sh -s
+    }
     "start" { & docker @compose up --no-build --wait }
     "start-core" { & docker @compose up --no-build --wait @coreServices }
     "stop" { & docker @compose down --remove-orphans }

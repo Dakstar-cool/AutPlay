@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -241,3 +242,61 @@ def test_release_packager_emits_both_apks_and_the_server_installer() -> None:
         / "autplay"
         / "MainActivity.kt"
     ).read_text(encoding="utf-8")
+
+
+def test_installer_database_overlay_only_replaces_database_credentials(tmp_path: Path) -> None:
+    docker = shutil.which("docker")
+    if docker is None:
+        import pytest
+
+        pytest.skip("Compose CLI required to render the installer profile")
+    root = REPOSITORY_ROOT / "deploy" / "compose"
+    env = dict(os.environ, AUTPLAY_SERVER_IMAGE="autplay-server:v0.0.0")
+    for key in (
+        "AUTPLAY_RUNTIME_AUTH_SECRET_FILE",
+        "AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE",
+        "AUTPLAY_RUNTIME_ADMIN_SOURCE_SECRET_FILE",
+        "AUTPLAY_RUNTIME_ADMIN_CSRF_SECRET_FILE",
+        "AUTPLAY_RUNTIME_PROFILE_IDENTITY_KEY_FILE",
+        "AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE",
+        "AUTPLAY_INSTALLER_DATABASE_URL_FILE",
+    ):
+        env[key] = str(tmp_path / key)
+
+    def render(overlays: list[str]) -> dict:
+        files = [arg for file in overlays for arg in ("-f", str(root / file))]
+        return json.loads(
+            subprocess.check_output(
+                [
+                    docker,
+                    "compose",
+                    "-p",
+                    "autplay-render",
+                    *files,
+                    "--profile",
+                    "*",
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                env=env,
+            )
+        )["services"]
+
+    base = ["compose.yaml", "compose.runtime.yaml", "compose.admin-local.yaml"]
+    legacy = render([*base, "compose.release.yaml"])
+    installed = render([*base, "compose.installer-database.yaml", "compose.release.yaml"])
+    assert "ports" not in installed["postgres"]
+    for service, previous in legacy.items():
+        before = dict(previous.get("environment", {}))
+        after = dict(installed[service].get("environment", {}))
+        for key, secret in (
+            ("POSTGRES_PASSWORD", "autplay-postgres-password"),
+            ("AUTPLAY_DATABASE_URL", "autplay-database-url"),
+        ):
+            if key in before:
+                del before[key]
+                assert key not in after, service
+                assert after.pop(key + "_FILE") == "/run/secrets/" + secret, service
+                assert secret in {item["source"] for item in installed[service]["secrets"]}
+        assert before == after, service

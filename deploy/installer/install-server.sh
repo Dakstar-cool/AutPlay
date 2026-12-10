@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: ./install-server.sh --bind-host <RFC1918 IPv4> [--state-dir <path>] [--project-name <name>] [--no-start]" >&2
+  echo "usage: ./install-server.sh --bind-host <RFC1918 IPv4> [--state-dir <path>] [--project-name <name>] [--no-start] [--upgrade-from-image <previous tag>]" >&2
 }
 
 bundle_root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -10,11 +10,13 @@ state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/autplay-server"
 project_name="autplay-personal"
 bind_host=""
 start_server=1
+upgrade_from=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bind-host) bind_host="${2:-}"; shift 2 ;;
     --state-dir) state_dir="${2:-}"; shift 2 ;;
     --project-name) project_name="${2:-}"; shift 2 ;;
+    --upgrade-from-image) upgrade_from="${2:?previous image required}"; shift 2 ;;
     --no-start) start_server=0; shift ;;
     *) usage; exit 2 ;;
   esac
@@ -102,6 +104,11 @@ if [[ -f "$state_dir/project-name.txt" && "$(tr -d '\r\n' <"$state_dir/project-n
   echo "existing state belongs to a different Compose project" >&2
   exit 1
 fi
+if [[ -n "$upgrade_from" ]] && { [[ "$start_server" != 0 || ! -f "$state_dir/project-name.txt" || ! -f "$state_dir/server.env" ]] ||
+  ! [[ "$upgrade_from" =~ ^autplay-server:v[0-9]+[.][0-9]+[.][0-9]+(-rc[.][0-9]+)?$ ]]; }; then
+  echo "UPGRADE_REQUIRES_EXISTING_STATE_AND_NO_START" >&2
+  exit 1
+fi
 if [[ -f "$state_dir/server.env" ]]; then
   existing_bind="$(sed -n 's/^AUTPLAY_MOBILE_BIND_HOST=//p' "$state_dir/server.env" | head -n 1)"
   if [[ -n "$existing_bind" && "$existing_bind" != "$bind_host" ]]; then
@@ -109,7 +116,8 @@ if [[ -f "$state_dir/server.env" ]]; then
     exit 1
   fi
   existing_image="$(sed -n 's/^AUTPLAY_SERVER_IMAGE=//p' "$state_dir/server.env" | head -n 1)"
-  if [[ -n "$existing_image" && "$existing_image" != "$image_tag" ]]; then
+  if [[ -n "$upgrade_from" && "$existing_image" != "$upgrade_from" ]] ||
+    [[ -z "$upgrade_from" && -n "$existing_image" && "$existing_image" != "$image_tag" ]]; then
     echo "STATE_VERSION_MISMATCH" >&2
     exit 1
   fi
@@ -125,6 +133,11 @@ new_secret() {
 docker load --input "$archive" >/dev/null
 image_identity="$(docker image inspect --format '{{.Os}}|{{.Architecture}}|{{.Config.User}}|{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_tag")"
 [[ "$image_identity" == "linux|amd64|autplay:autplay|$source_commit" ]] || { echo "IMAGE_IDENTITY_MISMATCH" >&2; exit 1; }
+database_dir="$state_dir/database"
+ensure_private_directory "$database_dir"
+docker run --rm --network none --user "$EUID:$(id -g)" \
+  --mount "type=bind,src=$database_dir,dst=/db-state" \
+  --entrypoint python -i "$image_tag" - /db-state <"$bundle_root/prepare-database-credentials.py"
 new_secret "$state_dir/secrets/auth-signing.txt"
 new_secret "$state_dir/secrets/public-access-source-hmac.txt"
 new_secret "$state_dir/secrets/admin-source-hmac.txt"
@@ -149,6 +162,8 @@ cat >"$env_file" <<EOF
 AUTPLAY_SERVER_IMAGE=$image_tag
 AUTPLAY_RELEASE_TAG=${image_tag#autplay-server:}
 AUTPLAY_SOURCE_COMMIT=$source_commit
+AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE=$database_dir/postgres-password.txt
+AUTPLAY_INSTALLER_DATABASE_URL_FILE=$database_dir/database-url.txt
 AUTPLAY_RUNTIME_AUTH_SECRET_FILE=$state_dir/secrets/auth-signing.txt
 AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE=$state_dir/secrets/public-access-source-hmac.txt
 AUTPLAY_RUNTIME_ADMIN_SOURCE_SECRET_FILE=$state_dir/secrets/admin-source-hmac.txt
@@ -168,6 +183,7 @@ compose=(docker compose --project-name "$project_name" --env-file "$env_file"
   --file "$bundle_root/compose.yaml"
   --file "$bundle_root/compose.runtime.yaml"
   --file "$bundle_root/compose.admin-local.yaml"
+  --file "$bundle_root/compose.installer-database.yaml"
   --file "$bundle_root/compose.release.yaml"
   --profile runtime)
 core_services=(postgres vault-init migrate api stream mobile-api admin-init music-po-token)

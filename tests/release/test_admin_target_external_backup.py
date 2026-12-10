@@ -383,3 +383,20 @@ def test_remote_reporter_preserves_completion_across_runs(monkeypatch: pytest.Mo
     assert documents["last-success.json"] == previous_marker
     reporter.update("COMPLETED", **fields)
     assert documents["last-success.json"]["completed_at"] == new_success
+
+
+def test_agent_can_consume_interrupted_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    reporter = tool.RemoteControlReporter("operator@example", "/srv/spool", "usb", "fixture")
+    before = {"state": "COMPLETED", "target_id": "usb", "backup_id": "prior"}
+
+    request = {
+        "target_id": "usb",
+        "prior_status_sha256": hashlib.sha256(
+            json.dumps(before, sort_keys=True).encode()
+        ).hexdigest(),
+    }
+    documents = {"status.json": before, "request.json": request}
+    monkeypatch.setattr(reporter, "_read_optional_document", documents.get)
+    assert reporter.request_is_pending()
+    documents["status.json"] = {**before, "backup_id": "new"}
+    assert not reporter.request_is_pending()

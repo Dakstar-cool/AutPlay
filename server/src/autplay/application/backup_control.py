@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor, WebAdminError
@@ -107,14 +111,35 @@ class BackupControlService:
         if os.name != "nt":
             self._root.chmod(0o700)
 
+    @contextmanager
+    def _writer_lock(self) -> Iterator[None]:
+        # A stable inode protects all API processes sharing this local spool.
+        # Closing the descriptor releases the OS lock, including after process death.
+        try:
+            with (self._root / ".control.lock").open("a+b") as lock:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                yield
+        except OSError as error:
+            raise WebAdminError("backup_control_unavailable") from error
+
     @property
     def root(self) -> Path:
         return self._root
 
     def snapshot(self, actor: WebActor) -> BackupSnapshot:
         self._owner(actor)
-        policy = self._read_policy()
-        status = self._read_status()
+        with self._writer_lock():
+            self._finish_publication(self._read_optional("request.json"))
+            policy = self._read_policy()
+            status = self._read_status()
         maximum = status.max_backup_bytes or (policy.max_backup_bytes if policy else None)
         warning = status.warning_percent or (policy.warning_percent if policy else None)
         alert = status.state == "LIMIT_EXCEEDED"
@@ -166,51 +191,53 @@ class BackupControlService:
             or not 0 <= schedule_hour <= 23
         ):
             raise WebAdminError("backup_schedule_invalid")
-        current = self._read_policy()
-        revision = current.revision if current is not None else 0
-        if expected_revision != revision:
-            raise WebAdminError("backup_policy_stale")
-        policy = BackupPolicy(
-            target_id,
-            max_backup_bytes,
-            warning_percent,
-            schedule_mode,
-            schedule_weekday,
-            schedule_hour,
-            revision + 1,
-            _utc_now(),
-        )
-        self._write("policy.json", asdict(policy))
-        return policy
+        with self._writer_lock():
+            current = self._read_policy()
+            revision = current.revision if current is not None else 0
+            if expected_revision != revision:
+                raise WebAdminError("backup_policy_stale")
+            policy = BackupPolicy(
+                target_id,
+                max_backup_bytes,
+                warning_percent,
+                schedule_mode,
+                schedule_weekday,
+                schedule_hour,
+                revision + 1,
+                _utc_now(),
+            )
+            self._write("policy.json", asdict(policy))
+            return policy
 
     def request(self, actor: WebActor, operation_id: UUID, expected_revision: int) -> None:
         self._owner(actor)
-        policy = self._read_policy()
-        if policy is None:
-            raise WebAdminError("backup_policy_missing")
-        if policy.revision != expected_revision:
-            raise WebAdminError("backup_policy_stale")
-        previous = self._read_optional("request.json")
-        if previous is not None and previous.get("operation_id") == str(operation_id):
-            return
-        status = self._read_status()
-        if status.state in {"REQUESTED", "RUNNING"}:
-            raise WebAdminError("backup_already_active")
-        completed_at = _completed_status_time(status)
-        if completed_at is not None:
-            try:
-                recorded = self._read_last_success()
-            except WebAdminError:
-                recorded = None
-            if recorded is None or recorded < completed_at:
-                self._write(
-                    "last-success.json",
-                    {"schema_version": 1, "completed_at": completed_at.isoformat()},
-                )
-        requested_at = _utc_now()
-        self._write(
-            "request.json",
-            {
+        with self._writer_lock():
+            previous = self._read_optional("request.json")
+            self._finish_publication(previous)
+            if previous is not None and previous.get("operation_id") == str(operation_id):
+                return
+            policy = self._read_policy()
+            if policy is None:
+                raise WebAdminError("backup_policy_missing")
+            if policy.revision != expected_revision:
+                raise WebAdminError("backup_policy_stale")
+            before = self._read_optional("status.json")
+            status = self._parse_status(before)
+            if status.state in {"REQUESTED", "RUNNING"}:
+                raise WebAdminError("backup_already_active")
+            completed_at = _completed_status_time(status)
+            if completed_at is not None:
+                try:
+                    recorded = self._read_last_success()
+                except WebAdminError:
+                    recorded = None
+                if recorded is None or recorded < completed_at:
+                    self._write(
+                        "last-success.json",
+                        {"schema_version": 1, "completed_at": completed_at.isoformat()},
+                    )
+            requested_at = _utc_now()
+            request: dict[str, object] = {
                 "schema_version": 1,
                 "operation_id": str(operation_id),
                 "requested_at": requested_at,
@@ -219,21 +246,31 @@ class BackupControlService:
                 "max_backup_bytes": policy.max_backup_bytes,
                 "warning_percent": policy.warning_percent,
                 "policy_revision": policy.revision,
-            },
-        )
+                "prior_status_sha256": _document_hash(before),
+            }
+            self._write("request.json", request)
+            self._finish_publication(request)
+
+    def _finish_publication(self, request: dict[str, object] | None) -> None:
+        # Legacy requests have no receipt. They may already have completed.
+        if request is None or "prior_status_sha256" not in request:
+            return
+        if _document_hash(self._read_optional("status.json")) != request["prior_status_sha256"]:
+            return
         self._write(
             "status.json",
             {
                 "schema_version": 1,
                 "state": "REQUESTED",
-                "target_id": policy.target_id,
+                "target_id": request["target_id"],
                 "backup_id": None,
                 "bytes_written": 0,
                 "available_bytes": None,
-                "max_backup_bytes": policy.max_backup_bytes,
-                "warning_percent": policy.warning_percent,
+                "max_backup_bytes": request["max_backup_bytes"],
+                "warning_percent": request["warning_percent"],
                 "message_code": "backup_waiting_for_agent",
-                "updated_at": requested_at,
+                "updated_at": request["requested_at"],
+                "operation_id": request["operation_id"],
             },
         )
 
@@ -295,7 +332,9 @@ class BackupControlService:
         return policy
 
     def _read_status(self) -> BackupStatus:
-        value = self._read_optional("status.json")
+        return self._parse_status(self._read_optional("status.json"))
+
+    def _parse_status(self, value: dict[str, object] | None) -> BackupStatus:
         if value is None:
             return BackupStatus("IDLE", None, None, 0, None, None, None, None, _utc_now())
         try:
@@ -358,7 +397,7 @@ class BackupControlService:
 
     def _write(self, name: str, value: dict[str, object]) -> None:
         destination = self._root / name
-        temporary = self._root / f".{name}.{os.getpid()}.tmp"
+        temporary = self._root / f".{name}.{uuid4().hex}.tmp"
         payload = (
             json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n"
         ).encode("utf-8")
@@ -370,6 +409,12 @@ class BackupControlService:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, destination)
+            if os.name != "nt":
+                directory = os.open(self._root, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         except OSError as error:
             raise WebAdminError("backup_control_unavailable") from error
         finally:
@@ -379,6 +424,10 @@ class BackupControlService:
     def _owner(actor: WebActor) -> None:
         if actor.role is not AccountRole.OWNER:
             raise WebAdminError("forbidden")
+
+
+def _document_hash(value: dict[str, object] | None) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _utc_now() -> str:
