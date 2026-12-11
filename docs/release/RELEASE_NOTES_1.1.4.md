@@ -33,3 +33,4 @@
 - **Android 8 и новее.** Установите [подписанный APK](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.4/autplay-1.1.4-production.apk) поверх предыдущего выпуска AutPlay.
 - **Mac с Apple Silicon и macOS 13 и новее.** [Скачать Mac Community](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.4/autplay-1.1.4-macos-arm64.dmg).
 - **Sona для Linux x86-64.** Серверный пакет содержит Docker-образ. [Руководство по развёртыванию](https://github.com/Dakstar-cool/AutPlay/blob/v1.1.4/docs/operations/DEPLOYMENT.md).
+  [Исходники AutPlay 1.1.4](https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.4.tar.gz) · [Исходники FFmpeg и ffprobe 8.1.2](https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.bz2) · [Рецепт сборки FFmpeg со ссылками на исходники библиотек](https://github.com/wader/static-ffmpeg/blob/06ed6fd0a3b2be35b1ab277cc0243f144c04072f/Dockerfile).

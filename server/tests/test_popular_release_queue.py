@@ -41,7 +41,7 @@ def queue(
         SimpleNamespace(payload={"track": t.document()}) for t in previous or []
     ]
     session.execute.return_value.scalar_one_or_none.return_value = uuid4()
-    monkeypatch.setattr(queue_module, "published_release_recording", lambda *args: None)
+    monkeypatch.setattr(queue_module, "_published_recordings", lambda *args: {})
     return PostgresPopularReleaseQueue(sessions, uuid4()), session
 
 
@@ -88,8 +88,8 @@ def test_same_batch_is_idempotent_and_existing_vault_tracks_do_not_use_budget(
     duplicate, present = song(), song("Already present")
     monkeypatch.setattr(
         queue_module,
-        "published_release_recording",
-        lambda session, mbid: uuid4() if mbid == present.recording_mbid else None,
+        "_published_recordings",
+        lambda session, mbids: {mbid: uuid4() for mbid in mbids if mbid == present.recording_mbid},
     )
     results = value.enqueue([duplicate, duplicate, present], ReleasePolicy(daily_limit=1), NOW)
     assert results[present.key] == "already_in_vault"

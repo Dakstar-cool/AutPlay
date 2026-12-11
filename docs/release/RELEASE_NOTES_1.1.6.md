@@ -24,7 +24,13 @@
 - При возврате на главную кольца подхватывают звук с текущей позиции.
 - Вход в Sona завершается после проверки аккаунта и возможностей сервера. Список устройств загружается отдельно. При ошибке обмена или повторного подключения Android сохраняет код попытки.
 - После установки обновления поверх предыдущей версии Android показывает заметки об установленной версии один раз.
+- Установщик Sona создаёт отдельный пароль PostgreSQL для каждой установки. Повторный запуск сохраняет доступ к существующей базе.
+- Восстановление сверяет размер и SHA-256 объектов Vault. Повтор команды резервного копирования после прерывания сохраняет результат уже выполненной операции.
+- Release Watcher проверяет наличие записей в Vault одним запросом для всей партии.
 
 ## Установка
 
-Android 8 и новее поддерживает обновление поверх предыдущей версии. Sona поставляется отдельным Docker-образом для Linux x86-64. [Подписанный APK](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.6/autplay-1.1.6-production.apk) · [Серверный пакет Sona](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.6/autplay-server-v1.1.6.docker.tar.gz) · [Руководство по развёртыванию](https://github.com/Dakstar-cool/AutPlay/blob/v1.1.6/docs/operations/DEPLOYMENT.md) · [Mac Community 1.1.4](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.4/autplay-1.1.4-macos-arm64.dmg).
+- **Android 8 и новее.** Установите [подписанный APK](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.6/autplay-1.1.6-production.apk) поверх предыдущей версии.
+- **Sona для Linux x86-64.** [Серверный пакет Sona](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.6/autplay-server-v1.1.6.docker.tar.gz) содержит Docker-образ. [Руководство по развёртыванию](https://github.com/Dakstar-cool/AutPlay/blob/v1.1.6/docs/operations/DEPLOYMENT.md).
+  [Исходники AutPlay 1.1.6](https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.6.tar.gz) · [Исходники FFmpeg и ffprobe 8.1.2](https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.bz2) · [Рецепт сборки FFmpeg со ссылками на исходники библиотек](https://github.com/wader/static-ffmpeg/blob/06ed6fd0a3b2be35b1ab277cc0243f144c04072f/Dockerfile).
+- **Mac с Apple Silicon и macOS 13 и новее.** Доступен [Mac Community 1.1.4](https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.4/autplay-1.1.4-macos-arm64.dmg).
