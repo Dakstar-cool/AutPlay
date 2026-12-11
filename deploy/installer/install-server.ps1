@@ -3,6 +3,7 @@ param(
     [string]$BindHost,
     [string]$StateDirectory = (Join-Path $env:LOCALAPPDATA "AutPlayServer"),
     [string]$ProjectName = "autplay-personal",
+    [string]$UpgradeFromImage,
     [switch]$NoStart
 )
 
@@ -151,13 +152,21 @@ if (Test-Path -LiteralPath $existingProjectFile) {
     }
 }
 $existingEnvironmentFile = Join-Path $stateRoot "server.env"
+if ($UpgradeFromImage -and (
+    -not $NoStart -or
+    $UpgradeFromImage -notmatch '^autplay-server:v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$' -or
+    -not (Test-Path -LiteralPath $existingProjectFile) -or
+    -not (Test-Path -LiteralPath $existingEnvironmentFile)
+)) { throw "UPGRADE_REQUIRES_EXISTING_STATE_AND_NO_START" }
 if (Test-Path -LiteralPath $existingEnvironmentFile) {
     $existingBindLine = Get-Content -LiteralPath $existingEnvironmentFile | Where-Object { $_ -like "AUTPLAY_MOBILE_BIND_HOST=*" } | Select-Object -First 1
     if ($existingBindLine -and $existingBindLine.Substring("AUTPLAY_MOBILE_BIND_HOST=".Length) -ne $BindHost) {
         throw "STATE_ORIGIN_MISMATCH"
     }
     $existingImageLine = Get-Content -LiteralPath $existingEnvironmentFile | Where-Object { $_ -like "AUTPLAY_SERVER_IMAGE=*" } | Select-Object -First 1
-    if ($existingImageLine -and $existingImageLine.Substring("AUTPLAY_SERVER_IMAGE=".Length) -ne $imageTag) {
+    $expectedImage = if ($UpgradeFromImage) { $UpgradeFromImage } else { $imageTag }
+    if (($UpgradeFromImage -and -not $existingImageLine) -or
+        ($existingImageLine -and $existingImageLine.Substring("AUTPLAY_SERVER_IMAGE=".Length) -ne $expectedImage)) {
         throw "STATE_VERSION_MISMATCH"
     }
 }
@@ -175,6 +184,8 @@ $publicAccessSourceSecret = Join-Path $secretRoot "public-access-source-hmac.txt
 $adminSourceSecret = Join-Path $secretRoot "admin-source-hmac.txt"
 $adminCsrfSecret = Join-Path $secretRoot "admin-csrf-hmac.txt"
 $identityKey = Join-Path $secretRoot "profile-identity-p256.pem"
+$privacyLedgerKey = Join-Path $secretRoot "privacy-ledger-key.txt"
+New-SecretFile $privacyLedgerKey
 New-SecretFile $authSecret
 New-SecretFile $publicAccessSourceSecret
 New-SecretFile $adminSourceSecret
@@ -198,6 +209,16 @@ if (
     throw "IMAGE_IDENTITY_MISMATCH"
 }
 
+$databaseDirectory = Join-Path $stateRoot "database"
+if (-not (Test-Path -LiteralPath $databaseDirectory)) {
+    New-Item -ItemType Directory -Path $databaseDirectory | Out-Null
+    Set-PrivateDirectoryAcl $databaseDirectory
+}
+if (-not (Test-PrivateDirectoryAcl $databaseDirectory)) { throw "STATE_DIRECTORY_NOT_PRIVATE" }
+Get-Content -Raw -LiteralPath (Join-Path $bundleRoot "prepare-database-credentials.py") |
+    & docker run --rm --network none --mount "type=bind,src=$databaseDirectory,dst=/db-state" --entrypoint python -i $imageTag - /db-state
+if ($LASTEXITCODE -ne 0) { throw "DATABASE_SECRET_PREPARATION_FAILED" }
+
 if (-not (Test-Path -LiteralPath $identityKey)) {
     $identityPem = & docker run --rm --network none --entrypoint python $imageTag -c "from cryptography.hazmat.primitives import serialization; from cryptography.hazmat.primitives.asymmetric import ec; print(ec.generate_private_key(ec.SECP256R1()).private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode('ascii'), end='')"
     if ($LASTEXITCODE -ne 0 -or -not $identityPem) {
@@ -208,7 +229,7 @@ if (-not (Test-Path -LiteralPath $identityKey)) {
 $secretValues = @($authSecret, $publicAccessSourceSecret, $adminSourceSecret, $adminCsrfSecret) | ForEach-Object {
     (Get-Content -Raw -LiteralPath $_).Trim()
 }
-if (($secretValues | Where-Object { $_.Length -lt 32 }).Count -gt 0 -or ($secretValues | Sort-Object -Unique).Count -ne 4) {
+if (@($secretValues | Where-Object { $_.Length -lt 32 }).Count -gt 0 -or @($secretValues | Sort-Object -Unique).Count -ne 4) {
     throw "SECRET_STATE_INVALID"
 }
 $identityFingerprint = (& docker run --rm --network none --mount "type=bind,src=$identityKey,dst=/identity.pem,readonly" --entrypoint python $imageTag -c "from cryptography.hazmat.primitives import serialization; from cryptography.hazmat.primitives.asymmetric import ec; import hashlib; key=serialization.load_pem_private_key(open('/identity.pem','rb').read(),password=None); assert isinstance(key,ec.EllipticCurvePrivateKey) and isinstance(key.curve,ec.SECP256R1); print(hashlib.sha256(key.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest())" | Out-String).Trim()
@@ -225,6 +246,9 @@ $environmentLines = @(
     "AUTPLAY_SERVER_IMAGE=$imageTag",
     "AUTPLAY_RELEASE_TAG=$([string]$manifest.release_tag)",
     "AUTPLAY_SOURCE_COMMIT=$([string]$manifest.source_commit)",
+    "AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE=$(To-ComposePath (Join-Path $databaseDirectory 'postgres-password.txt'))",
+    "AUTPLAY_INSTALLER_PRIVACY_LEDGER_KEY_FILE=$(To-ComposePath $privacyLedgerKey)",
+    "AUTPLAY_INSTALLER_DATABASE_URL_FILE=$(To-ComposePath (Join-Path $databaseDirectory 'database-url.txt'))",
     "AUTPLAY_RUNTIME_AUTH_SECRET_FILE=$(To-ComposePath $authSecret)",
     "AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE=$(To-ComposePath $publicAccessSourceSecret)",
     "AUTPLAY_RUNTIME_ADMIN_SOURCE_SECRET_FILE=$(To-ComposePath $adminSourceSecret)",
@@ -244,7 +268,7 @@ $composeFiles = @(
     "compose.yaml",
     "compose.runtime.yaml",
     "compose.admin-local.yaml",
-    "compose.release.yaml"
+    "compose.installer-database.yaml", "compose.release.yaml"
 )
 $composeArguments = @("compose", "--project-name", $ProjectName, "--env-file", $envFile)
 foreach ($file in $composeFiles) {

@@ -633,6 +633,93 @@ def _recommendation_fixture(session: Session, user_id: UUID) -> tuple[UUID, UUID
     return request_id, recording_id
 
 
+def _local_recording(session: Session, owner: Principal, ref: UUID, title: str) -> UUID:
+    session.add(
+        UserTrackRefRow(
+            user_track_ref_id=ref, user_id=owner.user_id, raw_title=title, raw_artist=title
+        )
+    )
+    session.flush()
+    session.add(
+        LibraryEntryRow(
+            user_id=owner.user_id,
+            user_track_ref_id=ref,
+            source="LOCAL",
+            availability_status="LOCAL",
+        )
+    )
+    session.flush()
+    recording = MusicLibraryService.prepare_in_transaction(session, owner.user_id, ref)
+    session.execute(
+        text("UPDATE catalog.recording SET identity_status = 'ACTIVE' WHERE recording_id = :id"),
+        {"id": recording},
+    )
+    return recording
+
+
+@pytest.mark.parametrize("origin", ["WAVE", "ORGANIC"])
+def test_wheel_and_library_listens_reach_recommendation_history(
+    database_url: str, origin: str
+) -> None:
+    engine = create_engine(database_url)
+    try:
+        with Session(engine) as session:
+            owner = _principal(session, "wheel-history")
+            tracks = {}
+            for title in ("Lake", "Pines", "Mountain"):
+                ref = uuid4()
+                tracks[ref] = _local_recording(session, owner, ref, title)
+            session.commit()
+        sync = SyncService(engine, cursor_secret=b"test-only-sync-secret-with-32-bytes")
+        binding = _bind(sync, owner, uuid4())
+        recommendations = build_recommendation_service(engine)
+        query = RecommendationQuery(
+            owner.user_id, RecommendationSurface.RECOMMENDATIONS, limit=3, seed=19
+        )
+
+        def from_history() -> set[UUID]:
+            items = recommendations.recommend(query).items
+            assert {item.recording_id for item in items} == set(tracks.values())
+            return {
+                item.recording_id
+                for item in items
+                if any(c.source_key == "history" for c in item.contributions)
+            }
+
+        assert from_history() == set()
+        events = []
+        for sequence, (ref, recording) in enumerate(tracks.items(), start=1):
+            event = _event(
+                owner,
+                uuid4(),
+                sequence,
+                "LISTENING_EVENT_RECORDED",
+                "LISTENING_EVENT",
+                {
+                    "interaction_type": "LISTENING_EVENT_RECORDED",
+                    "local_user_track_ref_id": str(ref),
+                    "server_user_track_ref_id": str(ref),
+                    "recording_id": str(recording),
+                    "played_ms": 1500,
+                    "track_duration_ms": 15000,
+                    "completion_ratio": 0.1,
+                    "event_origin": origin,
+                    "context": "GENERAL",
+                    "explicit_feedback": "NONE",
+                    "recommendation": None,
+                    "excluded_from_taste": sequence == 3,
+                },
+            )
+            event["server_profile_id"] = binding["server_profile_id"]
+            _rehash(event)
+            events.append(event)
+        pushed = sync.push(owner, {**binding, "events": events}, uuid4())
+        assert [ack["outcome"] for ack in pushed["acks"]] == ["APPLIED"] * 3
+        assert from_history() == set(list(tracks.values())[:2])
+    finally:
+        engine.dispose()
+
+
 def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_url: str) -> None:
     engine = create_engine(database_url)
     now = datetime.now(UTC)
@@ -645,35 +732,7 @@ def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_ur
             ref_id = uuid4()
             recordings: dict[UUID, UUID] = {}
             for principal, ref in ((owner, ref_id), (other, uuid4())):
-                session.add(
-                    UserTrackRefRow(
-                        user_track_ref_id=ref,
-                        user_id=principal.user_id,
-                        raw_title="Track",
-                        raw_artist="Artist",
-                    )
-                )
-                session.flush()
-                session.add(
-                    LibraryEntryRow(
-                        user_id=principal.user_id,
-                        user_track_ref_id=ref,
-                        source="LOCAL",
-                        availability_status="LOCAL",
-                    )
-                )
-                session.flush()
-                recording = MusicLibraryService.prepare_in_transaction(
-                    session, principal.user_id, ref
-                )
-                session.execute(
-                    text(
-                        "UPDATE catalog.recording SET identity_status = 'ACTIVE' "
-                        "WHERE recording_id = :id"
-                    ),
-                    {"id": recording},
-                )
-                recordings[principal.user_id] = recording
+                recordings[principal.user_id] = _local_recording(session, principal, ref, "Track")
             session.commit()
         recording_id = recordings[owner.user_id]
 

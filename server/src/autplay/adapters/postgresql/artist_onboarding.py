@@ -212,6 +212,88 @@ class ArtistOnboarding:
             )
             return [{"id": str(r.id), "name": r.name, "track": r.track} for r in rows]
 
+    def wheel_profile(self, owner: UUID) -> dict[str, dict[str, float]]:
+        """One starting vote per chosen artist and confirmed favorite, split over known genres."""
+        sql = (
+            _CATALOG
+            + f"""
+        , favorite_labels AS (
+            SELECT DISTINCT f.user_track_ref_id AS ref, lower(trim(label)) AS genre
+            FROM favorites f JOIN library.track_metadata m USING(user_track_ref_id)
+            CROSS JOIN LATERAL jsonb_array_elements_text(CASE
+                WHEN jsonb_typeof(m.document#>'{{fields,genres}}')='array'
+                THEN m.document#>'{{fields,genres}}' ELSE '[]'::jsonb END) label
+            WHERE length(trim(label)) BETWEEN 1 AND 100
+            UNION
+            SELECT DISTINCT f.user_track_ref_id, lower(trim(e.raw_payload->>'genre'))
+            FROM favorites f JOIN importing.import_entry e USING(user_track_ref_id)
+            JOIN importing.collection_import c USING(import_job_id)
+            LEFT JOIN library.track_metadata m USING(user_track_ref_id)
+            WHERE c.owner=:owner AND c.provider='yandex'
+              AND c.action='FAVORITES' AND c.state='SAVED'
+              AND jsonb_typeof(e.raw_payload->'genre')='string'
+              AND length(trim(e.raw_payload->>'genre')) BETWEEN 1 AND 100
+              AND m.document#>'{{fields,genres}}' IS NULL
+              AND m.document#>'{{provenance,genres}}' IS NULL
+        ), untagged_favorites AS (
+            SELECT artist_id,1.0/count(*) OVER (PARTITION BY user_track_ref_id) AS share
+            FROM imported i WHERE NOT EXISTS (SELECT FROM favorite_labels fl
+                                               WHERE fl.ref=i.user_track_ref_id)
+        ), artist_votes AS (
+            SELECT w.artist_id,n.name,CASE WHEN w.weight=5 THEN 1 ELSE 0 END
+                + coalesce(f.shares,0) AS votes
+            FROM weighted w JOIN (SELECT artist_id,min(name) AS name FROM artists
+                                  GROUP BY artist_id) n USING(artist_id)
+            LEFT JOIN (SELECT artist_id,sum(share) AS shares FROM untagged_favorites
+                       GROUP BY artist_id) f USING(artist_id)
+        ), artist_labels AS (
+            SELECT DISTINCT c.artist_id,c.recording_id,lower(trim(label)) AS genre
+            FROM artist_votes av JOIN credits c USING(artist_id)
+            JOIN library.user_track_ref u ON u.recording_id=c.recording_id AND u.deleted_at IS NULL
+            JOIN library.track_metadata m USING(user_track_ref_id)
+            LEFT JOIN ({PUBLISHED_AUDIO}) pub ON pub.recording_id=c.recording_id
+            LEFT JOIN vault.audio_variant v ON v.audio_variant_id=pub.audio_variant_id
+            LEFT JOIN vault.vault_object o ON o.vault_object_id=v.vault_object_id
+            CROSS JOIN LATERAL jsonb_array_elements_text(CASE
+                WHEN jsonb_typeof(m.document#>'{{fields,genres}}')='array'
+                THEN m.document#>'{{fields,genres}}' ELSE '[]'::jsonb END) label
+            WHERE av.votes>0 AND length(trim(label)) BETWEEN 1 AND 100 AND (u.user_id=:owner OR (
+                (m.document#>>'{{provenance,genres,source}}'='EMBEDDED' AND
+                 m.document#>>'{{provenance,genres,source_id}}'='sha256:'||encode(o.sha256,'hex'))
+                OR (m.document#>>'{{provenance,genres,source}}'='MUSICBRAINZ' AND EXISTS (
+                    SELECT FROM vault.acquisition_record ac
+                    WHERE ac.audio_variant_id=pub.audio_variant_id
+                    AND ac.authorized_by_user_id=u.user_id))))
+        ), track_shares AS (
+            SELECT artist_id,genre,1.0/count(*) OVER (PARTITION BY artist_id,recording_id) AS share
+            FROM artist_labels
+        ), artist_shares AS (
+            SELECT artist_id,genre,sum(share) AS share FROM track_shares GROUP BY artist_id,genre
+        ), signals AS (
+            SELECT 'genres' AS kind, genre AS label,
+                1.0/count(*) OVER (PARTITION BY ref) AS weight FROM favorite_labels
+            UNION ALL
+            SELECT 'genres',genre,votes*share/sum(share) OVER (PARTITION BY s.artist_id)
+            FROM artist_shares s JOIN artist_votes USING(artist_id)
+            UNION ALL
+            SELECT 'artists',lower(trim(name)),votes FROM artist_votes a WHERE votes>0
+                AND NOT EXISTS (SELECT FROM artist_labels l WHERE l.artist_id=a.artist_id)
+        ), totals AS (
+            SELECT kind,label,sum(weight) AS weight FROM signals GROUP BY kind,label
+        ) SELECT kind,label,weight FROM (
+            SELECT *,row_number() OVER (PARTITION BY kind ORDER BY weight DESC,label) AS pos
+            FROM totals
+        ) ranked WHERE pos<=200 ORDER BY kind,pos
+        """
+        )
+        result: dict[str, dict[str, float]] = {"genres": {}, "artists": {}}
+        with self.sessions() as session:
+            if not _has_starter_evidence(session, owner):
+                return result
+            for kind, label, weight in session.execute(text(sql), {"owner": owner}):
+                result[kind][label] = float(weight)
+        return result
+
     def saved_artists(self, owner: UUID) -> list[dict[str, str]]:
         with self.sessions() as session:
             rows = session.execute(
@@ -309,15 +391,20 @@ class ArtistOnboarding:
                 ensure_catalog_refs(session, owner, picks)
 
 
-def starter_evidence(session: Session, owner: UUID) -> tuple[dict[str, int], Sequence[RowMapping]]:
-    enabled = session.scalar(
-        text(f"""SELECT EXISTS(SELECT FROM account.user_account WHERE user_id=:owner
+def _has_starter_evidence(session: Session, owner: UUID) -> bool:
+    return bool(
+        session.scalar(
+            text(f"""SELECT EXISTS(SELECT FROM account.user_account WHERE user_id=:owner
         AND cardinality(onboarding_artists)>0) OR EXISTS(SELECT FROM importing.collection_import c
         WHERE c.owner=:owner AND c.action='FAVORITES' AND c.state='SAVED'
             AND {_ELIGIBLE_IMPORT})"""),
-        {"owner": owner},
+            {"owner": owner},
+        )
     )
-    if not enabled:
+
+
+def starter_evidence(session: Session, owner: UUID) -> tuple[dict[str, int], Sequence[RowMapping]]:
+    if not _has_starter_evidence(session, owner):
         return {}, ()
     weights = dict(
         session.execute(

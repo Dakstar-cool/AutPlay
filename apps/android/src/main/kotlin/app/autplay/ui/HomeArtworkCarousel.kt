@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +49,7 @@ internal fun HomeArtworkCarousel(
     trackId: String? = null,
     compactCover: Boolean = false,
     artworkPainter: androidx.compose.ui.graphics.painter.Painter? = null,
+    artworkRing: (@Composable (Modifier) -> Unit)? = null,
 ) {
     val visibleTargets = motion.frozenTargets ?: targets
     LaunchedEffect(enabled, targets.previous?.key, targets.next?.key) {
@@ -58,9 +60,10 @@ internal fun HomeArtworkCarousel(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val artworkSize = if (compactCover) (maxWidth * 0.36f).coerceIn(90.dp, 148.dp) else (maxWidth * 0.62f).coerceAtMost(208.dp)
         val widthPixels = with(LocalDensity.current) { maxWidth.toPx() }
+        val stageSize = if (artworkRing == null) artworkSize else (artworkSize * 1.86f).coerceAtMost(maxWidth)
         SideEffect { motion.width = widthPixels }
         Box(
-            Modifier.fillMaxWidth().height(artworkSize).clipToBounds()
+            Modifier.fillMaxWidth().height(stageSize).clipToBounds()
                 .homeCarouselGestures(motion, enabled, targets, animations, onPrevious, onNext)
                 .testTag("home-track-carousel"),
         ) {
@@ -68,18 +71,21 @@ internal fun HomeArtworkCarousel(
                 val neighbor = if (side < 0) visibleTargets.previous else visibleTargets.next
                 if (side != 0 && neighbor == null) continue
                 Box(
-                    Modifier.fillMaxWidth().height(artworkSize).graphicsLayer {
+                    Modifier.fillMaxWidth().height(stageSize).graphicsLayer {
                         translationX = if (animations) motion.offset + side * motion.width else side * motion.width
                     }.testTag("home-cover-$side")
                         .then(if (side == 0) Modifier else Modifier.semantics { hideFromAccessibility() }),
                     contentAlignment = Alignment.Center,
                 ) {
+                    if (side == 0 && artworkRing != null) {
+                        artworkRing(Modifier.size(stageSize).testTag("home-artwork-ring"))
+                    }
                     AutPlayArtwork(
                         title = if (side == 0) title else neighbor?.title ?: unknownTitle,
                         size = artworkSize,
                         painter = if (side == 0) artworkPainter else null,
                         trackId = if (side == 0) trackId else neighbor?.trackRefId,
-                        modifier = if (side == 0) Modifier.clickable(
+                        modifier = if (side == 0) Modifier.testTag("home-current-artwork").clickable(
                             enabled = canOpen && !motion.busy,
                             role = Role.Button,
                             onClick = onOpen,

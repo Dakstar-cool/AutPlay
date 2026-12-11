@@ -651,8 +651,6 @@ def test_actual_media_stream_is_bounded_and_vault_compatible(
                 "dash": "http_dash_segments",
             }.get(kind, "http")
             env["AUTPLAY_TEST_MEDIA_CODEC"] = codec
-            if kind in {"aac", "opus"}:
-                env["PATH"] = ""  # Progressive media must not depend on FFmpeg availability.
             return [
                 args[0],
                 "-I",

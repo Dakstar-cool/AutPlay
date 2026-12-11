@@ -17,28 +17,27 @@ from autplay.domain.popular_releases import ReleasePolicy, ReleaseTrack, same_re
 from autplay.ports.jobs import EnqueueJob
 
 
-def published_release_recording(session: Session, mbid: str | None) -> UUID | None:
-    if mbid is None:
-        return None
-    recordings = (
-        session.execute(
-            text(f"""
-            SELECT DISTINCT audio.recording_id FROM ({PUBLISHED_AUDIO}) audio
+def _published_recordings(session: Session, mbids: set[str]) -> dict[str, UUID]:
+    if not mbids:
+        return {}
+    rows = session.execute(
+        text(f"""
+            SELECT ref.external_id, (array_agg(DISTINCT audio.recording_id))[1]
+            FROM ({PUBLISHED_AUDIO}) audio
             JOIN identity.external_reference ref ON ref.recording_id=audio.recording_id
             JOIN identity.source_provider provider USING(provider_id)
             WHERE provider.provider_key='musicbrainz' AND provider.deleted_at IS NULL
               AND ref.external_entity_type='RECORDING' AND ref.market_scope='GLOBAL'
-              AND ref.external_id=:mbid AND ref.deleted_at IS NULL
-            LIMIT 2
+              AND ref.external_id = ANY(:mbids) AND ref.deleted_at IS NULL
+            GROUP BY ref.external_id HAVING count(DISTINCT audio.recording_id) = 1
         """),
-            {"mbid": mbid},
-        )
-        .scalars()
-        .all()
+        {"mbids": sorted(mbids)},
     )
-    if len(recordings) == 1 and isinstance(recording := recordings[0], UUID):
-        return recording
-    return None
+    return {mbid: recording for mbid, recording in rows}
+
+
+def published_release_recording(session: Session, mbid: str | None) -> UUID | None:
+    return _published_recordings(session, {mbid}).get(mbid) if mbid else None
 
 
 class PostgresPopularReleaseQueue:
@@ -98,13 +97,24 @@ class PostgresPopularReleaseQueue:
                     if old.verified_youtube_ids:
                         previous.append(old)
             repository = PostgresJobRepository(session)
-            for track in sorted(tracks, key=lambda item: (-item.score, item.key)):
-                reason = policy.queue_reason(track, now.date())
+            candidates = [
+                (track, policy.queue_reason(track, now.date()))
+                for track in sorted(tracks, key=lambda item: (-item.score, item.key))
+            ]
+            published = _published_recordings(
+                session,
+                {
+                    track.recording_mbid
+                    for track, reason in candidates
+                    if reason == "eligible" and track.recording_mbid is not None
+                },
+            )
+            for track, reason in candidates:
                 if reason != "eligible":
                     decisions[track.key] = reason
                 elif any(same_recording(track, old) for old in previous):
                     decisions[track.key] = "already_scheduled"
-                elif published_release_recording(session, track.recording_mbid):
+                elif track.recording_mbid is not None and track.recording_mbid in published:
                     decisions[track.key] = "already_in_vault"
                 elif used >= policy.daily_limit:
                     decisions[track.key] = "daily_limit"

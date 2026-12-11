@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_avatar_actions">Действия с аватаркой</string>
+    <string name="settings_avatar_choose">Выбрать фото</string>
+    <string name="settings_avatar_remove">Вернуть стандартную аватарку</string>
+    <string name="settings_avatar_error">Не удалось обновить аватарку.</string>
     <string name="settings_screen_title">Настройки</string>
     <string name="settings_account_devices">Аккаунт и устройства</string>
     <string name="settings_sound_playback">Звук и воспроизведение</string>
@@ -8,7 +12,7 @@
     <string name="settings_appearance_language">Оформление и язык</string>
     <string name="settings_account_local_summary">Локальный режим</string>
     <string name="settings_sound_summary">Переходы, громкость и эквалайзер</string>
-    <string name="settings_music_summary">Файлы, папки и загрузка треков</string>
+    <string name="settings_music_summary">Файлы, папки и мобильная сеть для загрузок</string>
     <string name="settings_appearance_summary">%1$s · %2$s</string>
     <string name="settings_data_summary">Статистика и рекомендации</string>
     <string name="settings_transfer_scope">Здесь переносятся параметры приложения. Файл восстановления аккаунта сохраните отдельно в разделе «Аккаунт и устройства».</string>
@@ -30,7 +34,7 @@
     <string name="nav_profile_settings">Профиль и настройки</string>
     <string name="action_open_profile_settings">Открыть профиль и настройки</string>
     <string name="settings_profile_summary">Статистика и друзья</string>
-    <string name="settings_music_downloads">Музыка и загрузки</string>
+    <string name="settings_music_downloads">Музыка</string>
     <string name="settings_account_attention">Требуется ваше внимание</string>
     <string name="settings_account_linked">Устройство привязано к аккаунту</string>
     <string name="settings_account_connection">Подключение к аккаунту</string>
@@ -47,4 +51,8 @@
     <string name="account_sign_in_check_credentials">Проверьте ID и пароль. Если аккаунт подключён по QR с другого телефона, сначала настройте на нём вход по паролю.</string>
     <string name="account_sign_out_setup_hint">Если хотите вернуться по ID и паролю, настройте вход по паролю перед выходом.</string>
     <string name="settings_interface_animations">Анимация интерфейса</string>
+    <string name="wave_photo_members">Фото участников</string>
+    <string name="wave_photo_share">Показать моё фото участникам с аккаунтом</string>
+    <string name="wave_photo_hide">Скрыть моё фото</string>
+    <string name="wave_photo_retry">Не удалось обновить фото в комнате. Попробуйте ещё раз.</string>
 </resources>

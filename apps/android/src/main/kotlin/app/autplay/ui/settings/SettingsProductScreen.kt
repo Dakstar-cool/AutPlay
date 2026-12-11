@@ -71,10 +71,11 @@ internal fun SettingsProductScreen(
     editArtistChoices: (() -> Unit)? = null,
 ) {
     when (page) {
-        UiDestination.Settings -> Column {
-            Text(stringResource(R.string.settings_screen_title), style = MaterialTheme.typography.headlineLarge,
-                modifier = Modifier.padding(bottom = 10.dp).semantics { heading() })
-            ProfileNavigationCard(profileName) { onNavigate(UiDestination.Profile) }
+        UiDestination.Settings -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                SettingsProfileAvatar(settings)
+                ProfileNavigationCard(profileName) { onNavigate(UiDestination.Profile) }
+            }
             if (editArtistChoices != null) {
                 Text(
                     stringResource(R.string.settings_recommendations),
@@ -85,11 +86,10 @@ internal fun SettingsProductScreen(
                     Text(stringResource(R.string.settings_edit_artist_choices))
                 }
             }
-            val pages = listOf(UiDestination.SettingsPlayback, UiDestination.SettingsMusic,
+            val pages = listOf(UiDestination.SettingsPlayback, UiDestination.SettingsMusic, UiDestination.Downloads,
                 UiDestination.SettingsAppearance, UiDestination.SettingsAccount, UiDestination.PrivacyAndData,
                 UiDestination.SettingsAbout)
             pages.forEach { destination ->
-                HorizontalDivider(color = AutPlayTokens.colors.border.copy(alpha = .7f))
                 SettingsNavigationRow(destination, settingsSummary(destination, settings, accountSummary)) {
                     onNavigate(destination)
                 }
@@ -443,18 +443,15 @@ private fun ProfileNavigationCard(profileName: String?, onClick: () -> Unit) {
             modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).testTag("settings-row-profile"),
             color = androidx.compose.ui.graphics.Color.Transparent,
         ) {
-            Row(
-                Modifier.padding(horizontal = 4.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            Column(
+                Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                AutPlayPlatformIcon(AutPlayIcon.Profile, null, Modifier.size(22.dp), MaterialTheme.colorScheme.primary)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(profileName ?: stringResource(R.string.nav_profile), style = MaterialTheme.typography.titleSmall)
-                    Text(stringResource(R.string.settings_profile_summary), style = MaterialTheme.typography.bodyMedium,
-                        color = AutPlayTokens.colors.mutedText)
-                }
-                AutPlayPlatformIcon(AutPlayIcon.ChevronDown, null, Modifier.size(18.dp).rotate(-90f), AutPlayTokens.colors.mutedText)
+                Text(profileName ?: stringResource(R.string.nav_profile), style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.semantics { heading() })
+                Text(stringResource(R.string.settings_profile_summary), style = MaterialTheme.typography.bodyMedium,
+                    color = AutPlayTokens.colors.mutedText)
             }
         }
 }
@@ -473,9 +470,10 @@ private fun SettingsNavigationRow(destination: UiDestination, summary: String, o
     Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).testTag("settings-row-${destination.route}"),
-        color = androidx.compose.ui.graphics.Color.Transparent,
+        color = AutPlayTokens.colors.raisedSurface,
+        shape = MaterialTheme.shapes.medium,
     ) {
-        Row(Modifier.padding(horizontal = 4.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             AutPlayPlatformIcon(destination.icon, null, Modifier.size(22.dp), MaterialTheme.colorScheme.primary)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -492,6 +490,7 @@ private fun settingsSummary(destination: UiDestination, settings: NonSecretSetti
     UiDestination.SettingsAccount -> accountSummary
     UiDestination.SettingsPlayback -> stringResource(R.string.settings_sound_summary)
     UiDestination.SettingsMusic -> stringResource(R.string.settings_music_summary)
+    UiDestination.Downloads -> stringResource(R.string.settings_downloads_network)
     UiDestination.SettingsAppearance -> stringResource(R.string.settings_appearance_summary,
         stringResource(if (settings.appearanceMode == "LIGHT") R.string.settings_theme_light else R.string.settings_theme_dark),
         stringResource(AppLanguage.fromStoredValue(settings.appLanguage).labelRes))

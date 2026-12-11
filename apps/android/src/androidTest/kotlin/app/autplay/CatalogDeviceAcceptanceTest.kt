@@ -177,6 +177,7 @@ class CatalogDeviceAcceptanceTest {
             val other = entries().last().localPlaylistEntryId
             assertNotEquals(first, other)
             assertEquals(listOf(tracks[1], tracks[1]), entries().map { it.localUserTrackRefId })
+            tapTag("playlist-actions")
             tapTag("playlist-toggle-edit")
             val down = hasText(strings.getString(R.string.playlist_move_down)) and hasAnyAncestor(hasTestTag("playlist-entry-$first"))
             node(down).performClick()

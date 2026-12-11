@@ -27,6 +27,9 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         import importlib
 
+        if sys.argv[3] == "http":
+            # Only the transport runs without FFmpeg. The outer worker probes the result.
+            os.environ["PATH"] = ""
         with importlib.import_module("yt_dlp").YoutubeDL(options()) as ydl:
             stream_format(
                 ydl,
@@ -39,7 +42,7 @@ if __name__ == "__main__":
                     "is_live": False,
                 },
             )
-            if len(sys.argv) > 5:
+            if len(sys.argv) > 5 and not sys.argv[5].startswith("--"):
                 write_source_metadata(
                     {
                         "id": sys.argv[5],

@@ -56,7 +56,9 @@ services:
     <<: *autplay-runtime
     profiles: [ledger-bootstrap]
     command: [python, -m, autplay.entrypoints.privacy_admin, initialize-ledger]
-    environment: *autplay-database-environment
+    environment:
+      <<: *autplay-database-environment
+      AUTPLAY_VAULT_TOOL_MAX_OUTPUT_BYTES: "262144"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -68,7 +70,9 @@ services:
     <<: *autplay-runtime
     profiles: [ledger-bootstrap]
     command: [python, -m, autplay.entrypoints.training_consent_restore, initialize-ledger]
-    environment: *autplay-database-environment
+    environment:
+      <<: *autplay-database-environment
+      AUTPLAY_VAULT_TOOL_MAX_OUTPUT_BYTES: "262144"
     depends_on:
       migrate:
         condition: service_completed_successfully

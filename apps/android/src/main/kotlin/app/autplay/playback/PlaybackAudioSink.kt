@@ -37,6 +37,7 @@ internal class PlaybackRenderersFactory(context: Context, private val preference
 internal class PlaybackAudioSink private constructor(
     sink: AudioSink,
     private val processor: PlaybackPcmProcessor,
+    private val rhythm: RhythmAudioOutputProvider,
 ) : ForwardingAudioSink(sink) {
     // Effects must use the PCM pipeline even when disabled, so toggling cannot restart playback.
     override fun supportsFormat(format: Format): Boolean = getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
@@ -46,6 +47,11 @@ internal class PlaybackAudioSink private constructor(
         else AudioSink.SINK_FORMAT_UNSUPPORTED
 
     override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport = AudioOffloadSupport.DEFAULT_UNSUPPORTED
+
+    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        super.setOutputStreamOffsetUs(outputStreamOffsetUs)
+        rhythm.streamOffsetUs = outputStreamOffsetUs
+    }
 
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         super.configure(inputFormat, specifiedBufferSize, outputChannels)
@@ -65,15 +71,14 @@ internal class PlaybackAudioSink private constructor(
             outputProvider: AudioOutputProvider? = null,
         ): PlaybackAudioSink {
             val processor = PlaybackPcmProcessor(preferences)
+            val rhythm = RhythmAudioOutputProvider(outputProvider ?: AudioTrackAudioOutputProvider.Builder(context).build())
             val sink = DefaultAudioSink.Builder(context)
                 // Custom processors run after encoder delay/padding trimming and PCM conversion.
                 .setEnableFloatOutput(false)
                 .setAudioProcessors(arrayOf(processor))
-                .setAudioOutputProvider(
-                    RhythmAudioOutputProvider(outputProvider ?: AudioTrackAudioOutputProvider.Builder(context).build()),
-                )
+                .setAudioOutputProvider(rhythm)
                 .build()
-            return PlaybackAudioSink(sink, processor)
+            return PlaybackAudioSink(sink, processor, rhythm)
         }
     }
 }

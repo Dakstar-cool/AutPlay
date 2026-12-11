@@ -143,16 +143,17 @@ interface PortableAccountDao {
                 json_extract(document_json,'$.played_ms') AS played
             FROM portable_account_record WHERE account_id=:account AND kind='LISTENING'
         ), eligible AS (
-            SELECT * FROM history WHERE played>0 AND started_at<=:through
+            SELECT * FROM history WHERE played>0 AND started_at BETWEEN :previousStart AND :through
         )
-        SELECT artist_name, count(*) AS play_session_count, sum(played) AS listened_ms,
+        SELECT artist_name, sum(CASE WHEN started_at>=:currentStart THEN 1 ELSE 0 END) AS play_session_count,
+            sum(CASE WHEN started_at>=:currentStart THEN played ELSE 0 END) AS listened_ms,
             CASE WHEN EXISTS (SELECT 1 FROM eligible WHERE started_at>=:previousStart AND started_at<:currentStart)
                 AND sum(CASE WHEN started_at>=:previousStart THEN 1 ELSE 0 END)>=3
                 THEN sum(CASE WHEN started_at>=:currentStart THEN played ELSE 0 END)
                     - sum(CASE WHEN started_at>=:previousStart AND started_at<:currentStart THEN played ELSE 0 END)
             END AS change_ms
         FROM eligible WHERE artist_name IS NOT NULL GROUP BY artist_name
-        ORDER BY play_session_count DESC, listened_ms DESC, artist_name ASC LIMIT 5
+        HAVING listened_ms > 0 ORDER BY listened_ms DESC, artist_name ASC LIMIT 5
     """)
     fun observeTopArtists(account: String, through: Long, currentStart: Long, previousStart: Long):
         kotlinx.coroutines.flow.Flow<List<PortableTopArtist>>

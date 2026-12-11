@@ -103,6 +103,7 @@ class ManualPlaylistEditorComposeTest {
         }
 
         val list = composeRule.onNodeWithTag("collection-details")
+        composeRule.onNodeWithTag("playlist-actions").performClick()
         composeRule.onNodeWithTag("playlist-toggle-edit").performClick()
         list.performScrollToIndex(62)
         composeRule.onNodeWithTag("playlist-entry-entry-63").assertIsDisplayed()
@@ -122,6 +123,43 @@ class ManualPlaylistEditorComposeTest {
         }
         composeRule.runOnIdle { assertEquals("entry-63" to "entry-66", moved.get()) }
     }
+    @Test
+    fun savedTrackShowsDownloadStateAndAllowsIndependentLikes() {
+        val title = "Long title from the selected playlist track"
+        val preference = MutableStateFlow<String?>(null)
+        val plays = mutableListOf<String>()
+        val likes = mutableListOf<String>()
+        val resources = InstrumentationRegistry.getInstrumentation().targetContext.resources
+        composeRule.setContent {
+            AutPlayTheme {
+                CoreProductDetailScreen(
+                    state = CoreProductDetailUiState(target = null,
+                        playlist = CorePlaylistDetail("one", "Playlist", null, "MANUAL",
+                            listOf(CorePlaylistDetailEntry("entry", "ref", title, "Artist", null, false))),
+                        playlistTrackPreference = { preference },
+                        playlistOnDevice = setOf("ref")),
+                    onPlayPlaylistEntry = { plays += it },
+                    onLike = { id ->
+                        likes += id
+                        preference.value = if (preference.value == "LIKED") "NEUTRAL" else "LIKED"
+                    },
+                )
+            }
+        }
+        val playlistRow = hasTestTag("playlist-entry-entry")
+        composeRule.onNodeWithTag("collection-details").performScrollToNode(playlistRow)
+        composeRule.onNode(hasContentDescription(resources.getString(R.string.music_saved_offline))).assertIsNotEnabled()
+        val like = composeRule.onNodeWithTag("playlist-like-entry")
+        like.assertIsNotSelected().performClick()
+        like.assertIsSelected().performClick()
+        like.assertIsNotSelected()
+        composeRule.onNode(playlistRow).performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf("entry"), plays)
+            assertEquals(listOf("ref", "ref"), likes)
+        }
+    }
+
     @Test
     fun keepsVisibleEntryAndOffsetWhenSyncInsertsBeforeIt() {
         fun row(index: Int) = CorePlaylistDetailEntry("entry-$index", "repeat", "Track $index", "Artist", null, false)

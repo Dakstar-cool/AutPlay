@@ -150,8 +150,12 @@ class PlaybackPersistenceRepository(
      * the service could receive its stop callback. The old snapshot retains owner and context, so
      * recovery never retargets the event to the new active queue/profile.
      */
-    suspend fun restoreActive(nowMs: Long = System.currentTimeMillis()): RestoredPlaybackQueue? {
-        recoverStaleInactiveSessions(nowMs)
+    suspend fun restoreActive(
+        nowMs: Long = System.currentTimeMillis(),
+        liveListeningEventId: LocalId? = null,
+    ): RestoredPlaybackQueue? {
+        // The service still holds the uncheckpointed time for a live, departing queue.
+        recoverStaleInactiveSessions(nowMs, liveListeningEventId)
         val snapshot = database.queueDao().activeSnapshotOnce() ?: return null
         val entries = database.queueDao().entries(snapshot.queueSnapshotId, MAX_QUEUE_ENTRIES)
         if (entries.isEmpty()) return null
@@ -232,7 +236,7 @@ class PlaybackPersistenceRepository(
                 val genre = wave.genre
                 val matching = if (genre == null || candidates.isEmpty()) candidates else {
                     val eligible = database.trackMetadataDao().forTracks(profile, candidates)
-                        .filter { genre in app.autplay.application.recommendation.HomeWheelRanking.cardGenres(it.payloadJson) }
+                        .filter { genre in app.autplay.application.recommendation.HomeWheelRanking.mixTags(it.payloadJson) }
                         .mapTo(hashSetOf()) { it.localUserTrackRefId }
                     candidates.filter(eligible::contains)
                 }
@@ -343,9 +347,9 @@ class PlaybackPersistenceRepository(
     }
 
     /** Finalizes every persisted session on an inactive snapshot using its stable event identity. */
-    suspend fun recoverStaleInactiveSessions(nowMs: Long): List<SliceMutationResult> {
+    suspend fun recoverStaleInactiveSessions(nowMs: Long, liveListeningEventId: LocalId? = null): List<SliceMutationResult> {
         require(nowMs >= 0)
-        return database.queueDao().inactiveSnapshotsWithActiveSessions(MAX_STALE_SESSIONS).map { snapshot ->
+        return database.queueDao().inactiveSnapshotsWithActiveSessions(MAX_STALE_SESSIONS, liveListeningEventId?.value).map { snapshot ->
             val checkpoint = checkpointFromSnapshot(snapshot) ?: return@map null
             finalizeSession(
                 current = checkpoint,

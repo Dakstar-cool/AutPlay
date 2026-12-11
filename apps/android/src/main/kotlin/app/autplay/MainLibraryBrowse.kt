@@ -60,8 +60,9 @@ internal fun rememberLibraryBrowseState(
     val section = state.librarySection
     val sort = state.librarySort
     val filter = state.libraryFilter
-    val mostListenedArtists = if (overviewVisible && section == LibrarySection.Overview) {
-        key(library, profile, accountId) {
+    val monthlyArtistRanking = section == LibrarySection.FavoriteArtists
+    val mostListenedArtists = if (overviewVisible && (section == LibrarySection.Overview || monthlyArtistRanking)) {
+        key(library, profile, accountId, monthlyArtistRanking) {
             val lifecycle = LocalLifecycleOwner.current.lifecycle
             produceState<List<OwnerTopArtist>?>(initialValue = null, lifecycle) {
                 lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -71,7 +72,8 @@ internal fun rememberLibraryBrowseState(
                             delay(60_000L)
                         }
                     }
-                    library.mostListenedArtists(profile, accountId, clock).collect { value = it }
+                    library.mostListenedArtists(profile, accountId, clock, monthly = monthlyArtistRanking)
+                        .collect { value = it }
                 }
             }.value
         }

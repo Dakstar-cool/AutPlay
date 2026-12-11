@@ -29,8 +29,22 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
+import app.autplay.data.security.AndroidKeystoreCredentialStore
+import app.autplay.data.security.SessionCredentialEnvelope
+import app.autplay.data.security.SessionCredentialEnvelopeCodec
+import app.autplay.data.settings.NonSecretSettings
+import app.autplay.data.settings.applicationNonSecretSettingsStore
+import app.autplay.domain.DeviceId
+import app.autplay.domain.ServerProfileId
+import app.autplay.domain.UserId
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -81,16 +95,21 @@ class LibrarySearchRefreshTest {
                 }
             }
         }
-        compose.onNodeWithTag("library-add").assertIsDisplayed().performClick()
-        val toolbar = listOf("library-favorites", "library-device", "library-downloads", "library-sort", "library-add")
+        val toolbar = listOf("library-favorites", "library-device", "library-sort")
             .map { compose.onNodeWithTag(it).assertIsDisplayed().getUnclippedBoundsInRoot() }
         assertTrue(toolbar.zipWithNext().all { (left, right) -> left.right <= right.left && left.top == right.top })
         val search = compose.onNodeWithTag("personal-library-search").getUnclippedBoundsInRoot()
         val tabs = compose.onNodeWithTag("library-sections").getUnclippedBoundsInRoot()
         assertTrue(search.bottom <= tabs.top && tabs.bottom < toolbar.first().top)
+        val add = compose.onNodeWithTag("library-import")
+        assertTrue(search.right <= add.getUnclippedBoundsInRoot().left)
+        compose.onNodeWithTag("library-downloads").assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.library_favorites_shortcut)).assertDoesNotExist()
+        add.performClick()
+        compose.onNodeWithTag("library-import-audio").performClick()
         compose.runOnIdle { assertEquals(1, imports); importing.value = true }
-        compose.onNodeWithTag("library-add").assertIsNotEnabled()
+        add.performClick()
+        compose.onNodeWithTag("library-import-audio").assertIsNotEnabled()
     }
 
     @Test
@@ -150,28 +169,59 @@ class LibrarySearchRefreshTest {
     }
 
     @Test
-    fun connectedSearchDisplaysVaultEvenWhenOldSavedScopeWasOff() {
-        compose.setContent {
-            AutPlayTheme {
-                SearchProductScreen(
-                    state = SearchScreenUiState(
-                        query = "music",
-                        results = listOf(CoreTrackUiItem("local-a", "Local match", null)),
-                        searched = true,
-                        vaultAvailable = true,
-                        vaultSelected = false,
-                        vaultSearched = true,
-                        vaultResults = listOf(VaultSearchUiItem("vault-a", "Vault match", null, "VAULT", "AVAILABLE", true)),
-                    ),
-                    contentPadding = PaddingValues(),
-                    onQueryChange = {}, onSearch = {}, onPlay = {},
-                )
+    fun connectedSearchDisplaysVaultAndInternetWithoutASeparateRequest() {
+        val settings = applicationNonSecretSettingsStore(context)
+        val previous = runBlocking { settings.settings.first() }
+        val profile = ServerProfileId(UUID.randomUUID().toString())
+        val credentials = AndroidKeystoreCredentialStore(context)
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""
+                {"contract_version":"internet-music-v1","search_id":"${UUID.randomUUID()}",
+                 "candidates":[{"candidate_id":"fixture","title":"Internet match","artist":"Fixture artist",
+                 "provider":"fixture","duration_ms":90000}]}
+            """.trimIndent()))
+            try {
+                runBlocking {
+                    credentials.write(profile, SessionCredentialEnvelopeCodec.encode(SessionCredentialEnvelope("search-fixture", null, 0)))
+                    settings.update(NonSecretSettings(
+                        activeServerProfileId = profile, activeUserId = UserId(UUID.randomUUID().toString()),
+                        deviceId = DeviceId(UUID.randomUUID().toString()), serverBaseUrl = server.url("/").toString().trimEnd('/'),
+                    ))
+                }
+                compose.setContent {
+                    AutPlayTheme {
+                        SearchProductScreen(
+                            state = SearchScreenUiState(
+                                query = "music",
+                                results = listOf(CoreTrackUiItem("local-a", "Local match", null)),
+                                searched = true,
+                                vaultAvailable = true,
+                                vaultSelected = false,
+                                vaultSearched = true,
+                                vaultResults = listOf(VaultSearchUiItem("vault-a", "Vault match", null, "VAULT", "AVAILABLE", true)),
+                            ),
+                            contentPadding = PaddingValues(),
+                            onQueryChange = {}, onSearch = {}, onPlay = {},
+                            showQueryField = false,
+                            automaticInternet = true,
+                        )
+                    }
+                }
+                val request = requireNotNull(server.takeRequest(12, TimeUnit.SECONDS))
+                assertEquals("/api/v1/music/internet/search?limit=25", request.path)
+                assertTrue(request.body.readUtf8().contains("\"query\":\"music\""))
+                compose.waitUntil(10_000) { compose.onAllNodesWithText("Internet match").fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("internet-music-results").assertIsDisplayed()
+                compose.onNodeWithText(context.getString(R.string.music_search_internet)).assertDoesNotExist()
+                val list = compose.onNodeWithTag("search-product-list")
+                list.performScrollToNode(hasTestTag("local-result-local-a"))
+                compose.onNodeWithTag("local-result-local-a").assertIsDisplayed()
+                list.performScrollToNode(hasTestTag("vault-result-vault-a"))
+                compose.onNodeWithTag("vault-result-vault-a").assertIsDisplayed()
+            } finally {
+                runBlocking { settings.update(previous); credentials.clear(profile) }
             }
         }
-        assertTrue(compose.onAllNodesWithText(context.getString(R.string.search_local_scope)).fetchSemanticsNodes().isEmpty())
-        assertTrue(compose.onAllNodesWithText(context.getString(R.string.search_vault_scope)).fetchSemanticsNodes().isEmpty())
-        compose.onNodeWithTag("search-product-list").performScrollToNode(hasTestTag("vault-result-vault-a"))
-        compose.onNodeWithTag("vault-result-vault-a").assertIsDisplayed()
     }
 
     @Test

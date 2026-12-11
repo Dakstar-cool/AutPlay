@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import json
 import threading
 from collections import defaultdict
 from collections.abc import Callable
@@ -10,12 +13,14 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import NoResultFound
 from starlette.requests import HTTPConnection
 
 from autplay.application.vault_uploads import VaultNotFoundError
+from autplay.application.wave_profile_photos import MAX_WAVE_PHOTO_BYTES, RoomProfilePhoto
 from autplay.domain.auth import InvalidAccessTokenError, OwnedObjectNotFoundError, Principal
 from autplay.domain.vault import VaultError
 from autplay.domain.wave import Availability, WaveConflict, WaveForbidden, WaveRoom
@@ -235,6 +240,51 @@ def create_wave_router(
             cast(WaveRoom, call(lambda: service.snapshot(room_id, principal(request), now())))
         )
 
+    @router.get("/rooms/{room_id}/profile-photos")
+    def profile_photos(request: Request, room_id: UUID) -> Response:
+        photos = cast(
+            list[RoomProfilePhoto],
+            call(lambda: service.profile_photos(room_id, principal(request), now())),
+        )
+        items = [
+            {
+                "device_id": str(photo.device_id),
+                "display_name": photo.display_name,
+                "jpeg_base64": base64.b64encode(photo.jpeg).decode("ascii"),
+            }
+            for photo in photos
+        ]
+        revision = hashlib.sha256(json.dumps(items, separators=(",", ":")).encode()).hexdigest()
+        etag = f'"{revision}"'
+        headers = {"Cache-Control": "private, no-store", "ETag": etag}
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        return Response(
+            json.dumps({"revision": revision, "photos": items}),
+            media_type="application/json",
+            headers=headers,
+        )
+
+    @router.put("/rooms/{room_id}/profile-photo", status_code=204)
+    async def put_profile_photo(request: Request, room_id: UUID) -> Response:
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "image/jpeg":
+            raise ApiError("wave_photo_invalid", "Wave photo requires JPEG.", 415)
+        data = bytearray()
+        async for part in request.stream():
+            if len(data) + len(part) > MAX_WAVE_PHOTO_BYTES:
+                raise ApiError("wave_photo_too_large", "Wave photo exceeds the size limit.", 413)
+            data.extend(part)
+        actor = principal(request)
+        await run_in_threadpool(
+            call, lambda: service.set_profile_photo(room_id, actor, bytes(data), now())
+        )
+        return Response(status_code=204)
+
+    @router.delete("/rooms/{room_id}/profile-photo", status_code=204)
+    def delete_profile_photo(request: Request, room_id: UUID) -> Response:
+        call(lambda: service.set_profile_photo(room_id, principal(request), None, now()))
+        return Response(status_code=204)
+
     @router.post("/rooms/{room_id}/commands")
     def command(request: Request, room_id: UUID, body: CommandBody) -> object:
         result = call(
@@ -243,7 +293,7 @@ def create_wave_router(
                 principal(request),
                 body.kind,
                 body.idempotency_key,
-                __import__("hashlib").sha256(body.model_dump_json().encode()).digest(),
+                hashlib.sha256(body.model_dump_json().encode()).digest(),
                 body.base_version,
                 body.expected_sequence,
                 body.recording_id,

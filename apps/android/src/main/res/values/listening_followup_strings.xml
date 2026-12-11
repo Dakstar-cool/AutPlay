@@ -21,6 +21,8 @@
     <string name="wave_push_disable">Turn off background notifications</string>
     <string name="android_update_title">AutPlay update available</string>
     <string name="android_update_highlights">What’s new</string>
+    <string name="installed_update_title">What’s new in %1$s</string>
+    <string name="installed_update_116_notes">The player keeps the artwork and track details in sync after seeking and skipping. The number of rings changes with the music (%1$d–%2$d). The genre wheel adapts to your listening.\n\nSearch your library and the internet in My Music. Start your favorites with the play button or open the collection to start its Wave. Playlists show artwork, download status and likes. Rooms are next to Home, and downloads are under Settings. My Music shows your top five artists from the past seven days. Open Favorite Artists for your monthly ranking.</string>
     <string name="android_update_message">Version %1$s is available. Install the update?</string>
     <string name="android_update_download">Update</string>
     <string name="android_update_stay">Stay on this version</string>

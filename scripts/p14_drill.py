@@ -19,6 +19,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -26,10 +27,11 @@ from typing import Any
 import psycopg
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
-from autplay.adapters.postgresql.vault_uow import SqlAlchemyVaultUnitOfWorkFactory
-from autplay.application.vault_reconciliation import ReconcileMode, VaultReconciliationService
-from autplay.domain.vault import OpaqueStorageKey, Sha256Digest
+from autplay.application.vault_reconciliation import ReconcileMode
+from autplay.domain.vault import ByteRange, OpaqueStorageKey, Sha256Digest, StorageSafetyError
+from autplay.entrypoints.vault_reconciliation import build_vault_reconciliation_service
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -37,7 +39,6 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 COMPOSE_BASE = REPOSITORY_ROOT / "deploy" / "compose" / "compose.yaml"
 COMPOSE_TEST = REPOSITORY_ROOT / "deploy" / "compose" / "compose.test.yaml"
 ALEMBIC_CONFIG = REPOSITORY_ROOT / "server" / "alembic.ini"
-EXPECTED_ALEMBIC_HEAD = "0015_wave_runtime"
 EXPECTED_POSTGRES_PREFIX = "18.4"
 EXPECTED_VECTOR_VERSION = "0.8.6"
 CATALOG_ROWS = 100_000
@@ -179,6 +180,27 @@ def _seed_source(connection: psycopg.Connection[Any], vault_root: Path) -> dict[
     storage_key = committed.storage_key.value
 
     with connection.transaction():
+        # One synthetic maintenance slot for the retained inventory child in this fixture.
+        server_id = uuid.uuid4()
+        connection.execute(
+            """INSERT INTO account.server_instance(server_instance_id, identity_epoch,
+                identity_public_key_spki, identity_thumbprint_sha256, label_hint, api_origin,
+                stream_origin, capability_revision, created_at, updated_at)
+               VALUES (%s,1,%s,%s,'P14 drill','https://api.invalid','https://stream.invalid',
+                       1,now(),now())""",
+            (server_id, b"s" * 65, b"t" * 32),
+        )
+        connection.execute("""UPDATE account.resource_quota_policy SET global_playbacks=1,
+            global_transfers=1, playback_ceiling=1, transfer_ceiling=1,
+            budget_evidence='p14-disposable-fixture' WHERE singleton_id=1""")
+        connection.execute(
+            """UPDATE account.internal_io_policy SET active_limit=1, measured_ceiling=1,
+              server_instance_id=%s, identity_epoch=1, environment_sha256=repeat('a',64),
+              workload_sha256=repeat('b',64), report_sha256=repeat('c',64),
+              playback_ceiling=1, transfer_ceiling=1, initialized_at=now(), updated_at=now(),
+              revision=revision+1 WHERE singleton_id=1""",
+            (server_id,),
+        )
         row = connection.execute(
             """
             INSERT INTO vault.vault_object (
@@ -220,17 +242,14 @@ def _reconcile(
     engine = create_engine(sqlalchemy_url, pool_pre_ping=True)
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
     try:
-        with SqlAlchemyVaultUnitOfWorkFactory(sessions)() as unit:
-            report = VaultReconciliationService(
-                repository=unit.vault,
-                storage=FilesystemVaultStorage(vault_root),
-            ).run(mode=mode, limit=100)
-            unit.commit()
+        report = build_vault_reconciliation_service(sessions, vault_root).run(mode=mode, limit=100)
+        if not report.pass_complete or report.pending_claims:
+            raise RuntimeError("restored Vault inventory did not finish")
         return {
             "inspected": report.inspected,
-            "repaired": report.repaired,
+            "protected": report.protected,
             "quarantined": report.quarantined,
-            "remaining": report.remaining,
+            "orphan_candidates": report.orphan_candidates,
         }
     finally:
         engine.dispose()
@@ -331,7 +350,10 @@ def _database_state(connection: psycopg.Connection[Any]) -> dict[str, Any]:
         raise RuntimeError("unexpected PostgreSQL version")
     if state["pgvector_version"] != EXPECTED_VECTOR_VERSION:
         raise RuntimeError("unexpected pgvector version")
-    if state["alembic_head"] != EXPECTED_ALEMBIC_HEAD:
+    if (
+        state["alembic_head"]
+        != ScriptDirectory.from_config(Config(str(ALEMBIC_CONFIG))).get_current_head()
+    ):
         raise RuntimeError("unexpected Alembic head")
     return state
 
@@ -470,9 +492,9 @@ def run(output: Path) -> dict[str, Any]:
             )
             if healthy_reconciliation != {
                 "inspected": 1,
-                "repaired": 0,
+                "protected": 1,
                 "quarantined": 0,
-                "remaining": 0,
+                "orphan_candidates": 0,
             }:
                 raise RuntimeError("healthy restored Vault reconciliation was not clean")
             with psycopg.connect(restore_dsn) as restored_connection:
@@ -480,7 +502,7 @@ def run(output: Path) -> dict[str, Any]:
                 restored_row = restored_connection.execute(
                     """
                     SELECT encode(object.sha256, 'hex'), object.byte_size, replica.storage_key,
-                           object.commit_status, replica.replica_status
+                           object.commit_status, replica.replica_status, replica.verified_at
                     FROM vault.vault_object AS object
                     JOIN vault.vault_replica AS replica USING (vault_object_id)
                     WHERE object.vault_object_id = %s
@@ -494,7 +516,7 @@ def run(output: Path) -> dict[str, Any]:
                 "COMMITTED",
                 "AVAILABLE",
             )
-            if restored_row != expected_row:
+            if restored_row is None or restored_row[:5] != expected_row:
                 raise RuntimeError("restored database/Vault manifest row mismatch")
             for key in (
                 "alembic_head",
@@ -505,37 +527,52 @@ def run(output: Path) -> dict[str, Any]:
                 if source_state[key] != restored_state[key]:
                     raise RuntimeError(f"restored database state mismatch for {key}")
 
+            storage = FilesystemVaultStorage(restored_vault)
+            storage_key = OpaqueStorageKey(str(vault_entry["storage_key"]))
+            byte_size = int(vault_entry["byte_size"])
+            span = ByteRange(0, byte_size - 1)
+            verified_at = restored_row[5]
+            with closing(
+                storage.open_range(
+                    storage_key, span, expected_size=byte_size, verified_at=verified_at
+                )
+            ) as reader:
+                if hashlib.sha256(b"".join(reader)).hexdigest() != restored_blob_sha256:
+                    raise RuntimeError("restored Vault stream did not match the manifest")
             restored_blob.chmod(0o600)
-            restored_blob.write_bytes(restored_blob.read_bytes() + b"corruption")
+            # A same-size change checks the digest independently of the size check.
+            with restored_blob.open("r+b") as blob:
+                changed_byte = blob.read(1)[0] ^ 1
+                blob.seek(0)
+                blob.write(bytes([changed_byte]))
+            restored_blob.chmod(0o444)
+            verified = storage.verify_object(storage_key)
+            if (
+                verified.byte_size != vault_entry["byte_size"]
+                or verified.sha256.hex == restored_blob_sha256
+            ):
+                raise RuntimeError("corruption injection was not detected by Vault verification")
+            try:
+                reader = storage.open_range(
+                    storage_key, span, expected_size=byte_size, verified_at=verified_at
+                )
+            except StorageSafetyError:
+                pass
+            else:
+                reader.close()
+                raise RuntimeError("Vault served a modified replica with stale verification")
             corruption_reconciliation = _reconcile(
                 restore_sqlalchemy_url,
                 restored_vault,
                 mode=ReconcileMode.APPLY,
             )
-            if corruption_reconciliation != {
-                "inspected": 1,
-                "repaired": 1,
-                "quarantined": 1,
-                "remaining": 0,
-            }:
-                raise RuntimeError("corrupt restored Vault reconciliation was not quarantined")
-            with psycopg.connect(restore_dsn) as restored_connection:
-                corruption_row = restored_connection.execute(
-                    """
-                    SELECT object.commit_status, replica.replica_status
-                    FROM vault.vault_object AS object
-                    JOIN vault.vault_replica AS replica USING (vault_object_id)
-                    WHERE object.vault_object_id = %s
-                    """,
-                    (vault_entry["vault_object_id"],),
-                ).fetchone()
-            if corruption_row != ("QUARANTINED", "QUARANTINED"):
-                raise RuntimeError("corrupt restored Vault database state was not quarantined")
+            if corruption_reconciliation != healthy_reconciliation:
+                raise RuntimeError("restored inventory failed to protect a registered object")
 
             finished_at = datetime.now(UTC)
             duration_seconds = round((finished_at - started_at).total_seconds(), 3)
             report = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "status": "PASS",
                 "generation_id": generation_id,
                 "started_at": started_at.isoformat(),
@@ -560,10 +597,8 @@ def run(output: Path) -> dict[str, Any]:
                     "healthy_reconciliation": healthy_reconciliation,
                     "corruption_reconciliation": corruption_reconciliation,
                     "corruption_injection_detected": True,
-                    "corruption_state": {
-                        "object": corruption_row[0],
-                        "replica": corruption_row[1],
-                    },
+                    "corruption_same_size": True,
+                    "corrupt_range_read_rejected": True,
                 },
                 "performance": performance,
                 "cleanup": "verified after report generation by process finalizers",

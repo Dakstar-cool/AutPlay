@@ -45,6 +45,7 @@ $releaseAuditScript = Join-Path $repoRoot "scripts\release_audit_gate.py"
 $p14ReleaseAuditScript = Join-Path $repoRoot "scripts\p14_release_audit.py"
 $composeBase = Join-Path $repoRoot "deploy\compose\compose.yaml"
 $composeRuntime = Join-Path $repoRoot "deploy\compose\compose.runtime.yaml"
+$composeInstallerDatabase = Join-Path $repoRoot "deploy\compose\compose.installer-database.yaml"
 $composeRelease = Join-Path $repoRoot "deploy\compose\compose.release.yaml"
 $composeAdminLocal = Join-Path $repoRoot "deploy\compose\compose.admin-local.yaml"
 $composePublicEdge = Join-Path $repoRoot "deploy\compose\compose.public-edge.yaml"
@@ -71,6 +72,7 @@ foreach ($requiredPath in @(
     $p14ReleaseAuditScript,
     $composeBase,
     $composeRuntime,
+    $composeInstallerDatabase,
     $composeRelease,
     $composeAdminLocal,
     $composePublicEdge,
@@ -287,6 +289,7 @@ try {
     foreach ($composeInput in @(
         $composeBase,
         $composeRuntime,
+        $composeInstallerDatabase,
         $composeRelease,
         $composeAdminLocal,
         $composePublicEdge,
@@ -410,6 +413,7 @@ try {
         "--file", $composeBase,
         "--file", $composeRuntime,
         "--file", $composeAdminLocal,
+        "--file", $composeInstallerDatabase,
         "--file", $composeRelease,
         "--profile", "runtime"
     )
@@ -431,6 +435,14 @@ try {
             throw "Release runtime identity generation failed"
         }
         [IO.File]::WriteAllText($runtimeIdentityFile, (($runtimeIdentityPem -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+        Get-Content -Raw -LiteralPath (Join-Path $installerSource "prepare-database-credentials.py") |
+            & docker run --rm --network none --mount "type=bind,src=$runtimeSecretDirectory,dst=/db-state" --entrypoint python -i $imageTag - /db-state
+        if ($LASTEXITCODE -ne 0) { throw "Release runtime database credential preparation failed" }
+        $runtimePrivacyKey = Join-Path $runtimeSecretDirectory "privacy-ledger-key.txt"
+        [IO.File]::WriteAllText($runtimePrivacyKey, "$([Guid]::NewGuid().ToString('N'))$([Guid]::NewGuid().ToString('N'))", [Text.UTF8Encoding]::new($false))
+        $env:AUTPLAY_INSTALLER_PRIVACY_LEDGER_KEY_FILE = $runtimePrivacyKey
+        $env:AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE = Join-Path $runtimeSecretDirectory "postgres-password.txt"
+        $env:AUTPLAY_INSTALLER_DATABASE_URL_FILE = Join-Path $runtimeSecretDirectory "database-url.txt"
         $env:AUTPLAY_SERVER_IMAGE = $imageTag
         $env:AUTPLAY_RUNTIME_AUTH_SECRET_FILE = $runtimeSecretFile
         $env:AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE = $runtimePublicAccessSourceSecretFile
@@ -514,6 +526,9 @@ try {
         & docker @runtimeComposeArguments down --volumes --remove-orphans | Out-Null
         Remove-Item -LiteralPath $runtimeSecretDirectory -Recurse -Force -ErrorAction SilentlyContinue
         Remove-Item Env:AUTPLAY_SERVER_IMAGE -ErrorAction SilentlyContinue
+        Remove-Item Env:AUTPLAY_INSTALLER_PRIVACY_LEDGER_KEY_FILE -ErrorAction SilentlyContinue
+        Remove-Item Env:AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE -ErrorAction SilentlyContinue
+        Remove-Item Env:AUTPLAY_INSTALLER_DATABASE_URL_FILE -ErrorAction SilentlyContinue
         Remove-Item Env:AUTPLAY_RUNTIME_AUTH_SECRET_FILE -ErrorAction SilentlyContinue
         Remove-Item Env:AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE -ErrorAction SilentlyContinue
         Remove-Item Env:AUTPLAY_RUNTIME_ADMIN_SOURCE_SECRET_FILE -ErrorAction SilentlyContinue

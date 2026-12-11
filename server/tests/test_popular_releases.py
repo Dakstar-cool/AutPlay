@@ -258,6 +258,22 @@ def test_all_sources_failing_retry_in_one_hour(tmp_path: Path) -> None:
     assert result and datetime.fromisoformat(result["next_scan_at"]) == NOW + timedelta(hours=1)
 
 
+def test_last_success_survives_source_failure_and_restart(tmp_path: Path) -> None:
+    value, queue, scan = watcher(tmp_path)
+    assert value.tick(now=NOW)
+    restarted = PopularReleaseWatcher(value.config, value.report, queue, Mock(), scan)
+    scan.return_value = ReleaseScan([], {"apple": {"state": "network_unavailable"}})
+    report = restarted.tick(now=NOW + timedelta(hours=12))
+    assert report and report["last_success_at"] == NOW.isoformat()
+    assert restarted.last_success_at == NOW
+
+    scan.side_effect = OSError("fixture")
+    with pytest.raises(OSError):
+        restarted.tick(force=True, now=NOW + timedelta(hours=13))
+    assert restarted.stage == "sources"
+    assert restarted.last_success_at == NOW
+
+
 def test_retry_after_survives_restart_without_blocking_healthy_sources(tmp_path: Path) -> None:
     value, queue, scan = watcher(tmp_path)
     scan.return_value = ReleaseScan(

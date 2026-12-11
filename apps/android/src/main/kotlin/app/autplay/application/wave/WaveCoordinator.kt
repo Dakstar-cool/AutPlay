@@ -34,6 +34,11 @@ interface WaveTransport {
     suspend fun createWithCode(): WaveSnapshot = create(emptyList())
     suspend fun createWithWave(allowUserIds: List<String>, shareByCode: Boolean, recordings: List<String>): WaveSnapshot =
         if (shareByCode) createWithCode() else create(allowUserIds)
+    suspend fun profilePhotos(roomId: String, revision: String?): WaveRoomProfilePhotos? =
+        throw WaveProfilePhotosUnavailableException()
+    suspend fun setProfilePhoto(roomId: String, jpeg: ByteArray?) {
+        throw WaveProfilePhotosUnavailableException()
+    }
     suspend fun snapshot(roomId: String): WaveSnapshot
     fun connect(
         roomId: String,
@@ -102,6 +107,9 @@ data class WaveSnapshot(
     val playbackCommand: WaveCommand? = null,
 )
 data class WaveHostTransferTarget(val deviceId: String, val deviceName: String)
+data class WaveRoomProfilePhoto(val deviceId: String, val name: String, val jpeg: ByteArray)
+data class WaveRoomProfilePhotos(val revision: String, val photos: List<WaveRoomProfilePhoto>)
+class WaveProfilePhotosUnavailableException : IllegalStateException("WAVE_PROFILE_PHOTOS_UNAVAILABLE")
 data class WaveCatalogTrack(
     val userTrackRefId: String,
     val recordingId: String,
@@ -270,6 +278,12 @@ class WaveCoordinator(
         if (initialRecordings.isNotEmpty() && snapshot.entries.isNotEmpty()) startAutomatically(snapshot.roomId)
         return snapshot.roomCode
     }
+    suspend fun roomProfilePhotos(roomId: String, revision: String?): WaveRoomProfilePhotos? =
+        runWaveTransportCall { transport.profilePhotos(roomId, revision) }
+
+    suspend fun setRoomProfilePhoto(roomId: String, jpeg: ByteArray?) =
+        runWaveTransportCall { transport.setProfilePhoto(roomId, jpeg) }
+
     suspend fun issueGuestDocument(): GuestInvitationReceipt {
         val roomId = uiState.value.roomId ?: throw IllegalStateException("WAVE_ROOM_REQUIRED")
         check(uiState.value.isHost) { "WAVE_HOST_REQUIRED" }

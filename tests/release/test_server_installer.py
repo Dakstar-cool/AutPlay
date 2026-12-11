@@ -1,8 +1,10 @@
+import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 INSTALLER_ROOT = REPOSITORY_ROOT / "deploy" / "installer"
@@ -97,10 +99,9 @@ def test_windows_installer_rejects_shared_state_directories() -> None:
             ],
             check=False,
             capture_output=True,
-            text=True,
         )
         assert result.returncode != 0
-        assert "STATE_PATH_UNSAFE" in result.stderr
+        assert b"STATE_PATH_UNSAFE" in result.stderr
 
 
 def test_installer_scripts_have_valid_powershell_syntax() -> None:
@@ -242,3 +243,75 @@ def test_release_packager_emits_both_apks_and_the_server_installer() -> None:
         / "autplay"
         / "MainActivity.kt"
     ).read_text(encoding="utf-8")
+
+
+def test_installer_profile_preserves_runtime_settings_and_mounts_secrets(tmp_path: Path) -> None:
+    docker = shutil.which("docker")
+    if docker is None:
+        import pytest
+
+        pytest.skip("Compose CLI required to render the installer profile")
+    root = REPOSITORY_ROOT / "deploy" / "compose"
+    env = dict(os.environ, AUTPLAY_SERVER_IMAGE="autplay-server:v0.0.0")
+    for key in (
+        "AUTPLAY_RUNTIME_AUTH_SECRET_FILE",
+        "AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE",
+        "AUTPLAY_RUNTIME_ADMIN_SOURCE_SECRET_FILE",
+        "AUTPLAY_RUNTIME_ADMIN_CSRF_SECRET_FILE",
+        "AUTPLAY_RUNTIME_PROFILE_IDENTITY_KEY_FILE",
+        "AUTPLAY_INSTALLER_PRIVACY_LEDGER_KEY_FILE",
+        "AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE",
+        "AUTPLAY_INSTALLER_DATABASE_URL_FILE",
+    ):
+        env[key] = str(tmp_path / key)
+
+    def render(overlays: list[str]) -> dict[str, dict[str, Any]]:
+        files = [arg for file in overlays for arg in ("-f", str(root / file))]
+        model: dict[str, dict[str, dict[str, Any]]] = json.loads(
+            subprocess.check_output(
+                [
+                    docker,
+                    "compose",
+                    "-p",
+                    "autplay-render",
+                    *files,
+                    "--profile",
+                    "*",
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                env=env,
+            )
+        )
+        return model["services"]
+
+    base = ["compose.yaml", "compose.runtime.yaml", "compose.admin-local.yaml"]
+    legacy = render([*base, "compose.release.yaml"])
+    installed = render([*base, "compose.installer-database.yaml", "compose.release.yaml"])
+    assert "ports" not in installed["postgres"]
+    for service, previous in legacy.items():
+        before = dict(previous.get("environment", {}))
+        after = dict(installed[service].get("environment", {}))
+        for key, secret in (
+            ("POSTGRES_PASSWORD", "autplay-postgres-password"),
+            ("AUTPLAY_DATABASE_URL", "autplay-database-url"),
+        ):
+            if key in before:
+                del before[key]
+                assert key not in after, service
+                assert after.pop(key + "_FILE") == "/run/secrets/" + secret, service
+                assert secret in {item["source"] for item in installed[service]["secrets"]}
+        if service in {"api", "mobile-api", "stream", "worker-cpu", "privacy-ledger-init"}:
+            assert after.pop("AUTPLAY_PRIVACY_LEDGER_PATH").endswith("/deletion.sqlite3")
+            assert (
+                after.pop("AUTPLAY_PRIVACY_LEDGER_KEY_FILE")
+                == "/run/secrets/autplay-privacy-ledger-key"
+            )
+            assert after.pop("AUTPLAY_PRIVACY_LEDGER_KEY_ID") == "installer-v1"
+            assert "autplay-privacy-ledger-key" in {
+                item["source"] for item in installed[service]["secrets"]
+            }
+        if service in {"privacy-ledger-init", "training-consent-ledger-init"}:
+            assert after["AUTPLAY_VAULT_TOOL_MAX_OUTPUT_BYTES"] == "262144"
+        assert before == after, service

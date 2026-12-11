@@ -1,0 +1,130 @@
+# Trusted-LAN installer storage, layered after runtime/admin-local.
+x-ledger-env: &ledger-env
+  AUTPLAY_PRIVACY_LEDGER_PATH: /var/lib/autplay/privacy-ledger/deletion.sqlite3
+  AUTPLAY_PRIVACY_LEDGER_KEY_FILE: /run/secrets/autplay-privacy-ledger-key
+  AUTPLAY_PRIVACY_LEDGER_KEY_ID: installer-v1
+
+services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: !reset null
+      POSTGRES_PASSWORD_FILE: /run/secrets/autplay-postgres-password
+    secrets:
+      - autplay-postgres-password
+
+  migrate:
+    depends_on:
+      privacy-ledger-init:
+        condition: service_completed_successfully
+    environment:
+      AUTPLAY_DATABASE_URL: !reset null
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+    secrets:
+      - autplay-database-url
+
+  # Compose can reintroduce the runtime DSN through admin-local's merged API map.
+  # Replace that map in full, retaining the LAN admin, pairing and Vault settings.
+  api:
+    environment: !override
+      <<: *ledger-env
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+      AUTPLAY_DATABASE_CONNECT_TIMEOUT_SECONDS: "2"
+      AUTPLAY_DATABASE_STATEMENT_TIMEOUT_MS: "5000"
+      AUTPLAY_PROFILE: development
+      AUTPLAY_VAULT_ROOT: /var/lib/autplay/vault
+      AUTPLAY_VAULT_MAX_OBJECT_BYTES: "2147483648"
+      AUTPLAY_VAULT_MAX_CHUNK_BYTES: "1048576"
+      AUTPLAY_VAULT_LOW_DISK_BYTES: "1073741824"
+      AUTPLAY_VAULT_TOOL_TIMEOUT_SECONDS: "120"
+      AUTPLAY_VAULT_TOOL_MAX_OUTPUT_BYTES: "1048576"
+      AUTPLAY_API_HOST: 0.0.0.0
+      AUTPLAY_API_PORT: "8787"
+      AUTPLAY_AUTH_SIGNING_SECRET_FILE: /run/secrets/autplay-auth-signing-secret
+      AUTPLAY_PUBLIC_ACCESS_SOURCE_HMAC_SECRET_FILE: /run/secrets/autplay-public-access-source-hmac
+      AUTPLAY_ADMIN_WEB_ENABLED: "true"
+      AUTPLAY_ADMIN_WEB_ORIGIN: "${AUTPLAY_ADMIN_WEB_ORIGIN:-http://127.0.0.1:8787}"
+      AUTPLAY_ADMIN_WEB_SOURCE_HMAC_SECRET_FILE: /run/secrets/autplay-admin-source-hmac
+      AUTPLAY_ADMIN_WEB_CSRF_HMAC_SECRET_FILE: /run/secrets/autplay-admin-csrf-hmac
+      AUTPLAY_PROFILE_IDENTITY_PRIVATE_KEY_PEM_FILE: /run/secrets/autplay-profile-identity-key
+      AUTPLAY_PROFILE_LABEL_HINT: "${AUTPLAY_PROFILE_LABEL_HINT:-AutPlay local server}"
+      AUTPLAY_PROFILE_API_ORIGIN: "http://${AUTPLAY_MOBILE_BIND_HOST:-127.0.0.1}:${AUTPLAY_MOBILE_API_PORT:-18787}"
+      AUTPLAY_PROFILE_STREAM_ORIGIN: "http://${AUTPLAY_MOBILE_BIND_HOST:-127.0.0.1}:${AUTPLAY_MOBILE_STREAM_PORT:-18788}"
+    secrets:
+      - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
+
+  stream:
+    environment:
+      <<: *ledger-env
+      AUTPLAY_DATABASE_URL: !reset null
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+    secrets:
+      - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger:ro
+
+  worker-cpu:
+    environment:
+      <<: *ledger-env
+      AUTPLAY_DATABASE_URL: !reset null
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+    secrets:
+      - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
+
+  mobile-api:
+    environment:
+      <<: *ledger-env
+      AUTPLAY_DATABASE_URL: !reset null
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+    secrets:
+      - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
+
+  ml-gpu:
+    environment:
+      AUTPLAY_DATABASE_URL: !reset null
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+    secrets:
+      - autplay-database-url
+
+  privacy-ledger-init:
+    environment:
+      <<: *ledger-env
+      AUTPLAY_DATABASE_URL: !reset null
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+    secrets:
+      - autplay-database-url
+      - autplay-privacy-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
+    profiles: !override [runtime]
+    command: [python, -m, autplay.entrypoints.privacy_admin, prepare-installer-ledger]
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+
+  training-consent-ledger-init:
+    environment:
+      AUTPLAY_DATABASE_URL: !reset null
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+    secrets:
+      - autplay-database-url
+
+volumes:
+  privacy-ledger-data:
+
+secrets:
+  autplay-privacy-ledger-key:
+    file: "${AUTPLAY_INSTALLER_PRIVACY_LEDGER_KEY_FILE:?run the installer to prepare the retained key}"
+  autplay-postgres-password:
+    file: "${AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE:?run the installer to prepare database credentials}"
+  autplay-database-url:
+    file: "${AUTPLAY_INSTALLER_DATABASE_URL_FILE:?run the installer to prepare database credentials}"

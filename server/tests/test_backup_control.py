@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -235,3 +236,51 @@ def test_malformed_agent_status_fails_closed(tmp_path: Path) -> None:
 
     with pytest.raises(WebAdminError, match="backup_control_unavailable"):
         service.snapshot(_actor())
+
+
+def _contend(root: Path) -> str:
+    service = BackupControlService(root, _targets())
+    try:
+        service.configure(
+            _actor(),
+            target_id="nas-primary",
+            max_backup_bytes=1024**3,
+            warning_percent=90,
+            expected_revision=0,
+        )
+        return "updated"
+    except WebAdminError as error:
+        return error.code
+
+
+def test_competing_processes_share_policy_revision(tmp_path: Path) -> None:
+    with ProcessPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(_contend, [tmp_path, tmp_path])) == [
+            "backup_policy_stale",
+            "updated",
+        ]
+
+
+def test_interrupted_request_recovers_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    actor, operation = _actor(), uuid4()
+    service = BackupControlService(tmp_path, _targets())
+    assert _contend(tmp_path) == "updated"
+    write = service._write
+
+    def interrupt(name: str, value: dict[str, object]) -> None:
+        if name == "status.json":
+            raise RuntimeError("interrupted")
+        write(name, value)
+
+    monkeypatch.setattr(service, "_write", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        service.request(actor, operation, 1)
+    restarted = BackupControlService(tmp_path, _targets())
+    restarted.request(actor, operation, 1)
+    assert restarted.snapshot(actor).status.state == "REQUESTED"
+    status_file = tmp_path / "status.json"
+    status = json.loads(status_file.read_text())
+    status["state"] = "COMPLETED"
+    status_file.write_text(json.dumps(status))
+    restarted.request(actor, operation, 1)
+    assert restarted.snapshot(actor).status.state == "COMPLETED"

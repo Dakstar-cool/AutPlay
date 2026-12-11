@@ -45,21 +45,19 @@ public sealed class UiDestination(
         public val settingsNavigation: List<UiDestination>
             get() = listOf(SettingsAccount, SettingsPlayback, SettingsMusic,
                 SettingsAppearance, PrivacyAndData, SettingsAbout)
-        /** Exactly the three primary destinations required by the accepted compact contract. */
+        /** Primary destinations in bottom navigation order. */
         public val compactNavigation: List<UiDestination>
-            get() = listOf(Home, Search, Library)
+            get() = listOf(WaveRooms, Home, Library)
 
         /** Product destinations in rail order; the top bar opens profile and settings. */
         public val railNavigation: List<UiDestination>
             get() = listOf(
+                WaveRooms,
                 Home,
-                Search,
                 Library,
                 Playlists,
-                Downloads,
                 History,
                 ImportReview,
-                WaveRooms,
                 SyncStatus,
                 ServerFeatures,
             )
@@ -71,7 +69,6 @@ public sealed class UiDestination(
                 Downloads,
                 History,
                 ImportReview,
-                WaveRooms,
                 SyncStatus,
                 ServerFeatures,
                 PrivacyAndData,

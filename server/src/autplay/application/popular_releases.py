@@ -106,6 +106,8 @@ class PopularReleaseWatcher:
         self.config, self.report, self.queue = config, report, queue
         self.authorize, self.scan = authorize, scan
         self.downloads_enabled = downloads_enabled
+        self.stage = "idle"
+        self.last_success_at: datetime | None = None
 
     def tick(self, *, now: datetime | None = None, force: bool = False) -> dict[str, Any] | None:
         fixed_time = now is not None
@@ -113,10 +115,12 @@ class PopularReleaseWatcher:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("release_clock_invalid")
         now = now.astimezone(UTC)
+        self.stage = "config"
         settings = read_release_settings(self.config)
         signature = hashlib.sha256(
             json.dumps(asdict(settings), sort_keys=True).encode()
         ).hexdigest()
+        self.stage = "read_report"
         previous_invalid = False
         previous: dict[str, Any] = {}
         if self.report.exists():
@@ -129,12 +133,19 @@ class PopularReleaseWatcher:
                 next_scan = datetime.fromisoformat(previous["next_scan_at"])
                 if next_scan.tzinfo is None:
                     raise ValueError("release_report_invalid")
+                if previous.get("last_success_at") is not None:
+                    observed_success = datetime.fromisoformat(previous["last_success_at"])
+                    if observed_success.tzinfo is None:
+                        raise ValueError("release_report_invalid")
+                    self.last_success_at = observed_success
                 if not force and next_scan > now and previous.get("config_signature") == signature:
+                    self.stage = "idle"
                     return None
             except ValueError, TypeError, KeyError, AttributeError:
                 # Reports are replaceable observations; the DB owns replay protection.
                 previous_invalid = True
                 previous = {}
+        self.stage = "authorize"
         self.authorize()
         paused: dict[str, dict[str, Any]] = {}
         prior_sources = previous.get("sources", {})
@@ -150,6 +161,7 @@ class PopularReleaseWatcher:
             except ValueError, TypeError, KeyError:
                 pass
         active = tuple(source for source in settings.policy.sources if source not in paused)
+        self.stage = "sources"
         if active:
             scan_settings = replace(settings, policy=replace(settings.policy, sources=active))
             result = self.scan(scan_settings, now.date())
@@ -170,13 +182,16 @@ class PopularReleaseWatcher:
         document["auto_download"] = settings.auto_download
         document["config_signature"] = signature
         document["previous_report_invalid"] = previous_invalid
+        self.stage = "queue_policy"
         document["queue_enabled"] = (
             settings.auto_download
             and self.downloads_enabled()
             and read_release_settings(self.config) == settings
         )
         if document["queue_enabled"]:
+            self.stage = "authorize"
             self.authorize()
+            self.stage = "enqueue"
             document["queue"] = self.queue.enqueue(eligible, settings.policy, now)
         else:
             document["queue"] = {}
@@ -188,6 +203,9 @@ class PopularReleaseWatcher:
         if not active and paused:
             delay = min(datetime.fromisoformat(s["retry_at"]) for s in paused.values()) - now
         document.update(scanned_at=now.isoformat(), next_scan_at=(now + delay).isoformat())
+        self.stage = "write_report"
+        last_success = now if useful else self.last_success_at
+        document["last_success_at"] = last_success.isoformat() if last_success else None
         self.report.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor, name = tempfile.mkstemp(dir=self.report.parent)
         try:
@@ -198,6 +216,8 @@ class PopularReleaseWatcher:
             os.replace(name, self.report)
         finally:
             Path(name).unlink(missing_ok=True)
+        self.last_success_at = last_success
+        self.stage = "idle"
         return document
 
 

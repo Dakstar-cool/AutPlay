@@ -1,19 +1,22 @@
 package app.autplay.ui
 
 import androidx.annotation.StringRes
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -21,14 +24,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.autplay.R
 import app.autplay.application.artist.ArtistSummary
@@ -38,6 +42,8 @@ public data class LibraryOverviewUiState(
     public val likedCount: Int = 0,
     public val likedPreview: List<CoreTrackUiItem> = emptyList(),
     public val mostListenedArtists: List<LibraryOverviewArtistUiItem>? = null,
+    public val firstPlayableFavorite: String? = null,
+    public val sectionArtwork: Map<LibrarySection, String> = emptyMap(),
 )
 
 public data class LibraryOverviewArtistUiItem(
@@ -52,14 +58,11 @@ public data class LibraryOverviewArtistUiItem(
 internal fun LibraryOverview(
     state: LibraryOverviewUiState,
     contentPadding: PaddingValues,
-    waveAllowed: Boolean,
-    waveStarting: Boolean,
-    onStartWave: () -> Unit,
     onOpenFavorites: () -> Unit,
+    onPlayFavorites: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
     onOpenArtists: () -> Unit,
     onSectionChange: (LibrarySection) -> Unit,
-    onOpenDownloads: () -> Unit,
     error: Boolean,
 ) {
     val screenPadding = AutPlayTokens.dimensions.screenPadding
@@ -71,110 +74,54 @@ internal fun LibraryOverview(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item(key = "collection-wave") {
-            Surface(
-                onClick = onStartWave,
-                enabled = waveAllowed && !waveStarting,
-                modifier = Modifier.fillMaxWidth().testTag("library-collection-wave"),
-                shape = MaterialTheme.shapes.large,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            ) {
-                Row(
-                    Modifier.heightIn(min = 88.dp).padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    AutPlayPlatformIcon(AutPlayIcon.CollectionWave, null, Modifier.size(32.dp))
-                    Text(
-                        stringResource(R.string.library_collection_wave), Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleLarge,
-                    )
-                    if (waveStarting) {
-                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-                    } else {
-                        AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(24.dp))
-                    }
-                }
-            }
-        }
         item(key = "liked-tracks") {
-            AutPlayCard(Modifier.testTag("library-liked-preview"), onClick = onOpenFavorites) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        AutPlayPlatformIcon(AutPlayIcon.FavoriteFilled, null, tint = MaterialTheme.colorScheme.primary)
-                        Text(stringResource(R.string.library_liked_title), style = MaterialTheme.typography.titleLarge)
-                    }
+            Column(Modifier.testTag("library-liked-preview"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CollectionListHeading(
+                        stringResource(R.string.library_liked_title),
+                        Modifier.weight(1f).testTag("library-liked-open"),
+                        onOpenFavorites,
+                    )
+                    AutPlayIconButton(AutPlayIcon.Play, R.string.detail_collection_listen,
+                        enabled = state.firstPlayableFavorite != null,
+                        onClick = { state.firstPlayableFavorite?.let(onPlayFavorites) },
+                        modifier = Modifier.testTag("library-play-favorites"))
+                }
+                if (state.likedPreview.isEmpty()) {
+                    Text(stringResource(R.string.library_favorites_empty),
+                        style = MaterialTheme.typography.bodyMedium, color = AutPlayTokens.colors.mutedText)
+                } else {
                     Text(
                         pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, state.likedCount, state.likedCount),
                         Modifier.testTag("library-liked-count"),
                         style = MaterialTheme.typography.bodyMedium, color = AutPlayTokens.colors.mutedText,
                     )
-                    if (state.likedPreview.isEmpty()) {
-                        Text(
-                            stringResource(R.string.library_favorites_empty),
-                            style = MaterialTheme.typography.bodyMedium, color = AutPlayTokens.colors.mutedText,
+                    TrackPreviewCarousel(state.likedPreview, CoreTrackUiItem::id, Modifier.testTag("library-liked-tracks")) { track ->
+                        AutPlayTrackRow(
+                            title = track.title,
+                            artist = track.artist,
+                            trackId = track.id,
+                            onPlay = { onPlayFavorites(track.id) },
+                            modifier = Modifier.testTag("library-preview-${track.id}"),
+                            showPlayIcon = false,
+                            containerColor = Color.Transparent,
                         )
-                    } else {
-                        state.likedPreview.forEach { track ->
-                            Row(
-                                Modifier.fillMaxWidth().testTag("library-preview-${track.id}"),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                AutPlayArtwork(track.title, size = 38.dp, trackId = track.id)
-                                Column(Modifier.weight(1f)) {
-                                    Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    track.artist?.let {
-                                        Text(it, style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
         }
         item(key = "most-listened-artists") {
             Column(Modifier.testTag("library-most-listened-artists")) {
-                AutPlaySectionHeader(
-                    title = stringResource(R.string.library_most_listened_artists),
-                    actionLabel = stringResource(R.string.library_section_artists),
-                    onAction = onOpenArtists,
+                CollectionListHeading(
+                    stringResource(R.string.library_most_listened_artists),
+                    Modifier.testTag("library-favorite-artists-open"),
+                    onOpenArtists,
                 )
-                val artists = state.mostListenedArtists
-                when {
-                    artists == null -> Text(stringResource(R.string.library_artists_loading), color = AutPlayTokens.colors.mutedText)
-                    artists.isEmpty() -> Text(stringResource(R.string.library_most_listened_artists_empty), color = AutPlayTokens.colors.mutedText)
-                    else -> LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(artists, key = { it.name }) { item ->
-                            LibraryOverviewArtist(item, onOpenArtist)
-                        }
-                    }
-                }
+                ArtistRankingRow(state.mostListenedArtists, onOpenArtist = onOpenArtist)
             }
         }
         item(key = "sections") {
-            Column(
-                Modifier.testTag("library-overview-sections"),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    LibraryOverviewTile(R.string.library_section_tracks, AutPlayIcon.Library, "Tracks", Modifier.weight(1f)) {
-                        onSectionChange(LibrarySection.Tracks)
-                    }
-                    LibraryOverviewTile(R.string.library_section_playlists, AutPlayIcon.Playlist, "Playlists", Modifier.weight(1f)) {
-                        onSectionChange(LibrarySection.Playlists)
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    LibraryOverviewTile(R.string.library_section_albums, AutPlayIcon.Album, "Albums", Modifier.weight(1f)) {
-                        onSectionChange(LibrarySection.Albums)
-                    }
-                    LibraryOverviewTile(R.string.library_downloaded_section, AutPlayIcon.Download, "Downloads", Modifier.weight(1f), onOpenDownloads)
-                }
-            }
+            LibrarySectionTiles(state.sectionArtwork, onSectionChange)
         }
         if (error) {
             item(key = "error") { AutPlayStateSurface(AutPlayStateKind.Error, stringResource(R.string.state_error_body)) }
@@ -183,60 +130,99 @@ internal fun LibraryOverview(
 }
 
 @Composable
-private fun LibraryOverviewArtist(item: LibraryOverviewArtistUiItem, onOpenArtist: (String) -> Unit) {
-    val artist = item.artist
-    val modifier = Modifier.width(112.dp)
-    Column(
-        if (artist == null) modifier else modifier.clickable(role = Role.Button) { onOpenArtist(artist.key.artistId.value) },
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+internal fun CollectionWaveCard(allowed: Boolean, starting: Boolean, onStart: () -> Unit) {
+    Surface(
+        onClick = onStart,
+        enabled = allowed && !starting,
+        modifier = Modifier.fillMaxWidth().testTag("library-collection-wave"),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
     ) {
-        val portrait = rememberPlaybackArtistPortrait(artist?.name ?: item.name, artist, item.portraitTrackId)
-        ArtistAvatar(item.name, portrait)
-        Text(
-            item.name, style = MaterialTheme.typography.titleSmall, textAlign = TextAlign.Center,
-            maxLines = 2, overflow = TextOverflow.Ellipsis,
-        )
-        val minutes = item.listenedMs / 60_000L
-        val duration = when {
-            minutes < 60 -> stringResource(R.string.library_artist_listened_minutes, minutes)
-            minutes % 60 >= 30 -> stringResource(R.string.library_artist_listened_half_hours, minutes / 60)
-            else -> {
-                val hours = (minutes / 60).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                pluralStringResource(R.plurals.library_artist_listened_hours, hours, hours)
-            }
+        Row(
+            Modifier.heightIn(min = 88.dp).padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AutPlayPlatformIcon(AutPlayIcon.CollectionWave, null, Modifier.size(32.dp))
+            Text(stringResource(R.string.library_collection_wave), Modifier.weight(1f),
+                style = MaterialTheme.typography.titleLarge)
+            if (starting) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+            else AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(24.dp))
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(duration, style = MaterialTheme.typography.bodySmall, color = AutPlayTokens.colors.mutedText)
-            item.changeMs?.let { change ->
-                val (symbol, color, label) = when {
-                    change > 0 -> Triple("▲", AutPlayTokens.colors.success, R.string.library_artist_listened_up)
-                    change < 0 -> Triple("▼", MaterialTheme.colorScheme.error, R.string.library_artist_listened_down)
-                    else -> Triple("–", AutPlayTokens.colors.mutedText, R.string.library_artist_listened_equal)
-                }
-                val description = stringResource(label)
-                Text(symbol, Modifier.semantics { contentDescription = description },
-                    style = MaterialTheme.typography.bodySmall, color = color)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LibrarySectionTiles(artwork: Map<LibrarySection, String>, onOpen: (LibrarySection) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val sections = listOf(
+        LibrarySectionTile(LibrarySection.Tracks, R.string.library_section_tracks, AutPlayIcon.Library, colors.primary),
+        LibrarySectionTile(LibrarySection.Albums, R.string.library_section_albums, AutPlayIcon.Album, colors.secondary),
+        LibrarySectionTile(LibrarySection.Playlists, R.string.library_section_playlists, AutPlayIcon.Playlist, colors.tertiary),
+    )
+    BoxWithConstraints(Modifier.fillMaxWidth().testTag("library-overview-sections")) {
+        val columns = if (maxWidth >= 280.dp && LocalDensity.current.fontScale <= 1.3f) 3 else 1
+        FlowRow(
+            maxItemsInEachRow = columns,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            sections.forEach { tile ->
+                LibraryOverviewTile(tile, artwork[tile.section], Modifier.weight(1f)) { onOpen(tile.section) }
             }
         }
     }
 }
 
+private data class LibrarySectionTile(
+    val section: LibrarySection,
+    @StringRes val label: Int,
+    val icon: AutPlayIcon,
+    val tint: Color,
+)
+
 @Composable
-private fun LibraryOverviewTile(@StringRes label: Int, icon: AutPlayIcon, id: String, modifier: Modifier, onClick: () -> Unit) {
+private fun LibraryOverviewTile(
+    tile: LibrarySectionTile,
+    artworkTrackId: String?,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val background = AutPlayTokens.colors.raisedSurface
+    val art = rememberTrackArtwork(artworkTrackId)
     Surface(
         onClick = onClick,
-        modifier = modifier.testTag("library-overview-$id"),
+        modifier = modifier.testTag("library-overview-${tile.section}"),
         shape = MaterialTheme.shapes.medium,
-        color = AutPlayTokens.colors.raisedSurface,
+        color = background,
     ) {
-        Row(
-            Modifier.heightIn(min = 64.dp).padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            Modifier.fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(lerp(background, tile.tint, 0.13f), background)))
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            AutPlayPlatformIcon(icon, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
-            Text(stringResource(label), style = MaterialTheme.typography.labelLarge)
+            val shape = MaterialTheme.shapes.small
+            Box(Modifier.size(48.dp).clip(shape).background(lerp(background, tile.tint, 0.21f)),
+                contentAlignment = Alignment.Center) {
+                if (art == null) {
+                    AutPlayPlatformIcon(tile.icon, null, Modifier.size(25.dp), tint = MaterialTheme.colorScheme.onSurface)
+                } else {
+                    Image(
+                        art, null, Modifier.fillMaxSize().testTag("library-section-artwork-${tile.section}"),
+                        contentScale = ContentScale.Crop,
+                    )
+                    Box(
+                        Modifier.align(Alignment.BottomEnd).size(20.dp).background(background, shape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AutPlayPlatformIcon(tile.icon, null, Modifier.size(13.dp), tint = tile.tint)
+                    }
+                }
+            }
+            Text(stringResource(tile.label), style = MaterialTheme.typography.titleSmall)
         }
     }
 }

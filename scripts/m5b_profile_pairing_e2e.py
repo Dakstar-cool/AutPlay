@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from autplay.application.auth import BootstrapOwnerCommand
 from autplay.domain.auth import DeviceDescription, DevicePlatform
 from autplay.entrypoints.api import create_app
 from autplay.entrypoints.composition import build_auth_service, build_profile_pairing_service
+from autplay.entrypoints.privacy_deletion import DeletionEvidenceRuntime, build_deletion_ledger
 from autplay.runtime.settings import ApiSettings
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import (
@@ -94,6 +95,22 @@ class _OneShotInvitationApp:
         self._lock = threading.Lock()
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["path"] == "/api/v1/profile/capabilities"
+            and dict(scope["headers"]).get(b"x-autplay-fixture-outage") == b"once"
+        ):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 503,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send(
+                {"type": "http.response.body", "body": b'{"error":{"code":"server_unavailable"}}'}
+            )
+            return
         if scope["type"] == "http" and scope["path"] == "/m5b-e2e/one-shot-invitation":
             if scope["method"] != "GET":
                 await send({"type": "http.response.start", "status": 405, "headers": []})
@@ -182,6 +199,9 @@ def _run_gradle(java_home: Path, android_home: Path, serial: str, port: int) -> 
                 "class",
                 TEST_SELECTOR,
                 "-e",
+                "m5bFixtureOutage",
+                "true",
+                "-e",
                 "m5bE2eBaseUrl",
                 f"http://127.0.0.1:{port}",
                 f"{QA_TEST_APPLICATION_ID}/androidx.test.runner.AndroidJUnitRunner",
@@ -228,6 +248,9 @@ def run(*, java_home: Path, android_home: Path, serial: str, output: Path) -> di
                 ),
                 host="127.0.0.1",
                 port=port,
+                privacy_ledger_path=Path(temporary) / "qa-deletion-ledger.sqlite3",
+                privacy_ledger_key=SecretStr(uuid.uuid4().hex + uuid.uuid4().hex),
+                privacy_ledger_key_id="fixture-v1",
                 vault_root=Path(temporary) / "vault",
                 vault_low_disk_bytes=0,
                 profile_identity_private_key_pem=SecretStr(pem),
@@ -235,9 +258,14 @@ def run(*, java_home: Path, android_home: Path, serial: str, output: Path) -> di
                 profile_api_origin=origin,
                 profile_stream_origin=origin,
             )
+            ledger = build_deletion_ledger(settings)
+            assert ledger is not None
+            ledger.initialize(coverage_started_at=datetime.now(UTC) - timedelta(days=1))
             engine = create_runtime_engine(settings)
             try:
-                auth = build_auth_service(settings, engine)
+                evidence = DeletionEvidenceRuntime(settings, engine)
+                evidence.restore_guard()
+                auth = build_auth_service(settings, engine, deletion_evidence=evidence)
                 owner = auth.bootstrap_owner(
                     BootstrapOwnerCommand(
                         display_name="M5B Android E2E",
@@ -246,7 +274,9 @@ def run(*, java_home: Path, android_home: Path, serial: str, output: Path) -> di
                         ),
                     )
                 )
-                pairing = build_profile_pairing_service(settings, engine)
+                pairing = build_profile_pairing_service(
+                    settings, engine, deletion_evidence=evidence
+                )
                 if pairing is None:
                     raise RuntimeError("M5B pairing service unavailable")
                 invitation = pairing.issue_recovery_invitation(owner.user_id, uuid.uuid4(), 600)

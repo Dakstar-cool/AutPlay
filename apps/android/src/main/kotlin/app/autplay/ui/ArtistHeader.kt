@@ -108,7 +108,7 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
                 libraryTarget ?: catalogTarget,
                 catalogTarget.takeIf { libraryTarget != null },
                 modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
-                locked = portrait?.serverOverride == true,
+                locked = catalog != null || lastPortrait?.credit != null,
             )
         }
     }

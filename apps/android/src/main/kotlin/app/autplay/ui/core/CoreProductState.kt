@@ -93,6 +93,7 @@ public enum class LibrarySection {
     Offline,
     Unavailable,
     Review,
+    FavoriteArtists,
 }
 
 public enum class LibrarySort {

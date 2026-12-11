@@ -74,6 +74,7 @@ internal data class LegacySecondaryRouteState(
     val syncStatus: SyncStatus,
     val playlistOrderConflicts: List<PlaylistOrderConflict> = emptyList(),
     val waveCoordinator: WaveCoordinator?,
+    val roomPhotos: WaveRoomPhotosState? = null,
     val serverUiState: ServerFeaturesUiState,
     val selectedTrackLabel: String?,
     val selectedTrackUploadEligible: Boolean,
@@ -244,6 +245,7 @@ internal fun LegacySecondaryRouteRenderer(
             }
             "Wave" -> WaveFrontendScreen(
                 coordinator = state.waveCoordinator,
+                roomPhotos = state.roomPhotos,
                 isProfileBound = state.isProfileBound,
                 localTrackRefId = state.selectedTrackRefId,
                 resolveServerRecordingId = actions.resolveServerRecordingId,

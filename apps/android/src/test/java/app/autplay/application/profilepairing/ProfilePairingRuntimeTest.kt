@@ -50,6 +50,31 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProfilePairingRuntimeTest {
+    @Test fun connectionFinishesWhileDeviceListIsStillLoading() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val fixture = Fixture(FakePort(devicesGate = gate))
+        try {
+            fixture.runtime.startDiscovery(API_ORIGIN).join()
+            fixture.runtime.confirmTrust()
+            fixture.runtime.exchangeInvitation(invitation()).join()
+            kotlinx.coroutines.withTimeout(2_000) { fixture.runtime.chooseLocalData(review = false).join() }
+            assertTrue(fixture.runtime.state.value.pairing is PairingState.Connected)
+        } finally { gate.complete(Unit) }
+    }
+
+    @Test fun capabilityFailureKeepsTheRequestCodeForRetry() = runBlocking {
+        val issue = PairingConnectionIssue(PairingConnectionFailure.HTTP, GENERATION_ID, 503)
+        val fixture = Fixture(FakePort(initialCapabilitiesFailure = "server_unavailable", capabilityIssue = issue))
+        fixture.runtime.startDiscovery(API_ORIGIN).join()
+        fixture.runtime.confirmTrust()
+        fixture.runtime.exchangeInvitation(invitation()).join()
+        fixture.runtime.chooseLocalData(review = false).join()
+        assertEquals(issue, fixture.runtime.state.value.connectionIssue)
+        fixture.runtime.retry().join()
+        assertTrue(fixture.runtime.state.value.pairing is PairingState.Connected)
+        assertNull(fixture.runtime.state.value.connectionIssue)
+    }
+
     @Test fun encryptedRootWithoutMarkersGuardsQrAndEveryLocalExitUntilScopedRotationDetach() = runBlocking {
         val fixture = Fixture()
         val password = "portable guard fixture phrase!".toCharArray()
@@ -1056,6 +1081,8 @@ class ProfilePairingRuntimeTest {
     }
 
     private class FakePort(
+        val devicesGate: CompletableDeferred<Unit>? = null,
+        val capabilityIssue: PairingConnectionIssue? = null,
         private val discoveryGate: CompletableDeferred<Unit>? = null,
         private val capabilitiesGate: CompletableDeferred<Unit>? = null,
         private val wipeSeedInput: Boolean = false,
@@ -1096,7 +1123,7 @@ class ProfilePairingRuntimeTest {
             capabilitiesGate?.await()
             capabilitiesFailure?.let { code ->
                 capabilitiesFailure = null
-                return PairingNetworkResult.Failure(code)
+                return PairingNetworkResult.Failure(code, connectionIssue = capabilityIssue)
             }
             return PairingNetworkResult.Success(
                 CapabilityDocument(
@@ -1145,7 +1172,10 @@ class ProfilePairingRuntimeTest {
                 )
             } ?: PairingNetworkResult.Failure("server_unavailable")
         }
-        override suspend fun devices(profileId: ServerProfileId) = PairingNetworkResult.Success(emptyList<DeviceSummary>())
+        override suspend fun devices(profileId: ServerProfileId): PairingNetworkResult<List<DeviceSummary>> {
+            devicesGate?.await()
+            return PairingNetworkResult.Success(emptyList())
+        }
         override suspend fun sessions(profileId: ServerProfileId) = PairingNetworkResult.Success(emptyList<SessionSummary>())
         override suspend fun lifecycle(profileId: ServerProfileId, command: LifecycleCommand) = PairingNetworkResult.Failure("server_unavailable")
     }

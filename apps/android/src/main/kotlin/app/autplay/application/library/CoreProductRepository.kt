@@ -21,6 +21,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
 
 /**
  * Bounded, presentation-safe detail projections for M4.  This repository deliberately exposes
@@ -99,28 +102,38 @@ class CoreProductRepository(
         return database.historyDao().recentForProfile(effectiveProfile(profileId), limit).map { it.size }
     }
 
-    fun mostListenedArtists(profileId: String?, accountId: String?, clock: Flow<Long>): Flow<List<OwnerTopArtist>> =
-        clock.flatMapLatest { now -> mostListenedArtists(profileId, accountId, now) }.distinctUntilChanged()
+    fun mostListenedArtists(
+        profileId: String?, accountId: String?, clock: Flow<Long>, monthly: Boolean = false,
+    ): Flow<List<OwnerTopArtist>> =
+        clock.flatMapLatest { now -> mostListenedArtists(profileId, accountId, now, monthly) }.distinctUntilChanged()
 
-    fun mostListenedArtists(profileId: String?, accountId: String?, nowMs: Long = System.currentTimeMillis()): Flow<List<OwnerTopArtist>> {
-        val week = java.time.Duration.ofDays(7).toMillis()
-        val currentStart = nowMs - week
-        val previousStart = currentStart - week
-        val local = profileTopArtists(profileId, currentStart, previousStart)
+    fun mostListenedArtists(
+        profileId: String?, accountId: String?, nowMs: Long = System.currentTimeMillis(), monthly: Boolean = false,
+    ): Flow<List<OwnerTopArtist>> {
+        val (currentStart, previousStart) = if (monthly) {
+            val zone = ZoneId.systemDefault()
+            val monthStart = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate().withDayOfMonth(1)
+            monthStart.atStartOfDay(zone).toInstant().toEpochMilli() to
+                monthStart.minusMonths(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        } else {
+            val week = Duration.ofDays(7).toMillis()
+            (nowMs - week) to (nowMs - 2 * week)
+        }
+        val local = profileTopArtists(profileId, nowMs, currentStart, previousStart)
         if (accountId == null) return local
         val account = database.portableAccountDao()
         return account.observeHistoryAvailable(accountId, profileId).distinctUntilChanged().flatMapLatest { available ->
-            if (available) account.observeTopArtists(accountId, Long.MAX_VALUE, currentStart, previousStart)
+            if (available) account.observeTopArtists(accountId, nowMs, currentStart, previousStart)
                 .map { rows -> rows.map { OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs, changeMs = it.changeMs) } }
             else local
         }.distinctUntilChanged()
     }
 
-    private fun profileTopArtists(profileId: String?, currentStart: Long, previousStart: Long): Flow<List<OwnerTopArtist>> {
+    private fun profileTopArtists(profileId: String?, through: Long, currentStart: Long, previousStart: Long): Flow<List<OwnerTopArtist>> {
         val profile = effectiveProfile(profileId)
         val history = database.historyDao()
-        return combine(history.observeOwnerTopArtists(profile, Long.MAX_VALUE, 5),
-            history.observeArtistChanges(profile, Long.MAX_VALUE, currentStart, previousStart)) { ranking, changes ->
+        return combine(history.observeTopArtists(profile, currentStart, through, 5),
+            history.observeArtistChanges(profile, through, currentStart, previousStart)) { ranking, changes ->
             val byArtist = changes.associateBy { it.artistName }
             ranking.map {
                 OwnerTopArtist(it.artistName, it.playSessionCount, it.listenedMs, it.portraitTrackId, it.representativeTrackId,

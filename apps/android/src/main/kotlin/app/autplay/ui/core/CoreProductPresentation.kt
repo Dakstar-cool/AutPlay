@@ -177,22 +177,31 @@ internal fun buildLibraryScreenUiState(
             loved = item.loved,
             canRemove = item.canRemove,
         )
+    val rankedArtists = mostListenedArtists?.mapNotNull { item ->
+        val name = item.artistName?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+        LibraryOverviewArtistUiItem(
+            name, item.listenedMs, listenedArtistSummaries[name], item.portraitTrackId, item.changeMs,
+        )
+    }
     val overview = if (section == LibrarySection.Overview) {
         val loved = tracks.filter(CoreTrackSummary::loved)
         LibraryOverviewUiState(
             likedCount = loved.size,
-            likedPreview = loved.take(3).map(::trackRow),
-            mostListenedArtists = mostListenedArtists?.mapNotNull { item ->
-                val name = item.artistName?.takeIf(String::isNotBlank) ?: return@mapNotNull null
-                LibraryOverviewArtistUiItem(
-                    name, item.listenedMs, listenedArtistSummaries[name], item.portraitTrackId, item.changeMs,
-                )
+            likedPreview = loved.take(12).map(::trackRow),
+            firstPlayableFavorite = loved.firstOrNull { it.availability == TrackAvailability.Available }?.stableId,
+            mostListenedArtists = rankedArtists,
+            sectionArtwork = buildMap {
+                (loved.firstOrNull() ?: tracks.firstOrNull())?.let { put(LibrarySection.Tracks, it.stableId) }
+                releases.firstNotNullOfOrNull { it.artworkTrackId }?.let { put(LibrarySection.Albums, it) }
+                playlists.firstNotNullOfOrNull { it.artworkTrackId }?.let { put(LibrarySection.Playlists, it) }
             },
         )
     } else null
     return LibraryScreenUiState(
         localMode = localMode,
-        tracks = if (overview == null) filterAndSortTracks(tracks, effectiveFilter, sort).map(::trackRow) else emptyList(),
+        tracks = if (overview == null && section != LibrarySection.FavoriteArtists) {
+            filterAndSortTracks(tracks, effectiveFilter, sort).map(::trackRow)
+        } else emptyList(),
         section = section.browseSection(),
         sort = sort,
         filter = effectiveFilter,
@@ -205,5 +214,6 @@ internal fun buildLibraryScreenUiState(
         lastImportedTitle = lastImportedTitle,
         error = error,
         overview = overview ?: LibraryOverviewUiState(),
+        monthlyTopArtists = rankedArtists.takeIf { section == LibrarySection.FavoriteArtists },
     )
 }

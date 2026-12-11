@@ -163,8 +163,7 @@ public fun HomePlaybackHero(
     val secondaryTint = palette?.accent ?: colors.primary
     Column(
         modifier = modifier.fillMaxWidth().testTag("home-playback-hero")
-            .waveGlow(coverTint, secondaryTint, colors.background)
-            .waveArtworkContour(coverTint, secondaryTint, playerState.isPlaying)
+            .waveGlow(coverTint, secondaryTint, colors.background, strength = .58f)
             .padding(start = 24.dp, end = 24.dp, top = topChromePadding + 12.dp, bottom = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -182,6 +181,9 @@ public fun HomePlaybackHero(
             canOpen = hasPlaybackTarget,
             onOpen = openTarget, onPrevious = onPrevious, onNext = onNext,
             compactCover = true, artworkPainter = rememberArtworkPainter(bitmap),
+            artworkRing = { ringModifier ->
+                Box(ringModifier.waveArtworkContour(coverTint, secondaryTint, playerState.isPlaying))
+            },
         )
         Text(artist, Modifier.testTag("hero-open-artist").then(artistAction),
             style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
@@ -248,7 +250,6 @@ internal fun HomeWaveStartHero(
     val secondary = Color(0xFFB85083)
     Column(
         modifier.fillMaxWidth().waveGlow(accent, secondary, colors.background)
-            .waveArtworkContour(accent, secondary, playing = false)
             .padding(horizontal = 24.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(22.dp),
@@ -410,8 +411,8 @@ private fun WaveHeadline(text: String, modifier: Modifier = Modifier) {
         maxLines = 3, overflow = TextOverflow.Ellipsis)
 }
 
-private fun Modifier.waveGlow(accent: Color, secondary: Color, base: Color): Modifier = drawWithCache {
-    val intensity = if (base.luminance() < .5f) .64f else .33f
+private fun Modifier.waveGlow(accent: Color, secondary: Color, base: Color, strength: Float = 1f): Modifier = drawWithCache {
+    val intensity = strength * (if (base.luminance() < .5f) .64f else .33f)
     val warm = Brush.radialGradient(
         0f to accent.copy(alpha = intensity), .40f to accent.copy(alpha = intensity * .86f), .72f to accent.copy(alpha = intensity * .38f), 1f to accent.copy(alpha = 0f),
         center = Offset(size.width * .38f, size.height * .53f), radius = size.minDimension * .68f,

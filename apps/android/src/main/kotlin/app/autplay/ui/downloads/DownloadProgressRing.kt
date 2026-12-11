@@ -44,7 +44,7 @@ internal val LocalTrackDownloads = compositionLocalOf<Map<String, DownloadIntent
 internal val LocalPreparingDownloads = compositionLocalOf<Set<String>> { emptySet() }
 
 @Composable
-internal fun InlineTrackDownload(trackId: String, savedLocally: Boolean, onClick: () -> Unit) {
+internal fun InlineTrackDownload(trackId: String, savedLocally: Boolean, available: Boolean = true, onClick: () -> Unit) {
     val download = LocalTrackDownloads.current[trackId]
     val saved = savedLocally || download?.state == "COMPLETED"
     val preparing = trackId in LocalPreparingDownloads.current
@@ -55,7 +55,8 @@ internal fun InlineTrackDownload(trackId: String, savedLocally: Boolean, onClick
         active -> listOfNotNull(stringResource(R.string.music_downloading), transfer?.let { transferredSize(it) }).joinToString(" · ")
         else -> stringResource(R.string.action_download)
     }
-    IconButton(onClick = onClick, enabled = !saved && !active, modifier = Modifier.size(48.dp).semantics { contentDescription = label }) {
+    IconButton(onClick = onClick, enabled = available && !saved && !active,
+        modifier = Modifier.size(48.dp).semantics { contentDescription = label }) {
         if (active) DownloadProgressRing(transfer?.fraction, Modifier.size(40.dp), running = preparing || download?.state == "DOWNLOADING")
         else AutPlayPlatformIcon(if (saved) AutPlayIcon.Downloaded else AutPlayIcon.Download, null, Modifier.size(24.dp),
             tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)

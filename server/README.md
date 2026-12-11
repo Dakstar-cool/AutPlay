@@ -1,5 +1,9 @@
 # AutPlay CPU server foundation
 
+For Sona 1.1.6, see the [release notes](../docs/release/RELEASE_NOTES_1.1.6.md), [metadata worker](../docs/operations/METADATA_WORKER.md) and [Wave room protocol and checks](../docs/development/WAVE_ROOMS.md).
+
+## Foundation history
+
 This directory contains the P01 package boundaries, P02 PostgreSQL persistence foundation, and P03 CPU-only runtime foundation. It includes typed SQLAlchemy 2 row mappings, Alembic revisions `0001` through `0010`, a FastAPI application factory, validated runtime settings, structured redacted logs/metrics, owner/device session services, and a PostgreSQL lease worker.
 
 The physical contract remains `docs/design/AutPlay_PostgreSQL_Schema_v1.sql`, and P03 adds no migration: the single head is still `0010_indexes_privileges`. Runtime repositories reuse the existing `account.user_session` and `jobs.*` tables. Refresh bearer values are opaque and only their SHA-256 digests are persisted.

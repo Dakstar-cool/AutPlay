@@ -5,6 +5,8 @@ name. A newer date does not automatically make a report authoritative for a diff
 
 ## Current entry points
 
+- [AutPlay 1.1.6](RELEASE_NOTES_1.1.6.md) covers the Android player, library and rooms and the corresponding Sona changes. [Plan and device checks](../design/explorations/AutPlay_1.1.6_Plan.md).
+
 - [AutPlay 1.1.1](RELEASE_NOTES_1.1.1.md) covers the Android library, playlist editing, account history, Sona import and Jamendo downloads. The developer section records changes that affect integration and deployment.
 - [AutPlay 1.0.11](RELEASE_NOTES_1.0.11.md) describes the Android, Mac Community and Sona server release.
 - [AutPlay 1.0.8](RELEASE_NOTES_1.0.8.md) describes the public Android 1.0.8 release,

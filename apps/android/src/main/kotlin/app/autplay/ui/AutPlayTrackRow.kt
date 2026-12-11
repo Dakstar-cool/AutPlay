@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -21,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
@@ -28,6 +31,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +43,22 @@ import androidx.compose.ui.unit.dp
 import app.autplay.application.artist.musicDisplayCredit
 import app.autplay.application.artist.musicDisplayTitle
 import app.autplay.R
+
+@Composable
+internal fun <T> TrackPreviewCarousel(
+    tracks: List<T>,
+    trackKey: (T) -> String,
+    modifier: Modifier = Modifier,
+    trackRow: @Composable (T) -> Unit,
+) {
+    LazyRow(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        items(tracks.take(12).chunked(3), key = { trackKey(it.first()) }) { column ->
+            Column(Modifier.fillParentMaxWidth(.9f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                column.forEach { trackRow(it) }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun AutPlayTrackRow(
@@ -52,11 +74,12 @@ internal fun AutPlayTrackRow(
     showPlayIcon: Boolean = true,
     artistLinks: (@Composable () -> Unit)? = null,
     artworkReleaseMbid: String? = null,
+    containerColor: Color = if (selected) MaterialTheme.colorScheme.primaryContainer else AutPlayTokens.colors.raisedSurface,
     actions: (@Composable () -> Unit)? = null,
 ) {
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else AutPlayTokens.colors.raisedSurface,
+        color = containerColor,
     ) {
         val playAction = if (onPlay == null) Modifier else Modifier.clickable(
             enabled = playEnabled,
@@ -100,7 +123,9 @@ internal fun ArtistCreditLine(artists: List<Pair<String, DetailTarget>>, onOpen:
     val credit = buildAnnotatedString {
         artists.forEachIndexed { index, (name, target) ->
             if (index > 0) append(", ")
-            withLink(LinkAnnotation.Clickable(target.stableId) { onOpen(target) }) { append(musicDisplayCredit(name)) }
+            withLink(LinkAnnotation.Clickable(target.stableId, TextLinkStyles(style = SpanStyle(textDecoration = TextDecoration.None))) {
+                onOpen(target)
+            }) { append(musicDisplayCredit(name)) }
         }
     }
     Text(credit, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary,
@@ -110,12 +135,13 @@ internal fun ArtistCreditLine(artists: List<Pair<String, DetailTarget>>, onOpen:
 @Composable
 internal fun TrackActionsMenu(
     modifier: Modifier = Modifier,
+    label: Int = R.string.ui_library_refresh_track_actions,
     content: @Composable (dismiss: () -> Unit) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { expanded = true }, modifier = modifier.size(48.dp)) {
-            Icon(painterResource(R.drawable.ic_autplay_more_vertical), stringResource(R.string.ui_library_refresh_track_actions))
+            Icon(painterResource(R.drawable.ic_autplay_more_vertical), stringResource(label))
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             content { expanded = false }

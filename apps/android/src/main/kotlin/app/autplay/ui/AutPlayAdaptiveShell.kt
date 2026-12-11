@@ -120,7 +120,6 @@ public fun AutPlayAdaptiveShell(
                     destination = selectedDestination,
                     canNavigateBack = canNavigateBack,
                     onNavigateBack = onNavigateBack,
-                    onListenTogether = { onDestinationSelected(UiDestination.WaveRooms) },
                     onSettingsClick = onSettingsClick,
                     activeArtistDownloadCount = activeArtistDownloadCount,
                     onDownloadsClick = { onDestinationSelected(UiDestination.Downloads) },
@@ -341,7 +340,6 @@ private fun AutPlayTopBar(
     destination: UiDestination,
     canNavigateBack: Boolean,
     onNavigateBack: () -> Unit,
-    onListenTogether: () -> Unit,
     onSettingsClick: () -> Unit,
     activeArtistDownloadCount: Int,
     onDownloadsClick: () -> Unit,
@@ -362,9 +360,8 @@ private fun AutPlayTopBar(
         navigationIcon = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 AutPlayIconButton(
-                    UiDestination.WaveRooms.icon, UiDestination.WaveRooms.labelRes, onListenTogether,
-                    modifier = Modifier.testTag("home-listen-together"),
-                    enabled = destination != UiDestination.WaveRooms,
+                    AutPlayIcon.Profile, R.string.action_open_profile_settings, onSettingsClick,
+                    modifier = Modifier.testTag("open-profile-settings"),
                 )
                 if (canNavigateBack && destination != UiDestination.Home) {
                     AutPlayIconButton(AutPlayIcon.Back, R.string.action_back, onNavigateBack)
@@ -380,7 +377,6 @@ private fun AutPlayTopBar(
                         modifier = Modifier.testTag("active-artist-downloads"))
                 }
             }
-            AutPlayIconButton(AutPlayIcon.Settings, R.string.action_open_profile_settings, onSettingsClick)
         },
         colors = TopAppBarDefaults.topAppBarColors(
             containerColor = containerColor,
@@ -421,7 +417,7 @@ private fun topBarTitle(destination: UiDestination): Int = when (destination) {
     UiDestination.Home -> R.string.app_name
     UiDestination.Search -> R.string.nav_search
     UiDestination.Library -> R.string.library_title
-    UiDestination.Settings -> R.string.app_name
+    UiDestination.Settings -> R.string.settings_screen_title
     else -> destination.labelRes
 }
 
@@ -437,7 +433,7 @@ private fun RailNavigationItem(
         selected = destination == selectedDestination,
         onClick = { onDestinationSelected(destination) },
         icon = { DestinationIcon(destination, unreadSyncConflicts) },
-        label = if (destination in UiDestination.compactNavigation || destination == UiDestination.WaveRooms) null else { { Text(label, maxLines = 1) } },
+        label = if (destination in UiDestination.compactNavigation) null else { { Text(label, maxLines = 1) } },
     )
 }
 

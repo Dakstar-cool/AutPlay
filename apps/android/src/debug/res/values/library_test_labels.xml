@@ -6,8 +6,6 @@
     <string name="home_recently_added">Recently added</string>
     <string name="home_playlists">Playlists</string>
     <string name="home_offline_ready">Offline ready</string>
-    <string name="search_local_scope">Local</string>
-    <string name="search_vault_scope">Vault</string>
     <string name="search_vault_empty">No matching items in the personal Vault.</string>
     <string name="library_filter_unavailable">Unavailable</string>
     <string name="expanded_queue_title">Up next</string>

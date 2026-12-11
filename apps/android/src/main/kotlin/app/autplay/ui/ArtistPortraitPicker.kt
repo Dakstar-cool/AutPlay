@@ -81,14 +81,16 @@ internal fun ArtistPortraitEditButton(
     var show by remember(binding, editableTarget) { mutableStateOf(false) }
     var fixed by remember(binding, editableTarget) { mutableStateOf(false) }
     if (!fixed && !locked) {
-        AutPlayIconButton(
-            icon = AutPlayIcon.Edit,
-            labelRes = R.string.artist_portrait_choose,
-            onClick = { show = true },
-            modifier = modifier.background(MaterialTheme.colorScheme.surface, CircleShape)
-                .testTag("artist-portrait-edit"),
-            tint = MaterialTheme.colorScheme.onSurface,
-        )
+        Box(modifier) {
+            TrackActionsMenu(Modifier.background(MaterialTheme.colorScheme.surface, CircleShape)
+                .testTag("artist-portrait-menu")) { dismiss ->
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Text(stringResource(R.string.artist_portrait_choose)) },
+                    onClick = { dismiss(); show = true },
+                    modifier = Modifier.testTag("artist-portrait-edit"),
+                )
+            }
+        }
     }
     if (show) ArtistPortraitPicker(
         binding, editableTarget, alternate.takeIf { editableTarget == target },

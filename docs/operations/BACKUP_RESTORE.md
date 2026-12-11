@@ -114,8 +114,9 @@ supply an arbitrary Windows path.
 3. Restore with `pg_restore --exit-on-error --no-owner`.
 4. Restore/copy Vault objects only under the configured root; reject links and path traversal.
 5. Verify Alembic head, row counts and every manifest byte size/SHA-256 against database metadata.
-6. Run Vault reconciliation. Missing/corrupt replicas become unavailable/quarantined; logical
-   Tracks and user library intent are not deleted.
+6. Keep the restored instance offline if a manifest object is missing or fails verification.
+   Recover the affected bytes from a verified copy and repeat verification. Inventory protects
+   registered CAS objects and can retire unreferenced objects.
 7. Rebuild declared derived indexes, run auth/new-client bootstrap plus stream/sync smoke, and only
    then consider switching production routing.
 
@@ -127,8 +128,8 @@ uv run --project server --frozen python scripts/p14_drill.py
 
 The command uses two independently named, loopback-only disposable Compose projects, a generated
 temporary Vault root and a 100,000-record catalog. It verifies production Vault publication,
-restore, reconciliation and corruption quarantine, then removes scoped containers, networks and
-volumes. Its detailed JSON output is kept as ignored local operator release evidence and is not
+restore and inventory ownership. A same-size edit must fail the SHA-256 check and the ordinary
+range read. The drill then removes its containers, networks and volumes. Its detailed JSON output is kept as ignored local operator release evidence and is not
 committed.
 
 ## Authorized R1B source preflight

@@ -241,9 +241,9 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                                 else MaterialTheme.colorScheme.outline)
                     }
                 }
-                if (!iconOnly && (vaultMode || caption != null || estimate != null)) Column {
+                if (!iconOnly && ((vaultMode && !artistDownload) || caption != null || estimate != null)) Column {
                     val captionColor = if (compact) foreground else Color.Unspecified
-                    if (vaultMode) Text(stringResource(R.string.catalog_download_artist_vault_label),
+                    if (vaultMode && !artistDownload) Text(stringResource(R.string.catalog_download_artist_vault_label),
                         style = MaterialTheme.typography.labelSmall, color = captionColor)
                     if (caption != null) Text(caption, style = MaterialTheme.typography.labelSmall, color = captionColor)
                     if (estimate != null) Text(estimate, style = MaterialTheme.typography.labelSmall, color = captionColor)

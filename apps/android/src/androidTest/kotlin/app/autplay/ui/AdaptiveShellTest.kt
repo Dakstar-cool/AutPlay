@@ -99,10 +99,10 @@ class AdaptiveShellTest {
             }
         }
 
-        composeRule.onNodeWithContentDescription(context.getString(R.string.nav_search)).performClick()
+        composeRule.onNodeWithContentDescription(context.getString(R.string.nav_wave_rooms)).performClick()
         val navigationBounds = composeRule.onNodeWithTag("compact-navigation").getUnclippedBoundsInRoot()
         assertEquals(61f, (navigationBounds.bottom - navigationBounds.top).value, 0.5f)
-        composeRule.onNodeWithText("route:search").assertIsDisplayed()
+        composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
         composeRule.onNodeWithContentDescription(context.getString(R.string.nav_library)).performClick()
         composeRule.onNodeWithText("route:library").assertIsDisplayed()
         composeRule.onNodeWithContentDescription(context.getString(R.string.action_open_profile_settings)).performClick()
@@ -110,12 +110,12 @@ class AdaptiveShellTest {
     }
 
     @Test
-    fun phoneHeaderOpensRoomsAndReturnsToThePreviousScreen() = verifyHeaderNavigation(320)
+    fun phoneNavigationOpensRoomsAndSettings() = verifyRoomsNavigation(320)
 
     @Test
-    fun tabletHeaderOpensRoomsAndReturnsToThePreviousScreen() = verifyHeaderNavigation(900)
+    fun tabletNavigationOpensRoomsAndSettings() = verifyRoomsNavigation(900)
 
-    private fun verifyHeaderNavigation(widthDp: Int) {
+    private fun verifyRoomsNavigation(widthDp: Int) {
         composeRule.setContent {
             DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(widthDp.dp, 640.dp))) {
                 AutPlayTheme {
@@ -144,29 +144,21 @@ class AdaptiveShellTest {
             }
         }
 
-        val together = composeRule.onNodeWithTag("home-listen-together")
+        val together = composeRule.onNodeWithContentDescription(context.getString(R.string.nav_wave_rooms))
+        val home = composeRule.onNodeWithContentDescription(context.getString(R.string.nav_home))
         val settings = composeRule.onNodeWithContentDescription(context.getString(R.string.action_open_profile_settings))
         val back = composeRule.onNodeWithContentDescription(context.getString(R.string.action_back))
-        val rooms = together.assertIsDisplayed().fetchSemanticsNode()
-        assertEquals(listOf(context.getString(R.string.nav_wave_rooms)), rooms.config[SemanticsProperties.ContentDescription])
-        assertTrue(SemanticsProperties.Text !in rooms.config)
-        val position = rooms.boundsInRoot
-        assertEquals(position.width, position.height, 1f)
-        val menu = settings.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        assertTrue(position.right < menu.left)
-        assertEquals(position.center.y, menu.center.y, 1f)
-
+        composeRule.onNodeWithContentDescription(context.getString(R.string.nav_search)).assertDoesNotExist()
+        val position = together.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val homePosition = home.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(if (widthDp < 600) position.right <= homePosition.left else position.bottom <= homePosition.top)
         together.performClick()
         composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
-        together.assertIsDisplayed().assertIsNotEnabled()
-        assertEquals(position, together.fetchSemanticsNode().boundsInRoot)
-        assertEquals(menu, settings.fetchSemanticsNode().boundsInRoot)
         settings.performClick()
         composeRule.onNodeWithText("route:settings").assertIsDisplayed()
-        assertEquals(position, together.fetchSemanticsNode().boundsInRoot)
         back.performClick()
         composeRule.onNodeWithText("route:wave-rooms").assertIsDisplayed()
-        back.performClick()
+        home.performClick()
         composeRule.onNodeWithText("open-player").performClick()
         composeRule.onNodeWithTag("player-listen-together").assertDoesNotExist()
         settings.performClick()

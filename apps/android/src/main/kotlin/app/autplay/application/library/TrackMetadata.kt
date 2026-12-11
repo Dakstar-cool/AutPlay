@@ -14,8 +14,11 @@ data class TrackMetadata(val revision: Long, val state: String, val fields: Json
     fun text(name: String, fallback: String? = null): String? = if (fields.containsKey(name))
         (fields[name] as? JsonPrimitive)?.contentOrNull else fallback
 
-    fun genres(): List<String> {
-        val values = fields["genres"] as? JsonArray ?: return emptyList()
+    fun genres(): List<String> = tags("genres")
+    fun moods(): List<String> = tags("moods")
+
+    private fun tags(key: String): List<String> {
+        val values = fields[key] as? JsonArray ?: return emptyList()
         if (values.size > 12) return emptyList()
         return values.mapNotNull { value ->
             (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {
