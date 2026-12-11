@@ -126,14 +126,16 @@ def test_tag_or_digest_mismatch_preserves_draft(draft: Draft, files: list[Path])
     assert draft.release["isDraft"]
 
 
-def test_android_and_sona_release_has_an_exact_two_file_set() -> None:
-    allowed = publisher.packages("v1.1.5", prerelease=False)
-    files = {"autplay-1.1.5-production.apk", "autplay-server-v1.1.5.docker.tar.gz"}
+@pytest.mark.parametrize("version", ["1.1.5", "1.1.6"])
+def test_android_and_sona_release_has_an_exact_two_file_set(version: str) -> None:
+    allowed = publisher.packages(f"v{version}", prerelease=False)
+    apk = f"autplay-{version}-production.apk"
+    files = {apk, f"autplay-server-v{version}.docker.tar.gz"}
     publisher.validate_names(files, allowed, False)
     with pytest.raises(ValueError, match="Unexpected release downloads"):
-        publisher.validate_names(files | {"autplay-1.1.5-macos-arm64.dmg"}, allowed, False)
+        publisher.validate_names(files | {f"autplay-{version}-macos-arm64.dmg"}, allowed, False)
     with pytest.raises(ValueError, match="Missing release packages"):
-        publisher.validate_names({"autplay-1.1.5-production.apk"}, allowed, False)
+        publisher.validate_names({apk}, allowed, False)
 
 
 def test_prerelease_accepts_signed_clients_and_one_server_distribution() -> None:
