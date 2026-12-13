@@ -72,13 +72,14 @@ class PlaybackServiceLifecycleTest {
         }
 
     @Test fun backgroundPlaybackKeepsControlsAndPreloadsTheNextCurrentArtist() = runBlocking {
-        val fixture = Fixture(2)
+        // The service warms the current artist and three distinct successors.
+        val fixture = Fixture(5)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val presentationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val artistPort = RoomArtistCatalogPort(fixture.database)
         var adapter: PlaybackPresentationAdapter? = null
         try {
-            fixture.start(listOf("readable", "readable")) {
+            fixture.start(List(fixture.tracks.size) { "readable" }) {
                 val dao = fixture.database.libraryDao()
                 for (trackId in fixture.tracks) {
                     val track = requireNotNull(dao.trackRef(trackId))
@@ -96,24 +97,35 @@ class PlaybackServiceLifecycleTest {
                     ActiveQueueContextRepository.fromDatabase(fixture.database, presentationScope),
                 )
             }.also { adapter = it }
-            val secondArtist = withTimeout(5_000) {
-                artistPort.observeTrackArtists(artistScope(null), fixture.tracks[1]).first { it.isNotEmpty() }.single()
+            val artists = withTimeout(5_000) {
+                fixture.tracks.map { trackId ->
+                    artistPort.observeTrackArtists(artistScope(null), trackId).first { it.isNotEmpty() }.single()
+                }
             }
+            assertEquals(5, artists.map { it.key }.toSet().size)
+            val secondArtist = artists[1]
+            val fifthArtist = artists[4]
+            val pages = fixture.main { AutPlayRuntime.artistPages(context) }
             fixture.await("first track ready") {
                 presentation.state.value.let {
                     it.localTrackRefId == fixture.tracks[0] && it.isPlaying && it.controls == PlaybackControlGate.Allowed
                 }
             }
+            fixture.await("current artist and three successors preloaded") {
+                fixture.main { artists.take(4).all { pages.page(null, it.key)?.completedRevision != null } }
+            }
             fixture.main {
                 owner.lifecycle.currentState = Lifecycle.State.CREATED
                 assertEquals(PlaybackConnectionState.Connected, presentation.state.value.connection)
-                assertNull(AutPlayRuntime.artistPages(context).page(null, secondArtist.key))
+                assertEquals(fixture.tracks[0], presentation.state.value.localTrackRefId)
+                assertNull(pages.page(null, fifthArtist.key))
             }
             fixture.owner.dispatch(PlaybackCommand.Next)
-            fixture.await("second track and preloaded artist while stopped") {
+            fixture.await("second track and newly preloaded fifth artist while stopped") {
                 fixture.main {
                     presentation.state.value.let { it.localTrackRefId == fixture.tracks[1] && it.isPlaying } &&
-                        AutPlayRuntime.artistPages(context).page(null, secondArtist.key)?.completedRevision != null
+                        pages.page(null, secondArtist.key)?.completedRevision != null &&
+                        pages.page(null, fifthArtist.key)?.completedRevision != null
                 }
             }
             fixture.await("second track controls ready") { presentation.state.value.controls == PlaybackControlGate.Allowed }
