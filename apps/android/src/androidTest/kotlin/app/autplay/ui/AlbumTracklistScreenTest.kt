@@ -30,6 +30,13 @@ private fun AlbumTestSurface(content: @androidx.compose.runtime.Composable () ->
     }
 }
 
+// The center of a narrow row can be inside the trailing Add button.
+internal fun SemanticsNodeInteractionsProvider.tapAlbumTrackCover(tag: String) {
+    onNodeWithTag(tag).assertIsEnabled().assertHasClickAction()
+    onNodeWithTag("$tag-cover", useUnmergedTree = true)
+        .assertIsDisplayed().performTouchInput { click() }
+}
+
 class AlbumTracklistScreenTest {
     @get:Rule val compose = createComposeRule()
 
@@ -69,7 +76,7 @@ class AlbumTracklistScreenTest {
         assertCentered(19)
         focused(19).assert(active)
         val position = focused(20).getUnclippedBoundsInRoot()
-        focused(20).performClick()
+        compose.tapAlbumTrackCover("album-track-row-20")
         list.assertIsDisplayed()
         focused(19).assert(!active)
         focused(20).assert(active)
@@ -124,7 +131,7 @@ class AlbumTracklistScreenTest {
         compose.onNodeWithText(likeLabel).assertDoesNotExist()
         val list = compose.onNodeWithTag("collection-details")
         list.performScrollToNode(hasTestTag("edition-position-0"))
-        compose.onNodeWithTag("edition-position-0").performClick()
+        compose.tapAlbumTrackCover("edition-position-0")
         compose.runOnIdle { assertEquals("local", played) }
         list.performScrollToNode(hasTestTag("edition-position-1"))
         compose.onNodeWithContentDescription(context.getString(R.string.album_printed_position, "B1"),
@@ -227,7 +234,8 @@ class AlbumTracklistScreenTest {
         list.performScrollToNode(hasTestTag("edition-position-1"))
         val tag = "edition-position-1"
         compose.onNodeWithTag(tag).assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,
-            context.getString(R.string.album_current_track))).performClick()
+            context.getString(R.string.album_current_track)))
+        compose.tapAlbumTrackCover(tag)
         compose.onNode(hasContentDescription(context.getString(R.string.action_download)) and
             hasAnyAncestor(hasTestTag(tag)), useUnmergedTree = true).performClick()
         compose.onNodeWithTag("$tag-like").performClick().assertIsSelected()

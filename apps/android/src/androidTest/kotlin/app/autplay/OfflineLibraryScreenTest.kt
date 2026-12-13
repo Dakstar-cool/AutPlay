@@ -3819,17 +3819,26 @@ class OfflineLibraryScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         openLibrary()
         composeRule.onNodeWithTag("library-tab-Review").assertDoesNotExist()
-        waitForNavigation(defaultStrings.getString(R.string.nav_home)).performClick()
-        val openReview = hasText(defaultStrings.getString(R.string.home_problems_open)) and hasClickAction()
-        composeRule.onNodeWithTag("home-product-list").performScrollToNode(openReview)
-        composeRule.onNode(openReview).performClick()
-        composeRule.onNodeWithTag("library-product-list").assertDoesNotExist()
-        val importSummary = defaultStrings.getString(R.string.import_summary, 1)
+        androidx.test.espresso.Espresso.pressBack()
         composeRule.waitUntil(timeoutMillis = 10_000) {
-            composeRule.onAllNodesWithText(importSummary).fetchSemanticsNodes().isNotEmpty()
+            composeRule.onNodeWithTag("library-import").isDisplayed()
         }
+        composeRule.onNodeWithTag("library-import").performClick()
+        val openReview = hasText(defaultStrings.getString(R.string.nav_import_review)) and hasClickAction()
+        composeRule.waitUntil(timeoutMillis = 10_000) {
+            composeRule.onAllNodes(openReview).fetchSemanticsNodes().size == 1
+        }
+        composeRule.onNode(openReview).performScrollTo().assertIsDisplayed().performClick()
+        val importSummary = defaultStrings.getString(R.string.import_summary, 1)
+        val reviewItem = defaultStrings.getString(R.string.import_review_item)
+        composeRule.waitUntil(timeoutMillis = 10_000) {
+            composeRule.onAllNodesWithText(importSummary).fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithText(reviewItem).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("library-product-list").assertDoesNotExist()
+        composeRule.onNodeWithTag("library-overview-list").assertDoesNotExist()
         composeRule.onNodeWithText(importSummary).performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText(defaultStrings.getString(R.string.import_review_item)).performScrollTo().performClick()
+        composeRule.onNodeWithText(reviewItem).performScrollTo().performClick()
         val conflict = defaultStrings.getString(R.string.import_candidate_conflict)
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText(conflict).fetchSemanticsNodes().isNotEmpty()
