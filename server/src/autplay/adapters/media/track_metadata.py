@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from autplay.adapters.media.audio_mood import infer_moods
 from autplay.adapters.media.tools import SubprocessExecutableRunner
 from autplay.domain.track_metadata import (
     MUZMO_PLACEHOLDER_ARTWORK_SHA256,
@@ -52,6 +54,10 @@ def fields_from_tags(tags: dict[str, object]) -> MetadataFields:
                 continue
         if key == "genre":
             target, value = "genres", [str(value)]
+        if key in {"mood", "moods", "tmoo"} and isinstance(value, str):
+            target, value = "moods", [s.strip() for s in re.split(r"[;,\x00]", value) if s.strip()]
+        if target == "moods" and not value:
+            continue
         if target:
             try:
                 result.update(validate_fields({target: value}))
@@ -79,7 +85,7 @@ class FfmpegMetadataReader:
     def __init__(self, runner: ExecutableRunner) -> None:
         self.runner = runner
 
-    def read(self, path: Path) -> EmbeddedMetadata:
+    def read(self, path: Path, *, analyze_moods: bool = False) -> EmbeddedMetadata:
         probe = self.runner.run(
             [
                 "ffprobe",
@@ -132,7 +138,13 @@ class FfmpegMetadataReader:
             # The player can switch between streams in a multi-audio container.
             audio_count = sum(stream.get("codec_type") == "audio" for stream in streams)
             loudness = self._measure_loudness(path) if audio_count == 1 else None
-            return EmbeddedMetadata(fields_from_tags(tags), art, duration_ms, loudness)
+            fields = fields_from_tags(tags)
+            inferred = (
+                infer_moods(self.runner, path, duration_ms)
+                if analyze_moods and duration_ms and audio_count == 1 and not fields.get("moods")
+                else ()
+            )
+            return EmbeddedMetadata(fields, art, duration_ms, loudness, inferred)
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise MetadataProviderError("metadata_tags_invalid", retryable=False) from error
 

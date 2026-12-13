@@ -146,7 +146,10 @@ def test_yandex_shared_favorites_reconcile_full_count_and_confirm(database_url: 
     def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
         assert provider == "yandex" and token is None
         if path == "/users/7/likes/tracks":
-            return {"result": {"library": {"tracks": [{"id": str(i)} for i in range(liked)]}}}
+            marks = [{"id": str(i)} for i in range(liked)]
+            marks[0]["timestamp"] = "2020-01-01T03:00:00+03:00"
+            marks[-1]["timestamp"] = "2020-01-01T00:00:00.001Z"
+            return {"result": {"library": {"tracks": marks}}}
         assert path.startswith("/playlist/lk.")
         return {
             "result": {
@@ -187,6 +190,11 @@ def test_yandex_shared_favorites_reconcile_full_count_and_confirm(database_url: 
     assert repeated["import_job_id"] == saved["import_job_id"]
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(UserTrackPreferenceRow)) == liked
+        date = UserTrackPreferenceRow.liked_at_ms
+        assert list(session.scalars(select(date).where(date.is_not(None)).order_by(date))) == [
+            1_577_836_800_000,
+            1_577_836_800_001,
+        ]
         assert session.scalar(select(func.count()).select_from(PlaylistEntryRow)) == 0
         assert (
             session.scalar(

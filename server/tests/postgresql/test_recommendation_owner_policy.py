@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4, uuid7
 
+import pytest
 from autplay.adapters.postgresql.models import LibraryEntryRow, UserAccountRow, UserTrackRefRow
 from autplay.adapters.postgresql.recommendations import SqlAlchemyRecommendationRuntime
 from autplay.adapters.postgresql.vault_runtime import PostgresVaultRuntime
@@ -13,12 +14,21 @@ from autplay.application.recommendations import (
     StaticRecommendationVersionRegistry,
     baseline_pipeline_definition,
 )
+from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.recommendations import RecommendationQuery, RecommendationSurface
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
+from .test_recommendation_runtime import _seed_many_candidates
 
-def test_owner_review_verified_audio_serving_and_frozen_replay(database_url: str) -> None:
+
+@pytest.mark.parametrize(
+    ("policy", "pipeline", "same_artist"),
+    [("2", "2", False), ("6", "5", False), ("6", "5", True)],
+)
+def test_owner_review_verified_audio_serving_and_frozen_replay(
+    database_url: str, policy: str, pipeline: str, same_artist: bool
+) -> None:
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, expire_on_commit=False)
     owner, other, ref_id, object_id, variant_id = (uuid4() for _ in range(5))
@@ -83,11 +93,43 @@ def test_owner_review_verified_audio_serving_and_frozen_replay(database_url: str
             assert PostgresVaultRuntime(session).resolve_owner_playback_variant(owner, ref_id) == (
                 variant_id
             )
-        runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="2")
+            if policy == "6":
+                # The owner's only verified offline recording predates a bulk import.
+                session.execute(
+                    text(
+                        "UPDATE library.library_entry SET added_at=now()-interval '1 day' "
+                        "WHERE user_track_ref_id=:ref"
+                    ),
+                    {"ref": ref_id},
+                )
+                principal = Principal(owner, uuid4(), uuid4(), AccountRole.USER)
+                _seed_many_candidates(session, principal, count=1024)
+                if same_artist:
+                    # The verified recording is the last ordinary slot. The oldest
+                    # import belongs to another artist but cannot play offline.
+                    session.execute(
+                        text(
+                            "UPDATE library.library_entry "
+                            "SET added_at=now()-interval '1022.5 seconds' "
+                            "WHERE user_track_ref_id=:ref"
+                        ),
+                        {"ref": ref_id},
+                    )
+                    session.execute(
+                        text(
+                            "UPDATE catalog.recording r "
+                            "SET artist_credit_id=verified.artist_credit_id "
+                            "FROM p11_candidates p, catalog.recording verified "
+                            "WHERE verified.recording_id=:verified AND p.n>1 "
+                            "AND r.recording_id=p.recording_id"
+                        ),
+                        {"verified": recording},
+                    )
+        runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version=policy)
         service = RecommendationService(
             snapshots=runtime,
             traces=runtime,
-            registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition("2")),
+            registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition(pipeline)),
             ids=uuid7,
             clock=lambda: datetime.now(UTC),
         )
@@ -95,10 +137,12 @@ def test_owner_review_verified_audio_serving_and_frozen_replay(database_url: str
         response = service.recommend(query)
         assert [item.recording_id for item in response.items] == [recording]
         snapshot = runtime.load(owner, response.request.snapshot.snapshot_id)
-        assert snapshot is not None and snapshot.policy_version == "2"
-        assert snapshot.tracks[0].identity_status == "PROVISIONAL"
-        assert snapshot.tracks[0].owner_identity_decision_id is not None
-        assert snapshot.tracks[0].verified_audio_variant_id == variant_id
+        assert snapshot is not None and snapshot.policy_version == policy
+        assert len(snapshot.tracks) == (1024 if policy == "6" else 1)
+        owned = next(track for track in snapshot.tracks if track.recording_id == recording)
+        assert owned.identity_status == "PROVISIONAL"
+        assert owned.owner_identity_decision_id is not None
+        assert owned.verified_audio_variant_id == variant_id
         assert (
             RecommendationPipelineRunner().run(query, snapshot, baseline_pipeline_definition())
             == ()
@@ -128,9 +172,8 @@ def test_owner_review_verified_audio_serving_and_frozen_replay(database_url: str
                 ),
                 {"id": ref_id},
             )
-        assert (
-            runtime.capture(owner, retained_until=datetime.now(UTC) + timedelta(days=1)).tracks
-            == ()
-        )
+        remaining = runtime.capture(owner, retained_until=datetime.now(UTC) + timedelta(days=1))
+        assert len(remaining.tracks) == (1024 if policy == "6" else 0)
+        assert all(track.recording_id != recording for track in remaining.tracks)
     finally:
         engine.dispose()

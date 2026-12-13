@@ -11,6 +11,7 @@ from uuid import UUID
 
 from sqlalchemy import exists, select
 
+from autplay.adapters.jamendo_moods import jamendo_moods
 from autplay.adapters.postgresql.catalog_images import (
     edition_artwork_key,
     group_artwork_key,
@@ -18,6 +19,8 @@ from autplay.adapters.postgresql.catalog_images import (
 )
 from autplay.adapters.postgresql.models import InternetAcquisitionRow
 from autplay.adapters.postgresql.models.catalog import RecordingRow
+from autplay.adapters.postgresql.models.discovery import DiscoveryCandidateRow
+from autplay.adapters.postgresql.models.identity import SourceProviderRow
 from autplay.adapters.public_track_metadata import MusicBrainzMetadataProvider
 from autplay.application.job_worker import JobExecutionContext
 from autplay.application.metadata_projection import coherent_performance
@@ -33,6 +36,7 @@ from autplay.domain.metadata_execution import MetadataAudioTarget
 from autplay.domain.original_artwork import original_artwork_source
 from autplay.domain.recovery_artwork import selected_group_art
 from autplay.domain.track_metadata import (
+    AUDIO_MOOD_VERSION,
     FieldEvidence,
     MetadataCandidate,
     MetadataQuery,
@@ -114,6 +118,41 @@ class TrackMetadataHandler:
             self._acquisition_sha256 = acquisition_sha256(row.document)
             raw_native = row.document.get("acquisition_evidence")
             native = parse_source_metadata(raw_native) if raw_native else None
+            # Specific acquisition or interactive refresh only. Old and sweep jobs have no
+            # matching generation, even if a previous request analysed this same recording.
+            proof = doc.provenance.get("moods")
+            analyze_moods = (
+                row.document.get("mood_analysis_generation") == generation
+                and AUDIO_MOOD_VERSION not in (row.document.get("withdrawn_mood_versions") or ())
+                and not (proof and (proof.locked or proof.source == "USER"))
+                and not (native and native.fields.get("moods"))
+            )
+            # Reuse completed mood analysis when retrying a failed catalogue request.
+            # An empty analysis is a completed result too.
+            analyze_audio = analyze_moods and not (
+                self.audio is not None
+                and row.document.get("audio_variant_id") == str(self.audio.audio_variant_id)
+                and row.document.get("audio_mood_generation") == generation
+                and row.document.get("audio_mood_version") == AUDIO_MOOD_VERSION
+                and "audio_moods_v1" in row.document
+            )
+            discovery_track = None
+            if analyze_moods and native is None and self.audio is not None:
+                discovery_track = session.scalar(
+                    select(DiscoveryCandidateRow.provider_track_id)
+                    .join(
+                        SourceProviderRow,
+                        SourceProviderRow.provider_id == DiscoveryCandidateRow.provider_id,
+                    )
+                    .where(
+                        DiscoveryCandidateRow.user_id == ref.user_id,
+                        DiscoveryCandidateRow.user_track_ref_id == ref_id,
+                        DiscoveryCandidateRow.audio_variant_id == self.audio.audio_variant_id,
+                        DiscoveryCandidateRow.acquisition_state == "READY",
+                        SourceProviderRow.provider_key == "jamendo",
+                    )
+                    .limit(1)
+                )
             internet_origin = bool(
                 session.scalar(
                     select(
@@ -175,7 +214,12 @@ class TrackMetadataHandler:
                 audio_variant_id=self.audio.audio_variant_id,
                 expected_acquisition_sha256=self._acquisition_sha256,
             )
-            embedded = self.work.read_audio()
+            embedded = self.work.read_audio(analyze_moods=analyze_audio)
+            discovery_labels = (
+                jamendo_moods(discovery_track)
+                if discovery_track and not embedded.fields.get("moods")
+                else None
+            )
             measured_duration_ms = embedded.duration_ms
             if embedded.duration_ms is not None:
                 query = replace(query, duration_ms=embedded.duration_ms)
@@ -190,6 +234,14 @@ class TrackMetadataHandler:
                 context,
                 audio_variant_id=self.audio.audio_variant_id,
                 loudness=embedded.loudness,
+                inferred_moods=embedded.inferred_moods if analyze_audio else None,
+                catalogue_moods=(
+                    "mtg_jamendo_audio",
+                    f"{self.audio.audio_variant_id}:{discovery_track}",
+                    discovery_labels,
+                )
+                if discovery_labels is not None
+                else None,
                 fields=embedded.fields,
                 evidence=evidence,
                 artwork=embedded.artwork,
@@ -198,6 +250,11 @@ class TrackMetadataHandler:
             artwork_exists = artwork_exists or embedded.artwork is not None
         native_group: dict[str, object] | None = None
         if native is not None:
+            jamendo_labels = (
+                jamendo_moods(native.source_id)
+                if analyze_moods and native.provider.casefold() == "jamendo"
+                else None
+            )
             native_evidence = FieldEvidence(
                 "SOURCE_NATIVE",
                 f"{native.provider}:{native.source_id}",
@@ -210,6 +267,9 @@ class TrackMetadataHandler:
                 generation,
                 context,
                 fields=native.fields,
+                catalogue_moods=("mtg_jamendo", native.source_id, jamendo_labels)
+                if jamendo_labels is not None
+                else None,
                 evidence=native_evidence,
                 album_group=native_group,
                 expected_acquisition_sha256=self._acquisition_sha256,
@@ -313,6 +373,24 @@ class TrackMetadataHandler:
             need_cover: bool, art_query: MetadataQuery, review: tuple[MetadataCandidate, ...] = ()
         ) -> tuple[ArtMatch, bytes | None, bytes | None] | None:
             nonlocal performance
+            if (
+                analyze_moods
+                and isinstance(effective_recording, str)
+                and isinstance(self.provider, MusicBrainzMetadataProvider)
+                and not effective.get("moods")
+                and "moods" not in effective_document.provenance
+            ):
+                context.raise_if_cancelled()
+                with suppress(MetadataProviderError):
+                    moods = self.provider.recording_moods(effective_recording)
+                    self.service.apply_worker(
+                        ref_id,
+                        generation,
+                        context,
+                        catalogue_moods=("acousticbrainz", effective_recording, moods),
+                        expected_acquisition_sha256=self._acquisition_sha256,
+                    )
+
             if (
                 performance is None
                 and isinstance(effective_recording, str)
@@ -588,7 +666,8 @@ class TrackMetadataHandler:
                 )
         with self.service.sessions.begin() as session:
             _, current = self.service.locked_job(session, ref_id, generation, context)
-            fields = document_from(current).fields
+            effective_document = document_from(current)
+            fields = effective = effective_document.fields
             effective_recording = fields.get("mb_recording_id")
             performance = coherent_performance(current.document)
             original_exists = bool(

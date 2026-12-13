@@ -7,6 +7,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -147,13 +148,96 @@ class PlaybackNetworkRecoveryTest {
         } finally { fixture.close() }
     }
 
-    @Test fun repeatedFailuresExhaustTheServiceBudgetAndStopOpeningTheSource() = runBlocking {
-        val fixture = PlaybackServiceLifecycleTest.Fixture()
-        val requests = AtomicInteger()
+    @Test fun interruptedBodyResumesAtTheMissingRangeBeforeArtworkAndAdvances() = runBlocking {
+        for (withArtwork in listOf(false, true)) interruptedBody(withArtwork)
+    }
+
+    private suspend fun interruptedBody(withArtwork: Boolean) = kotlinx.coroutines.coroutineScope {
+        val fixture = PlaybackServiceLifecycleTest.Fixture(2)
+        val bytes = fixtureBytes()
+        val cut = 64_044 // Four seconds of mono PCM, including the WAV header.
+        val ranges = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val ref = java.util.UUID.randomUUID().toString()
+        val sha = "b".repeat(64)
+        val artwork = "/api/v1/music/user-tracks/$ref/artwork/$sha"
+        val coverRequested = java.util.concurrent.CountDownLatch(1)
+        fun now() = android.os.SystemClock.elapsedRealtime()
         try {
             fixture.vaultServer(object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
-                    requests.incrementAndGet()
+                    if (request.path == artwork) {
+                        coverRequested.countDown()
+                        return MockResponse().setBody("cover")
+                    }
+                    if (request.method == "HEAD") return audioResponse(request, bytes)
+                    ranges += request.getHeader("Range") ?: "full"
+                    if (ranges.size == 1) {
+                        // Announce the full file, then close the TCP connection mid-recording.
+                        return audioResponse(request, bytes, cut)
+                            .throttleBody(16_384, 500, TimeUnit.MILLISECONDS)
+                            .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AT_END)
+                    }
+                    fixture.remoteEntered.countDown()
+                    if (!fixture.remoteRelease.await(12, TimeUnit.SECONDS)) return MockResponse().setResponseCode(503)
+                    return audioResponse(request, bytes)
+                }
+            }, setOf(artwork))
+            val start = now()
+            fixture.start(listOf("vault", "readable"))
+            val platform = fixture.platformController()
+            fixture.await("first decoder progress before the interruption") { fixture.main {
+                fixture.controller!!.let { it.isPlaying && it.currentPosition > 0 && it.currentMediaItemIndex == 0 }
+            } }
+            val first = now() - start
+            val repository = app.autplay.AutPlayRuntime.serverFeatures(
+                InstrumentationRegistry.getInstrumentation().targetContext, fixture.binding())
+            val cover = if (withArtwork) async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                repository.metadataArtwork(ref, sha)
+            } else null
+            fixture.await("the player drains its prefix and buffers on the same entry") { fixture.main {
+                fixture.controller!!.let {
+                    it.currentMediaItem?.mediaId == fixture.entries.first().value &&
+                        it.playbackState == Player.STATE_BUFFERING && it.currentPosition in 3_000L..4_100L
+                }
+            } }
+            val pausedAt = now()
+            val position = fixture.main { fixture.controller!!.currentPosition }
+            assertTrue("missing range not requested: $ranges", fixture.remoteEntered.await(5, TimeUnit.SECONDS))
+            assertTrue("expected range starting at $cut: $ranges", ranges.any { it.startsWith("bytes=$cut-") })
+            assertFalse("cover overtook the missing range", coverRequested.await(300, TimeUnit.MILLISECONDS))
+            fixture.remoteRelease.countDown()
+            fixture.await("progress beyond the break without a second play command") { fixture.main {
+                fixture.controller!!.let {
+                    it.currentMediaItem?.mediaId == fixture.entries.first().value &&
+                        it.isPlaying && it.currentPosition in (position + 100)..5_500L && it.playerError == null
+                }
+            } }
+            val resume = now() - pausedAt
+            if (cover != null) assertEquals("cover", kotlinx.coroutines.withTimeout(5_000) { cover.await() }.decodeToString())
+            assertEquals(2, ranges.size)
+            android.util.Log.i("AutPlayWaveTiming", "artwork=$withArtwork firstProgressMs=$first " +
+                "recoveryMs=$resume stoppedAtMs=$position ranges=$ranges")
+            platform.transportControls.seekTo(39_350)
+            fixture.await("automatic transition after recovery") { fixture.main {
+                fixture.controller!!.let {
+                    it.currentMediaItem?.mediaId == fixture.entries[1].value && it.isPlaying && it.currentPosition > 100
+                }
+            } }
+        } finally {
+            fixture.remoteRelease.countDown()
+            fixture.close()
+        }
+    }
+
+    @Test fun repeatedFailuresExhaustTheServiceBudgetAndStopOpeningTheSource() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture()
+        val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val started = android.os.SystemClock.elapsedRealtime()
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                    requests += "$elapsed ${request.method} ${request.getHeader("Range")} connectionIndex=${request.sequenceNumber}"
                     return MockResponse().setResponseCode(503)
                 }
             })
@@ -162,9 +246,10 @@ class PlaybackNetworkRecoveryTest {
                 PlaybackRuntimeState.state.value.unavailableReason == "NETWORK_RECOVERY_EXHAUSTED" &&
                     fixture.main { fixture.controller?.playWhenReady == false }
             }
-            assertEquals(3 * (1 + PlaybackRecoveryPolicy.MAX_ATTEMPTS), requests.get())
+            val limit = 3 * (1 + PlaybackRecoveryPolicy.MAX_ATTEMPTS)
+            assertEquals("opens: $requests", limit, requests.size)
             delay(2_000)
-            assertEquals(15, requests.get())
+            assertEquals("opens after exhaustion: $requests", limit, requests.size)
         } finally { fixture.close() }
     }
 
@@ -250,7 +335,7 @@ class PlaybackNetworkRecoveryTest {
                 fixture.start(listOf("vault"))
                 fixture.await("HTTP $status failure") { fixture.main { fixture.controller?.playerError != null } }
                 delay(2_000)
-                assertEquals(1, requests.get())
+                assertEquals("HTTP $status opens", 1, requests.get())
             } finally { fixture.close() }
         }
     }

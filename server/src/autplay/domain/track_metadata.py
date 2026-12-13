@@ -40,8 +40,9 @@ TEXT_FIELDS = frozenset(
 DATE_FIELDS = frozenset({"release_date", "original_release_date", "recording_date"})
 ID_FIELDS = frozenset({"mb_recording_id", "mb_release_id", "mb_release_group_id"})
 NUMBER_FIELDS = frozenset({"track_number", "disc_number"})
-EDITABLE_FIELDS = TEXT_FIELDS | DATE_FIELDS | NUMBER_FIELDS | {"genres"}
+EDITABLE_FIELDS = TEXT_FIELDS | DATE_FIELDS | NUMBER_FIELDS | {"genres", "moods"}
 ALL_FIELDS = EDITABLE_FIELDS | ID_FIELDS
+AUDIO_MOOD_VERSION = 6
 CONTRACT_VERSION = "track-metadata-v1"
 NORMALIZATION_VERSION = "lookup-v1"
 MAX_SOURCE_METADATA_BYTES = 16384
@@ -74,16 +75,16 @@ def validate_fields(raw: dict[str, object], *, manual: bool = False) -> Metadata
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 9999:
                 raise ValueError("metadata_number_invalid")
             result[key] = value
-        elif key == "genres":
+        elif key in {"genres", "moods"}:
             if not isinstance(value, list) or len(value) > 12:
-                raise ValueError("metadata_genres_invalid")
-            genres: list[str] = []
+                raise ValueError(f"metadata_{key}_invalid")
+            labels: list[str] = []
             for item in value:
                 if not isinstance(item, str) or not 1 <= len(item.strip()) <= 100:
-                    raise ValueError("metadata_genres_invalid")
-                if item.strip() not in genres:
-                    genres.append(item.strip())
-            result[key] = genres
+                    raise ValueError(f"metadata_{key}_invalid")
+                if item.strip() not in labels:
+                    labels.append(item.strip())
+            result[key] = labels
         elif isinstance(value, str) and 1 <= len(value.strip()) <= 500:
             cleaned = value.strip()
             if any(ord(c) < 32 for c in cleaned):

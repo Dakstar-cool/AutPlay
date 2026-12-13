@@ -19,6 +19,7 @@ import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.application.library.TrackMetadataRepository
 import app.autplay.networkAvailability
+import app.autplay.playback.PlaybackNetworkPriority
 import app.autplay.rememberArtistRanking
 import kotlinx.serialization.json.*
 import java.io.File
@@ -77,10 +78,10 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
         if (!id.matches(Regex("[1-9][0-9]{0,15}"))) return null
     } else if (runCatching { UUID.fromString(id).toString() }.getOrNull() != id) return null
     val context = LocalContext.current
-    val settings = artworkSettings()
-    val user = settings?.activeUserId ?: return null
-    val device = settings?.deviceId ?: return null
-    val profile = settings?.activeServerProfileId ?: return null
+    val settings = artworkSettings() ?: return null
+    val user = settings.activeUserId ?: return null
+    val device = settings.deviceId ?: return null
+    val profile = settings.activeServerProfileId ?: return null
     val name = when {
         discogs -> "discogs-$id"
         else -> id
@@ -99,12 +100,11 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
                 val file = File(directory, name)
                 val missing = File(directory, file.name + ".missing")
                 try {
-                    val lock = downloadLocks[(file.name.hashCode() and Int.MAX_VALUE) % downloadLocks.size]
-                    lock.withLock {
+                    fun showCachedOrMissing(): Boolean {
                         val cached = decodedImages.get(cacheKey)
                         if (cached != null && System.currentTimeMillis() - cached.savedAt in 0 until COVER_TTL) {
                             value = cached.bitmap
-                            return@withLock
+                            return true
                         }
                         if (file.isFile && file.length() in 1..1_048_576) {
                             val image = cached?.takeIf { it.savedAt == file.lastModified() }?.bitmap
@@ -112,10 +112,16 @@ internal fun rememberCatalogBitmap(id: String?, portrait: Boolean = false, disco
                             if (image != null) {
                                 value = image
                                 decodedImages.put(cacheKey, CachedBitmap(image, file.lastModified()))
-                                if (System.currentTimeMillis() - file.lastModified() in 0 until COVER_TTL) return@withLock
+                                if (System.currentTimeMillis() - file.lastModified() in 0 until COVER_TTL) return true
                             }
                         }
-                        if (missing.isFile && System.currentTimeMillis() - missing.lastModified() in 0 until 43_200_000L) return@withLock
+                        return missing.isFile && System.currentTimeMillis() - missing.lastModified() in 0 until 43_200_000L
+                    }
+                    if (showCachedOrMissing()) return@withContext
+                    PlaybackNetworkPriority.current.awaitAudio()
+                    val lock = downloadLocks[(file.name.hashCode() and Int.MAX_VALUE) % downloadLocks.size]
+                    lock.withLock {
+                        if (showCachedOrMissing()) return@withLock
                         val api = AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
                         val bytes = awaitCatalogArtwork {
                             when {
@@ -211,17 +217,21 @@ internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap
             withContext(Dispatchers.IO) {
                 val directory = File(context.cacheDir, "sona-artist-portraits")
                 val file = File(directory, name)
-                val lock = downloadLocks[(name.hashCode() and Int.MAX_VALUE) % downloadLocks.size]
-                lock.withLock {
-                    try {
-                        val memory = decodedImages.get(cacheKey)
-                        value = memory?.bitmap ?: file.takeIf { it.isFile && it.length() in 1..METADATA_COVER_MAX_BYTES }
-                            ?.readBytes()?.let { decodeCover(it, METADATA_COVER_MAX_BYTES) }?.also {
-                                decodedImages.put(cacheKey, CachedBitmap(it, file.lastModified()))
-                            }
+                try {
+                    val memory = decodedImages.get(cacheKey)
+                    value = memory?.bitmap ?: file.takeIf { it.isFile && it.length() in 1..METADATA_COVER_MAX_BYTES }
+                        ?.readBytes()?.let { decodeCover(it, METADATA_COVER_MAX_BYTES) }?.also {
+                            decodedImages.put(cacheKey, CachedBitmap(it, file.lastModified()))
+                        }
+                    PlaybackNetworkPriority.current.awaitAudio()
+                    val lock = downloadLocks[(name.hashCode() and Int.MAX_VALUE) % downloadLocks.size]
+                    lock.withLock {
                         val checked = portraitChecks.get(cacheKey)
                         if (checked?.revision == revision &&
-                            System.currentTimeMillis() - checked.atMs in 0 until 60_000L) return@withLock
+                            System.currentTimeMillis() - checked.atMs in 0 until 60_000L) {
+                            value = decodedImages.get(cacheKey)?.bitmap
+                            return@withLock
+                        }
                         val bytes = coverRequests.withPermit {
                             AutPlayRuntime.serverFeatures(context, binding).artistPortraitOverride(target)
                         }
@@ -245,11 +255,11 @@ internal fun rememberChosenArtistPortrait(target: ArtistPortraitTarget?): Bitmap
                             value = bitmap
                         }
                         portraitChecks.put(cacheKey, PortraitCheck(revision, savedAt))
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Keep the last server portrait available when the connection drops.
                     }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Keep the last server portrait available when the connection drops.
                 }
             }
         }.value
@@ -312,6 +322,7 @@ internal fun rememberPlaybackArtistPortrait(name: String, artist: ArtistSummary?
     val profile = settings.activeServerProfileId?.takeIf { it == artist.key.profileId } ?: return null
     val identity = rememberArtistRanking(
         LocalContext.current, ClientEventBinding(user, device, profile), artist.key.artistId.value, artist,
+        forArtwork = true,
     )
     return rememberCatalogCover(identity.artistMbid, portrait = true)
 }
@@ -335,10 +346,10 @@ internal fun rememberTrackOrArtistArtworkBitmap(
 internal fun rememberLibraryPortraitBitmap(name: String, tracks: List<String>, artists: List<String>): Bitmap? {
     if (tracks.isEmpty() && artists.isEmpty()) return null
     val context = LocalContext.current
-    val settings = artworkSettings()
-    val user = settings?.activeUserId ?: return null
-    val device = settings?.deviceId ?: return null
-    val profile = settings?.activeServerProfileId ?: return null
+    val settings = artworkSettings() ?: return null
+    val user = settings.activeUserId ?: return null
+    val device = settings.deviceId ?: return null
+    val profile = settings.activeServerProfileId ?: return null
     val database = remember(context) { AutPlayRuntime.database(context) }
     val evidence by key(database, profile, user, tracks, artists) {
         remember {
@@ -398,9 +409,15 @@ internal fun rememberMetadataBitmap(
                         BitmapFactory.decodeFile(file.path) else null
                 }
                 try {
+                    decodeCached(path ?: dao.artwork(profile, sha)?.filePath)?.let {
+                        decodedImages.put(cacheKey, CachedBitmap(it, 0L))
+                        return@withContext it
+                    }
+                    if (binding == null || ref == null) return@withContext null
+                    PlaybackNetworkPriority.current.awaitAudio()
                     downloadLocks[(sha.hashCode() and Int.MAX_VALUE) % downloadLocks.size].withLock {
                         decodedImages.get(cacheKey)?.let { return@withLock it.bitmap }
-                        val image = decodeCached(path ?: dao.artwork(profile, sha)?.filePath) ?: if (binding != null && ref != null) {
+                        val image = decodeCached(dao.artwork(profile, sha)?.filePath) ?:
                             coverRequests.withPermit {
                                 val bytes = AutPlayRuntime.serverFeatures(context, binding).metadataArtwork(ref, sha)
                                 if (previewOnly) {
@@ -411,7 +428,6 @@ internal fun rememberMetadataBitmap(
                                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                                 }
                             }
-                        } else null
                         image?.also { decodedImages.put(cacheKey, CachedBitmap(it, 0L)) }
                     }
                 } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }

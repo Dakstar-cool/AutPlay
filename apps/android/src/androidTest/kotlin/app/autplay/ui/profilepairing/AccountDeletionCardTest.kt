@@ -2,7 +2,11 @@ package app.autplay.ui.profilepairing
 
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.os.Build
+import android.util.Log
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,7 +14,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -19,7 +22,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.test.espresso.Espresso
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.accountrecovery.*
 import app.autplay.application.profilepairing.PairingState
 import java.io.File
@@ -40,12 +45,62 @@ class AccountDeletionCardTest {
             AccountDeletionActions(request = { account, code -> assertEquals(ID, account); assertEquals(AccountRecoveryProof.ALPHABET, code); requests++ }), "ru")
         capture("account-deletion-request-ru-dark.png")
         compose.onNodeWithText("Запросить удаление аккаунта").performClick()
+        compose.runOnIdle {
+            assertEquals(0, requests)
+            assertTrue(compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+        }
+        val confirm = compose.onNode(
+            hasText("Запросить удаление аккаунта") and hasClickAction() and hasAnyAncestor(isDialog()),
+        )
+        confirm.assertIsNotEnabled()
+        enterDialogField("Введите ID аккаунта для подтверждения", ID)
+        confirm.assertIsNotEnabled()
+        enterDialogField("Код восстановления", AccountRecoveryProof.ALPHABET)
         compose.runOnIdle { assertEquals(0, requests) }
-        compose.onNodeWithText("Введите ID аккаунта для подтверждения").performTextInput(ID)
-        compose.onNodeWithText("Код восстановления").performTextInput(AccountRecoveryProof.ALPHABET)
-        // The dialog button becomes the last matching button; its title is not clickable.
-        compose.onAllNodesWithText("Запросить удаление аккаунта").filter(hasClickAction()).onLast().performClick()
-        compose.runOnIdle { assertEquals(1, requests) }
+        confirm.assertIsEnabled().assertIsDisplayed().performClick()
+        compose.onNode(isDialog()).assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(1, requests)
+            assertFalse(compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+        }
+    }
+
+    private fun enterDialogField(label: String, input: String) {
+        val field = compose.onNode(hasText(label) and hasSetTextAction() and hasAnyAncestor(isDialog()))
+        // A semantics click can focus a field before its dialog has an input connection.
+        awaitDialogIme(visible = false)
+        field.performScrollTo().assertIsDisplayed().performTouchInput { click() }
+        field.assertIsFocused()
+        awaitDialogIme(visible = true)
+        field.performTextInput(input)
+        Log.i("AutPlayDeletionTest", "Dialog input completed")
+        // The activity window does not own the input connection while the secure dialog is open.
+        if (Build.VERSION.SDK_INT >= 30) {
+            compose.runOnUiThread {
+                val activityRoot = compose.activity.window.decorView
+                WindowInspector.getGlobalWindowViews().firstOrNull { it !== activityRoot && it.hasWindowFocus() }
+                    ?.windowInsetsController?.hide(WindowInsets.Type.ime())
+            }
+        } else {
+            Espresso.closeSoftKeyboard()
+        }
+        awaitDialogIme(visible = false)
+    }
+
+    // Opt in with -e verifyDeletionIme true on API 30+ with the soft keyboard enabled.
+    private fun awaitDialogIme(visible: Boolean) {
+        if (InstrumentationRegistry.getArguments().getString("verifyDeletionIme") != "true") return
+        if (Build.VERSION.SDK_INT < 30) error("Verifying dialog IME visibility requires API 30+")
+        val activityRoot = compose.runOnUiThread { compose.activity.window.decorView }
+        compose.waitUntil("Dialog keyboard visibility = $visible", 10_000) {
+            compose.runOnUiThread {
+                WindowInspector.getGlobalWindowViews().any { root ->
+                    root !== activityRoot && root.hasWindowFocus() &&
+                        root.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == visible
+                }
+            }
+        }
+        Log.i("AutPlayDeletionTest", "Dialog IME visible=$visible")
     }
 
     @Test fun lastOwnerShowsReasonWithoutDeletionAction() {

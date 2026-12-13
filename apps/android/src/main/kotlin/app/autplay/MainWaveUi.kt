@@ -146,9 +146,6 @@ internal fun WaveFrontendScreen(
         guestInvitesAvailable = settings.serverBaseUrl != null && settings.m5Binding != null,
         social = social,
         socialActions = socialActions,
-        notificationControl = {
-            WaveInviteNotificationControl(settings.activeServerProfileId?.value, social?.snapshot?.pushOrigin)
-        },
         participantPhotos = { roomPhotos?.let { WaveRoomPhotoPanel(it) } },
         roomAvatar = {
             app.autplay.ui.settings.RoomProfileAvatar(settings, Modifier.size(36.dp).testTag("room-self-avatar"))
@@ -260,7 +257,6 @@ internal fun WaveRoomScreen(
     hostTransfer: @Composable () -> Unit = {},
     social: SocialRuntimeState? = null,
     socialActions: SocialActions = SocialActions(),
-    notificationControl: @Composable () -> Unit = {},
     roomAvatar: @Composable () -> Unit = {},
     participantPhotos: @Composable () -> Unit = {},
 ) {
@@ -282,6 +278,13 @@ internal fun WaveRoomScreen(
             }
         } else if (state.roomId == null) {
             if (state.state == WaveRuntimeState.CLOSED) Text(stringResource(R.string.wave_state_closed))
+            if (social != null) {
+                TextButton(
+                    onClick = socialActions.refreshInvitations,
+                    enabled = !pending && !social.loading,
+                    modifier = Modifier.testTag("wave-refresh-invitations"),
+                ) { Text(stringResource(R.string.wave_refresh_invitations)) }
+            }
             val invitations = social?.snapshot?.receivedInvitations.orEmpty()
                 .filter { it.status == RoomInvitationStatus.PENDING }
             if (invitations.isNotEmpty()) WaveRoomCard {
@@ -399,7 +402,6 @@ internal fun WaveRoomScreen(
                     modifier = Modifier.fillMaxWidth().testTag("wave-leave")) { Text(stringResource(R.string.wave_leave_room)) }
             }
         }
-        if (available) notificationControl()
         if (!showFriends) social?.errorCode?.let { Text(socialErrorText(it), color = MaterialTheme.colorScheme.error) }
         if (state.preparingTracks > 0) Text(stringResource(R.string.wave_room_preparing_requested, state.preparingTracks))
         if (state.trackPreparationFailed) Text(stringResource(R.string.wave_room_requested_unavailable), color = MaterialTheme.colorScheme.error)

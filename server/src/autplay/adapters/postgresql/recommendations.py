@@ -27,6 +27,7 @@ from autplay.application.recommendations import (
 from autplay.domain.artist_affinity import snapshot_artist_acts
 from autplay.domain.recommendations import (
     FAVORITES_PLAYBACK_SOURCE,
+    MAX_RECOMMENDATION_ITEMS,
     SHORT_TERM_EXPIRY_MS,
     CandidateContribution,
     ComponentVersionRef,
@@ -51,7 +52,12 @@ from .models import (
     RecommendationPipelineVersionRow,
     RecommendationRequestRow,
 )
-from .recommendation_credits import credit_acts, unstructured_credit_keys
+from .recommendation_credits import (
+    CREDIT_ACTS_SQL,
+    CREDIT_MEMBERS_SQL,
+    credit_acts,
+    unstructured_credit_keys,
+)
 from .sona_native_capture import SqlAlchemySonaNativeCapture
 
 _MAX_SNAPSHOT_TRACKS = RECOMMENDATION_MAX_SNAPSHOT_TRACKS
@@ -79,7 +85,13 @@ class SqlAlchemyRecommendationRuntime:
         self._snapshot_limit = recommendation_snapshot_limit(snapshot_policy_version)
 
     def capture(
-        self, user_id: UUID, *, retained_until: datetime, include_short_term_interest: bool = False
+        self,
+        user_id: UUID,
+        *,
+        retained_until: datetime,
+        include_short_term_interest: bool = False,
+        offline_pack: bool = False,
+        excluded_recording_ids: tuple[UUID, ...] = (),
     ) -> RecommendationInputSnapshot:
         """Capture one bounded immutable ACL/catalog/history snapshot."""
         with self._sessions() as session:
@@ -90,6 +102,8 @@ class SqlAlchemyRecommendationRuntime:
                 user_id,
                 retained_until=retained_until,
                 include_short_term_interest=include_short_term_interest,
+                offline_pack=offline_pack,
+                excluded_recording_ids=excluded_recording_ids,
             )
             session.commit()
             return captured.snapshot
@@ -109,6 +123,8 @@ class SqlAlchemyRecommendationRuntime:
         retained_until: datetime,
         persist: bool = True,
         include_short_term_interest: bool = False,
+        offline_pack: bool = False,
+        excluded_recording_ids: tuple[UUID, ...] = (),
     ) -> _CapturedSnapshot:
         if persist:
             session.execute(
@@ -121,8 +137,17 @@ class SqlAlchemyRecommendationRuntime:
             )
         params: dict[str, object] = {"user_id": user_id, "limit": self._snapshot_limit}
         sql = _SNAPSHOT_SQL if self._snapshot_policy_version == "1" else _SNAPSHOT_SQL_V2
-        if self._snapshot_policy_version in {"4", "5"} and include_short_term_interest:
-            sql = _SNAPSHOT_SQL_V4
+        if self._snapshot_policy_version == "6":
+            params["artist_reserve"] = MAX_RECOMMENDATION_ITEMS
+            params["offline_pack"] = offline_pack
+            params["queued"] = list(excluded_recording_ids)
+            sql = _SNAPSHOT_SQL_V6
+        if self._snapshot_policy_version in {"4", "5", "6"} and include_short_term_interest:
+            sql = (
+                _SNAPSHOT_SQL_V6_WITH_FAVORITES
+                if self._snapshot_policy_version == "6"
+                else _SNAPSHOT_SQL_V4
+            )
             params.update(
                 favorites_source=FAVORITES_PLAYBACK_SOURCE, expiry_ms=SHORT_TERM_EXPIRY_MS
             )
@@ -152,11 +177,11 @@ class SqlAlchemyRecommendationRuntime:
                 replace(track, starter_artist_weight=weights.get(track.artist_key, 0))
                 for track in sorted(prioritized, key=lambda track: track.recording_id)
             )
-        if self._snapshot_policy_version in {"3", "4", "5"}:
+        if self._snapshot_policy_version in {"3", "4", "5", "6"}:
             credits = {track.artist_key for track in tracks}
             acts = credit_acts(session, credits)
             tracks = tuple(replace(t, artist_acts=acts.get(t.artist_key, ())) for t in tracks)
-            if self._snapshot_policy_version == "5":
+            if self._snapshot_policy_version in {"5", "6"}:
                 fallback = unstructured_credit_keys(session, credits - acts.keys())
                 tracks = tuple(
                     replace(
@@ -380,6 +405,8 @@ class SqlAlchemyRecommendationRuntime:
                 query.user_id,
                 retained_until=retained_until,
                 include_short_term_interest=include_short_term_interest,
+                offline_pack=query.surface is RecommendationSurface.OFFLINE_PACK,
+                excluded_recording_ids=query.excluded_recording_ids,
             )
             response = serve(captured.snapshot)
             self._save_in_session(session, response)
@@ -947,9 +974,7 @@ ORDER BY recording_id
 """
 )
 
-_SNAPSHOT_SQL_WITH_FAVORITES = (
-    _SNAPSHOT_CATALOG_SQL
-    + """,
+_FAVORITE_RECENCY_SQL = """,
 favorite_recency AS (
     SELECT coalesce(listen.recording_id, ref.recording_id) AS recording_id,
            floor(extract(epoch FROM (transaction_timestamp() - max(listen.started_at)))
@@ -969,6 +994,12 @@ favorite_recency AS (
       AND event.payload ->> 'playback_source' = :favorites_source
     GROUP BY coalesce(listen.recording_id, ref.recording_id)
 )
+"""
+
+_SNAPSHOT_SQL_WITH_FAVORITES = (
+    _SNAPSHOT_CATALOG_SQL
+    + _FAVORITE_RECENCY_SQL
+    + """
 SELECT deduped.*, recency.favorites_play_age_ms
 FROM deduped
 LEFT JOIN favorite_recency recency ON recency.recording_id = deduped.recording_id
@@ -1030,6 +1061,127 @@ ORDER BY selected_tracks.recording_id
 _SNAPSHOT_SQL_V2 = "WITH selected_tracks AS (" + _SNAPSHOT_SQL + _SNAPSHOT_VERIFIED_AUDIO_SQL
 _SNAPSHOT_SQL_V4 = (
     "WITH selected_tracks AS (" + _SNAPSHOT_SQL_WITH_FAVORITES + _SNAPSHOT_VERIFIED_AUDIO_SQL
+)
+
+# Keep at most one page of recent artist representatives inside the existing cap.
+# A large import can otherwise evict every other artist before the reranker runs.
+# This only orders the owner's deduplicated candidates. The verified-audio join and
+# mandatory per-surface filters still run for every selected recording.
+# An exclusive duo can occupy at most two first-artist buckets, one per billing
+# order. Inspect at most two pages of heads before reserving one page of audio.
+_ARTIST_RESERVE_SQL = (
+    """,
+credit_heads AS (
+    SELECT DISTINCT ON (artist_key) artist_key, recording_id, added_at_ms
+    FROM deduped
+    WHERE authorized AND NOT excluded AND preference <> 'DISLIKED'
+      AND recording_id <> ALL(CAST(:queued AS uuid[]))
+      AND (NOT :offline_pack OR availability = 'LOCAL'
+           OR (availability = 'VAULT' AND user_track_ref_id IS NOT NULL))
+      AND (identity_status = 'ACTIVE'
+           OR (identity_status = 'PROVISIONAL' AND user_track_ref_id IS NOT NULL))
+      AND availability IN ('LOCAL', 'VAULT', 'EXTERNAL')
+    ORDER BY artist_key, added_at_ms DESC, recording_id
+), representatives AS (
+    SELECT head.recording_id, head.added_at_ms, c.artist_credit_id, m.members,
+           CASE WHEN m.members IS NOT NULL THEN 'artist:' || m.members[1]
+                WHEN m.artist_credit_id IS NOT NULL THEN 'credit:' || head.artist_key
+                WHEN trim(c.normalized_name) <> ''
+                     AND lower(trim(c.normalized_name))
+                         NOT IN ('unknown', 'unknown artist', '<unknown>')
+                THEN 'name:' || lower(trim(c.normalized_name))
+                ELSE 'credit:' || head.artist_key END AS artist_bucket
+    FROM credit_heads head
+    JOIN catalog.artist_credit c ON c.artist_credit_id = CAST(head.artist_key AS uuid)
+                               AND c.deleted_at IS NULL
+    LEFT JOIN LATERAL (
+"""
+    + CREDIT_MEMBERS_SQL
+    + """
+        WHERE n.artist_credit_id = c.artist_credit_id GROUP BY n.artist_credit_id
+    ) m ON true
+), recent_heads AS (
+    SELECT * FROM (
+        SELECT DISTINCT ON (artist_bucket) *
+        FROM representatives
+        ORDER BY artist_bucket, added_at_ms DESC, recording_id
+    ) heads
+    ORDER BY added_at_ms DESC, recording_id
+    LIMIT (2 * :artist_reserve)
+), resolved_heads AS MATERIALIZED (
+    WITH wanted AS (
+        SELECT artist_credit_id, members FROM recent_heads WHERE members IS NOT NULL
+    ),
+"""
+    + CREDIT_ACTS_SQL
+    + """
+), artist_reserve AS (
+    SELECT recording_id FROM (
+        SELECT DISTINCT ON (coalesce(r.acts[1], h.artist_bucket)) h.recording_id, h.added_at_ms
+        FROM recent_heads h LEFT JOIN resolved_heads r USING (artist_credit_id)
+        ORDER BY coalesce(r.acts[1], h.artist_bucket), h.added_at_ms DESC, h.recording_id
+    ) acts
+    ORDER BY added_at_ms DESC, recording_id
+    LIMIT :artist_reserve
+)
+"""
+)
+
+# Verify the union of the ordinary page and at most one reserve page. An
+# unplayable representative must not displace a playable ordinary candidate.
+# History, including queued items, can still take an ordinary slot. The
+# pipeline independently applies all mandatory filters before returning items.
+_V6_VERIFIED_SELECTION_SQL = (
+    _SNAPSHOT_VERIFIED_AUDIO_SQL
+    + """
+), prioritized AS (
+    SELECT verified.*,
+           user_track_ref_id IS NOT NULL AND owner_identity_decision_id IS NOT NULL
+               AND verified_audio_variant_id IS NOT NULL AS owned_audio
+    FROM verified
+)
+SELECT * FROM (
+    SELECT * FROM prioritized
+    ORDER BY favorites_play_age_ms NULLS LAST,
+             (reserved AND (identity_status = 'ACTIVE' OR owned_audio)
+                  AND (NOT :offline_pack OR availability = 'LOCAL' OR owned_audio)) DESC,
+             added_at_ms DESC, recording_id
+    LIMIT :limit
+) retained
+ORDER BY recording_id
+"""
+)
+
+_SNAPSHOT_SQL_V6 = (
+    "WITH verified AS (WITH selected_tracks AS ("
+    + _SNAPSHOT_CATALOG_SQL
+    + _ARTIST_RESERVE_SQL
+    + """
+SELECT deduped.*, NULL::bigint AS favorites_play_age_ms,
+       reserve.recording_id IS NOT NULL AS reserved
+FROM deduped
+LEFT JOIN artist_reserve reserve USING (recording_id)
+ORDER BY reserve.recording_id IS NULL, deduped.added_at_ms DESC, deduped.recording_id
+LIMIT (:limit + :artist_reserve)
+"""
+    + _V6_VERIFIED_SELECTION_SQL
+)
+_SNAPSHOT_SQL_V6_WITH_FAVORITES = (
+    "WITH verified AS (WITH selected_tracks AS ("
+    + _SNAPSHOT_CATALOG_SQL
+    + _ARTIST_RESERVE_SQL
+    + _FAVORITE_RECENCY_SQL
+    + """
+SELECT deduped.*, recency.favorites_play_age_ms, reserve.recording_id IS NOT NULL AS reserved
+FROM deduped
+LEFT JOIN artist_reserve reserve USING (recording_id)
+LEFT JOIN favorite_recency recency ON recency.recording_id = deduped.recording_id
+                                 AND NOT deduped.excluded AND deduped.preference <> 'DISLIKED'
+ORDER BY recency.favorites_play_age_ms NULLS LAST, reserve.recording_id IS NULL,
+         deduped.added_at_ms DESC, deduped.recording_id
+LIMIT (:limit + :artist_reserve)
+"""
+    + _V6_VERIFIED_SELECTION_SQL
 )
 
 _PURGE_EXPIRED_TEMPORAL_SNAPSHOTS_SQL = """

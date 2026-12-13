@@ -70,9 +70,54 @@ class WaveRecordingVersionsTest {
             .mapIndexed { index, artist -> WaveRecordingRow("$index", "Song $index", artist, null, null) }
         assertEquals(listOf("0", "3", "1", "4", "2"), selectSongs(tracks, emptyList(), wave = true))
         assertEquals(listOf("3", "0", "4", "1", "2"),
-            selectSongs(tracks, emptyList(), wave = true, previousArtists = listOf("Joji")))
+            selectSongs(tracks, listOf(WaveRecordingRow("old", "Old song", "Joji", null, null)), wave = true,
+                repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 1)))
         assertEquals(listOf("0", "1", "2"), selectSongs(tracks.take(3), emptyList(), wave = true))
         assertEquals(listOf("0", "1", "2", "3", "4"), selectSongs(tracks, emptyList(), wave = false))
+    }
+
+    @Test fun primaryCreditsBridgeAliasesButKeepKnownNamesakesAndUnknownsSeparate() {
+        fun row(ref: String, name: String, artistId: String? = null) =
+            WaveRecordingRow(ref, "Song $ref", name, null, null, primaryArtistId = artistId)
+        val rows = listOf(row("1", "Joji", "a"), row("2", "  ＪＯＪＩ feat. Guest "),
+            row("3", "Alias", "a"), row("4", "Alias; Other"), row("5", "Same", "b"),
+            row("6", "Same", "c"), row("7", "Same"), row("8", "<unknown>"),
+            row("9", "AC/DC"), row("10", "AC"))
+        val keys = waveArtistKeys(rows)
+        assertEquals(1, rows.take(4).map { keys[it.refId] }.distinct().size)
+        assertEquals(3, rows.subList(4, 7).map { keys[it.refId] }.distinct().size)
+        assertNull(keys["8"])
+        assertFalse(keys["9"] == keys["10"])
+    }
+
+    @Test fun eightAliasesAlternateWithEightOtherArtistsIncludingThePreviousBatchTail() {
+        val joji = (1..8).map { WaveRecordingRow("j$it", "Song $it", "Alias $it", null, null, primaryArtistId = "j") }
+        val others = (1..8).map { WaveRecordingRow("o$it", "Other $it", "Other $it", null, null) }
+        val previous = joji.first().copy(refId = "old", title = "Old", artist = "Joji")
+        val keys = waveArtistKeys(joji + others + previous)
+        for (seed in 1..10) {
+            val result = selectSongs((joji + others).shuffled(kotlin.random.Random(seed)), listOf(previous), true,
+                repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 1, true, keys))
+            assertEquals(16, result.distinct().size)
+            assertTrue((listOf(previous.refId) + result).map(keys::getValue).zipWithNext().none { it.first == it.second })
+        }
+    }
+
+    @Test fun downloadedDiscographyDoesNotIncreaseTheShareOfTheFirstTwenty() {
+        fun songs(artist: String, count: Int) = (1..count).map {
+            WaveRecordingRow("$artist$it", "Song $it", artist, null, null)
+        }
+        val rest = listOf("B", "C", "D", "E").flatMap { songs(it, 10) }
+        for (size in listOf(10, 160)) {
+            val catalog = rest + songs("A", size)
+            val keys = waveArtistKeys(catalog)
+            repeat(10) { seed ->
+                val result = selectSongs(catalog.shuffled(kotlin.random.Random(seed)), emptyList(), true,
+                    repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 0, true, keys))
+                assertEquals(4, result.take(20).count { it.startsWith("A") })
+                assertEquals(catalog.size, result.toSet().size)
+            }
+        }
     }
 
     @Test fun waveUsesTheLongestCooldownWithEnoughDistinctSongs() {

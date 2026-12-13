@@ -26,6 +26,12 @@ class CatalogDownloadBody(BaseModel):
     alternatives: bool = False
 
 
+class YandexArtistQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=160, strict=True)
+
+
 class ArtistPortraitChoice(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -38,6 +44,7 @@ def create_music_discovery_router(
     *,
     authenticated: Callable[[Request], None],
     enabled: bool = False,
+    yandex_artist_lookup: bool = False,
     downloads: CatalogDownloads | None = None,
     portraits: ArtistPortraitOverrides | None = None,
 ) -> APIRouter:
@@ -200,6 +207,14 @@ def create_music_discovery_router(
                 json.dumps(credit, ensure_ascii=False).encode()
             ).decode("ascii")
         return response
+
+    @router.post("/yandex/artists")
+    def yandex_artists(request: Request, body: YandexArtistQuery) -> dict[str, object]:
+        if not yandex_artist_lookup:
+            raise ApiError(
+                "music_discovery_disabled", "Artist lookup is disabled on this server.", 503
+            )
+        return available().yandex_artists(principal(request), body.name)
 
     @router.get("/artist-identity")
     def artist_identity(

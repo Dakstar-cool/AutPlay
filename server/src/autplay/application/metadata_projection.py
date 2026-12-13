@@ -3,7 +3,12 @@
 from typing import Any
 
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
-from autplay.domain.track_metadata import album_group_document, normalized, parse_album_group
+from autplay.domain.track_metadata import (
+    AUDIO_MOOD_VERSION,
+    album_group_document,
+    normalized,
+    parse_album_group,
+)
 
 
 def coherent_album_group(document: dict[str, Any]) -> dict[str, object] | None:
@@ -68,11 +73,56 @@ def coherent_performance(document: dict[str, Any]) -> dict[str, object] | None:
 
 def metadata_view(row: TrackMetadataRow) -> dict[str, Any]:
     performance = coherent_performance(row.document)
+    fields = row.document.get("fields", {})
+    mood_proof = row.document.get("provenance", {}).get("moods", {})
+    inferred = None
+    if (
+        not fields.get("moods")
+        and AUDIO_MOOD_VERSION not in (row.document.get("withdrawn_mood_versions") or ())
+        and not mood_proof.get("locked")
+        and mood_proof.get("source") != "USER"
+    ):
+        labels = (
+            list(row.document.get("audio_moods_v1") or [])
+            if row.document.get("audio_mood_version") == AUDIO_MOOD_VERSION
+            else []
+        )
+        native = row.document.get("acquisition_evidence") or {}
+        identities = {
+            "acousticbrainz": fields.get("mb_recording_id"),
+            "mtg_jamendo": native.get("source_id")
+            if str(native.get("provider", "")).casefold() == "jamendo"
+            else None,
+        }
+        for source, identity in identities.items():
+            entry = (row.document.get("catalogue_moods_v1") or {}).get(source)
+            if (
+                identity
+                and entry
+                and entry.get("id") == identity
+                and entry.get("version") == AUDIO_MOOD_VERSION
+            ):
+                labels.extend(entry["labels"])
+        discovery = (row.document.get("catalogue_moods_v1") or {}).get("mtg_jamendo_audio")
+        if (
+            discovery
+            and discovery.get("version") == AUDIO_MOOD_VERSION
+            and discovery["id"].partition(":")[0] == row.document.get("audio_variant_id")
+        ):
+            labels.extend(discovery["labels"])
+        inferred = sorted(set(labels))
+    if inferred:
+        fields = {**fields, "moods": inferred}
     return {
         "revision": row.revision,
         "state": row.state,
         "error_code": row.error_code,
-        "fields": row.document.get("fields", {}),
+        "fields": fields,
+        **(
+            {"audio_moods_v1": inferred, "audio_mood_version": AUDIO_MOOD_VERSION}
+            if inferred
+            else {}
+        ),
         "provenance": row.document.get("provenance", {}),
         "artwork_sha256": row.artwork_sha256,
         **({"loudness_v1": row.document["loudness_v1"]} if row.document.get("loudness_v1") else {}),

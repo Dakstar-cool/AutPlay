@@ -3,22 +3,13 @@
     <string name="wave_hide_account_codes">Hide participant codes</string>
     <string name="wave_show_account_codes">Add participants by account code</string>
     <string name="wave_pending_invites">Invitations to listen together</string>
+    <string name="wave_refresh_invitations">Refresh invitations</string>
     <string name="wave_invite_friends">Invite friends</string>
     <string name="wave_invite_no_friends">Add friends in your profile to invite them here.</string>
     <string name="wave_invite_friend">Invite %1$s</string>
     <string name="wave_friend_fallback">Friend</string>
     <string name="wave_disconnect_this_device">Disconnect this device</string>
     <string name="wave_disconnect_this_device_body">Playback on this device will leave the shared queue.</string>
-    <string name="wave_invite_notification_channel">Listening room invitations</string>
-    <string name="wave_invite_notification_body">Open AutPlay to view your invitations.</string>
-    <string name="wave_invite_enable_notifications">Enable invitation notifications</string>
-    <string name="wave_push_enable">Receive invitations and requests in the background</string>
-    <string name="wave_push_distributor">Choose or install a UnifiedPush app to receive requests in the background.</string>
-    <string name="wave_push_enabled">Background notifications are enabled</string>
-    <string name="wave_push_pending">Connecting background notifications…</string>
-    <string name="wave_push_open_distributor">Open ntfy to start delivery</string>
-    <string name="wave_push_failed">The background notification service could not connect. Check its settings and try again.</string>
-    <string name="wave_push_disable">Turn off background notifications</string>
     <string name="android_update_title">AutPlay update available</string>
     <string name="android_update_highlights">What’s new</string>
     <string name="installed_update_title">What’s new in %1$s</string>
@@ -42,7 +33,5 @@
     <string name="download_artist_active">Active artist downloads</string>
     <string name="download_artist_command_failed">Could not update the download. Try again.</string>
     <string name="wave_invite_sent">Invitation sent. Waiting for a reply.</string>
-    <string name="friend_request_notification_channel">Friend requests</string>
-    <string name="friend_request_notification_body">Open AutPlay to respond to a new friend request.</string>
-    <string name="wave_push_server_hint">Set the default server in ntfy to %1$s.</string>
+    <string name="profile_friends_incoming">Invitations and friend requests · %1$d</string>
 </resources>

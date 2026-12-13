@@ -19,7 +19,6 @@ import app.autplay.work.DeferredWorkRequest
 import app.autplay.work.DeferredWorkScheduler
 import app.autplay.work.DeferredWorkSubject
 import java.time.Instant
-import java.util.Locale
 import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -67,7 +66,10 @@ data class LocalRecommendationEvidence(
     val preferenceUpdatedAtMs: Long,
     val latestListenedAtMs: Long?,
     val latestSkipAtMs: Long?,
-)
+    val artistKey: String? = null,
+) {
+    internal fun repeatKey(): String = artistKey ?: leadArtist(artist)?.let { "name:$it" } ?: "unknown"
+}
 
 data class HomeRecommendationItem(
     val offlinePackId: String,
@@ -110,7 +112,7 @@ object LocalRecommendationReranker {
         val artistCounts = mutableMapOf<String, Int>()
         return buildList {
             for (candidate in filtered) {
-                val artistKey = candidate.artist.trim().lowercase(Locale.ROOT)
+                val artistKey = candidate.repeatKey()
                 if ((artistCounts[artistKey] ?: 0) >= maxArtistRepeats) continue
                 artistCounts[artistKey] = (artistCounts[artistKey] ?: 0) + 1
                 add(candidate.toHomeItem(pack, size + 1, "offline_pack"))
@@ -149,7 +151,7 @@ object LocalRecommendationReranker {
         val artistCounts = mutableMapOf<String, Int>()
         val selected = mutableListOf<LocalRecommendationEvidence>()
         for (candidate in filtered) {
-            val artistKey = candidate.artist.trim().lowercase(Locale.ROOT)
+            val artistKey = candidate.repeatKey()
             if ((artistCounts[artistKey] ?: 0) >= maxArtistRepeats) continue
             artistCounts[artistKey] = (artistCounts[artistKey] ?: 0) + 1
             selected += candidate
@@ -290,6 +292,7 @@ class OfflineRecommendationRepository(
             binding.userId.value,
             decoded.items.map(OfflinePackItem::recordingId),
             OfflineRecommendationPackCodec.MAX_ITEMS * 2,
+            now = nowMs,
         )
         val orderedRows = localRows.groupBy { it.recordingId }
         val orderedRefs = decoded.items.sortedBy { it.packPosition }.flatMap { item ->
@@ -298,14 +301,19 @@ class OfflineRecommendationRepository(
         }
         val confirmedVariations = decoded.items.filter { LIKED_ORIGINAL_VERSION in it.reasonCodes }
             .mapTo(mutableSetOf()) { it.recordingId }
-        val eligibleRefs = database.libraryDao().selectSongRefs(binding.serverProfileId.value, orderedRefs, nowMs, wave = false,
+        val library = database.libraryDao()
+        val profile = binding.serverProfileId.value
+        val recordings = if (orderedRefs.isEmpty()) emptyList() else library.waveRecordings(profile, orderedRefs)
+        val eligibleRefs = library.selectSongRefs(profile, orderedRefs, nowMs, wave = false, preloaded = recordings,
             confirmedVariationRecordings = confirmedVariations, lessFrequentRecordings = decoded.items.filter { currentSkipHints(decoded.createdAtMs, nowMs) && "FREQUENT_HOME_SKIPS" in it.reasonCodes }
                 .mapTo(mutableSetOf()) { it.recordingId }).toSet()
         val bestLocalByRecording = localRows.filter { it.localUserTrackRefId in eligibleRefs }
             .groupBy(LocalRecommendationCandidateRow::recordingId)
             .mapValues { (_, rows) -> rows.sortedWith(compareByDescending<LocalRecommendationCandidateRow> { it.isLocallyAvailable }.thenBy { it.localUserTrackRefId }).first() }
+        // Apply the same primary artist identity as the wave, keeping the visible credit intact.
+        val artists = waveArtistKeys(recordings.filter { it.refId in eligibleRefs })
         val evidence = decoded.items.mapNotNull { item ->
-            bestLocalByRecording[item.recordingId]?.let { row -> row.toEvidence(item) }
+            bestLocalByRecording[item.recordingId]?.let { row -> row.toEvidence(item, artists[row.localUserTrackRefId]) }
         }
         val baseItems = LocalRecommendationReranker.baseOrder(decoded, evidence)
         val parentEntity = stored.single { it.offlinePackId == decoded.offlinePackId }
@@ -846,7 +854,8 @@ class OfflineRecommendationRepository(
         ) { "IMPRESSION_PRESENTATION_IDENTITY_MISMATCH" }
     }
 
-    private fun LocalRecommendationCandidateRow.toEvidence(item: OfflinePackItem) = LocalRecommendationEvidence(
+    private fun LocalRecommendationCandidateRow.toEvidence(item: OfflinePackItem, key: String?) = LocalRecommendationEvidence(
+        artistKey = key,
         item = item,
         localUserTrackRefId = localUserTrackRefId,
         title = title,

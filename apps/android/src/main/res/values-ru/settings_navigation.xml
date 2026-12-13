@@ -43,9 +43,6 @@
     <string name="settings_account_check_failed">Не удалось проверить подключение</string>
     <string name="settings_account_check_network">Не удалось завершить запрос. Проверьте подключение и настройки VPN, если он включён.</string>
     <string name="settings_account_service_unavailable">Сервис временно недоступен (HTTP 503). Попробуйте позже.</string>
-    <string name="home_recent_tracks">Недавно слушали</string>
-    <string name="home_recent_additions">Недавно добавлены</string>
-    <string name="home_full_history">Вся история</string>
     <string name="home_downloaded_tracks">Скачано на устройство</string>
     <string name="account_offline_password_invalid">Неверный пароль сохранённого аккаунта.</string>
     <string name="account_sign_in_check_credentials">Проверьте ID и пароль. Если аккаунт подключён по QR с другого телефона, сначала настройте на нём вход по паролю.</string>

@@ -1,5 +1,6 @@
 package app.autplay.ui.queue
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -25,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.autplay.R
@@ -58,6 +60,7 @@ public data class QueueEditorUiActions(
     val remove: (String) -> Unit = {},
     val clearUpcoming: () -> Unit = {},
     val moveBefore: (String, String?) -> Unit = { _, _ -> },
+    val playEntry: ((String) -> Unit)? = null,
 )
 
 private const val QUEUE_NEIGHBORS = 10
@@ -120,7 +123,14 @@ internal fun QueueEditorPanel(
                     ) { index, entry ->
                         val id = entry.queueEntryId
                         ReorderListRow(drag, id) { rowModifier ->
-                            QueueEntryRow(entry, rowModifier) {
+                            val play = actions.playEntry
+                            val row = if (state.editable && !entry.isCurrent && play != null) {
+                                rowModifier.clickable(
+                                    role = Role.Button,
+                                    onClickLabel = stringResource(R.string.library_play_track, entry.title),
+                                ) { play(id) }
+                            } else rowModifier
+                            QueueEntryRow(entry, row) {
                                 if (state.editable && entry.isUpcoming) {
                                     val moveUp = if (visible.getOrNull(index - 1)?.isUpcoming == true) {
                                         { actions.moveUp(id) }

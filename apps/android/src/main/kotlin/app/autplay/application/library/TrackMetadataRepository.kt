@@ -49,7 +49,12 @@ class TrackMetadataRepository(
             cached = dao.get(profile, track)
         }
         val sha = cached?.artworkSha256?.takeUnless { it == MUZMO_PLACEHOLDER_ARTWORK_SHA256 } ?: return
-        if (dao.artwork(profile, sha) == null) storeArtwork(profile, getArtwork(serverId, sha), sha)
+        val artwork = dao.artwork(profile, sha)
+        val usable = artwork != null && withContext(Dispatchers.IO) {
+            val file = File(artwork.filePath)
+            file.isFile && artwork.byteSize in 1..2_097_152 && file.length() == artwork.byteSize
+        }
+        if (!usable) storeArtwork(profile, getArtwork(serverId, sha), sha)
     }
 
     suspend fun project(profile: String, track: String, root: JsonObject) {

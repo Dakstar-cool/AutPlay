@@ -36,20 +36,23 @@ def credit_acts(session: Session, credit_ids: Collection[str]) -> dict[str, tupl
     return {str(credit): tuple(dict.fromkeys(acts)) for credit, acts in rows}
 
 
+# Both selection and ranking must distinguish an incomplete credit (NULL members)
+# from an unstructured name (no row). Callers scope by credit ID before grouping.
+CREDIT_MEMBERS_SQL = """
+    SELECT n.artist_credit_id,
+           CASE WHEN bool_and(a.identity_status='ACTIVE' AND a.deleted_at IS NULL)
+                     AND count(*) <= 100
+                THEN array_agg(n.artist_id ORDER BY n.position) END AS members
+    FROM catalog.artist_credit_name n
+    JOIN catalog.artist a USING (artist_id)
+"""
+
 # Release groups count distinct projects, so editions or tracks of a single album
 # cannot turn a one-off collaboration into a duo. Check for independent billing
 # across the catalog, including recordings outside the user's bounded snapshot.
-_CREDITS = r"""
-WITH wanted AS (
-    SELECT n.artist_credit_id, array_agg(n.artist_id ORDER BY n.position) AS members
-    FROM catalog.artist_credit_name n
-    JOIN catalog.artist a USING (artist_id)
-    JOIN catalog.artist_credit c USING (artist_credit_id)
-    WHERE n.artist_credit_id=ANY(CAST(:credits AS uuid[])) AND c.deleted_at IS NULL
-    GROUP BY n.artist_credit_id
-    HAVING bool_and(a.identity_status='ACTIVE' AND a.deleted_at IS NULL)
-       AND count(*) <= 100
-), collaborators AS (
+# Callers supply a bounded set of complete credits in wanted.
+CREDIT_ACTS_SQL = r"""
+collaborators AS (
     SELECT DISTINCT unnest(members) AS artist_id FROM wanted WHERE cardinality(members)>1
 ), projects AS (
     SELECT artist_credit_id, count(*) AS releases FROM catalog.release_group
@@ -89,7 +92,8 @@ WITH wanted AS (
             OR EXISTS (SELECT FROM projects g WHERE g.artist_credit_id=m.artist_credit_id)
         )
     )
-), duo_members AS (
+), duo_members AS MATERIALIZED (
+    -- Keep the catalog-wide exclusivity check outside the per-credit member loop.
     SELECT unnest(pair) AS artist_id, 'duo:' || array_to_string(pair, ':') AS act FROM duos
 )
 SELECT w.artist_credit_id,
@@ -98,3 +102,15 @@ FROM wanted w CROSS JOIN LATERAL unnest(w.members) WITH ORDINALITY m(artist_id, 
 LEFT JOIN duo_members d ON d.artist_id=m.artist_id
 GROUP BY w.artist_credit_id
 """
+
+_CREDITS = (
+    "WITH credit_members AS ("
+    + CREDIT_MEMBERS_SQL
+    + """
+    JOIN catalog.artist_credit c USING (artist_credit_id)
+    WHERE n.artist_credit_id=ANY(CAST(:credits AS uuid[])) AND c.deleted_at IS NULL
+    GROUP BY n.artist_credit_id
+), wanted AS (SELECT * FROM credit_members WHERE members IS NOT NULL),
+"""
+    + CREDIT_ACTS_SQL
+)

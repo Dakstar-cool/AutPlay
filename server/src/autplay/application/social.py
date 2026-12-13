@@ -8,12 +8,11 @@ import json
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, cast
+from typing import cast
 from uuid import UUID, uuid4
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from sqlalchemy import func, or_, select, text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.models.account import DeviceRow, UserAccountRow, UserSessionRow
@@ -54,26 +53,6 @@ class SocialError(RuntimeError):
         super().__init__(code)
 
 
-class WavePush(Protocol):
-    def subscription(
-        self, endpoint: str, public_key: str, auth_secret: str
-    ) -> tuple[str, bytes, bytes]: ...
-    @property
-    def origin(self) -> str: ...
-    def send(
-        self,
-        topic: str,
-        public_key: bytes,
-        auth_secret: bytes,
-        ttl: int,
-        invitation_id: UUID,
-        expires_at: datetime,
-    ) -> int: ...
-    def wake_for_friend_request(
-        self, topic: str, public_key: bytes, auth_secret: bytes, ttl: int
-    ) -> int: ...
-
-
 class SocialService:
     """PostgreSQL-only authoritative S1C transitions; no social cache or broker."""
 
@@ -81,134 +60,20 @@ class SocialService:
         self,
         sessions: sessionmaker[Session],
         private_key: ec.EllipticCurvePrivateKey | None,
-        *,
-        wave_push: WavePush | None = None,
     ) -> None:
         self._sessions, self._private_key = sessions, private_key
-        self.wave_push = wave_push
 
-    def update_wave_push(
-        self,
-        principal: Principal,
-        now: datetime,
-        subscription: tuple[str, str, str] | None,
-    ) -> dict[str, object]:
-        if self.wave_push is None:
-            raise SocialError("wave_push_unavailable")
-        try:
-            parsed = (
-                self.wave_push.subscription(*subscription) if subscription is not None else None
-            )
-        except ValueError:
-            raise SocialError("wave_push_endpoint_invalid") from None
+    def unregister_wave_push(self, principal: Principal, now: datetime) -> dict[str, bool]:
+        """Retire only this device's old subscription and its queued deliveries."""
         with self._sessions.begin() as s:
             self._active_principal(s, principal, now)
             self._rate(s, "WAVE_PUSH_UPDATE", str(principal.device_id), 30, now)
-            values = {"user": principal.user_id, "device": principal.device_id}
-            if parsed is None:
-                s.execute(
-                    text("""DELETE FROM social.wave_push_subscription
-                    WHERE user_id=:user AND device_id=:device"""),
-                    values,
-                )
-            else:
-                topic, public_key, auth = parsed
-                try:
-                    s.execute(
-                        text("""
-                        INSERT INTO social.wave_push_subscription (user_id,device_id,topic,public_key,auth_secret)
-                        VALUES (:user,:device,:topic,:key,:auth)
-                        ON CONFLICT (device_id) DO UPDATE SET topic=EXCLUDED.topic,
-                            public_key=EXCLUDED.public_key,auth_secret=EXCLUDED.auth_secret
-                    """),
-                        {**values, "topic": topic, "key": public_key, "auth": auth},
-                    )
-                except IntegrityError:
-                    raise SocialError("wave_push_endpoint_invalid") from None
-        return {"registered": parsed is not None}
-
-    def dispatch_wave_push(self, now: datetime) -> bool:
-        return self._dispatch_push(now, friend_request=False)
-
-    def dispatch_friend_push(self, now: datetime) -> bool:
-        return self._dispatch_push(now, friend_request=True)
-
-    def _dispatch_push(self, now: datetime, *, friend_request: bool) -> bool:
-        sender = self.wave_push
-        if sender is None:
-            return False
-        table = "friend_request_push_delivery" if friend_request else "wave_push_delivery"
-        event_id = "request_id" if friend_request else "invitation_id"
-        event_table = "friend_request" if friend_request else "friend_room_invitation"
-        room_join = "" if friend_request else "JOIN wave.room room ON room.room_id=i.room_id"
-        live_room = (
-            ""
-            if friend_request
-            else ("AND room.state='OPEN' AND room.room_epoch=i.room_epoch AND room.expires_at>:now")
-        )
-        with self._sessions.begin() as s:
-            delivery = (
-                s.execute(
-                    text(f"""
-                SELECT q.{event_id} AS event_id, q.device_id, q.attempts, i.expires_at, sub.topic,
-                    sub.public_key, sub.auth_secret,
-                    (i.state='PENDING' AND i.expires_at>:now {live_room}
-                    AND dev.revoked_at IS NULL AND owner.status='ACTIVE'
-                    AND EXISTS (SELECT FROM account.user_session auth
-                        WHERE auth.device_id=dev.device_id AND auth.user_id=dev.user_id
-                        AND auth.revoked_at IS NULL AND auth.expires_at>:now)) AS live
-                FROM social.{table} q
-                JOIN social.wave_push_subscription sub ON sub.device_id=q.device_id
-                JOIN social.{event_table} i ON i.{event_id}=q.{event_id}
-                {room_join}
-                JOIN account.device dev ON dev.device_id=q.device_id
-                JOIN account.user_account owner ON owner.user_id=dev.user_id
-                WHERE q.next_attempt_at<=:now
-                ORDER BY q.next_attempt_at,q.{event_id},q.device_id
-                LIMIT 1 FOR UPDATE OF sub SKIP LOCKED
-            """),
-                    {"now": now},
-                )
-                .mappings()
-                .first()
-            )
-            if delivery is None:
-                return False
-            key = {"event": delivery["event_id"], "device": delivery["device_id"]}
-            if delivery["live"]:
-                ttl = max(1, int((delivery["expires_at"] - now).total_seconds()))
-                address = (delivery["topic"], delivery["public_key"], delivery["auth_secret"])
-                if friend_request:
-                    status = sender.wake_for_friend_request(*address, min(ttl, 900))
-                else:
-                    status = sender.send(
-                        *address, ttl, delivery["event_id"], delivery["expires_at"]
-                    )
-                if status in (404, 410):
-                    s.execute(
-                        text("DELETE FROM social.wave_push_subscription WHERE device_id=:device"),
-                        key,
-                    )
-                    return True
-                if (status in (408, 429) or status >= 500) and delivery["attempts"] < 5:
-                    retry_at = min(
-                        delivery["expires_at"],
-                        now + timedelta(seconds=5 * 2 ** delivery["attempts"]),
-                    )
-                    s.execute(
-                        text(f"""
-                        UPDATE social.{table} SET attempts=attempts+1, next_attempt_at=:retry
-                        WHERE {event_id}=:event AND device_id=:device
-                    """),
-                        {**key, "retry": retry_at},
-                    )
-                    return True
             s.execute(
-                text(f"""DELETE FROM social.{table}
-                WHERE {event_id}=:event AND device_id=:device"""),
-                key,
+                text("""DELETE FROM social.wave_push_subscription
+                WHERE user_id=:user AND device_id=:device"""),
+                {"user": principal.user_id, "device": principal.device_id},
             )
-        return True
+        return {"registered": False}
 
     def contact_card(self, principal: Principal, now: datetime) -> dict[str, object]:
         if self._private_key is None:
@@ -391,31 +256,48 @@ class SocialService:
                 )
                 .limit(100)
             ).all()
-            sent_invitations = s.scalars(
-                select(FriendRoomInvitationRow)
-                .where(FriendRoomInvitationRow.host_user_id == principal.user_id)
+            # A recipient may join by code on another device or temporarily disable invites.
+            # Only their own view changes. The sender can still cancel a pending invitation.
+            joined = (
+                select(WaveMemberRow.room_id)
+                .where(
+                    WaveMemberRow.room_id == FriendRoomInvitationRow.room_id,
+                    WaveMemberRow.user_id == principal.user_id,
+                    WaveMemberRow.status == "JOINED",
+                )
+                .exists()
+            )
+            # Closing a room or transferring its host need not update a pending invitation.
+            # Rank live invitations first so old rooms cannot hide one under the page limit.
+            live = (
+                (FriendRoomInvitationRow.state == "PENDING")
+                & (FriendRoomInvitationRow.expires_at > now)
+                & (WaveRoomRow.state == "OPEN")
+                & (WaveRoomRow.expires_at > now)
+                & (WaveRoomRow.room_epoch == FriendRoomInvitationRow.room_epoch)
+                & (WaveRoomRow.host_user_id == FriendRoomInvitationRow.host_user_id)
+                & (WaveRoomRow.host_device_id == FriendRoomInvitationRow.host_device_id)
+                & WaveRoomRow.host_lost_at.is_(None)
+                & or_(
+                    FriendRoomInvitationRow.host_user_id == principal.user_id,
+                    ~joined & settings.invite_availability_enabled,
+                )
+            )
+            invitations = (
+                select(FriendRoomInvitationRow, live)
+                .join(WaveRoomRow, WaveRoomRow.room_id == FriendRoomInvitationRow.room_id)
                 .order_by(
-                    (
-                        (FriendRoomInvitationRow.state == "PENDING")
-                        & (FriendRoomInvitationRow.expires_at > now)
-                    ).desc(),
+                    live.desc(),
                     FriendRoomInvitationRow.created_at.desc(),
                     FriendRoomInvitationRow.invitation_id,
                 )
                 .limit(100)
+            )
+            sent_invitations = s.execute(
+                invitations.where(FriendRoomInvitationRow.host_user_id == principal.user_id)
             ).all()
-            received_invitations = s.scalars(
-                select(FriendRoomInvitationRow)
-                .where(FriendRoomInvitationRow.target_user_id == principal.user_id)
-                .order_by(
-                    (
-                        (FriendRoomInvitationRow.state == "PENDING")
-                        & (FriendRoomInvitationRow.expires_at > now)
-                    ).desc(),
-                    FriendRoomInvitationRow.created_at.desc(),
-                    FriendRoomInvitationRow.invitation_id,
-                )
-                .limit(100)
+            received_invitations = s.execute(
+                invitations.where(FriendRoomInvitationRow.target_user_id == principal.user_id)
             ).all()
             visible_ids = set(friend_ids)
             visible_ids.update(
@@ -425,7 +307,7 @@ class SocialService:
             visible_ids.update(x.blocked_user_id for x in blocked_rows)
             visible_ids.update(
                 x.target_user_id if x.host_user_id == principal.user_id else x.host_user_id
-                for x in [*sent_invitations, *received_invitations]
+                for x, _ in [*sent_invitations, *received_invitations]
             )
             accounts = {
                 row.user_id: row
@@ -449,6 +331,7 @@ class SocialService:
                 }
 
             return {
+                "supports_expected_request_id": True,
                 "friends": [account_view(x, friend=True) for x in friend_ids if x in accounts],
                 "incoming_requests": [
                     {
@@ -460,7 +343,11 @@ class SocialService:
                     if x.target_user_id == principal.user_id and x.requester_user_id in accounts
                 ],
                 "outgoing_requests": [
-                    account_view(x.target_user_id)
+                    {
+                        **account_view(x.target_user_id),
+                        "request_id": str(x.request_id),
+                        "expires_at": x.expires_at.isoformat(),
+                    }
                     for x in pending
                     if x.requester_user_id == principal.user_id and x.target_user_id in accounts
                 ],
@@ -470,17 +357,17 @@ class SocialService:
                     if x.blocked_user_id in accounts
                 ],
                 "sent_room_invitations": [
-                    self._snapshot_invite(x, now)
-                    for x in sent_invitations
+                    self._snapshot_invite(x, now, available)
+                    for x, available in sent_invitations
                     if x.target_user_id in accounts
                 ],
                 "received_room_invitations": [
-                    self._snapshot_invite(x, now)
-                    for x in received_invitations
+                    self._snapshot_invite(x, now, available)
+                    for x, available in received_invitations
                     if x.host_user_id in accounts
                 ],
                 "presence_settings": self._settings_view(settings),
-                "push_origin": self.wave_push.origin if self.wave_push is not None else None,
+                "push_origin": None,
             }
 
     def wave_shares(self, principal: Principal, now: datetime) -> dict[str, object]:
@@ -636,6 +523,25 @@ class SocialService:
             "expires_at": iso8601(row.expires_at),
         }
 
+    @staticmethod
+    def _pending_request(
+        s: Session, requester: UUID, recipient: UUID, expected_id: object, now: datetime
+    ) -> FriendRequestRow | None:
+        row = s.scalar(
+            select(FriendRequestRow)
+            .where(
+                FriendRequestRow.requester_user_id == requester,
+                FriendRequestRow.target_user_id == recipient,
+                FriendRequestRow.state == "PENDING",
+            )
+            .with_for_update()
+        )
+        if expected_id is not None and (
+            row is None or row.expires_at <= now or str(row.request_id) != str(expected_id)
+        ):
+            raise SocialError("friend_request_unavailable")
+        return row
+
     def command(
         self, principal: Principal, body: dict[str, object], now: datetime
     ) -> dict[str, object]:
@@ -693,27 +599,10 @@ class SocialService:
                                 created_at=now,
                             )
                         )
-                        if self.wave_push is not None:
-                            s.flush()
-                            s.execute(
-                                text("""
-                                    INSERT INTO social.friend_request_push_delivery
-                                        (request_id,device_id,next_attempt_at)
-                                    SELECT :request, device_id, :now
-                                    FROM social.wave_push_subscription WHERE user_id=:target
-                                """),
-                                {"request": request_id, "now": now, "target": target},
-                            )
                     result = {"operation_id": str(op), "state": "PENDING_OUTGOING"}
             elif action == "ACCEPT_REQUEST":
-                row = s.scalar(
-                    select(FriendRequestRow)
-                    .where(
-                        FriendRequestRow.requester_user_id == target,
-                        FriendRequestRow.target_user_id == principal.user_id,
-                        FriendRequestRow.state == "PENDING",
-                    )
-                    .with_for_update()
+                row = self._pending_request(
+                    s, target, principal.user_id, body.get("expected_request_id"), now
                 )
                 if (
                     row is None
@@ -737,14 +626,8 @@ class SocialService:
                     if action == "DECLINE_REQUEST"
                     else (principal.user_id, target)
                 )
-                row = s.scalar(
-                    select(FriendRequestRow)
-                    .where(
-                        FriendRequestRow.requester_user_id == requester,
-                        FriendRequestRow.target_user_id == target_user,
-                        FriendRequestRow.state == "PENDING",
-                    )
-                    .with_for_update()
+                row = self._pending_request(
+                    s, requester, target_user, body.get("expected_request_id"), now
                 )
                 if row is not None:
                     row.state = "DECLINED" if action == "DECLINE_REQUEST" else "CANCELLED"
@@ -1176,7 +1059,7 @@ class SocialService:
             )
             if host_member is None or host_member.status != "JOINED" or host_member.role != "HOST":
                 raise SocialError("room_invitation_unavailable")
-            self._expire_room_invitations(s, room_id, target, now)
+            self._retire_room_invitations(s, room, target, now)
             if s.scalar(
                 select(func.count())
                 .select_from(WaveMemberRow)
@@ -1230,16 +1113,6 @@ class SocialService:
                 created_at=now,
             )
             s.add(invite)
-            if self.wave_push is not None:
-                s.flush()
-                s.execute(
-                    text("""
-                    INSERT INTO social.wave_push_delivery (invitation_id,device_id,next_attempt_at)
-                    SELECT :invitation, sub.device_id, :now FROM social.wave_push_subscription sub
-                    WHERE sub.user_id=:target
-                """),
-                    {"invitation": invite.invitation_id, "now": now, "target": target},
-                )
             result = self._invite_view(invite, now)
             self._receipt(
                 s,
@@ -1559,15 +1432,31 @@ class SocialService:
             {"a": a, "b": b, "n": now},
         )
 
-    def _expire_room_invitations(
-        self, s: Session, room_id: UUID, target: UUID, now: datetime
+    def _retire_room_invitations(
+        self, s: Session, room: WaveRoomRow, target: UUID, now: datetime
     ) -> None:
         s.execute(
             text(
                 "UPDATE social.friend_room_invitation SET state='EXPIRED',terminal_at=:n,terminal_reason='EXPIRED' WHERE room_id=:r AND target_user_id=:u AND state='PENDING' AND expires_at<=:n"
             ),
-            {"r": room_id, "u": target, "n": now},
+            {"r": room.room_id, "u": target, "n": now},
         )
+        if room.room_epoch > 1:
+            # Release the pending slots of former hosts. Acceptance locks its invitation
+            # before the room, so never wait here for a different recipient's locked row.
+            s.execute(
+                text("""
+                    UPDATE social.friend_room_invitation
+                    SET state='ROOM_CHANGED',terminal_at=:now,terminal_reason='ROOM_CHANGED'
+                    WHERE invitation_id IN (
+                        SELECT invitation_id FROM social.friend_room_invitation
+                        WHERE room_id=:room AND room_epoch<:epoch
+                          AND state='PENDING' AND expires_at>:now
+                        FOR UPDATE SKIP LOCKED
+                    )
+                """),
+                {"room": room.room_id, "epoch": room.room_epoch, "now": now},
+            )
 
     def _lock_accounts(self, s: Session, a: UUID, b: UUID) -> None:
         rows = self._lock_account_rows(s, a, b)
@@ -1788,10 +1677,13 @@ class SocialService:
             "expires_at": iso8601(r.expires_at),
         }
 
-    def _snapshot_invite(self, row: FriendRoomInvitationRow, now: datetime) -> dict[str, object]:
+    def _snapshot_invite(
+        self, row: FriendRoomInvitationRow, now: datetime, available: bool
+    ) -> dict[str, object]:
+        state = self._public_invite_state(row, now)
         return {
             "invitation_id": str(row.invitation_id),
-            "state": self._public_invite_state(row, now),
+            "state": "UNAVAILABLE" if state == "PENDING" and not available else state,
             "room_id": str(row.room_id),
             "room_epoch": row.room_epoch,
             "expires_at": iso8601(row.expires_at),

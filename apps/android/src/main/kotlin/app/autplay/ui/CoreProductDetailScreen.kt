@@ -33,10 +33,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
@@ -45,11 +42,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
@@ -109,7 +106,7 @@ public data class CoreProductDetailUiState(
     public val collectionLiked: Boolean? = null,
     public val artistPlaybackTracks: List<String> = emptyList(),
     public val playArtistTracks: (artistId: String, name: String, trackIds: List<String>) -> Unit = { _, _, _ -> },
-    public val playAlbum: (() -> Unit)? = null,
+    public val albumPlayback: app.autplay.AlbumPlaybackActions? = null,
     public val setCollectionLiked: (Boolean) -> Unit = {},
     public val albumArtwork: Map<String, String?> = emptyMap(),
     public val serverOverview: app.autplay.ArtistOverview? = null,
@@ -245,8 +242,18 @@ public fun CoreProductDetailScreen(
     }
     val edition = state.albumTracklist?.result?.edition
     val albumCover = rememberArtworkPainter(rememberCatalogBitmap(
-        edition?.id ?: state.release?.releaseMbid, discogs = edition?.source == "discogs"
+        edition?.id ?: state.release?.releaseMbid ?: state.target?.takeIf { it.kind == DetailKind.CatalogRelease }?.stableId,
+        discogs = edition?.source == "discogs"
     )) ?: rememberTrackArtwork(state.release?.artworkTrackId)
+    val catalogRelease = state.target?.takeIf { it.kind == DetailKind.CatalogRelease }
+    val albumActions = AlbumRowActions(
+        title = catalogRelease?.label ?: state.release?.title ?: stringResource(R.string.library_section_albums),
+        cover = albumCover, playback = state.albumPlayback,
+        scope = key(state.target, edition, state.playlistTrackPreference) { rememberCoroutineScope() },
+        preference = state.playlistTrackPreference, onDevice = state.playlistOnDevice,
+        canDownload = state.playlistCanDownload, playTrack = onPlayTrack, like = onLike, download = onDownload,
+        add = { addTrackToPlaylistId = it },
+    )
     val albumTracklist = state.albumTracklist
     val releaseTracks = state.release?.tracks.orEmpty()
     val linkedTracks = remember(albumTracklist?.result, releaseTracks) {
@@ -337,25 +344,11 @@ public fun CoreProductDetailScreen(
                 val target = requireNotNull(state.target)
                 val tracklist = state.albumTracklist
                 item(key = "catalog-release-header") {
-                    CollectionDetailHeader(
-                        target.label ?: stringResource(R.string.library_section_albums),
-                        target.albumArtist, null, tracklist?.result?.tracks?.size?.takeIf { it > 0 },
-                        artworkTrackId = null, onListen = state.playAlbum, iconOnlyPlay = true, artwork = albumCover,
-                    ) {
-                        AlbumLike(state)
-                        ShareAlbumAction(target.stableId, target.label, target.albumArtist, null, tracklist?.result)
-                        CatalogDownloadAction("release", target.stableId, target.label, iconOnly = true)
-                        AlbumOptionsMenu(
-                            showCatalogueActions,
-                            tracklist?.let { { showCatalogueActions = !showCatalogueActions } },
-                            tracklist?.let { list -> if (list.selected != null && !list.loading) {
-                                { showCatalogueActions = false; list.choose(null) }
-                            } else null },
-                        )
-                    }
+                    AlbumHeader(state, albumActions, target.albumArtist, releaseYear(target.albumDate),
+                        showCatalogueActions, tracklist?.let { { showCatalogueActions = !showCatalogueActions } })
                 }
                 if (tracklist != null && !showCatalogueActions) {
-                    albumTracklistItems(tracklist, emptyMap(), target.albumArtist, {}, {}, currentIndex = playingOnline)
+                    albumTracklistItems(tracklist, emptyMap(), target.albumArtist, {}, albumActions, currentIndex = playingOnline)
                 } else item {
                     InternetMetadataDiscoverySection(target.stableId, LibrarySearchKind.Album, 1,
                         onPlaylistTrack = { addTrackToPlaylistId = it }, onOpenCatalog = onOpenDetail,
@@ -533,21 +526,10 @@ public fun CoreProductDetailScreen(
                 }
                 val artist = state.subjectArtistCredits.singleOrNull()?.members?.singleOrNull()
                 item(key = "release-header") {
-                    CollectionDetailHeader(detail.title, detail.artistName, releaseYear(detail.releaseDateText), (state.albumTracklist?.result?.tracks?.size?.takeIf { it > 0 } ?: detail.tracks.size).takeIf { it > 0 },
-                        detail.artworkTrackId, onListen = state.playAlbum ?: first?.let { { play(it) } },
-                        iconOnlyPlay = true, artwork = albumCover,
-                        onOpenArtist = artist?.let { { onOpenDetail(DetailTarget(DetailKind.Artist, it.artistId.value)) } }) {
-                        AlbumLike(state)
-                        ShareAlbumAction(detail.localReleaseId, detail.title, detail.artistName, detail, online?.result)
-                        if (detail.releaseMbid != null) CatalogDownloadAction("release", detail.releaseMbid, detail.title, iconOnly = true)
-                        else CatalogDownloadAction("library_release", detail.localReleaseId, detail.title,
-                            tracks = remember(detail.tracks) { detail.tracks.map { it.localUserTrackRefId } }, iconOnly = true)
-                        AlbumOptionsMenu(
-                            showCatalogueActions,
-                            detail.releaseMbid?.let { { showCatalogueActions = !showCatalogueActions } },
-                            if (online?.selected != null && !online.loading) ({ online.choose(null) }) else null,
-                        )
-                    }
+                    AlbumHeader(state, albumActions, detail.artistName, releaseYear(detail.releaseDateText),
+                        showCatalogueActions, detail.releaseMbid?.let { { showCatalogueActions = !showCatalogueActions } },
+                        onOpenArtist = artist?.let { { onOpenDetail(DetailTarget(DetailKind.Artist, it.artistId.value)) } },
+                        local = detail, fallbackPlay = first?.let { { play(it) } })
                 }
                 detail.releaseMbid?.takeIf { showCatalogueActions }?.let { mbid ->
                     item {
@@ -557,16 +539,15 @@ public fun CoreProductDetailScreen(
                     }
                 }
                 if (online != null) albumTracklistItems(online, linkedTracks, detail.artistName, ::play,
-                    add = { addTrackToPlaylistId = it }, currentIndex = playingOnline)
+                    actions = albumActions, currentIndex = playingOnline)
                 if (online?.result?.edition != null && remainingTracks.isNotEmpty()) item { DetailSectionHeading(stringResource(R.string.album_local_tracks)) }
                 val multipleDiscs = detail.tracks.asSequence().map { it.mediumPosition ?: 1 }.distinct().take(2).count() > 1
                 itemsIndexed(remainingTracks, key = { _, track -> "album-track-${track.localReleaseTrackId}" }) { index, track ->
                     val disc = track.mediumPosition ?: 1
                     if (multipleDiscs && (index == 0 || (remainingTracks[index - 1].mediumPosition ?: 1) != disc)) AlbumDiscHeading(disc)
-                    CollectionTrackRow(track.numberText ?: (track.sequenceNo ?: index + 1).toString(), track.title,
-                        albumTrackArtist(track.artistName, detail.artistName), track.durationMs, track.localUserTrackRefId?.let { { play(track) } },
-                        "album-track-${track.localReleaseTrackId}",
-                        onAdd = track.localUserTrackRefId?.let { { addTrackToPlaylistId = it } },
+                    AlbumTrackRow(track.numberText ?: (track.sequenceNo ?: index + 1).toString(), track.title,
+                        track.artistName, detail.artistName, track.durationMs, track.localUserTrackRefId?.let { { play(track) } },
+                        "album-track-${track.localReleaseTrackId}", albumActions, track.localUserTrackRefId,
                         current = playingOnline == null && playingLocal?.localReleaseTrackId == track.localReleaseTrackId)
                 }
                 if (artist == null || detail.artistName.isNullOrBlank()) artistCreditItems(state.subjectArtistCredits, onOpenDetail)
@@ -583,8 +564,12 @@ public fun CoreProductDetailScreen(
                     val performers = row.local?.performers.orEmpty()
                     AutPlayTrackRow(row.title ?: stringResource(R.string.detail_artist_recording), row.card?.artist ?: performers.joinToString(", ") { it.name }.ifBlank { detail.summary.name },
                         track?.localUserTrackRefId, track?.let { { onPlayTrack(it.localUserTrackRefId) } },
-                        detail = if (section != "personal" && (row.local?.listenCount ?: 0) > 0)
-                            stringResource(R.string.artist_track_heard) else null,
+                        detail = when {
+                            section != "personal" && row.publicCount != null ->
+                                stringResource(R.string.artist_public_plays, row.publicCount)
+                            row.personalCount != null -> stringResource(R.string.artist_personal_plays, requireNotNull(row.personalCount))
+                            else -> null
+                        },
                         modifier = modifier.testTag("$section-track-${row.displayKey}"),
                         showPlayIcon = section != "artist" || collaborations,
                         artworkReleaseMbid = row.card?.releaseId,
@@ -712,24 +697,53 @@ private fun androidx.compose.foundation.lazy.LazyListScope.artistCreditItems(
 private data class AlbumScrollTarget(val index: Int, val key: String)
 
 @Composable
-private fun AlbumOptionsMenu(showCatalogue: Boolean, toggleCatalogue: (() -> Unit)?, changeEdition: (() -> Unit)?) {
-    if (toggleCatalogue == null && changeEdition == null) return
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        IconButton(onClick = { expanded = true }) {
-            Icon(painterResource(R.drawable.ic_autplay_more_vertical), stringResource(R.string.album_actions))
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            if (toggleCatalogue != null) DropdownMenuItem(
-                text = { Text(stringResource(if (showCatalogue) R.string.catalog_edition_tracks else R.string.album_catalog_actions)) },
-                onClick = { expanded = false; toggleCatalogue() },
-            )
-            if (changeEdition != null) DropdownMenuItem(
-                text = { Text(stringResource(R.string.album_change_edition)) },
-                onClick = { expanded = false; changeEdition() },
-            )
-        }
-    }
+private fun AlbumHeader(
+    state: CoreProductDetailUiState,
+    actions: AlbumRowActions,
+    artist: String?,
+    year: String?,
+    showCatalogue: Boolean,
+    toggleCatalogue: (() -> Unit)?,
+    onOpenArtist: (() -> Unit)? = null,
+    local: CoreReleaseDetail? = null,
+    fallbackPlay: (() -> Unit)? = null,
+) {
+    val online = state.albumTracklist
+    val id = local?.localReleaseId ?: requireNotNull(state.target).stableId
+    val mbid = if (local == null) id else local.releaseMbid
+    val count = online?.result?.tracks?.size?.takeIf { it > 0 } ?: local?.tracks?.size
+    CollectionDetailHeader(
+        actions.title, artist, year, count, local?.artworkTrackId,
+        onListen = actions.playback?.listen ?: fallbackPlay, onOpenArtist = onOpenArtist, artwork = actions.cover,
+        menu = {
+            ShareAlbumAction(id, local?.title ?: state.target?.label, artist, local, online?.result) { shareable, share ->
+                TrackActionsMenu(Modifier.testTag("album-actions"), R.string.album_actions) { dismiss ->
+                    DropdownMenuItem(text = { Text(stringResource(R.string.music_share_album)) }, enabled = shareable,
+                        onClick = { dismiss(); share() })
+                    if (toggleCatalogue != null) DropdownMenuItem(
+                        text = { Text(stringResource(if (showCatalogue) R.string.catalog_edition_tracks else R.string.album_catalog_actions)) },
+                        onClick = { dismiss(); toggleCatalogue() },
+                    )
+                    if (online?.selected != null && !online.loading) DropdownMenuItem(
+                        text = { Text(stringResource(R.string.album_change_edition)) },
+                        onClick = {
+                            dismiss()
+                            if (showCatalogue) toggleCatalogue?.invoke()
+                            online.choose(null)
+                        },
+                    )
+                }
+            }
+        },
+        download = {
+            val foreground = MaterialTheme.colorScheme.onSecondaryContainer
+            if (mbid != null) CatalogDownloadAction("release", mbid, actions.title, foreground = foreground, iconOnly = true)
+            else CatalogDownloadAction("library_release", id, actions.title,
+                tracks = remember(local) { local?.tracks.orEmpty().map { it.localUserTrackRefId } },
+                foreground = foreground, iconOnly = true)
+        },
+        like = { AlbumLike(state) },
+    )
 }
 
 @Composable

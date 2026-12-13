@@ -44,19 +44,9 @@
     <string name="home_context_running">For running</string>
     <string name="home_context_focus">Focus</string>
     <string name="home_context_evening">Evening</string>
-    <string name="home_loading">Loading your local Home feed</string>
     <string name="home_offline_fallback">Offline recommendations are shown only for music available on this device.</string>
-    <string name="home_offline_open">Open offline library</string>
     <string name="home_problems_open">Review</string>
-    <plurals name="home_problem_total_count">
-        <item quantity="one">%d item needs attention</item>
-        <item quantity="other">%d items need attention</item>
-    </plurals>
     <string name="home_recommendations">For you</string>
-    <string name="home_recommendation_less">Less like this</string>
-    <string name="home_recommendation_more">More like this</string>
-    <string name="home_recommendation_hint">Use the thumbs to ask for more or fewer tracks like this in your recommendations.</string>
-    <string name="home_recommendation_hint_dismiss">Got it</string>
     <string name="home_empty_releases">No relevant new releases yet</string>
 
     <string name="search_hint">Search your library</string>
@@ -164,7 +154,7 @@
     <string name="player_unknown_artist">Unknown artist</string>
     <string name="player_buffering">Buffering</string>
     <string name="player_vault_network_unavailable">Can’t reach Vault to play this track.</string>
-    <string name="player_timeline_unknown">Timeline unavailable</string>
+    <string name="player_timeline_unknown">Duration unknown</string>
     <string name="player_timeline_live">Live or unknown duration</string>
     <string name="player_timeline_locked_wave">The room host controls playback position.</string>
     <string name="player_timeline_recovering">Restoring playback controls…</string>
@@ -282,7 +272,7 @@
     <string name="playlist_select_target">Add to playlist</string>
     <string name="playlist_move_up">Move up</string>
     <string name="playlist_move_down">Move down</string>
-    <string name="playlist_confirm_delete">Delete this playlist and remove all its entries?</string>
+    <string name="playlist_confirm_delete">Delete this playlist? Tracks will stay in your library and other playlists.</string>
     <string name="playlist_empty">This playlist is empty. Add tracks from their detail screens.</string>
     <string name="action_save">Save</string>
     <string name="history_count">Listening history entries: %1$d</string>
@@ -442,7 +432,9 @@
         <item quantity="other">%1$d local changes waiting to synchronize</item>
     </plurals>
     <string name="profile_connected_devices">Connected devices</string>
-    <string name="profile_connected_sessions">Active sessions</string>
+    <string name="profile_connected_sessions">Sign-ins on listed Android devices</string>
+    <string name="profile_authorizations_explained">Only active sign-ins for the listed installations are counted. A sign-in can remain valid when the app is closed. Registration and sync times do not show when music played.</string>
+    <string name="device_last_seen">Last server check-in on %1$s</string>
     <string name="profile_account_named">Account: %1$s</string>
     <string name="profile_device_named">This device: %1$s</string>
     <string name="profile_local_data_choice_title">Choose what to do with local changes</string>
@@ -667,6 +659,8 @@
     <string name="detail_collection_listen">Listen</string>
     <string name="detail_artist_popular">Tracks you’ve heard by this artist</string>
     <string name="artist_track_heard">Previously played</string>
+    <string name="artist_public_plays">ListenBrainz plays · %1$,d</string>
+    <string name="artist_personal_plays">Your plays · %1$,d</string>
     <string name="detail_finish_edit">Done</string>
     <string name="detail_open_artist">Open artist</string>
     <string name="personal_library_search">Search my music</string>

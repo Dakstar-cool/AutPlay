@@ -6,14 +6,27 @@ import org.junit.Test
 class HomeWheelRankingTest {
     @Test fun topThreeOccupyCenterAndItsTwoNeighborsWithoutLosingOtherChoices() {
         val morning = HomeWheelRanking.ring(8)
-        assertEquals(listOf("energy", "running", "pop"), listOf(morning.first(), morning[1], morning.last()))
+        assertEquals(listOf("wake_up", "energy", "running"), listOf(morning.first(), morning[1], morning.last()))
         val night = HomeWheelRanking.ring(23)
         assertEquals(listOf("sleep", "calm", "jazz"), listOf(night.first(), night[1], night.last()))
         val personal = HomeWheelRanking.ring(8, mapOf("rock" to 12.0, "jazz" to 5.0))
-        assertEquals(listOf("rock", "jazz", "energy"), listOf(personal.first(), personal[1], personal.last()))
+        assertEquals(listOf("rock", "jazz", "wake_up"), listOf(personal.first(), personal[1], personal.last()))
         assertEquals(morning.toSet(), personal.toSet())
         assertEquals(morning.size, personal.toSet().size)
     }
+    @Test fun availableMomentsAreRankedBeforeChoosingTheTwoNeighbors() {
+        val fallback = HomeWheelRanking.ring(18, playable = setOf("wake_up", "running", "tag:metal"),
+            taste = HomeWheelTaste(scores = mapOf("rock" to 10.0)))
+        assertEquals("running", fallback.first())
+        assertEquals(setOf("wake_up", "tag:metal"), setOf(fallback[1], fallback.last()))
+        assertEquals(1, fallback.count { it == "workout" })
+        val personal = HomeWheelRanking.ring(18, playable = setOf("wake_up", "running", "sad", "tag:metal"),
+            taste = HomeWheelTaste(activityScores = mapOf("sad" to 5.0)))
+        assertEquals("sad", personal.first())
+        assertEquals("running", personal[1])
+        assertEquals(personal.size, personal.distinct().size)
+    }
+
     @Test fun metadataKeysSurviveRestartsAndKeepDistinctSubgenres() {
         val deathcore = requireNotNull(HomeWheelTags.genre("Deathcore"))
         assertEquals(deathcore, HomeWheelTags.genre("  Дэткор "))

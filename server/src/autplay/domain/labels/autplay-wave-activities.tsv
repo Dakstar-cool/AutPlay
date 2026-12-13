@@ -1,0 +1,11 @@
+id	source	tags	queries
+energy	analysis	energetic|энергия|энергичный|энергичное
+running	analysis	для бега|бег	бегать|пробежка|тренировка|run|jogging
+workout	explicit	тренировка	тренироваться|спорт|training
+focus	metadata	concentration|концентрация|сосредоточиться
+calm	analysis	relaxing|спокойствие|спокойный	отдых|расслабиться
+evening	metadata	вечер
+sleep	metadata	bedtime|перед сном	спать|сон|заснуть|уснуть
+wake_up	explicit	пробуждение	проснуться|утро
+happy	explicit	joy|радость	радостное|радостный
+sad	explicit	sadness|грусть	грустное|грустный

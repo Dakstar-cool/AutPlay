@@ -260,6 +260,10 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
         }
     }
     val artistPage = initialTarget?.entity == InternetMetadataDiscoveryEntity.ARTIST && target == initialTarget
+    val offerYandex = session == null && settings?.accountSignedOut == false &&
+        kind == LibrarySearchKind.Artist && target == null && initialCard == null &&
+        !loading && pageError == null && page != null && request > 0 && scope.query.isNotBlank() &&
+        remember(scope.query, cards) { !hasExactArtist(scope.query, cards.map { it.title }) }
     val albumTiles = remember(artistOverview, artistPage) {
         if (!artistPage || artistOverview == null) emptyList() else artistAlbums(emptyList(),
             artistOverview.latest.items + artistOverview.releases.items)
@@ -283,7 +287,20 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                 CatalogueErrorText(pageError)
                 TextButton(onClick = { retry++ }) { Text(stringResource(R.string.music_retry)) }
             }
-            page != null && cards.isEmpty() -> Text(stringResource(R.string.music_internet_empty))
+            page != null && cards.isEmpty() && !offerYandex -> Text(stringResource(R.string.music_internet_empty))
+        }
+        if (offerYandex && profile != null && user != null && device != null) {
+            key(scope, settings?.m5Binding?.bindingCommitId, settings?.serverBaseUrl) {
+                val binding = ClientEventBinding(user, device, profile)
+                var link by remember { mutableStateOf<String?>(null) }
+                YandexArtistLookup(scope.query, request, binding,
+                    lookup = { name -> AutPlayRuntime.serverFeatures(context, binding).yandexArtists(name) },
+                    onSelected = { link = it },
+                )
+                link?.let { url ->
+                    ExternalCollectionDialog(binding, url, initialFavorites = false) { link = null }
+                }
+            }
         }
         if (target?.entity == InternetMetadataDiscoveryEntity.RELEASE) {
             val count = page?.rawPayload?.get("vault_count")?.jsonPrimitive?.intOrNull
@@ -322,8 +339,9 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
         visibleCards.forEach { card ->
             val browse = card.browseTarget
             val detail = browse?.let {
-                DetailTarget(if (it.entity == InternetMetadataDiscoveryEntity.ARTIST)
-                    DetailKind.CatalogArtistTracks else DetailKind.CatalogRelease, it.entityId, card.title)
+                if (it.entity == InternetMetadataDiscoveryEntity.ARTIST) {
+                    DetailTarget(DetailKind.CatalogArtistTracks, it.entityId, card.title)
+                } else DetailTarget(DetailKind.CatalogRelease, it.entityId, card.title, card.artist, card.releaseDate)
             }
             val openDetail = if (detail != null && onOpenCatalog != null) {
                 { onOpenCatalog(detail) }
@@ -340,7 +358,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                     }
                     Text(card.title, style = MaterialTheme.typography.titleMedium,
                         modifier = openDetail?.let { Modifier.clickable(enabled = !loading, onClick = it) } ?: Modifier)
-                    val partners = card.performerLinks().distinctBy { it.first }
+                    val partners = card.performerLinks()
                     if (partners.size > 1 && onOpenCatalog != null) {
                         ArtistCreditLine(partners.map { (id, name) ->
                             name to DetailTarget(DetailKind.CatalogArtistTracks, id, name)
@@ -351,6 +369,11 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                     card.discNumber?.let { Text(stringResource(R.string.music_catalogue_disc, it), style = MaterialTheme.typography.bodySmall) }
                     card.trackNumber?.let { Text(stringResource(R.string.music_catalogue_track, it), style = MaterialTheme.typography.bodySmall) }
                     if (card.recordingId in offlineMbids) Text(stringResource(R.string.catalogue_on_phone), style = MaterialTheme.typography.bodySmall)
+                    if (artistPage && card.entityType == "recording" && card.recordingId == card.entityId) {
+                        artistPublicCounts[card.entityId]?.let { plays ->
+                            Text(stringResource(R.string.artist_public_plays, plays), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                     if (card.recordingId in heardMbids) Text(stringResource(R.string.artist_track_heard), style = MaterialTheme.typography.bodySmall)
                     if (card.rawPayload["vault_available"]?.jsonPrimitive?.booleanOrNull == true) {
                         Text(stringResource(R.string.catalogue_in_vault), style = MaterialTheme.typography.bodySmall)

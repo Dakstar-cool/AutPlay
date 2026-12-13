@@ -85,7 +85,10 @@ internal fun AccountRecoveryCard(state: AccountRecoveryUiState, actions: Account
                 AccountRecoveryRecipientState.Idle -> if (state.canRecover) {
                     Text(stringResource(if (deletion) R.string.deletion_cancel_description else R.string.recovery_description))
                     Button(onClick = actions.pickFile) { Text(stringResource(R.string.recovery_import)) }
-                    OutlinedButton(onClick = { manualOpen = !manualOpen }) { Text(stringResource(R.string.recovery_manual)) }
+                    OutlinedButton(onClick = {
+                        manualOpen = !manualOpen
+                        if (!manualOpen) code = ""
+                    }) { Text(stringResource(R.string.recovery_manual)) }
                     if (manualOpen) {
                         app.autplay.ui.SecureAccountWindow(true)
                         OutlinedTextField(origin, { if (it.length <= 2048) origin = it }, label = { Text(stringResource(R.string.recovery_server)) }, singleLine = true, modifier = Modifier.fillMaxWidth())

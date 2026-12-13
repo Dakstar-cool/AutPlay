@@ -1,4 +1,4 @@
-"""One contained MusicBrainz GET after the parent commits an exact durable grant."""
+"""One contained catalogue GET after the parent commits an exact durable grant."""
 
 import json
 import os
@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 from autplay.adapters.public_track_metadata import PublicMetadataHttp, is_cover_url
 from autplay.domain.catalog_artwork import catalogue_api_url
+from autplay.domain.yandex_artists import is_artist_search_url
 from autplay.ports.track_metadata import MetadataProviderError
 
 from .metadata_protocol import write_packet
@@ -50,7 +51,9 @@ def execute(command: dict[str, object], destination: BinaryIO) -> None:
         parsed.path,
     )
     cover = is_cover_url(url)
-    if not (metadata or artist_ranking or cover or catalogue_api_url(url)):
+    if not (
+        metadata or artist_ranking or cover or catalogue_api_url(url) or is_artist_search_url(url)
+    ):
         raise MetadataProviderError("metadata_url_rejected", retryable=False)
     sent = False
 

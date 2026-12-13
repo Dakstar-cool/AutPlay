@@ -8,6 +8,7 @@ import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.recommendation.isWeeklyArtistRelease
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.local.entity.CatalogPage
+import app.autplay.playback.PlaybackNetworkPriority
 import java.time.LocalDate
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -77,11 +78,13 @@ internal fun rememberHomeCatalogueReleases(
                                 return@withPermit releases(doc)
                             }
                             try {
-                                val fresh = withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
-                                    val mbid = doc?.get("artist_mbid")?.jsonPrimitive?.contentOrNull
-                                        ?: server.discoveryArtistIdentity(name)
-                                        ?: return@withTimeoutOrNull null
-                                    server.artistOverview(mbid, null)
+                                val fresh = PlaybackNetworkPriority.current.afterAudio {
+                                    withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                                        val mbid = doc?.get("artist_mbid")?.jsonPrimitive?.contentOrNull
+                                            ?: server.discoveryArtistIdentity(name)
+                                            ?: return@withTimeoutOrNull null
+                                        server.artistOverview(mbid, null)
+                                    }
                                 } ?: return@withPermit releases(doc)
                                 val parsed = homeCatalogueReleaseCards(fresh, artists, today)
                                 tryCatalogCache {

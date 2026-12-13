@@ -12,4 +12,5 @@ data class WaveRecordingRow(
     val originalRecordingMbid: String? = null,
     val catalogRecordingId: String? = null,
     val livePerformance: Boolean = false,
+    val primaryArtistId: String? = null,
 )

@@ -12,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from .conftest import DatabaseHarness
 
 REVISION_PAIRS = (
+    ("0090_track_liked_at", "0089_account_music_reset"),
     ("0089_account_music_reset", "0088_online_playback"),
     ("0088_online_playback", "0087_friend_request_push"),
     ("0087_friend_request_push", "0086_wave_code_join"),

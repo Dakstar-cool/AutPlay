@@ -129,6 +129,7 @@ def test_session_filters_survive_pagination_and_terminal_sessions_have_no_action
     assert "state=ACTIVE&amp;expires=24h&amp;current=no&amp;action=revoke" in html
     assert f"after={active}" in html
     assert "за последние 7 дней" in html
+    assert "Музыка при этом может не играть" in html
 
 
 def test_session_filters_remain_available_for_empty_results() -> None:
@@ -139,6 +140,7 @@ def test_session_filters_remain_available_for_empty_results() -> None:
     assert html.count("<select ") == 4
     assert "Nothing to show" in html
     assert "/admin/sessions?lang=en" in html
+    assert "even when no music is playing" in html
 
 
 def test_jobs_page_renders_download_progress_statistics_and_live_refresh() -> None:

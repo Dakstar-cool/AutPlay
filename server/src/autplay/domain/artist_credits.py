@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from autplay.domain.featured_artists import guest_parts, trailing_guests
+
 _GUEST_END = re.compile(r"(?:^|\s)(?:feat\.?|ft\.?|featuring|with|и|&)$", re.I)
 _JOIN = r"(?:\s*[,;/&+|\u2013—-]\s*|\s+)"
-_BRACKETED_GUEST = re.compile(r"(.+?)(\s*\(\s*(?:feat\.?|ft\.?|featuring)\s+)([^()]+)(\s*\))", re.I)
 _GUEST_JOIN = re.compile(r"(\s+(?:feat\.?|ft\.?|featuring)\s+)", re.I)
 
 
@@ -76,16 +77,30 @@ def declared_credit(label: str) -> StageCredit | None:
     return None
 
 
+def _display_name(name: str) -> str:
+    rule = declared_credit(name) or single_stage_credit(name)
+    return rule.stage if rule else name
+
+
+def _display_guests(guests: str) -> str:
+    # A full alias may itself contain a join phrase. Only split explicit guest lists.
+    whole = _display_name(guests)
+    if whole != guests or any(mark in guests for mark in "()[]"):
+        return whole
+    return "".join(guest_parts(guests, _display_name))
+
+
 def display_credit(artist: str) -> str:
-    bracket = _BRACKETED_GUEST.fullmatch(artist)
-    if bracket:
-        main, marker, guests, close = bracket.groups()
-        return display_credit(main) + marker + display_credit(guests) + close
+    if bracket := trailing_guests(artist):
+        main = artist[: bracket.start()].rstrip()
+        start, end = bracket.span("names")
+        marker = artist[len(main) : start]
+        return display_credit(main) + marker + _display_guests(bracket["names"]) + artist[end:]
     parts = _GUEST_JOIN.split(artist)
-    for index in range(0, len(parts), 2):
-        rule = declared_credit(parts[index]) or single_stage_credit(parts[index])
-        if rule:
-            parts[index] = rule.stage
+    parts[0] = _display_name(parts[0])
+    for index in range(2, len(parts), 2):
+        if not parts[index - 2].endswith(("(", "[")):
+            parts[index] = _display_guests(parts[index])
     return "".join(parts)
 
 
@@ -167,6 +182,12 @@ def recording_credit(members: object) -> RecordingCredit | None:
     preferred = "".join(
         project + (joins[key] if key != last else "") for key, project in projects.items()
     )
+    # A provider may close "(feat. Guest)" in the final join phrase. A collapsed
+    # repeat of one identity must not leave a dangling connector or parenthesis.
+    closing = members[-1]["join_phrase"].strip()
+    opening = {")": "(", "]": "["}.get(closing)
+    if opening and preferred.count(opening) > preferred.count(closing):
+        preferred += closing
     stage = None
     if len(names) == 1:
         project = projects[last]

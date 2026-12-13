@@ -23,11 +23,13 @@ data class PortableAccountScopeEntity(@PrimaryKey @ColumnInfo(name = "profile_id
     @ColumnInfo(name = "owner_since_ms", defaultValue = "0") val ownerSinceMs: Long = 0)
 
 @Entity(tableName = "portable_account_record", primaryKeys = ["account_id", "record_id"],
-    indices = [Index(value = ["account_id", "revision"]), Index(value = ["account_id", "kind", "record_id"])])
+    indices = [Index(value = ["account_id", "revision"]), Index(value = ["account_id", "kind", "record_id"]),
+        Index(value = ["account_id", "wave_started_at_ms"], name = "portable_wave_time")])
 data class PortableAccountRecordEntity(@ColumnInfo(name = "account_id") val accountId: String,
     @ColumnInfo(name = "record_id") val recordId: String, val kind: String,
     @ColumnInfo(name = "document_json") val documentJson: String,
-    @ColumnInfo(name = "content_hash") val contentHash: String, val revision: Long)
+    @ColumnInfo(name = "content_hash") val contentHash: String, val revision: Long,
+    @ColumnInfo(name = "wave_started_at_ms") val waveStartedAtMs: Long? = null)
 
 @Entity(tableName = "portable_listening_alias", primaryKeys = ["account_id", "event_id"],
     foreignKeys = [ForeignKey(entity = PortableAccountRecordEntity::class, parentColumns = ["account_id", "record_id"],
@@ -51,10 +53,12 @@ data class PortableAccountStatisticsEntity(@ColumnInfo(name = "account_id") val 
 
 data class PortableLocalListeningRow(val eventId: String, val materializedEventId: String?, val trackKey: String,
     val title: String?, val artist: String?, val metadata: String?, val startedAtMs: Long, val playedMs: Long,
-    val durationMs: Long?, val excluded: Boolean, val origin: String, val context: String, val updatedAtMs: Long)
+    val durationMs: Long?, val excluded: Boolean, val origin: String, val context: String, val updatedAtMs: Long,
+    val waveActivityId: String? = null, val waveSessionId: String? = null,
+    val waveMetadataRevision: Long? = null, val waveEndReason: String? = null)
 
 data class PortableLocalPreferenceRow(val id: String, val trackKey: String, val title: String?, val artist: String?,
-    val preference: String, val rating: Int?, val excluded: Boolean, val updatedAtMs: Long)
+    val preference: String, val rating: Int?, val excluded: Boolean, val updatedAtMs: Long, val likedAtMs: Long? = null)
 data class PortableTrackIdentity(val localId: String, val serverId: String)
 data class PortableArtistAliasCandidate(val recordId: String, val artistId: String)
 data class PortableTopArtist(
@@ -104,6 +108,13 @@ interface PortableAccountDao {
     @Query("""SELECT * FROM portable_account_record WHERE account_id=:account AND revision>:after
         AND (kind='ARTIST_PREFERENCE')=:artistPreferences ORDER BY revision,record_id LIMIT :limit""")
     suspend fun uploadPage(account: String, after: Long, limit: Int, artistPreferences: Boolean): List<PortableAccountRecordEntity>
+    @Query("""SELECT * FROM portable_account_record WHERE account_id=:account AND kind='LISTENING'
+        AND wave_started_at_ms IS NOT NULL AND revision>:after AND revision<=:through ORDER BY revision LIMIT 32""")
+    suspend fun pendingWavePage(account: String, after: Long, through: Long): List<PortableAccountRecordEntity>
+    @Query("""SELECT * FROM portable_account_record WHERE account_id=:account AND kind='PREFERENCE'
+        AND revision>:after AND revision<=:through AND json_type(document_json, '$.liked_at_ms')='integer'
+        ORDER BY revision LIMIT 32""")
+    suspend fun pendingLikeDatePage(account: String, after: Long, through: Long): List<PortableAccountRecordEntity>
     @Query("SELECT * FROM portable_account_record WHERE account_id=:account AND kind='ARTIST_PREFERENCE' ORDER BY record_id")
     fun observeArtistPreferences(account: String): kotlinx.coroutines.flow.Flow<List<PortableAccountRecordEntity>>
     @Query("""SELECT DISTINCT record.record_id AS recordId, substr(page.pageKey, -36) AS artistId
@@ -160,11 +171,13 @@ interface PortableAccountDao {
     @Query("""
         WITH retained AS (
             SELECT server_profile_id,listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,
-                track_duration_ms,excluded_from_taste,event_origin,context,created_at_ms
+                track_duration_ms,excluded_from_taste,event_origin,context,created_at_ms,
+                wave_activity_id,wave_session_id,wave_metadata_revision,wave_end_reason
             FROM listening_event WHERE server_profile_id=:profile AND listening_event_id>:after
             UNION ALL
             SELECT server_profile_id,listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,
-                track_duration_ms,excluded_from_taste,event_origin,context,created_at_ms
+                track_duration_ms,excluded_from_taste,event_origin,context,created_at_ms,
+                wave_activity_id,wave_session_id,wave_metadata_revision,wave_end_reason
             FROM portable_listening_pending WHERE server_profile_id=:profile AND listening_event_id>:after
         ), sources AS (
             SELECT * FROM retained
@@ -172,21 +185,30 @@ interface PortableAccountDao {
             SELECT :profile,o.local_change_id,json_extract(o.payload_json,'$.local_user_track_ref_id'),
                 json_extract(o.payload_json,'$.started_at_ms'),json_extract(o.payload_json,'$.played_ms'),
                 json_extract(o.payload_json,'$.track_duration_ms'),json_extract(o.payload_json,'$.excluded_from_taste'),
-                json_extract(o.payload_json,'$.event_origin'),json_extract(o.payload_json,'$.context'),o.occurred_at_ms
+                json_extract(o.payload_json,'$.event_origin'),json_extract(o.payload_json,'$.context'),o.occurred_at_ms,
+                json_extract(o.payload_json,'$.wave_activity.id'),json_extract(o.payload_json,'$.wave_activity.session_id'),
+                json_extract(o.payload_json,'$.wave_activity.metadata_revision'),json_extract(o.payload_json,'$.wave_activity.end_reason')
             FROM local_mutation_outbox o
             WHERE o.event_type='LISTENING_EVENT_RECORDED' AND o.local_change_id>:after AND o.occurred_at_ms>=:since
               AND o.materialization_state=CASE WHEN :profile='legacy-unscoped' THEN 'UNMATERIALIZED' ELSE 'MATERIALIZED' END
               AND NOT EXISTS (SELECT 1 FROM retained r WHERE r.listening_event_id=o.local_change_id)
               AND NOT EXISTS (
                   SELECT 1 FROM portable_account_scope s JOIN portable_listening_alias a ON a.account_id=s.account_id
-                  WHERE s.profile_id=:profile AND a.event_id IN (o.local_change_id,o.materialized_event_id)
+                  WHERE s.profile_id=:profile AND a.event_id=o.local_change_id
+                    AND (o.materialized_event_id IS NULL OR EXISTS (
+                        SELECT 1 FROM portable_listening_alias bound
+                        WHERE bound.account_id=a.account_id AND bound.record_id=a.record_id
+                            AND bound.event_id=o.materialized_event_id
+                    ))
               )
         )
         SELECT e.listening_event_id AS eventId,o.materialized_event_id AS materializedEventId,
         coalesce(u.server_recording_id,u.server_user_track_ref_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,
         u.raw_title AS title,u.raw_artist AS artist,m.payload_json AS metadata,
         e.started_at_ms AS startedAtMs,e.played_ms AS playedMs,e.track_duration_ms AS durationMs,
-        e.excluded_from_taste AS excluded,e.event_origin AS origin,e.context AS context,e.created_at_ms AS updatedAtMs
+        e.excluded_from_taste AS excluded,e.event_origin AS origin,e.context AS context,e.created_at_ms AS updatedAtMs,
+        e.wave_activity_id AS waveActivityId,e.wave_session_id AS waveSessionId,
+        e.wave_metadata_revision AS waveMetadataRevision,e.wave_end_reason AS waveEndReason
         FROM sources e JOIN user_track_ref u ON u.local_user_track_ref_id=e.local_user_track_ref_id
         LEFT JOIN local_mutation_outbox o ON o.local_change_id=e.listening_event_id
         LEFT JOIN track_metadata_projection m ON m.local_user_track_ref_id=u.local_user_track_ref_id AND m.server_profile_id=u.server_profile_id
@@ -201,7 +223,8 @@ interface PortableAccountDao {
     // a new portable key would create another reference every time the preference is pulled.
     @Query("""SELECT p.local_user_track_ref_id AS id,
         coalesce(u.server_recording_id,u.server_user_track_ref_id,u.local_recording_id,u.local_user_track_ref_id) AS trackKey,
-        u.raw_title AS title,u.raw_artist AS artist,p.preference,p.rating,p.excluded_from_taste AS excluded,p.updated_at_ms AS updatedAtMs
+        u.raw_title AS title,u.raw_artist AS artist,p.preference,p.rating,p.excluded_from_taste AS excluded,
+        p.updated_at_ms AS updatedAtMs,p.liked_at_ms AS likedAtMs
         FROM user_track_preference p JOIN user_track_ref u ON u.local_user_track_ref_id=p.local_user_track_ref_id
         WHERE p.server_profile_id=:profile AND u.server_profile_id=:profile AND p.updated_at_ms>=:since
         AND p.local_user_track_ref_id>:after ORDER BY p.local_user_track_ref_id LIMIT :limit""")

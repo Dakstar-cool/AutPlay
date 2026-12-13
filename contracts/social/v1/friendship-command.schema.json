@@ -6,11 +6,13 @@
   "type": "object", "additionalProperties": false,
   "required": ["operation_id", "action"],
   "properties": {
+    "expected_request_id": {"type": "string", "format": "uuid"},
     "operation_id": {"type": "string", "format": "uuid"}, "target_account_id": {"type": "string", "format": "uuid"},
     "action": {"enum": ["SEND_REQUEST", "ACCEPT_REQUEST", "DECLINE_REQUEST", "CANCEL_REQUEST", "REMOVE_FRIEND", "BLOCK_USER", "UNBLOCK_USER"]},
     "contact_card": {"type": "object", "additionalProperties": false, "required": ["server_instance_id", "account_id", "display_name_hint", "issued_at", "expires_at", "signature_b64url"], "properties": {"server_instance_id": {"type": "string", "format": "uuid"}, "account_id": {"type": "string", "format": "uuid"}, "display_name_hint": {"type": "string", "minLength": 1, "maxLength": 120}, "issued_at": {"type": "string", "format": "date-time"}, "expires_at": {"type": "string", "format": "date-time"}, "signature_b64url": {"type": "string", "pattern": "^[A-Za-z0-9_-]{86}$"}}}
   },
   "allOf": [
+    {"if": {"required": ["expected_request_id"]}, "then": {"properties": {"action": {"enum": ["ACCEPT_REQUEST", "DECLINE_REQUEST", "CANCEL_REQUEST"]}}}},
     {"if": {"properties": {"action": {"const": "SEND_REQUEST"}}}, "then": {"required": ["contact_card"], "not": {"required": ["target_account_id"]}}},
     {"if": {"properties": {"action": {"enum": ["ACCEPT_REQUEST", "DECLINE_REQUEST", "CANCEL_REQUEST", "REMOVE_FRIEND", "BLOCK_USER", "UNBLOCK_USER"]}}}, "then": {"required": ["target_account_id"], "not": {"required": ["contact_card"]}}}
   ],

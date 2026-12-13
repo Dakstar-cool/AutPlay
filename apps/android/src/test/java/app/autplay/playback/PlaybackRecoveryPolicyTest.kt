@@ -43,10 +43,32 @@ class PlaybackRecoveryPolicyTest {
     @Test fun offlineRecoveryWaitsForConnectivityButExpires() {
         val policy = PlaybackRecoveryPolicy()
         policy.error(owner, 0, true)
+        assertTrue(policy.awaitingRetry(owner))
+        assertFalse(policy.awaitingRetry(owner.copy(entryId = "other")))
         assertNull(policy.tick(owner, 5_000, 321, true, false, false, false))
         assertEquals(321L, policy.tick(owner, 6_000, 321, true, false, false, true)?.positionMs)
         policy.error(owner, 7_000, true)
         assertNull(policy.tick(owner, 91_000, 321, true, false, false, true))
+        assertFalse(policy.awaitingRetry(owner))
+    }
+
+    @Test fun aStreamRecoveredJustBeforeExpiryKeepsPlayingAndRenewsItsBudgetOnlyAfterStability() {
+        val policy = PlaybackRecoveryPolicy()
+        policy.error(owner, 0, true)
+        assertNotNull(policy.tick(owner, 88_000, 321, true, false, false, true))
+        for (now in 89_000L..119_000L step 1_000L) {
+            assertNull(policy.tick(owner, now, now - 88_000, true, false, true, true))
+            assertFalse("recovered playback was stopped at $now", policy.takeExhaustion())
+        }
+        policy.error(owner, 120_000, true)
+        assertNotNull(policy.tick(owner, 121_000, 32_000, true, false, false, true))
+
+        val unstable = PlaybackRecoveryPolicy()
+        unstable.error(owner, 0, true)
+        unstable.tick(owner, 89_000, 321, true, false, true, true)
+        unstable.error(owner, 90_000, true)
+        assertNull(unstable.tick(owner, 91_000, 321, true, false, false, true))
+        assertTrue(unstable.takeExhaustion())
     }
 
     @Test fun starvationRestartsOnlyAfterDeadlineAndPermanentFailureNeverRetries() {

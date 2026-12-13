@@ -13,6 +13,35 @@ class ArtistAlbumGroupingTest {
         assertEquals(listOf("2022", "2022", "2020", null), rows.map { releaseYear(it.date) })
     }
 
+    @Test fun legacyKinoGuestsKeepTheirRoleInsideAList() {
+        val label = "Север (feat. Виктор Цой / группа Кино, AC/DC)"
+        for (guest in listOf("Виктор Цой", "Кино", "AC/DC")) {
+            assertTrue(guest, app.autplay.application.artist.hasFeaturedCredit(guest, label))
+        }
+        assertFalse(app.autplay.application.artist.hasFeaturedCredit("Север", label))
+        assertFalse(app.autplay.application.artist.hasFeaturedCredit("AC", label))
+    }
+
+    @Test fun guestRolesRespectWholeNamesUsedForNavigation() {
+        val members = listOf("North", "North & South", "Earth, Wind & Fire", "Name;Name")
+        val label = "North (feat. North & South, Earth, Wind & Fire, Name;Name)"
+        assertTrue(app.autplay.application.artist.hasFeaturedCredit("B", "Lead feat. A feat. B"))
+        assertFalse(app.autplay.application.artist.hasFeaturedCredit("North", label, performers = members))
+        for (guest in members.drop(1)) {
+            assertTrue(guest, app.autplay.application.artist.hasFeaturedCredit(guest, label, performers = members))
+        }
+    }
+
+    @Test fun repeatedMarkersRespectConfirmedGuestNames() {
+        val label = "Lead (feat. AC/DC feat. B)"
+        val single = listOf("Lead", "AC/DC feat. B")
+        assertTrue(app.autplay.application.artist.hasFeaturedCredit(single.last(), label, performers = single))
+        assertFalse(app.autplay.application.artist.hasFeaturedCredit("B", label, performers = single))
+        for (guest in listOf("AC/DC", "B")) {
+            assertTrue(app.autplay.application.artist.hasFeaturedCredit(guest, label))
+        }
+    }
+
     @Test fun explicitGuestCreditBelongsOnlyToTheNamedGuest() {
         val credit = "Apashe feat. Panther & Odalisk"
         assertFalse(app.autplay.application.artist.hasFeaturedCredit("Apashe", credit))

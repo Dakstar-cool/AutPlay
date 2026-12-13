@@ -26,7 +26,7 @@ internal data class ArtistAlbumTile(
     val artworkTrackId: String? = null,
 ) {
     val target: DetailTarget? get() = localId?.let { DetailTarget(DetailKind.Release, it) }
-        ?: mbid?.let { DetailTarget(DetailKind.CatalogRelease, it, title, artist) }
+        ?: mbid?.let { DetailTarget(DetailKind.CatalogRelease, it, title, artist, date) }
 }
 
 internal fun artistAlbums(

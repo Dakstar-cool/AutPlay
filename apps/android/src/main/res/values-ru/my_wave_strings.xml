@@ -16,4 +16,8 @@
     <string name="home_first_wave_syncing">Синхронизируем музыку для первой подборки…</string>
     <string name="settings_recommendations">Рекомендации</string>
     <string name="settings_edit_artist_choices">Изменить выбор исполнителей</string>
+    <string name="home_wheel_workout">Тренировка</string>
+    <string name="home_wheel_wake_up">Пробуждение</string>
+    <string name="home_wheel_happy">Радость</string>
+    <string name="home_wheel_sad">Грусть</string>
 </resources>

@@ -9,6 +9,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import app.autplay.application.profilepairing.PairingState
+import app.autplay.application.social.FriendshipStatus
+import app.autplay.application.social.RoomInvitationStatus
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayTokens
 import app.autplay.ui.PreferenceSection
@@ -47,10 +49,15 @@ internal fun UserProfileScreen(state: LegacySecondaryRouteState, actions: Legacy
     val profile = state.profilePairing
     val connected = profile.pairing is PairingState.Connected
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AutPlayTokens.dimensions.sectionSpacing)) {
-        PreferenceSection(stringResource(R.string.profile_friends), AutPlayIcon.Wave, stringResource(R.string.profile_friends_summary)) {
+        val snapshot = state.social.snapshot
+        val incoming = snapshot.friends.count { it.status == FriendshipStatus.PENDING_INBOUND } +
+            snapshot.receivedInvitations.count { it.status == RoomInvitationStatus.PENDING }
+        val summary = if (state.socialAvailable && incoming > 0) {
+            stringResource(R.string.profile_friends_incoming, incoming)
+        } else stringResource(R.string.profile_friends_summary)
+        PreferenceSection(stringResource(R.string.profile_friends), AutPlayIcon.Wave, summary) {
             if (state.socialAvailable) {
                 SocialPanel(state.social, actions.social)
-                WaveInviteNotificationControl(state.settings.activeServerProfileId?.value, state.social.snapshot.pushOrigin)
             } else {
                 Text(stringResource(R.string.profile_friends_local), color = AutPlayTokens.colors.mutedText)
                 SocialPublicIdPanel(state.social, actions.social, serverAvailable = false)

@@ -24,7 +24,13 @@ data class PortableDataCursor(val time: String, val id: String)
 data class PortableDataPage(val accountId: String, val records: List<PortableDataRecord>, val cursor: PortableDataCursor?, val next: PortableDataCursor?)
 
 interface PortableAccountDataTransport {
+    val waveActivitySupported: Boolean? get() = null
+    val likeDatesOmitted: Boolean get() = false
     suspend fun upload(accountId: String, records: List<PortableDataRecord>)
+    suspend fun retryLikeDates(accountId: String, records: List<PortableDataRecord>): Boolean {
+        upload(accountId, records)
+        return !likeDatesOmitted
+    }
     suspend fun download(accountId: String, source: String, after: PortableDataCursor): PortableDataPage
 }
 
@@ -43,10 +49,64 @@ class OkHttpPortableAccountDataTransport(
     private val sessions = RefreshingSessionCredentials(apiBaseUrl, credentials, this.client, m5Rotation = rotation)
     private val endpoint = (apiBaseUrl.trimEnd('/') + "/portable-accounts/records").toHttpUrl()
 
+    @Volatile override var likeDatesOmitted = false
+        private set
+    @Volatile override var waveActivitySupported: Boolean? = null
+        private set
+
     override suspend fun upload(accountId: String, records: List<PortableDataRecord>) {
+        uploadRecords(accountId, records, retryDates = false)
+    }
+
+    override suspend fun retryLikeDates(accountId: String, records: List<PortableDataRecord>): Boolean {
+        require(records.all { it.kind == "PREFERENCE" && "liked_at_ms" in it.document })
+        if (likeDatesOmitted) return false
+        return try {
+            // The old server already accepted the undated preferences. A second stripped
+            // POST cannot help and must never count as a successful date replay.
+            uploadRecords(accountId, records, retryDates = true)
+            true
+        } catch (error: PortableAccountDataException) {
+            if (error.transient || error.code != "account_request_invalid") throw error
+            false
+        }
+    }
+
+    private suspend fun uploadRecords(accountId: String, records: List<PortableDataRecord>, retryDates: Boolean) {
         PortableAccountDataCodec.uuid(accountId); require(records.size in 1..32)
-        val body = buildJsonObject { put("account_id", accountId); put("records", JsonArray(records.map { PortableAccountDataCodec.decode(it.wire()).wire() })) }
-        val result = request(Request.Builder().url(endpoint), body)
+        val checked = records.map { PortableAccountDataCodec.decode(it.wire()) }
+        suspend fun post(): JsonObject {
+            val body = buildJsonObject {
+                put("account_id", accountId)
+                put("records", JsonArray(checked.map { record ->
+                    val omitted = when {
+                        waveActivitySupported == false && record.kind == "LISTENING" -> "wave_activity"
+                        !retryDates && likeDatesOmitted && record.kind == "PREFERENCE" -> "liked_at_ms"
+                        else -> null
+                    }
+                    if (omitted == null) record.wire() else record.copy(document = JsonObject(record.document - omitted)).wire()
+                }))
+            }
+            return request(Request.Builder().url(endpoint), body)
+        }
+        // A rejected request commits nothing. Drop at most one optional field per retry,
+        // keeping like dates when a server understands them but predates wave activity.
+        suspend fun postCompatible(): JsonObject {
+            for (attempt in 0..2) {
+                try {
+                    return post()
+                } catch (error: PortableAccountDataException) {
+                    if (error.transient || error.code != "account_request_invalid" || attempt == 2) throw error
+                    when {
+                        waveActivitySupported == null && checked.any { "wave_activity" in it.document } -> waveActivitySupported = false
+                        !likeDatesOmitted && checked.any { "liked_at_ms" in it.document } -> likeDatesOmitted = true
+                        else -> throw error
+                    }
+                }
+            }
+            error("ACCOUNT_DATA_RESPONSE_INVALID")
+        }
+        val result = if (retryDates) post() else postCompatible()
         require(result.keys == setOf("account_id", "accepted") && result["account_id"]?.jsonPrimitive?.content == accountId) { "ACCOUNT_DATA_RESPONSE_INVALID" }
         val accepted = result["accepted"] as? JsonArray ?: error("ACCOUNT_DATA_RESPONSE_INVALID")
         require(accepted.size == records.size) { "ACCOUNT_DATA_RESPONSE_INVALID" }
@@ -59,7 +119,8 @@ class OkHttpPortableAccountDataTransport(
         require(source in PortableAccountDataCodec.sources || source == PortableAccountDataCodec.ARTIST_PREFERENCES_SOURCE)
         validateCursor(after)
         val url = endpoint.newBuilder().addQueryParameter("source", source).addQueryParameter("after_time", after.time).addQueryParameter("after_id", after.id).build()
-        val result = request(Request.Builder().url(url), null)
+        val result = request(Request.Builder().url(url).header("X-AutPlay-Liked-At-Ms", "1")
+            .header("X-AutPlay-Wave-Activity", "1"), null)
         return decodePage(accountId, result, after)
     }
 
@@ -94,6 +155,13 @@ class OkHttpPortableAccountDataTransport(
             builder.post(bytes.toRequestBody("application/json".toMediaType()))
         }
         return client.newCall(builder.build()).readCancellable { response ->
+            if (body == null && response.isSuccessful) {
+                val waves = response.header("X-AutPlay-Wave-Activity") == "1"
+                // The first Sona with wave activity also accepts dates. Probe again after
+                // an upgrade, but only acknowledge the retry after its unstripped POST.
+                if (waves && waveActivitySupported != true) likeDatesOmitted = false
+                waveActivitySupported = waves
+            }
             val source = response.body.source()
             require(!source.request(PortableAccountDataCodec.MAX_PAYLOAD_BYTES.toLong() + 1)) { "ACCOUNT_DATA_RESPONSE_INVALID" }
             val bytes = source.readByteArray()

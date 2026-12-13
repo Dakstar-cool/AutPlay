@@ -725,3 +725,17 @@ def test_joined_source_title_can_retrieve_a_spaced_instrumental_by_artist_and_du
     match = automatic_candidate(query, MusicBrainzMetadataProvider(http).search(query))
     assert match and match.fields["mb_recording_id"] == str(UUID(int=2))
     assert http.urls[-1] == 'artist:"aldn" AND dur:[133941 TO 137941]'
+
+
+def test_acousticbrainz_uses_only_exact_confident_recording_labels() -> None:
+    recording = str(UUID(int=14))
+    high = {
+        "mood_relaxed": {"value": "relaxed", "probability": 0.83},
+        "mood_aggressive": {"value": "aggressive", "probability": 0.55},
+    }
+    http = Http({recording: {"0": {"highlevel": high}}})
+    provider = MusicBrainzMetadataProvider(http)
+    assert provider.recording_moods(recording) == ("calm",)
+    assert http.urls == [f"https://acousticbrainz.org/api/v1/high-level?recording_ids={recording}"]
+    assert provider.recording_moods(str(UUID(int=15))) == ()
+    assert provider.recording_moods("ambiguous title") == ()

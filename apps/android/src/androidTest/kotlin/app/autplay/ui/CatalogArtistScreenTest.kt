@@ -4,7 +4,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.Density
@@ -12,8 +16,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.AutPlayRuntime
 import app.autplay.R
+import app.autplay.artistRankingCacheKey
+import app.autplay.localizedAppContext
+import app.autplay.rememberArtistRanking
 import app.autplay.application.artist.*
+import app.autplay.application.sync.ClientEventBinding
+import app.autplay.data.local.entity.CatalogPage
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
@@ -36,6 +46,7 @@ import kotlinx.serialization.json.*
 import kotlinx.coroutines.flow.first
 import java.util.UUID
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -154,6 +165,63 @@ class CatalogArtistScreenTest {
                     preferences.update(previous)
                     credentials.clear(requireNotNull(owner.activeServerProfileId))
                     credentials.clear(requireNotNull(member.activeServerProfileId))
+                }
+            }
+        }
+    }
+
+    @Test fun slowAlbumLookupDisplaysTheFirstResponseWithoutRetrying() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val settings = applicationNonSecretSettingsStore(context)
+        val previous = runBlocking { settings.settings.first() }
+        val credentials = AndroidKeystoreCredentialStore(context)
+        val profile = ServerProfileId(UUID.randomUUID().toString())
+        val binding = app.autplay.application.sync.ClientEventBinding(
+            UserId(UUID.randomUUID().toString()), DeviceId(UUID.randomUUID().toString()), profile,
+        )
+        val release = UUID.randomUUID().toString()
+        val key = app.autplay.albumDocumentKey(binding, release, null, null, null, null)
+        val dao = app.autplay.AutPlayRuntime.database(context).catalogProjectionDao()
+        val requests = java.util.concurrent.atomic.AtomicInteger()
+        val mounted = mutableStateOf(true)
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.requestUrl?.encodedPath != "/api/v1/music/discovery/album-tracklist") {
+                        return MockResponse().setResponseCode(404)
+                    }
+                    requests.incrementAndGet()
+                    return MockResponse().setHeadersDelay(12, java.util.concurrent.TimeUnit.SECONDS)
+                        .setBody("""{"source":"musicbrainz","id":"$release","tracks":[{"title":"Edition track"}]}""")
+                }
+            }
+            server.start()
+            try {
+                runBlocking {
+                    credentials.write(profile, SessionCredentialEnvelopeCodec.encode(SessionCredentialEnvelope("album-test", null, 0)))
+                    settings.update(NonSecretSettings(activeServerProfileId = profile, activeUserId = binding.userId,
+                        deviceId = binding.deviceId, serverBaseUrl = server.url("/").toString().trimEnd('/')))
+                }
+                compose.setContent {
+                    if (mounted.value) {
+                        val album = rememberAlbumTracklist(context, binding, release, release, null, null, null)
+                        if (album?.failed == true) androidx.compose.material3.Text("Lookup failed")
+                        album?.result?.tracks?.forEach { androidx.compose.material3.Text(it.title) }
+                    }
+                }
+                compose.waitUntil(22_000) {
+                    compose.onAllNodes(hasText("Edition track") or hasText("Lookup failed")).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNodeWithText("Lookup failed").assertDoesNotExist()
+                compose.onNodeWithText("Edition track").assertIsDisplayed()
+                assertEquals(1, requests.get())
+            } finally {
+                compose.runOnIdle { mounted.value = false }
+                compose.waitForIdle()
+                runBlocking {
+                    settings.update(previous)
+                    credentials.clear(profile)
+                    dao.deleteCatalogPage(profile.value, key)
                 }
             }
         }
@@ -432,6 +500,100 @@ class CatalogArtistScreenTest {
         compose.runOnIdle { assertEquals(DetailTarget(DetailKind.Artist, apashe.key.artistId.value), opened) }
         credit.performTouchInput { click(percentOffset(.8f, .5f)) }
         compose.runOnIdle { assertEquals(DetailTarget(DetailKind.Artist, panther.key.artistId.value), opened) }
+    }
+
+    @Test fun cachedArtistRankingKeepsPublicAndPersonalLabelsAcrossReopen() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        fun id() = UUID.randomUUID().toString()
+        val profile = ServerProfileId(id())
+        val binding = ClientEventBinding(UserId(id()), DeviceId(id()), profile)
+        // Keep this binding inactive so even a cache miss fails before creating a server adapter.
+        check(applicationNonSecretSettingsStore(context).settings.first().activeServerProfileId != profile)
+        val artist = id()
+        val summary = ArtistSummary(ArtistKey(profile, ArtistId(artist)), "QA Quartet", null, null, null, null, null)
+        fun track(title: String, listens: Int) = ArtistAppearance(null, "RECORDING", ServerId(id()),
+            title, ArtistLocalTarget.Track(id()), listenCount = listens)
+        val known = track("High tide", 12)
+        val personal = track("Sunrise", 7)
+        val zero = track("Evening", 99)
+        val unknown = track("Arrival", 0)
+        val expected = listOf(known, personal, zero, unknown)
+        val knownMbid = id()
+        val zeroMbid = id()
+        // A partial page forces both lookup paths. The unrelated MBID must never supply a row.
+        val document = buildJsonObject {
+            put("source", "ListenBrainz")
+            put("artist_mbid", id())
+            put("library_recordings", buildJsonObject {
+                put(knownMbid, known.displayKey)
+                put(zeroMbid, zero.displayKey)
+            })
+            put("recording_counts", buildJsonObject { put(knownMbid, 19); put(id(), 500) })
+            put("counts", buildJsonObject { put(zero.displayKey, 0) })
+        }
+        val dao = AutPlayRuntime.database(context).catalogProjectionDao()
+        val cacheKey = artistRankingCacheKey(binding.userId.value, artist)
+        var language by mutableStateOf(AppLanguage.Russian)
+        try {
+            dao.putCatalogPage(CatalogPage(profile.value, cacheKey, document.toString(), System.currentTimeMillis()))
+            compose.setContent {
+                // Recreate the ranking reader as well as the UI to bypass its in-memory cache.
+                key(language) {
+                    val localized = remember { localizedAppContext(context, language) }
+                    val rank = rememberArtistRanking(context, binding, artist, summary)
+                    var target by remember { mutableStateOf(DetailTarget(DetailKind.Artist, artist)) }
+                    if (!rank.loading) CompositionLocalProvider(
+                        LocalContext provides localized,
+                        LocalResources provides localized.resources,
+                        LocalConfiguration provides localized.resources.configuration,
+                    ) {
+                        AutPlayTheme(artworkSettings = NonSecretSettings()) {
+                            CoreProductDetailScreen(CoreProductDetailUiState(target, artist = ArtistDetail(summary, emptyList()),
+                                artistMbid = rank.artistMbid, artistAppearances = expected.reversed(),
+                                publicCounts = rank.publicCounts, libraryRecordings = rank.libraryRecordings, ranking = rank.counts),
+                                onOpenDetail = { target = it })
+                        }
+                    }
+                }
+            }
+            for (locale in listOf(AppLanguage.Russian, AppLanguage.English)) {
+                compose.runOnIdle { language = locale }
+                val strings = localizedAppContext(context, locale)
+                val labels = mapOf(
+                    known to strings.getString(R.string.artist_public_plays, 19L),
+                    personal to strings.getString(R.string.artist_personal_plays, 7L),
+                    zero to strings.getString(R.string.artist_public_plays, 0L),
+                )
+                fun verifyRow(song: ArtistAppearance, section: String = "artist"): Float {
+                    val node = compose.onNodeWithTag("$section-track-${song.displayKey}").assertIsDisplayed().fetchSemanticsNode()
+                    val label = if (section == "personal") strings.getString(R.string.artist_personal_plays, song.listenCount)
+                        else labels[song]
+                    assertEquals(listOfNotNull(song.title, summary.name, label), node.config[SemanticsProperties.Text].map { it.text })
+                    return node.positionInRoot.y
+                }
+                compose.waitUntil(10_000) { compose.onAllNodesWithTag("artist-header").fetchSemanticsNodes().isNotEmpty() }
+                val details = compose.onNodeWithTag("collection-details")
+                details.performScrollToNode(hasTestTag("artist-track-preview"))
+                val preview = compose.onNodeWithTag("artist-track-preview").performScrollTo()
+                val firstColumn = expected.take(3).map { verifyRow(it) }
+                assertTrue(firstColumn.zipWithNext().all { (a, b) -> a < b })
+                preview.performScrollToIndex(1)
+                verifyRow(unknown)
+                for (song in listOf(zero, known)) {
+                    details.performScrollToNode(hasTestTag("personal-track-${song.displayKey}"))
+                    verifyRow(song, "personal")
+                }
+                val heading = strings.getString(R.string.catalog_popular_tracks)
+                details.performScrollToNode(hasText(heading))
+                compose.onNodeWithText(heading).performClick()
+                compose.onNodeWithTag("artist-track-preview").assertDoesNotExist()
+                val fullList = expected.map { verifyRow(it) }
+                assertTrue(fullList.zipWithNext().all { (a, b) -> a < b })
+            }
+        } finally {
+            dao.deleteCatalogPage(profile.value, cacheKey)
+            assertNull(dao.catalogPage(profile.value, cacheKey))
+        }
     }
 
     @Test fun libraryAndPublicPagesShareTheFirstTwelveAndPreserveGuestCredits() {

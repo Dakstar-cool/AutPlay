@@ -294,6 +294,7 @@ class UserTrackPreferenceRow(Base):
         nullable=False,
         server_default=text("'NEUTRAL'"),
     )
+    liked_at_ms: Mapped[int | None] = mapped_column(BigInteger(), nullable=True)
     rating: Mapped[int | None] = mapped_column(
         SmallInteger(),
         nullable=True,
@@ -344,6 +345,11 @@ class UserTrackPreferenceRow(Base):
         CheckConstraint(
             "preference IN ('NEUTRAL', 'LIKED', 'DISLIKED')",
             name="ck_user_track_preference",
+        ),
+        CheckConstraint(
+            "liked_at_ms IS NULL OR "
+            "(preference = 'LIKED' AND liked_at_ms BETWEEN 0 AND 8640000000000000)",
+            name="user_track_preference_check",
         ),
         CheckConstraint(
             "rating IS NULL OR rating BETWEEN 1 AND 5",

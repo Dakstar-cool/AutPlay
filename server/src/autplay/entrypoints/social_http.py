@@ -11,7 +11,15 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    ValidationInfo,
+    field_validator,
+)
 
 from autplay.application.social import SocialError, SocialService
 from autplay.domain.auth import Principal
@@ -89,6 +97,18 @@ class FriendshipCommandBody(StrictBody):
     )
     target_account_id: UUID | None = None
     contact_card: ContactCardBody | None = None
+    expected_request_id: UUID | None = None
+
+    @field_validator("expected_request_id")
+    @classmethod
+    def check_request_id(cls, value: UUID | None, info: ValidationInfo) -> UUID:
+        if value is None or info.data.get("action") not in {
+            "ACCEPT_REQUEST",
+            "DECLINE_REQUEST",
+            "CANCEL_REQUEST",
+        }:
+            raise ValueError("expected_request_id requires a pending request decision")
+        return value
 
 
 class PresenceSettingsBody(StrictBody):
@@ -100,12 +120,6 @@ class PresenceSettingsBody(StrictBody):
 
 class PresenceHeartbeatBody(StrictBody):
     operation_id: UUID
-
-
-class WavePushBody(StrictBody):
-    endpoint: str = Field(min_length=1, max_length=1000)
-    public_key: str = Field(min_length=87, max_length=87)
-    auth: str = Field(min_length=22, max_length=22)
 
 
 class ProfileStatisticsSettingsBody(StrictBody):
@@ -164,13 +178,7 @@ def create_social_router(
                         "room_invitation_unavailable",
                         "public_id_not_found",
                     }
-                    else (
-                        401
-                        if error.code == "auth_attention_required"
-                        else 503
-                        if error.code == "wave_push_unavailable"
-                        else 409
-                    )
+                    else (401 if error.code == "auth_attention_required" else 409)
                 )
             )
             raise ApiError(
@@ -185,19 +193,20 @@ def create_social_router(
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
 
-    @router.put("/wave-push")
-    def register_wave_push(request: Request, body: WavePushBody, response: Response) -> object:
-        private(response)
-        return call(
-            lambda: service.update_wave_push(
-                p(request), n(), (body.endpoint, body.public_key, body.auth)
-            )
+    @router.put("/wave-push", include_in_schema=False)
+    def retired_wave_push() -> None:
+        # Older clients may still try to register. Do not parse or store their subscription.
+        raise ApiError(
+            "wave_push_unavailable",
+            "Push delivery has been retired.",
+            410,
+            headers={"Cache-Control": "no-store"},
         )
 
     @router.delete("/wave-push")
     def unregister_wave_push(request: Request, response: Response) -> object:
         private(response)
-        return call(lambda: service.update_wave_push(p(request), n(), None))
+        return call(lambda: service.unregister_wave_push(p(request), n()))
 
     @public_id_router.get("/public-id")
     def public_id_get(request: Request) -> object:
@@ -225,7 +234,11 @@ def create_social_router(
 
     @router.post("/friendships/commands")
     def command(request: Request, body: FriendshipCommandBody) -> object:
-        return call(lambda: service.command(p(request), body.model_dump(mode="json"), n()))
+        # Preserve the exact request hash of pre-upgrade receipts, including legacy nulls.
+        payload = body.model_dump(mode="json")
+        if body.expected_request_id is None:
+            payload.pop("expected_request_id")
+        return call(lambda: service.command(p(request), payload, n()))
 
     @router.get("/presence/settings")
     def settings_get(request: Request, response: Response) -> object:

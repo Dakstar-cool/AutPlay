@@ -74,6 +74,16 @@ internal fun buildOfflineQueueControls(
         }
     }
     val queueEditorActions = QueueEditorUiActions(
+        playEntry = { entryId ->
+            val queue = queueProjection()
+            if (queueEditorState.editable && queue != null && queue.snapshotId == currentQueue?.snapshotId &&
+                queue.entries.any { it.queueEntryId.value == entryId && !it.isCurrent }
+            ) {
+                launchQueueEdit {
+                    playbackOwner.dispatch(PlaybackCommand.SelectQueueEntry(queue.snapshotId, LocalId(entryId)))
+                }
+            }
+        },
         moveBefore = { entryId, beforeEntryId ->
             queueProjection()?.let { projection ->
                 launchQueueEdit {

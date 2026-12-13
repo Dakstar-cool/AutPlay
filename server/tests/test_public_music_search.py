@@ -114,6 +114,33 @@ def test_artist_browse_requires_direct_credit_and_preserves_links_to_joint_artis
     ]
 
 
+@pytest.mark.parametrize(
+    ("marker", "close"), [(" (feat. ", ")"), (" [FT. ", "]"), (" (featuring ", ")")]
+)
+def test_bracketed_guest_list_keeps_roles_namesakes_and_closing_delimiter(
+    marker: str, close: str
+) -> None:
+    lead, guest, second = uuid4(), uuid4(), uuid4()
+    credits = [
+        {"artist": {"id": str(identity), "name": name}, "joinphrase": join}
+        for identity, name, join in (
+            (lead, "Echo", marker),
+            (guest, "Echo", " & "),
+            (second, "AC/DC", close),
+        )
+    ]
+    row = {"id": str(uuid4()), "title": "Together", "artist-credit": credits}
+    provider = MusicBrainzDiscoveryProvider(Http({"recording-count": 1, "recordings": [row]}))
+    (card,) = provider.artist_tracks(lead, limit=1, offset=0).items
+    assert card.guest_artist_ids == (guest, second)
+    assert card.artist == f"Echo{marker}Echo & AC/DC{close}"
+    assert [member["mbid"] for member in card.artist_members] == [
+        str(lead),
+        str(guest),
+        str(second),
+    ]
+
+
 def test_artist_drilldown_is_uuid_browse_preserves_versions_and_unknown_duration() -> None:
     artist_id = uuid4()
     http = Http(

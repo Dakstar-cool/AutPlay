@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import app.autplay.AutPlayRuntime
 import app.autplay.R
@@ -39,6 +40,10 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
     var favorites by rememberSaveable { mutableStateOf(initialFavorites) }
     var newCopy by rememberSaveable { mutableStateOf(false) }
     var operation by rememberSaveable { mutableStateOf<String?>(null) }
+    var artistOperation by rememberSaveable { mutableStateOf<String?>(null) }
+    val artistLink = remember(link) { isYandexArtistLink(link) }
+    val favoritesOnly = onFavoritesSaved != null
+    val importFavorites = favorites && !artistLink
     var preview by remember { mutableStateOf<ExternalCollection?>(null) }
     var recent by remember { mutableStateOf(emptyList<Pair<String, String>>()) }
     var registered by remember { mutableStateOf<String?>(null) }
@@ -87,10 +92,13 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                 error = when (e.errorCode?.removePrefix("external_import_")) {
                     "soundcloud_not_configured", "spotify_not_configured" -> R.string.ext_not_configured
                     "choose_favorites" -> R.string.ext_choose_favorites
+                    "artist_is_not_favorites" -> R.string.yandex_artist_favorites
+                    "collection_too_large" -> if (artistLink) R.string.yandex_artist_too_large else R.string.ext_failed
                     "source_access_required", "playlist_ownership_required" -> R.string.ext_access
                     "rate_limited" -> R.string.ext_rate
                     "catalog_album_not_found" -> R.string.ext_no_album
-                    else -> R.string.ext_failed
+                    "unsupported_link" -> if (artistLink) R.string.yandex_artist_update else R.string.ext_failed
+                    else -> if (artistLink && e.status == 404) R.string.yandex_artist_update else R.string.ext_failed
                 }
                 if (e.errorCode in setOf("external_import_source_access_required", "external_import_stale_preview")) preview = null
             }
@@ -104,9 +112,10 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
         catch (_: Exception) { /* The link field can still be used. */ }
     }
     val page = preview
+    val artistPreview = page != null && page.operation == artistOperation && page.action == "PLAYLIST"
     AutPlayDialog(onDismissRequest = onClose, title = {
         Column {
-            Text(page?.name ?: stringResource(if (favorites) R.string.ext_favorites else R.string.ext_import))
+            Text(page?.name ?: stringResource(if (favoritesOnly || importFavorites) R.string.ext_favorites else R.string.ext_import))
             if (page?.state == "SAVED") Text(
                 stringResource(when (page.action) {
                     "FAVORITES" -> R.string.ext_favorites_saved
@@ -119,11 +128,20 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
     }, text = {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             if (page == null) {
-                OutlinedTextField(link, { link = it.take(2048); operation = null }, singleLine = true,
+                OutlinedTextField(link, {
+                    link = it.take(2048)
+                    operation = null
+                    artistOperation = null
+                    error = 0
+                    if (!favoritesOnly && isYandexArtistLink(link)) favorites = false
+                }, singleLine = true, enabled = !busy, modifier = Modifier.testTag("external-link"),
                     label = { Text(stringResource(R.string.ext_link)) })
-                if (onFavoritesSaved == null) Row { Checkbox(favorites, { favorites = it; operation = null }, enabled = !busy)
+                if (artistLink) Text(stringResource(if (favoritesOnly) R.string.yandex_artist_favorites
+                    else R.string.yandex_artist_import))
+                if (!favoritesOnly && !artistLink) Row { Checkbox(favorites, { favorites = it; operation = null },
+                    enabled = !busy, modifier = Modifier.testTag("external-favorites"))
                     Text(stringResource(R.string.ext_add_favorites)) }
-                if (!favorites) Row { Checkbox(newCopy, { newCopy = it; operation = null }, enabled = !busy)
+                if (!favoritesOnly && !importFavorites) Row { Checkbox(newCopy, { newCopy = it; operation = null }, enabled = !busy)
                     Text(stringResource(R.string.ext_new_copy)) }
                 if (recent.isNotEmpty()) Text(stringResource(R.string.ext_recent))
                 recent.take(8).forEach { (id, name) ->
@@ -140,6 +158,7 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
                 page.sets?.let { Text(stringResource(R.string.ext_sets, it, page.expectedSets?.toString() ?: "?")) }
                 if (!page.complete && page.state in setOf("PREVIEW", "SESSION_PREVIEW")) Text(stringResource(R.string.ext_partial))
                 if (page.state == "SESSION_PREVIEW") Text(stringResource(R.string.ext_session))
+                if (artistPreview && page.state == "PREVIEW") Text(stringResource(R.string.yandex_artist_import))
                 page.setLinks.forEach { (url, name) ->
                     TextButton(enabled = !busy, onClick = {
                         val id = UUID.randomUUID().toString()
@@ -174,15 +193,20 @@ internal fun ExternalCollectionDialog(binding: ClientEventBinding, initialLink: 
         }
     }, confirmButton = {
         when {
-            page == null -> TextButton(enabled = !busy && ExternalCollection.isProviderLink(link), onClick = {
+            page == null -> TextButton(modifier = Modifier.testTag("external-preview"),
+                enabled = !busy && !(favoritesOnly && artistLink) && ExternalCollection.isProviderLink(link), onClick = {
                 val id = operation ?: UUID.randomUUID().toString().also { operation = it }
-                load { service().startCollection(link.trim(), favorites, id, newCopy && !favorites) }
+                artistOperation = id.takeIf { artistLink }
+                val address = link.trim()
+                load { service().startCollection(address, importFavorites, id, newCopy && !importFavorites) }
             }) { Text(stringResource(R.string.playlist_preview)) }
             page.state == "SAVED" && followUpPending -> TextButton(enabled = !busy, onClick = { load { page } }) {
                 Text(stringResource(R.string.sync_retry))
             }
-            page.state == "PREVIEW" || page.selectionKey != null -> TextButton(enabled = !busy, onClick = { load { service().confirmCollection(page) } }) {
+            page.state == "PREVIEW" || page.selectionKey != null -> TextButton(modifier = Modifier.testTag("external-confirm"),
+                enabled = !busy, onClick = { load { service().confirmCollection(page) } }) {
                 if (page.selectionKey != null) Text(stringResource(R.string.ext_catalog_selection, page.playable))
+                else if (artistPreview) Text(stringResource(R.string.yandex_artist_confirm))
                 else Text(stringResource(when (page.action) {
                     "FAVORITES" -> R.string.ext_add_favorites
                     "PLAYLIST" -> R.string.ext_save_playlist

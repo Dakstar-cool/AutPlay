@@ -26,9 +26,11 @@ internal data class ArtistRecording(
     val key: String,
     val local: ArtistAppearance?,
     val card: InternetMetadataDiscoveryCard?,
-    val count: Long?,
+    val publicCount: Long?,
     val guest: Boolean,
 ) {
+    val personalCount: Long? get() = local?.listenCount?.toLong()?.takeIf { it > 0 }
+    val count: Long? get() = publicCount ?: personalCount
     val catalogPerformers: List<Pair<String, String>> get() =
         card?.performerLinks().orEmpty()
     val title: String? = card?.title ?: local?.let { appearance ->
@@ -57,7 +59,7 @@ internal fun artistRecordings(state: CoreProductDetailUiState): List<ArtistRecor
         val key = mbid ?: "library:${local.displayKey}"
         val card = publicCards[mbid]
         rows.putIfAbsent(key, ArtistRecording(key, local, card,
-            state.publicCounts[mbid] ?: state.ranking[local.displayKey] ?: local.listenCount.toLong().takeIf { it > 0 }, local.guest || guest(card)))
+            state.publicCounts[mbid] ?: state.ranking[local.displayKey], local.guest || guest(card)))
     }
     for ((mbid, card) in publicCards) {
         rows.putIfAbsent(mbid, ArtistRecording(mbid, null, card, state.publicCounts[mbid], guest(card)))
@@ -131,9 +133,13 @@ internal fun rankedArtistCards(
         .mapNotNull { it.card }
 
 internal fun InternetMetadataDiscoveryCard.performerLinks(): List<Pair<String, String>> =
-        (rawPayload["artist_members"] as? JsonArray).orEmpty().mapNotNull { value ->
-            val member = value as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
-            val id = (member["mbid"] as? JsonPrimitive)?.content ?: return@mapNotNull null
-            val name = (member["name"] as? JsonPrimitive)?.content ?: return@mapNotNull null
-            id.takeIf { runCatching { java.util.UUID.fromString(it).toString() == it }.getOrDefault(false) }?.let { it to name }
-        }
+    performerLinks(rawPayload["artist_members"] as? JsonArray)
+
+internal fun performerLinks(members: JsonArray?): List<Pair<String, String>> =
+    members.orEmpty().mapNotNull { value ->
+        val member = value as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null
+        val id = (member["mbid"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+        val name = (member["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        id.takeIf { runCatching { java.util.UUID.fromString(it).toString() == it }.getOrDefault(false) }?.let { it to name }
+    }.distinctBy { it.first }

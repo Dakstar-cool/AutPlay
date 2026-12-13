@@ -71,6 +71,7 @@ import app.autplay.ui.ListReorderState
 import app.autplay.ui.ReorderListRow
 import app.autplay.ui.listReorderModifier
 import app.autplay.ui.rememberListReorderState
+import app.autplay.ui.rememberTrackArtwork
 import app.autplay.ui.SharePlaylistDialog
 import app.autplay.ui.TrackActionsMenu
 import app.autplay.ui.downloads.InlineTrackDownload
@@ -111,6 +112,10 @@ internal fun PlaylistDetailScreen(
     } else null
     val dragState = rememberListReorderState(listState, PLAYLIST_ROW)
     val text = localizedPlaylistText()
+    var deleting by remember(playlistId) { mutableStateOf(false) }
+    if (deleting && detail.playlistType == "MANUAL") {
+        ConfirmPlaylistDeletion(detail.name, text, { deleting = false }) { actions.delete(playlistId) }
+    }
     val hidden = removals?.hiddenEntries(playlistId).orEmpty()
     val visible = remember(detail.order, hidden) {
         if (hidden.isEmpty()) detail.order else detail.order.filterNot { it.localPlaylistEntryId in hidden }
@@ -164,7 +169,8 @@ internal fun PlaylistDetailScreen(
             item(key = "playlist-header") {
                 val first = visible.firstOrNull { !it.unavailable }
                 val count = if (complete) visible.size else detail.totalEntries
-                PlaylistHeader(detail, count, editing, onShare = { sharing = true }, onEdit = { editing = !editing }) {
+                PlaylistHeader(detail, count, editing, onShare = { sharing = true },
+                    onEdit = { editing = !editing }, onDelete = { deleting = true }) {
                     AutPlayIconButton(AutPlayIcon.Play, R.string.detail_collection_listen,
                         onClick = { first?.let { actions.playEntry(it.localPlaylistEntryId) } },
                         enabled = first != null, modifier = Modifier.testTag("collection-listen"))
@@ -232,6 +238,7 @@ private fun PlaylistHeader(
     editing: Boolean,
     onShare: () -> Unit,
     onEdit: () -> Unit,
+    onDelete: () -> Unit,
     playbackActions: @Composable () -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -267,6 +274,9 @@ private fun PlaylistHeader(
                     DropdownMenuItem(text = { Text(stringResource(R.string.action_edit)) },
                         onClick = { dismiss(); onEdit() },
                         modifier = Modifier.testTag("playlist-toggle-edit"))
+                    DropdownMenuItem(text = { Text(stringResource(R.string.playlist_delete)) },
+                        onClick = { dismiss(); onDelete() },
+                        modifier = Modifier.testTag("playlist-delete"))
                 }
             }
         }
@@ -297,7 +307,8 @@ private fun PlaylistTrackRow(
 ) {
     val title = if (row == null) null else row.title ?: stringResource(R.string.player_nothing_playing)
     val artist = if (row == null) null else row.artistName ?: stringResource(R.string.library_unknown_artist)
-    val trackId = row?.localUserTrackRefId?.takeIf { row.hasArtwork }
+    // A cover can arrive after the viewport was read or come from a unique catalogue edition.
+    val cover = rememberTrackArtwork(entry.localUserTrackRefId)
     val playInteraction = if (row != null && !entry.unavailable) {
         Modifier.clickable(role = Role.Button, onClickLabel = playLabel, onClick = play)
     } else Modifier
@@ -307,8 +318,9 @@ private fun PlaylistTrackRow(
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).then(if (editor != null) playInteraction else Modifier),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (trackId != null) {
-                AutPlayArtwork(title.orEmpty(), Modifier.clearAndSetSemantics {}, size = 40.dp, trackId = trackId)
+            if (cover != null) {
+                AutPlayArtwork(title.orEmpty(), Modifier.testTag("playlist-cover-${entry.localPlaylistEntryId}")
+                    .clearAndSetSemantics {}, size = 40.dp, painter = cover)
             } else {
                 PlaylistSleeve()
             }

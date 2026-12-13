@@ -504,9 +504,6 @@ class M3VisualEvidenceActivity : ComponentActivity() {
                                         ) else emptyList(),
                                     ),
                                     contentPadding = padding,
-                                    onRecommendationVisible = {},
-                                    onLike = {},
-                                    onDislike = {},
                                     playerState = playerState(false, PlaybackSourcePresentation.Local).copy(
                                         isPlaying = fixturePlaying,
                                     ),

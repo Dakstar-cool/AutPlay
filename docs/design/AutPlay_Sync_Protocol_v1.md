@@ -167,6 +167,24 @@ MUST NOT contain tokens, credentials, private URLs, raw filesystem paths, raw se
 model features or personal debug text. Unknown bounded strings/additive members are preserved for
 compatibility but are not executed as known semantics.
 
+Android 1.1.7 can add `wave_activity` to a `LISTENING_EVENT_RECORDED` payload. It belongs to
+one logical play with origin `WAVE` or `RECOMMENDED` and `excluded_from_taste=false`. The
+object contains exactly four fields.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Stable category ID from the [activity vocabulary](../../server/src/autplay/domain/labels/autplay-wave-activities.tsv) |
+| `session_id` | Canonical UUID of the originating wave queue |
+| `metadata_revision` | Metadata revision at play start, from 0 to 9007199254740991, or null if unavailable |
+| `end_reason` | `MANUAL_NEXT`, `AUTO`, `SLEEP_TIMER`, `ERROR` or `EXIT` |
+
+Only an explicit `MANUAL_NEXT` may reduce a track's rank within this category. The receiving
+client computes scores from the original timestamps and deduplicates journal and
+[portable account](../operations/PORTABLE_ACCOUNTS.md#api-bounds) copies by event alias.
+It never infers a skip from a short duration alone or a category from a later tag change.
+Sona can populate a missing server track reference on the published projection after resolving
+it for the owner. The original request and its hash remain immutable.
+
 Logical listening wire values map without translation to the existing PostgreSQL contract:
 `event_origin` uses `ORGANIC`, `RECOMMENDED`, `PLAYLIST`, `SEARCH`, or `WAVE`; `context` uses
 `GENERAL`, `WORKOUT`, `CYCLING`, `WORK`, `SLEEP`, or `PARTY`; duration maps to

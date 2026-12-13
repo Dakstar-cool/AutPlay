@@ -55,6 +55,14 @@ def publish_metadata_revision(
     operation_id: UUID | None = None,
     digest: bytes | None = None,
 ) -> None:
+    recording = _recording_id(session, ref)
+    row.document = project_names(
+        row.document, ref.raw_title, ref.raw_artist, credit_for_recording(session, recording)
+    )
+    _write_metadata_revision(session, ref, row, recording, operation_id=operation_id, digest=digest)
+
+
+def _recording_id(session: Session, ref: UserTrackRefRow) -> UUID | None:
     recording = ref.recording_id
     if recording is None:
         recording = session.scalar(
@@ -65,10 +73,7 @@ def publish_metadata_revision(
             """),
             {"owner": ref.user_id, "ref": ref.user_track_ref_id},
         )
-    row.document = project_names(
-        row.document, ref.raw_title, ref.raw_artist, credit_for_recording(session, recording)
-    )
-    _write_metadata_revision(session, ref, row, recording, operation_id=operation_id, digest=digest)
+    return recording
 
 
 def _write_metadata_revision(
@@ -92,13 +97,34 @@ def _write_metadata_revision(
         ):
             row.artwork_sha256 = None
             row.document = {**row.document, "artwork_source": None}
+    _publish_snapshot(
+        session, ref, row, recording, operation_id=operation_id, digest=digest, retain_images=True
+    )
+
+
+def publish_mood_revision(session: Session, ref: UserTrackRefRow, row: TrackMetadataRow) -> None:
+    """Only queue state or mood visibility changed. Keep existing names and artwork."""
+    _publish_snapshot(session, ref, row, _recording_id(session, ref), retain_images=False)
+
+
+def _publish_snapshot(
+    session: Session,
+    ref: UserTrackRefRow,
+    row: TrackMetadataRow,
+    recording: UUID | None,
+    *,
+    retain_images: bool,
+    operation_id: UUID | None = None,
+    digest: bytes | None = None,
+) -> None:
     row.revision += 1
     row.updated_at = datetime.now(UTC)
     ref.row_version += 1
     ref.updated_at = row.updated_at
     view = metadata_view(row)
     session.flush()
-    retain_public_artwork(session, row)
+    if retain_images:
+        retain_public_artwork(session, row)
     session.add(
         TrackMetadataRevisionRow(
             user_track_ref_id=ref.user_track_ref_id,

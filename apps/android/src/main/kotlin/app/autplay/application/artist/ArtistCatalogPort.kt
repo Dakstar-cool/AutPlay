@@ -468,7 +468,7 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
                     val provisionalCredit = names[row.creditId?.value].orEmpty()
                         .filter { byId[it.serverArtistId].orEmpty().size > 1 }.map { it.creditedName }
                     row.copy(performers = performers, guest = row.guest ||
-                        provisionalCredit.any { hasFeaturedCredit(group.artist.name, it) })
+                        provisionalCredit.any { hasFeaturedCredit(group.artist.name, it, performers = performers.map { member -> member.name }) })
                 }
                 offset += rows.size
             } while (limit == null && rows.size == pageSize)
@@ -476,9 +476,11 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
         val plays = extraTrackIds.chunked(MAX_PAGE).flatMap { dao.trackListenCounts(key.profileId.artistStorageScope, it) }
             .associate { it.trackId to it.plays }
         val extraTracks = group.extraTracks.map { track ->
+            val performers = orderedPerformers(track.artist, byTrack[track.trackId].orEmpty())
             ArtistAppearance(null, SUBJECT_RECORDING, track.recordingId?.let(::ServerId), track.title, ArtistLocalTarget.Track(track.trackId),
                 listenCount = plays[track.trackId] ?: 0,
-                guest = hasFeaturedCredit(group.artist.name, track.artist, track.title), performers = orderedPerformers(track.artist, byTrack[track.trackId].orEmpty()))
+                guest = hasFeaturedCredit(group.artist.name, track.artist, track.title, performers = performers.map { it.name }),
+                performers = performers)
         }
         val merged = (extraTracks.sortedByDescending { it.listenCount } + pages).distinctBy { it.subjectType to it.displayKey }
         return if (limit == null) merged else merged.take(limit)

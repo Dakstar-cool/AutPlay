@@ -21,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -59,9 +60,9 @@ data class SocialActions(
     val createContactCard: () -> Unit = {},
     val shareContactCard: (ContactCard) -> Unit = {},
     val importContactCard: (String) -> Unit = {},
-    val acceptFriend: (String) -> Unit = {},
-    val declineFriend: (String) -> Unit = {},
-    val cancelFriendRequest: (String) -> Unit = {},
+    val acceptFriend: (FriendSummary) -> Unit = {},
+    val declineFriend: (FriendSummary) -> Unit = {},
+    val cancelFriendRequest: (FriendSummary) -> Unit = {},
     val removeFriend: (String) -> Unit = {},
     val block: (String) -> Unit = {},
     val unblock: (String) -> Unit = {},
@@ -79,6 +80,7 @@ data class SocialActions(
     val sendFoundFriendRequest: () -> Unit = {},
     val openPersonalWave: ((FriendSummary) -> Unit)? = null,
     val personalWaveLabel: (String) -> Int = { R.string.shared_wave_title },
+    val refreshInvitations: () -> Unit = refresh,
 )
 
 @Composable
@@ -92,6 +94,7 @@ fun SocialPanel(state: SocialRuntimeState, actions: SocialActions, modifier: Mod
         state.errorCode?.let {
             Text(socialErrorText(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
+        WaveInvitations(state, actions)
         SocialPublicIdPanel(state, actions)
         PublicIdSearch(state, actions)
         val groups = state.snapshot.friends.groupBy { it.status }
@@ -123,7 +126,6 @@ fun SocialPanel(state: SocialRuntimeState, actions: SocialActions, modifier: Mod
             stringResource(R.string.ui_friends_refresh_blocked, blocked.size), blocked, state, actions,
             "friends-blocked", R.string.ui_friends_refresh_no_incoming,
         )
-        WaveInvitations(state, actions)
     }
 }
 
@@ -172,7 +174,11 @@ private fun PublicIdSearch(state: SocialRuntimeState, actions: SocialActions) {
                         relationships.any { it.status == FriendshipStatus.PENDING_OUTBOUND } -> Text(stringResource(R.string.social_request_pending))
                         relationships.any { it.status == FriendshipStatus.PENDING_INBOUND } -> Text(stringResource(R.string.ui_friends_refresh_incoming_below))
                         relationships.any { it.status == FriendshipStatus.BLOCKED } -> Text(stringResource(R.string.ui_friends_refresh_lookup_unavailable))
-                        else -> Button(onClick = actions.sendFoundFriendRequest, enabled = !state.loading, modifier = Modifier.touchTarget()) {
+                        else -> Button(
+                            onClick = actions.sendFoundFriendRequest,
+                            enabled = state.snapshotLoaded && !state.loading,
+                            modifier = Modifier.touchTarget(),
+                        ) {
                             Text(stringResource(R.string.ui_friends_refresh_send_request))
                         }
                     }
@@ -194,7 +200,8 @@ private fun FriendsGroup(title: String, people: List<FriendSummary>, state: Soci
             )
             people.forEachIndexed { index, person ->
                 if (index > 0) HorizontalDivider(color = AutPlayTokens.colors.border)
-                FriendRow(person, actions, !state.loading)
+                // Presence refreshes can reorder the list while a confirmation is open.
+                key(person.accountId, person.requestId) { FriendRow(person, actions, !state.loading) }
             }
         }
     }
@@ -216,10 +223,10 @@ private fun FriendRow(friend: FriendSummary, actions: SocialActions, enabled: Bo
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             when (friend.status) {
                 FriendshipStatus.PENDING_INBOUND -> {
-                    Button(onClick = { actions.acceptFriend(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_accept)) }
-                    OutlinedButton(onClick = { actions.declineFriend(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_decline)) }
+                    Button(onClick = { actions.acceptFriend(friend) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_accept)) }
+                    OutlinedButton(onClick = { actions.declineFriend(friend) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_decline)) }
                 }
-                FriendshipStatus.PENDING_OUTBOUND -> OutlinedButton(onClick = { actions.cancelFriendRequest(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_cancel_request)) }
+                FriendshipStatus.PENDING_OUTBOUND -> OutlinedButton(onClick = { actions.cancelFriendRequest(friend) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_cancel_request)) }
                 FriendshipStatus.FRIEND -> {
                     actions.openPersonalWave?.let { open ->
                         OutlinedButton(onClick = { open(friend) }, enabled = enabled, modifier = Modifier.touchTarget()) {
@@ -228,7 +235,9 @@ private fun FriendRow(friend: FriendSummary, actions: SocialActions, enabled: Bo
                     }
                     OutlinedButton(onClick = { actions.viewFriendStatistics(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.statistics_view)) }
                     if (friend.presence == AggregatePresence.AVAILABLE_TO_INVITE) Button(onClick = { actions.inviteFriend(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_invite_to_wave)) }
-                    TextButton(onClick = { confirmation = FriendshipConfirmation.Remove }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_remove)) }
+                    TextButton(onClick = { confirmation = FriendshipConfirmation.Remove }, enabled = enabled, modifier = Modifier.touchTarget()) {
+                        Text(stringResource(R.string.ui_friends_refresh_remove_title).removeSuffix("?"))
+                    }
                     TextButton(onClick = { confirmation = FriendshipConfirmation.Block }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_block)) }
                 }
                 FriendshipStatus.BLOCKED -> OutlinedButton(onClick = { actions.unblock(friend.accountId) }, enabled = enabled, modifier = Modifier.touchTarget()) { Text(stringResource(R.string.social_unblock)) }
@@ -239,7 +248,14 @@ private fun FriendRow(friend: FriendSummary, actions: SocialActions, enabled: Bo
         AutPlayDialog(
             onDismissRequest = { confirmation = null },
             title = { Text(stringResource(if (selected == FriendshipConfirmation.Remove) R.string.ui_friends_refresh_remove_title else R.string.ui_friends_refresh_block_title)) },
-            text = { Text(stringResource(if (selected == FriendshipConfirmation.Remove) R.string.ui_friends_refresh_remove_body else R.string.ui_friends_refresh_block_body)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    friend.displayNameHint?.takeIf { it.isNotBlank() }?.let { name ->
+                        Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    }
+                    Text(stringResource(if (selected == FriendshipConfirmation.Remove) R.string.ui_friends_refresh_remove_body else R.string.ui_friends_refresh_block_body))
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     confirmation = null

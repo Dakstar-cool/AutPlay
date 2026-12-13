@@ -56,26 +56,33 @@ internal object StageCredits {
     }
 
     fun single(credit: String?): StageCredit? = credit?.let { value -> entries.firstOrNull { it.matches(value) } }
-    private val bracketedGuest = Regex("""(.+?)(\s*\(\s*(?:feat\.?|ft\.?|featuring)\s+)([^()]+)(\s*\))""", RegexOption.IGNORE_CASE)
-    private val guestJoin = Regex("""\s+(?:feat\.?|ft\.?|featuring)\s+""", RegexOption.IGNORE_CASE)
+    private val guestJoin = Regex("""\s+(?:feat(?:uring)?|ft)\.?\s+""", RegexOption.IGNORE_CASE)
 
     private fun performer(label: String): String = (declared(label) ?: single(label))?.stage ?: label
 
-    fun display(credit: String): String {
-        bracketedGuest.matchEntire(credit)?.let { match ->
-            val (main, marker, guests, close) = match.destructured
-            return display(main) + marker + display(guests) + close
+    // Only split an explicit guest list, preserving punctuation and exact stage credits.
+    fun guests(label: String): String {
+        (declared(label) ?: single(label))?.let { return it.stage }
+        return buildString {
+            var start = 0
+            for (join in guestListSeparator.findAll(label)) {
+                append(performer(label.substring(start, join.range.first)))
+                append(join.value)
+                start = join.range.last + 1
+            }
+            append(performer(label.substring(start)))
         }
-        return formatPerformers(credit)
     }
 
-    private fun formatPerformers(credit: String): String = buildString {
-        var start = 0
-        for (join in guestJoin.findAll(credit)) {
-            append(performer(credit.substring(start, join.range.first)))
-            append(join.value)
-            start = join.range.last + 1
+    fun display(credit: String): String {
+        trailingGuest(credit)?.let { match ->
+            val main = credit.take(match.range.first).trimEnd()
+            val list = requireNotNull(match.groups[2])
+            val names = list.value.trimEnd()
+            return display(main) + credit.substring(main.length, list.range.first) +
+                guests(names) + credit.substring(list.range.first + names.length)
         }
-        append(performer(credit.substring(start)))
+        val join = guestJoin.find(credit) ?: return performer(credit)
+        return performer(credit.take(join.range.first)) + join.value + guests(credit.drop(join.range.last + 1))
     }
 }

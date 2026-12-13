@@ -1,6 +1,7 @@
 """Move explicit title credits as a pair so the guest is never lost."""
 
 import re
+from collections.abc import Callable
 
 _MARK = r"(?:feat(?:uring)?|ft)\.?\s+(?!of\b)"
 _GUEST = r"[^()[\]|]+?"
@@ -14,9 +15,28 @@ _FEATURE = re.compile(
     re.I,
 )
 _JOIN = re.compile(r"\s*(?:[,;]|\s(?:feat(?:uring)?\.?|ft\.?|&|\u00d7|x)\s)\s*", re.I)
+_JOIN_PARTS = re.compile(f"({_JOIN.pattern})", re.I)
 _SPACE_TAG = re.compile(r"(?:(?:&#x0*20;|&#0*32;|&nbsp;)\s*)+$", re.I)
 _OPEN = re.compile(r"\s*[(\[](?=feat|ft)", re.I)
+_GUEST_LIST = re.compile(
+    r"([(\[])\s*(?:feat(?:uring)?|ft)\.?\s+(?P<names>[^()[\]]+?)\s*([])])$", re.I
+)
 _IN_CREDIT = re.compile(r"\b(?:feat(?:uring)?|ft)\.?\s", re.I)
+
+
+def trailing_guests(artist: str) -> re.Match[str] | None:
+    match = _GUEST_LIST.search(artist)
+    if match and match.start() > 0 and match[1] + match[3] in {"()", "[]"}:
+        return match
+    return None
+
+
+def guest_parts(guest: str, guest_name: Callable[[str], str] | None) -> list[str]:
+    """Keep the original separators between explicitly credited guests."""
+    tokens = _JOIN_PARTS.split(guest)
+    if guest_name:
+        tokens[::2] = [guest_name(name) for name in tokens[::2]]
+    return tokens
 
 
 def _members(artist: str) -> list[str]:
@@ -34,7 +54,9 @@ def primary_credit(artist: str) -> str:
     return artist[: match.start()].rstrip(" ([") if match else artist
 
 
-def featured_names(title: str, artist: str) -> tuple[str, str]:
+def featured_names(
+    title: str, artist: str, *, guest_name: Callable[[str], str] | None = None
+) -> tuple[str, str]:
     if not artist.strip() or artist.casefold() in {
         "<unknown>",
         "unknown artist",
@@ -84,7 +106,9 @@ def featured_names(title: str, artist: str) -> tuple[str, str]:
         guest = _SPACE_TAG.sub("", (bracketed or bare).strip()).strip()
         if not guest or not any(c.isalnum() for c in guest):
             continue
-        names = [p for p in _JOIN.split(guest) if p]
+        tokens = guest_parts(guest, guest_name)
+        guest = "".join(tokens)
+        names = [p for p in tokens[::2] if p]
         new = []
         for name in names:
             if name.casefold() not in known:
@@ -97,6 +121,12 @@ def featured_names(title: str, artist: str) -> tuple[str, str]:
     if not end:
         return title, artist
     clean = " ".join("".join([*parts, source[end:]]).split())
-    join = ", " if _IN_CREDIT.search(artist) else " feat. "
-    credit = artist + join + ", ".join(additions) if additions else artist
+    credit = artist
+    if additions:
+        guests = ", ".join(additions)
+        if guest_name and trailing_guests(artist):
+            credit = artist[:-1].rstrip() + ", " + guests + artist[-1]
+        else:
+            join = ", " if _IN_CREDIT.search(artist) else " feat. "
+            credit = artist + join + guests
     return (clean, credit) if clean and len(credit) <= 500 else (title, artist)

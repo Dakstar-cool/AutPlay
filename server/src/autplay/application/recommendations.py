@@ -530,6 +530,9 @@ class DeterministicDiversityReranker:
         )
 
 
+_BASELINE_VERSIONS = frozenset({"1", "2", "3", "4", "5"})
+
+
 class StaticRecommendationVersionRegistry:
     """In-process resolver for one immutable, replaceable CPU pipeline."""
 
@@ -544,7 +547,7 @@ class StaticRecommendationVersionRegistry:
             return self._pipeline
         if (
             pipeline_key == DEFAULT_PIPELINE_KEY
-            and version in {"1", "2", "3", "4", "5"}
+            and version in _BASELINE_VERSIONS
             and self._pipeline.pipeline_key == DEFAULT_PIPELINE_KEY
         ):
             return baseline_pipeline_definition(version)
@@ -557,6 +560,8 @@ class StaticRecommendationVersionRegistry:
 
 def baseline_pipeline_definition(version: str = "1") -> PipelineDefinition:
     """Return the immutable manifest identity for the initial CPU graph."""
+    if version not in _BASELINE_VERSIONS:
+        raise ValueError("unsupported recommendation pipeline version")
     budget = 1_000 if version == "1" else recommendation_snapshot_limit(version)
     credit_version = "2" if version in {"3", "4", "5"} else "1"
     filter_version = "1" if version == "1" else "2"
@@ -684,7 +689,7 @@ class RecommendationPipelineRunner:
     def _mandatory_filter(self, version: str) -> RecommendationFilter:
         if self._filter is not None:
             return self._filter
-        if version in {"2", "3", "4", "5"}:
+        if version in {"2", "3", "4", "5", "6"}:
             return OwnerVerifiedRecommendationFilter()
         if version != "1":
             raise ReplayInputUnavailable
@@ -871,6 +876,8 @@ class RecommendationService:
             query.user_id,
             retained_until=now + self._snapshot_retention,
             include_short_term_interest=include_short_term_interest,
+            offline_pack=query.surface is RecommendationSurface.OFFLINE_PACK,
+            excluded_recording_ids=query.excluded_recording_ids,
         )
         return self._serve(query, pipeline, snapshot, self._ids(), now, persist=True)
 
@@ -1064,7 +1071,7 @@ def recommendation_snapshot_limit(policy_version: str) -> int:
     """Versioned capture bound; V2 freezes the complete Sona-sized universe."""
     if policy_version == "1":
         return RECOMMENDATION_MAX_SNAPSHOT_TRACKS
-    if policy_version in {"2", "3", "4", "5"}:
+    if policy_version in {"2", "3", "4", "5", "6"}:
         return 1024
     raise ValueError("unsupported recommendation snapshot policy")
 
@@ -1081,11 +1088,15 @@ def recommendation_input_snapshot_document(
     limit = recommendation_snapshot_limit(policy_version)
     if interaction_watermark < 0 or len(tracks) > limit:
         raise ValueError("recommendation snapshot bounds are invalid")
-    selection_policy = (
-        f"starter_artist_then_recent_added_v{policy_version}"
-        if any(track.starter_artist_weight for track in tracks)
-        else f"most_recent_added_then_recording_id_v{policy_version}"
-    )
+    starter = any(track.starter_artist_weight for track in tracks)
+    if policy_version == "6":
+        selection_policy = "artist_reserve_then_recent_added_v6"
+        if starter:
+            selection_policy = "starter_artist_then_" + selection_policy
+    elif starter:
+        selection_policy = f"starter_artist_then_recent_added_v{policy_version}"
+    else:
+        selection_policy = f"most_recent_added_then_recording_id_v{policy_version}"
     if any(track.favorites_play_age_ms is not None for track in tracks):
         selection_policy = "recent_favorites_then_" + selection_policy
     return {

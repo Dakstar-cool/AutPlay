@@ -20,6 +20,8 @@ data class PersonalWaveSession(
         require(mode in MODES && hour in 0..23 && (genre == null || isGenre(genre)))
     }
 
+    internal val isGeneral: Boolean get() = mode == "GENERAL" && genre == null && album == null
+
     fun requestContext() = buildJsonObject {
         put("version", 1)
         put("session_id", id.value)

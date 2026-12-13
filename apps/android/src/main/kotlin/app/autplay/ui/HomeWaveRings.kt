@@ -1,6 +1,12 @@
 package app.autplay.ui
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -9,6 +15,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onVisibilityChanged
 import androidx.lifecycle.Lifecycle
@@ -37,6 +44,16 @@ internal fun Modifier.waveArtworkContour(accent: Color, secondary: Color, playin
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val shape = remember { mutableStateOf(PlaybackPulse()) }
     val visible = remember { mutableStateOf(false) }
+    // Rotate the ring layer between beats without redrawing the mesh or rotating the cover.
+    val started = lifecycle.currentStateFlow.collectAsState().value.isAtLeast(Lifecycle.State.STARTED)
+    val angle = if (active && visible.value && started) {
+        rememberInfiniteTransition(label = "cover-orbit").animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(durationMillis = 12_000, easing = LinearEasing)),
+            label = "cover-angle",
+        )
+    } else null
     LaunchedEffect(lifecycle, active, visible.value) {
         if (!active || !visible.value) {
             shape.value = PlaybackPulse()
@@ -75,10 +92,12 @@ internal fun Modifier.waveArtworkContour(accent: Color, secondary: Color, playin
             }
         }
     }
-    return onVisibilityChanged(minFractionVisible = .01f) { visible.value = it }.drawWithCache {
-        val rings = CoverRingMesh(size.width, size.height, density, accent, secondary)
-        onDrawBehind {
-            drawIntoCanvas { rings.draw(it.nativeCanvas, shape.value) }
+    return onVisibilityChanged(minFractionVisible = .01f) { visible.value = it }
+        .graphicsLayer { rotationZ = angle?.value ?: 0f }
+        .drawWithCache {
+            val rings = CoverRingMesh(size.width, size.height, density, accent, secondary)
+            onDrawBehind {
+                drawIntoCanvas { rings.draw(it.nativeCanvas, shape.value) }
+            }
         }
-    }
 }

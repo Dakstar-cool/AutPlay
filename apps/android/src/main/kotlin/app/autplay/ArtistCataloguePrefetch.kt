@@ -10,6 +10,7 @@ import app.autplay.application.server.albumTracklistKey
 import app.autplay.application.server.decodeAlbumTracklist
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.local.entity.CatalogPage
+import app.autplay.playback.PlaybackNetworkPriority
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -46,7 +47,9 @@ internal suspend fun warmArtistCatalogue(context: Context, owner: ClientEventBin
         }
     }
     suspend fun <T> request(block: suspend () -> T): T? = try {
-        withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { block() }
+        PlaybackNetworkPriority.current.afterAudio {
+            withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { block() }
+        }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {

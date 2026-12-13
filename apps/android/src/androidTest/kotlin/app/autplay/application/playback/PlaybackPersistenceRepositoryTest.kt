@@ -2,6 +2,8 @@ package app.autplay.application.playback
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.application.library.CoreProductRepository
+import app.autplay.application.recommendation.PersonalWaveQueue
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.application.recommendation.WAVE_DAY_MS
 import app.autplay.application.recommendation.selectSongRefs
@@ -9,6 +11,7 @@ import app.autplay.application.server.ServerRecommendationItem
 import app.autplay.application.server.ServerRecommendationResult
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.SyncBindingInitializer
+import app.autplay.beginWaveSelection
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.ListeningEventEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
@@ -19,6 +22,7 @@ import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
 import app.autplay.playback.PlaybackSessionOwnerBinding
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -87,6 +91,119 @@ class PlaybackPersistenceRepositoryTest {
         assertNull(database.queueDao().snapshot(id(410).value))
     }
 
+    @Test fun onlineTransferRestoresSelectedEntryAndNeverOverwritesANewerQueue() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val profile = uuid(450)
+        val owner = ClientEventBinding(UserId(uuid(451)), DeviceId(uuid(452)), ServerProfileId(profile))
+        val state = OnlinePlaybackCheckpoint(
+            items = (1..2).map { i ->
+                database.libraryDao().upsertTrackRef(track(id(i), uuid(i + 10), profile).copy(serverUserTrackRefId = uuid(i + 20)))
+                PortablePlaybackEntry(uuid(i + 30), uuid(i + 20), uuid(i + 10), "Song $i", "Artist")
+            },
+            currentEntryId = uuid(32), positionMs = 480L, repeatMode = "ALL", waveMode = "GENERAL", genre = "calm",
+        )
+        // The receiving phone may be idle or already have an ordinary queue.
+        repeat(2) {
+            val before = database.queueDao().activeSnapshotOnce()?.queueSnapshotId
+            val received = requireNotNull(repo.activateOnlineCheckpoint(state, owner) { it == id(2) })
+            val queue = requireNotNull(repo.restoreActive())
+            assertTrue(before != received.value)
+            assertEquals(received.value, queue.snapshot.queueSnapshotId)
+            assertEquals(profile, queue.snapshot.serverProfileId)
+            assertEquals(listOf(uuid(1), uuid(2)), queue.entries.map { it.localUserTrackRefId })
+            assertEquals(queue.entries.last().queueEntryId, queue.snapshot.currentEntryId)
+            assertEquals(480L, queue.snapshot.currentPositionMs)
+            assertEquals("ALL", queue.snapshot.repeatMode)
+            assertEquals("calm", PersonalWaveSession.restore(queue.snapshot.sourceContextId, owner)?.genre)
+        }
+        val stale = repo.activateOnlineCheckpoint(state, owner) {
+            repo.activateQueue(id(453), listOf(NewPlaybackQueueEntry(id(454), id(1), "LIBRARY", "LOCAL_THEN_VAULT")),
+                "LIBRARY", null, profile, "GENERAL", 10)
+            true
+        }
+        assertNull(stale)
+        assertEquals(uuid(453), database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+    }
+
+    @Test fun connectionLostLeavingAWaveKeepsItsPositionUntilASuccessfulRetry() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val profile = uuid(470)
+        val binding = ClientEventBinding(UserId(uuid(471)), DeviceId(uuid(472)), ServerProfileId(profile))
+        val cursor = SyncBindingInitializer(database).ensure(binding)
+        val owner = binding.copy(journalEpoch = LocalId(cursor.journalEpoch))
+        val named = PersonalWaveSession.start("GENERAL", genre = "sleep")
+        for (i in 1..2) database.libraryDao().upsertTrackRef(track(id(i), uuid(i + 10), profile).copy(
+            serverUserTrackRefId = uuid(i + 20), rawTitle = "Song $i",
+        ))
+        repo.activateQueue(named.id, listOf(NewPlaybackQueueEntry(id(475), id(1), "WAVE", "LOCAL_THEN_VAULT")),
+            "USER", named.queueContext(owner), profile, "GENERAL", 1, startPositionMs = 875)
+        val before = requireNotNull(repo.restoreActive())
+        val replacement = requireNotNull(CoreProductRepository(database).ordinaryPlaybackReplacementGuard(profile))
+        val waves = PersonalWaveQueue(database)
+        // The player can still have buffered audio, but neither item has a readable local copy.
+        assertNull(waves.start(binding, replacement, true, { true }) { _, _ -> throw java.io.IOException() })
+        val retained = requireNotNull(repo.restoreActive())
+        assertEquals(before.snapshot, retained.snapshot)
+        assertEquals(before.entries, retained.entries)
+        val retried = requireNotNull(waves.start(binding, replacement, true, { true }) { _, _ ->
+            ServerRecommendationResult(uuid(476), "served",
+                listOf(ServerRecommendationItem(uuid(12), 1, 1.0, "BASELINE", "recommendations")))
+        })
+        val active = requireNotNull(repo.restoreActive())
+        assertEquals(retried.value, active.snapshot.queueSnapshotId)
+        assertEquals(uuid(2), active.entries.single().localUserTrackRefId)
+        assertNull(requireNotNull(repo.prepareWaveContinuation(active, binding)).session.genre)
+    }
+
+    @Test fun returningFromNamedWaveIgnoresLateRefillAndRespectsANewerSelection() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val library = CoreProductRepository(database)
+        val profile = uuid(460)
+        val binding = ClientEventBinding(UserId(uuid(461)), DeviceId(uuid(462)), ServerProfileId(profile))
+        val cursor = SyncBindingInitializer(database).ensure(binding)
+        val owner = binding.copy(journalEpoch = LocalId(cursor.journalEpoch))
+        for (i in 1..5) {
+            database.libraryDao().upsertTrackRef(track(id(i), uuid(i + 10), profile).copy(
+                serverUserTrackRefId = uuid(i + 20), rawTitle = "Song $i",
+            ))
+        }
+        fun response(request: Int, vararg songs: Int) = ServerRecommendationResult(uuid(request), "served",
+            songs.mapIndexed { index, song ->
+                ServerRecommendationItem(uuid(song + 10), index + 1, 1.0, "LIKED_TRACK", "recommendations")
+            })
+        val selection = AtomicLong()
+        val waves = PersonalWaveQueue(database)
+        for (theme in listOf("calm", "rock")) {
+            val named = PersonalWaveSession.start("GENERAL", genre = theme)
+            val initial = (1..2).map { NewPlaybackQueueEntry(LocalId.random(), id(it), "WAVE", "LOCAL_THEN_VAULT") }
+            repo.activateQueue(named.id, initial, "USER", named.queueContext(owner), profile, "GENERAL", 1)
+            val original = requireNotNull(repo.restoreActive())
+            assertEquals(theme, requireNotNull(repo.prepareWaveContinuation(original, binding)).session.genre)
+            val guard = requireNotNull(library.ordinaryPlaybackReplacementGuard(profile))
+            val interrupted = beginWaveSelection(selection) { true }
+            val failure = runCatching {
+                waves.start(binding, guard, true, interrupted) { _, _ ->
+                    selection.incrementAndGet() // A track was selected while the general wave was loading.
+                    response(463, 3, 4)
+                }
+            }.exceptionOrNull()
+            assertEquals("WAVE_OWNER_CHANGED", failure?.message)
+            assertEquals(named.id.value, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+            val general = requireNotNull(waves.start(binding, guard, true, beginWaveSelection(selection) { true }) { _, _ ->
+                response(464, 3, 4)
+            })
+            val oldTail = original.entries.last().queueEntryId
+            assertTrue(repo.extendWave(named.id.value, oldTail, 2, binding, true, response(465, 5)).isEmpty())
+            val active = requireNotNull(repo.restoreActive())
+            assertEquals(general.value, active.snapshot.queueSnapshotId)
+            assertNull(requireNotNull(repo.prepareWaveContinuation(active, binding)).session.genre)
+            assertEquals(listOf(uuid(3), uuid(4)), active.entries.map { it.localUserTrackRefId })
+            val added = repo.extendWave(general.value, active.entries.last().queueEntryId, 2, binding, true, response(466, 5))
+            assertEquals(uuid(5), added.single().localUserTrackRefId)
+            assertEquals(active.entries.first().queueEntryId, requireNotNull(repo.restoreActive()).snapshot.currentEntryId)
+        }
+    }
+
     @Test fun libraryContinuationPersistsTappedEntryAndItsSuccessor() = runBlocking {
         val repository = PlaybackPersistenceRepository(database)
         val trackIds = listOf(id(201), id(202), id(203))
@@ -138,6 +255,25 @@ class PlaybackPersistenceRepositoryTest {
         val current = repository.startSessionIfActive(id(94), id(95), 0, 5, null)
         assertNotNull(current)
         assertEquals(current!!.listeningEventId.value, database.queueDao().activeSnapshotOnce()?.activeListeningEventId)
+    }
+
+    @Test fun ordinaryQueueWaitsForItsOwnerIfAProfileChangesBeforeTrackStart() = runBlocking {
+        val repository = PlaybackPersistenceRepository(database)
+        val owner = PlaybackSessionOwnerBinding(uuid(710), uuid(711), uuid(712))
+        val snapshot = id(713)
+        val entry = id(714)
+        val ref = id(715)
+        database.libraryDao().upsertTrackRef(track(ref, uuid(716), owner.serverProfileId))
+        repository.activateQueue(snapshot, listOf(NewPlaybackQueueEntry(entry, ref, "ORGANIC", "LOCAL_THEN_VAULT")),
+            "USER", null, owner.serverProfileId, "GENERAL", 1)
+        val previous = database.queueDao().activeSnapshotOnce()
+        assertNull(repository.startSessionIfActive(snapshot, entry, 100, 2, null))
+        val other = PlaybackSessionOwnerBinding(uuid(717), uuid(718), uuid(719))
+        assertNull(repository.startSessionIfActive(snapshot, entry, 200, 3, other))
+        assertEquals(previous, database.queueDao().activeSnapshotOnce())
+        val active = requireNotNull(repository.startSessionIfActive(snapshot, entry, 300, 4, owner))
+        assertEquals(owner, active.ownerBinding)
+        assertEquals(active.listeningEventId.value, database.queueDao().activeSnapshotOnce()?.activeListeningEventId)
     }
 
     @Test fun favoritesSelectionMarksOneListenAcrossRestoration() = runBlocking {
@@ -470,6 +606,36 @@ class PlaybackPersistenceRepositoryTest {
         repository.finalizeSession(second, 80, 1_000, 80, 124)
         assertEquals(true, database.historyDao().event(second.listeningEventId.value)?.excludedFromTaste)
         Unit
+    }
+
+    @Test fun manualSkipBelongsToOneProfileAndActivityAndUsesTheOriginalMetadataRevision() = runBlocking {
+        val profile = "legacy-unscoped"
+        val ref = id(712)
+        val entry = id(713)
+        database.libraryDao().upsertTrackRef(track(ref, uuid(711)))
+        val metadata = app.autplay.data.local.entity.TrackMetadataEntity(profile, ref.value, 5,
+            """{"revision":5,"state":"READY","fields":{"moods":["sleep","calm"]}}""", null, 1)
+        database.trackMetadataDao().upsert(metadata)
+        val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL", genre = "sleep")
+        val repository = PlaybackPersistenceRepository(database)
+        repository.activateQueue(wave.id, listOf(NewPlaybackQueueEntry(entry, ref, "WAVE", "LOCAL_THEN_VAULT")),
+            "USER", wave.queueContext(null), null, "GENERAL", 1)
+        val checkpoint = repository.startSession(entry, 0, 10, null)
+        database.trackMetadataDao().upsert(metadata.copy(revision = 6, updatedAtMs = 20))
+        repeat(2) { repository.finalizeSession(checkpoint, 4_000, 180_000, 4_000, 4010, "MANUAL_NEXT") }
+        val ignored = repository.setCurrentListenTasteExcluded(repository.startSession(entry, 0, 5000, null), true, 5001)
+        repository.finalizeSession(ignored, 1000, 180_000, 1000, 6000, "MANUAL_NEXT")
+        database.close()
+        database = AutPlayDatabase.open(context, databaseName)
+        val history = database.historyDao()
+        val event = requireNotNull(history.event(checkpoint.listeningEventId.value))
+        assertEquals(5L, event.waveMetadataRevision)
+        assertEquals("sleep", event.waveActivityId)
+        assertEquals(wave.id.value, event.waveSessionId)
+        assertEquals("MANUAL_NEXT", event.waveEndReason)
+        assertEquals(checkpoint.listeningEventId.value, history.activityListens(profile, 0, 7000, "sleep").single().eventId)
+        assertTrue(history.activityListens(profile, 0, 7000, "calm").isEmpty())
+        assertTrue(history.activityListens("other", 0, 7000, "sleep").isEmpty())
     }
 
     @Test fun waveTailAppendsFreshTracksAndKeepsCurrentEntryAfterRestore() = runBlocking {

@@ -20,6 +20,8 @@ import app.autplay.ui.SearchScreenUiState
 import app.autplay.ui.UiDestination
 import app.autplay.ui.core.DetailKind
 import app.autplay.ui.core.DetailTarget
+import app.autplay.ui.core.LibraryFilter
+import app.autplay.ui.core.LibrarySection
 import app.autplay.ui.core.ListAnchor
 import app.autplay.ui.player.NowPlayingRouteActions
 import app.autplay.ui.player.NowPlayingRouteRenderer
@@ -125,8 +127,15 @@ internal fun MainAdaptiveShell(
         backdropTint = backdropTint,
         artistDetailTitle = artistTitle,
         artistDetailCollapsed = artistCollapsed,
-        libraryConnectionLabel = if (detail == null && state.libraryState.localMode) {
-            stringResource(R.string.settings_account_local_summary)
+        librarySectionTitle = if (detail == null && state.destination == UiDestination.Library) {
+            when {
+                state.libraryState.section == LibrarySection.FavoriteArtists -> stringResource(R.string.library_most_listened_artists)
+                state.libraryState.section == LibrarySection.Tracks && state.libraryState.filter == LibraryFilter.Loved ->
+                    stringResource(R.string.library_liked_title)
+                state.libraryState.section == LibrarySection.Tracks && state.libraryState.filter == LibraryFilter.OnDevice ->
+                    stringResource(R.string.library_on_device)
+                else -> app.autplay.ui.librarySectionLabel(state.libraryState.section)
+            }
         } else null,
         activeArtistDownloadCount = state.activeArtistDownloads.size,
         playerReturnDestination = state.previousDestination ?: UiDestination.Home,

@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
@@ -26,7 +27,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
-import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
@@ -54,13 +55,12 @@ class HomeReleaseSectionTest {
                 LocalResources provides localized.resources,
                 LocalDensity provides Density(context.resources.displayMetrics.density, fontScale)) {
                 AutPlayTheme(AutPlayAppearance(mode = if (dark) AutPlayThemeMode.Dark else AutPlayThemeMode.Light)) {
-                    Surface(Modifier.width(360.dp), color = MaterialTheme.colorScheme.background) {
+                    Surface(Modifier.width(360.dp).heightIn(max = 600.dp), color = MaterialTheme.colorScheme.background) {
                         HomeProductScreen(
                             state = HomeScreenUiState(true, false, false, items, emptyList(),
                                 localLibraryEmpty = items.isEmpty() && recentCount == 0,
                                 recentlyAdded = (1..recentCount).map { HomeTrackUiItem("track-$it", "Track $it", "Artist") }),
                             contentPadding = PaddingValues(),
-                            onRecommendationVisible = {}, onLike = {}, onDislike = {},
                             onOpenRelease = { opened += it },
                         )
                     }
@@ -76,12 +76,8 @@ class HomeReleaseSectionTest {
         compose.onNodeWithTag("home-release:release-2").assertIsDisplayed()
         val card = compose.onNodeWithTag("home-release:release-1").getUnclippedBoundsInRoot()
         assertTrue(card.width >= 120.dp && card.height > card.width)
-        val home = compose.onNodeWithTag("home-product-list")
-        home.performScrollToNode(androidx.compose.ui.test.hasText("Track 2"))
-        val recent1 = compose.onNodeWithText("Track 1").getUnclippedBoundsInRoot()
-        val recent2 = compose.onNodeWithText("Track 2").getUnclippedBoundsInRoot()
-        assertTrue(recent1.left == recent2.left && recent2.top >= recent1.bottom)
-        home.performScrollToNode(hasTestTag("home-releases-section"))
+        compose.onNodeWithText("Track 1").assertDoesNotExist()
+        compose.onNodeWithText("Track 2").assertDoesNotExist()
         saveScreenshot("home-releases-light.png")
         val strip = compose.onNodeWithTag("home-release-strip")
         val initialOffset = strip.fetchSemanticsNode().config[SemanticsProperties.HorizontalScrollAxisRange].value()
@@ -104,9 +100,9 @@ class HomeReleaseSectionTest {
         render()
         val home = compose.onNodeWithTag("home-product-list")
         val before = home.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
-        compose.onNodeWithTag("home-release-strip").performTouchInput { swipeUp() }
+        compose.onNodeWithTag("home-release-strip").performTouchInput { swipeDown() }
         val after = home.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
-        assertTrue("Vertical motion belongs to Home", after > before)
+        assertTrue("Vertical motion belongs to Home", after < before)
         compose.runOnIdle { assertTrue(opened.isEmpty()) }
     }
 

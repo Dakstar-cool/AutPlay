@@ -62,6 +62,88 @@ class ArtistIdProjectionTest {
         } finally { db.close() }
     }
 
+    @Test fun legacyTsoiAndKinoCreditLinksToBothExistingSoloPages(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val databaseName = "legacy-credit-${System.nanoTime()}.db"
+        val db = AutPlayDatabase.open(context, databaseName)
+        try {
+            val catalog = db.catalogProjectionDao()
+            val profile = ServerProfileId(PROFILE_ONE)
+            val port = RoomArtistCatalogPort(db)
+            val names = listOf("Виктор Цой", "Кино", "Виктор Цой/группа Кино")
+            // Sona's fresh-catalog UUIDv5 values for the two different MusicBrainz artists.
+            // Existing catalogs can map these MBIDs to different server IDs.
+            val ids = listOf("b60d0f5c-50ea-5fb9-a10b-779507ef61f0", "ad477f01-74b1-5a0b-a609-60eead48be98")
+            val recordings = listOf(RECORDING_ONE, RECORDING_TWO, RECORDING_PRIVATE)
+            for ((i, performer) in names.withIndex()) {
+                catalog.upsertRecordings(listOf(recording("r$i", recordings[i], "Song $i")
+                    .copy(displayArtist = performer, normalizedArtist = performer.lowercase())))
+                db.libraryDao().upsertTrackRef(track("t$i", "r$i", recordings[i], PROFILE_ONE)
+                    .copy(rawArtist = performer, rawTitle = "Song $i"))
+                if (i == 2) continue // Old recording with only its original tag.
+                val id = ids[i]
+                val creditId = listOf(CREDIT_ONE, CREDIT_TWO)[i]
+                val scope = listOf(SCOPE_ONE, SCOPE_TWO)[i]
+                catalog.upsertArtists(listOf(artist("a$i", PROFILE_ONE, id, performer, null).copy(identityStatus = "ACTIVE")))
+                catalog.upsertArtistCredits(listOf(credit("c$i", PROFILE_ONE, creditId, performer)))
+                catalog.upsertArtistCreditNames(listOf(name("n$i", PROFILE_ONE, creditId, id, performer)))
+                catalog.upsertArtistCreditLinks(listOf(link("l$i", PROFILE_ONE, "RECORDING", recordings[i], creditId, scope)))
+                catalog.upsertArtistCreditLinkOwners(listOf(owner("o$i", PROFILE_ONE, "RECORDING", recordings[i], scope, recordings[i])))
+            }
+            suspend fun verifySharedRecording() {
+                val links = port.observeTrackArtists(profile, "t2").first()
+                assertEquals(ids, links.map { it.key.artistId.value })
+                assertEquals(names.take(2), links.map { it.name })
+                for ((i, link) in links.withIndex()) {
+                    assertEquals(link.key, port.search(profile, names[i]).first().single().key)
+                    assertEquals(listOf(link.key), port.observeTrackArtists(profile, "t$i").first().map { it.key })
+                    val rows = port.allAppearances(link.key)
+                    val appearances = rows.mapNotNull { it.localTarget as? ArtistLocalTarget.Track }
+                    assertEquals(2, appearances.size)
+                    assertEquals(setOf("t$i", "t2"), appearances.map { it.localUserTrackRefId }.toSet())
+                    val joint = rows.single { it.localTarget == ArtistLocalTarget.Track("t2") }
+                    assertEquals(links.map { it.key }, joint.performers.map { it.key })
+                }
+            }
+            verifySharedRecording()
+
+            val provisional = artist("a2", PROFILE_ONE, ARTIST_PRIVATE, names[2], null).copy(identityStatus = "PROVISIONAL")
+            val member = name("n2", PROFILE_ONE, CREDIT_PRIVATE, ARTIST_PRIVATE, names[2])
+            catalog.upsertArtists(listOf(provisional))
+            catalog.upsertArtistCredits(listOf(credit("c2", PROFILE_ONE, CREDIT_PRIVATE, names[2])))
+            catalog.upsertArtistCreditNames(listOf(member))
+            catalog.upsertArtistCreditLinks(listOf(link("l2", PROFILE_ONE, "RECORDING", RECORDING_PRIVATE, CREDIT_PRIVATE, SCOPE_PRIVATE)))
+            catalog.upsertArtistCreditLinkOwners(listOf(owner("o2", PROFILE_ONE, "RECORDING", RECORDING_PRIVATE, SCOPE_PRIVATE, RECORDING_PRIVATE)))
+            verifySharedRecording()
+            assertEquals(listOf(member), catalog.namesForCredit(PROFILE_ONE, CREDIT_PRIVATE, 10))
+
+            // A confirmed single identity takes precedence over a display-credit exception.
+            catalog.upsertArtists(listOf(provisional.copy(identityStatus = "ACTIVE", serverRowVersion = 2, projectionUpdatedAtMs = 2)))
+            val confirmed = port.observeTrackArtists(profile, "t2").first().single()
+            assertEquals(ARTIST_PRIVATE, confirmed.key.artistId.value)
+            assertEquals(names[2], confirmed.name)
+            assertEquals(listOf(RECORDING_PRIVATE), port.allAppearances(confirmed.key).map { it.subjectId?.value })
+            for ((i, id) in ids.withIndex()) {
+                val solo = ArtistKey(profile, ArtistId(id))
+                assertEquals(listOf(recordings[i]), port.allAppearances(solo).map { it.subjectId?.value })
+            }
+
+            // A later catalog revision supplies both IDs. A second local ref must not
+            // duplicate the recording, regardless of which link opens the artist page.
+            catalog.deleteArtistCreditNames(PROFILE_ONE, CREDIT_PRIVATE)
+            catalog.upsertArtistCreditNames(ids.mapIndexed { i, id ->
+                name("joint-$i", PROFILE_ONE, CREDIT_PRIVATE, id, names[i], i)
+            })
+            db.libraryDao().upsertTrackRef(requireNotNull(db.libraryDao().trackRef("t2")).copy(localUserTrackRefId = "t2-copy"))
+            verifySharedRecording()
+            assertEquals(ids, port.observeTrackArtists(profile, "t2-copy").first().map { it.key.artistId.value })
+        } finally {
+            db.close()
+            context.deleteDatabase(databaseName)
+            assertFalse(context.getDatabasePath(databaseName).exists())
+        }
+    }
+
     @Test fun uncreditedManualAdditionJoinsTheExistingArtistPage() = runBlocking {
         val db = AutPlayDatabase.open(ApplicationProvider.getApplicationContext(), "manual-artist-${System.nanoTime()}.db")
         try {

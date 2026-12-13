@@ -34,11 +34,11 @@ class LocalTrackSearchRepository(
             ?: database.searchDao().searchLegacy(match, limit)
         val records = database.libraryDao().trackRefs(ids, limit).associateBy { it.localUserTrackRefId }
         val profile = profileId ?: "legacy-unscoped"
-        val credited = if (kind == LibrarySearchKind.Artist || kind == LibrarySearchKind.All) {
-            val prefix = rawQuery.take(256).trim().replace("!", "!!").replace("%", "!%").replace("_", "!_")
-            database.catalogProjectionDao().tracksForArtistName(profile, "$prefix%", limit)
+        val ranked = ids.mapNotNull(records::get).distinctBy { it.serverRecordingId ?: it.localUserTrackRefId }
+        val credited = if (ranked.size < limit && (kind == LibrarySearchKind.Artist || kind == LibrarySearchKind.All)) {
+            database.catalogProjectionDao().tracksForArtistName(profile, artistWordPattern(rawQuery), limit)
         } else emptyList()
-        val ordered = (ids.mapNotNull(records::get) + credited)
+        val ordered = (ranked + credited)
             .distinctBy { it.serverRecordingId ?: it.localUserTrackRefId }.take(limit)
         if (ordered.isEmpty()) return@withReadTransaction emptyList()
         val metadata = database.trackMetadataDao().forTracks(profile, ordered.map { it.localUserTrackRefId })
@@ -53,6 +53,23 @@ class LocalTrackSearchRepository(
                 rawArtist = names.artist,
             )
         }
+    }
+
+    // SQLite LIKE folds ASCII only. Match a word prefix (including the first word,
+    // padded in SQL) and keep user punctuation literal in the bound GLOB pattern.
+    private fun artistWordPattern(query: String): String = buildString {
+        append("* ")
+        for (char in query.take(256).trim()) {
+            val lower = char.lowercaseChar()
+            val upper = char.uppercaseChar()
+            when {
+                lower != upper -> append('[').append(lower).append(upper).append(']')
+                char == '*' || char == '?' || char == '[' -> append('[').append(char).append(']')
+                char == '\u0000' -> append(' ')
+                else -> append(char)
+            }
+        }
+        append('*')
     }
 
     private companion object {

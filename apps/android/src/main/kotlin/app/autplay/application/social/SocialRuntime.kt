@@ -4,6 +4,7 @@ import app.autplay.domain.ServerProfileId
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,6 +29,8 @@ class SocialRuntime(
     ))
     val state: StateFlow<SocialRuntimeState> = mutableState.asStateFlow()
     private var lastHeartbeatMs = Long.MIN_VALUE
+    private var snapshotJob: Job? = null
+    private var snapshotsPaused = false
     private var friendStatisticsGeneration = 0L
     private var friendStatisticsJob: Job? = null
     private var lookupGeneration = 0L
@@ -35,11 +38,25 @@ class SocialRuntime(
 
     fun load(): Job {
         loadPublicId()
-        return launchSnapshot { port.snapshot(profileId) }
+        return launchSnapshot()
     }
 
     fun refreshSnapshot() {
-        if (!mutableState.value.loading) launchSnapshot { port.snapshot(profileId) }
+        if (!mutableState.value.loading) launchSnapshot()
+    }
+
+    internal fun resumeSnapshots() {
+        snapshotsPaused = false
+        refreshSnapshot()
+    }
+
+    internal fun pauseSnapshots() {
+        snapshotsPaused = true
+        val cancelled = snapshotJob?.isActive == true
+        snapshotJob?.cancel()
+        snapshotJob = null
+        // A mutation may still be running. Do not unlock it on a background transition.
+        mutableState.update { it.copy(loading = it.loading && !cancelled, snapshotLoaded = false) }
     }
 
     /** The server's existing name wins over any local candidate; a confirmed name is never renamed. */
@@ -127,9 +144,12 @@ class SocialRuntime(
     }
 
     fun sendFoundFriendRequest() {
-        if (mutableState.value.loading) return
-        val found = mutableState.value.publicIdLookup as? PublicIdLookupState.Found ?: return
-        if (mutableState.value.snapshot.friends.any { it.accountId == found.contactCard.accountId }) return
+        val state = mutableState.value
+        if (state.loading || !state.snapshotLoaded) return
+        val found = state.publicIdLookup as? PublicIdLookupState.Found ?: return
+        // A pending request can expire while the lookup result stays on screen.
+        val current = state.snapshot.forDisplay(current = true, nowMs = nowMs()).snapshot
+        if (current.friends.any { it.accountId == found.contactCard.accountId }) return
         command(FriendshipCommand(uuid(), FriendshipAction.SEND_REQUEST, contactCard = found.contactCard.asJson()))
     }
     fun loadContactCard() = scope.launch {
@@ -154,9 +174,24 @@ class SocialRuntime(
         }
         port.friendshipCommand(profileId, command)
     }
-    fun acceptFriend(accountId: String) = command(FriendshipCommand(uuid(), FriendshipAction.ACCEPT_REQUEST, targetAccountId = accountId))
-    fun declineFriend(accountId: String) = command(FriendshipCommand(uuid(), FriendshipAction.DECLINE_REQUEST, targetAccountId = accountId))
-    fun cancelFriendRequest(accountId: String) = command(FriendshipCommand(uuid(), FriendshipAction.CANCEL_REQUEST, targetAccountId = accountId))
+    fun acceptFriend(friend: FriendSummary) = decide(friend, FriendshipAction.ACCEPT_REQUEST)
+    fun declineFriend(friend: FriendSummary) = decide(friend, FriendshipAction.DECLINE_REQUEST)
+    fun cancelFriendRequest(friend: FriendSummary) = decide(friend, FriendshipAction.CANCEL_REQUEST)
+
+    private fun decide(displayed: FriendSummary, action: FriendshipAction) {
+        val state = mutableState.value
+        if (state.loading || !state.snapshotLoaded) return
+        val direction = if (action == FriendshipAction.CANCEL_REQUEST) FriendshipStatus.PENDING_OUTBOUND
+            else FriendshipStatus.PENDING_INBOUND
+        val current = state.snapshot.forDisplay(current = true, nowMs = nowMs()).snapshot
+        if (displayed.status != direction || displayed !in current.friends) return
+        // Sona 1.1.6 can return an incoming ID but rejects unknown command fields.
+        command(FriendshipCommand(
+            uuid(), action, targetAccountId = displayed.accountId,
+            expectedRequestId = displayed.requestId.takeIf { current.supportsExpectedRequestId },
+        ))
+    }
+
     fun removeFriend(accountId: String) = command(FriendshipCommand(uuid(), FriendshipAction.REMOVE_FRIEND, targetAccountId = accountId))
     fun block(accountId: String) = command(FriendshipCommand(uuid(), FriendshipAction.BLOCK_USER, targetAccountId = accountId))
     fun unblock(accountId: String) = command(FriendshipCommand(uuid(), FriendshipAction.UNBLOCK_USER, targetAccountId = accountId))
@@ -237,43 +272,78 @@ class SocialRuntime(
     fun heartbeatWhileActive() {
         if (lastHeartbeatMs != Long.MIN_VALUE && nowMs() - lastHeartbeatMs < HEARTBEAT_MIN_INTERVAL_MS) return
         lastHeartbeatMs = nowMs()
-        scope.launch { when (val result = port.heartbeat(profileId, uuid())) { is SocialResult.Failure -> mutableState.value = mutableState.value.copy(errorCode = result.code); is SocialResult.Success -> Unit } }
+        scope.launch {
+            val result = port.heartbeat(profileId, uuid())
+            // A new runtime can resume the same device inside Sona's presence window.
+            // A throttled heartbeat says nothing about the current snapshot or user action.
+            if (result is SocialResult.Failure && result.code != "rate_limited") {
+                mutableState.update { it.copy(errorCode = result.code) }
+            }
+        }
     }
     fun createRoomInvitation(roomId: String, targetAccountId: String) = launchMutation { port.createRoomInvitation(profileId, roomId, targetAccountId, uuid()) }
     fun cancelRoomInvitation(invitationId: String) = launchMutation { port.cancelRoomInvitation(profileId, invitationId, uuid()) }
-    fun acceptRoomInvitation(invitationId: String) = scope.launch {
-        mutableState.value = mutableState.value.copy(loading = true, errorCode = null)
-        when (val result = port.acceptRoomInvitation(profileId, invitationId, uuid())) {
-            is SocialResult.Success -> { mutableState.value = mutableState.value.copy(loading = false, acceptedRoomId = result.value.roomId); onAcceptedRoom(result.value.roomId); load() }
-            is SocialResult.Failure -> mutableState.value = mutableState.value.copy(loading = false, errorCode = result.code)
+    fun acceptRoomInvitation(invitationId: String): Job = launchMutation(
+        onSuccess = { accepted: AcceptedRoomInvitation ->
+            mutableState.update { it.copy(acceptedRoomId = accepted.roomId) }
+            onAcceptedRoom(accepted.roomId)
+        },
+    ) { port.acceptRoomInvitation(profileId, invitationId, uuid()) }
+
+    private fun launchSnapshot(actionError: String? = null): Job {
+        snapshotJob?.cancel()
+        // A command already sent to Sona can complete after the screen has stopped.
+        // Its result must not start a new background GET or make hidden actions current.
+        if (snapshotsPaused) {
+            mutableState.update { it.copy(loading = false, snapshotLoaded = false, errorCode = actionError) }
+            return Job().apply { complete() }
         }
+        mutableState.update { it.copy(loading = true, errorCode = actionError) }
+        return scope.launch {
+            val result = port.snapshot(profileId)
+            ensureActive()
+            when (result) {
+                is SocialResult.Success -> mutableState.update { current ->
+                    val selectedAccountId = current.friendStatistics.accountIdOrNull()
+                    val friendStillPresent = selectedAccountId == null || result.value.friends.any {
+                        it.accountId == selectedAccountId && it.status == FriendshipStatus.FRIEND
+                    }
+                    current.copy(
+                        loading = false,
+                        snapshot = result.value,
+                        snapshotLoaded = true,
+                        friendStatistics = if (friendStillPresent) current.friendStatistics else FriendProfileStatisticsState.Idle,
+                        errorCode = actionError,
+                    )
+                }
+                is SocialResult.Failure -> mutableState.update {
+                    it.copy(loading = false, snapshotLoaded = false, errorCode = result.code)
+                }
+            }
+        }.also { snapshotJob = it }
     }
 
-    private fun launchSnapshot(call: suspend () -> SocialResult<SocialSnapshot>) = scope.launch {
-        mutableState.value = mutableState.value.copy(loading = true, errorCode = null)
-        when (val result = call()) {
+    private fun <T> launchMutation(
+        onSuccess: (T) -> Unit = {},
+        call: suspend () -> SocialResult<T>,
+    ): Job = scope.launch {
+        snapshotJob?.cancel()
+        mutableState.update { it.copy(loading = true, errorCode = null) }
+        val result = call()
+        ensureActive()
+        when (result) {
             is SocialResult.Success -> {
-                val current = mutableState.value
-                val selectedAccountId = current.friendStatistics.accountIdOrNull()
-                val friendStillPresent = selectedAccountId == null || result.value.friends.any {
-                    it.accountId == selectedAccountId && it.status == FriendshipStatus.FRIEND
-                }
-                mutableState.value = current.copy(
-                    loading = false,
-                    snapshot = result.value,
-                    snapshotLoaded = true,
-                    friendStatistics = if (friendStillPresent) current.friendStatistics else FriendProfileStatisticsState.Idle,
-                    errorCode = null,
-                )
+                onSuccess(result.value)
+                launchSnapshot()
             }
-            is SocialResult.Failure -> mutableState.value = mutableState.value.copy(loading = false, errorCode = result.code)
-        }
-    }
-    private fun launchMutation(call: suspend () -> SocialResult<*>) = scope.launch {
-        mutableState.value = mutableState.value.copy(loading = true, errorCode = null)
-        when (val result = call()) {
-            is SocialResult.Success -> { mutableState.value = mutableState.value.copy(loading = false); load() }
-            is SocialResult.Failure -> mutableState.value = mutableState.value.copy(loading = false, errorCode = result.code)
+            is SocialResult.Failure -> when (result.code) {
+                // Another device may already have handled this item. Never repeat the command.
+                "room_changed", "room_full", "room_invitation_unavailable", "friend_request_unavailable",
+                "friendship_required", "user_blocked" -> launchSnapshot(actionError = result.code)
+                else -> mutableState.update {
+                    it.copy(loading = false, snapshotLoaded = false, errorCode = result.code)
+                }
+            }
         }
     }
     private fun clearFriendProfileStatisticsFor(accountId: String) {
@@ -303,7 +373,7 @@ data class SocialRuntimeState(
     val friendStatistics: FriendProfileStatisticsState = FriendProfileStatisticsState.Idle,
     /** Stable, non-personal error code for UI copy. Prior server state remains intact on failure. */
     val errorCode: String? = null,
-    /** An empty default is not a confirmed empty friend list. This flag is volatile as well. */
+    /** Pending actions are only current after a successful refresh in this foreground session. */
     val snapshotLoaded: Boolean = false,
     val publicIdRegistration: PublicIdRegistrationState = PublicIdRegistrationState.Missing,
     val publicIdLoading: Boolean = false,

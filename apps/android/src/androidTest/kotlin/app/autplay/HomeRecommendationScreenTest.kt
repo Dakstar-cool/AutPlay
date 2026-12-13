@@ -1,20 +1,13 @@
 package app.autplay
 
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assert
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToKey
-import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -55,6 +48,7 @@ class HomeRecommendationScreenTest {
 
     @Before
     fun setUp() = runBlocking {
+        stopPlaybackService()
         AutPlayRuntime.closeDatabaseForTests()
         context.deleteDatabase(AutPlayDatabase.DATABASE_NAME)
         context.deleteSharedPreferences("home-education")
@@ -78,13 +72,14 @@ class HomeRecommendationScreenTest {
     @After
     fun tearDown() = runBlocking {
         scenario?.close()
+        stopPlaybackService()
         AutPlayRuntime.closeDatabaseForTests()
         context.deleteDatabase(AutPlayDatabase.DATABASE_NAME)
         applicationNonSecretSettingsStore(context).update(NonSecretSettings())
     }
 
     @Test
-    fun profileHomeShowsRelevantReleaseAndOfflineRecommendationWithoutDuplicateImpression() {
+    fun profileHomeShowsRelevantReleaseWithoutRecordingHiddenPackImpressions() {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForHome()
         val releaseTile = hasTestTag("home-release:$RELEASE") and hasText("Relevant release")
@@ -92,41 +87,32 @@ class HomeRecommendationScreenTest {
         composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("home-release-strip").fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("home-release-strip").performScrollToKey(RELEASE)
         composeRule.onNode(releaseTile).assertIsDisplayed()
-        scrollHomeTo(hasTestTag("home-recommendation"))
-        composeRule.onAllNodesWithTag("home-recommendation")[0].performScrollTo().assertIsDisplayed()
-        val home = composeRule.onNodeWithTag("home-product-list")
-        val indexForKey = home.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]
-        assertTrue(indexForKey("home:recommendations-heading") in 0 until indexForKey("home:recent-heading"))
-        val strings = localizedAppContext(context, AppLanguage.Russian)
-        val hint = composeRule.onNodeWithText(strings.getString(R.string.home_recommendation_hint))
-        scrollHomeTo(hasText(strings.getString(R.string.home_recommendation_hint)))
-        hint.assertIsDisplayed()
-        val hintPrefs = context.getSharedPreferences("home-education", android.content.Context.MODE_PRIVATE)
-        composeRule.waitUntil(5_000) { hintPrefs.getBoolean("recommendation-feedback-seen", false) }
-        composeRule.onNodeWithText(strings.getString(R.string.home_recommendation_hint_dismiss)).performScrollTo().performClick()
-        hint.assertDoesNotExist()
-        composeRule.waitUntil(timeoutMillis = 10_000) {
-            runBlocking { AutPlayRuntime.database(context).journalDao().eventCount() == 1 }
-        }
-
-        saveUiScreenshot("track-row-recommendations")
+        assertNoRecommendationRowsOrImpressions()
         scenario?.recreate()
         waitForHome()
-        scrollHomeTo(hasTestTag("home-recommendation"))
-        composeRule.onAllNodesWithTag("home-recommendation")[0].performScrollTo().assertIsDisplayed()
-        hint.assertDoesNotExist()
-        org.junit.Assert.assertEquals(-1, home.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]("home:recommendations-hint"))
-        composeRule.waitUntil(timeoutMillis = 10_000) {
-            runBlocking { AutPlayRuntime.database(context).journalDao().eventCount() == 1 }
+        composeRule.onNodeWithTag("home-product-list").performScrollToKey("home:new-releases")
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("home-release-strip").fetchSemanticsNodes().isNotEmpty() }
+        assertNoRecommendationRowsOrImpressions()
+    }
+
+    private fun assertNoRecommendationRowsOrImpressions() {
+        val indexForKey = composeRule.onNodeWithTag("home-product-list")
+            .fetchSemanticsNode().config[SemanticsProperties.IndexForKey]
+        for (key in listOf("home:recommendations-heading", "home:recommendations-hint", "home:recent-heading")) {
+            org.junit.Assert.assertEquals(key, -1, indexForKey(key))
         }
+        composeRule.onNodeWithTag("home-recommendation").assertDoesNotExist()
+        composeRule.waitForIdle()
+        assertTrue(runBlocking { AutPlayRuntime.database(context).journalDao().eventCount() == 0 })
     }
 
     @Test
-    fun activeOwnerSwitchClearsPreviousHomeFeedBeforeRenderingNewOwner() = runBlocking {
+    fun switchingOwnersDoesNotExposeThePriorPackOrRemoveTheLibraryEntry() = runBlocking {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForHome()
-        scrollHomeTo(hasTestTag("home-recommendation"))
-
+        val db = AutPlayRuntime.database(context)
+        val repository = OfflineRecommendationRepository(db)
+        assertTrue(repository.loadHomeFeed(BINDING, NOW).recommendationSections.isNotEmpty())
         applicationNonSecretSettingsStore(context).update(
             NonSecretSettings(
                 activeServerProfileId = ServerProfileId(PROFILE),
@@ -138,32 +124,16 @@ class HomeRecommendationScreenTest {
                 appLanguage = AppLanguage.Russian.storedValue,
             ),
         )
-        val sectionTitle = localizedAppContext(context, AppLanguage.Russian).getString(R.string.home_recommendations)
-        composeRule.waitUntil(10_000) {
-            composeRule.onAllNodesWithText(sectionTitle).fetchSemanticsNodes().isEmpty() &&
-                composeRule.onAllNodesWithTag("home-recommendation").fetchSemanticsNodes().isEmpty()
-        }
-        assertTrue(composeRule.onAllNodesWithTag("home-recommendation").fetchSemanticsNodes().isEmpty())
-        // The same recording remains in the local recently-added projection outside the
-        // profile-owned recommendation card; standalone content must survive owner changes.
-        scrollHomeTo(hasTestTag("home-recent"))
-        composeRule.onNodeWithTag("home-recent")
-            .assert(hasText("Local recommendation"))
-            .assertIsDisplayed()
-        Unit
+        val other = ClientEventBinding(UserId(OTHER_USER), DeviceId(OTHER_DEVICE), ServerProfileId(PROFILE))
+        assertTrue(repository.loadHomeFeed(other, NOW).recommendationSections.isEmpty())
+        assertTrue(db.libraryDao().trackRef(TRACK)?.rawTitle == "Local recommendation")
+        composeRule.waitForIdle()
+        assertNoRecommendationRowsOrImpressions()
     }
 
     private fun waitForHome() {
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithTag("home-product-list").fetchSemanticsNodes().isNotEmpty()
-        }
-    }
-
-    private fun scrollHomeTo(matcher: SemanticsMatcher) {
-        composeRule.waitUntil(timeoutMillis = 10_000) {
-            runCatching {
-                composeRule.onNodeWithTag("home-product-list").performScrollToNode(matcher)
-            }.isSuccess
         }
     }
 

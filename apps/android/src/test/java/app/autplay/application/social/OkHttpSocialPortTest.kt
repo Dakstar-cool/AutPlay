@@ -14,6 +14,27 @@ import org.junit.Test
 
 class OkHttpSocialPortTest {
     @Test
+    fun legacyDeliveryCleanupOnlyDeletesTheCurrentDeviceSubscription() = runBlocking {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setBody("""{"registered":true}"""))
+        server.enqueue(MockResponse().setBody("""{"registered":false}"""))
+        server.start()
+        try {
+            val client = port(server)
+            assertTrue(client.unregisterLegacyWavePush(PROFILE) is SocialResult.Failure)
+            assertTrue(client.unregisterLegacyWavePush(PROFILE) is SocialResult.Success)
+            repeat(2) {
+                val request = server.takeRequest()
+                assertEquals("DELETE", request.method)
+                assertEquals("/social/wave-push", request.path)
+                assertEquals(0L, request.bodySize)
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun snapshotAndPresenceSettingsUseExactS1cWireFields() = runBlocking {
         val server = MockWebServer()
         server.enqueue(MockResponse().setBody(snapshotJson()))

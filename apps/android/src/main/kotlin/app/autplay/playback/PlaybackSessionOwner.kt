@@ -51,6 +51,9 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
                 )
             is PlaybackCommand.RefreshQueue -> intent.setAction(AutPlayPlaybackService.ACTION_REFRESH_QUEUE)
                 .putExtra(AutPlayPlaybackService.EXTRA_QUEUE_SNAPSHOT_ID, command.queueSnapshotId.value)
+            is PlaybackCommand.SelectQueueEntry -> intent.setAction(AutPlayPlaybackService.ACTION_SELECT_QUEUE_ENTRY)
+                .putExtra(AutPlayPlaybackService.EXTRA_QUEUE_SNAPSHOT_ID, command.queueSnapshotId.value)
+                .putExtra(AutPlayPlaybackService.EXTRA_TARGET_QUEUE_ENTRY_ID, command.queueEntryId.value)
             PlaybackCommand.Next -> intent.action = AutPlayPlaybackService.ACTION_NEXT
             is PlaybackCommand.NextIfCurrent -> intent.setAction(AutPlayPlaybackService.ACTION_NEXT_IF_CURRENT)
                 .putExtra(AutPlayPlaybackService.EXTRA_EXPECTED_QUEUE_ENTRY_ID, command.expectedQueueEntryId.value)
@@ -98,7 +101,28 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
                 .putExtra(AutPlayPlaybackService.EXTRA_QUEUE_SNAPSHOT_ID, command.expectedQueueSnapshotId.value)
                 .putExtra(AutPlayPlaybackService.EXTRA_TASTE_EXCLUDED, command.excluded)
         }
-        applicationContext.startService(intent)
+        if (command !is PlaybackCommand.StartQueue && command !is PlaybackCommand.PrepareQueue) {
+            if (command == PlaybackCommand.Next || command == PlaybackCommand.Previous ||
+                command is PlaybackCommand.SelectQueueEntry
+            ) {
+                val selection = PlaybackRuntimeState.selection.incrementAndGet()
+                if (command is PlaybackCommand.SelectQueueEntry) {
+                    intent.putExtra(AutPlayPlaybackService.EXTRA_SELECTION, selection)
+                }
+            }
+            applicationContext.startService(intent)
+            return
+        }
+        // Android can run Service.onCreate well before it delivers the start intent.
+        // Mark this request before crossing Binder so a cold start has only one restore.
+        val snapshot = checkNotNull(intent.getStringExtra(AutPlayPlaybackService.EXTRA_QUEUE_SNAPSHOT_ID))
+        PlaybackQueueLaunch.pending.set(snapshot)
+        var started = false
+        try {
+            started = applicationContext.startService(intent) != null
+        } finally {
+            if (!started) PlaybackQueueLaunch.delivered(snapshot)
+        }
     }
 
     override suspend fun schedulePreparedPlayAtElapsedRealtime(targetElapsedRealtimeMs: Long) =
@@ -158,6 +182,16 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
     override suspend fun pause() = dispatch(PlaybackCommand.Pause)
 }
 
+internal object PlaybackQueueLaunch {
+    val pending = java.util.concurrent.atomic.AtomicReference<String?>()
+
+    fun delivered(snapshot: String?) {
+        // Intent extras may be deserialized into a different String instance.
+        val current = pending.get() ?: return
+        if (current == snapshot) pending.compareAndSet(current, null)
+    }
+}
+
 /** Process-local capability prevents other apps from invoking the exported session service actions. */
 internal object PlaybackCommandAuthorization {
     const val EXTRA_PROCESS_TOKEN = "app.autplay.playback.PROCESS_COMMAND_TOKEN"
@@ -192,6 +226,8 @@ data class PlaybackUiState(
 
 /** Process-local projection for Compose; Media3/Room remain the execution and persistence owners. */
 object PlaybackRuntimeState {
+    /** A manual selection wins over pending wave requests even within the same queue. */
+    internal val selection = java.util.concurrent.atomic.AtomicLong()
     private val mutable = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = mutable.asStateFlow()
     internal fun publish(value: PlaybackUiState) { mutable.value = value }
@@ -210,6 +246,8 @@ sealed interface PlaybackCommand {
     data class PrepareQueue(val queueSnapshotId: LocalId) : PlaybackCommand
 
     data class RefreshQueue(val queueSnapshotId: LocalId) : PlaybackCommand
+
+    data class SelectQueueEntry(val queueSnapshotId: LocalId, val queueEntryId: LocalId) : PlaybackCommand
 
     data object Next : PlaybackCommand
 

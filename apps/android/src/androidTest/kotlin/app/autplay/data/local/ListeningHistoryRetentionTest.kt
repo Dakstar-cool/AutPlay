@@ -1,6 +1,7 @@
 package app.autplay.data.local
 
 import androidx.room3.testing.MigrationTestHelper
+import androidx.room3.useWriterConnection
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
@@ -9,9 +10,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.history.HistoryRepository
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.application.recommendation.selectSongRefs
+import app.autplay.application.recommendation.variationSkips
 import app.autplay.application.statistics.PortableAccountStatisticsRepository
 import app.autplay.application.statistics.ProfileStatisticsRepository
+import app.autplay.data.local.entity.JournalLineageEntity
 import app.autplay.data.local.entity.ListeningEventEntity
+import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.domain.LocalId
 import kotlinx.coroutines.runBlocking
@@ -22,6 +27,268 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ListeningHistoryRetentionTest {
+    @Test fun v27UpgradeRetainsWaveAfterEvictionAndPortableCapture(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val name = "wave-migration-${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(instrumentation, context.getDatabasePath(name), BundledSQLiteDriver(), AutPlayDatabase::class)
+        val profile = "legacy-unscoped"
+        val event = LocalId.random().value
+        val session = LocalId.random().value
+        val now = System.currentTimeMillis()
+        try {
+            helper.createDatabase(27).use { connection ->
+                seedTrack(connection, firstTrack, "One", "Artist", "Rock")
+                connection.execSQL("INSERT INTO portable_account_scope(profile_id, account_id) VALUES('$profile', '$account')")
+                connection.execSQL("""
+                    INSERT INTO portable_account_cursor VALUES
+                    ('$account','$profile','remote:records',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'$event',0,1),
+                    ('$account','$profile','remote:history','2020-01-01T00:00:00Z','$event',0,1),
+                    ('$account','$profile','upload','1970-01-01T00:00:00Z','$event',7,1)
+                """.trimIndent())
+                connection.execSQL("""
+                    INSERT INTO listening_event (listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,track_duration_ms,
+                        event_origin,context,explicit_feedback,excluded_from_taste,sync_state,created_at_ms,server_profile_id,
+                        wave_activity_id,wave_session_id,wave_metadata_revision,wave_end_reason)
+                    VALUES ('$event','$firstTrack',${now - 1000},0,90000,'WAVE','GENERAL','NONE',0,'LOCAL_ONLY',$now,
+                        '$profile','sleep','$session',8,'MANUAL_NEXT')
+                """.trimIndent())
+            }
+            helper.runMigrationsAndValidate(28, listOf(AutPlayDatabase.MIGRATION_27_28)).use { connection ->
+                assertEquals(8L, connection.number("SELECT wave_metadata_revision FROM listening_event"))
+                assertEquals(1L, connection.number("""SELECT count(*) FROM portable_account_cursor WHERE source='remote:records'
+                    AND complete=0 AND julianday('now')-julianday(cursor_time) BETWEEN 30 AND 32"""))
+                assertEquals(1L, connection.number("SELECT count(*) FROM portable_account_cursor WHERE source='remote:history' AND cursor_id='$event'"))
+                assertEquals(7L, connection.number("SELECT uploaded_revision FROM portable_account_cursor WHERE source='upload'"))
+            }
+            val database = AutPlayDatabase.open(context, name)
+            try {
+                val history = database.historyDao()
+                repeat(100) {
+                    history.insert(ListeningEventEntity(LocalId.random().value, firstTrack, null, now, 100, null, null,
+                        "ORGANIC", "GENERAL", null, "NONE", false, "LOCAL_ONLY", now))
+                }
+                assertEquals(null, history.event(event))
+                val compacted = history.activityListens(profile, 0, now, null).single()
+                assertEquals(session, compacted.sessionId)
+                assertEquals(90_000L, compacted.durationMs)
+                val repository = PortableAccountDataRepository(database)
+                val scope = requireNotNull(database.portableAccountDao().scope(profile))
+                repeat(4) { repository.capturePage(account, account, scope, "LISTENING") }
+                val captured = requireNotNull(database.portableAccountDao().record(account, event))
+                assertEquals(now - 1000, captured.waveStartedAtMs)
+                assertTrue(captured.documentJson.contains("\"metadata_revision\":8"))
+                assertEquals(listOf(compacted), history.activityListens(profile, 0, now, null))
+                assertTrue(history.activityListens(profile, now - 999, now, null).isEmpty())
+            } finally { database.close() }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test fun v24UpgradeKeepsWaveHistoryBeyondOneHundredWithoutUsingUnfilteredTotals() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val name = "wave-history-${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(instrumentation, context.getDatabasePath(name),
+            BundledSQLiteDriver(), AutPlayDatabase::class)
+        val profile = "legacy-unscoped"
+        val day = 86_400_000L
+        val start = System.currentTimeMillis() - 150L * 180_000L
+        val now = start + 150L * 180_000L
+        try {
+            helper.createDatabase(24).use { connection ->
+                seedTrack(connection, firstTrack, "One", "Artist", "Rock")
+                seedTrack(connection, secondTrack, "Private", "Artist", "Jazz")
+                seedTrack(connection, thirdTrack, "Unverified", "Artist", "Ambient")
+                connection.execSQL("""
+                    INSERT INTO listening_track_totals VALUES ('$profile', '$thirdTrack', '', 8, 960000, $start)
+                """.trimIndent())
+                connection.execSQL("""
+                    INSERT INTO listening_event (listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,
+                        event_origin,context,explicit_feedback,excluded_from_taste,sync_state,created_at_ms,server_profile_id)
+                    VALUES ('initial','$firstTrack',$start,180000,'ORGANIC','GENERAL','NONE',0,'LOCAL_ONLY',$start,'$profile')
+                """.trimIndent())
+                connection.execSQL("""
+                    CREATE TRIGGER listening_history_after_insert AFTER INSERT ON listening_event
+                    BEGIN SELECT RAISE(ABORT, 'v24 trigger not replaced'); END
+                """.trimIndent())
+            }
+            helper.runMigrationsAndValidate(25, listOf(AutPlayDatabase.MIGRATION_24_25)).use { connection ->
+                assertEquals(0L, connection.number("SELECT count(*) FROM recommendation_listen"))
+                assertEquals(1L, connection.number("SELECT count(*) FROM listening_event"))
+                assertEquals(8L, connection.number("SELECT play_session_count FROM listening_track_totals"))
+            }
+            val database = AutPlayDatabase.open(context, name)
+            try {
+                val library = database.libraryDao()
+                val history = database.historyDao()
+                suspend fun recent() = library.recentlyPlayedWaveRecordings(profile, now - 7 * day, now, "", 200)
+                fun event(track: String, at: Long) = ListeningEventEntity(LocalId.random().value, track, null, at,
+                    180_000, 180_000, 1.0, "ORGANIC", "GENERAL", null, "NONE", false, "LOCAL_ONLY", now)
+                val template = requireNotNull(library.trackRef(firstTrack))
+                for (i in 2..150) {
+                    val id = LocalId.random().value
+                    library.upsertTrackRef(template.copy(localUserTrackRefId = id, rawTitle = "Track $i"))
+                    history.insert(event(id, start + (i - 1) * 180_000L))
+                    if (i in setOf(99, 100, 101, 150)) {
+                        val rows = recent()
+                        assertEquals(i, rows.size)
+                        assertEquals(start, rows.single { it.recording.refId == firstTrack }.lastPlayedAtMs)
+                        assertEquals(minOf(i, 100), HistoryRepository(database).loadPage(null, pageSize = 100).items.size)
+                    }
+                }
+                history.insert(event(secondTrack, start + 1).copy(excludedFromTaste = true))
+                history.insert(event(thirdTrack, start + 2).copy(playedMs = 0))
+                assertEquals(150, recent().size)
+                assertTrue(library.recentlyPlayedWaveRecordings("other", now - 7 * day, now, "", 200).isEmpty())
+                assertTrue(library.selectSongRefs(profile, listOf(firstTrack), now, wave = true).isEmpty())
+                val wheel = database.trackMetadataDao()
+                assertEquals(180_000L, wheel.wheelListening(profile, now - 30 * day, now).single().playedMs)
+                // The second qualified day must count even after the first left the visible history.
+                val next = start + 2 * day
+                assertEquals(150, library.recentWaveListens(profile, start - 1, now).size)
+                assertTrue(library.recentWaveListens("other", start - 1, now).isEmpty())
+                history.insert(event(firstTrack, next).copy(createdAtMs = next))
+                assertEquals(listOf(firstTrack), library.favoriteWaveRefs(profile, next - 30 * day, next, listOf(firstTrack), true))
+                val cutoff = start + 30 * day
+                history.insert(event(secondTrack, cutoff).copy(createdAtMs = cutoff, excludedFromTaste = true))
+                assertEquals(180_000L, wheel.wheelListening(profile, start, cutoff).single().playedMs)
+                assertTrue(library.favoriteWaveRefs(profile, start, cutoff, listOf(firstTrack), true).isEmpty())
+            } finally { database.close() }
+        } finally { context.deleteDatabase(name) }
+        Unit
+    }
+
+    @Test fun firstWaveAfterV24UpgradeUsesPriorListensAndSpacesJojiAcrossRefills() = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val name = "wave-refill-${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(instrumentation, context.getDatabasePath(name),
+            BundledSQLiteDriver(), AutPlayDatabase::class)
+        val profile = "legacy-unscoped"
+        val now = System.currentTimeMillis()
+        val listened = LocalId.random().value
+        val tracks = List(32) { LocalId.random().value }
+        val joji = tracks.filterIndexed { i, _ -> i % 16 < 8 }.toSet()
+        try {
+            helper.createDatabase(24).use { connection ->
+                seedTrack(connection, listened, "Recent song", "Other", "Pop")
+                tracks.forEachIndexed { index, id ->
+                    val artist = if (id in joji) (if (index % 2 == 0) "Joji" else " JOJI ") else "Other $index"
+                    seedTrack(connection, id, "Song $index", artist, "Pop")
+                }
+                connection.execSQL("""
+                    INSERT INTO listening_event (listening_event_id,local_user_track_ref_id,started_at_ms,played_ms,
+                        event_origin,context,explicit_feedback,excluded_from_taste,sync_state,created_at_ms,server_profile_id)
+                    VALUES ('before-upgrade','$listened',${now - 240_000},180000,'ORGANIC','GENERAL','NONE',0,'LOCAL_ONLY',$now,'$profile')
+                """.trimIndent())
+            }
+            // Use the normal Room opening path and the very first selection after migration.
+            val database = AutPlayDatabase.open(context, name)
+            try {
+                val library = database.libraryDao()
+                val initial = library.selectSongRefs(profile, listOf(listened) + tracks.take(16), now,
+                    wave = true, generalWave = true)
+                assertEquals(tracks.take(16).toSet(), initial.toSet())
+                val queued = library.waveRecordings(profile, initial).associateBy { it.refId }
+                val next = library.selectSongRefs(profile, tracks.drop(16) + listened + initial.first(), now,
+                    wave = true, generalWave = true, queued = initial.map(queued::getValue), queueSize = initial.size)
+                val result = initial + next
+                assertEquals(32, result.size)
+                assertEquals(tracks.toSet(), result.toSet())
+                assertTrue(result.zipWithNext().none { (a, b) -> a in joji && b in joji })
+            } finally { database.close() }
+        } finally { context.deleteDatabase(name) }
+        Unit
+    }
+
+    @Test fun immediateSkipsSurviveEvictionWithoutBlockingUnplayedSongs() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "wave-skips-${System.nanoTime()}.db"
+        val db = AutPlayDatabase.open(context, name)
+        try {
+            val profile = LocalId.random().value
+            db.journalDao().insertLineage(JournalLineageEntity("lineage", account, "device", "epoch", 1, 1))
+            db.syncDao().upsertCursor(SyncCursorEntity(profile, "lineage", "device", "epoch", null, 0, 0, null, "READY", null, 1))
+            val library = db.libraryDao()
+            library.upsertTrackRefs(listOf(firstTrack, secondTrack).map { track ->
+                UserTrackRefEntity(track, null, null, track, "RESOLVED", "Song", "Artist", null,
+                    60_000, null, "CLEAN", null, 0, 1, 1, null, profile)
+            })
+            val now = 1_000_000L
+            suspend fun record(track: String, at: Long, played: Long, excluded: Boolean = false) {
+                db.historyDao().insert(ListeningEventEntity(LocalId.random().value, track, track, at,
+                    played, 60_000, played / 60_000.0, "WAVE", "GENERAL", null, "NONE", excluded, "CLEAN",
+                    now, serverProfileId = profile, variationSurface = "personal_wave", variationKind = "REMIX"))
+            }
+            record(firstTrack, 1, 60_000)
+            record(firstTrack, 60_001, 60_000)
+            repeat(3) { record(secondTrack, 120_001L + it, 0) }
+            record(secondTrack, 120_004L, 0, excluded = true)
+            suspend fun verify() {
+                val counts = library.variationSkips(profile, now).single()
+                assertEquals(5L, counts.plays)
+                assertEquals(3L, counts.skips)
+                assertTrue(counts.frequent)
+                val candidate = db.recommendationPackDao().localCandidates(profile, account,
+                    listOf(secondTrack), 1, now = now).single()
+                assertEquals(120_003L, candidate.latestSkipAtMs)
+                assertEquals(listOf(firstTrack), library.recentlyPlayedWaveRecordings(profile, 0, now, "", 10)
+                    .map { it.recording.refId })
+            }
+            verify()
+            repeat(100) { record(firstTrack, 200_000L + it, 0, excluded = true) }
+            verify()
+            assertTrue(library.variationSkips(profile, 120_003L + 30L * 86_400_000).isEmpty())
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
+    @Test fun excludedListensInterruptRepeatsWithoutPersistingPrivateEvents() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "wave-break-${System.nanoTime()}.db"
+        val db = AutPlayDatabase.open(context, name)
+        try {
+            val profile = "legacy-unscoped"
+            val tracks = listOf(firstTrack, secondTrack, thirdTrack)
+            val library = db.libraryDao()
+            library.upsertTrackRefs(tracks.map { track ->
+                UserTrackRefEntity(track, null, null, null, "UNRESOLVED", "Song", "Artist", null,
+                    60_000, null, "LOCAL_ONLY", null, 0, 1, 1, null)
+            })
+            val now = 2_000_000L
+            suspend fun record(track: String, at: Long) {
+                db.historyDao().insert(ListeningEventEntity(LocalId.random().value, track, null, at,
+                    60_000, 60_000, 1.0, "ORGANIC", "GENERAL", null, "NONE", track == secondTrack, "LOCAL_ONLY", now))
+            }
+            suspend fun favorites() = library.favoriteWaveRefs(profile, 0, now, tracks, ranked = true)
+            record(firstTrack, 1)
+            record(secondTrack, 60_001)
+            record(firstTrack, 120_001)
+            record(thirdTrack, 180_001)
+            record(thirdTrack, 1_080_001) // A genuine repeat with a pause inside the original 20-minute window.
+            assertEquals(listOf(thirdTrack), favorites())
+            repeat(100) { record(secondTrack, 1_200_000L + it) }
+            assertEquals(listOf(thirdTrack), favorites())
+            // Late sync inserts a private event between two already compacted listens.
+            record(secondTrack, 500_000)
+            assertTrue(favorites().isEmpty())
+            db.useWriterConnection { connection ->
+                connection.usePrepared("SELECT count(*) FROM recommendation_listen WHERE local_user_track_ref_id = ?") { row ->
+                    row.bindText(1, secondTrack)
+                    check(row.step())
+                    assertEquals(0L, row.getLong(0))
+                }
+            }
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
     @Test fun freshDatabaseRetainsOneHundredAndCanAdoptCompactedStandaloneListens() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "fresh-history-retention-${System.nanoTime()}.db"

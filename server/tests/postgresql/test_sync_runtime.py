@@ -1127,6 +1127,7 @@ def test_p07_local_payloads_preference_and_playlist_parent_authorization(databas
                 {
                     "local_user_track_ref_id": str(ref_id),
                     "preference": "LIKED",
+                    "liked_at_ms": 1_577_836_800_000,
                     "excluded_from_taste": False,
                     "attribution": None,
                 },
@@ -1192,6 +1193,7 @@ def test_p07_local_payloads_preference_and_playlist_parent_authorization(databas
         )
         assert preference["payload"]["server_user_track_ref_id"] == str(ref_id)
         assert preference["payload"]["preference"] == "LIKED"
+        assert preference["payload"]["liked_at_ms"] == 1_577_836_800_000
         projected = {row["aggregate_type"]: row["payload"] for row in snapshot["aggregates"]}
         assert projected["LIBRARY_ENTRY"]["server_user_track_ref_id"] == str(ref_id)
         assert projected["PLAYLIST_ENTRY"] == {
@@ -1862,6 +1864,94 @@ def test_cross_device_same_base_patch_has_one_applied_writer(database_url: str) 
             assert row is not None
             assert row.row_version == 2
             assert row.raw_title in {"first", "second"}
+    finally:
+        engine.dispose()
+
+
+def test_offline_playlist_delete_uses_only_own_ack_and_keeps_shared_track(
+    database_url: str,
+) -> None:
+    engine = create_engine(database_url)
+    try:
+        with Session(engine) as session:
+            owner = _principal(session, "playlist-delete")
+            second = _additional_device(session, owner, "playlist-delete-second")
+            session.commit()
+        service = SyncService(engine, cursor_secret=b"d" * 32)
+        body, other = _bind(service, owner, uuid4()), _bind(service, second, uuid4())
+        track, removed, kept, first, last = (uuid4() for _ in range(5))
+        events = [
+            _event(
+                owner,
+                track,
+                1,
+                "USER_TRACK_REF_CREATED",
+                "USER_TRACK_REF",
+                {"title": "Shared", "library_entry_local_id": str(uuid4())},
+            ),
+            _event(owner, removed, 2, "PLAYLIST_CREATED", "PLAYLIST", {"name": "Removed"}),
+            _event(owner, kept, 3, "PLAYLIST_CREATED", "PLAYLIST", {"name": "Kept"}),
+        ]
+        for sequence, playlist, entry in [(4, removed, first), (5, kept, last)]:
+            events.append(
+                _event(
+                    owner,
+                    entry,
+                    sequence,
+                    "PLAYLIST_ENTRY_UPSERTED",
+                    "PLAYLIST_ENTRY",
+                    {"local_playlist_id": str(playlist), "local_user_track_ref_id": str(track)},
+                )
+            )
+        deletion = _event(owner, uuid4(), 6, "AGGREGATE_DELETED", "PLAYLIST", {})
+        deletion["aggregate_local_id"] = str(removed)
+        _rehash(deletion)
+        events.append(deletion)
+        acks = service.push(owner, {**body, "events": events}, uuid4())["acks"]
+        assert [ack["outcome"] for ack in acks] == ["APPLIED"] * len(events)
+        assert acks[-1]["server_row_version"] == 2
+
+        # A second device cannot use the creator's implicit version.
+        forged = _event(second, uuid4(), 1, "AGGREGATE_DELETED", "PLAYLIST", {})
+        forged["aggregate_local_id"] = str(kept)
+        _rehash(forged)
+        assert (
+            service.push(second, {**other, "events": [forged]}, uuid4())["acks"][0]["outcome"]
+            == "CONFLICT"
+        )
+        # Nor does the original ACK override a later edit by the second device.
+        edit = _event(
+            second, uuid4(), 2, "PLAYLIST_METADATA_PATCHED", "PLAYLIST", {"name": "Revised"}, base=1
+        )
+        edit["aggregate_server_id"] = str(kept)
+        _rehash(edit)
+        assert (
+            service.push(second, {**other, "events": [edit]}, uuid4())["acks"][0]["outcome"]
+            == "APPLIED"
+        )
+        stale = _event(owner, uuid4(), 7, "AGGREGATE_DELETED", "PLAYLIST", {})
+        stale["aggregate_local_id"] = str(kept)
+        _rehash(stale)
+        assert (
+            service.push(owner, {**body, "events": [stale]}, uuid4())["acks"][0]["outcome"]
+            == "CONFLICT"
+        )
+        with Session(engine) as session:
+            removed_entry = session.get(PlaylistEntryRow, first)
+            kept_entry = session.get(PlaylistEntryRow, last)
+            assert removed_entry is not None and removed_entry.removed_at is not None
+            assert kept_entry is not None and kept_entry.removed_at is None
+        snapshot = service.bootstrap(
+            second, {**other, "reason": "FIRST_SYNC", "pending_local_event_count": 0}
+        )
+        rows = snapshot["aggregates"]
+        playlists = [row for row in rows if row["aggregate_type"] == "PLAYLIST"]
+        entries = [row for row in rows if row["aggregate_type"] == "PLAYLIST_ENTRY"]
+        assert [row["aggregate_server_id"] for row in playlists] == [str(kept)]
+        assert [row["aggregate_server_id"] for row in entries] == [str(last)]
+        assert entries[0]["payload"]["server_user_track_ref_id"] == str(track)
+        assert any(row["aggregate_type"] == "LIBRARY_ENTRY" for row in rows)
+        assert any(row["aggregate_server_id"] == str(removed) for row in snapshot["tombstones"])
     finally:
         engine.dispose()
 

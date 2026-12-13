@@ -61,9 +61,20 @@ data class ContactCard(
 }
 
 enum class FriendshipAction { SEND_REQUEST, ACCEPT_REQUEST, DECLINE_REQUEST, CANCEL_REQUEST, REMOVE_FRIEND, BLOCK_USER, UNBLOCK_USER }
-data class FriendshipCommand(val operationId: String, val action: FriendshipAction, val targetAccountId: String? = null, val contactCard: JsonObject? = null) {
+data class FriendshipCommand(
+    val operationId: String,
+    val action: FriendshipAction,
+    val targetAccountId: String? = null,
+    val contactCard: JsonObject? = null,
+    val expectedRequestId: String? = null,
+) {
     init {
         validateUuid(operationId)
+        expectedRequestId?.let {
+            require(action == FriendshipAction.ACCEPT_REQUEST || action == FriendshipAction.DECLINE_REQUEST ||
+                action == FriendshipAction.CANCEL_REQUEST)
+            validateUuid(it)
+        }
         if (action == FriendshipAction.SEND_REQUEST) require(contactCard != null && targetAccountId == null)
         else require(targetAccountId != null && contactCard == null).also { validateUuid(targetAccountId) }
     }
@@ -173,10 +184,14 @@ data class SocialSnapshot(
     val sentInvitations: List<RoomInvitationSummary> = emptyList(),
     val receivedInvitations: List<RoomInvitationSummary> = emptyList(),
     val presence: PresenceSettings = PresenceSettings(false, false, false),
-    val pushOrigin: String? = null,
+    val supportsExpectedRequestId: Boolean = false,
 ) {
     init {
         require(friends.size <= 500)
+        if (supportsExpectedRequestId) require(friends.none {
+            (it.status == FriendshipStatus.PENDING_INBOUND || it.status == FriendshipStatus.PENDING_OUTBOUND) &&
+                it.requestId == null
+        })
         require(sentInvitations.size <= 100)
         require(receivedInvitations.size <= 100)
         // Crossed requests remain separate pending directions until an explicit acceptance.

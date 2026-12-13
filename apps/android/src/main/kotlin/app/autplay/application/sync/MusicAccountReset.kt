@@ -110,7 +110,7 @@ internal class MusicAccountReset(
             "recommendation_response_snapshot", "recommendation_interaction_fact",
             "remote_import_job_projection", "vault_upload_intent", "track_metadata_projection",
             "metadata_artwork_cache", "download_intent", "queue_snapshot", "listening_event",
-            "listening_track_totals", "portable_listening_pending", "playlist_entry", "playlist",
+            "listening_track_totals", "recommendation_listen", "portable_listening_pending", "playlist_entry", "playlist",
             "user_track_preference", "library_entry",
         )
         val catalogueTables = listOf("catalog_page", "catalog_edition_track")

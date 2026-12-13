@@ -31,16 +31,17 @@ class EmbeddedMetadata:
     artwork: bytes | None = None
     duration_ms: int | None = None
     loudness: TrackLoudness | None = None
+    inferred_moods: tuple[str, ...] = ()
 
 
 class EmbeddedMetadataReader(Protocol):
-    def read(self, path: Path) -> EmbeddedMetadata: ...
+    def read(self, path: Path, *, analyze_moods: bool = False) -> EmbeddedMetadata: ...
 
 
 class MetadataByteWork(Protocol):
     """All audio, artwork decoding and fingerprints stay in the owned process tree."""
 
-    def read_audio(self) -> EmbeddedMetadata: ...
+    def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata: ...
     def fingerprint(self) -> ChromaprintEvidence: ...
     def normalize_artwork(self, payload: bytes, *, catalog_cover: bool = False) -> bytes: ...
 

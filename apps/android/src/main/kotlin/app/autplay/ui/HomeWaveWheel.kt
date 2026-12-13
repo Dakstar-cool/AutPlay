@@ -40,6 +40,10 @@ private data class WaveChoice(val id: String, @StringRes val label: Int, val tin
 private val cards = listOf(
     WaveChoice("energy", R.string.home_context_energy, Color(0xFF984428)),
     WaveChoice("running", R.string.home_context_running, Color(0xFF85532D)),
+    WaveChoice("workout", R.string.home_wheel_workout, Color(0xFF9C4837)),
+    WaveChoice("wake_up", R.string.home_wheel_wake_up, Color(0xFF855928)),
+    WaveChoice("happy", R.string.home_wheel_happy, Color(0xFF856421)),
+    WaveChoice("sad", R.string.home_wheel_sad, Color(0xFF48537C)),
     WaveChoice("focus", R.string.home_context_focus, Color(0xFF4A498C)),
     WaveChoice("evening", R.string.home_context_evening, Color(0xFF71416E)),
     WaveChoice("calm", R.string.home_wheel_calm, Color(0xFF226B70)),

@@ -3,10 +3,13 @@ package app.autplay.playback
 import android.content.Context
 import android.net.Uri
 import androidx.core.net.toUri
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.HttpUtil
 import androidx.media3.datasource.TransferListener
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.security.AndroidM5DeviceKeyStore
@@ -82,7 +85,8 @@ class VaultPlaybackDataSource(
 ) : DataSource {
     private val transferListeners = mutableListOf<TransferListener>()
     private var delegate: HttpDataSource? = null
-    private var openedUri: Uri? = null
+    private var openedSpec: DataSpec? = null
+    private var remaining = C.LENGTH_UNSET.toLong()
 
     override fun addTransferListener(transferListener: TransferListener) {
         transferListeners += transferListener
@@ -114,7 +118,10 @@ class VaultPlaybackDataSource(
         return try {
             // CacheDataSource persists getUri() as redirect metadata. Keep the authenticated
             // origin runtime-only, and expose the same stable identity on cache hits and misses.
-            source.open(request).also { openedUri = original.uri }
+            source.open(request).also { length ->
+                openedSpec = original
+                remaining = promisedBytes(original, source, length)
+            }
         } catch (error: HttpDataSource.InvalidResponseCodeException) {
             source.close()
             delegate = null
@@ -128,10 +135,41 @@ class VaultPlaybackDataSource(
         }
     }
 
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-        requireNotNull(delegate) { "Vault data source is not open." }.read(buffer, offset, length)
+    private fun promisedBytes(spec: DataSpec, source: HttpDataSource, openedLength: Long): Long {
+        val unknown = C.LENGTH_UNSET.toLong()
+        if (spec.httpMethod != DataSpec.HTTP_METHOD_GET) return unknown
+        val status = source.responseCode
+        if (status != 200 && status != 206) return unknown
+        val headers = source.responseHeaders
+        fun header(name: String): String? =
+            headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.firstOrNull()
+        if (header("Content-Encoding")?.trim()?.equals("identity", ignoreCase = true) == false) return unknown
+        if (spec.length == unknown) return openedLength
+        // A bounded open returns the requested length even if the range extends past EOF.
+        val size = HttpUtil.getContentLength(header("Content-Length"), header("Content-Range"))
+        if (size < 0) return unknown
+        // A server ignoring Range sends the full file. Media3 already skipped the prefix.
+        val available = if (status == 200) (size - spec.position).coerceAtLeast(0) else size
+        return minOf(spec.length, available)
+    }
 
-    override fun getUri(): Uri? = openedUri
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val count = requireNotNull(delegate) { "Vault data source is not open." }.read(buffer, offset, length)
+        if (remaining > 0) {
+            // CacheDataSource would otherwise persist the truncated prefix as the complete file.
+            if (count == C.RESULT_END_OF_INPUT) {
+                throw HttpDataSource.HttpDataSourceException(
+                    "VAULT_TRUNCATED_BODY", requireNotNull(openedSpec),
+                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                    HttpDataSource.HttpDataSourceException.TYPE_READ,
+                )
+            }
+            remaining -= count
+        }
+        return count
+    }
+
+    override fun getUri(): Uri? = openedSpec?.uri
 
     override fun getResponseHeaders(): Map<String, List<String>> =
         delegate?.responseHeaders ?: emptyMap()
@@ -141,7 +179,8 @@ class VaultPlaybackDataSource(
             delegate?.close()
         } finally {
             delegate = null
-            openedUri = null
+            openedSpec = null
+            remaining = C.LENGTH_UNSET.toLong()
         }
     }
 

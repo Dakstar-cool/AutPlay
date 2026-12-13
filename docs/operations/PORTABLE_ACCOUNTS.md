@@ -54,6 +54,14 @@ Server limits remain 200,000 stored records/account and 64 MiB of serialized JSO
 transfer; it grants no target-server Vault authority or access to source media bytes. Existing
 legacy sources remain exportable without first uploading normalized copies from an updated phone.
 
+Android 1.1.7 requests `X-AutPlay-Wave-Activity: 1` on GET. A capable server echoes the header
+even on an empty page. Without the request header both `records` and `history` omit the optional
+[`wave_activity` object](../design/AutPlay_Sync_Protocol_v1.md#41-specialized-user-interaction-events)
+from `LISTENING` documents. Merging a legacy copy preserves the attribution. Incompatible
+attributions for the same listen are rejected and a taste exclusion removes the signal.
+The portable upload cursor tracks an omitted wave separately so a server upgrade can recover it
+without delaying other account data. This setting does not grant training consent.
+
 ## Ordinary owner export
 
 `PortableAccountOwnerExportService.page` is an internal operator-assisted helper, with no new HTTP

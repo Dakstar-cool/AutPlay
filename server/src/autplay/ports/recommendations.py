@@ -167,7 +167,13 @@ class RecommendationSnapshotRepository(Protocol):
     """Create and reload immutable user/catalog input snapshots."""
 
     def capture(
-        self, user_id: UUID, *, retained_until: datetime, include_short_term_interest: bool = False
+        self,
+        user_id: UUID,
+        *,
+        retained_until: datetime,
+        include_short_term_interest: bool = False,
+        offline_pack: bool = False,
+        excluded_recording_ids: tuple[UUID, ...] = (),
     ) -> RecommendationInputSnapshot: ...
 
     def load(self, user_id: UUID, snapshot_id: UUID) -> RecommendationInputSnapshot | None: ...

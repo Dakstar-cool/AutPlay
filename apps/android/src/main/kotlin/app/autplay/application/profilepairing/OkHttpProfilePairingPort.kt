@@ -137,7 +137,14 @@ class OkHttpProfilePairingPort(
         root.array("devices")
             .map { it.jsonObject }
             .filter { it["revoked_at"] == JsonNull && it.string("platform") == "ANDROID" }
-            .map { DeviceSummary(DeviceId(it.string("device_id")), it.string("device_name"), false, it["created_at"]?.jsonPrimitive?.contentOrNull?.take(10)) }
+            .map { row ->
+                val lastSeen = row["last_seen_at"]?.jsonPrimitive?.contentOrNull
+                DeviceSummary(
+                    DeviceId(row.string("device_id")), row.string("device_name"), false,
+                    registered = row["created_at"]?.jsonPrimitive?.contentOrNull?.take(10),
+                    lastSeenAtMs = lastSeen?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() },
+                )
+            }
     }
     override suspend fun sessions(profileId: ServerProfileId) = authenticated(profileId, "/account/sessions", null, MAX_LIST_BYTES) { root ->
         val now = Instant.now()

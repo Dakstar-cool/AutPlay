@@ -1,8 +1,7 @@
 # Разработка комнат совместного прослушивания
 
-Навигация по актуальным исходникам на **14 октября 2026 года**. Последние изменения
-комнат требуют согласованных обновлений Android-клиента и сервера; опубликованный APK
-1.0.8 имеет отдельный состав. Пользовательский сценарий описан в [README](../../README.md#rooms).
+Здесь описана совместная работа Android и Sona в исходниках 1.1.7.
+Пользовательский сценарий приведён в [README](../../README.md#rooms).
 
 ## Последние изменения
 
@@ -24,27 +23,56 @@
 
 Sona проверяет аккаунт, устройство и действующее членство при каждом запросе. Гости по ссылке и заблокированные аккаунты доступа к снимку не имеют. Миниатюра хранится в памяти процесса API до выхода устройства, закрытия комнаты или окончания её срока. После перезапуска Sona можно поделиться ещё раз.
 
-## Фоновые приглашения на Android
+## Приглашения и заявки внутри приложения
 
-- Примените миграцию `0082_wave_invitation_push` и задайте API
-  `AUTPLAY_WAVE_PUSH_ORIGIN=https://push.example.org` с адресом собственного ntfy.
-  API принимает подписки только на этом HTTPS-адресе. Отправитель использует UnifiedPush
-  с шифрованием RFC 8291 и `X-UnifiedPush: 1`.
-  Для закрытого издателя можно указать внутренний адрес в `AUTPLAY_WAVE_PUSH_PUBLISH_ORIGIN`
-  и путь к файлу токена в `AUTPLAY_WAVE_PUSH_PUBLISH_TOKEN_FILE`.
-- Настройте ntfy по [руководству для собственного сервера](https://unifiedpush.org/users/troubleshooting/self-hosted-ntfy/).
-  Выделите отдельные учётные записи для чтения и отправки в темы `up*` согласно
-  [настройкам ntfy](https://docs.ntfy.sh/config/#example-unifiedpush). Ограничьте доступ
-  к журналам с адресами тем.
-- На Android установите [ntfy](https://docs.ntfy.sh/subscribe/phone/), укажите тот же адрес
-  как сервер UnifiedPush, затем откройте «Совместное прослушивание» и нажмите
-  «Получать приглашения в фоне». Android должен разрешать уведомления AutPlay.
-  Нажмите «Открыть ntfy для запуска доставки», чтобы Android смог запустить службу подписок.
-  Если Android блокирует запуск, разрешите ntfy работу без ограничений батареи.
-- Push содержит зашифрованные идентификатор приглашения и срок действия. AutPlay показывает
-  общее уведомление без дополнительного запроса. При нажатии приложение загружает список
-  приглашений авторизованным запросом.
-  После команды Android «Остановить принудительно» откройте AutPlay снова для доставки.
+В Android 1.1.7 приглашения видны в разделе «Комнаты», заявки в друзья — в разделе
+«Друзья». Приложение получает их из `GET /api/v1/social/snapshot` при открытии и
+возврате на экран. Пока приложение видно, оно обновляет данные раз в минуту.
+Пользователь также может обновить список вручную. Sona ограничивает число запросов
+снимка до 60 за 15 минут на аккаунт с учётом всех его устройств.
+
+У получателя должна быть включена возможность принимать приглашения
+(`invite_availability_enabled`). Приглашение действует до 10 минут в пределах срока
+жизни комнаты. При закрытии комнаты или смене ведущего снимок показывает
+`UNAVAILABLE` для ещё не принятого приглашения. При входе Sona повторно проверяет
+состояние комнаты и права получателя.
+
+Если получатель отключил приглашения или уже вошёл в комнату по коду с другого
+устройства, только он видит приглашение как недоступное. Отправитель сохраняет
+возможность отзыва. При повторном разрешении приглашений или выходе из комнаты
+до истечения срока получатель снова может воспользоваться приглашением.
+Приглашая друзей после передачи комнаты, новый ведущий освобождает места,
+занятые приглашениями прежнего ведущего. Занятые параллельной операцией записи
+проверяются при следующей отправке.
+
+Входящая заявка в друзья действует до 14 дней.
+Для входящих и исходящих заявок передаются `request_id` и `expires_at`.
+Когда `GET /social/snapshot` возвращает `supports_expected_request_id: true`,
+Android передаёт идентификатор показанной заявки в `expected_request_id` при
+принятии, отказе и отзыве. Sona проверяет направление, срок и идентификатор
+под блокировкой. Если заявку уже заменили, ответ `409 friend_request_unavailable`
+вызывает однократное обновление списка. Решение по новой заявке принимает пользователь.
+С Sona 1.1.6 клиент отправляет прежнюю команду по аккаунту. В этом режиме сервер
+не различает две последовательные заявки между показом списка и нажатием.
+Старый сервер может не передать срок исходящей заявки. Тогда клиент проверяет
+её при очередном обновлении. Для проверки доступности комнаты после закрытия
+и смены ведущего нужен обновлённый сервер. Если обновление списка не удалось, Android скрывает
+действия по заявкам и приглашениям до успешного ответа. Список уже подтверждённых
+друзей остаётся на экране. [Проверка двух клиентов](WAVE_ACTIVITY_DEVICE_TEST.md#кнопки-в-комнатах-и-списке-друзей)
+
+Для перехода с прежней версии обновите и Android, и Sona. В 1.1.7 события видны
+только внутри приложения. Sona больше не ставит эти события в очереди фоновой
+доставки и не обрабатывает старые очереди. Параметры `AUTPLAY_WAVE_PUSH_*`
+игнорируются, файл токена не требуется. В снимке `push_origin` равен `null`.
+Старая команда регистрации `PUT /api/v1/social/wave-push` возвращает HTTP 410
+с кодом `wave_push_unavailable`. Авторизованный `DELETE` по этому пути удаляет
+прежнюю подписку текущего устройства и связанные с ней задания доставки.
+Повторный вызов также возвращает `{"registered": false}`. Приглашения, заявки
+и подписки других устройств сохраняются.
+
+Воспроизведение и события открытой комнаты по WebSocket продолжают работать независимо
+от обновления списка приглашений. Проверяйте [HTTP-маршруты](../../server/tests/runtime/test_social_http.py)
+и [обновление со старыми подписками на PostgreSQL](../../server/tests/postgresql/test_social_s1c.py).
 
 ## Где находится код
 
@@ -54,7 +82,7 @@ Sona проверяет аккаунт, устройство и действую
 | Создание, вступление, очередь и восстановление | [WaveCoordinator.kt](../../apps/android/src/main/kotlin/app/autplay/application/wave/WaveCoordinator.kt) |
 | Авторизованный HTTP/WS transport | [OkHttpWaveTransport.kt](../../apps/android/src/main/kotlin/app/autplay/application/wave/OkHttpWaveTransport.kt) |
 | Подготовка Media3 и привязка к очереди | [WavePlaybackExecutor.kt](../../apps/android/src/main/kotlin/app/autplay/application/wave/WavePlaybackExecutor.kt), [WaveMediaAdapters.kt](../../apps/android/src/main/kotlin/app/autplay/playback/WaveMediaAdapters.kt) |
-| Часы и коррекция позиции | [WaveCore.kt](../../apps/android/src/main/kotlin/app/autplay/domain/wave/WaveCore.kt), [WaveDriftMonitor.kt](../../apps/android/src/main/kotlin/app/autplay/domain/wave/WaveDriftMonitor.kt) |
+| Часы и коррекция позиции | [WaveCore.kt](../../shared/domain/src/commonMain/kotlin/app/autplay/domain/wave/WaveCore.kt), [WaveDriftMonitor.kt](../../shared/domain/src/commonMain/kotlin/app/autplay/domain/wave/WaveDriftMonitor.kt) |
 | Гостевая сессия Android | [GuestRoomRuntime.kt](../../apps/android/src/main/kotlin/app/autplay/application/guestroom/GuestRoomRuntime.kt) |
 | Серверный runtime и сохранённая команда | [wave.py](../../server/src/autplay/adapters/postgresql/wave.py), [wave_timeline.py](../../server/src/autplay/application/wave_timeline.py) |
 | Обычный и гостевой HTTP/WS API | [wave_http.py](../../server/src/autplay/entrypoints/wave_http.py), [guest_room_http.py](../../server/src/autplay/entrypoints/guest_room_http.py) |
@@ -109,10 +137,11 @@ Media3 исполняет воспроизведение и загрузки, Wo
 | Передать готовность / согласовать старт | `POST /wave/rooms/{room_id}/availability`, `POST /wave/rooms/{room_id}/start` |
 | Согласовать часы / передать timing | `POST /wave/clock`, `POST /wave/rooms/{room_id}/timing` |
 | Выйти / закрыть / передать роль ведущего | `POST /wave/rooms/{room_id}/leave`, `/close`, `/host-transfer` |
-| Получить уведомления | WebSocket `/wave/rooms/{room_id}/events` |
+| Получить события открытой комнаты | WebSocket `/wave/rooms/{room_id}/events` |
+| Проверить приглашения и заявки в друзья | `GET /social/snapshot` |
 | Создать гостевое приглашение | `POST /social/guest-documents` |
 | Активировать приглашение | `POST /wave/guest/redeem` |
-| Гостевой снимок / уведомления | `GET /wave/guest/rooms/{room_id}/snapshot`, WebSocket `/wave/guest/rooms/{room_id}/events` |
+| Гостевой снимок и события комнаты | `GET /wave/guest/rooms/{room_id}/snapshot`, WebSocket `/wave/guest/rooms/{room_id}/events` |
 
 Обычные маршруты требуют сессию устройства; гостевые маршруты имеют отдельную проверку
 capability. Коды комнат, приглашения, токены и приватные адреса не должны попадать в логи
@@ -166,9 +195,10 @@ Android gate для unit-тестов, lint и debug-сборки:
 
 | Что проверять | Тесты |
 | --- | --- |
-| Ввод кода, ID участников, transport и привязка коррекции | [WaveRoomInputTest](../../apps/android/src/test/java/app/autplay/WaveRoomInputTest.kt), [OkHttpWaveTransportTest](../../apps/android/src/test/java/app/autplay/application/wave/OkHttpWaveTransportTest.kt), [WavePlaybackAnchorTest](../../apps/android/src/test/java/app/autplay/application/wave/WavePlaybackAnchorTest.kt), [WaveDriftMonitorTest](../../apps/android/src/test/java/app/autplay/domain/wave/WaveDriftMonitorTest.kt) |
+| Ввод кода, ID участников, transport и привязка коррекции | [WaveRoomInputTest](../../apps/android/src/test/java/app/autplay/WaveRoomInputTest.kt), [OkHttpWaveTransportTest](../../apps/android/src/test/java/app/autplay/application/wave/OkHttpWaveTransportTest.kt), [WavePlaybackAnchorTest](../../apps/android/src/test/java/app/autplay/application/wave/WavePlaybackAnchorTest.kt), [WaveDriftMonitorTest](../../shared/domain/src/jvmTest/kotlin/app/autplay/domain/wave/WaveDriftMonitorTest.kt) |
 | Создание, выбор музыки, роли и подтверждение закрытия | [WaveRoomScreenTest](../../apps/android/src/androidTest/kotlin/app/autplay/ui/WaveRoomScreenTest.kt) |
 | Старт и пауза на реальном Media3, следующий трек, переподключение и личная очередь | [WaveRoomLifecycleTest](../../apps/android/src/androidTest/kotlin/app/autplay/application/wave/WaveRoomLifecycleTest.kt) |
+| Отзыв приглашения, заявки и удаление из друзей на двух клиентах | [Сценарий с двумя QA-установками](WAVE_ACTIVITY_DEVICE_TEST.md#приглашения-и-заявки-двух-аккаунтов) |
 | Модель трёх устройств, часы и порядок команд | [P13WaveRuntimeTest](../../apps/android/src/androidTest/kotlin/app/autplay/domain/wave/P13WaveRuntimeTest.kt) |
 | Снимок с `playback_command`, WS и гостевой доступ | [test_wave_http.py](../../server/tests/runtime/test_wave_http.py), [test_guest_room_http.py](../../server/tests/runtime/test_guest_room_http.py), [test_wave_contract_v1.py](../../tests/contract/test_wave_contract_v1.py) |
 

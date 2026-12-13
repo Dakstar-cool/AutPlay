@@ -75,7 +75,10 @@ class PortableAccountDataSync(
                 val page = repository.uploadPage(accountId, profileId) ?: return true
                 if (exhausted()) return false
                 transport.upload(accountId, page.records)
-                repository.acknowledgeUpload(accountId, profileId, page.throughRevision); pages++
+                repository.acknowledgeUpload(accountId, profileId, page.throughRevision,
+                    omittedWave = transport.waveActivitySupported == false && page.records.any { "wave_activity" in it.document },
+                    omittedLikeDates = transport.likeDatesOmitted && page.records.any { "liked_at_ms" in it.document })
+                pages++
             }
         }
         if (!upload()) return PortableAccountDataSyncOutcome.CONTINUE
@@ -92,6 +95,24 @@ class PortableAccountDataSync(
         // A full last download page can exhaust the budget. Persisted cursors still require
         // continuation until the final upload is acknowledged, even when all sources are complete.
         if (!upload()) return PortableAccountDataSyncOutcome.CONTINUE
+        // A continuation can start with a fresh transport after the last GET exhausted the
+        // previous worker's budget. A full POST can prove support too, a legacy fallback cannot.
+        while (transport.waveActivitySupported != false) {
+            val page = repository.pendingWavePage(accountId, profileId) ?: break
+            if (exhausted()) return PortableAccountDataSyncOutcome.CONTINUE
+            transport.upload(accountId, page.records)
+            if (transport.waveActivitySupported == false) break
+            repository.acknowledgeWavePage(accountId, profileId, page.throughRevision)
+            pages++
+        }
+        while (!transport.likeDatesOmitted) {
+            coroutineContext.ensureActive()
+            val page = repository.pendingLikeDatePage(accountId, profileId) ?: break
+            if (exhausted()) return PortableAccountDataSyncOutcome.CONTINUE
+            if (page.records.isNotEmpty() && !transport.retryLikeDates(accountId, page.records)) break
+            repository.acknowledgeLikeDatePage(accountId, profileId, page.throughRevision)
+            pages++
+        }
         repository.finishPass(accountId, profileId)
         return PortableAccountDataSyncOutcome.COMPLETE
     }

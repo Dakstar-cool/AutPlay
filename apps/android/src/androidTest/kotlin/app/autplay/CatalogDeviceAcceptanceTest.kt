@@ -118,12 +118,12 @@ class CatalogDeviceAcceptanceTest {
     private fun library() = node(androidx.compose.ui.test.hasContentDescription(strings.getString(R.string.nav_library)) and hasClickAction()).performClick()
     private fun librarySection(tab: String) {
         val overview = compose.onNodeWithTag("library-overview-list")
-        if (overview.isDisplayed()) {
+        if (!overview.isDisplayed()) library()
+        if (tab == "Tracks" || tab == "Artists") {
+            tapTag("library-tab-$tab")
+        } else {
             overview.performScrollToKey("sections")
             node(hasTestTag("library-overview-$tab")).assertIsDisplayed().performTouchInput { click() }
-        } else {
-            node(hasTestTag("library-sections")).performScrollToNode(hasTestTag("library-tab-$tab"))
-            tapTag("library-tab-$tab")
         }
     }
     private fun tile(tab: String, id: String) {

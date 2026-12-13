@@ -1,6 +1,48 @@
 {
   "valid": [
     {
+      "record_id": "00000000-0000-0000-0000-000000000009",
+      "kind": "LISTENING",
+      "document": {
+        "version": 1,
+        "updated_at_ms": 8000,
+        "event_ids": [
+          "00000000-0000-0000-0000-000000000009"
+        ],
+        "track_key": "00000000-0000-0000-0000-000000000002",
+        "title": null,
+        "artist": null,
+        "genres": [],
+        "started_at_ms": 1000,
+        "played_ms": 5000,
+        "duration_ms": 180000,
+        "excluded_from_taste": false,
+        "event_origin": "WAVE",
+        "context": "GENERAL",
+        "wave_activity": {
+          "id": "sleep",
+          "session_id": "00000000-0000-0000-0000-000000000075",
+          "metadata_revision": 17,
+          "end_reason": "MANUAL_NEXT"
+        }
+      }
+    },
+    {
+      "record_id": "00000000-0000-0000-0000-000000000001",
+      "kind": "PREFERENCE",
+      "document": {
+        "version": 1,
+        "updated_at_ms": 1000,
+        "track_key": "00000000-0000-0000-0000-000000000002",
+        "title": null,
+        "artist": null,
+        "preference": "LIKED",
+        "rating": null,
+        "excluded_from_taste": false,
+        "liked_at_ms": 500
+      }
+    },
+    {
       "record_id": "00000000-0000-0000-0000-000000000001",
       "kind": "LISTENING",
       "document": {
@@ -98,6 +140,97 @@
     }
   ],
   "invalid": [
+    {
+      "case": "activity for an excluded listen",
+      "record": {
+        "record_id": "00000000-0000-0000-0000-000000000009",
+        "kind": "LISTENING",
+        "document": {
+          "version": 1,
+          "updated_at_ms": 8000,
+          "event_ids": [
+            "00000000-0000-0000-0000-000000000009"
+          ],
+          "track_key": "00000000-0000-0000-0000-000000000002",
+          "title": null,
+          "artist": null,
+          "genres": [],
+          "started_at_ms": 1000,
+          "played_ms": 5000,
+          "duration_ms": 180000,
+          "excluded_from_taste": true,
+          "event_origin": "WAVE",
+          "context": "GENERAL",
+          "wave_activity": {
+            "id": "sleep",
+            "session_id": "00000000-0000-0000-0000-000000000075",
+            "metadata_revision": 17,
+            "end_reason": "MANUAL_NEXT"
+          }
+        }
+      }
+    },
+    {
+      "case": "unrecognized activity id",
+      "record": {
+        "record_id": "00000000-0000-0000-0000-000000000009",
+        "kind": "LISTENING",
+        "document": {
+          "version": 1,
+          "updated_at_ms": 8000,
+          "event_ids": [
+            "00000000-0000-0000-0000-000000000009"
+          ],
+          "track_key": "00000000-0000-0000-0000-000000000002",
+          "title": null,
+          "artist": null,
+          "genres": [],
+          "started_at_ms": 1000,
+          "played_ms": 5000,
+          "duration_ms": 180000,
+          "excluded_from_taste": false,
+          "event_origin": "WAVE",
+          "context": "GENERAL",
+          "wave_activity": {
+            "id": "bedtime",
+            "session_id": "00000000-0000-0000-0000-000000000075",
+            "metadata_revision": 17,
+            "end_reason": "MANUAL_NEXT"
+          }
+        }
+      }
+    },
+    {
+      "case": "extra activity payload",
+      "record": {
+        "record_id": "00000000-0000-0000-0000-000000000009",
+        "kind": "LISTENING",
+        "document": {
+          "version": 1,
+          "updated_at_ms": 8000,
+          "event_ids": [
+            "00000000-0000-0000-0000-000000000009"
+          ],
+          "track_key": "00000000-0000-0000-0000-000000000002",
+          "title": null,
+          "artist": null,
+          "genres": [],
+          "started_at_ms": 1000,
+          "played_ms": 5000,
+          "duration_ms": 180000,
+          "excluded_from_taste": false,
+          "event_origin": "WAVE",
+          "context": "GENERAL",
+          "wave_activity": {
+            "id": "sleep",
+            "session_id": "00000000-0000-0000-0000-000000000075",
+            "metadata_revision": 17,
+            "end_reason": "MANUAL_NEXT",
+            "note": "forbidden"
+          }
+        }
+      }
+    },
     {
       "case": "artist aliases require a MusicBrainz key",
       "record": {

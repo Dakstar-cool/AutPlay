@@ -3,6 +3,7 @@ package app.autplay.data.local.dao
 import androidx.room3.Dao
 import androidx.room3.Query
 import androidx.room3.Upsert
+import app.autplay.data.local.RECOMMENDATION_LISTENS
 import app.autplay.data.local.entity.TrackMetadataEntity
 import app.autplay.data.local.entity.MetadataArtworkEntity
 import kotlinx.coroutines.flow.Flow
@@ -29,7 +30,7 @@ interface TrackMetadataDao {
             SELECT CASE WHEN json_valid(m.payload_json) THEN
                 CASE WHEN json_type(m.payload_json,'$.fields.genres')='array'
                      THEN json_extract(m.payload_json,'$.fields.genres') END END AS genres, e.played_ms
-            FROM listening_event e JOIN track_metadata_projection m
+            FROM """ + RECOMMENDATION_LISTENS + """ e JOIN track_metadata_projection m
               ON m.server_profile_id=e.server_profile_id AND m.local_user_track_ref_id=e.local_user_track_ref_id
             LEFT JOIN user_track_preference pref ON pref.server_profile_id=e.server_profile_id
               AND pref.local_user_track_ref_id=e.local_user_track_ref_id
@@ -38,7 +39,6 @@ interface TrackMetadataDao {
             LEFT JOIN portable_account_record copy ON copy.account_id=s.account_id AND copy.kind='LISTENING'
               AND copy.record_id=coalesce(a.record_id,e.listening_event_id)
             WHERE e.server_profile_id=:profile AND e.started_at_ms BETWEEN :since AND :now
-              AND e.played_ms>0 AND NOT e.excluded_from_taste
               AND coalesce(pref.excluded_from_taste,0)=0 AND coalesce(pref.preference,'NEUTRAL')<>'DISLIKED'
               AND coalesce(json_array_length(copy.document_json,'$.genres'),0)=0
               AND coalesce(json_extract(copy.document_json,'$.excluded_from_taste'),0)=0

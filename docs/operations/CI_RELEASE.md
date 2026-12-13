@@ -136,11 +136,32 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
+## Upgrading Sona from 1.1.6 to 1.1.7
+
+The 1.1.6 readiness check expects `0089_account_music_reset`. Version 1.1.7 expects
+`0090_track_liked_at`. An image switch alone cannot restore service on the other schema.
+
+1. Complete [target approval and health checks](DEPLOYMENT.md). Verify the release and rollback
+   image digests, the current head and the [full backup generation](BACKUP_RESTORE.md), including
+   every parent needed for incremental Vault objects. Test the restore on an isolated instance.
+2. Keep the 1.1.6 installation intact with writes stopped. Rehearse the upgrade on an isolated
+   copy. Verify the new head, existing account state, Vault integrity, API, worker and stream
+   readiness, owner isolation, byte ranges and sync from both Android versions. Keep public writes
+   closed until the target passes these checks.
+3. Before accepting writes, a failed cutover can return traffic to the verified, unchanged 1.1.6
+   installation after stopping the candidate. Keep a single writer. After accepting writes,
+   preserve the new state and reconcile it before any recovery. Use a compatible image or a
+   forward fix. Never restore an older snapshot over newer writes or downgrade the live schema.
+
+The [migration](../../server/migrations/versions/0090_track_liked_at.py) refuses a downgrade when
+like dates or portable `wave_activity` fields would be lost or become unreadable by the old
+client. This guard only covers those data formats. It does not certify a rollback.
+
 ## GitHub Release downloads
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. The Android and Sona release set applies to AutPlay 1.1.6.
+accompanies versions released on macOS. The Android and Sona release set applies to AutPlay 1.1.5, 1.1.6 and 1.1.7.
 GitHub supplies the ZIP and tar.gz source archives from the version tag. The publisher labels the
 server download and links it separately in the release notes.
 

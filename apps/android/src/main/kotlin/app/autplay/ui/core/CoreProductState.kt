@@ -126,7 +126,7 @@ public enum class DetailKind {
 
 /** The id must be an identifier owned by an existing application projection, never display text. */
 public data class DetailTarget(public val kind: DetailKind, public val stableId: String, public val label: String? = null,
-    public val albumArtist: String? = null)
+    public val albumArtist: String? = null, public val albumDate: String? = null)
 
 /** Stable row identity and viewport offset used to restore a list after its data reloads. */
 public data class ListAnchor(
@@ -158,17 +158,26 @@ public data class CoreProductSavedState(
         searchListAnchor?.encode().orEmpty(),
         libraryListAnchor?.encode().orEmpty(),
         searchKind.wireValue,
+        selectedDetail?.label?.let(::encodeText).orEmpty(),
+        selectedDetail?.albumArtist?.let(::encodeText).orEmpty(),
+        selectedDetail?.albumDate?.let(::encodeText).orEmpty(),
     )
 
     public companion object {
-        private const val STATE_VERSION: String = "3"
+        private const val STATE_VERSION: String = "4"
+        private const val V3_STATE_VERSION: String = "3"
         private const val V2_STATE_VERSION: String = "2"
         private const val LEGACY_STATE_VERSION: String = "1"
 
         public fun decode(values: List<String>): CoreProductSavedState? {
             if (values.firstOrNull() == LEGACY_STATE_VERSION) return decodeV1(values)
             val version = values.firstOrNull()
-            if (!((version == STATE_VERSION && values.size == 11) || (version == V2_STATE_VERSION && values.size == 10))) return null
+            if (values.size != when (version) {
+                    STATE_VERSION -> 14
+                    V3_STATE_VERSION -> 11
+                    V2_STATE_VERSION -> 10
+                    else -> return null
+                }) return null
             return runCatching {
                 val detailKind = values[6].takeIf(String::isNotEmpty)?.let(DetailKind::valueOf)
                 val detailId = values[7].takeIf(String::isNotEmpty)?.let(::decodeText)
@@ -180,10 +189,15 @@ public data class CoreProductSavedState(
                     librarySection = LibrarySection.valueOf(values[3]),
                     librarySort = LibrarySort.valueOf(values[4]),
                     libraryFilter = LibraryFilter.valueOf(values[5]),
-                    selectedDetail = detailKind?.let { DetailTarget(it, checkNotNull(detailId)) },
+                    selectedDetail = detailKind?.let {
+                        DetailTarget(it, checkNotNull(detailId),
+                            values.getOrNull(11)?.takeIf(String::isNotEmpty)?.let(::decodeText),
+                            values.getOrNull(12)?.takeIf(String::isNotEmpty)?.let(::decodeText),
+                            values.getOrNull(13)?.takeIf(String::isNotEmpty)?.let(::decodeText))
+                    },
                     searchListAnchor = values[8].takeIf(String::isNotEmpty)?.let(::decodeListAnchor),
                     libraryListAnchor = values[9].takeIf(String::isNotEmpty)?.let(::decodeListAnchor),
-                    searchKind = if (version == STATE_VERSION) LibrarySearchKind.entries.firstOrNull { it.wireValue == values[10] }
+                    searchKind = if (version != V2_STATE_VERSION) LibrarySearchKind.entries.firstOrNull { it.wireValue == values[10] }
                         ?: LibrarySearchKind.All else LibrarySearchKind.All,
                 )
             }.getOrNull()
@@ -209,6 +223,20 @@ public data class CoreProductSavedState(
                 )
             }.getOrNull()
         }
+
+        internal fun encodeHistory(target: DetailTarget): String =
+            listOf(target.kind.name, target.stableId, target.label, target.albumArtist, target.albumDate)
+                .joinToString(".") { it?.let(::encodeText).orEmpty() }
+
+        internal fun decodeHistory(value: String): DetailTarget? = runCatching {
+            if (':' in value) {
+                DetailTarget(DetailKind.valueOf(value.substringBefore(':')), value.substringAfter(':'))
+            } else {
+                val parts = value.split('.').map { it.takeIf(String::isNotEmpty)?.let(::decodeText) }
+                DetailTarget(DetailKind.valueOf(requireNotNull(parts[0])), requireNotNull(parts[1]),
+                    parts[2], parts[3], parts[4])
+            }
+        }.getOrNull()
 
         private fun encodeText(value: String): String = Base64.getUrlEncoder().withoutPadding()
             .encodeToString(value.toByteArray(StandardCharsets.UTF_8))
@@ -261,6 +289,8 @@ public data class CoreTrackSummary(
     public val canRemove: Boolean = true,
     public val onDevice: Boolean = false,
     public val removed: Boolean = false,
+    public val likedAtMs: Long? = null,
+    public val genre: String? = null,
 )
 
 public fun filterAndSortTracks(

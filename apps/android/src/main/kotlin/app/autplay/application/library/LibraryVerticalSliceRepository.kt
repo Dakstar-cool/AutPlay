@@ -15,6 +15,7 @@ import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.JournalLineageEntity
 import app.autplay.data.local.entity.LibraryEntryEntity
 import app.autplay.application.recommendation.variationSurface
+import app.autplay.application.recommendation.WaveActivitySignal
 import app.autplay.application.recommendation.waveVersion
 import app.autplay.data.local.entity.ListeningEventEntity
 import app.autplay.data.local.entity.LocalAudioStateEntity
@@ -84,6 +85,7 @@ class LibraryVerticalSliceRepository(
             database.journalDao().insert(journal(lineage, binding, eventId, source.eventType, source.aggregateType, LocalId(source.aggregateLocalId), sequence, source.payloadJson, source.occurredAtMs, observedVersion(source.aggregateType, source.aggregateLocalId)))
             markMaterializedDomain(source.eventType, source.aggregateType, source.aggregateLocalId, source.payloadJson, sequence, binding.serverProfileId.value)
             if (source.eventType == "LISTENING_EVENT_RECORDED") {
+                database.historyDao().moveCompactedRecommendation(source.aggregateLocalId, binding.serverProfileId.value, now)
                 database.syncDao().markApplied(app.autplay.data.local.entity.AppliedServerEventEntity(
                     binding.serverProfileId.value, eventId.value, null, now,
                 ))
@@ -119,14 +121,20 @@ class LibraryVerticalSliceRepository(
     private suspend fun writePreference(binding: ClientEventBinding?, trackRefId: LocalId, changeId: LocalId, preference: String, excluded: Boolean?, attributionJson: String?, now: Long): SliceMutationResult {
         require(preference in setOf("NEUTRAL", "LIKED", "DISLIKED"))
         val attribution = attributionJson?.let(::validateAttribution)
-        var resolvedExcluded = false
-        // Read the preserved flag in the same write transaction as the row and Journal event.
+        // Read both values in the same write transaction as the row and Journal event.
+        val previous = database.libraryDao().preference(trackRefId.value)
+        val resolvedExcluded = excluded ?: previous?.excludedFromTaste ?: false
+        val likedAtMs = when {
+            preference != "LIKED" -> null
+            previous?.preference == "LIKED" -> previous.likedAtMs
+            else -> now
+        }
         val payload: suspend () -> String = {
             val canonical = database.libraryDao().trackRef(trackRefId.value)?.serverUserTrackRefId
-            resolvedExcluded = excluded ?: (database.libraryDao().preference(trackRefId.value)?.excludedFromTaste ?: false)
             kotlinx.serialization.json.buildJsonObject {
                 put("attribution", attribution?.let { Json.parseToJsonElement(it) } ?: kotlinx.serialization.json.JsonNull)
                 put("excluded_from_taste", JsonPrimitive(resolvedExcluded))
+                if (preference == "LIKED") put("liked_at_ms", JsonPrimitive(likedAtMs))
                 put("local_user_track_ref_id", JsonPrimitive(trackRefId.value))
                 put("preference", JsonPrimitive(preference))
                 canonical?.let { put("server_user_track_ref_id", JsonPrimitive(it)) }
@@ -145,6 +153,7 @@ class LibraryVerticalSliceRepository(
                     sequence,
                     now,
                     binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID,
+                    likedAtMs = likedAtMs,
                 ),
             )
         }
@@ -480,6 +489,10 @@ class LibraryVerticalSliceRepository(
         sessionEndPositionMs: Long? = null,
         personalWaveFallback: Boolean = false,
         playbackSource: String? = null,
+        waveActivityId: String? = null,
+        waveSessionId: String? = null,
+        waveMetadataRevision: Long? = null,
+        waveEndReason: String? = null,
     ): SliceMutationResult {
         require(playedMs in 0..604_800_000 && (durationMs == null || durationMs in 1..604_800_000))
         require(startedAtMs in 0..now)
@@ -501,6 +514,8 @@ class LibraryVerticalSliceRepository(
         val kind = surface?.let { database.libraryDao().waveRecordings(track.serverProfileId, listOf(trackRefId.value))
             .singleOrNull()?.let { row -> waveVersion(row).kind } }
         val variationFields = buildString {
+            WaveActivitySignal.from(origin, excluded, waveActivityId, waveSessionId, waveMetadataRevision, waveEndReason)
+                ?.let { append(",\"wave_activity\":").append(it.wire()) }
             if (surface != null) append(",\"variation_surface\":" + q(surface))
             if (kind != null) append(",\"variation_kind\":" + q(kind))
             if (playbackSource != null) append(",\"playback_source\":" + q(playbackSource))
@@ -530,6 +545,7 @@ class LibraryVerticalSliceRepository(
                     sessionEndPositionMs,
                     binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID,
                     surface, kind,
+                    waveActivityId, waveSessionId, waveMetadataRevision, waveEndReason,
                 ),
             )
         }

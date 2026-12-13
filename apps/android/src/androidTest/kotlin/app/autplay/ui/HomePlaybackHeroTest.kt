@@ -11,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.Color
@@ -55,6 +56,51 @@ import org.junit.Test
 class HomePlaybackHeroTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test fun ringsOrbitBetweenBeatsAndStopOnPauseOrReducedMotion() {
+        org.junit.Assume.assumeTrue(android.animation.ValueAnimator.areAnimatorsEnabled())
+        val source = Any()
+        val rhythm = app.autplay.playback.HomePlaybackRhythm
+        val playing = mutableStateOf(true)
+        val animations = mutableStateOf(true)
+        composeRule.mainClock.autoAdvance = false
+        rhythm.start(source)
+        try {
+            composeRule.setContent {
+                CompositionLocalProvider(LocalInterfaceAnimationsEnabled provides animations.value) {
+                    Box(Modifier.size(220.dp).background(Color.Black).testTag("orbit")
+                        .waveArtworkContour(Color.Magenta, Color.Cyan, playing.value))
+                }
+            }
+            val rings = composeRule.onNodeWithTag("orbit")
+            fun assertMotion(expected: Boolean) {
+                composeRule.mainClock.advanceTimeBy(600)
+                val first = rings.captureToImage().asAndroidBitmap()
+                composeRule.mainClock.advanceTimeBy(500)
+                val second = rings.captureToImage().asAndroidBitmap()
+                assertEquals(expected, !first.sameAs(second))
+                assertEquals(expected, rhythm.isObserved)
+            }
+            composeRule.waitUntil(5_000) {
+                composeRule.mainClock.advanceTimeByFrame()
+                rhythm.isObserved
+            }
+            assertMotion(true)
+            composeRule.runOnIdle { rhythm.publish(source, app.autplay.playback.PlaybackPulse(level = .9f)) }
+            assertMotion(true)
+            composeRule.runOnIdle { playing.value = false }
+            assertMotion(false)
+            composeRule.runOnIdle {
+                animations.value = false
+                playing.value = true
+            }
+            assertMotion(false)
+            composeRule.runOnIdle { animations.value = true }
+            assertMotion(true)
+        } finally {
+            rhythm.stop(source)
+        }
+    }
 
     @Test fun louderPassagesRevealAdditionalContoursAndQuietPassagesReturnToMinimum() {
         org.junit.Assume.assumeTrue(android.animation.ValueAnimator.areAnimatorsEnabled())

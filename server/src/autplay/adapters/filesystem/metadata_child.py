@@ -90,7 +90,7 @@ def execute(command: dict[str, object], source: BinaryIO, destination: BinaryIO)
                     write_packet(destination, b"R", {"finished": True})
                     return
                 if (
-                    action in {"EMBEDDED", "FINGERPRINT"}
+                    action in {"EMBEDDED", "EMBEDDED_MOODS", "FINGERPRINT"}
                     and set(request) == {"action"}
                     and payload is None
                 ):
@@ -100,9 +100,11 @@ def execute(command: dict[str, object], source: BinaryIO, destination: BinaryIO)
                     if storage.verify_object(key) != expected:
                         raise MetadataProviderError("metadata_audio_integrity", retryable=False)
                     path = storage._object_path(key)
-                    if action == "EMBEDDED":
-                        embedded = reader.read(path)
+                    if action in {"EMBEDDED", "EMBEDDED_MOODS"}:
+                        embedded = reader.read(path, analyze_moods=action == "EMBEDDED_MOODS")
                         document, result = {"fields": embedded.fields}, embedded.artwork
+                        if embedded.inferred_moods:
+                            document["inferred_moods"] = list(embedded.inferred_moods)
                         if embedded.loudness is not None:
                             document["loudness"] = {
                                 "gain_db": embedded.loudness.gain_db,

@@ -1,5 +1,6 @@
 package app.autplay.ui.profilepairing
 
+import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -138,8 +140,36 @@ class ProfilePairingScreenTest {
         compose.onNodeWithText(context.getString(R.string.profile_account_named, "Owner")).assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.profile_device_named, "This phone")).assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.profile_local_data_choice_title)).assertIsDisplayed()
+        assertSecure(false)
         compose.onNodeWithText(context.getString(R.string.profile_keep_on_phone)).performClick()
         compose.runOnIdle { assertEquals(ExistingLocalDataChoice.KEEP_ON_PHONE, chosen.get()) }
+    }
+
+    @Test
+    fun fourAuthorizationsKeepIdenticalNamesSeparateAndShowLastActivity() {
+        val rows = (1..4).map { i ->
+            app.autplay.application.profilepairing.DeviceSummary(
+                DeviceId("01000000-0000-4000-8000-00000000000$i"), "Galaxy", i == 1, "2026-11-21",
+                lastSeenAtMs = if (i == 1) 1000L else null, authorizationCount = 1,
+            )
+        }
+        render(ProfilePairingUiState(pairing = connectedState(), devices = rows))
+        fun counted(name: String, n: Int) = context.getString(R.string.device_session_count, name, n)
+        val explanation = context.getString(R.string.profile_authorizations_explained)
+        compose.onNodeWithText(explanation).assertDoesNotExist()
+        val total = counted(context.getString(R.string.profile_connected_sessions), 4)
+        compose.onNodeWithText(total).performScrollTo().performClick()
+        compose.onNodeWithText(explanation).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(counted(context.getString(R.string.device_this_phone, "Galaxy"), 1))
+            .performScrollTo().assertIsDisplayed()
+        val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(1000L))
+        compose.onNodeWithText(context.getString(R.string.device_last_seen, date)).performScrollTo().assertIsDisplayed()
+        for (i in 2..4) {
+            compose.onNodeWithText(counted("Galaxy · 2026-11-21 · 00000$i", 1)).performScrollTo().assertIsDisplayed()
+        }
+        compose.onNodeWithText(counted("Galaxy", 4)).assertDoesNotExist()
+        compose.onNodeWithText(total).performScrollTo().performClick()
+        compose.onNodeWithText(explanation).assertDoesNotExist()
     }
 
     @Test
@@ -177,6 +207,7 @@ class ProfilePairingScreenTest {
         )
         compose.onNodeWithText(context.getString(R.string.profile_logout)).performScrollTo().performClick()
         compose.onNodeWithText(context.getString(R.string.profile_confirm)).assertIsEnabled()
+        assertSecure(false)
         compose.runOnIdle { assertEquals(0, calls.get()) }
         compose.onNodeWithText(context.getString(R.string.profile_confirm)).performClick()
         compose.runOnIdle { assertEquals(1, calls.get()) }
@@ -217,6 +248,7 @@ class ProfilePairingScreenTest {
         val loginField = compose.onNodeWithText(context.getString(R.string.portable_account_login))
         val passwordField = compose.onNodeWithText(context.getString(R.string.portable_account_password))
         compose.onNodeWithText(title).assertIsDisplayed()
+        assertSecure(true)
         confirm.assertIsNotEnabled()
         compose.runOnIdle { assertEquals(0, calls.get()) }
         loginField.performTextInput(login)
@@ -238,6 +270,7 @@ class ProfilePairingScreenTest {
                 compose.onAllNodesWithText(title).fetchSemanticsNodes().isEmpty()
             }
             compose.onNodeWithText(title).assertDoesNotExist()
+            assertSecure(false)
             compose.runOnIdle {
                 assertEquals(1, calls.get())
                 val material = capturedPassword.get()
@@ -364,6 +397,7 @@ class ProfilePairingScreenTest {
             .performScrollTo().assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(10, createdExpiry.get()) }
         compose.onNodeWithContentDescription(context.getString(R.string.profile_invitation_qr_description)).assertIsDisplayed()
+        assertSecure(true)
         compose.onNodeWithContentDescription(context.getString(R.string.profile_invitation_secret_description)).assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.profile_show_manual_invitation))
             .assertIsDisplayed().performClick()
@@ -372,6 +406,7 @@ class ProfilePairingScreenTest {
             .assertIsDisplayed().performClick()
         compose.runOnIdle { assertEquals(1, cancelled.get()) }
         compose.onNodeWithContentDescription(context.getString(R.string.profile_invitation_secret_description)).assertDoesNotExist()
+        assertSecure(false)
     }
 
     @Test
@@ -391,6 +426,41 @@ class ProfilePairingScreenTest {
 
         val qr = compose.onNodeWithContentDescription(context.getString(R.string.profile_invitation_qr_description)).fetchSemanticsNode()
         assertEquals(listOf(context.getString(R.string.profile_invitation_qr_description)), qr.config[SemanticsProperties.ContentDescription])
+    }
+
+    @Test fun idleSettingsAllowCaptureAndAPasswordStaysProtectedAfterLosingFocus() {
+        render(ProfilePairingUiState(PairingState.NotConnected, portableAccount = PortableAccountUiState(
+            app.autplay.application.portableaccount.PortableAccountStatus(), false, false, null)))
+        val login = compose.onNodeWithText(context.getString(R.string.portable_account_login))
+        val password = compose.onNodeWithText(context.getString(R.string.portable_account_password))
+        assertSecure(false)
+        password.performScrollTo().performClick()
+        assertSecure(true)
+        password.performTextInput("fixture-password")
+        login.performScrollTo().performClick()
+        assertSecure(true)
+        password.performScrollTo().performTextClearance()
+        login.performScrollTo().performClick()
+        assertSecure(false)
+    }
+
+    @Test fun recoveryCodeIsProtectedUntilDismissed() {
+        val account = app.autplay.application.portableaccount.PortableAccountStatus(
+            publicId = "fixture_user", recoveryUnsaved = true)
+        render(ProfilePairingUiState(connectedState(), portableAccount = PortableAccountUiState(
+            account, true, true, null)), ProfilePairingActions(portableAccount = PortableAccountActions(
+            recoveryCode = { "fixture-recovery-code".toCharArray() })))
+        assertSecure(false)
+        compose.onNodeWithText(context.getString(R.string.portable_account_show_code)).performScrollTo().performClick()
+        compose.onNodeWithText("fixture-recovery-code").performScrollTo().assertIsDisplayed()
+        assertSecure(true)
+        compose.onNodeWithText(context.getString(R.string.portable_account_code_saved)).performScrollTo().performClick()
+        compose.onNodeWithText("fixture-recovery-code").assertDoesNotExist()
+        assertSecure(false)
+    }
+
+    private fun assertSecure(expected: Boolean) {
+        compose.runOnIdle { assertEquals(expected, compose.activity.window.attributes.flags and FLAG_SECURE != 0) }
     }
 
     private fun render(state: ProfilePairingUiState, actions: ProfilePairingActions = ProfilePairingActions()) =

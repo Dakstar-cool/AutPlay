@@ -99,6 +99,7 @@ import app.autplay.ui.AutPlayArtworkPlaceholder
 import app.autplay.ui.trackPreferenceTint
 import app.autplay.ui.rememberArtworkPainter
 import app.autplay.ui.rememberTrackOrArtistArtworkBitmap
+import app.autplay.ui.rememberTrackArtwork
 import app.autplay.ui.rememberInterfaceAnimationsEnabled
 import app.autplay.ui.HomeSwipeTargets
 import app.autplay.ui.homeCarouselGestures
@@ -112,7 +113,6 @@ import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayStateKind
 import app.autplay.ui.AutPlayStateSurface
 import app.autplay.ui.AutPlayTokens
-import app.autplay.ui.TrackChangeAnimation
 import app.autplay.ui.TrackDisplayInfo
 import app.autplay.ui.downloads.DownloadProgressRing
 import app.autplay.ui.downloads.liveTransferProgress
@@ -147,13 +147,14 @@ public fun PlaybackMiniPlayer(
     }
     val dismissMotion = rememberPlayerCollapseMotion()
     val animations = rememberInterfaceAnimationsEnabled()
+    val trackMotion = rememberMiniPlayerTrackMotion(state, animations)
     val dismiss = onDismiss.takeIf { state.dismissEnabled }
     val miniColors = AutPlayTokens.colors.miniPlayerScheme
     Surface(
         onClick = onOpen,
         modifier = Modifier.fillMaxWidth()
             .onSizeChanged { dismissMotion.travel = it.height.toFloat() }
-            .miniPlayerTrackSwipes(state, swipeTargets, onPrevious, onNext)
+            .miniPlayerTrackSwipes(state, swipeTargets, trackMotion, animations, onPrevious, onNext)
             .playerCollapseGesture(dismiss, dismissMotion, animations)
             .graphicsLayer { translationY = dismissMotion.offset }
             .testTag("persistent-mini-player"),
@@ -165,27 +166,30 @@ public fun PlaybackMiniPlayer(
                 modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TrackChangeAnimation(
+                MiniPlayerTrackAnimation(
+                    motion = trackMotion,
                     track = TrackDisplayInfo(
                         state.mediaId,
                         state.title ?: stringResource(R.string.player_nothing_playing),
                         state.artist ?: stringResource(R.string.player_unknown_artist),
                     ),
-                    modifier = Modifier.weight(1f).padding(end = 4.dp).testTag("mini-player-track"),
-                ) { displayed ->
+                    modifier = Modifier.weight(1f).padding(end = 4.dp),
+                ) { displayed, preview ->
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val cover = rememberTrackOrArtistArtworkBitmap(state.localTrackRefId, state.artist, artworkArtist)
-                        AutPlayArtwork(displayed.title, size = 40.dp, painter = rememberArtworkPainter(cover))
+                        val cover = if (preview == null) {
+                            rememberArtworkPainter(rememberTrackOrArtistArtworkBitmap(state.localTrackRefId, state.artist, artworkArtist))
+                        } else rememberTrackArtwork(preview.trackRefId)
+                        AutPlayArtwork(displayed.title, size = 40.dp, painter = cover)
                         Column(Modifier.weight(1f)) {
                             MarqueeTrackTitle(
                                 displayed.title,
-                                animations = animations,
+                                animations = animations && preview == null,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = miniColors.onSecondaryContainer,
                             )
                             Text(
                                 displayed.artist,
-                                modifier = if (onChooseArtists == null || displayed.id != state.mediaId) Modifier else
+                                modifier = if (preview != null || onChooseArtists == null || displayed.id != state.mediaId) Modifier else
                                     Modifier.testTag("mini-player-open-artists").clickable(
                                         onClickLabel = stringResource(R.string.library_section_artists),
                                         onClick = onChooseArtists,

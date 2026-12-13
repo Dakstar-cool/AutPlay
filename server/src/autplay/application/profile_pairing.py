@@ -1809,6 +1809,7 @@ class ProfilePairingService:
     def list_trusted_device_keys(self, principal: Principal | WebActor) -> dict[str, object]:
         """M6-safe projection: raw cryptographic thumbprints never enter HTML."""
         with self._sessions() as s:
+            observed_at = _database_now(s)
             rows = s.execute(
                 select(
                     TrustedDeviceKeyRow,
@@ -1852,6 +1853,7 @@ class ProfilePairingService:
                     .where(
                         UserSessionRow.user_id == principal.user_id,
                         UserSessionRow.revoked_at.is_(None),
+                        UserSessionRow.expires_at > observed_at,
                         DeviceRow.revoked_at.is_(None),
                         DeviceRow.public_key_thumbprint_sha256 == row.device_key_thumbprint_sha256,
                     )

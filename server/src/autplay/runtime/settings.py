@@ -50,14 +50,12 @@ _COMMON_ENV_FIELDS: Final = {
     "vault_low_disk_bytes": "VAULT_LOW_DISK_BYTES",
 }
 _API_ENV_FIELDS: Final = {
-    "wave_push_origin": "WAVE_PUSH_ORIGIN",
-    "wave_push_publish_origin": "WAVE_PUSH_PUBLISH_ORIGIN",
-    "wave_push_publish_token": "WAVE_PUSH_PUBLISH_TOKEN",
     "discogs_token": "DISCOGS_TOKEN",
     "catalog_cgroup_root": "CATALOG_CGROUP_ROOT",
     "acoustid_client_key": "ACOUSTID_CLIENT_KEY",
     "metadata_proxy": "METADATA_PROXY",
     "internet_music_enabled": "INTERNET_MUSIC_ENABLED",
+    "yandex_artist_lookup": "YANDEX_ARTIST_LOOKUP",
     "host": "API_HOST",
     "port": "API_PORT",
     "auth_signing_secret": "AUTH_SIGNING_SECRET",
@@ -147,11 +145,10 @@ _SECRET_FIELDS: Final = frozenset(
         "jamendo_download_proxy",
         "acoustid_client_key",
         "metadata_proxy",
-        "wave_push_publish_token",
     }
 )
 _FILE_ONLY_SECRET_FIELDS: Final = frozenset(
-    {"jamendo_client_id", "acoustid_client_key", "discogs_token", "wave_push_publish_token"}
+    {"jamendo_client_id", "acoustid_client_key", "discogs_token"}
 )
 
 
@@ -321,9 +318,7 @@ class ApiSettings(_ExplicitSettings):
 
     discogs_token: SecretStr = Field(default=SecretStr(""), repr=False)
     internet_music_enabled: bool = False
-    wave_push_origin: str | None = Field(default=None, max_length=512, repr=False)
-    wave_push_publish_origin: str | None = Field(default=None, max_length=512, repr=False)
-    wave_push_publish_token: SecretStr | None = Field(default=None, max_length=256, repr=False)
+    yandex_artist_lookup: bool = True
     catalog_cgroup_root: Path | None = None
     acoustid_client_key: SecretStr = Field(default=SecretStr(""), repr=False)
     metadata_proxy: SecretStr | None = Field(default=None, repr=False)
@@ -713,6 +708,15 @@ def _load_settings[SettingsT: _ExplicitSettings](
                 merged[field_name] = value
         merged["profile"] = profile
         merged.update(explicit)
+        if settings_type is ApiSettings:
+            # Accept old API configuration files without loading retired publisher credentials.
+            for retired in (
+                "wave_push_origin",
+                "wave_push_publish_origin",
+                "wave_push_publish_token",
+                "wave_push_publish_token_file",
+            ):
+                merged.pop(retired, None)
         if settings_type is ApiSettings and _is_true(merged.get("password_login_enabled")):
             raise SettingsLoadError("password_login_persistence_contract_missing")
         return settings_type.model_validate(merged)

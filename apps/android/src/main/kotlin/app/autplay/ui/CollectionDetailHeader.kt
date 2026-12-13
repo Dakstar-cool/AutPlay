@@ -8,14 +8,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.autplay.R
@@ -24,72 +24,82 @@ import app.autplay.R
 internal fun CollectionDetailHeader(
     title: String, subtitle: String?, date: String?, count: Int?, artworkTrackId: String?,
     onListen: (() -> Unit)?, catalogCoverId: String? = null, onOpenArtist: (() -> Unit)? = null,
-    iconOnlyPlay: Boolean = false, artwork: Painter? = null, secondaryAction: (@Composable () -> Unit)? = null,
+    artwork: Painter? = null, menu: (@Composable () -> Unit)? = null,
+    download: (@Composable () -> Unit)? = null, like: (@Composable () -> Unit)? = null,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            AutPlayArtwork(title, Modifier.testTag("collection-artwork"), size = 124.dp, trackId = artworkTrackId,
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val artworkSize = (maxWidth * 0.63f).coerceIn(112.dp, 224.dp)
+        Column(
+            Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AutPlayArtwork(title, Modifier.testTag("collection-artwork"), size = artworkSize, trackId = artworkTrackId,
                 painter = artwork ?: rememberCatalogCover(catalogCoverId))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-                if (!subtitle.isNullOrBlank()) {
-                    val artistLink = if (onOpenArtist == null) Modifier else Modifier
-                        .testTag("collection-open-artist").clickable(onClickLabel = stringResource(R.string.detail_open_artist), onClick = onOpenArtist)
-                    Text(subtitle, modifier = artistLink, style = MaterialTheme.typography.bodyLarge,
-                        color = if (onOpenArtist != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center)
+            if (!subtitle.isNullOrBlank()) {
+                val artistLink = if (onOpenArtist == null) Modifier else Modifier.testTag("collection-open-artist")
+                    .clickable(onClickLabel = stringResource(R.string.detail_open_artist), onClick = onOpenArtist)
+                Text(subtitle, modifier = artistLink, style = MaterialTheme.typography.bodyLarge,
+                    textAlign = TextAlign.Center,
+                    color = if (onOpenArtist != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            }
+            val tracks = count?.let { pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, it, it) }
+            val metadata = listOfNotNull(date?.takeIf { it.isNotBlank() }, tracks)
+            if (metadata.isNotEmpty()) Text(metadata.joinToString(" · "), textAlign = TextAlign.Center,
+                color = AutPlayTokens.colors.mutedText, style = MaterialTheme.typography.bodyMedium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilledIconButton(onClick = { onListen?.invoke() }, enabled = onListen != null,
+                    modifier = Modifier.size(48.dp).testTag("collection-listen")) {
+                    AutPlayPlatformIcon(AutPlayIcon.Play, stringResource(R.string.detail_collection_listen), Modifier.size(26.dp))
                 }
-                val tracks = count?.let { pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, it, it) }
-                val metadata = listOfNotNull(date?.takeIf { it.isNotBlank() }, tracks)
-                if (metadata.isNotEmpty()) Text(metadata.joinToString(" · "),
-                    color = AutPlayTokens.colors.mutedText, style = MaterialTheme.typography.bodyMedium)
+                if (download != null) Surface(
+                    modifier = Modifier.testTag("album-download"),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    content = download,
+                )
+                like?.invoke()
             }
         }
-        FlowRow(itemVerticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (iconOnlyPlay) {
-                AutPlayIconButton(AutPlayIcon.Play, R.string.detail_collection_listen,
-                    onClick = { onListen?.invoke() }, enabled = onListen != null, modifier = Modifier.testTag("collection-listen"))
-            } else Button(onClick = { onListen?.invoke() }, enabled = onListen != null, modifier = Modifier.testTag("collection-listen")) {
-                AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.detail_collection_listen))
-            }
-            secondaryAction?.invoke()
-        }
+        if (menu != null) Box(Modifier.align(Alignment.TopEnd)) { menu() }
     }
 }
 
 @Composable
-internal fun CollectionTrackRow(number: String, title: String, artist: String?, durationMs: Long?, onPlay: (() -> Unit)?, tag: String,
-    onAdd: (() -> Unit)? = null, status: String? = null, albumTitle: String? = null, artwork: Painter? = null,
-    showUnavailable: Boolean = true, current: Boolean = false) {
+internal fun CollectionTrackRow(
+    number: String, title: String, artist: String?, durationMs: Long?, onPlay: (() -> Unit)?, tag: String,
+    albumTitle: String, artwork: Painter? = null, status: String? = null,
+    showUnavailable: Boolean = true, current: Boolean = false, actions: (@Composable () -> Unit)? = null,
+) {
     val currentLabel = if (current) stringResource(R.string.album_current_track) else null
     Surface(onClick = { onPlay?.invoke() }, enabled = onPlay != null,
         modifier = Modifier.fillMaxWidth().testTag(tag).semantics { if (currentLabel != null) stateDescription = currentLabel },
         color = if (current) MaterialTheme.colorScheme.secondaryContainer else AutPlayTokens.colors.raisedSurface,
         shape = MaterialTheme.shapes.medium) {
-        Row(Modifier.heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (albumTitle == null) {
-                val position = stringResource(R.string.album_printed_position, number)
-                Text(number, Modifier.widthIn(min = 24.dp, max = 56.dp).clearAndSetSemantics { contentDescription = position },
-                    style = MaterialTheme.typography.labelLarge, color = AutPlayTokens.colors.mutedText)
-            } else {
-                val position = stringResource(R.string.album_printed_position, number)
-                AutPlayArtwork(albumTitle, Modifier.clearAndSetSemantics { contentDescription = position },
-                    size = 44.dp, painter = artwork)
-            }
-            Column(Modifier.weight(1f)) {
+        Row(Modifier.heightIn(min = 60.dp).padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            val position = stringResource(R.string.album_printed_position, number)
+            AutPlayArtwork(albumTitle, Modifier.testTag("$tag-cover").clearAndSetSemantics { contentDescription = position },
+                size = 40.dp, painter = artwork)
+            Column(Modifier.weight(1f).padding(start = 8.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (!artist.isNullOrBlank()) Text(artist, style = MaterialTheme.typography.bodyMedium,
-                    color = AutPlayTokens.colors.mutedText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!artist.isNullOrBlank()) Text(artist, Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.bodyMedium, color = AutPlayTokens.colors.mutedText,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (durationMs != null) Text(formatDuration(durationMs), style = MaterialTheme.typography.labelMedium,
+                        color = AutPlayTokens.colors.mutedText, maxLines = 1)
+                }
                 if (status != null) Text(status, style = MaterialTheme.typography.labelSmall)
-                else if (onPlay == null && showUnavailable) Text(stringResource(R.string.search_vault_playback_unavailable), style = MaterialTheme.typography.labelSmall)
+                else if (onPlay == null && showUnavailable) Text(stringResource(R.string.search_vault_playback_unavailable),
+                    style = MaterialTheme.typography.labelSmall)
             }
-            if (durationMs != null) Text(formatDuration(durationMs), style = MaterialTheme.typography.labelMedium,
-                color = AutPlayTokens.colors.mutedText)
-            if (onAdd != null) IconButton(onClick = onAdd, modifier = Modifier.size(48.dp)) {
-                Icon(painterResource(R.drawable.ic_autplay_add), stringResource(R.string.catalogue_add_to_playlist))
-            }
+            actions?.invoke()
         }
     }
 }

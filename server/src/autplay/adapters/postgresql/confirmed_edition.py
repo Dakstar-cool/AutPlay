@@ -17,6 +17,7 @@ from autplay.adapters.postgresql.models import (
     ArtistCreditRow,
     ArtistRow,
     ExternalReferenceRow,
+    MatchDecisionRow,
     MediumRow,
     RecordingRow,
     ReleaseGroupRow,
@@ -127,7 +128,7 @@ def current_snapshot(row: TrackMetadataRow | None) -> dict[str, Any] | None:
     if row is None:
         return None
     snapshot = row.document.get("catalog_identity_v1")
-    if not isinstance(snapshot, dict):
+    if not isinstance(snapshot, dict) or not snapshot.get("recording_members"):
         return None
     group = coherent_album_group(row.document)
     fields = snapshot.get("fields")
@@ -165,6 +166,7 @@ def store_confirmed_edition(
         not candidate.release_hydrated
         or candidate.release_position_ambiguous
         or not candidate.mb_release_track_id
+        or not candidate.recording_members
         or not candidate.release_members
         or not all(
             fields.get(k)
@@ -200,7 +202,43 @@ def store_confirmed_edition(
         CatalogArtistSyncPublisher().publish(session, ref.user_id, ref_ids=(ref.user_track_ref_id,))
 
 
+def _untouched_import_credit(
+    session: Session, ref: UserTrackRefRow, recording: RecordingRow, credit: ArtistCreditRow
+) -> bool:
+    # Import review creates a display-only credit. Empty membership alone is not
+    # evidence that this is a generated credit or that its owner chose this recording.
+    artist = (ref.raw_artist or "").strip()
+    if (
+        not artist
+        or credit.row_version != 1
+        or credit.display_name != artist
+        or credit.normalized_name != normalize_text(artist)
+        or recording.title != (ref.raw_title or "").strip()
+        or ref.current_match_decision_id is None
+        or ref.deleted_at is not None
+    ):
+        return False
+    return (
+        session.scalar(
+            select(MatchDecisionRow.decision_id).where(
+                MatchDecisionRow.decision_id == ref.current_match_decision_id,
+                MatchDecisionRow.user_track_ref_id == ref.user_track_ref_id,
+                MatchDecisionRow.candidate_recording_id == recording.recording_id,
+                MatchDecisionRow.owner_user_id == ref.user_id,
+                MatchDecisionRow.actor_user_id == ref.user_id,
+                MatchDecisionRow.decision_kind == "REVIEW_ACTION",
+                MatchDecisionRow.execution_mode == "APPLIED",
+                MatchDecisionRow.review_action == "CREATE_RECORDING",
+                MatchDecisionRow.idempotency_scope == f"p10-user-track-review:{ref.user_id}",
+            )
+        )
+        is not None
+    )
+
+
 def project_edition(session: Session, ref: UserTrackRefRow, snapshot: dict[str, Any]) -> bool:
+    if not snapshot.get("recording_members"):
+        return False
     provider = _provider(session)
     recording = session.get(RecordingRow, ref.recording_id, with_for_update=True)
     if recording is None:
@@ -212,24 +250,43 @@ def project_edition(session: Session, ref: UserTrackRefRow, snapshot: dict[str, 
     credit = _credit(session, provider, snapshot["recording_members"])
     credit_changed = recording.artist_credit_id != credit
     if credit_changed:
-        old = session.get(ArtistCreditRow, recording.artist_credit_id)
-        # The membership trigger increments a freshly seeded one-name credit to version two.
+        old = session.get(
+            ArtistCreditRow,
+            recording.artist_credit_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+        if (
+            old is None
+            or old.deleted_at is not None
+            or recording.deleted_at is not None
+            or recording.identity_status != "PROVISIONAL"
+            or recording.row_version != 1
+        ):
+            return False
         members = session.execute(
             select(ArtistRow.identity_status, ArtistCreditNameRow.credited_name)
             .join(ArtistCreditNameRow, ArtistCreditNameRow.artist_id == ArtistRow.artist_id)
             .where(ArtistCreditNameRow.artist_credit_id == recording.artist_credit_id)
         ).all()
-        _, derived_artist = track_names(ref.raw_title, ref.raw_artist)
-        old_name = members[0][1] if len(members) == 1 else None
+        if members:
+            # The membership trigger increments a freshly seeded one-name credit to version two.
+            _, derived_artist = track_names(ref.raw_title, ref.raw_artist)
+            original_names = {
+                ref.raw_artist or "Unknown artist",
+                derived_artist or "Unknown artist",
+            }
+            if (
+                len(members) != 1
+                or old.row_version != 2
+                or members[0][0] != "PROVISIONAL"
+                or members[0][1] not in original_names
+            ):
+                return False
+        elif not _untouched_import_credit(session, ref, recording, old):
+            return False
         if (
-            old_name not in {ref.raw_artist or "Unknown artist", derived_artist or "Unknown artist"}
-            or len(members) != 1
-            or members[0][0] != "PROVISIONAL"
-            or recording.identity_status != "PROVISIONAL"
-            or recording.row_version != 1
-            or old is None
-            or old.row_version != 2
-            or session.scalar(
+            session.scalar(
                 select(UserTrackRefRow.user_track_ref_id)
                 .where(
                     UserTrackRefRow.recording_id == recording.recording_id,

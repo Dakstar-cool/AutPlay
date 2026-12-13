@@ -96,7 +96,7 @@ public fun WelcomeOnboardingScreen(
     }
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    SecureAccountWindow(createAccount != null || signingIn)
+    SecureAccountWindow(!choosingConnection && (createAccount != null || signingIn))
     BackHandler(enabled = saving) { /* Keep the in-flight account transaction on this screen. */ }
 
     fun chooseConnection(connect: Boolean) {

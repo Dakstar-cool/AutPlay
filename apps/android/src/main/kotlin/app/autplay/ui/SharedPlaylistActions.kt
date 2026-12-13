@@ -80,14 +80,14 @@ internal fun ShareAlbumAction(
     artist: String?,
     local: CoreReleaseDetail?,
     online: AlbumTracklist?,
+    trigger: @Composable (Boolean, () -> Unit) -> Unit,
 ) {
     val edition = online?.takeIf { it.edition != null && it.tracks.isNotEmpty() }
     val tracks = local?.tracks.orEmpty()
     val shareable = !title.isNullOrBlank() &&
         (edition != null || (local?.releaseMbid == null && tracks.isNotEmpty()))
     var confirm by rememberSaveable(id) { mutableStateOf(false) }
-    AutPlayIconButton(AutPlayIcon.Share, R.string.music_share_album,
-        onClick = { confirm = true }, enabled = shareable)
+    trigger(shareable) { confirm = true }
     if (confirm && shareable) SharePublicationDialog(
         id,
         R.string.music_share_album,

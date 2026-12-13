@@ -8,6 +8,7 @@ from autplay.adapters.public_track_metadata import PublicMetadataHttp
 from autplay.domain.metadata_execution import MetadataExecutionTicket
 from autplay.domain.track_metadata import validate_fields
 from autplay.domain.vault import ChromaprintEvidence
+from autplay.domain.wave_activities import CHILD_MOOD_IDS
 from autplay.ports.track_metadata import EmbeddedMetadata, MetadataProviderError, TrackLoudness
 
 from .ingest_protocol import IngestChildSettings
@@ -82,12 +83,13 @@ class ProcessMetadataWork:
             raise ChildProtocolError()
         return document, result
 
-    def read_audio(self) -> EmbeddedMetadata:
-        document, artwork = self.exchange({"action": "EMBEDDED"})
+    def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata:
+        action = "EMBEDDED_MOODS" if analyze_moods else "EMBEDDED"
+        document, artwork = self.exchange({"action": action})
         raw = document.get("fields")
         duration = document.get("duration_ms")
         if (
-            set(document) - {"fields", "duration_ms", "loudness"}
+            set(document) - {"fields", "duration_ms", "loudness", "inferred_moods"}
             or not isinstance(raw, dict)
             or (artwork is not None and len(artwork) > 2 * 1024 * 1024)
             or (duration is not None and (type(duration) is not int or not 0 < duration <= 3600000))
@@ -106,7 +108,14 @@ class ProcessMetadataWork:
                 loudness = TrackLoudness(values["gain_db"], values["true_peak"])
             except ValueError as exc:
                 raise ChildProtocolError() from exc
-        return EmbeddedMetadata(validate_fields(raw), artwork, duration, loudness)
+        moods = document.get("inferred_moods", [])
+        if (
+            not isinstance(moods, list)
+            or len(moods) > 6
+            or any(not isinstance(m, str) or m not in CHILD_MOOD_IDS for m in moods)
+        ):
+            raise ChildProtocolError()
+        return EmbeddedMetadata(validate_fields(raw), artwork, duration, loudness, tuple(moods))
 
     def fingerprint(self) -> ChromaprintEvidence:
         document, payload = self.exchange({"action": "FINGERPRINT"})

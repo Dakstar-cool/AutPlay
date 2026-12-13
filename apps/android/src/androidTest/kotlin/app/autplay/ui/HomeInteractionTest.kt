@@ -6,7 +6,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
@@ -19,7 +19,6 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
-import androidx.compose.ui.test.hasText
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
 import app.autplay.playback.presentation.PlaybackControlGate
@@ -53,7 +52,6 @@ class HomeInteractionTest {
                         state = HomeScreenUiState(true, false, false, emptyList(), emptyList(),
                             recentlyPlayed = (1..30).map { HomeTrackUiItem("$it", "Recent $it", "Artist") }),
                         contentPadding = padding,
-                        onRecommendationVisible = {}, onLike = {}, onDislike = {},
                         playerState = player, currentTrackRefId = "track", currentTrackLiked = liked,
                         onTogglePlayPause = { toggles++ },
                         onLikeHeroTrack = { liked = !liked },
@@ -69,29 +67,38 @@ class HomeInteractionTest {
         }
     }
 
-    @Test fun recentPreviewLinksToHistoryAndLabelsFeedbackAndOfflineRows() {
-        var openedHistory = false
+    @Test fun populatedHomeContainsOnlyThePlayerWheelAndReleasesInOrder() {
         val tracks = (1..5).map { HomeTrackUiItem("track-$it", "Song $it", "Artist") }
+        val opened = mutableListOf<String>()
         compose.setContent {
             AutPlayTheme {
-                HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(),
-                    listOf(HomeRecommendationUiItem("rec", "Joji", "Joji", "discover", true)),
-                    recentlyPlayed = listOf(tracks.first()) + tracks.take(4), offlineReady = listOf(tracks.first(), tracks.last())),
-                    androidx.compose.foundation.layout.PaddingValues(), onRecommendationVisible = {}, onLike = {}, onDislike = {},
-                    onOpenHistory = { openedHistory = true })
+                HomeProductScreen(
+                    state = HomeScreenUiState(
+                        false, false, false,
+                        listOf(HomeReleaseUiItem("new", "New album", "Artist", null)),
+                        listOf(HomeRecommendationUiItem("rec", "Joji", "Joji", "discover", true)),
+                        recentlyPlayed = tracks.take(3), recentlyAdded = tracks, offlineReady = tracks,
+                        problems = listOf(HomeProblemUiItem("problem", "Check downloads")),
+                    ),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(),
+                    onOpenRelease = { opened.add(it) },
+                )
             }
         }
         val list = compose.onNodeWithTag("home-product-list")
-        fun show(text: String) = list.performScrollToNode(hasText(text))
-        val history = context.getString(R.string.home_full_history)
-        show(history)
-        compose.onNode(hasText(history)).performClick()
-        list.performScrollToNode(hasTestTag("home-recent") and hasText("Song 3"))
-        show(context.getString(R.string.home_recommendations))
-        list.performScrollToNode(hasTestTag("home-recommendation"))
-        show(context.getString(R.string.home_downloaded_tracks))
-        show("Song 5")
-        compose.runOnIdle { assertEquals(true, openedHistory) }
+        val index = list.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]
+        assertEquals(0, index("home:playback-hero"))
+        assertEquals(1, index("home:contexts:"))
+        assertEquals(2, index("home:new-releases"))
+        for (key in listOf("home:recent-heading", "home:recommendations-heading", "home:recommendations-hint",
+                "home:downloads-heading", "home:offline-open", "home-recent:track-1", "home-offline:track-5",
+                "home-problem:problem", "rec")) {
+            assertEquals(key, -1, index(key))
+        }
+        list.performScrollToNode(hasTestTag("home-wave-wheel"))
+        list.performScrollToNode(hasTestTag("home-releases-section"))
+        compose.onNodeWithTag("home-release:new").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf("new"), opened) }
     }
 
     @Test fun horizontalSwipesSwitchDirectionAndVerticalScrollDoesNotSkip() {
@@ -113,7 +120,7 @@ class HomeInteractionTest {
         compose.onNode(hasContentDescription(context.getString(R.string.action_like)) and hero).performClick()
         compose.onNode(hasContentDescription(context.getString(R.string.action_liked)) and hero).performClick()
         compose.onNode(hasContentDescription(context.getString(R.string.action_pause)) and hero).performClick()
-        compose.onNodeWithTag("home-product-list").performScrollToNode(hasText("Recent 3"))
+        compose.onNodeWithTag("home-product-list").performScrollToNode(hasTestTag("home-releases-section"))
         compose.onNodeWithTag("persistent-mini-player").assertDoesNotExist()
         assertEquals(settingsBounds, settings.assertIsDisplayed().fetchSemanticsNode().boundsInRoot)
         assertEquals(togetherBounds, together.assertIsDisplayed().fetchSemanticsNode().boundsInRoot)
