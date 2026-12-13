@@ -122,6 +122,26 @@ def _credit(session: Session, provider: UUID, members: list[dict[str, str]]) -> 
     return identity
 
 
+def _consistent_artist_names(snapshot: dict[str, Any]) -> bool:
+    # One MBID can have multiple credited aliases, but only one canonical name
+    # in the same provider response. Do not drop a conflicting track credit:
+    # absent track credits inherit the recording credit during projection.
+    names: dict[str, str] = {}
+    for key in ("recording_members", "track_members", "release_members"):
+        members = snapshot.get(key, [])
+        if not isinstance(members, list):
+            return False
+        for member in members:
+            if not isinstance(member, dict):
+                return False
+            identity, name = member.get("mbid"), member.get("name")
+            if not isinstance(identity, str) or not isinstance(name, str):
+                return False
+            if names.setdefault(identity, name) != name:
+                return False
+    return True
+
+
 def current_snapshot(row: TrackMetadataRow | None) -> dict[str, Any] | None:
     from autplay.application.metadata_projection import coherent_album_group
 
@@ -129,6 +149,8 @@ def current_snapshot(row: TrackMetadataRow | None) -> dict[str, Any] | None:
         return None
     snapshot = row.document.get("catalog_identity_v1")
     if not isinstance(snapshot, dict) or not snapshot.get("recording_members"):
+        return None
+    if not _consistent_artist_names(snapshot):
         return None
     group = coherent_album_group(row.document)
     fields = snapshot.get("fields")
@@ -191,6 +213,8 @@ def store_confirmed_edition(
         "track_members": list(candidate.track_members),
         "release_members": list(candidate.release_members),
     }
+    if not _consistent_artist_names(snapshot):
+        return
     document = {**metadata.document, "catalog_identity_v1": snapshot}
     if len(json.dumps(document, ensure_ascii=False).encode()) > 60_000:
         return
