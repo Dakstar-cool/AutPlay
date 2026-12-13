@@ -218,7 +218,9 @@ class LiveDownloadProgressTest {
             if (collection != null) {
                 saveUiScreenshot("$collection-download-progress")
                 gates[1].countDown()
-                waitFor(hasText(context.getString(app.autplay.R.string.catalog_download_artist_phone_count, 2, 2)))
+                val savedOnPhone = context.getString(app.autplay.R.string.catalog_download_artist_phone_count, 2, 2)
+                // Album and playlist headers expose the count on the icon-only phone action.
+                waitFor(if (artist) hasText(savedOnPhone) else hasContentDescription(savedOnPhone))
                 org.junit.Assert.assertEquals(if (artist || collection == "release") 1 else 0, deviceLists.get())
                 saveUiScreenshot("$collection-download-saved")
                 org.junit.Assert.assertEquals(1, runBlocking { db.localAudioDao().downloadIntentsForTrack(id, 10).size })

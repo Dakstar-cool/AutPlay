@@ -28,7 +28,7 @@ import org.junit.Test
 class DownloadsScreenTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun downloadArcFillsContinuouslyBetweenMeasuredUpdates() {
+    @Test fun downloadArcRespectsSystemMotionBetweenMeasuredUpdates() {
         val measured = mutableDoubleStateOf(.25)
         compose.mainClock.autoAdvance = false
         compose.setContent { AutPlayTheme {
@@ -51,7 +51,12 @@ class DownloadsScreenTest {
         checkArc(listOf(.10, .20), listOf(.30, .60))
         compose.runOnIdle { measured.doubleValue = .75 }
         compose.mainClock.advanceTimeBy(200)
-        checkArc(listOf(.10, .20, .35), listOf(.60, .70))
+        if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            checkArc(listOf(.10, .20, .35), listOf(.60, .70))
+        } else {
+            // With system motion disabled the first update must already show all received bytes.
+            checkArc((1..7).map { it / 10.0 }, listOf(.80, .90))
+        }
         compose.mainClock.advanceTimeBy(450)
         checkArc((1..7).map { it / 10.0 }, listOf(.80, .90))
     }

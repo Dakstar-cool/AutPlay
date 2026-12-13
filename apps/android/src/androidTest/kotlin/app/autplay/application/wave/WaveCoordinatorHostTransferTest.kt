@@ -5,7 +5,8 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import app.autplay.data.local.AutPlayDatabase
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -18,6 +19,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class WaveCoordinatorHostTransferTest {
     private lateinit var database: AutPlayDatabase
+    private var activeCoordinator: WaveCoordinator? = null
 
     @Before fun setUp() {
         database = Room.inMemoryDatabaseBuilder<AutPlayDatabase>(
@@ -26,7 +28,11 @@ class WaveCoordinatorHostTransferTest {
     }
 
     @After fun tearDown() {
-        database.close()
+        try {
+            activeCoordinator?.close()
+        } finally {
+            database.close()
+        }
     }
 
     @Test fun successfulTransferUsesFreshSnapshotBeforeChangingRole() = runBlocking {
@@ -39,10 +45,9 @@ class WaveCoordinatorHostTransferTest {
         coordinator.transferHost(TARGET_DEVICE_ID)
 
         assertEquals(TARGET_DEVICE_ID, transport.transferredDeviceId)
-        assertEquals(2, transport.snapshotCalls.get())
+        assertEquals(listOf("joinByCode", "transferHost", "snapshot"), transport.calls)
         assertFalse(coordinator.uiState.value.isHost)
         assertEquals(emptyList<WaveHostTransferTarget>(), coordinator.uiState.value.hostTransferTargets)
-        coordinator.close()
     }
 
     @Test fun staleTargetIsRejectedBeforeTransportAndKeepsHostState() = runBlocking {
@@ -56,9 +61,9 @@ class WaveCoordinatorHostTransferTest {
         }.exceptionOrNull()
 
         assertTrue(failure is IllegalArgumentException)
+        assertEquals(listOf("joinByCode"), transport.calls)
         assertEquals(null, transport.transferredDeviceId)
         assertTrue(coordinator.uiState.value.isHost)
-        coordinator.close()
     }
 
     @Test fun serverRejectionDoesNotApplyMemberSnapshotOrChangeRole() = runBlocking {
@@ -70,17 +75,19 @@ class WaveCoordinatorHostTransferTest {
         val failure = runCatching { coordinator.transferHost(TARGET_DEVICE_ID) }.exceptionOrNull()
 
         assertTrue(failure is IllegalStateException)
-        assertEquals(1, transport.snapshotCalls.get())
+        assertEquals(listOf("joinByCode", "transferHost"), transport.calls)
+        assertEquals(null, transport.transferredDeviceId)
         assertTrue(coordinator.uiState.value.isHost)
         assertEquals(listOf(target), coordinator.uiState.value.hostTransferTargets)
-        coordinator.close()
     }
 
     private fun coordinator(transport: WaveTransport) = WaveCoordinator(
         database = database,
         transport = transport,
+        // Periodic recovery must not add snapshot requests to the transfer trace.
+        wait = { awaitCancellation() },
         projectionStore = InMemoryProjectionStore(),
-    )
+    ).also { activeCoordinator = it }
 
     private fun hostSnapshot(target: WaveHostTransferTarget) = WaveSnapshot(
         roomId = ROOM_ID,
@@ -103,14 +110,17 @@ class WaveCoordinatorHostTransferTest {
         private val afterTransfer: WaveSnapshot,
         private val rejectTransfer: Boolean = false,
     ) : WaveTransport {
-        val snapshotCalls = AtomicInteger()
+        val calls = CopyOnWriteArrayList<String>()
         var transferredDeviceId: String? = null
         private var transferred = false
 
-        override suspend fun joinByCode(code: String): WaveSnapshot = joined
+        override suspend fun joinByCode(code: String): WaveSnapshot {
+            calls.add("joinByCode")
+            return joined
+        }
 
         override suspend fun snapshot(roomId: String): WaveSnapshot {
-            snapshotCalls.incrementAndGet()
+            calls.add("snapshot")
             return if (transferred) afterTransfer else joined
         }
 
@@ -123,6 +133,7 @@ class WaveCoordinatorHostTransferTest {
         ): AutoCloseable = AutoCloseable {}
 
         override suspend fun transferHost(roomId: String, targetDeviceId: String) {
+            calls.add("transferHost")
             if (rejectTransfer) error("server rejected transfer")
             transferredDeviceId = targetDeviceId
             transferred = true

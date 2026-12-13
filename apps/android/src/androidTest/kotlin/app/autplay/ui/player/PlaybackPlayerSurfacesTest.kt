@@ -144,7 +144,7 @@ class PlaybackPlayerSurfacesTest {
         assertEquals((rail.top + rail.height / 2).value, (thumb.top + thumb.height / 2).value, .01f)
     }
 
-    @Test fun miniPlayerScrollsAnOverflowingTitle() {
+    @Test fun miniPlayerRespectsSystemMotionForAnOverflowingTitle() {
         val title = "A long track title that does not fit beside the mini-player controls"
         composeRule.mainClock.autoAdvance = false
         composeRule.setContent {
@@ -158,7 +158,9 @@ class PlaybackPlayerSurfacesTest {
         composeRule.mainClock.advanceTimeBy(96)
         val atStart = label.captureToImage().asAndroidBitmap()
         composeRule.mainClock.advanceTimeBy(800)
-        assertTrue(!atStart.sameAs(label.captureToImage().asAndroidBitmap()))
+        val moved = !atStart.sameAs(label.captureToImage().asAndroidBitmap())
+        assertEquals("Overflowing title motion", android.animation.ValueAnimator.areAnimatorsEnabled(), moved)
+        label.assertIsDisplayed()
     }
 
     @Test fun artistAvatarOpensOneArtistDirectlyAndOffersPortraitsForSeveral() {
