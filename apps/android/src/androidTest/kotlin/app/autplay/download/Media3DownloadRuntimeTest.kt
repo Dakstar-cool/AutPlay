@@ -12,8 +12,11 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.offline.DefaultDownloadIndex
+import androidx.media3.exoplayer.offline.DefaultDownloaderFactory
 import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadRequest
@@ -122,15 +125,28 @@ class Media3DownloadRuntimeTest {
         )
     }
 
-    @Test fun realDownloadServiceReconcilesCompletionAfterServiceRecreation() = runBlocking {
+    @Test fun realDownloadServiceReconcilesCompletionAfterServiceRecreation() =
+        verifyServiceRecovery(missingAdd = false)
+
+    @Test fun serviceStartupRestoresRequestedRoomIntentWithoutAddCommand() =
+        verifyServiceRecovery(missingAdd = true)
+
+    private fun verifyServiceRecovery(missingAdd: Boolean) = runBlocking<Unit> {
         stopDownloadServiceAndClearHelper()
         val directory = File(context.cacheDir, "p08-service-download-${System.nanoTime()}").apply { mkdirs() }
         val databaseProvider = StandaloneDatabaseProvider(context)
         val cache = SimpleCache(directory, NoOpCacheEvictor(), databaseProvider)
         val sourceFactory = InterruptingDataSourceFactory(ByteArray(64 * 1024) { (it % 239).toByte() })
         val executor = Executors.newFixedThreadPool(2)
+        val recoveryIndex = if (missingAdd) DefaultDownloadIndex(databaseProvider, "TestServiceRequested") else null
         val manager = onMain {
-            DownloadManager(context, databaseProvider, cache, sourceFactory, executor).apply {
+            val downloads = if (recoveryIndex == null) {
+                DownloadManager(context, databaseProvider, cache, sourceFactory, executor)
+            } else {
+                val factory = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(sourceFactory)
+                DownloadManager(context, recoveryIndex, DefaultDownloaderFactory(factory, executor))
+            }
+            downloads.apply {
                 maxParallelDownloads = 1
                 setRequirements(Requirements(0))
             }
@@ -172,13 +188,20 @@ class Media3DownloadRuntimeTest {
             })
         }
         try {
-            val request = DownloadRequest.Builder(intentId, Uri.parse("test://audio/service"))
-                .setMimeType(MimeTypes.AUDIO_MPEG)
-                .setCustomCacheKey(intentId)
-                .build()
-            DownloadService.sendAddDownload(context, AutPlayDownloadService::class.java, request, false)
-            assertTrue("expected injected interruption", sourceFactory.interrupted.await(10, TimeUnit.SECONDS))
-            stopDownloadServiceAndClearHelper()
+            if (recoveryIndex != null) {
+                // Simulate process death after the Room write but before dispatching ADD.
+                await("empty Media3 index initialization") { onMain { manager.isInitialized } }
+                recoveryIndex.getDownloads().use { assertTrue("expected an empty index", !it.moveToNext()) }
+                assertEquals("REQUESTED", database.localAudioDao().downloadIntent(intentId)?.state)
+            } else {
+                val request = DownloadRequest.Builder(intentId, Uri.parse("test://audio/service"))
+                    .setMimeType(MimeTypes.AUDIO_MPEG)
+                    .setCustomCacheKey(intentId)
+                    .build()
+                DownloadService.sendAddDownload(context, AutPlayDownloadService::class.java, request, false)
+                assertTrue("expected injected interruption", sourceFactory.interrupted.await(10, TimeUnit.SECONDS))
+                stopDownloadServiceAndClearHelper()
+            }
             // This is the public Media3 service command path used after a service/process restart.
             // The test never resumes the DownloadManager directly or completes the download itself.
             DownloadService.sendResumeDownloads(context, AutPlayDownloadService::class.java, false)
@@ -187,10 +210,19 @@ class Media3DownloadRuntimeTest {
                 runBlocking { database.localAudioDao().downloadIntent(intentId)?.state == "COMPLETED" }
             }
             assertEquals("COMPLETED", database.localAudioDao().downloadIntent(intentId)?.state)
+            if (recoveryIndex != null) {
+                val recovered = requireNotNull(recoveryIndex.getDownload(intentId))
+                val row = requireNotNull(database.localAudioDao().downloadIntent(intentId))
+                assertEquals(Download.STATE_COMPLETED, recovered.state)
+                assertEquals(row.serverProfileId, recovered.request.uri.authority)
+                assertEquals(row.serverAudioVariantId, recovered.request.uri.lastPathSegment)
+                assertEquals(sourceFactory.payloadSize.toLong(), recovered.bytesDownloaded)
+            }
         } finally {
             stopDownloadServiceAndClearHelper()
             MediaDownloadComponents.replaceForTests(previous)
             onMain { manager.release() }
+            recoveryIndex?.removeDownload(intentId)
             executor.shutdownNow()
             streamCache.release()
             cache.release()

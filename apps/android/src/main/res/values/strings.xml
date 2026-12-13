@@ -45,7 +45,6 @@
     <string name="home_context_focus">Focus</string>
     <string name="home_context_evening">Evening</string>
     <string name="home_offline_fallback">Offline recommendations are shown only for music available on this device.</string>
-    <string name="home_problems_open">Review</string>
     <string name="home_recommendations">For you</string>
     <string name="home_empty_releases">No relevant new releases yet</string>
 

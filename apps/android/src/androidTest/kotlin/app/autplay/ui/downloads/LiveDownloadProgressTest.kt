@@ -28,6 +28,7 @@ import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.offline.DefaultDownloadIndex
 import androidx.media3.exoplayer.offline.DefaultDownloaderFactory
+import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadRequest
 import androidx.media3.exoplayer.scheduler.Requirements
@@ -105,10 +106,18 @@ class LiveDownloadProgressTest {
                 }
             }
         }
+        val index = DefaultDownloadIndex(provider, "TestUiProgress_" + (collection ?: if (knownLength) "known" else "unknown"))
+        val enqueued = mutableListOf<String>()
         val manager = compose.runOnIdle {
             val factory = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(upstream)
-            DownloadManager(context, DefaultDownloadIndex(provider, "TestUiProgress"), DefaultDownloaderFactory(factory, executor))
-                .apply { setRequirements(Requirements(0)) }
+            DownloadManager(context, index, DefaultDownloaderFactory(factory, executor)).apply {
+                setRequirements(Requirements(0))
+                addListener(object : DownloadManager.Listener {
+                    override fun onDownloadChanged(manager: DownloadManager, download: Download, finalException: Exception?) {
+                        if (download.state == Download.STATE_QUEUED) enqueued.add(download.request.id)
+                    }
+                })
+            }
         }
         val previous = MediaDownloadComponents.replaceForTests(MediaDownloadComponents.State(provider, cache, cache, manager, executor))
         val visible = mutableStateOf(true)
@@ -223,7 +232,10 @@ class LiveDownloadProgressTest {
                 waitFor(if (artist) hasText(savedOnPhone) else hasContentDescription(savedOnPhone))
                 org.junit.Assert.assertEquals(if (artist || collection == "release") 1 else 0, deviceLists.get())
                 saveUiScreenshot("$collection-download-saved")
-                org.junit.Assert.assertEquals(1, runBlocking { db.localAudioDao().downloadIntentsForTrack(id, 10).size })
+                val intent = runBlocking { db.localAudioDao().downloadIntentsForTrack(id, 10) }.single()
+                val requestId = intent.media3DownloadId ?: intent.downloadIntentId
+                // A cold service startup must not resubmit the same transfer from its Room snapshot.
+                org.junit.Assert.assertEquals(1, compose.runOnIdle { enqueued.count { it == requestId } })
                 org.junit.Assert.assertTrue(runBlocking { db.localAudioDao().downloadIntentsForTrack(readyId, 10).isEmpty() })
             }
         } finally {
@@ -238,7 +250,12 @@ class LiveDownloadProgressTest {
             }
             server?.shutdown()
             MediaDownloadComponents.replaceForTests(previous)
-            compose.runOnIdle { manager.removeDownload(id); manager.release() }
+            compose.runOnIdle { manager.release() }
+            // Collection requests are keyed by Media3 download id, not track id.
+            if (collection == null) index.removeDownload(id)
+            else runBlocking { db.localAudioDao().downloadIntentsForTrack(id, 10) }.forEach {
+                index.removeDownload(it.media3DownloadId ?: it.downloadIntentId)
+            }
             executor.shutdownNow()
             cache.release()
             provider.close()

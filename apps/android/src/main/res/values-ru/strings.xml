@@ -45,7 +45,6 @@
     <string name="home_context_focus">Сосредоточиться</string>
     <string name="home_context_evening">Вечер</string>
     <string name="home_offline_fallback">Офлайн-рекомендации показывают только музыку, доступную на этом устройстве.</string>
-    <string name="home_problems_open">Проверить</string>
     <string name="home_recommendations">Для вас</string>
     <string name="home_empty_releases">Пока нет подходящих новых релизов</string>
 

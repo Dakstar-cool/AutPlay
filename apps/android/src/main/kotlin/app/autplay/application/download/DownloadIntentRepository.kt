@@ -294,7 +294,11 @@ class DownloadIntentRepository(
         )
     }
 
-    suspend fun reconcileAll(manager: DownloadManager, nowMs: Long) = withContext(Dispatchers.IO) {
+    suspend fun reconcileAll(
+        manager: DownloadManager,
+        nowMs: Long,
+        canRestore: (String) -> Boolean = { true },
+    ) = withContext(Dispatchers.IO) {
         val observed = linkedMapOf<String, Download>()
         manager.downloadIndex.getDownloads().use { cursor ->
             while (cursor.moveToNext()) observed[cursor.download.request.id] = cursor.download
@@ -313,7 +317,10 @@ class DownloadIntentRepository(
                 continue
             }
             if (intent.state in CANCELLABLE_STATES) intent.toDownloadRequestOrNull()?.let {
-                withContext(Dispatchers.Main.immediate) { manager.addDownload(it) }
+                withContext(Dispatchers.Main.immediate) {
+                    // Re-adding an active request resets its progress and restarts the transfer.
+                    if (canRestore(it.id)) manager.addDownload(it)
+                }
             }
         }
     }
