@@ -18,10 +18,31 @@ workflows.
 
 The local Linux checks remain available as `bash scripts/check.sh` for the full check,
 `bash scripts/check.sh --server-only` for the full server suite, and
-`bash scripts/check.sh --android-only` for Android host checks. The release-candidate bundle
-runs the full check on the verified tag before building the bundle.
+`bash scripts/check.sh --android-only` for Android host checks. These local checks always run the
+selected suites.
 
-Normal CI and candidate delivery use only `contents: read`. Checkout credentials are not persisted.
+### Reusing checks for delivery
+
+Tag delivery and manual delivery use the verified tag commit from `git rev-parse HEAD`.
+After a push to `master`, wait for all eight jobs to finish before tagging. The
+[CI verifier](../../scripts/candidate_ci.py) checks GitHub Actions for that exact SHA and
+repository. It requires the three server shards, their aggregate result, Android, acquisition,
+GPU static and SONA training. Each workflow must have a single successful push run with its
+complete job set and successful test steps. The verifier checks the run IDs and attempt numbers
+again after reading the jobs and logs the accepted attempts.
+
+Missing or ambiguous results, a skipped job or step, a filtered GPU workflow, a rerun in
+progress or an unavailable API trigger the full `bash scripts/check.sh` on the tag.
+Pull request, scheduled and manual CI results cannot qualify. Keep the required job and step
+names in sync with CI changes.
+
+After successful verification the candidate still runs the full bootstrap and builds a new
+release APK with strict dependency verification. Both paths build the CPU image, collect the
+Android dependency report, generate and verify the release audit, and hash the bundle. Signing,
+acceptance and publication requirements stay the same.
+
+Normal CI uses `contents: read`. Candidate delivery also uses `actions: read` for the verifier.
+Checkout credentials are not persisted.
 Manual candidate delivery checks out the named existing tag, verifies that it resolves to the
 recorded commit and derives artifact identity from that commit. Candidate delivery cannot create a
 GitHub Release, push an image, read a signing/deployment secret or deploy.

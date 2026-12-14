@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: release-candidate-${{ github.ref }}
@@ -113,16 +114,38 @@ jobs:
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk_root" "$sdk_root" \
             >> "$GITHUB_ENV"
 
+      - name: Verify completed master checks for the candidate commit
+        id: master_ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if ! python3 -I scripts/candidate_ci.py; then
+            echo "CI verification unavailable. Running full release checks."
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install pinned Playwright browsers
+        if: steps.master_ci.outputs.reuse != 'true'
         run: |
           uv run --project server --frozen playwright install --with-deps chromium
           uv run --project tools/local_music_acquisition --frozen playwright install --with-deps firefox
 
       - name: Install pinned ffmpeg and ffprobe
+        if: steps.master_ci.outputs.reuse != 'true'
         run: bash scripts/install-ci-ffmpeg.sh
 
       - name: Run canonical release host gate
+        if: steps.master_ci.outputs.reuse != 'true'
         run: bash scripts/check.sh
+
+      - name: Build release APK after verified master checks
+        if: steps.master_ci.outputs.reuse == 'true'
+        shell: bash
+        run: |
+          bash scripts/bootstrap.sh
+          ./gradlew "-Dorg.gradle.java.home=$JAVA_HOME" --no-daemon --console=plain \
+            --max-workers=1 --dependency-verification=strict :apps:android:assembleRelease
 
       - name: Build CPU server image
         run: docker build --file server/Dockerfile --tag "autplay-server:${RELEASE_VERSION}" .
