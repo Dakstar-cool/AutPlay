@@ -168,12 +168,17 @@ internal fun PlaybackTimeline(
     onSeekCommit: (Long) -> Unit,
 ) {
     if (state.audioMissing) return
-    val duration = state.durationMs?.takeIf { it > 0 && !state.isLive }
+    if (state.isLive) {
+        Text(stringResource(R.string.player_timeline_live), color = AutPlayTokens.colors.mutedText)
+        return
+    }
+    val duration = state.durationMs?.takeIf { it > 0 }
     if (duration == null) {
-        Text(
-            stringResource(if (state.isLive) R.string.player_timeline_live else R.string.player_timeline_unknown),
-            color = AutPlayTokens.colors.mutedText,
-        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(formatDuration(state.positionMs), style = MaterialTheme.typography.labelMedium)
+            Text(stringResource(R.string.player_timeline_unknown), style = MaterialTheme.typography.labelMedium,
+                color = AutPlayTokens.colors.mutedText)
+        }
         return
     }
     val canSeek = state.canSeek

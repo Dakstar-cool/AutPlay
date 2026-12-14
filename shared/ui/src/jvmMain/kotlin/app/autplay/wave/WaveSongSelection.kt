@@ -97,11 +97,12 @@ internal data class WaveRepeatPolicy(
     val nowMs: Long,
     val queueSize: Int,
     val balanceArtists: Boolean = false,
+    val artistKeys: Map<String, String?> = emptyMap(),
 )
 
 /** Match known works and source recordings across titles. Ambiguous text never joins two known works. */
 internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecordingRow>, wave: Boolean,
-    sources: List<WaveRecordingRow> = emptyList(), previousArtists: List<String?> = emptyList(),
+    sources: List<WaveRecordingRow> = emptyList(),
     repeatPolicy: WaveRepeatPolicy? = null): List<String> {
     val rows = (ranked + history + sources + repeatPolicy?.recent.orEmpty().map { it.first }).distinctBy { it.refId }
     val versions = rows.associate { it.refId to waveVersion(it) }
@@ -195,13 +196,18 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
     if (!wave) return selected
     // Space performers after deduplication while preserving reserved slots.
     val byId = ranked.associateBy(WaveRecordingRow::refId)
-    val choices = selected.map { id -> id to waveArtistKey(byId.getValue(id).artist) }
+    fun artistOf(row: WaveRecordingRow): String? =
+        if (repeatPolicy?.artistKeys.isNullOrEmpty()) waveArtistKey(row.artist) else repeatPolicy.artistKeys[row.refId]
+    val choices = selected.map { id -> id to artistOf(byId.getValue(id)) }
     val ordinary = choices.filterNot { it.first in reserved }.toMutableList()
     val artistCounts = ordinary.groupingBy { it.second }.eachCount().toMutableMap()
-    var lastArtist = waveArtistKey(previousArtists.lastOrNull())
-    var earlierArtist = waveArtistKey(previousArtists.getOrNull(previousArtists.size - 2))
-    val exposure = history.groupingBy { waveArtistKey(it.artist) }.eachCount().toMutableMap()
-    return choices.map { choice ->
+    // With a repeat policy, history contains the ordered active queue. Older
+    // listens are in repeatPolicy.recent and affect song eligibility only.
+    val tail = if (repeatPolicy == null) emptyList() else history.takeLast(2)
+    var lastArtist = tail.lastOrNull()?.let(::artistOf)
+    var earlierArtist = tail.getOrNull(tail.size - 2)?.let(::artistOf)
+    val exposure = history.groupingBy(::artistOf).eachCount().toMutableMap()
+    return choices.mapIndexed { position, choice ->
         val (id, artist) = if (choice.first in reserved) choice else {
             val dominant = artistCounts.entries.firstOrNull { (artist, count) ->
                 artist != null && artist != lastArtist && count * 2 > ordinary.size
@@ -209,12 +215,18 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
             val spaced = ordinary.indexOfFirst { (_, artist) ->
                 artist != null && artist != lastArtist && artist != earlierArtist
             }
+            val reservedNext = choices.getOrNull(position + 1)?.takeIf { it.first in reserved }?.second
             val next = when {
-                repeatPolicy?.balanceArtists == true -> ordinary.indices.minWithOrNull(
+                // In an odd, still separable batch the majority artist must go
+                // first. Otherwise choosing rarer names can leave a repeated tail.
+                dominant != null && artistCounts.getValue(dominant) * 2 == ordinary.size + 1 &&
+                    dominant != reservedNext -> ordinary.indexOfFirst { it.second == dominant }
+                repeatPolicy?.balanceArtists == true || reservedNext != null -> ordinary.indices.minWithOrNull(
                     compareBy<Int> { index ->
                         val candidate = ordinary[index].second
                         when {
-                            candidate != null && candidate == lastArtist -> 2
+                            candidate != null && candidate == lastArtist -> 3
+                            candidate != null && candidate == reservedNext -> 2
                             candidate != null && candidate == earlierArtist -> 1
                             else -> 0
                         }

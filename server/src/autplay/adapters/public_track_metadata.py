@@ -120,6 +120,16 @@ def validate_public_url(url: str, *, artwork: bool = False) -> None:
     allowed = (
         allowed or catalogue_api_url(url) or release_lookup_url(url) or metadata_url_allowed(url)
     )
+    if host == "acousticbrainz.org":
+        allowed = (
+            not artwork
+            and parsed.path == "/api/v1/high-level"
+            and bool(
+                re.fullmatch(
+                    r"recording_ids=[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", parsed.query
+                )
+            )
+        )
     if host == "api.listenbrainz.org" and not metadata_url_allowed(url):
         allowed = (
             bool(
@@ -355,7 +365,8 @@ def _credit_members(value: Any) -> tuple[dict[str, str], ...]:
         ):
             return ()
         separator = prior_join.strip().casefold()
-        featured = separator in {"feat.", "feat", "ft.", "ft", "featuring"} or (
+        marker = separator[1:].lstrip() if separator.startswith(("(", "[")) else separator
+        featured = marker in {"feat.", "feat", "ft.", "ft", "featuring"} or (
             featured and separator in {",", "&", "and", ", and", ", &"}
         )
         members.append(
@@ -863,6 +874,34 @@ class MusicBrainzMetadataProvider:
             ):
                 ids.add(recording)
         return ids.pop() if len(ids) == 1 else None
+
+    def recording_moods(self, recording_id: str) -> tuple[str, ...]:
+        identity = mbid(recording_id)
+        if not identity:
+            return ()
+        data = self.http.json(
+            f"https://acousticbrainz.org/api/v1/high-level?recording_ids={identity}"
+        )
+        recording = data.get(identity)
+        submission = recording.get("0") if isinstance(recording, dict) else None
+        high = submission.get("highlevel") if isinstance(submission, dict) else None
+        if not isinstance(high, dict):
+            return ()
+        labels = set()
+        for key, value, mood in (
+            ("mood_relaxed", "relaxed", "calm"),
+            ("mood_aggressive", "aggressive", "energy"),
+        ):
+            item = high.get(key)
+            if isinstance(item, dict) and item.get("value") == value:
+                confidence = item.get("probability")
+                if (
+                    isinstance(confidence, (float, int))
+                    and not isinstance(confidence, bool)
+                    and 0.75 <= confidence <= 1
+                ):
+                    labels.add(mood)
+        return tuple(sorted(labels))
 
     def recording_performance(
         self, recording_id: str, *, expected_role: str | None = None

@@ -277,3 +277,62 @@ def test_query_protocol_rejects_malformed_occurrence_uuid(identity: object) -> N
     document = metadata_query_document(MetadataQuery("Song", "Artist"))
     with pytest.raises(ChildProtocolError):
         parse_metadata_query(document | {"release_track_mbid": identity})
+
+
+@pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires FFmpeg"
+)
+def test_audio_mood_fallback_and_tag_precedence(tmp_path: Path) -> None:
+    runner = SubprocessExecutableRunner()
+    reader = FfmpegMetadataReader(runner)
+    for name, expression, tag, expected in (
+        ("pulse", "sin(2*PI*950*t)*(0.05+0.6*lt(mod(t,0.4),0.09))", None, {"energy", "running"}),
+        (
+            "warm_beat",
+            "sin(2*PI*460*t)*(0.05+0.6*lt(mod(t,0.5),0.09))",
+            None,
+            {"energy", "running", "calm"},
+        ),
+        ("soft", "(0.3+0.15*sin(PI*t))*sin(2*PI*100*t)", None, {"calm", "sleep"}),
+        ("silence", "0", None, set()),
+        ("tagged", "(0.3+0.15*sin(PI*t))*sin(2*PI*100*t)", "Energetic", set()),
+    ):
+        path = tmp_path / (name + ".flac")
+        args = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"aevalsrc='{expression}':s=8000:d=24",
+        ]
+        if tag:
+            args += ["-metadata", "MOOD=" + tag]
+        assert (
+            runner.run([*args, str(path)], timeout_seconds=15, max_output_bytes=2048).returncode
+            == 0
+        )
+        if name == "pulse":
+            assert reader.read(path).inferred_moods == ()
+        result = reader.read(path, analyze_moods=True)
+        assert set(result.inferred_moods) == expected
+        if tag:
+            assert result.fields["moods"] == [tag]
+
+
+def test_irregular_attacks_alone_do_not_imply_energy() -> None:
+    from array import array
+    from math import pi, sin
+    from random import Random
+
+    from autplay.adapters.media.audio_mood import excerpt_moods
+
+    attacks = Random(0).sample(range(3, 365), 20)
+    gain = [0.65 if any(t <= i < t + 2 for t in attacks) else 0.06 for i in range(400)]
+    samples = array(
+        "h", (int(gain[i // 160] * 28000 * sin(2 * pi * i * 950 / 8000)) for i in range(64000))
+    )
+    if sys.byteorder != "little":
+        samples.byteswap()
+    assert "energy" not in excerpt_moods(samples.tobytes())

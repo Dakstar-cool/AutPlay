@@ -71,16 +71,30 @@ internal class PersonalLibrarySearch(
     }
 }
 
-internal fun LibraryScreenUiState.withSavedCollections(saved: List<app.autplay.data.local.CollectionPreferenceEvent>): LibraryScreenUiState {
+internal fun LibraryScreenUiState.withSavedCollections(
+    saved: List<app.autplay.data.local.CollectionPreferenceEvent>,
+    likedAlbumsOnly: Boolean = false,
+): LibraryScreenUiState {
     val artistsById = artists.associateBy { it.id }
     val artistsSaved = saved.filter { it.kind == "artist" }.mapNotNull { item ->
         val name = item.label ?: return@mapNotNull null
         item.route?.let { artistsById[it] ?: CoreArtistUiItem(it, name, null) }
     }
-    val albumsSaved = saved.filter { it.kind == "album" }.mapNotNull { item ->
+    val favorites = saved.filter { it.kind == "album" && it.liked }
+    val routes = favorites.flatMap { listOfNotNull(it.target, it.route) }.toSet()
+    val matching = if (!likedAlbumsOnly) albums else albums.filter { album ->
+        album.id in routes || album.releaseMbid?.let { "mb:$it" in routes } == true
+    }
+    // Preserve local artwork and navigation when a catalog like also has a library release.
+    val shown = matching.flatMap { listOfNotNull(it.id, it.releaseMbid?.let { id -> "mb:$id" }) }.toSet()
+    val extra = favorites.mapNotNull { item ->
+        if (item.target in shown || item.route in shown) return@mapNotNull null
         val title = item.label ?: return@mapNotNull null
         item.route?.let { CoreCollectionUiItem(it, title, null) }
     }
-    return copy(likedArtists = artistsSaved.distinctBy { it.id },
-        albums = (albums + albumsSaved).distinctBy { it.id })
+    val visible = (matching + extra).distinctBy { it.id }
+    val art = (overview.sectionArtwork - LibrarySection.Albums).toMutableMap()
+    visible.firstNotNullOfOrNull { it.artworkTrackId }?.let { art[LibrarySection.Albums] = it }
+    return copy(likedArtists = artistsSaved.distinctBy { it.id }, albums = visible,
+        overview = overview.copy(sectionArtwork = art))
 }

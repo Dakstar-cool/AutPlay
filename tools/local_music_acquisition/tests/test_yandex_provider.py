@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from yandex_music import Album, Artist, Track, TrackPosition
+from yandex_music import Album, Artist, Label, Major, Track, TrackPosition
 
 from local_music_acquisition.models import PlaylistItem, ProviderFailure, ProviderMiss
 from local_music_acquisition.providers import yandex_provider
@@ -96,6 +96,173 @@ def test_yandex_multiple_exact_versions_are_left_ambiguous(tmp_path: Path) -> No
 
     with pytest.raises(ProviderMiss, match=r"yandex\.ambiguous_match"):
         _provider(client).acquire(PlaylistItem(1, "Artist", "Title"), tmp_path)
+
+
+def _edition(track_id: int = 2) -> Track:
+    artist = Artist(1, name="Artist")
+    album = Album(
+        22,
+        title="Studio album",
+        artists=[artist],
+        labels=[Label(30, "Label")],
+        type="single",
+    )
+    return Track(
+        track_id,
+        title="Title",
+        artists=[artist],
+        albums=[album],
+        duration_ms=180_000,
+        available=True,
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_yandex_prefers_credited_label_release_and_requests_only_its_configured_stream(
+    reverse: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    release, compilation = _edition(), _edition(3)
+    compilation.albums[0].type = "compilation"
+    compilation.file_size = 100_000_000
+    results = [release, compilation]
+    if reverse:
+        results.reverse()
+    calls = []
+
+    def search(*args, **kwargs):
+        calls.append("search")
+        return SimpleNamespace(tracks=SimpleNamespace(results=results))
+
+    def downloadable(track, quality, _base):
+        calls.append((track.id, quality))
+        return SimpleNamespace(path=Path("download.mp3"), download_info=object())
+
+    client = SimpleNamespace(search=search)
+    monkeypatch.setattr(yandex_provider.ymd_core, "to_downloadable_track", downloadable)
+    monkeypatch.setattr(
+        yandex_provider,
+        "_download_track_bounded",
+        lambda _client, _info, destination, **_kwargs: destination.write_bytes(b"fixture"),
+    )
+    monkeypatch.setattr(yandex_provider, "_validate_audio", lambda *_args, **_kwargs: None)
+    artifact = _provider(client).acquire(PlaylistItem(1, "Artist", "Title"), tmp_path)
+    assert calls == ["search", (2, yandex_provider.ymd_core.CoreTrackQuality.NORMAL)]
+    assert artifact.expected_duration_seconds == 180
+    assert artifact.source_metadata["external_ids"]["native_album_id"] == "22"
+
+
+def test_yandex_major_needs_matching_release_credits_and_a_real_id() -> None:
+    track, other = _edition(), _edition(3)
+    track.albums[0].labels = []
+    other.albums[0].labels = ["Label"]
+    item = PlaylistItem(1, "Artist", "Title")
+    track.major = Major(30, "Label")
+    assert yandex_provider._select_track([other, track], item) is track
+    track.albums[0].artists = [Artist(99, name="Artist")]
+    with pytest.raises(ProviderMiss, match="ambiguous_match"):
+        yandex_provider._select_track([other, track], item)
+    track.albums[0].artists = track.artists
+    track.major = Major(0, "Label")
+    with pytest.raises(ProviderMiss, match="ambiguous_match"):
+        yandex_provider._select_track([other, track], item)
+
+
+@pytest.mark.parametrize(
+    "conflict", ["tie", "namesake", "unknown", "duration", "explicit", "warning"]
+)
+def test_yandex_label_cannot_override_conflicting_or_incomplete_evidence(conflict: str) -> None:
+    track, other = _edition(), _edition(3)
+    if conflict != "tie":
+        other.albums[0].labels = []
+    if conflict == "namesake":
+        other.artists = [Artist(99, name="Artist")]
+    elif conflict == "unknown":
+        other.duration_ms = None
+    elif conflict == "duration":
+        other.duration_ms += 2001
+    elif conflict == "explicit":
+        other.explicit = True
+    elif conflict == "warning":
+        other.content_warning = "explicit"
+    other.best = True
+    other.file_size = 100_000_000
+    with pytest.raises(ProviderMiss, match="ambiguous_match"):
+        yandex_provider._select_track([track, other], PlaylistItem(1, "Artist", "Title"))
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "cover",
+        "version",
+        "live",
+        "guest",
+        "namesake",
+        "ugc",
+        "user",
+        "upload",
+        "state",
+        "error",
+        "album_error",
+        "speed",
+        "duration",
+        "unknown",
+        "album",
+    ],
+)
+def test_yandex_rejects_mismatches_even_for_label_releases(conflict: str) -> None:
+    track = _edition()
+    if conflict == "cover":
+        track.albums[0].title = "Cover versions"
+    elif conflict == "version":
+        track.albums[0].version = "Remix"
+    elif conflict == "live":
+        track.version = "Live"
+    elif conflict == "guest":
+        track.artists.append(Artist(2, name="Guest"))
+    elif conflict == "namesake":
+        track.artists.append(Artist(99, name="Artist"))
+    elif conflict == "ugc":
+        track.track_source = "OWN_REPLACED_TO_UGC"
+    elif conflict == "user":
+        track.user_info = object()
+    elif conflict == "upload":
+        track.can_publish = False
+    elif conflict == "state":
+        track.state = "playable"
+    elif conflict == "error":
+        track.error = "not-found"
+    elif conflict == "album_error":
+        track.albums[0].error = "not-found"
+    elif conflict == "speed":
+        track.albums[0].title = "Sped Up"
+    elif conflict == "duration":
+        track.duration_ms -= 2001
+    elif conflict == "unknown":
+        track.duration_ms = None
+    item = PlaylistItem(
+        1,
+        "Artist",
+        "Title",
+        "Requested" if conflict == "album" else None,
+        expected_duration_seconds=180,
+    )
+    with pytest.raises(ProviderMiss, match="exact_match_not_found"):
+        yandex_provider._select_track([track], item)
+
+
+def test_yandex_honors_requested_album_credits_version_and_duration_boundary() -> None:
+    requested, other = _edition(), _edition(3)
+    for track in (requested, other):
+        track.artists.append(Artist(2, name="Guest"))
+        track.version = "Live"
+    requested.albums[0].title = "Live album"
+    requested.albums[0].labels = []
+    requested.duration_ms += 2000
+    item = PlaylistItem(
+        1, "Artist, Guest", "Title (Live)", "Live album", expected_duration_seconds=180
+    )
+    assert yandex_provider._select_track([other, requested], item) is requested
 
 
 def test_native_album_membership_version_positions_and_cover_are_preserved():

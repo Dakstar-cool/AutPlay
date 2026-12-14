@@ -38,7 +38,7 @@ class ProfileStatisticsRepositoryTest {
     }
 
     @Test
-    fun snapshotIsAllTimeProfileScopedAndRankedByActualListeningTime() = runBlocking {
+    fun snapshotIsAllTimeProfileScopedAndRanksByPlayCountBeforeListeningTime() = runBlocking {
         val now = Instant.parse("2026-10-06T12:00:00Z")
         val clock = Clock.fixed(now, ZoneId.of("Europe/Moscow"))
         listOf(
@@ -62,10 +62,14 @@ class ProfileStatisticsRepositoryTest {
         val repository = ProfileStatisticsRepository(database, clock)
         val result = repository.refresh(PROFILE_A)
         assertEquals(103_000L, result.listenedMs)
-        assertEquals(2, result.topTracks.size)
-        assertEquals("server:recording-one", result.topTracks.first().identityKey)
-        assertEquals(100_000L, result.topTracks.first().listenedMs)
-        assertEquals("Artist one", result.topArtists.first().artistName)
+        assertTrue(result.byPlayCount)
+        // Three short plays rank above the two longer plays of the same recording under different refs.
+        assertEquals(listOf("track:a-two", "server:recording-one"), result.topTracks.map { it.identityKey })
+        assertEquals(listOf(3L, 2L), result.topTracks.map { it.playSessionCount })
+        assertEquals(listOf(3_000L, 100_000L), result.topTracks.map { it.listenedMs })
+        assertEquals(listOf("Artist two", "Artist one"), result.topArtists.map { it.artistName })
+        assertEquals(listOf(3L, 2L), result.topArtists.map { it.playSessionCount })
+        assertEquals(listOf(3_000L, 100_000L), result.topArtists.map { it.listenedMs })
         assertEquals(7_000L, repository.refresh(null).listenedMs)
         assertEquals(500_000L, repository.refresh(PROFILE_B).listenedMs)
     }

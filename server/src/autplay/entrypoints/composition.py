@@ -1013,7 +1013,7 @@ def build_recommendation_service(
             raise ValueError("native capture requires shared training consent authority")
         capture = SqlAlchemySonaNativeCapture(consent)
     runtime = SqlAlchemyRecommendationRuntime(
-        sessions, native_capture=capture, snapshot_policy_version="5"
+        sessions, native_capture=capture, snapshot_policy_version="6"
     )
     return RecommendationService(
         snapshots=runtime,
@@ -1041,21 +1041,7 @@ def build_social_service(settings: ApiSettings, engine: Engine) -> SocialService
     """Assemble S1C only with the same server identity used for contact cards."""
     pem = settings.profile_identity_private_key_pem
     key = None if pem is None else load_private_key(pem.get_secret_value().encode("utf-8"))
-    from autplay.adapters.ntfy_wave_push import NtfyWavePush
-
-    token = settings.wave_push_publish_token
-    push = (
-        NtfyWavePush(
-            settings.wave_push_origin,
-            publish_origin=settings.wave_push_publish_origin,
-            publish_token=token.get_secret_value() if token else None,
-        )
-        if settings.wave_push_origin
-        else None
-    )
-    return SocialService(
-        sessionmaker(engine, class_=Session, expire_on_commit=False), key, wave_push=push
-    )
+    return SocialService(sessionmaker(engine, class_=Session, expire_on_commit=False), key)
 
 
 def build_training_consent_service(

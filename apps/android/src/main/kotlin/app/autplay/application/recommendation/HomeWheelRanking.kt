@@ -76,7 +76,10 @@ internal object HomeWheelRanking {
                 .mapValues { (genre, refs) ->
                     HomeWheelMix(genre, packId, refs, libraryFallbackIds = fromLibrary[genre]?.trackIds.orEmpty())
                 }
-            HomeWheelSuggestions(scores, fromLibrary + fromPack, HomeWheelTaste.load(database.trackMetadataDao(), owner, seeds, now))
+            val listens = database.historyDao().activityListens(owner, now - ActivityListening.WINDOW_MS, now, null)
+            val taste = HomeWheelTaste.load(database.trackMetadataDao(), owner, seeds, now)
+                .copy(activityScores = ActivityListening.preferences(listens, now))
+            HomeWheelSuggestions(scores, fromLibrary + fromPack, taste)
         }
 
     private suspend fun libraryMixes(
@@ -109,11 +112,20 @@ internal object HomeWheelRanking {
 
     fun ring(hour: Int, genreWeights: Map<String, Double> = emptyMap(), playable: Set<String> = emptySet(),
              taste: HomeWheelTaste = HomeWheelTaste()): List<String> {
-        val base = WaveWheel.ring(hour, genreWeights)
-        val custom = playable.filter { HomeWheelTags.customLabel(it) != null }.sorted()
-        val (ready, unavailable) = base.partition(playable::contains)
-        val fallback = if (custom.isEmpty()) ready + unavailable else
-            (ready + custom).sortedByDescending { genreWeights.getOrDefault(it, 0.0) } + unavailable
-        return taste.arrange(fallback, playable)
+        val weights = genreWeights.toMutableMap()
+        taste.activityScores.forEach { (id, value) -> weights[id] = weights.getOrDefault(id, 0.0) + value }
+        val available = playable.filterTo(mutableSetOf()) { id ->
+            WaveWheel.genre(id) == id || HomeWheelTags.customLabel(id) != null || WaveActivities.fromTag(id) == id
+        }
+        val base = WaveWheel.ring(hour, weights, available)
+        val arranged = taste.arrange(base, available)
+        val preferred = base.first()
+        val order = if (taste.activityScores.getOrDefault(preferred, 0.0) >= 3.0) {
+            listOf(preferred) + arranged.filterNot { it == preferred }
+        } else arranged
+        val happy = taste.activityScores.getOrDefault("happy", 0.0)
+        val sad = taste.activityScores.getOrDefault("sad", 0.0)
+        // Hide only the wheel card. Search still uses the complete mix catalogue.
+        return if (happy >= 8.0 && happy > 4 * (sad + 1)) order - "sad" else order
     }
 }

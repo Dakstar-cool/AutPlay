@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="liked_grouping">Group by</string>
+    <string name="liked_group_flat">No grouping</string>
+    <string name="liked_group_month">Month liked</string>
+    <string name="liked_group_genre">Genre</string>
+    <string name="liked_group_mood">Mood</string>
+    <string name="liked_group_soon">Coming soon</string>
+    <string name="liked_unknown_date">Unknown date</string>
+    <string name="liked_unknown_genre">Unknown genre</string>
+</resources>

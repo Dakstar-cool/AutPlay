@@ -349,7 +349,7 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "library.user_track_ref": 15,
     "library.user_track_ref_external_reference": 4,
     "library.library_entry": 10,
-    "library.user_track_preference": 8,
+    "library.user_track_preference": 9,
     "playlist.playlist": 10,
     "playlist.shared_snapshot": 3,
     "playlist.imported_track_reference": 2,
@@ -603,7 +603,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2168
+EXPECTED_COLUMN_COUNT = 2169
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",

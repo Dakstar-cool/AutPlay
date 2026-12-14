@@ -1,6 +1,7 @@
 package app.autplay.application.portableaccount
 
 import app.autplay.data.local.PortableLocalListeningRow
+import app.autplay.application.recommendation.WaveActivitySignal
 import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.serialization.json.*
@@ -48,13 +49,23 @@ object PortableAccountDataCodec {
                 flag(d, "excluded_from_taste")
                 require(Regex("[A-Z][A-Z0-9_]{0,99}").matches(text(d, "event_origin", 100))) { "ACCOUNT_DATA_INVALID" }
                 require(Regex("[A-Z][A-Z0-9_]{0,49}").matches(text(d, "context", 50))) { "ACCOUNT_DATA_INVALID" }
-                setOf("event_ids", "track_key", "title", "artist", "genres", "started_at_ms", "played_ms", "duration_ms", "excluded_from_taste", "event_origin", "context")
+                val fields = setOf("event_ids", "track_key", "title", "artist", "genres", "started_at_ms", "played_ms", "duration_ms", "excluded_from_taste", "event_origin", "context")
+                if (WaveActivitySignal.KEY in d) {
+                    if (WaveActivitySignal.read(d) == null) invalid()
+                    fields + WaveActivitySignal.KEY
+                } else fields
             }
             "PREFERENCE" -> {
                 track(d); metadata(d); flag(d, "excluded_from_taste")
-                require(text(d, "preference", 20) in setOf("NEUTRAL", "LIKED", "DISLIKED")) { "ACCOUNT_DATA_INVALID" }
+                val preference = text(d, "preference", 20)
+                require(preference in setOf("NEUTRAL", "LIKED", "DISLIKED")) { "ACCOUNT_DATA_INVALID" }
                 if (d["rating"] != JsonNull) integer(d, "rating", 1, 5)
-                setOf("track_key", "title", "artist", "preference", "rating", "excluded_from_taste")
+                val fields = setOf("track_key", "title", "artist", "preference", "rating", "excluded_from_taste")
+                if ("liked_at_ms" in d) {
+                    require(preference == "LIKED") { "ACCOUNT_DATA_INVALID" }
+                    integer(d, "liked_at_ms", 0, 8_640_000_000_000_000)
+                    fields + "liked_at_ms"
+                } else fields
             }
             ARTIST_PREFERENCE -> {
                 val key = text(d, "artist_key", 2004)
@@ -115,6 +126,8 @@ object PortableAccountDataCodec {
             put("genres", JsonArray(genres.map(::JsonPrimitive))); put("started_at_ms", row.startedAtMs); put("played_ms", row.playedMs)
             put("duration_ms", row.durationMs?.let(::JsonPrimitive) ?: JsonNull); put("excluded_from_taste", row.excluded)
             put("event_origin", row.origin); put("context", row.context)
+            WaveActivitySignal.from(row.origin, row.excluded, row.waveActivityId, row.waveSessionId,
+                row.waveMetadataRevision, row.waveEndReason)?.let { put(WaveActivitySignal.KEY, it.wire()) }
         })
     }
 
@@ -142,6 +155,12 @@ object PortableAccountDataCodec {
             fun stateHash(record: PortableDataRecord): String =
                 if (record.kind == ARTIST_PREFERENCE) hash(JsonObject(record.document - "artist_aliases")) else hash(record.document)
             val winner = if (second > first || second == first && stateHash(incoming) > stateHash(old)) incoming else old
+            // A legacy client can edit a taste setting without knowing when the track was liked.
+            if (winner.kind == "PREFERENCE" && winner.document["preference"] == JsonPrimitive("LIKED") &&
+                "liked_at_ms" !in winner.document) {
+                val date = old.document["liked_at_ms"] ?: incoming.document["liked_at_ms"] ?: return winner
+                return winner.copy(document = JsonObject(winner.document + ("liked_at_ms" to date)))
+            }
             return if (old.kind == ARTIST_PREFERENCE) {
                 withArtistAliases(winner, artistAliases(old.document) + artistAliases(incoming.document))
             } else winner
@@ -157,6 +176,19 @@ object PortableAccountDataCodec {
             .distinct().sortedWith(::compareUnicodeText).take(12).map(::JsonPrimitive))
         result["track_key"] = JsonPrimitive(minOf(old.document["track_key"]!!.jsonPrimitive.content, incoming.document["track_key"]!!.jsonPrimitive.content))
         result["excluded_from_taste"] = JsonPrimitive(old.document["excluded_from_taste"]!!.jsonPrimitive.boolean || incoming.document["excluded_from_taste"]!!.jsonPrimitive.boolean)
+        val waveKey = WaveActivitySignal.KEY
+        if (result["excluded_from_taste"] == JsonPrimitive(true)) {
+            result.remove(waveKey)
+        } else {
+            val waves = listOfNotNull(old.document[waveKey], incoming.document[waveKey]).distinct()
+            require(waves.size <= 1) { "ACCOUNT_RECORD_IDENTITY_CONFLICT" }
+            waves.singleOrNull()?.let { wave ->
+                require(listOf(old, incoming).all { it.document.getValue("event_origin").jsonPrimitive.content in setOf("WAVE", "RECOMMENDED") }) {
+                    "ACCOUNT_RECORD_IDENTITY_CONFLICT"
+                }
+                result[waveKey] = wave
+            }
+        }
         listOf("event_origin", "context").forEach { name ->
             result[name] = JsonPrimitive(minOf(old.document[name]!!.jsonPrimitive.content, incoming.document[name]!!.jsonPrimitive.content))
         }

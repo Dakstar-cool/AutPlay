@@ -43,6 +43,8 @@ internal fun buildLibraryTrackSummaries(
             addedAtMs = entry.addedAtMs,
             sourceOrder = index,
             loved = entry.loved,
+            likedAtMs = entry.likedAtMs,
+            genre = entry.genre,
             onDevice = entry.onDevice,
             removed = entry.removed,
             canRemove = entry.localLibraryEntryId != null || entry.loved,
@@ -176,6 +178,8 @@ internal fun buildLibraryScreenUiState(
             downloaded = item.downloaded,
             loved = item.loved,
             canRemove = item.canRemove,
+            likedAtMs = item.likedAtMs,
+            genre = item.genre,
         )
     val rankedArtists = mostListenedArtists?.mapNotNull { item ->
         val name = item.artistName?.takeIf(String::isNotBlank) ?: return@mapNotNull null
@@ -191,8 +195,6 @@ internal fun buildLibraryScreenUiState(
             firstPlayableFavorite = loved.firstOrNull { it.availability == TrackAvailability.Available }?.stableId,
             mostListenedArtists = rankedArtists,
             sectionArtwork = buildMap {
-                (loved.firstOrNull() ?: tracks.firstOrNull())?.let { put(LibrarySection.Tracks, it.stableId) }
-                releases.firstNotNullOfOrNull { it.artworkTrackId }?.let { put(LibrarySection.Albums, it) }
                 playlists.firstNotNullOfOrNull { it.artworkTrackId }?.let { put(LibrarySection.Playlists, it) }
             },
         )

@@ -13,6 +13,140 @@ def test_filename_suffix_needs_independent_evidence() -> None:
     )
 
 
+def test_filename_recognizes_mixed_case_placeholders_only_with_clear_evidence() -> None:
+    for placeholder in ("UNKNOWN ARTIST", "unknown artist", "<Unknown>"):
+        assert track_names("AC/DC - Song.mp3", placeholder) == ("Song", "AC/DC")
+        assert track_names("AC/DC - Song", placeholder) == ("AC/DC - Song", placeholder)
+        assert track_names("A - B - Song.flac", placeholder) == ("A - B - Song", placeholder)
+    assert track_names("AC/DC - Song.mp3", "Unknown Artists") == (
+        "AC/DC - Song",
+        "Unknown Artists",
+    )
+
+
+def test_projected_placeholder_keeps_original_evidence_and_respects_locked_fields() -> None:
+    raw = "Artist - Song.mp3"
+    for source in ("EMBEDDED", "SOURCE_NATIVE", "USER", "MUSICBRAINZ"):
+        proof = {"source": source, "source_id": "file"}
+        doc = {"fields": {"artist": "Unknown Artist"}, "provenance": {"artist": proof}}
+        result = project_names(doc, raw, None)
+        if source in {"EMBEDDED", "SOURCE_NATIVE"}:
+            assert result["fields"] == {"artist": "Artist", "title": "Song"}
+            assert result["provenance"]["artist"]["source"] == "FILENAME"
+            assert result["name_originals_v1"]["artist"]["value"] == "Unknown Artist"
+        else:
+            assert result["fields"] == {"artist": "Unknown Artist", "title": "Artist - Song"}
+        assert project_names(result, raw, None) is result
+
+
+def test_title_guest_alias_is_resolved_once_before_removing_repeated_performers() -> None:
+    from autplay.domain.artist_credits import recording_credit
+
+    stage = "Публика Выбирает Сама"
+    alias = "Е. Алехин"  # noqa: RUF001
+    raw = f"Song (feat. {alias})"
+    for lead, expected in ((stage, stage), ("AC/DC", f"AC/DC feat. {stage}")):
+        result = track_names(raw, lead)
+        assert result == ("Song", expected)
+        assert track_names(*result) == result
+        projected = project_names({}, raw, lead)
+        assert projected["fields"]["title"] == "Song"
+        assert projected["fields"].get("artist", lead) == expected
+        assert project_names(projected, raw, lead) is projected
+    assert track_names("Song (ft. 25-17)", "25/17") == ("Song", "25/17")
+    assert track_names("Song (ft. 25-17 & AC/DC)", "Lead") == ("Song", "Lead feat. 25/17 & AC/DC")
+
+    # An explicit credit with two IDs outranks the alias spelling.
+    duet = recording_credit(
+        [
+            {"mbid": "1", "name": stage, "credited_name": stage, "join_phrase": " feat. "},
+            {"mbid": "2", "name": alias, "credited_name": alias, "join_phrase": ""},
+        ]
+    )
+    assert duet and duet.preferred == f"{stage} feat. {alias}"
+    assert track_names(raw, duet.credited, catalog=duet) == ("Song", duet.credited)
+
+
+def test_unstructured_title_guests_extend_only_a_balanced_trailing_guest_list() -> None:
+    for old, expected in (
+        ("Lead (feat. A)", "Lead (feat. A, B)"),
+        ("Lead [FT. A]", "Lead [FT. A, B]"),
+        ("Lead (featuring AC/DC)", "Lead (featuring AC/DC, B)"),
+        ("Lead feat. A (Live)", "Lead feat. A (Live), B"),
+        ("Lead (feat. A]", "Lead (feat. A], B"),
+        ("Lead (Live)", "Lead (Live) feat. B"),
+    ):
+        raw = "Song feat. B"
+        assert track_names(raw, old) == ("Song", expected)
+        projected = project_names({}, raw, old)
+        assert projected["fields"] == {"title": "Song", "artist": expected}
+        assert project_names(projected, raw, old) is projected
+    assert track_names("Song feat. A & B", "Lead [ft. A]") == ("Song", "Lead [ft. A, B]")
+    assert track_names("Song feat. A", "Lead (feat. A)") == ("Song", "Lead (feat. A)")
+    locked = {
+        "fields": {"artist": "Lead (feat. A)"},
+        "provenance": {"artist": {"source": "USER", "locked": True}},
+    }
+    assert project_names(locked, "Song feat. B", "Lead") is locked
+
+
+def test_existing_guest_alias_matches_the_title_before_adding_any_new_guest() -> None:
+    alias = "Е. Алехин"  # noqa: RUF001
+    stage = "Публика Выбирает Сама"
+    raw = f"Song (feat. {alias})"
+    for label in (
+        "Lead [FT. {}]",
+        "Lead (feat. A, {})",
+        "Lead (featuring AC/DC & {})",
+        "Lead ft. A; {}",
+        "Lead [feat. {} x A]",
+        "Lead feat. A \u00d7 {}",
+        "Lead feat. A ft. {}",
+        "Earth, Wind & Fire (feat. {})",
+    ):
+        artist = label.format(alias)
+        expected = label.format(stage)
+        assert track_names(raw, artist) == ("Song", expected)
+        assert track_names(f"Song ft. {stage}", artist) == ("Song", expected)
+        projected = project_names({}, raw, artist)
+        assert projected["fields"] == {"artist": expected, "title": "Song"}
+        assert project_names(projected, raw, artist) is projected
+    assert track_names(f"Song feat. {alias} & B", f"Lead [FT. {alias}]") == (
+        "Song",
+        f"Lead [FT. {stage}, B]",
+    )
+
+
+def test_confirmed_whole_names_and_unmarked_or_malformed_labels_remain_intact() -> None:
+    from autplay.domain.artist_credits import recording_credit
+
+    alias = "Е. Алехин"  # noqa: RUF001
+    for literal in (
+        f"Lead [FT. {alias})",
+        f"Lead (feat. {alias}]",
+        f"Lead [FT. A, {alias}",
+        f"Lead, {alias}",
+        f"Lead & {alias}",
+        f"Lead/{alias}",
+        "Lead [FT. AC/DC]",
+    ):
+        assert track_names("Song", literal) == ("Song", literal)
+
+    for name in (f"Lead [FT. {alias}]", f"Lead (feat. A, {alias})"):
+        linked = recording_credit(
+            [{"mbid": "1", "name": name, "credited_name": name, "join_phrase": ""}]
+        )
+        assert linked is not None
+        assert track_names("Song", name, catalog=linked) == ("Song", name)
+        assert project_names({}, "Song", name, catalog=linked) == {}
+        for source in ("USER", "MUSICBRAINZ"):
+            doc = {
+                "fields": {"artist": name},
+                "provenance": {"artist": {"source": source, "source_id": "id"}},
+            }
+            assert project_names(doc, "Song", name) is doc
+
+
 def test_display_style_and_search_equivalence() -> None:
     assert track_names("CAN’T GET OVER YOU", "Joji") == ("CAN’T GET OVER YOU", "Joji")  # noqa: RUF001
     assert search_label(" CAN’T　GET OVER YOU ") == search_label("can't get over you")  # noqa: RUF001

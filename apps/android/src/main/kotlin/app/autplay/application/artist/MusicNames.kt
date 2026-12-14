@@ -22,19 +22,43 @@ internal fun stripSourceSite(value: String): String {
 }
 private val bandAlias = Regex("""25\s*(?:[/‐‑–—-]|\s)\s*17""")
 private val bandInCredit = Regex("""(?<![\p{L}\p{N}_])25\s*(?:[/‐‑–—-]|\s)\s*17(?![\p{L}\p{N}_])""")
-private val featuredJoin = Regex("""\s+(?:feat\.?|ft\.?|featuring)\s+""", RegexOption.IGNORE_CASE)
+private val featuredJoin = Regex("""\s+(?:feat(?:uring)?|ft)\.?\s+""", RegexOption.IGNORE_CASE)
+private const val enclosedGuest = """([(\[])\s*(?:feat(?:uring)?|ft)\.?\s+([^()\[\]]+)([)\]])"""
+private val finalGuest = Regex(enclosedGuest + "$", RegexOption.IGNORE_CASE)
+private val guestBlock = Regex("""$enclosedGuest(?=\s*(?:$|;|[(\[]))""", RegexOption.IGNORE_CASE)
+
+private fun validGuest(match: MatchResult): Boolean =
+    match.range.first > 0 && (match.groupValues[1] == "(") == (match.groupValues[3] == ")")
+
+internal fun trailingGuest(credit: String): MatchResult? = finalGuest.find(credit)?.takeIf(::validGuest)
+
+private val tsoiKinoCredit = Regex("""Виктор Цой\s*/\s*группа Кино""", RegexOption.IGNORE_CASE)
 private val adjacentPartner = Regex("""^(25/17)\s*/\s*(.+)$|^(.+?)\s*/\s*(25/17)$""")
 
 private val featuredCredit = Regex("""\b(?:feat(?:uring)?|ft)\.?\s+([^()\[\]]+)""", RegexOption.IGNORE_CASE)
+private val creditBoundary = Regex("""[,;]|${featuredJoin.pattern}""", RegexOption.IGNORE_CASE)
 private val guestSeparator = Regex("""\s*,\s*|\s+(?:&|and|x|×)\s+""", RegexOption.IGNORE_CASE)
 
-internal fun hasFeaturedCredit(name: String, vararg labels: String?): Boolean {
+private fun expandArtist(part: String, evidence: CommaArtistCredits?): List<String> {
+    val name = part.trim().replace(bandInCredit, "25/17")
+    if (evidence?.isVerifiedName(name) == true) return listOf(name)
+    if (tsoiKinoCredit.matches(name)) return listOf("Виктор Цой", "Кино")
+    val pair = adjacentPartner.matchEntire(name) ?: return listOf(name)
+    return pair.groupValues.drop(1).filter { it.isNotEmpty() }
+}
+
+internal fun hasFeaturedCredit(name: String, vararg labels: String?, performers: List<String> = emptyList()): Boolean {
     val wanted = artistSearchKey(name)
     return labels.filterNotNull().any { label ->
         featuredCredit.findAll(label).any { match ->
-            displayArtists(match.groupValues[1]).any {
-                artistSearchKey(it) == wanted || guestSeparator.split(it).any { part -> artistSearchKey(part) == wanted }
+            // Use the same names that generated the links. A band can contain "&" or commas.
+            val evidence = performers.takeIf { it.isNotEmpty() }?.let { CommaArtistCredits(it, emptyList()) }
+            val guests = StageCredits.guests(creditSpelling(match.groupValues[1]))
+            val parts = guestArtists(guests, evidence).flatMap { guest ->
+                if (evidence == null) guestSeparator.split(guest) else listOf(guest)
             }
+            evidence?.isVerifiedName(label) != true &&
+                parts.any { part -> expandArtist(part, evidence).any { artistSearchKey(it) == wanted } }
         }
     }
 }
@@ -54,17 +78,45 @@ internal fun artistDisplayName(raw: String): String {
     return if (bandAlias.matches(name)) "25/17" else name
 }
 
-internal fun musicDisplayCredit(raw: String): String = StageCredits.display(musicDisplayTitle(raw).replace(bandInCredit, "25/17"))
+internal fun creditSpelling(raw: String): String = musicDisplayTitle(raw).replace(bandInCredit, "25/17")
+
+internal fun musicDisplayCredit(raw: String): String = StageCredits.display(creditSpelling(raw))
 
 internal fun artistSearchKey(raw: String): String = musicSearchKey(raw).replace(bandInCredit, "25/17")
 
 // A comma in a bare credit may be part of an artist name. Treat it as a separator
 // in explicit guest lists and in enumerations ending with a distinct final performer.
-internal fun displayArtists(credit: String, commaArtists: CommaArtistCredits? = null): List<String> =
-    musicDisplayCredit(Normalizer.normalize(credit, Normalizer.Form.NFKC)).split(';').flatMap { label ->
+internal fun displayArtists(credit: String, commaArtists: CommaArtistCredits? = null): List<String> {
+    if (credit.isNotBlank() && commaArtists?.isVerifiedName(credit) == true) return listOf(artistDisplayName(credit))
+    val display = musicDisplayCredit(Normalizer.normalize(credit, Normalizer.Form.NFKC))
+    // Resolve complete guest blocks before splitting the outer credits. A verified
+    // guest can contain a semicolon that belongs to the name itself.
+    val parts = buildList<String> {
+        var start = 0
+        if ('(' in display || '[' in display) for (block in guestBlock.findAll(display)) {
+            if (!validGuest(block)) continue
+            addAll(bareArtists(display.substring(start, block.range.first), commaArtists))
+            addAll(guestArtists(block.groupValues[2], commaArtists))
+            start = block.range.last + 1
+        }
+        addAll(bareArtists(display.substring(start), commaArtists))
+    }
+    return parts.flatMap { expandArtist(it, commaArtists) }
+        .map(String::trim).filter(String::isNotEmpty).distinctBy(::musicSearchKey)
+}
+
+private fun guestArtists(credit: String, evidence: CommaArtistCredits?): List<String> {
+    if (evidence?.isVerifiedName(credit) == true) return listOf(credit)
+    return featuredJoin.split(credit).flatMap { group -> evidence?.guests(group) ?: group.split(',', ';') }
+}
+
+private fun bareArtists(display: String, commaArtists: CommaArtistCredits?): List<String> {
+    if (display.isBlank()) return emptyList()
+    val labels = commaArtists?.labels(display) ?: display.split(';')
+    return labels.flatMap { label ->
         if (commaArtists?.isVerifiedName(label) == true) return@flatMap listOf(label)
-        val parts = featuredJoin.split(label)
-        val primary = parts.first()
+        val parts = featuredJoin.split(label, limit = 2)
+        val primary = parts.first().trim()
         val listed = primary.split(',').map(String::trim)
         val finalPair = listed.last().split(" & ")
         val leads = when {
@@ -74,18 +126,16 @@ internal fun displayArtists(credit: String, commaArtists: CommaArtistCredits? = 
                 finalPair.all(String::isNotBlank) -> listed.dropLast(1) + finalPair
             else -> commaArtists?.members(listed) ?: listOf(primary)
         }
-        leads + parts.drop(1).flatMap { guest ->
-            if (commaArtists?.isVerifiedName(guest) == true) listOf(guest) else guest.split(',')
-        }
-    }.flatMap { part ->
-        val name = part.trim().replace(bandInCredit, "25/17")
-        val pair = adjacentPartner.matchEntire(name)
-        if (pair == null) listOf(name) else pair.groupValues.drop(1).filter { it.isNotEmpty() }
-    }.map(String::trim).filter(String::isNotEmpty).distinctBy(::musicSearchKey)
+        leads + parts.drop(1).flatMap { guest -> guestArtists(guest, commaArtists) }
+    }
+}
 
 /** Uses independent names and recurring collaborations to resolve ambiguous legacy pairs. */
 internal class CommaArtistCredits(verifiedNames: Collection<String>, credits: Collection<String>) {
     private val verified = verifiedNames.mapTo(hashSetOf(), ::artistSearchKey)
+    private val guestWidths = verified.asSequence().filter { ',' in it || ';' in it }
+        .groupBy({ it.substringBefore(',').substringBefore(';').trim() }, { name -> name.count { it == ',' || it == ';' } + 1 })
+        .mapValues { (_, widths) -> widths.distinct().sortedDescending() }
     private val parsed = credits.asSequence().distinct().flatMap { displayArtists(it).asSequence() }
         .map(::artistSearchKey).toSet()
     private val independent = verified + parsed.filterNot { ',' in it }
@@ -96,6 +146,44 @@ internal class CommaArtistCredits(verifiedNames: Collection<String>, credits: Co
         .groupingBy { it[0] }.eachCount().filterValues { it > 1 }.keys
 
     fun isVerifiedName(credit: String): Boolean = artistSearchKey(credit) in verified
+
+    fun labels(credit: String): List<String> =
+        if (';' !in credit || guestWidths.isEmpty()) credit.split(';') else splitNames(credit, outer = true)
+
+    // Match the longest known name first. Only external semicolons start a new
+    // credit. Commas separate names only inside an explicit guest list.
+    private fun splitNames(credit: String, outer: Boolean): List<String> {
+        if (guestWidths.isEmpty()) return credit.split(',', ';')
+        val cuts = creditBoundary.findAll(credit).map { it.range }.toList() + listOf(credit.length..credit.length)
+        return buildList {
+            var index = 0
+            var start = 0
+            var labelStart = 0
+            while (index < cuts.size) {
+                val key = artistSearchKey(credit.substring(start, cuts[index].first))
+                val width = guestWidths[key].orEmpty().firstOrNull { count ->
+                    index + count <= cuts.size && isVerifiedName(credit.substring(start, cuts[index + count - 1].first))
+                } ?: 1
+                index += width
+                val end = cuts[index - 1]
+                start = end.last + 1
+                if (!outer || end.first == credit.length || credit[end.first] == ';') {
+                    add(credit.substring(labelStart, end.first))
+                    labelStart = start
+                }
+            }
+        }
+    }
+
+    fun guests(credit: String): List<String> {
+        if (isVerifiedName(credit)) return listOf(credit)
+        // "&" and "and" also occur in band names. Require evidence for each partner.
+        return splitNames(credit, outer = false).flatMap { item ->
+            val parts = guestSeparator.split(item.trim())
+            if (parts.size > 1 && !isVerifiedName(item) && parts.all { artistSearchKey(it) in independent }) parts
+            else listOf(item)
+        }
+    }
 
     fun members(parts: List<String>): List<String>? {
         if (parts.size != 2 || parts.any(String::isBlank)) return null

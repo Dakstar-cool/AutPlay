@@ -6,6 +6,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PortableAccountDataConvergenceTest {
+    @Test fun activitySurvivesLegacyAliasesButNeverOverridesAnExclusion() {
+        val row = PortableLocalListeningRow(id(10), id(20), id(30), null, null, null, 1, 1000, null,
+            false, "WAVE", "GENERAL", 1001, "sleep", id(31), 7, "MANUAL_NEXT")
+        val codec = PortableAccountDataCodec
+        val wave = codec.listening(row)
+        val old = codec.listening(row.copy(waveActivityId = null, eventId = id(20)))
+        assertTrue("wave_activity" in wave.document)
+        assertEquals(wave, codec.merge(old, wave))
+        assertEquals(wave, codec.merge(wave, old))
+        val private = codec.listening(row.copy(excluded = true))
+        assertFalse("wave_activity" in private.document)
+        assertEquals(private, codec.merge(wave, private))
+        assertEquals(private, codec.merge(private, wave))
+        assertTrue(runCatching { codec.merge(wave, codec.listening(row.copy(waveEndReason = "AUTO"))) }.isFailure)
+    }
+
     @Test fun twoServerCopiesAbsorbRepeatedRoundtripsWithStableHashAndAllAliases() {
         val a = listening(id(10), id(20), id(50), "Zulu", "\uE000", 60000, "SEARCH", "SLEEP", false, 300, listOf("\uE000", "Jazz"))
         val b = listening(id(20), id(30), id(40), "Alpha", "😀", 90000, "ORGANIC", "GENERAL", true, 200, listOf("😀", "Ambient"))
@@ -30,6 +46,29 @@ class PortableAccountDataConvergenceTest {
             put("version", 1); put("updated_at_ms", 0); put("name", "😀".repeat(500)); put("description", JsonNull); put("deleted", false)
         })
         assertEquals(500, playlist.document["name"]!!.jsonPrimitive.content.codePointCount(0, 1000))
+    }
+
+    @Test fun legacyPreferenceEditsKeepTheOriginalLikeAndUnlikeClearsIt() {
+        fun preference(time: Long, state: String = "LIKED", likedAt: Long? = null) =
+            PortableAccountDataCodec.checked(id(10), "PREFERENCE", buildJsonObject {
+                put("version", 1); put("updated_at_ms", time); put("track_key", id(20))
+                put("title", "Favorite"); put("artist", JsonNull); put("rating", JsonNull)
+                put("preference", state); put("excluded_from_taste", time > 10)
+                likedAt?.let { put("liked_at_ms", it) }
+            })
+        val original = preference(10, likedAt = 3)
+        val edit = preference(20)
+        val expected = preference(20, likedAt = 3)
+        assertEquals(expected, PortableAccountDataCodec.merge(original, edit))
+        assertEquals(expected, PortableAccountDataCodec.merge(edit, original))
+        assertEquals(expected, PortableAccountDataCodec.merge(expected, edit))
+        val removed = preference(30, "NEUTRAL")
+        assertEquals(removed, PortableAccountDataCodec.merge(expected, removed))
+        val again = preference(40, likedAt = 40)
+        assertEquals(again, PortableAccountDataCodec.merge(removed, again))
+        assertEquals(again, PortableAccountDataCodec.merge(again, original))
+        assertTrue(runCatching { preference(40, "DISLIKED", 10) }.isFailure)
+        assertTrue(runCatching { preference(40, likedAt = -1) }.isFailure)
     }
 
     private fun listening(event: String, alias: String, track: String, title: String, artist: String, duration: Long,

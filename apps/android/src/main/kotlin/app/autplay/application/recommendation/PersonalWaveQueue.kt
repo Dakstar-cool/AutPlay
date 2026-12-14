@@ -132,7 +132,8 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                     val ranking = remoteRanking ?: cached
                     library.selectSongRefs(owner, database.preferCollections(binding?.userId?.value ?: database.portableAccountDao().scope(owner)?.accountId ?: owner, owner, sampled), now, wave = true,
                         confirmedVariationRecordings = ranking?.confirmedVariations.orEmpty(),
-                        lessFrequentRecordings = ranking?.lessFrequent.orEmpty(), balanceArtists = true).map {
+                        lessFrequentRecordings = ranking?.lessFrequent.orEmpty(), balanceArtists = true,
+                        generalWave = wave.isGeneral).map {
                         NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT")
                     }
                 }
@@ -163,7 +164,8 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
             .mapTo(hashSetOf()) { it.localUserTrackRefId }
         val account = binding?.userId?.value ?: database.portableAccountDao().scope(profile)?.accountId ?: profile
         val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
-        return library.selectSongRefs(profile, preferred, now, wave = true, balanceArtists = true)
+        val ranked = database.rankActivityTracks(profile, genre, preferred, now)
+        return library.selectSongRefs(profile, ranked, now, wave = true, balanceArtists = true)
             .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
     }
 
@@ -218,12 +220,11 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         wave: PersonalWaveSession,
         response: ServerRecommendationResult,
         queued: List<WaveRecordingRow>,
-        previousArtists: List<String?>,
         now: Long,
         queueSize: Int,
     ): List<NewPlaybackQueueEntry> =
         rankedEntries(binding, wave, remoteOrder(response), true, now, queued = queued,
-            previousArtists = previousArtists, queueSize = queueSize)
+            queueSize = queueSize)
 
     private suspend fun cachedOrder(binding: ClientEventBinding, now: Long): WaveOrder? {
         val packs = database.recommendationPackDao().latest(binding.serverProfileId.value, binding.userId.value, 8)
@@ -246,7 +247,6 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         binding: ClientEventBinding, wave: PersonalWaveSession, order: WaveOrder, vaultAvailable: Boolean, now: Long,
         mix: HomeWheelMix? = null,
         queued: List<WaveRecordingRow> = emptyList(),
-        previousArtists: List<String?> = emptyList(),
         queueSize: Int = 0,
     ): List<NewPlaybackQueueEntry> {
         require(order.items.all { it.rank in 1..100 && SECTION.matches(it.section) })
@@ -254,7 +254,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         require(order.items.distinctBy { it.rank }.size == order.items.size)
         val candidates = database.recommendationPackDao().localCandidates(
             binding.serverProfileId.value, binding.userId.value, order.items.map { it.recording.value }, 200,
-            requireDeviceAudio = true,
+            requireDeviceAudio = true, now = now,
         ).filter { (it.isLocallyAvailable || (vaultAvailable && it.hasVaultCandidate)) &&
             !it.excludedFromTaste && it.preference != "DISLIKED" }
         val genreRefs = wave.genre?.let { genre ->
@@ -274,9 +274,11 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val topRecordings = order.items.sortedBy { it.rank }.take((order.items.size + 4) / 5)
             .mapTo(hashSetOf()) { it.recording }
         val topRankedRefs = ranked.filterValues { it.recording in topRecordings }.keys
-        val eligible = database.libraryDao().selectSongRefs(binding.serverProfileId.value, preferred, now, wave = true,
+        val activityOrder = database.rankActivityTracks(binding.serverProfileId.value, wave.genre, preferred, now)
+        val eligible = database.libraryDao().selectSongRefs(binding.serverProfileId.value, activityOrder, now, wave = true,
             confirmedVariationRecordings = order.confirmedVariations, lessFrequentRecordings = order.lessFrequent,
-            previousArtists = previousArtists, queued = queued, queueSize = queueSize, topRankedRefs = topRankedRefs)
+            queued = queued, queueSize = queueSize, topRankedRefs = topRankedRefs,
+            generalWave = wave.isGeneral)
         return buildList {
             for (ref in eligible) {
                 val item = ranked.getValue(ref)

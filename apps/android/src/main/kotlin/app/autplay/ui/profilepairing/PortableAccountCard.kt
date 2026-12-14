@@ -71,7 +71,6 @@ internal fun PortableAccountCard(state: PortableAccountUiState, actions: Portabl
     )
     PreferenceSection(stringResource(R.string.portable_account_title), AutPlayIcon.Profile,
         stringResource(R.string.portable_account_summary), initiallyExpanded = !hasAccount || state.trustedServer || status.recoveryUnsaved) {
-        SecureAccountWindow(needsPassword || recoveryMode || exportedCode.isNotEmpty())
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             status.publicId?.let { Text("@$it", style = MaterialTheme.typography.titleMedium) }
             if (status.recoveryUnsaved) {
@@ -87,6 +86,7 @@ internal fun PortableAccountCard(state: PortableAccountUiState, actions: Portabl
                     }
                 }, enabled = !working && !status.busy) { Text(stringResource(R.string.portable_account_show_code)) }
                 if (exportedCode.isNotEmpty()) {
+                    SecureAccountWindow(true)
                     Text(exportedCode, style = MaterialTheme.typography.bodyMedium)
                     Text(stringResource(R.string.portable_account_code_notice))
                     OutlinedButton(onClick = {
@@ -143,6 +143,7 @@ internal fun PortableAccountCard(state: PortableAccountUiState, actions: Portabl
                     actions.clearRecoveryFile()
                 }, enabled = !working && !status.busy) { Text(stringResource(if (recoveryMode) R.string.portable_account_cancel_recovery else R.string.portable_account_recover)) }
                 if (recoveryMode) {
+                    SecureAccountWindow(true)
                     Text(stringResource(R.string.portable_account_recovery_scope))
                     OutlinedButton(onClick = actions.importRecovery, enabled = !working && !status.busy) {
                         Text(stringResource(if (state.recoveryFileReady) R.string.portable_account_file_ready else R.string.portable_account_import_file))

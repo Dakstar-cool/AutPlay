@@ -60,8 +60,10 @@ def enqueue_playlist_track(
         )
 
 
-def enqueue_collection_tracks(session: Session, owner: UUID, import_job: UUID) -> None:
-    """Queue every distinct named track in one transaction, including large favorites imports."""
+def enqueue_collection_tracks(
+    session: Session, owner: UUID, import_job: UUID, *, artist_playlist: bool = False
+) -> None:
+    """Queue distinct named tracks eligible for the title-based fallback."""
     session.execute(
         text("""
             INSERT INTO jobs.job (job_type,schema_version,user_id,priority,
@@ -75,12 +77,14 @@ def enqueue_collection_tracks(session: Session, owner: UUID, import_job: UUID) -
             WHERE e.import_job_id=:import_job AND j.user_id=:owner AND u.user_id=:owner
               AND u.deleted_at IS NULL AND nullif(btrim(u.raw_title),'') IS NOT NULL
               AND nullif(btrim(u.raw_artist),'') IS NOT NULL
+              AND (NOT :artist_playlist OR nullif(e.raw_payload->'fields'->>'version','') IS NULL)
             ON CONFLICT (idempotency_scope,idempotency_key)
                 WHERE idempotency_key IS NOT NULL DO NOTHING
         """),
         {
             "kind": COLLECTION_TRACK.job_type,
             "version": COLLECTION_TRACK.schema_version,
+            "artist_playlist": artist_playlist,
             "owner": owner,
             "import_job": import_job,
         },
@@ -202,14 +206,18 @@ _MEMBERS = """
       AND p.deleted_at IS NULL AND e.removed_at IS NULL AND u.deleted_at IS NULL
 """
 
+# A ref can have an earlier job from another playlist. All active memberships must allow
+# the title-only fallback. Exact recordings are linked separately during collection projection.
 _COLLECTION_MEMBER = """
     SELECT u.user_track_ref_id AS ref,u.raw_artist AS artist,u.raw_title AS title,
            u.raw_duration_ms AS duration,coalesce(u.recording_id,i.source_recording_id) AS recording
     FROM library.user_track_ref u JOIN account.user_account a USING(user_id)
     LEFT JOIN playlist.imported_track_reference i USING(user_track_ref_id)
     WHERE u.user_id=:owner AND u.deleted_at IS NULL AND a.status='ACTIVE' AND a.deleted_at IS NULL
-      AND EXISTS (
-        SELECT FROM importing.import_entry e JOIN importing.collection_import c USING(import_job_id)
+      AND (
+        SELECT bool_and(c.kind <> 'ARTIST'
+            OR nullif(e.raw_payload->'fields'->>'version','') IS NULL)
+        FROM importing.import_entry e JOIN importing.collection_import c USING(import_job_id)
         WHERE e.user_track_ref_id=u.user_track_ref_id AND c.owner=u.user_id AND c.state='SAVED'
           AND ((c.action='FAVORITES' AND EXISTS (
               SELECT FROM library.user_track_preference pref JOIN library.library_entry l

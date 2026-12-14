@@ -14,6 +14,7 @@ from autplay.entrypoints.profile_pairing_http import create_profile_pairing_rout
 from autplay.runtime.http import install_error_handlers
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from starlette.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parents[3]
 SCHEMAS = ROOT / "contracts" / "profile-pairing" / "v1"
@@ -169,6 +170,45 @@ def test_every_runtime_success_response_matches_its_openapi_schema_and_is_no_sto
         _validate(schema, response.json())
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["pragma"] == "no-cache"
+
+
+@pytest.mark.parametrize(
+    ("field", "schema", "limit"),
+    [("sessions", "session-list.schema.json", 200), ("devices", "device-list.schema.json", 100)],
+)
+def test_profile_lists_fit_android_without_splitting_a_row(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, field: str, schema: str, limit: int
+) -> None:
+    document = _example(schema)
+    first = document[field][0]
+    stamp = "2030-01-03T00:00:00.123456Z"
+    if field == "sessions":
+        oldest = dict(
+            first,
+            current=False,
+            generation=10000,
+            revoked_at=stamp,
+            issued_at="2030-01-02T00:00:00.123456Z",
+            absolute_expires_at="2030-04-01T00:00:00.123456Z",
+        )
+    else:
+        oldest = dict(first, device_name="🎧" * 120, revoked_at=stamp)
+    rows = [
+        first,
+        *[dict(oldest, **{field[:-1] + "_id": str(UUID(int=i))}) for i in range(1, limit)],
+    ]
+    document[field] = rows
+    monkeypatch.setattr(_Service, "list_" + field, lambda *_: document)
+    assert len(JSONResponse(document).body) > 65536
+    response = client.get("/account/" + field)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["pragma"] == "no-cache"
+    assert len(response.content) <= 65536
+    selected = response.json()[field]
+    assert 0 < len(selected) < limit and selected == rows[: len(selected)]
+    assert len(JSONResponse({**document, field: rows[: len(selected) + 1]}).body) > 65536
+    _validate(schema, response.json())
 
 
 def test_developer_mode_is_read_only_and_bound_to_authenticated_device(

@@ -23,14 +23,36 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mp3.Mp3Extractor
+import androidx.media3.extractor.ts.AdtsExtractor
+import androidx.room3.useWriterConnection
+import androidx.room3.withWriteTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.WorkManager
+import androidx.work.await
+import app.autplay.AutPlayRuntime
+import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.testing.XingAudioProvider
+import app.autplay.work.DeferredWorkKind
+import app.autplay.work.DeferredWorkRequest
+import app.autplay.work.DeferredWorkSubject
+import app.autplay.work.uniqueName
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -445,7 +467,354 @@ class PlaybackLoadingRegressionTest {
         assertTrue(readSeekMap(Mp3Extractor()).first.isSeekable)
     }
 
-    private fun readSeekMap(source: DataSource, uri: Uri, extractor: Mp3Extractor): Pair<SeekMap, Long> {
+    private fun adtsRecording(): ByteArray {
+        // One 1024-sample AAC-LC stereo silence frame at 44.1 kHz, including its ADTS header.
+        val frame = byteArrayOf(0xff.toByte(), 0xf1.toByte(), 0x50, 0x80.toByte(), 0x01,
+            0xbf.toByte(), 0xfc.toByte(), 0x21, 0x10, 0x04, 0x60, 0x8c.toByte(), 0x1c)
+        return ByteArray(frame.size * 2_000) { frame[it % frame.size] }
+    }
+
+    @Test fun vaultAudioBuffersBeforeOptionalArtworkIsRequested() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture(1)
+        val bytes = adtsRecording()
+        val ref = UUID.randomUUID().toString()
+        val sha = "a".repeat(64)
+        val path = "/api/v1/music/user-tracks/$ref/artwork/$sha"
+        val coverRequested = CountDownLatch(1)
+        val resolving = CountDownLatch(1)
+        val resolve = CountDownLatch(1)
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path == path) {
+                        coverRequested.countDown()
+                        return MockResponse().setBody("cover")
+                    }
+                    if (request.path.orEmpty().endsWith("/playback-variant")) {
+                        resolving.countDown()
+                        if (!resolve.await(6, TimeUnit.SECONDS)) return MockResponse().setResponseCode(504)
+                        return MockResponse().setBody("""{"audio_variant_id":"${fixture.audioIds.first()}"}""")
+                    }
+                    fixture.remoteEntered.countDown()
+                    if (!fixture.remoteRelease.await(10, TimeUnit.SECONDS)) return MockResponse().setResponseCode(504)
+                    return audioResponse(request, bytes).setHeader("Content-Type", "audio/aac")
+                }
+            }, setOf(path))
+            fixture.start(listOf("remote"))
+            assertTrue("Vault variant lookup started", resolving.await(5, TimeUnit.SECONDS))
+            fixture.await("play requested during variant lookup") { fixture.main {
+                fixture.controller?.playWhenReady == true
+            } }
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val repository = AutPlayRuntime.serverFeatures(context, fixture.binding())
+            val cover = async(start = CoroutineStart.UNDISPATCHED) { repository.metadataArtwork(ref, sha) }
+            assertFalse("artwork overtook variant lookup", coverRequested.await(300, TimeUnit.MILLISECONDS))
+            resolve.countDown()
+            assertTrue("Vault stream opened", fixture.remoteEntered.await(5, TimeUnit.SECONDS))
+            fixture.await("playing requested while the server holds the first audio bytes") { fixture.main {
+                fixture.controller?.let { it.playWhenReady && it.playbackState == Player.STATE_BUFFERING } == true
+            } }
+            assertFalse("artwork overtook blocked audio", coverRequested.await(300, TimeUnit.MILLISECONDS))
+            fixture.remoteRelease.countDown()
+            fixture.await("audio starts") { fixture.main { fixture.controller?.isPlaying == true } }
+            assertEquals("cover", withTimeout(5_000) { cover.await() }.decodeToString())
+        } finally {
+            resolve.countDown()
+            fixture.remoteRelease.countDown()
+            fixture.close()
+        }
+    }
+
+    private suspend fun PlaybackServiceLifecycleTest.Fixture.startVaultTracks(refs: List<String>) {
+        val profile = binding().serverProfileId.value
+        start(List(refs.size) { "vault" }) {
+            // Fixture.start creates an unscoped queue. The service takes the listening
+            // owner from that snapshot, so bind it together with its tracks before playback.
+            database.withWriteTransaction {
+                val queue = database.queueDao()
+                val snapshot = requireNotNull(queue.activeSnapshotOnce())
+                check(snapshot.currentEntryId == entries.first().value)
+                queue.upsertSnapshot(snapshot.copy(serverProfileId = profile))
+                val dao = database.libraryDao()
+                tracks.forEachIndexed { index, id ->
+                    val ref = requireNotNull(dao.trackRef(id))
+                    dao.upsertTrackRef(ref.copy(serverUserTrackRefId = refs[index], serverProfileId = profile))
+                }
+            }
+        }
+    }
+
+    private suspend fun PlaybackServiceLifecycleTest.Fixture.awaitVaultListen(index: Int): String {
+        val owner = binding()
+        var eventId: String? = null
+        await("profile-bound listening session for entry ${index + 1}") {
+            eventId = database.queueDao().activeSnapshotOnce()?.takeIf {
+                it.currentEntryId == entries[index].value && it.activeSessionUserId == owner.userId.value &&
+                    it.activeSessionDeviceId == owner.deviceId.value && it.activeSessionServerProfileId == owner.serverProfileId.value
+            }?.activeListeningEventId
+            eventId != null
+        }
+        return requireNotNull(eventId)
+    }
+
+    private suspend fun PlaybackServiceLifecycleTest.Fixture.closeVaultTracks() {
+        val owner = binding()
+        try {
+            close()
+        } finally {
+            // Profile-bound listens also write the journal and enqueue device sync.
+            val sync = DeferredWorkRequest(
+                DeferredWorkKind.SYNC, DeferredWorkSubject.Device(owner.deviceId), owner.serverProfileId,
+            )
+            WorkManager.getInstance(InstrumentationRegistry.getInstrumentation().targetContext)
+                .cancelUniqueWork(sync.uniqueName()).await()
+            database.useWriterConnection { connection ->
+                for (table in listOf("offline_journal_event", "sync_runtime_status", "sync_bootstrap_state", "sync_cursor")) {
+                    connection.usePrepared("DELETE FROM $table WHERE server_profile_id = ?") {
+                        it.bindText(1, owner.serverProfileId.value)
+                        it.step()
+                    }
+                }
+                connection.usePrepared("DELETE FROM journal_lineage WHERE device_id = ? AND user_id = ?") {
+                    it.bindText(1, owner.deviceId.value)
+                    it.bindText(2, owner.userId.value)
+                    it.step()
+                }
+            }
+        }
+    }
+
+    @Test fun metadataRestartsForTheSameTrackOnlyAfterItsProfileReturns() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture(1)
+        val store = applicationNonSecretSettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        val ref = UUID.randomUUID().toString()
+        val path = "/api/v1/music/user-tracks/$ref/metadata"
+        val requests = AtomicInteger()
+        val bytes = fixtureBytes()
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path != path) return audioResponse(request, bytes)
+                    if (requests.incrementAndGet() == 1) {
+                        fixture.remoteEntered.countDown()
+                        if (!fixture.remoteRelease.await(15, TimeUnit.SECONDS)) return MockResponse().setResponseCode(504)
+                        // Higher revision would overwrite the new title if the old request survived sign-out.
+                        return MockResponse().setBody("""{"revision":3,"state":"READY","fields":{"title":"Old session"}}""")
+                    }
+                    return MockResponse().setBody("""{"revision":2,"state":"READY","fields":{"title":"New session"}}""")
+                }
+            }, setOf(path))
+            fixture.startVaultTracks(listOf(ref))
+            assertTrue("first metadata request", fixture.remoteEntered.await(8, TimeUnit.SECONDS))
+            fixture.awaitVaultListen(0)
+            val owner = store.settings.first()
+            val before = fixture.main { fixture.controller!!.currentPosition }
+            fixture.disconnectProfile()
+            fixture.await("cached audio keeps playing without a profile") { fixture.main {
+                fixture.controller!!.let { it.isPlaying && it.currentPosition > before + 350 }
+            } }
+            assertEquals(1, requests.get())
+            store.update(owner)
+            fixture.await("metadata reloaded for the restored owner") { fixture.main {
+                fixture.controller!!.mediaMetadata.title?.toString() == "New session"
+            } }
+            val position = fixture.main { fixture.controller!!.currentPosition }
+            fixture.remoteRelease.countDown()
+            fixture.await("old response cannot replace the restored title") { fixture.main {
+                fixture.controller!!.let {
+                    it.isPlaying && it.currentPosition > position + 350 && it.mediaMetadata.title?.toString() == "New session"
+                }
+            } }
+            val profile = fixture.binding().serverProfileId.value
+            assertEquals(2L, fixture.database.trackMetadataDao().get(profile, fixture.tracks.single())?.revision)
+            assertEquals(2, requests.get())
+        } finally {
+            fixture.remoteRelease.countDown()
+            fixture.closeVaultTracks()
+        }
+    }
+
+    @Test fun skippedAndDelayedVaultMetadataCannotReplaceTheNextPlayingEntry() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture(3)
+        val profile = fixture.binding().serverProfileId.value
+        val refs = List(3) { UUID.randomUUID().toString() }
+        val metadata = refs.map { "/api/v1/music/user-tracks/$it/metadata" }
+        val requests = CopyOnWriteArrayList<String>()
+        val releaseMetadata = CountDownLatch(1)
+        val replied = CountDownLatch(1)
+        val bytes = fixtureBytes()
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.requestUrl?.encodedPath.orEmpty()
+                    if (path in metadata) {
+                        requests += path
+                        if (path == metadata[1]) {
+                            if (!releaseMetadata.await(15, TimeUnit.SECONDS)) return MockResponse().setResponseCode(504)
+                            replied.countDown()
+                        }
+                        val title = if (path == metadata[2]) "Current audio" else "Stale title"
+                        return MockResponse().setBody("""{"revision":2,"state":"READY","fields":{"title":"$title"}}""")
+                    }
+                    if (path.endsWith(fixture.audioIds.first()) && request.method == "GET") {
+                        fixture.remoteEntered.countDown()
+                        if (!fixture.remoteRelease.await(12, TimeUnit.SECONDS)) return MockResponse().setResponseCode(504)
+                    }
+                    return audioResponse(request, bytes)
+                }
+            }, metadata.toSet())
+            fixture.startVaultTracks(refs)
+            assertTrue("first stream blocked", fixture.remoteEntered.await(5, TimeUnit.SECONDS))
+            fixture.await("waiting for first audio bytes") { fixture.main {
+                fixture.controller!!.let { it.playWhenReady && it.playbackState == Player.STATE_BUFFERING }
+            } }
+            assertTrue(requests.isEmpty())
+            fixture.main { fixture.controller!!.seekToNextMediaItem() }
+            fixture.await("manual skip while buffering") { fixture.main { fixture.controller!!.currentMediaItemIndex == 1 } }
+            fixture.remoteRelease.countDown()
+            val platform = fixture.platformController()
+            fixture.await("second track progresses while its description is pending") { fixture.main {
+                metadata[1] in requests && fixture.controller!!.let {
+                    it.currentMediaItemIndex == 1 && it.isPlaying && it.currentPosition > 250
+                }
+            } }
+            val listen = fixture.awaitVaultListen(1)
+            platform.transportControls.seekTo(39_300)
+            fixture.await("automatic transition and current description before the late response") { fixture.main {
+                fixture.controller!!.let {
+                    it.currentMediaItem?.mediaId == fixture.entries[2].value && it.isPlaying &&
+                        it.mediaMetadata.title?.toString() == "Current audio"
+                }
+            } }
+            val position = fixture.main { fixture.controller!!.currentPosition }
+            releaseMetadata.countDown()
+            assertTrue(replied.await(3, TimeUnit.SECONDS))
+            fixture.await("current title and moving position after the late response") { fixture.main {
+                val title = platform.metadata?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE)
+                fixture.controller!!.let {
+                    it.isPlaying && it.currentPosition > position + 300 && it.currentMediaItemIndex == 2 &&
+                        it.mediaMetadata.title?.toString() == "Current audio" && title == "Current audio"
+                }
+            } }
+            assertEquals(listOf(metadata[1], metadata[2]), requests.toList())
+            assertEquals(null, fixture.database.trackMetadataDao().get(profile, fixture.tracks[0]))
+            fixture.await("second track finalized for its own profile") {
+                fixture.database.historyDao().event(profile, listen)?.localUserTrackRefId == fixture.tracks[1]
+            }
+        } finally {
+            releaseMetadata.countDown()
+            fixture.remoteRelease.countDown()
+            fixture.closeVaultTracks()
+        }
+    }
+
+    @Test fun knownLengthVaultAdtsSupportsSeekingFromTheSystemSession() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture(1)
+        val bytes = adtsRecording()
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    if (request.path.orEmpty().endsWith("/playback-variant")) {
+                        MockResponse().setBody("""{"audio_variant_id":"${fixture.audioIds.first()}"}""")
+                    } else audioResponse(request, bytes).setHeader("Content-Type", "audio/aac")
+            })
+            fixture.start(listOf("remote"))
+            val platform = fixture.platformController()
+            fixture.await("system session can seek the playing ADTS recording") {
+                val actions = platform.playbackState?.actions ?: 0L
+                actions and android.media.session.PlaybackState.ACTION_SEEK_TO != 0L && fixture.main {
+                    val player = requireNotNull(fixture.controller)
+                    player.isPlaying && player.duration in 46_300L..46_600L
+                }
+            }
+            assertTrue(fixture.main { requireNotNull(fixture.controller).currentPosition < 10_000L })
+            platform.transportControls.seekTo(23_000L)
+            fixture.await("playback advances beyond the requested midpoint") { fixture.main {
+                val player = requireNotNull(fixture.controller)
+                player.isPlaying && player.currentPosition in 23_250L..26_000L
+            } }
+        } finally { fixture.close() }
+    }
+
+    /** A supplied QA original never enters the APK. Exercise the service with a range-capable Vault. */
+    @Test fun originalVaultAudioSeeksAndContinuesAcrossTheReportedInterval(): Unit = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val codec = args.getString("originalCodec")
+        org.junit.Assume.assumeTrue(context.packageName == "app.autplay.qa.musicshare" && codec in setOf("aac", "mp3"))
+        val expected = requireNotNull(args.getString("originalDurationMs")).toLong()
+        require(expected in 145_000L..600_000L)
+        val input = File(context.cacheDir, "qa-original.audio")
+        require(input.length() in 1..32L * 1024 * 1024)
+        val bytes = input.readBytes()
+        val sha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        assertEquals(args.getString("originalSha256"), sha)
+        val fixture = PlaybackServiceLifecycleTest.Fixture(1)
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    if (request.path.orEmpty().endsWith("/playback-variant")) {
+                        MockResponse().setBody("""{"audio_variant_id":"${fixture.audioIds.first()}"}""")
+                    } else audioResponse(request, bytes).setHeader("Content-Type", if (codec == "aac") "audio/aac" else "audio/mpeg")
+            })
+            fixture.start(listOf("remote"))
+            val platform = fixture.platformController()
+            fixture.await("original is playing and exposes a seek action") {
+                val actions = platform.playbackState?.actions ?: 0L
+                actions and android.media.session.PlaybackState.ACTION_SEEK_TO != 0L && fixture.main {
+                    val player = requireNotNull(fixture.controller)
+                    player.isPlaying && player.duration > 0
+                }
+            }
+            val duration = fixture.main { requireNotNull(fixture.controller).duration }
+            val id = requireNotNull(PlaybackRuntimeState.state.value.queueEntryId)
+            platform.transportControls.seekTo(128_000L)
+            fixture.await("original seek to 2:08") { fixture.main {
+                val player = requireNotNull(fixture.controller)
+                player.isPlaying && player.currentPosition in 128_000L..131_000L
+            } }
+            fixture.await("original advances beyond 2:17", 15_000) {
+                val state = PlaybackRuntimeState.state.value
+                state.isPlaying && state.positionMs >= 137_000L && state.queueEntryId == id && fixture.main {
+                    val player = requireNotNull(fixture.controller)
+                    player.isPlaying && player.currentMediaItem?.mediaId == id && player.currentPosition >= 137_000L
+                }
+            }
+            val position = fixture.main { requireNotNull(fixture.controller).currentPosition }
+            android.util.Log.i("OriginalAudioQA", "codec=$codec duration=$duration position=$position")
+            assertTrue("Estimated duration $duration, expected $expected", kotlin.math.abs(duration - expected) <= expected / 20)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    @Test fun adtsDurationAndSeekRangeRequireKnownInputLength() {
+        val bytes = adtsRecording()
+        val uri = Uri.parse("memory://fixture.aac")
+        val baseline = readSeekMap(ByteArrayDataSource(bytes), uri, AdtsExtractor()).first
+        assertFalse(baseline.isSeekable)
+        assertEquals(C.TIME_UNSET, baseline.durationUs)
+        for (factory in listOf(playbackExtractorsFactory(), MeasuredAudioExtractors(ServerLoudness(-3.0, .8)))) {
+            fun extractor() = factory.createExtractors(uri, emptyMap()).single { it.underlyingImplementation is AdtsExtractor }
+            val map = readSeekMap(ByteArrayDataSource(bytes), uri, extractor()).first
+            assertTrue(map.isSeekable)
+            assertTrue(map.durationUs in 46_300_000L..46_600_000L)
+            val midpoint = map.getSeekPoints(map.durationUs / 2).first
+            assertEquals(0.5, midpoint.position.toDouble() / bytes.size, 0.001)
+            val data = ByteArrayDataSource(bytes)
+            val unknownLength = object : DataSource by data {
+                override fun open(dataSpec: DataSpec): Long {
+                    data.open(dataSpec)
+                    return C.LENGTH_UNSET.toLong()
+                }
+            }
+            val unknown = readSeekMap(unknownLength, uri, extractor()).first
+            assertFalse(unknown.isSeekable)
+            assertEquals(C.TIME_UNSET, unknown.durationUs)
+        }
+    }
+
+    private fun readSeekMap(source: DataSource, uri: Uri, extractor: Extractor): Pair<SeekMap, Long> {
         var map: SeekMap? = null
         try {
             val input = DefaultExtractorInput(source, 0, source.open(DataSpec(uri)))

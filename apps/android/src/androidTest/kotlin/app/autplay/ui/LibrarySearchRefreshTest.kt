@@ -90,17 +90,17 @@ class LibrarySearchRefreshTest {
         compose.setContent {
             AutPlayTheme {
                 Box(Modifier.width(320.dp)) {
-                    LibraryProductScreen(LibraryScreenUiState(true, emptyList(), importingLocalTrack = importing.value),
+                    LibraryProductScreen(LibraryScreenUiState(true, emptyList(), section = LibrarySection.Overview, importingLocalTrack = importing.value),
                         PaddingValues(), onAddLocal = { imports++ }, onSelect = {}, onRemoveOrRestore = {}, onLike = {})
                 }
             }
         }
-        val toolbar = listOf("library-favorites", "library-device", "library-sort")
+        val toolbar = listOf("library-favorites", "library-device")
             .map { compose.onNodeWithTag(it).assertIsDisplayed().getUnclippedBoundsInRoot() }
         assertTrue(toolbar.zipWithNext().all { (left, right) -> left.right <= right.left && left.top == right.top })
         val search = compose.onNodeWithTag("personal-library-search").getUnclippedBoundsInRoot()
         val tabs = compose.onNodeWithTag("library-sections").getUnclippedBoundsInRoot()
-        assertTrue(search.bottom <= tabs.top && tabs.bottom < toolbar.first().top)
+        assertTrue(search.bottom <= tabs.top && tabs.top <= toolbar.first().top)
         val add = compose.onNodeWithTag("library-import")
         assertTrue(search.right <= add.getUnclippedBoundsInRoot().left)
         compose.onNodeWithTag("library-downloads").assertDoesNotExist()
@@ -360,8 +360,7 @@ class LibrarySearchRefreshTest {
     }
 
     private fun actions(play: (String) -> Unit, select: (String) -> Unit) = CoreProductRouteActions(
-        recommendationVisible = {}, likeRecommendation = {}, dislikeRecommendation = {},
-        retryHome = {}, resumeHomeQueue = {}, openOffline = {}, openProblems = {},
+        resumeHomeQueue = {},
         changeQuery = {}, submitSearch = {}, playSearchResult = {}, changeVaultScope = {}, changeSearchAnchor = {},
         addLocal = {}, selectTrack = select, removeOrRestore = {}, likeTrack = {}, changeLibrarySection = {},
         changeLibrarySort = {}, changeLibraryFilter = {}, openCollection = { _, _ -> }, openDetail = {},

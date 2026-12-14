@@ -4,6 +4,7 @@ import app.autplay.data.local.withDatabaseTimeoutOrNull
 import androidx.room3.withWriteTransaction
 import app.autplay.application.search.refreshTrackSearch
 import app.autplay.application.library.projectMetadata
+import app.autplay.application.recommendation.WaveActivitySignal
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.AppliedServerEventEntity
 import app.autplay.data.local.entity.ArtistCreditProjectionEntity
@@ -444,6 +445,13 @@ class SyncCoordinator(
             database.syncDao().upsertRedirect(AggregateRedirectEntity(profile, event.aggregateType, local, serverId, local, canonical, event.sequence, nowMs()))
             return true
         }
+        // A snapshot can contain only the parent tombstone. A delayed entry must not recreate it.
+        val playlistId = when (event.aggregateType) {
+            "PLAYLIST" -> serverId
+            "PLAYLIST_ENTRY" -> payloadId(event, "server_playlist_id")
+            else -> null
+        }
+        if (playlistId != null && database.syncDao().tombstoneByServerId(profile, "PLAYLIST", playlistId) != null) return true
         val local = localIdFor(binding.serverProfileId.value, event.aggregateType, serverId) ?: adoptServerAggregate(binding, event) ?: return false
         val dirty = isDirty(event.aggregateType, local)
         if (event.aggregateType == "PLAYLIST_ENTRY" && event.operation == "UPSERT") {
@@ -670,7 +678,19 @@ class SyncCoordinator(
             }?.let { database.libraryDao().upsertPreference(it.copy(syncState = "CLEAN")) }
             "USER_TRACK_REF" -> database.libraryDao().trackRef(local)?.let { database.libraryDao().upsertTrackRef(it.copy(serverUserTrackRefId = server ?: it.serverUserTrackRefId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
             "LIBRARY_ENTRY" -> database.libraryDao().entry(local)?.let { database.libraryDao().upsertEntry(it.copy(serverLibraryEntryId = server ?: it.serverLibraryEntryId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
-            "PLAYLIST" -> database.playlistDao().playlist(local)?.let { database.playlistDao().upsertPlaylist(it.copy(serverPlaylistId = server ?: it.serverPlaylistId, serverRowVersion = ack.serverRowVersion ?: it.serverRowVersion, syncState = "CLEAN", serverProfileId = binding.serverProfileId.value)) }
+            "PLAYLIST" -> database.playlistDao().playlist(local)?.let { row ->
+                val dao = database.playlistDao()
+                val profile = binding.serverProfileId.value
+                dao.upsertPlaylist(row.copy(
+                    serverPlaylistId = server ?: row.serverPlaylistId,
+                    serverRowVersion = listOfNotNull(row.serverRowVersion, ack.serverRowVersion).maxOrNull(),
+                    syncState = if (row.lastLocalSequence == event.deviceSequence) "CLEAN" else row.syncState,
+                    serverProfileId = profile,
+                ))
+                if (event.eventType == "AGGREGATE_DELETED" && row.deletedAtMs != null) {
+                    dao.applyPlaylistDeletion(profile, local, row.deletedAtMs, event.deviceSequence)
+                }
+            }
             "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { row ->
                 val version = listOfNotNull(row.serverRowVersion, ack.serverRowVersion).maxOrNull()
                 database.playlistDao().upsertEntry(row.copy(
@@ -832,7 +852,11 @@ class SyncCoordinator(
                     description = root.projectNullableText("description", row.description),
                 ))
             }
-            "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { row -> payloadString(payload, "position_key")?.let { database.playlistDao().upsertEntry(row.copy(positionKey = it, activePositionKey = it)) } }
+            "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.takeIf { it.removedAtMs == null }?.let { row ->
+                payloadString(payload, "position_key")?.let {
+                    database.playlistDao().upsertEntry(row.copy(positionKey = it, activePositionKey = it))
+                }
+            }
         }
         return true
     }
@@ -844,7 +868,13 @@ class SyncCoordinator(
         when (type) {
             "USER_TRACK_REF" -> database.libraryDao().trackRef(local)?.let { database.libraryDao().upsertTrackRef(it.copy(deletedAtMs = now, syncState = "CLEAN", updatedAtMs = now)) }
             "LIBRARY_ENTRY" -> database.libraryDao().entry(local)?.let { database.libraryDao().upsertEntry(it.copy(removedAtMs = now, availabilityStatus = "REMOVED", syncState = "CLEAN", updatedAtMs = now)) }
-            "PLAYLIST" -> database.playlistDao().playlist(local)?.let { database.playlistDao().upsertPlaylist(it.copy(deletedAtMs = now, syncState = "CLEAN", updatedAtMs = now)) }
+            "PLAYLIST" -> database.playlistDao().playlist(local)?.let { row ->
+                val dao = database.playlistDao()
+                val removed = row.deletedAtMs ?: now
+                dao.upsertPlaylist(row.copy(deletedAtMs = removed, syncState = "CLEAN", updatedAtMs = now))
+                dao.applyPlaylistDeletion(row.serverProfileId, local, removed,
+                    row.lastLocalSequence.takeIf { row.deletedAtMs != null })
+            }
             "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { database.playlistDao().upsertEntry(it.copy(removedAtMs = now, activePositionKey = null, syncState = "CLEAN")) }
         }
     }
@@ -880,6 +910,10 @@ class SyncCoordinator(
             track, preference, payloadLong(event.payloadJson, "rating")?.toInt(),
             payloadBoolean(event.payloadJson, "excluded_from_taste") ?: false, "CLEAN", existing?.lastLocalSequence ?: 0,
             payloadLong(event.payloadJson, "updated_at_ms") ?: event.publishedAtMs ?: nowMs(), profile,
+            likedAtMs = if (preference == "LIKED") {
+                payloadLong(event.payloadJson, "liked_at_ms")?.takeIf { it in 0..8_640_000_000_000_000L }
+                    ?: existing?.takeIf { it.preference == "LIKED" }?.likedAtMs
+            } else null,
         ))
         return true
     }
@@ -889,9 +923,11 @@ class SyncCoordinator(
             database.syncDao().isServerEventApplied(profile, event.eventId)) return true
         val library = database.libraryDao()
         val serverRef = payloadString(event.payloadJson, "server_user_track_ref_id")
-        val track = serverRef?.let { library.trackRefByServerId(profile, it)?.localUserTrackRefId }
-            ?: payloadString(event.payloadJson, "local_user_track_ref_id")?.takeIf { local ->
-                val ref = library.trackRef(local)
+        // Before the import ACK, the source phone only knows the local UUID adopted by Sona.
+        val local = payloadString(event.payloadJson, "local_user_track_ref_id")
+        val track = (serverRef ?: local)?.let { library.trackRefByServerId(profile, it)?.localUserTrackRefId }
+            ?: local?.takeIf {
+                val ref = library.trackRef(it)
                 ref?.serverProfileId == profile && (serverRef == null || ref.serverUserTrackRefId == serverRef)
             } ?: return false
         val played = payloadLong(event.payloadJson, "played_ms") ?: return false
@@ -901,6 +937,7 @@ class SyncCoordinator(
         val payload = Json.parseToJsonElement(event.payloadJson).jsonObject
         val attribution = payload["recommendation"] as? JsonObject
         val origin = payloadString(event.payloadJson, "event_origin") ?: "ORGANIC"
+        val wave = WaveActivitySignal.read(payload)
         val surface = app.autplay.application.recommendation.variationSurface(origin,
             attribution?.get("surface")?.jsonPrimitive?.contentOrNull, payloadString(event.payloadJson, "variation_surface") == "personal_wave")
         database.historyDao().insertOnce(app.autplay.data.local.entity.ListeningEventEntity(
@@ -909,7 +946,9 @@ class SyncCoordinator(
             origin, payloadString(event.payloadJson, "context") ?: "GENERAL",
             attribution?.get("recommendation_request_id")?.jsonPrimitive?.contentOrNull, payloadString(event.payloadJson, "explicit_feedback") ?: "NONE",
             payloadBoolean(event.payloadJson, "excluded_from_taste") ?: false, "CLEAN", received, recommendationAttributionJson = attribution?.toString(), serverProfileId = profile,
-            variationSurface = surface, variationKind = payloadString(event.payloadJson, "variation_kind")))
+            variationSurface = surface, variationKind = payloadString(event.payloadJson, "variation_kind"),
+            waveActivityId = wave?.id, waveSessionId = wave?.sessionId,
+            waveMetadataRevision = wave?.metadataRevision, waveEndReason = wave?.endReason))
         return true
     }
 

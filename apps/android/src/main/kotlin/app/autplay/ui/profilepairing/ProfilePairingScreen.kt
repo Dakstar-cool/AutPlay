@@ -1,20 +1,22 @@
 package app.autplay.ui.profilepairing
 
-import app.autplay.ui.AutPlayDialog
-
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
-import android.view.WindowManager
 import app.autplay.R
+import app.autplay.application.accountrecovery.AccountDeletionSourceState
+import app.autplay.application.accountrecovery.AccountRecoveryRecipientState
+import app.autplay.application.profilepairing.AdmissionState
 import app.autplay.application.profilepairing.PairingFailure
 import app.autplay.application.profilepairing.PairingState
 import app.autplay.application.publicaccess.PublicAccountRegistrationState
 import app.autplay.application.publicaccess.AccountInvitation
 import app.autplay.application.publicaccess.OwnerProvisioningUiState
+import app.autplay.application.selfpairing.SelfPairingRecipientState
+import app.autplay.application.selfpairing.SelfPairingSourceState
+import app.autplay.ui.AutPlayDialog
 import app.autplay.ui.AutPlayIcon
 import app.autplay.ui.AutPlayPlatformIcon
 import app.autplay.ui.AutPlayTokens
+import app.autplay.ui.SecureAccountWindow
+import app.autplay.ui.secureAccountInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,7 +33,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -42,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -63,7 +63,6 @@ internal data class ProfilePairingUiState(
     val pendingSyncCount: Int = 0,
     val syncAttentionCount: Int = 0,
     val devices: List<app.autplay.application.profilepairing.DeviceSummary> = emptyList(),
-    val sessions: List<String> = emptyList(),
     /** Runtime-owned trust gate; no enrollment bearer entry is rendered before trust confirmation. */
     val trustConfirmed: Boolean = false,
     val localDataChoiceRequired: Boolean = false,
@@ -214,9 +213,7 @@ internal fun ProfilePairingScreen(
     ) || selfPairingBlocksFirstBind(state.selfPairing) || accountRecoveryBlocksFirstBind(state.accountRecovery) ||
         accountDeletionBlocksFirstBind(state.accountDeletion)
 
-    SecureWindowWhileVisible(
-        enabled = pendingConfirmation != null || requiresSecureProfileWindow(state, publicInvitationDocument.isNotBlank()),
-    )
+    SecureAccountWindow(requiresSecureProfileWindow(state, publicInvitationDocument.isNotEmpty()))
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -327,7 +324,7 @@ internal fun ProfilePairingScreen(
                 OutlinedTextField(
                     value = invitation,
                     onValueChange = { invitation = it.take(4096) },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().secureAccountInput(invitation.isNotEmpty()),
                     label = { Text(stringResource(R.string.profile_enrollment_invitation)) },
                     supportingText = { Text(stringResource(R.string.profile_invitation_hint)) },
                     singleLine = true,
@@ -413,29 +410,21 @@ internal fun ProfilePairingScreen(
 internal fun requiresSecureProfileWindow(
     state: ProfilePairingUiState,
     hasTypedPublicInvitation: Boolean = false,
-): Boolean =
-    (state.pairing is PairingState.AwaitingTrust && state.trustConfirmed) ||
-        state.accountRecovery?.recipient?.let { it != app.autplay.application.accountrecovery.AccountRecoveryRecipientState.Idle } == true ||
-        accountDeletionBlocksFirstBind(state.accountDeletion) ||
-        state.accountDeletion?.cancellation?.recipient?.let { it != app.autplay.application.accountrecovery.AccountRecoveryRecipientState.Idle } == true ||
-        state.pairing is PairingState.AwaitingConfirmation ||
-        state.pairing is PairingState.ExchangingInvitation ||
-        state.invitationManagement?.createdSecret != null ||
-        state.ownerProvisioning?.shownInvitation != null ||
-        state.selfPairing?.let {
-            it.source != app.autplay.application.selfpairing.SelfPairingSourceState.Idle ||
-                it.recipient != app.autplay.application.selfpairing.SelfPairingRecipientState.Idle
-        } == true ||
-        state.admission?.admission is app.autplay.application.profilepairing.AdmissionState.AwaitingComparison || hasTypedPublicInvitation ||
-        when (state.publicAccountRegistration) {
-            is PublicAccountRegistrationState.Importing,
-            is PublicAccountRegistrationState.CheckingDiscovery,
-            is PublicAccountRegistrationState.AwaitingTrust,
-            is PublicAccountRegistrationState.AwaitingConfirmation,
-            is PublicAccountRegistrationState.Redeeming,
-            -> true
-            else -> false
-        }
+): Boolean {
+    val source = state.selfPairing?.source as? SelfPairingSourceState.Ready
+    fun pendingCommit(recovery: AccountRecoveryUiState?) =
+        (recovery?.recipient as? AccountRecoveryRecipientState.Blocked)?.commitPending == true
+
+    // A completed or unavailable pairing is just a status. Input fields and dialogs protect themselves.
+    return source?.qrPayload != null || source?.status?.state == "CLAIMED" ||
+        state.selfPairing?.recipient is SelfPairingRecipientState.WaitingForApproval ||
+        (state.selfPairing?.recipient as? SelfPairingRecipientState.Blocked)?.pending == true ||
+        state.admission?.admission is AdmissionState.AwaitingComparison ||
+        state.ownerProvisioning?.let { it.available && it.shownInvitation != null } == true ||
+        (state.accountDeletion?.source as? AccountDeletionSourceState.Blocked)?.pending == true ||
+        pendingCommit(state.accountRecovery) || pendingCommit(state.accountDeletion?.cancellation) ||
+        hasTypedPublicInvitation || state.publicAccountRegistration is PublicAccountRegistrationState.Importing
+}
 
 @Composable
 private fun PublicAccountRegistrationPanel(
@@ -467,7 +456,7 @@ private fun PublicAccountRegistrationPanel(
                     OutlinedTextField(
                         value = invitationDocument,
                         onValueChange = onInvitationDocumentChanged,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().secureAccountInput(invitationDocument.isNotEmpty()),
                         label = { Text(stringResource(R.string.profile_account_invite_document)) },
                         supportingText = { Text(stringResource(R.string.profile_account_invite_manual_hint)) },
                         visualTransformation = PasswordVisualTransformation(),
@@ -654,15 +643,6 @@ private fun TrustEvidence(snapshot: app.autplay.application.profilepairing.Pairi
     )
 }
 
-/**
- * Temporarily protects the one-time enrollment bearer and an issuer's shown-once secret from
- * screenshots/recents previews. A pre-existing FLAG_SECURE is preserved for its original owner.
- */
-@Composable
-private fun SecureWindowWhileVisible(enabled: Boolean) {
-    app.autplay.ui.SecureAccountWindow(enabled)
-}
-
 @Composable
 private fun ExistingLocalDataChoiceDialog(
     onChoice: (ExistingLocalDataChoice) -> Unit,
@@ -820,6 +800,7 @@ private fun InvitationManagement(
     state.createdSecret?.let { secret ->
         var showManualSecret by remember(secret) { mutableStateOf(false) }
         AutPlayDialog(
+            secure = true,
             onDismissRequest = { if (!busy) onDismissCreated() },
             title = { Text(stringResource(R.string.profile_invitation_created_title)) },
             text = {
@@ -864,6 +845,9 @@ private fun PairingProgress(message: Int, onCancel: () -> Unit) {
     OutlinedButton(onClick = onCancel) { Text(stringResource(R.string.profile_cancel)) }
 }
 
+private fun installationLabel(device: app.autplay.application.profilepairing.DeviceSummary): String =
+    listOfNotNull(device.label, device.registered, device.deviceId.value.takeLast(6)).joinToString(" · ")
+
 @Composable
 private fun ConnectedProfile(
     state: ProfilePairingUiState,
@@ -896,7 +880,7 @@ private fun ConnectedProfile(
             Text(stringResource(R.string.device_other_installations, others.size))
         }
         if (otherDevicesExpanded) others.forEach { device ->
-            val label = listOfNotNull(device.label, device.registered, device.deviceId.value.takeLast(6)).joinToString(" · ")
+            val label = installationLabel(device)
             if (state.portableAccount?.status?.publicId == null) Text(label)
             else Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Text(label, Modifier.weight(1f))
@@ -905,20 +889,29 @@ private fun ConnectedProfile(
             }
         }
         selectedDevice?.let { device ->
-            app.autplay.ui.SecureAccountWindow(true)
             ProfileActionConfirmation(ProfileRemoteAction.REVOKE_CURRENT_DEVICE, true, state.accountLabel,
-                listOfNotNull(device.label, device.registered).joinToString(" · "), { selectedDevice = null },
+                installationLabel(device), { selectedDevice = null },
                 onConfirm = { login, password -> actions.portableAccount.revokeOtherDevice(device.deviceId, login, password).also { if (it) selectedDevice = null } },
                 otherDevice = true)
         }
     }
-    if (state.sessions.isNotEmpty()) {
-        var showSessions by remember { mutableStateOf(false) }
+    val authorizations = state.devices.sumOf { it.authorizationCount }
+    if (authorizations > 0) {
+        var showSessions by remember(state.devices) { mutableStateOf(false) }
         androidx.compose.material3.TextButton(onClick = { showSessions = !showSessions }) {
-            Text(stringResource(R.string.device_session_count, stringResource(R.string.profile_connected_sessions), state.sessions.size))
+            Text(stringResource(R.string.device_session_count, stringResource(R.string.profile_connected_sessions), authorizations))
         }
-        if (showSessions) state.sessions.groupingBy { it }.eachCount().forEach { (name, count) ->
-            Text(stringResource(R.string.device_session_count, name, count))
+        if (showSessions) {
+            Text(stringResource(R.string.profile_authorizations_explained), style = MaterialTheme.typography.bodyMedium)
+            state.devices.filter { it.authorizationCount > 0 }.sortedByDescending { it.current }.forEach { device ->
+                val label = if (device.current) stringResource(R.string.device_this_phone, device.label)
+                    else installationLabel(device)
+                Text(stringResource(R.string.device_session_count, label, device.authorizationCount))
+                device.lastSeenAtMs?.let { time ->
+                    val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(time))
+                    Text(stringResource(R.string.device_last_seen, date), style = MaterialTheme.typography.bodySmall)
+                }
+            }
         }
     }
     Text(stringResource(R.string.profile_local_data_preserved))
@@ -957,6 +950,7 @@ private fun ProfileActionConfirmation(
     var failed by remember { mutableStateOf(false) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     AutPlayDialog(
+        secure = passwordRequired,
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(stringResource(if (otherDevice) R.string.device_disconnect else action.confirmTitleRes())) },
         text = {

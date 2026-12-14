@@ -84,6 +84,7 @@ class SocialPublicIdTest {
     @Test fun `lookup cannot create a friendship or send a request until explicitly instructed`() {
         val port = PublicIdTestPort().apply { found = SocialResult.Success(card) }
         val runtime = runtime(port)
+        runtime.refreshSnapshot()
         runtime.lookupPublicId("@ALICE")
         assertEquals("alice", port.lastLookup)
         assertEquals(PublicIdLookupState.Found("alice", card), runtime.state.value.publicIdLookup)
@@ -96,6 +97,64 @@ class SocialPublicIdTest {
         assertFalse(runtime.state.value.snapshot.friends.any { it.status == FriendshipStatus.FRIEND })
     }
 
+    @Test fun `a lookup cannot send before the first snapshot or after a failed refresh`() {
+        val port = PublicIdTestPort().apply { found = SocialResult.Success(card) }
+        val runtime = runtime(port)
+        runtime.lookupPublicId("alice")
+        runtime.sendFoundFriendRequest()
+        assertTrue(port.commands.isEmpty())
+
+        runtime.refreshSnapshot()
+        assertTrue(runtime.state.value.snapshotLoaded)
+        port.snapshotResult = SocialResult.Failure("server_unavailable")
+        runtime.refreshSnapshot()
+        runtime.sendFoundFriendRequest()
+        assertTrue(port.commands.isEmpty())
+        assertEquals("server_unavailable", runtime.state.value.errorCode)
+
+        port.snapshotResult = SocialResult.Success(SocialSnapshot())
+        runtime.refreshSnapshot()
+        assertTrue(port.commands.isEmpty())
+        runtime.sendFoundFriendRequest()
+        assertEquals(FriendshipAction.SEND_REQUEST, port.commands.single().action)
+    }
+
+    @Test fun `sending from a lookup respects both pending directions until the last deadline`() {
+        var now = java.time.Instant.parse("2026-10-07T12:00:00Z").toEpochMilli()
+        val pending = SocialSnapshot(friends = listOf(
+            FriendSummary(ACCOUNT_ID, "Alice", FriendshipStatus.PENDING_INBOUND, requestExpiresAt = "2026-10-07T12:00:01Z"),
+            FriendSummary(ACCOUNT_ID, "Alice", FriendshipStatus.PENDING_OUTBOUND, requestExpiresAt = "2026-10-07T12:00:02Z"),
+        ))
+        val port = PublicIdTestPort().apply {
+            found = SocialResult.Success(card)
+            snapshotResult = SocialResult.Success(pending)
+        }
+        val runtime = runtime(port, nowMs = { now })
+        runtime.refreshSnapshot()
+        runtime.lookupPublicId("alice")
+        now += 1_000
+        runtime.sendFoundFriendRequest()
+        assertTrue(port.commands.isEmpty())
+        now += 1_000
+        assertEquals(pending, runtime.state.value.snapshot)
+        runtime.sendFoundFriendRequest()
+        assertEquals(FriendshipAction.SEND_REQUEST, port.commands.single().action)
+    }
+
+    @Test fun `an older server's outbound request without an expiry still prevents a duplicate`() {
+        val port = PublicIdTestPort().apply {
+            found = SocialResult.Success(card)
+            snapshotResult = SocialResult.Success(SocialSnapshot(friends = listOf(
+                FriendSummary(ACCOUNT_ID, "Alice", FriendshipStatus.PENDING_OUTBOUND),
+            )))
+        }
+        val runtime = runtime(port)
+        runtime.refreshSnapshot()
+        runtime.lookupPublicId("alice")
+        runtime.sendFoundFriendRequest()
+        assertTrue(port.commands.isEmpty())
+    }
+
     @Test fun `lookup of an incoming request does not auto accept or send an opposite request`() {
         val port = PublicIdTestPort().apply {
             found = SocialResult.Success(card)
@@ -106,7 +165,7 @@ class SocialPublicIdTest {
         runtime.lookupPublicId("alice")
         runtime.sendFoundFriendRequest()
         assertTrue(port.commands.isEmpty())
-        runtime.acceptFriend(ACCOUNT_ID)
+        runtime.acceptFriend(runtime.state.value.snapshot.friends.single())
         assertEquals(FriendshipAction.ACCEPT_REQUEST, port.commands.single().action)
     }
 
@@ -139,8 +198,9 @@ class SocialPublicIdTest {
         assertNull(parseSocialContactCardInput(original.asJson().toString().replace("studio", "studio".repeat(40))))
     }
 
-    private fun runtime(port: SocialPort, candidate: String? = null) = SocialRuntime(
+    private fun runtime(port: SocialPort, candidate: String? = null, nowMs: () -> Long = System::currentTimeMillis) = SocialRuntime(
         ServerProfileId("22222222-2222-4222-8222-222222222222"), port, CoroutineScope(Dispatchers.Unconfined),
+        nowMs = nowMs,
         initialPublicIdCandidate = candidate,
     )
 

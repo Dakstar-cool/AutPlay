@@ -7,6 +7,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -14,10 +16,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.application.social.ContactCard
 import app.autplay.application.social.SocialRuntime
 import app.autplay.application.social.SocialRuntimeState
+import app.autplay.application.social.forDisplay
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.wave.WaveCoordinator
 import app.autplay.data.settings.NonSecretSettings
@@ -27,10 +31,7 @@ import app.autplay.ui.UiDestination
 import app.autplay.ui.social.SocialActions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
-import org.unifiedpush.android.connector.UnifiedPush
 
 internal data class MainSocialUi(val runtime: SocialRuntime?, val state: SocialRuntimeState)
 
@@ -40,12 +41,10 @@ internal fun rememberMainSocialUi(
     settings: NonSecretSettings,
     waveCoordinator: WaveCoordinator?,
     navigation: AutPlayNavigationState,
-    pendingSocialOpen: MutableStateFlow<UiDestination?>?,
 ): MainSocialUi {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val socialScope = remember(binding, settings.serverBaseUrl, waveCoordinator) {
+    val socialScope = remember(binding, settings.serverBaseUrl, settings.accountSignedOut, waveCoordinator) {
         CoroutineScope(scope.coroutineContext + kotlinx.coroutines.SupervisorJob(scope.coroutineContext[kotlinx.coroutines.Job]))
     }
     DisposableEffect(socialScope) {
@@ -55,66 +54,66 @@ internal fun rememberMainSocialUi(
         mutableStateOf<SocialRuntime?>(null)
     }
     LaunchedEffect(socialScope) {
-        socialRuntime = if (binding == null || settings.serverBaseUrl == null) null else runCatching {
+        socialRuntime = if (binding == null || settings.serverBaseUrl == null || settings.accountSignedOut) null else runCatching {
             AutPlayRuntime.socialRuntime(context, binding, socialScope) { roomId ->
                 socialScope.launch { waveCoordinator?.join(roomId) }
             }
         }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
     }
-    val emptySocialState = remember(settings.pendingPublicId) {
-        flowOf(SocialRuntimeState(
-            publicIdRegistration = settings.pendingPublicId
-                ?.let { app.autplay.application.social.normalizeSocialPublicId(it) }
-                ?.let { app.autplay.application.social.PublicIdRegistrationState.Pending(it) }
-                ?: app.autplay.application.social.PublicIdRegistrationState.Missing,
-        ))
-    }
-    val socialState by (socialRuntime?.state ?: emptySocialState).collectAsState(
-        initial = SocialRuntimeState(),
-    )
-    LaunchedEffect(binding?.serverProfileId, settings.accountSignedOut) {
-        val profile = binding?.serverProfileId?.value ?: return@LaunchedEffect
-        if (!settings.accountSignedOut && WavePushRegistration(context, profile).enabled &&
-            UnifiedPush.getAckDistributor(context) != null
-        ) UnifiedPush.register(context, instance = profile)
-    }
-    LaunchedEffect(socialRuntime, lifecycleOwner) {
-        val runtime = socialRuntime ?: return@LaunchedEffect
-        runtime.load()
-        runtime.loadProfileStatisticsSettings()
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                runtime.heartbeatWhileActive()
-                runtime.refreshSnapshot()
-                delay(60_000L)
-            }
-        }
-    }
-    LaunchedEffect(binding, socialRuntime, lifecycleOwner, context) {
-        val profile = binding?.serverProfileId?.value ?: return@LaunchedEffect
-        val runtime = socialRuntime ?: return@LaunchedEffect
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            runtime.state.collect { state ->
-                if (state.snapshotLoaded) {
-                    publishWaveInvitationNotification(context, profile, state.snapshot.receivedInvitations)
-                    publishFriendRequestNotifications(context, profile, state.snapshot.friends)
-                }
-            }
-        }
-    }
-    LaunchedEffect(navigation, pendingSocialOpen, socialRuntime) {
-        val runtime = socialRuntime ?: return@LaunchedEffect
-        pendingSocialOpen?.collect { destination ->
-            if (destination != null && pendingSocialOpen.compareAndSet(destination, null)) {
-                navigation.navigate(destination)
-                runtime.refreshSnapshot()
-            }
-        }
-    }
+    val socialState = rememberSocialState(socialRuntime, settings.pendingPublicId)
+    ObserveSocialForeground(socialRuntime)
     LaunchedEffect(navigation, socialState.acceptedRoomId) {
         if (socialState.acceptedRoomId != null) navigation.navigate(UiDestination.WaveRooms)
     }
     return MainSocialUi(socialRuntime, socialState)
+}
+
+@Composable
+internal fun ObserveSocialForeground(socialRuntime: SocialRuntime?) {
+    val runtime = socialRuntime ?: return
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(runtime, lifecycleOwner) {
+        val polling = lifecycleOwner.lifecycleScope.launch {
+            runtime.loadPublicId()
+            runtime.loadProfileStatisticsSettings()
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                try {
+                    runtime.resumeSnapshots()
+                    while (true) {
+                        runtime.heartbeatWhileActive()
+                        delay(60_000L)
+                        runtime.refreshSnapshot()
+                    }
+                } finally {
+                    runtime.pauseSnapshots()
+                }
+            }
+        }
+        onDispose { polling.cancel() }
+    }
+}
+
+/** Reset the collection before the first frame with a different server or account. */
+@Composable
+internal fun rememberSocialState(runtime: SocialRuntime?, pendingPublicId: String?): SocialRuntimeState = key(runtime) {
+    val state = runtime?.state?.collectAsState()?.value ?: remember(pendingPublicId) {
+        SocialRuntimeState(
+            publicIdRegistration = pendingPublicId
+                ?.let { app.autplay.application.social.normalizeSocialPublicId(it) }
+                ?.let { app.autplay.application.social.PublicIdRegistrationState.Pending(it) }
+                ?: app.autplay.application.social.PublicIdRegistrationState.Missing,
+        )
+    }
+    var expiryTick by remember { mutableIntStateOf(0) }
+    val display = remember(state.snapshot, state.snapshotLoaded, expiryTick) {
+        state.snapshot.forDisplay(state.snapshotLoaded, System.currentTimeMillis())
+    }
+    LaunchedEffect(display.nextExpiryMs, expiryTick) {
+        val deadline = display.nextExpiryMs ?: return@LaunchedEffect
+        delay((deadline - System.currentTimeMillis()).coerceAtLeast(1L))
+        expiryTick++
+    }
+    state.copy(snapshot = display.snapshot)
 }
 
 internal fun mainSocialActions(
@@ -132,6 +131,7 @@ internal fun mainSocialActions(
         socialRuntime?.load()
         sharedWaveControls?.refresh()
     },
+    refreshInvitations = { socialRuntime?.refreshSnapshot() },
     openPersonalWave = sharedWaveControls?.let { it::openFriend },
     personalWaveLabel = { friendId -> sharedWaveControls?.friendLabel(friendId) ?: R.string.shared_wave_title },
     submitPublicId = submit@{ value ->

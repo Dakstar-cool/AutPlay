@@ -319,14 +319,63 @@ def test_s1c_never_reactivates_guest_or_presence_tracking() -> None:
     contact = load(SCHEMAS / "contact-card.schema.json")
     assert contact["x-autplay-signature-domain"] == "autplay:s1c:social-contact-card:v1\\n"
     snapshot = load(SCHEMAS / "social-snapshot.schema.json")
-    for field in ("friends", "incoming_requests", "outgoing_requests", "blocked"):
+    for field in ("friends", "blocked"):
         assert snapshot["properties"][field]["$ref"] == "#/$defs/accounts"
+    for field in ("incoming_requests", "outgoing_requests"):
+        assert snapshot["properties"][field]["$ref"] == "#/$defs/requests"
+    assert snapshot["$defs"]["requests"]["maxItems"] == 100
+    assert snapshot["properties"]["push_origin"] == {"type": "null"}
     for field in ("sent_room_invitations", "received_room_invitations"):
         assert snapshot["properties"][field]["$ref"] == "#/$defs/invitations"
     assert snapshot["$defs"]["accounts"]["maxItems"] == 100
     assert snapshot["$defs"]["invitations"]["maxItems"] == 100
     assert "device_id" not in json.dumps(snapshot)
     assert load(EVENT)["x-autplay-implementation-status"] == "DRAFT_NOT_IMPLEMENTED"
+
+
+def test_snapshot_accepts_bounded_request_deadlines_only_in_request_lists() -> None:
+    schema = load(SCHEMAS / "social-snapshot.schema.json")
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+    snapshot = next(
+        row["instance"]
+        for row in load(FIXTURES / "schema-examples.json")["examples"]
+        if row["schema"] == "social-snapshot.schema.json"
+    )
+    request = {
+        **snapshot["friends"][0],
+        "request_id": "22222222-2222-4222-8222-222222222222",
+        "expires_at": "2026-12-12T03:00:00+00:00",
+    }
+    snapshot.update(incoming_requests=[request], outgoing_requests=[request], push_origin=None)
+    validator.validate(snapshot)
+    legacy = snapshot["friends"][0]
+    validator.validate({**snapshot, "outgoing_requests": [legacy]})
+    snapshot["supports_expected_request_id"] = True
+    validator.validate(snapshot)
+    for field in ("friends", "blocked"):
+        assert not validator.is_valid({**snapshot, field: [request]})
+    for field in ("incoming_requests", "outgoing_requests"):
+        assert not validator.is_valid({**snapshot, field: [legacy]})
+        assert not validator.is_valid({**snapshot, field: [request] * 101})
+        assert not validator.is_valid({**snapshot, field: [{**request, "expires_at": "bad"}]})
+    assert not validator.is_valid({**snapshot, "push_origin": "https://example.invalid"})
+
+
+def test_only_friend_request_decisions_can_require_a_specific_request() -> None:
+    validator = Draft202012Validator(
+        load(SCHEMAS / "friendship-command.schema.json"), format_checker=FormatChecker()
+    )
+    target = {
+        "operation_id": "11111111-1111-4111-8111-111111111111",
+        "target_account_id": "22222222-2222-4222-8222-222222222222",
+    }
+    bound = {**target, "expected_request_id": "33333333-3333-4333-8333-333333333333"}
+    for action in ("ACCEPT_REQUEST", "DECLINE_REQUEST", "CANCEL_REQUEST"):
+        validator.validate({**target, "action": action})
+        validator.validate({**bound, "action": action})
+        assert not validator.is_valid({**bound, "action": action, "expected_request_id": "bad"})
+    for action in ("BLOCK_USER", "REMOVE_FRIEND", "UNBLOCK_USER"):
+        assert not validator.is_valid({**bound, "action": action})
 
 
 def test_s1b_security_freeze_preserves_server_derived_and_exact_key_boundaries() -> None:

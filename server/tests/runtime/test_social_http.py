@@ -18,6 +18,15 @@ OWNER = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
 
 
 class Service:
+    unregistered: list[Principal]
+
+    def __init__(self) -> None:
+        self.unregistered = []
+
+    def unregister_wave_push(self, principal: Principal, now: datetime) -> dict[str, bool]:
+        self.unregistered.append(principal)
+        return {"registered": False}
+
     settings_body: dict[str, object] | None = None
     profile_statistics_settings_body: dict[str, object] | None = None
     profile_statistics_denied = False
@@ -125,6 +134,29 @@ def _client(service: Service) -> TestClient:
     return TestClient(app)
 
 
+def test_retired_push_rejects_registration_and_allows_repeated_device_cleanup() -> None:
+    service = Service()
+    client = _client(service)
+    rejected = client.put(
+        "/social/wave-push",
+        json={
+            "endpoint": "https://push.example.test/topic",
+            "public_key": "p" * 87,
+            "auth": "s" * 22,
+        },
+    )
+    assert rejected.status_code == 410
+    assert rejected.json()["error"]["code"] == "wave_push_unavailable"
+    assert "push.example.test" not in rejected.text
+    assert not service.unregistered
+    for _ in range(2):
+        response = client.delete("/social/wave-push")
+        assert response.status_code == 200
+        assert response.json() == {"registered": False}
+        assert response.headers["cache-control"] == "no-store"
+    assert service.unregistered == [OWNER, OWNER]
+
+
 def test_snapshot_static_presence_route_and_exact_private_settings() -> None:
     service = Service()
     client = _client(service)
@@ -162,6 +194,31 @@ def test_snapshot_static_presence_route_and_exact_private_settings() -> None:
         ).status_code
         == 422
     )
+
+
+def test_request_decision_id_is_optional_strict_and_preserves_legacy_receipt_body() -> None:
+    class Capture(Service):
+        def command(
+            self, principal: Principal, body: dict[str, object], now: datetime
+        ) -> dict[str, object]:
+            return body
+
+    client = _client(Capture())
+    path = "/social/friendships/commands"
+    legacy = {
+        "operation_id": str(uuid4()),
+        "action": "ACCEPT_REQUEST",
+        "target_account_id": str(uuid4()),
+    }
+    assert client.post(path, json=legacy).json() == {**legacy, "contact_card": None}
+    for action in ("ACCEPT_REQUEST", "DECLINE_REQUEST", "CANCEL_REQUEST"):
+        command = {**legacy, "action": action, "expected_request_id": str(uuid4())}
+        assert client.post(path, json=command).json() == {**command, "contact_card": None}
+    for invalid in (None, "", "wrong"):
+        assert client.post(path, json={**legacy, "expected_request_id": invalid}).status_code == 422
+    for action in ("REMOVE_FRIEND", "SEND_REQUEST", "BLOCK_USER", "UNBLOCK_USER"):
+        invalid_command = {**legacy, "action": action, "expected_request_id": str(uuid4())}
+        assert client.post(path, json=invalid_command).status_code == 422
 
 
 def test_active_room_block_exposes_only_bounded_count() -> None:

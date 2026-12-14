@@ -53,6 +53,7 @@ from autplay.domain.jobs import JobKey, RetryableJobError
 from autplay.domain.original_artwork import original_artwork_source
 from autplay.domain.resource_admission import AcquisitionClaim, ResourceAdmissionError
 from autplay.domain.track_metadata import (
+    AUDIO_MOOD_VERSION,
     MUZMO_PLACEHOLDER_ARTWORK_SHA256,
     FieldEvidence,
     MetadataCandidate,
@@ -66,12 +67,24 @@ from autplay.ports.jobs import EnqueueJob
 from autplay.ports.track_metadata import TrackLoudness
 
 METADATA_JOB = JobKey("music.metadata.enrich", 1)
+# Independent of AUDIO_MOOD_VERSION. Updating mood analysis must not trigger a library sweep.
 METADATA_ENRICHMENT_VERSION = 3
 
 
 def acquisition_sha256(document: dict[str, Any]) -> str:
     """A worker result belongs to the acquisition evidence it actually observed."""
     return hashlib.sha256(rfc8785.dumps(document.get("acquisition_evidence", {}))).hexdigest()
+
+
+def _finish_acquisition_refresh(row: TrackMetadataRow) -> None:
+    # An older job may finish after a new publication, even with identical native tags.
+    if row.document.get("mood_analysis_generation") == row.generation + 1:
+        return
+    row.document = {
+        **row.document,
+        "processed_acquisition_sha256": acquisition_sha256(row.document),
+        "acquisition_refresh_pending": False,
+    }
 
 
 def _group_locked(group: dict[str, object] | None) -> bool:
@@ -144,7 +157,7 @@ class TrackMetadataService:
             for key, proof in provenance.items()
             if proof.get("source") == "SOURCE_NATIVE"
             and not proof.get("locked")
-            and key != "genres"
+            and key not in {"genres", "moods"}
         }
         row.document = {
             **row.document,
@@ -382,6 +395,8 @@ class TrackMetadataService:
             return
         TrackMetadataService._activate_staged_acquisition(session, ref, row)
         if not row.document.get("pending_acquisition_id"):
+            # Only the next job for this verified publication may request audio analysis.
+            row.document = {**row.document, "mood_analysis_generation": row.generation + 1}
             publish_metadata_revision(session, ref, row)
 
     def accept_acquisition(
@@ -451,6 +466,7 @@ class TrackMetadataService:
                 session.add(row)
             changed = self._set_acquisition_evidence(row, normalized)
             if new or changed:
+                row.document = {**row.document, "mood_analysis_generation": row.generation + 1}
                 job = session.get(JobRow, row.job_id) if row.job_id else None
                 if job is None or job.state in {"COMPLETED", "FAILED", "CANCELLED"}:
                     self._enqueue(session, ref, row, row.document.get("selection"))
@@ -579,6 +595,7 @@ class TrackMetadataService:
                     selection if action == "SELECT" else row.document.get("selection"),
                     interactive=True,
                 )
+                row.document = {**row.document, "mood_analysis_generation": row.generation}
             self._publish(session, ref, row, operation_id=operation_id, digest=digest)
             return metadata_view(row)
 
@@ -789,11 +806,7 @@ class TrackMetadataService:
                     if row.document.get("worker_acquisition_sha256") == acquisition_sha256(
                         row.document
                     ):
-                        row.document = {
-                            **row.document,
-                            "processed_acquisition_sha256": acquisition_sha256(row.document),
-                            "acquisition_refresh_pending": False,
-                        }
+                        _finish_acquisition_refresh(row)
                     self._publish(session, ref, row)
 
     @staticmethod
@@ -810,8 +823,17 @@ class TrackMetadataService:
         # New rows must satisfy constraints when enqueue performs its database flush.
         row.revision = max(1, row.revision)
         row.state, row.error_code = "QUEUED", None
+        document = dict(row.document)
+        # A previous job (even one with identical empty tags) cannot acknowledge this job.
+        document.pop("worker_acquisition_sha256", None)
+        if (
+            document.get("acquisition_refresh_pending")
+            and document.get("mood_analysis_generation") == row.generation - 1
+        ):
+            # A replacement for a job lost before the handler started inherits its request.
+            document["mood_analysis_generation"] = row.generation
         row.document = {
-            **row.document,
+            **document,
             "selection": selection,
             "enrichment_version": METADATA_ENRICHMENT_VERSION,
         }
@@ -903,6 +925,8 @@ class TrackMetadataService:
         explicit_selection: bool = False,
         audio_variant_id: UUID | None = None,
         loudness: TrackLoudness | None = None,
+        inferred_moods: tuple[str, ...] | None = None,
+        catalogue_moods: tuple[str, str, tuple[str, ...]] | None = None,
         album_group: dict[str, object] | None = None,
         expected_acquisition_sha256: str | None = None,
         clear_album_group: bool = False,
@@ -925,6 +949,19 @@ class TrackMetadataService:
                 document = dict(row.document)
                 if document.get("audio_variant_id") != str(audio_variant_id):
                     document.pop("loudness_v1", None)
+                    document.pop("audio_moods_v1", None)
+                    document.pop("audio_mood_version", None)
+                    document.pop("audio_mood_generation", None)
+                    proof = document.get("provenance", {}).get("moods", {})
+                    if proof.get("source") == "EMBEDDED" and not proof.get("locked"):
+                        for name in ("fields", "provenance"):
+                            document[name] = {
+                                k: v for k, v in document[name].items() if k != "moods"
+                            }
+                if inferred_moods is not None:
+                    document["audio_moods_v1"] = list(inferred_moods)
+                    document["audio_mood_version"] = AUDIO_MOOD_VERSION
+                    document["audio_mood_generation"] = generation
                 document["audio_variant_id"] = str(audio_variant_id)
                 if loudness is not None and evidence is not None:
                     document["loudness_v1"] = {
@@ -958,7 +995,10 @@ class TrackMetadataService:
                         for key, old in previous.provenance.items()
                         if not old.locked
                         and (
-                            (old.source == "SOURCE_NATIVE" and (key != "genres" or key in fields))
+                            (
+                                old.source == "SOURCE_NATIVE"
+                                and (key not in {"genres", "moods"} or key in fields)
+                            )
                             or (
                                 old.source == "MUSICBRAINZ"
                                 and (
@@ -1004,7 +1044,7 @@ class TrackMetadataService:
                     )
                 if explicit_selection:
                     old = document_from(row)
-                    for tag in ("genres", "composer"):
+                    for tag in ("genres", "moods", "composer"):
                         if tag in fields or tag not in old.fields:
                             continue
                         if tag == "composer" and old.provenance[tag].source not in {
@@ -1048,6 +1088,17 @@ class TrackMetadataService:
                         **row.document,
                         "native_acquisition_sha256": acquisition_sha256(row.document),
                     }
+            if catalogue_moods is not None:
+                source, identity, labels = catalogue_moods
+                observed = {
+                    **row.document.get("catalogue_moods_v1", {}),
+                    source: {
+                        "id": identity,
+                        "labels": list(labels),
+                        "version": AUDIO_MOOD_VERSION,
+                    },
+                }
+                row.document = {**row.document, "catalogue_moods_v1": observed}
             if performance is not None and performance.get("recording_id") == document_from(
                 row
             ).fields.get("mb_recording_id"):
@@ -1154,11 +1205,7 @@ class TrackMetadataService:
             if state is not None:
                 row.state = state
                 if state in {"READY", "REVIEW", "NOT_FOUND", "FAILED"}:
-                    row.document = {
-                        **row.document,
-                        "processed_acquisition_sha256": acquisition_sha256(row.document),
-                        "acquisition_refresh_pending": False,
-                    }
+                    _finish_acquisition_refresh(row)
             row.error_code = error_code
             self._publish(session, ref, row)
             if self.execution is not None:

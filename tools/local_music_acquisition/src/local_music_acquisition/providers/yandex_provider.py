@@ -20,9 +20,11 @@ from typing import Any
 import requests
 import ymd.core as ymd_core
 from Crypto.Cipher import AES
-from yandex_music import Album, Client, Track
+from yandex_music import Album, Client, Label, Major, Track
 from yandex_music.exceptions import UnauthorizedError, YandexMusicError
 
+from ..acquisition_policy import album_edit_conflict
+from ..matching import recording_identity
 from ..models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMiss
 from ..source_metadata import native_metadata
 from .jamendo import sanitize_filename
@@ -88,18 +90,144 @@ def _load_token(path: Path) -> str:
 
 
 def _track_matches(track: Track, *, artist: str, title: str) -> bool:
+    if track.version is not None and not isinstance(track.version, str):
+        return False
     if not isinstance(track.title, str) or _title_identity(
         track.title,
         getattr(track, "version", None),
     ) != _title_identity(title):
         return False
-    names = track.artists_name()
-    if not names or any(not isinstance(name, str) for name in names):
+    names = _artist_names(track.artists)
+    if not names:
         return False
-    requested = _identity(artist)
-    possible_artists = {_identity(name) for name in names}
-    possible_artists.add(_identity(" ".join(names)))
-    return requested in possible_artists
+    credited = {_identity(a.name) for a in track.artists}
+    return (
+        "" not in credited
+        and len(credited) == len(track.artists)
+        and recording_identity(names, "") == recording_identity(artist, "")
+    )
+
+
+def _albums(track: Track, requested: str | None) -> list[Album]:
+    if not isinstance(track.albums, list) or not all(isinstance(a, Album) for a in track.albums):
+        return []
+    return [
+        a
+        for a in track.albums
+        if not requested
+        or (isinstance(a.title, str) and _identity(a.title) == _identity(requested))
+    ]
+
+
+def _compatible_album(album: Album, title: str, requested: str | None) -> bool:
+    versions = _title_identity(title).versions
+    if album.version and (
+        not isinstance(album.version, str) or _identity(album.version) not in versions
+    ):
+        return False
+    return not album_edit_conflict(album.title, title, requested)
+
+
+def _credits(artists: object) -> tuple[tuple[str, str], ...]:
+    if not isinstance(artists, list) or not _artist_names(artists):
+        return ()
+    credits = []
+    for artist in artists:
+        identity = str(getattr(artist, "id", ""))
+        if not re.fullmatch(r"[1-9][0-9]*", identity):
+            return ()
+        credits.append((identity, _identity(artist.name)))
+    return tuple(sorted(credits))
+
+
+def _publisher(value: object) -> bool:
+    return (
+        isinstance(value, (Label, Major))
+        and type(value.id) is int
+        and value.id > 0
+        and isinstance(value.name, str)
+        and _identity(value.name) not in ("", "noname", "unknown")
+        and (not isinstance(value, Label) or value.type in (None, "musical"))
+    )
+
+
+def _published_edition(track: Track, item: PlaylistItem) -> bool:
+    # A provider-linked label on the artist's own release is evidence for ranking only.
+    # Search has neither an official flag nor a stream codec/bitrate.
+    albums = _albums(track, item.album)
+    if len(albums) != 1 or track.available is not True:
+        return False
+    album = albums[0]
+    return (
+        type(album.id) is int
+        and album.id > 0
+        and isinstance(album.title, str)
+        and bool(_identity(album.title))
+        and album.available is not False
+        and album.type in (None, "album", "single")
+        and album.meta_type in (None, "music")
+        and _credits(album.artists) == _credits(track.artists)
+        and (
+            _publisher(track.major)
+            or (isinstance(album.labels, list) and any(map(_publisher, album.labels)))
+        )
+    )
+
+
+def _select_track(results: list[Any], item: PlaylistItem) -> Track:
+    exact: list[Track] = []
+    for track in results:
+        if not isinstance(track, Track) or not _track_matches(
+            track, artist=item.artist, title=item.title
+        ):
+            continue
+        if (
+            track.available is False
+            or track.error is not None
+            or track.state is not None
+            or track.type not in (None, "music")
+            or track.track_source is not None
+            or track.substituted is not None
+            or track.user_info is not None
+            or track.can_publish is not None
+            or track.filename is not None
+            or track.desired_visibility is not None
+        ):
+            continue
+        duration = track.duration_ms
+        expected = item.expected_duration_seconds
+        if expected is not None and not (
+            type(duration) is int and duration > 0 and abs(duration / 1000 - expected) <= 2
+        ):
+            continue
+        albums = _albums(track, item.album)
+        if (item.album and not albums) or any(
+            album.error is not None or not _compatible_album(album, item.title, item.album)
+            for album in albums
+        ):
+            continue
+        exact.append(track)
+    if not exact:
+        raise ProviderMiss("yandex", "exact_match_not_found")
+    if len(exact) == 1:
+        return exact[0]
+    # A stronger release must never break ties between namesakes or different recordings.
+    credits = {_credits(track.artists) for track in exact}
+    durations = [t.duration_ms for t in exact if type(t.duration_ms) is int and t.duration_ms > 0]
+    if (
+        len(credits) == 1
+        and () not in credits
+        and len(durations) == len(exact)
+        and max(durations) - min(durations) <= 2000
+        and all(
+            t.explicit is exact[0].explicit and t.content_warning == exact[0].content_warning
+            for t in exact
+        )
+    ):
+        preferred = [track for track in exact if _published_edition(track, item)]
+        if len(preferred) == 1:
+            return preferred[0]
+    raise ProviderMiss("yandex", "ambiguous_match")
 
 
 def _validate_audio(path: Path, suffix: str, *, deadline: float) -> None:
@@ -323,17 +451,7 @@ class YandexProvider:
         results = getattr(getattr(search, "tracks", None), "results", None)
         if not isinstance(results, list):
             raise ProviderFailure(self.name, "search_response_invalid")
-        exact = [
-            track
-            for track in results[: self._search_limit]
-            if isinstance(track, Track)
-            and _track_matches(track, artist=item.artist, title=item.title)
-        ]
-        if not exact:
-            raise ProviderMiss(self.name, "exact_match_not_found")
-        if len(exact) != 1:
-            raise ProviderMiss(self.name, "ambiguous_match")
-        match = exact[0]
+        match = _select_track(results[: self._search_limit], item)
         try:
             downloadable = ymd_core.to_downloadable_track(
                 match, self._quality, output_directory / "download"
@@ -377,6 +495,9 @@ class YandexProvider:
             self.name,
             _content_ref(destination),
             identity_version=" / ".join(version) or None,
+            expected_duration_seconds=match.duration_ms / 1000
+            if type(match.duration_ms) is int and match.duration_ms > 0
+            else None,
             source_metadata=_native_metadata(match, item.album),
         )
 
@@ -396,18 +517,7 @@ def _native_metadata(track: Track, requested_album: str | None) -> dict[str, obj
         "title": title,
         "artist": _artist_names(track.artists),
     }
-    albums = (
-        track.albums
-        if isinstance(track.albums, list)
-        and all(isinstance(album, Album) for album in track.albums)
-        else []
-    )
-    if requested_album and len(albums) > 1:
-        albums = [
-            a
-            for a in albums
-            if isinstance(a.title, str) and _identity(a.title) == _identity(requested_album)
-        ]
+    albums = _albums(track, requested_album)
     images: list[dict[str, object]] = []
     album_id = None
     if len(albums) == 1:

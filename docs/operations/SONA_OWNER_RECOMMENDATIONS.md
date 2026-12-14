@@ -37,6 +37,50 @@ Connected `cpu-baseline:4` requests use the latest qualifying start in the owner
 score addition falls linearly from 0.30 to 0.15 at 24 hours, then to zero at 72 hours. The input
 snapshot freezes the age for replay. Offline packs retain their regular ranking.
 
+## Artist coverage after a bulk import
+
+AutPlay 1.1.7 pairs input snapshot schema 6 with the existing `cpu-baseline:5`
+pipeline. The snapshot still contains at most 1024 recordings. For connected
+requests, recent qualifying Favorites plays take priority. Within the remaining
+space, selection reserves up to one page (100 recordings) for different artists,
+then fills the snapshot by addition time with recording ID as the tie-breaker.
+Offline capture uses the same reserve without the short-term Favorites signal.
+The existing starter-artist pass can still reorder and trim the selection.
+
+The reserve takes the newest eligible recording per credit. For complete credits,
+it groups candidates by the first artist ID. A credit with an unconfirmed member
+keeps its own credit ID, so it cannot displace the lead artist's solo entry in
+that step. Credits without members use the normalized name when known and the
+credit ID otherwise.
+
+The reserve checks up to 200 representatives using the ranker's rules for duos.
+Two billing orders of an exclusive duo share one slot. This requires at least
+two distinct release groups and no independent billing in the catalog.
+An independent solo recording can rule out a duo even outside the owner's
+library. Other collaborations keep the first artist as the representative.
+A continuation skips queued recordings when assigning reserve slots. They can
+still carry history in ordinary slots and remain excluded from the final results.
+
+The database checks audio evidence for up to 1124 candidates before trimming
+to 1024. The extra 100 slots cover the reserve. An offline request drops the
+priority of a reserved VAULT recording unless the owner has a matching review
+and verified audio. The mandatory owner, identity, availability and exclusion
+checks still run in the pipeline. A full page of playable results depends on
+the eligible tracks.
+
+The ranker, repeat caps and public pack format are unchanged. Retained requests
+replay with their original snapshot and manifest. The 1.1.6 snapshot reader
+recognizes schemas 1–5. After a server rollback it treats schema 6 input as
+unavailable for algorithmic replay. Exact replay of the retained result still
+works. Keep the matching 1.1.7 reader for recomputation and leave the stored
+schema and hash intact. Migration `0090_track_liked_at` also refuses a
+downgrade once like dates are present. Preserve the current database and
+use a verified pre-upgrade backup if a return to 1.1.6 is required. Run
+[`test_recommendation_runtime.py`](../../server/tests/postgresql/test_recommendation_runtime.py)
+for the 1024-recording import, continuation and replay across versions, and
+[`test_recommendation_owner_policy.py`](../../server/tests/postgresql/test_recommendation_owner_policy.py)
+for the verified owner upload and loss of availability.
+
 ## Local checks for Sona training input
 
 Run this from the repository root with the locked server environment. The tests use generated

@@ -9,12 +9,14 @@ from uuid import UUID, uuid4, uuid7
 
 import pytest
 from autplay.adapters.postgresql.models import (
+    ArtistRow,
     DeviceRow,
     OfflineRecommendationPackRow,
     RecommendationInputSnapshotRow,
     RecommendationItemRow,
     RecommendationPipelineVersionRow,
     RecommendationRequestRow,
+    ReleaseGroupRow,
     UserAccountRow,
 )
 from autplay.adapters.postgresql.recommendations import (
@@ -24,6 +26,7 @@ from autplay.adapters.postgresql.recommendations import (
 from autplay.application.recommendations import (
     RecommendationService,
     StaticRecommendationVersionRegistry,
+    baseline_pipeline_definition,
 )
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.recommendations import (
@@ -31,11 +34,14 @@ from autplay.domain.recommendations import (
     RecommendationSurface,
     ReplayInputUnavailable,
 )
+from autplay.entrypoints.composition import build_recommendation_service
 from psycopg import Error as PsycopgError
 from sqlalchemy import create_engine, select, text, update
 from sqlalchemy import event as sa_event
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+
+from .test_recommendation_credits import _credit, _recording
 
 
 def _principal(session: Session, name: str) -> Principal:
@@ -435,6 +441,269 @@ def test_snapshot_limit_selects_the_same_recent_5000_recordings(database_url: st
             document = row.snapshot_document
             assert isinstance(document, dict)
             assert document["selection_policy"] == "most_recent_added_then_recording_id_v1"
+    finally:
+        engine.dispose()
+
+
+def test_v6_continuation_replenishes_the_reserve_after_a_full_page(
+    database_url: str,
+) -> None:
+    engine = create_engine(database_url)
+    try:
+        sessions = sessionmaker(engine, expire_on_commit=False)
+        with sessions.begin() as session:
+            owner = _principal(session, "bulk-continuation")
+            _seed_many_candidates(session, owner, count=1224)
+            session.execute(
+                text(
+                    "INSERT INTO catalog.artist_credit "
+                    "(artist_credit_id, display_name, normalized_name) "
+                    "SELECT uuidv7(), 'older-' || n, 'older-' || n "
+                    "FROM p11_candidates WHERE n <= 200"
+                )
+            )
+            session.execute(
+                text(
+                    "UPDATE catalog.recording r SET artist_credit_id = a.artist_credit_id "
+                    "FROM p11_candidates p JOIN catalog.artist_credit a "
+                    "ON a.normalized_name = 'older-' || p.n "
+                    "WHERE r.recording_id = p.recording_id AND p.n <= 200"
+                )
+            )
+        service = build_recommendation_service(engine)
+        query = RecommendationQuery(
+            owner.user_id, RecommendationSurface.RECOMMENDATIONS, limit=100, seed=19
+        )
+        first = service.recommend(query)
+        queued = tuple(item.recording_id for item in first.items)
+        assert len(set(queued)) == query.limit
+        continuation = service.recommend(replace(query, excluded_recording_ids=queued))
+        following = {item.recording_id for item in continuation.items}
+        assert len(following) == query.limit
+        assert following.isdisjoint(queued)
+        request_id = continuation.request.recommendation_request_id
+        assert service.exact_replay(owner.user_id, request_id) == continuation
+        assert service.algorithmic_replay(owner.user_id, request_id) == continuation
+    finally:
+        engine.dispose()
+
+
+def test_v6_reserves_one_place_for_both_orders_of_an_exclusive_duo(database_url: str) -> None:
+    engine = create_engine(database_url)
+    try:
+        sessions = sessionmaker(engine)
+        a, b = sorted((uuid4(), uuid4()))
+        with sessions.begin() as session:
+            owner = _principal(session, "duo-reserve")
+            oldest = _seed_many_candidates(session, owner, count=1024 + 99)
+            for artist, label in ((a, "A"), (b, "B")):
+                session.add(
+                    ArtistRow(
+                        artist_id=artist,
+                        name=label,
+                        normalized_name=label.lower(),
+                        sort_name=label,
+                        identity_status="ACTIVE",
+                    )
+                )
+            session.flush()
+            ab = _credit(session, (a, "PRIMARY"), (b, "PRIMARY"))
+            ba = _credit(session, (b, "PRIMARY"), (a, "PRIMARY"))
+            for credit, title in ((ab, "First"), (ba, "Second")):
+                session.add(
+                    ReleaseGroupRow(
+                        artist_credit_id=credit,
+                        title=title,
+                        normalized_title=title.lower(),
+                        primary_type="EP",
+                    )
+                )
+            session.execute(
+                text(
+                    "UPDATE catalog.recording r SET artist_credit_id = "
+                    "CASE WHEN p.n % 2 = 0 THEN :ab ELSE :ba END "
+                    "FROM p11_candidates p WHERE r.recording_id = p.recording_id AND p.n > 99"
+                ),
+                {"ab": ab, "ba": ba},
+            )
+            split = text(
+                "WITH older AS (INSERT INTO catalog.artist_credit "
+                "(artist_credit_id, display_name, normalized_name) "
+                "SELECT uuidv7(), 'older-' || n, 'older-' || n FROM p11_candidates WHERE n <= 99 "
+                "RETURNING artist_credit_id, normalized_name) "
+                "UPDATE catalog.recording r SET artist_credit_id = o.artist_credit_id "
+                "FROM p11_candidates p JOIN older o ON o.normalized_name = 'older-' || p.n "
+                "WHERE r.recording_id = p.recording_id RETURNING r.recording_id"
+            )
+            alternatives = set(session.scalars(split))
+            assert len(alternatives) == 99 and oldest in alternatives
+
+        runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="6")
+        until = datetime.now(UTC) + timedelta(days=1)
+
+        def check_reserve(expected: set[UUID], acts: set[str]) -> None:
+            plain = runtime.capture(owner.user_id, retained_until=until)
+            favorites = runtime.capture(
+                owner.user_id, retained_until=until, include_short_term_interest=True
+            )
+            assert plain.tracks == favorites.tracks
+            assert len({t.recording_id for t in plain.tracks}) == 1024
+            recent = [t for t in plain.tracks if t.recording_id not in alternatives]
+            assert {t.artist_key for t in recent} == {str(ab), str(ba)}
+            assert {t.diversity_artist_key for t in recent} == acts
+            assert alternatives.intersection(t.recording_id for t in plain.tracks) == expected
+
+        check_reserve(alternatives, {f"duo:{a}:{b}"})
+        # A solo credit outside this library breaks exclusivity across the catalog.
+        with sessions.begin() as session:
+            _recording(session, _credit(session, (a, "PRIMARY")))
+        check_reserve(alternatives - {oldest}, {str(a), str(b)})
+    finally:
+        engine.dispose()
+
+
+def test_v6_keeps_solo_credit_when_a_guest_is_provisional(database_url: str) -> None:
+    engine = create_engine(database_url)
+    try:
+        sessions = sessionmaker(engine)
+        lead, guest = uuid4(), uuid4()
+        with sessions.begin() as session:
+            owner = _principal(session, "guest-reserve")
+            oldest = _seed_many_candidates(session, owner, count=1025)
+            for artist, status in ((lead, "ACTIVE"), (guest, "PROVISIONAL")):
+                session.add(
+                    ArtistRow(
+                        artist_id=artist,
+                        name="Artist",
+                        normalized_name="artist",
+                        sort_name="Artist",
+                        identity_status=status,
+                    )
+                )
+            session.flush()
+            solo = _credit(session, (lead, "PRIMARY"))
+            shared = _credit(session, (lead, "PRIMARY"), (guest, "FEATURED"))
+            session.execute(
+                text(
+                    "UPDATE catalog.recording r SET artist_credit_id = "
+                    "CASE WHEN p.n = 1 THEN :solo ELSE :shared END "
+                    "FROM p11_candidates p WHERE r.recording_id = p.recording_id"
+                ),
+                {"solo": solo, "shared": shared},
+            )
+
+        runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="6")
+        until = datetime.now(UTC) + timedelta(days=1)
+
+        def capture() -> dict[UUID, str]:
+            plain = runtime.capture(owner.user_id, retained_until=until)
+            favorites = runtime.capture(
+                owner.user_id, retained_until=until, include_short_term_interest=True
+            )
+            assert plain.tracks == favorites.tracks
+            keys = {t.recording_id: t.diversity_artist_key or t.artist_key for t in plain.tracks}
+            assert len(keys) == 1024
+            return keys
+
+        # Incomplete credits fall back to their own ID, not to the first member.
+        pending = capture()
+        assert pending.get(oldest) == str(lead)
+        assert set(pending.values()) == {str(lead), str(shared)}
+
+        with sessions.begin() as session:
+            row = session.get(ArtistRow, guest)
+            assert row is not None
+            row.identity_status = "ACTIVE"
+        # Both credits now rank under the same lead. The 1024 newest tracks win.
+        confirmed = capture()
+        assert oldest not in confirmed
+        assert set(confirmed.values()) == {str(lead)}
+    finally:
+        engine.dispose()
+
+
+def test_v6_snapshot_keeps_older_artists_and_replays_v5_after_bulk_import(
+    database_url: str,
+) -> None:
+    engine = create_engine(database_url)
+    try:
+        sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+        with sessions.begin() as session:
+            owner = _principal(session, "bulk-import")
+            _seed_many_candidates(session, owner, count=1084)
+            # The 60 oldest recordings predate a single artist's 1024-track import.
+            session.execute(
+                text(
+                    "INSERT INTO catalog.artist_credit "
+                    "(artist_credit_id, display_name, normalized_name) "
+                    "SELECT uuidv7(), 'other-' || n, 'other-' || n "
+                    "FROM p11_candidates WHERE n <= 60"
+                )
+            )
+            split = text(
+                "UPDATE catalog.recording r SET artist_credit_id = a.artist_credit_id "
+                "FROM p11_candidates p JOIN catalog.artist_credit a "
+                "ON a.normalized_name = 'other-' || p.n "
+                "WHERE r.recording_id = p.recording_id AND p.n <= 60 RETURNING r.recording_id"
+            )
+            alternatives = set(session.scalars(split))
+            assert len(alternatives) == 60
+
+        uid = owner.user_id
+        query = RecommendationQuery(uid, RecommendationSurface.RECOMMENDATIONS, limit=50, seed=19)
+        legacy = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="5")
+        previous = RecommendationService(
+            snapshots=legacy,
+            traces=legacy,
+            registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition("5")),
+            ids=uuid7,
+            clock=lambda: datetime.now(UTC),
+            atomic_writer=legacy,
+        ).recommend(query)
+        old_id = previous.request.snapshot.snapshot_id
+        original = legacy.load(uid, old_id)
+        assert original is not None and original.policy_version == "5"
+        assert len(original.tracks) == 1024
+        assert alternatives.isdisjoint(track.recording_id for track in original.tracks)
+        assert len(previous.items) == 2
+
+        service = build_recommendation_service(engine)
+        runtime = SqlAlchemyRecommendationRuntime(sessions, snapshot_policy_version="6")
+        first = service.recommend(query)
+        assert first.request.pipeline == previous.request.pipeline
+        online = runtime.load(uid, first.request.snapshot.snapshot_id)
+        assert online is not None and online.policy_version == "6"
+        assert len(online.tracks) == 1024
+        assert alternatives <= {track.recording_id for track in online.tracks}
+        # Without a Favorites event the offline capture should select the same universe.
+        offline = runtime.capture(
+            uid,
+            retained_until=datetime.now(UTC) + timedelta(days=1),
+            include_short_term_interest=False,
+        )
+        assert offline.policy_version == "6"
+        assert offline.tracks == online.tracks
+        repeated = service.recommend(query)
+        assert repeated.items == first.items
+        digest = online.reference.input_snapshot_sha256
+        assert repeated.request.snapshot.input_snapshot_sha256 == digest
+
+        queued = tuple(item.recording_id for item in first.items)
+        assert len(queued) == len(set(queued)) == query.limit
+        assert len(set(queued) - alternatives) <= 2
+        continuation = service.recommend(replace(query, excluded_recording_ids=queued))
+        remaining = {item.recording_id for item in continuation.items}
+        assert len(remaining) == len(continuation.items)
+        assert remaining.isdisjoint(queued)
+        assert alternatives <= set(queued) | remaining
+        assert len(remaining - alternatives) <= 2
+        continuation_id = continuation.request.recommendation_request_id
+        assert service.algorithmic_replay(uid, continuation_id) == continuation
+
+        request_id = previous.request.recommendation_request_id
+        assert runtime.load(uid, old_id) == original
+        assert service.exact_replay(uid, request_id) == previous
+        assert service.algorithmic_replay(uid, request_id) == previous
     finally:
         engine.dispose()
 

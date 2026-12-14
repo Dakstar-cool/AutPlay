@@ -18,6 +18,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
+from .acquisition_policy import album_edit_conflict
 from .download_index import DownloadIndex
 from .edge_silence import trim_download_edges
 from .matching import candidate_matches
@@ -170,6 +171,24 @@ def queue_status(root: Path) -> dict[str, Any]:
     }
 
 
+def _source_matches(item: PlaylistItem, fields: dict[str, Any], duration: object) -> bool:
+    return (
+        fields.get("mb_recording_id", item.catalogue_id) == item.catalogue_id
+        and not album_edit_conflict(fields.get("album"), item.title, item.album)
+        and candidate_matches(
+            {"track": fields.get("title"), "artist": fields.get("artist")},
+            artist=item.artist,
+            title=item.title,
+        )
+        and item.expected_duration_seconds is not None
+        and isinstance(duration, (int, float))
+        and not isinstance(duration, bool)
+        and math.isfinite(duration)
+        and duration > 0
+        and abs(duration - item.expected_duration_seconds) <= 2
+    )
+
+
 def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[str, dict[str, Any]]:
     document = _load(root)
     output = output if output is not None else Path(document["output"])
@@ -190,12 +209,7 @@ def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[s
         if not all(isinstance(fields.get(name), str) for name in ("title", "artist")):
             continue
         measured = receipt.get("source_duration_seconds", receipt.get("duration_seconds"))
-        if (
-            not isinstance(measured, (int, float))
-            or isinstance(measured, bool)
-            or not math.isfinite(measured)
-            or measured <= 0
-        ):
+        if not isinstance(measured, (float, int)) or not _source_matches(item, fields, measured):
             continue
         result[item.catalogue_id] = {
             "sha256": receipt["sha256"],
@@ -235,17 +249,7 @@ class _VerifiedProvider:
             if item.catalogue_id is not None:
                 fields = evidence.get("fields") if evidence is not None else None
                 duration = receipt["duration_seconds"]
-                if (
-                    not isinstance(fields, dict)
-                    or not candidate_matches(
-                        {"track": fields.get("title"), "artist": fields.get("artist")},
-                        artist=item.artist,
-                        title=item.title,
-                    )
-                    or item.expected_duration_seconds is None
-                    or not isinstance(duration, (int, float))
-                    or abs(duration - item.expected_duration_seconds) > 2
-                ):
+                if not isinstance(fields, dict) or not _source_matches(item, fields, duration):
                     raise ProviderMiss(self.name, "exact_match_not_found")
             path = directory / str(receipt["filename"])
             if trim_download_edges(path, self.max_bytes):

@@ -137,13 +137,21 @@ internal fun PlaylistMetadataActions(
         )
     }
     if (deleteDialog) {
-        AutPlayDialog(
-            onDismissRequest = { deleteDialog = false },
-            text = { Text(text.confirmDelete) },
-            confirmButton = { Button(onClick = { actions.delete(playlistId); deleteDialog = false }) { Text(text.delete) } },
-            dismissButton = { OutlinedButton(onClick = { deleteDialog = false }) { Text(text.cancel) } },
-        )
+        ConfirmPlaylistDeletion(name, text, { deleteDialog = false }) { actions.delete(playlistId) }
     }
+}
+
+@Composable
+internal fun ConfirmPlaylistDeletion(
+    name: String, text: ManualPlaylistText, dismiss: () -> Unit, delete: () -> Unit,
+) {
+    AutPlayDialog(
+        onDismissRequest = dismiss,
+        title = { Text(name) },
+        text = { Text(text.confirmDelete) },
+        confirmButton = { Button(onClick = { dismiss(); delete() }) { Text(text.delete) } },
+        dismissButton = { OutlinedButton(onClick = dismiss) { Text(text.cancel) } },
+    )
 }
 
 /** Target chooser used when adding a selected track; callers must provide the exact playlist ID. */

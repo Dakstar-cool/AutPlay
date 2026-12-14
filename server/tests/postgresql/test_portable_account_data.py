@@ -128,12 +128,21 @@ def test_two_signed_in_devices_share_one_portable_preference(
         data = PortableAccountDataService(account.sessions)
         original_time = datetime.now(UTC) - timedelta(minutes=5)
         original = preference(track, original_time, "LIKED")
+        original["document"]["liked_at_ms"] = 1_577_836_800_000
         independent = preference(distinct_track, original_time, "LIKED")
         data.put(first, {"account_id": str(owner), "records": [original, independent]})
         baseline = data.get(second, "records", EPOCH, UUID(int=0))
         assert baseline["records"] == [original, independent]
 
         projected = uuid5(owner, f"autplay:portable-track:v1:{track}")
+        with data.sessions() as session:
+            liked = session.get(UserTrackPreferenceRow, projected)
+            assert liked is not None and liked.liked_at_ms == 1_577_836_800_000
+            event = session.scalar(
+                select(SyncEventRow).where(SyncEventRow.aggregate_id == projected)
+            )
+            assert event is not None and isinstance(event.payload, dict)
+            assert event.payload["liked_at_ms"] == liked.liked_at_ms
         alias = preference(projected, original_time, "LIKED")
         batch = {"account_id": str(owner), "records": [alias]}
         assert data.put(second, batch)["accepted"] == [original["record_id"]]
@@ -150,6 +159,7 @@ def test_two_signed_in_devices_share_one_portable_preference(
             assert session.scalar(select(func.count()).select_from(UserTrackRefRow)) == 2
             changed = session.get(UserTrackPreferenceRow, projected)
             assert changed is not None and changed.preference == "NEUTRAL"
+            assert changed.liked_at_ms is None
             assert session.scalar(select(func.count()).select_from(SyncEventRow)) == 3
 
         signed_in_again = bind("LOGIN", first_key, login="portable_test")

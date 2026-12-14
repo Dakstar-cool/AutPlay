@@ -36,7 +36,7 @@ internal fun AccountPasswordField(
         value = value,
         onValueChange = onValueChange,
         label = { Text(stringResource(label)) },
-        modifier = modifier,
+        modifier = modifier.secureAccountInput(value.isNotEmpty()),
         enabled = enabled,
         isError = isError,
         singleLine = true,

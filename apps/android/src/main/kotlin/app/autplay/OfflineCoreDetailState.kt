@@ -367,11 +367,12 @@ internal fun artistRankingCacheKey(user: String, artist: String): String = "rank
 
 @Composable
 internal fun rememberArtistRanking(context: android.content.Context, binding: app.autplay.application.sync.ClientEventBinding?,
-    artist: String?, summary: app.autplay.application.artist.ArtistSummary? = null, name: String? = summary?.name): ArtistPopularity {
+    artist: String?, summary: app.autplay.application.artist.ArtistSummary? = null, name: String? = summary?.name,
+    forArtwork: Boolean = false): ArtistPopularity {
     val recent = remember(binding) { android.util.LruCache<String, Pair<Long, ArtistPopularity>>(8) }
     val saved = remember(recent, artist) { artist?.let(recent::get) }
     var counts by remember(recent, artist) { mutableStateOf(saved?.second ?: ArtistPopularity(loading = binding != null && artist != null)) }
-    LaunchedEffect(binding, artist, name, summary?.countryCode, summary?.disambiguation) {
+    LaunchedEffect(binding, artist, name, summary?.countryCode, summary?.disambiguation, forArtwork) {
         if (binding == null || artist == null) return@LaunchedEffect
         if (saved?.second?.artistMbid != null && android.os.SystemClock.elapsedRealtime() - saved.first < 60_000L) return@LaunchedEffect
         if (runCatching { java.util.UUID.fromString(artist) }.isFailure) {
@@ -411,10 +412,13 @@ internal fun rememberArtistRanking(context: android.content.Context, binding: ap
                     return@LaunchedEffect
                 }
             }
-            val document = withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+            suspend fun ranking() = withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
                 AutPlayRuntime.serverFeatures(context, binding).artistRanking(artist, name,
                     summary?.countryCode, summary?.disambiguation)
             }
+            val document = if (forArtwork) {
+                app.autplay.playback.PlaybackNetworkPriority.current.afterAudio { ranking() }
+            } else ranking()
             if (document == null) {
                 counts = counts.copy(loading = false)
                 return@LaunchedEffect

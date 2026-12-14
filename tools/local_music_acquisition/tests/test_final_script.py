@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import http.server
 import importlib
+import random
 import sys
 import threading
 import urllib.parse
@@ -118,6 +120,39 @@ class _FixtureHandler(http.server.BaseHTTPRequestHandler):
         return
 
 
+class _BrowserServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = False
+    allow_reuse_port = False
+
+
+def _browser_ports() -> list[int]:
+    # Windows can assign a port blocked by Firefox when binding to port zero.
+    return random.sample(range(49152, 65536), 64)
+
+
+def _browser_server(handler: type[http.server.BaseHTTPRequestHandler]) -> _BrowserServer:
+    for port in _browser_ports():
+        try:
+            return _BrowserServer(("127.0.0.1", port), handler)
+        except OSError as error:
+            if error.errno not in (errno.EADDRINUSE, errno.EACCES):
+                raise
+    raise RuntimeError("No available loopback port for the browser fixture")
+
+
+@contextlib.contextmanager
+def _browser_site(handler: type[http.server.BaseHTTPRequestHandler]) -> Iterator[str]:
+    server = _browser_server(handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 @contextlib.contextmanager
 def _fixture_site(
     exact_position: int,
@@ -144,15 +179,8 @@ def _fixture_site(
             "empty_results": empty_results,
         },
     )
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    with _browser_site(handler) as url:
+        yield url
 
 
 class _QueueFixtureHandler(http.server.BaseHTTPRequestHandler):
@@ -209,15 +237,19 @@ class _QueueFixtureHandler(http.server.BaseHTTPRequestHandler):
 @contextlib.contextmanager
 def _queue_fixture_site() -> Iterator[tuple[str, type[_QueueFixtureHandler]]]:
     handler = type("QueueFixtureHandler", (_QueueFixtureHandler,), {"download_order": []})
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/", handler
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    with _browser_site(handler) as url:
+        yield url, handler
+
+
+def test_browser_sites_avoid_blocked_and_occupied_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _fixture_site(exact_position=2) as first:
+        port = urllib.parse.urlsplit(first).port
+        assert port is not None and 49152 <= port <= 65535
+        candidates = [port, *random.sample(range(49152, 65536), 63)]
+        monkeypatch.setattr(sys.modules[__name__], "_browser_ports", lambda: candidates)
+        with _queue_fixture_site() as (second, _):
+            other = urllib.parse.urlsplit(second).port
+            assert other is not None and other != port and other in candidates
 
 
 def _set_run(tool: ModuleType, monkeypatch: pytest.MonkeyPatch, run_dir: Path) -> None:

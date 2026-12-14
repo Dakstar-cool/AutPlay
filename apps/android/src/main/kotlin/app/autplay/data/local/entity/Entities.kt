@@ -292,7 +292,17 @@ data class UserTrackExternalRefEntity(@ColumnInfo(name = "local_user_track_ref_i
 data class LibraryEntryEntity(@PrimaryKey @ColumnInfo(name = "local_library_entry_id") val localLibraryEntryId: String, @ColumnInfo(name = "server_library_entry_id") val serverLibraryEntryId: String?, @ColumnInfo(name = "local_user_track_ref_id") val localUserTrackRefId: String, @ColumnInfo(name = "added_at_ms") val addedAtMs: Long, val source: String, @ColumnInfo(name = "availability_status") val availabilityStatus: String, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "server_row_version") val serverRowVersion: Long?, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "removed_at_ms") val removedAtMs: Long?, @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped", @ColumnInfo(name = "personal_save", defaultValue = "1") val personalSave: Boolean = true)
 
 @Entity(tableName = "user_track_preference", foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["server_profile_id"])])
-data class UserTrackPreferenceEntity(@PrimaryKey @ColumnInfo(name = "local_user_track_ref_id") val localUserTrackRefId: String, val preference: String, val rating: Int?, @ColumnInfo(name = "excluded_from_taste") val excludedFromTaste: Boolean, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped")
+data class UserTrackPreferenceEntity(
+    @PrimaryKey @ColumnInfo(name = "local_user_track_ref_id") val localUserTrackRefId: String,
+    val preference: String,
+    val rating: Int?,
+    @ColumnInfo(name = "excluded_from_taste") val excludedFromTaste: Boolean,
+    @ColumnInfo(name = "sync_state") val syncState: String,
+    @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long,
+    @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long,
+    @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped",
+    @ColumnInfo(name = "liked_at_ms") val likedAtMs: Long? = null,
+)
 
 @Entity(tableName = "playlist", indices = [Index(value = ["server_profile_id", "server_playlist_id"], unique = true), Index(value = ["server_profile_id"])])
 data class PlaylistEntity(@PrimaryKey @ColumnInfo(name = "local_playlist_id") val localPlaylistId: String, @ColumnInfo(name = "server_playlist_id") val serverPlaylistId: String?, val name: String, val description: String?, val visibility: String, @ColumnInfo(name = "playlist_type") val playlistType: String, @ColumnInfo(name = "smart_rule_version") val smartRuleVersion: Long?, @ColumnInfo(name = "smart_rule_json") val smartRuleJson: String?, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "server_row_version") val serverRowVersion: Long?, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "created_at_ms") val createdAtMs: Long, @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long, @ColumnInfo(name = "deleted_at_ms") val deletedAtMs: Long?, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped")
@@ -356,6 +366,7 @@ data class QueueSnapshotEntity(
     @ColumnInfo(name = "active_listen_excluded_from_taste", defaultValue = "0") val activeListenExcludedFromTaste: Boolean = false,
     @ColumnInfo(name = "room_return_snapshot_id") val roomReturnSnapshotId: String? = null,
     @ColumnInfo(name = "room_return_autoplay", defaultValue = "0") val roomReturnAutoplay: Boolean = false,
+    @ColumnInfo(name = "active_wave_metadata_revision") val activeWaveMetadataRevision: Long? = null,
 )
 
 @Entity(tableName = "queue_entry", foreignKeys = [ForeignKey(entity = QueueSnapshotEntity::class, parentColumns = ["queue_snapshot_id"], childColumns = ["queue_snapshot_id"], onDelete = ForeignKey.CASCADE), ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["queue_snapshot_id", "position"], unique = true), Index(value = ["local_user_track_ref_id"])])
@@ -508,6 +519,10 @@ data class ListeningEventEntity(
     @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped",
     @ColumnInfo(name = "variation_surface") val variationSurface: String? = null,
     @ColumnInfo(name = "variation_kind") val variationKind: String? = null,
+    @ColumnInfo(name = "wave_activity_id") val waveActivityId: String? = null,
+    @ColumnInfo(name = "wave_session_id") val waveSessionId: String? = null,
+    @ColumnInfo(name = "wave_metadata_revision") val waveMetadataRevision: Long? = null,
+    @ColumnInfo(name = "wave_end_reason") val waveEndReason: String? = null,
 )
 
 @Entity(

@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from autplay.application.recommendations import (
+    ArtistReleaseMetadataCandidateGenerator,
     BaselineUserRepresentationProvider,
     DeterministicOfflineEvaluator,
     EvaluationCase,
@@ -45,7 +46,13 @@ class _MemoryRuntime:
         self.responses: dict[UUID, RecommendationResponse] = {}
 
     def capture(
-        self, user_id: UUID, *, retained_until: datetime, include_short_term_interest: bool = False
+        self,
+        user_id: UUID,
+        *,
+        retained_until: datetime,
+        include_short_term_interest: bool = False,
+        offline_pack: bool = False,
+        excluded_recording_ids: tuple[UUID, ...] = (),
     ) -> RecommendationInputSnapshot:
         assert user_id == self.snapshot.tracks[0].recording_id or self.snapshot.tracks == ()
         del retained_until
@@ -375,6 +382,133 @@ def test_v5_caps_unstructured_credits_for_the_same_performer_without_changing_v4
     assert sum(item.recording_id in recordings for item in old) == 6
     assert sum(item.recording_id in recordings for item in new) == 2
     assert len(new) == 6
+
+
+def test_single_artist_marathon_does_not_accumulate_baseline_artist_weight() -> None:
+    query = replace(_query(uuid4(), limit=20), exploration=0)
+    provider = BaselineUserRepresentationProvider("2")
+    probe = _track(uuid4(), artist="joji")
+    tracks = tuple(_track(uuid4(), artist="joji", plays=1, organic=1) for _ in range(30))
+    others = tuple(_track(uuid4(), artist=f"other-{i}", preference="LIKED") for i in range(20))
+    now = int(NOW.timestamp() * 1000)
+    weights = []
+    for spacing in (180_000, 86_400_000):
+        history = tuple(
+            replace(track, last_played_at_ms=now - i * spacing) for i, track in enumerate(tracks)
+        )
+        snapshot = _snapshot((probe, *history, *others))
+        prepared = provider.prepare(query, snapshot)
+        batch = ArtistReleaseMetadataCandidateGenerator().generate(query, snapshot, prepared, 100)
+        candidate = next(item for item in batch if item.recording_id == probe.recording_id)
+        weights.append(candidate.contributions[0].raw_score)
+        ranked = RecommendationPipelineRunner().run(
+            query, snapshot, baseline_pipeline_definition("5")
+        )
+        assert sum(item.artist_key == "joji" for item in ranked) <= 2
+    assert weights == pytest.approx([0.69, 0.69])
+
+
+def test_v5_marathon_matches_daily_listens_on_an_unplayed_song_and_in_the_top_twenty() -> None:
+    runner = RecommendationPipelineRunner()
+    pipeline = baseline_pipeline_definition("5")
+    query = _query(UUID(int=1), limit=50)
+    cutoff = int(NOW.timestamp() * 1000)
+    duration = 180_000
+    day = 86_400_000
+    added = cutoff - 31 * day
+    probe = _track(UUID(int=2), artist="solo", added=added)
+    songs = tuple(
+        _track(UUID(int=100 + i), artist=probe.artist_key, added=added) for i in range(30)
+    )
+    # A single unrelated like keeps cold start out of the comparison and anchors history age.
+    liked = _track(UUID(int=3), artist="favorite", preference="LIKED", added=cutoff)
+    others = tuple(_track(UUID(int=200 + i), artist=f"other-{i}", added=added) for i in range(60))
+    baseline = replace(_snapshot((probe, liked, *others, *songs)), policy_version="5")
+
+    def history(
+        count: int, interval: int, *, recommended: bool = False
+    ) -> RecommendationInputSnapshot:
+        # The snapshot stores each recording's last start, not a session or its launch screen.
+        heard = tuple(
+            replace(
+                song,
+                play_count=1,
+                organic_play_count=int(not recommended),
+                recommended_play_count=int(recommended),
+                last_played_at_ms=cutoff - duration - i * interval,
+            )
+            for i, song in enumerate(songs[:count])
+        )
+        return replace(baseline, tracks=(probe, liked, *others, *heard, *songs[count:]))
+
+    def scores(snapshot: RecommendationInputSnapshot) -> dict[UUID, float]:
+        pool = runner.candidate_pool(replace(query, exploration=0), snapshot, pipeline)
+        return {row.candidate.recording_id: row.score for row in pool}
+
+    marathon = history(30, duration)
+    daily = history(30, day)
+    consecutive = scores(marathon)
+    distributed = scores(daily)
+    target = probe.recording_id
+    before = scores(baseline)[target]
+    after_one = scores(history(1, duration))[target]
+    assert after_one > before
+    assert scores(history(30, duration, recommended=True))[target] == pytest.approx(before)
+    assert consecutive[target] == pytest.approx(after_one)
+    assert distributed[target] == pytest.approx(after_one)
+    # The histories must still be distinguishable on a recording actually played.
+    oldest = songs[-1].recording_id
+    assert distributed[oldest] > consecutive[oldest]
+
+    for seed in range(10):
+        for snapshot in (marathon, daily):
+            ranked = runner.run(replace(query, seed=seed), snapshot, pipeline)
+            assert len(ranked) == query.limit
+            assert sum(item.artist_key == probe.artist_key for item in ranked[:20]) == 2
+
+
+@pytest.mark.parametrize("familiar", [False, True])
+def test_v5_neutral_discography_additions_keep_scores_and_artist_cap(familiar: bool) -> None:
+    runner = RecommendationPipelineRunner()
+    pipeline = baseline_pipeline_definition("5")
+    query = _query(UUID(int=1), limit=50)
+    now = int(NOW.timestamp() * 1000)
+    earlier = now - 86_400_000
+    # Keep both the latest addition and an unrelated like fixed across the two libraries.
+    others = [_track(UUID(int=300 + i), artist=f"other-{i}", added=earlier) for i in range(60)]
+    others[0] = replace(others[0], preference="LIKED", added_at_ms=now)
+    songs = [
+        _track(UUID(int=100 + i), artist="solo", release=str(i), added=earlier if i < 10 else now)
+        for i in range(160)
+    ]
+    if familiar:
+        songs[0] = replace(songs[0], preference="LIKED")
+        songs[1] = replace(
+            songs[1], play_count=1, organic_play_count=1, last_played_at_ms=now - 180_000
+        )
+    small = replace(_snapshot((*others, *songs[:10])), policy_version="5")
+    large = replace(small, tracks=(*others, *songs))
+
+    fixed = replace(query, exploration=0)
+    before, after = (
+        {row.candidate.recording_id: row for row in runner.candidate_pool(fixed, library, pipeline)}
+        for library in (small, large)
+    )
+    assert (len(before), len(after)) == (70, 220)
+    for recording_id, item in before.items():
+        assert after[recording_id].score == pytest.approx(item.score)
+    neutral = before[songs[9].recording_id].score
+    for song in songs[10:]:
+        item = after[song.recording_id]
+        assert item.score == pytest.approx(neutral)
+        sources = {c.source_key for c in item.candidate.contributions}
+        assert sources.isdisjoint({"preferences", "history"})
+
+    for seed in range(10):
+        for library in (small, large):
+            ranked = runner.run(replace(query, seed=seed), library, pipeline)
+            assert len(ranked) == query.limit
+            assert sum(item.artist_key == "solo" for item in ranked[:20]) <= 2
 
 
 def test_recommended_only_history_is_not_treated_as_organic_affinity() -> None:

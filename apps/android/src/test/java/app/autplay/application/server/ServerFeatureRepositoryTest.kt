@@ -5,8 +5,15 @@ import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.domain.ServerProfileId
+import app.autplay.playback.PlaybackNetworkPriority
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
@@ -18,6 +25,137 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ServerFeatureRepositoryTest {
+    @Test
+    fun artistLookupSendsOnlyTheNameAndKeepsHomonymsSeparate() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"artists":[
+                {"id":"25240370","name":"ФОКСИН","tracks":["Актриса","Тень"]},
+                {"id":"42","name":"Фоксин","tracks":["Пример"]}],"truncated":true}"""))
+            server.start()
+            val repository = repository(server, MutableStore("access".toByteArray()))
+            val page = repository.yandexArtists("  Фоксин ")
+            assertEquals(listOf("25240370", "42"), page.artists.map { it.id })
+            assertEquals(listOf("Актриса", "Тень"), page.artists.first().tracks)
+            assertTrue(page.truncated)
+            val request = server.takeRequest()
+            assertEquals("/api/v1/music/discovery/yandex/artists", request.path)
+            assertEquals("POST", request.method)
+            assertEquals("Bearer access", request.getHeader("Authorization"))
+            assertEquals("""{"name":"Фоксин"}""", request.body.readUtf8())
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test
+    fun artistLookupRejectsUnsafeInputAndMalformedSuggestions() = runBlocking {
+        MockWebServer().use { server ->
+            val entry = """{"id":"42","name":"A","tracks":["Song"]}"""
+            val invalid = listOf(
+                entry.replace("42", "0"), entry.replace("42", "1?a=b"), entry.replace("42", "1".repeat(18)),
+                entry.replace("\"42\"", "42"), entry.replace("\"Song\"", "null"), "$entry,$entry",
+                entry.replace("Song", "bad\\nlabel"), entry.replace("\"Song\"", "1,2,3,4"),
+            )
+            for (row in invalid) {
+                server.enqueue(MockResponse().setBody("""{"artists":[$row],"truncated":false}"""))
+            }
+            server.start()
+            val repository = repository(server, MutableStore("access".toByteArray()))
+            listOf(" ", "https://example.test/artist", "A\nB", "a".repeat(161)).forEach {
+                assertTrue(runCatching { repository.yandexArtists(it) }.exceptionOrNull() is IllegalArgumentException)
+            }
+            assertEquals(0, server.requestCount)
+            repeat(invalid.size) {
+                assertTrue(runCatching { repository.yandexArtists("A") }.exceptionOrNull() is IllegalArgumentException)
+            }
+            assertEquals(invalid.size, server.requestCount)
+        }
+    }
+
+    @Test
+    fun backgroundCatalogueChecksTheBufferAgainBetweenRequests() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("{}"))
+            server.enqueue(MockResponse().setBody("""{"revision":3}"""))
+            server.start()
+            val repository = repository(server, MutableStore("access".toByteArray()))
+            val priority = PlaybackNetworkPriority()
+            val buffering = CompletableDeferred<Unit>()
+            withTimeout(5_000) {
+                val refresh = async {
+                    priority.afterAudio {
+                        repository.artistOverview(DISCOVERY_ARTIST, null)
+                        priority.update(true, true, 500, null)
+                        buffering.complete(Unit)
+                        repository.artistOverview(DECISION, null)
+                    }
+                }
+                buffering.await()
+                assertEquals("/api/v1/music/discovery/artists/$DISCOVERY_ARTIST/overview",
+                    server.takeRequest(500, TimeUnit.MILLISECONDS)?.path)
+                assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+                priority.update(true, true, 5_000, null)
+                assertEquals("3", refresh.await()["revision"].toString())
+                assertEquals("/api/v1/music/discovery/artists/$DECISION/overview",
+                    server.takeRequest(500, TimeUnit.MILLISECONDS)?.path)
+            }
+        }
+    }
+
+    @Test
+    fun seekAfterAuthorizationHoldsCoverAndMetadataButAllowsAudioAndExplicitRequests() = runBlocking {
+        val priority = PlaybackNetworkPriority.current
+        val authorizations = AtomicInteger()
+        val seek = CompletableDeferred<Unit>()
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setBody("""{"audio_variant_id":"$RECORDING"}"""))
+            server.enqueue(MockResponse().setBody("""{"revision":7}"""))
+            server.enqueue(MockResponse().setBody("""{"items":[]}"""))
+            server.enqueue(MockResponse().setBody("cover"))
+            server.enqueue(MockResponse().setBody("""{"revision":9}"""))
+            server.start()
+            val base = server.url("/").toString()
+            val repository = ServerFeatureRepository(
+                base, base, PROFILE, MutableStore("access".toByteArray()),
+                beforeRequest = {
+                    if (authorizations.incrementAndGet() == 2) {
+                        priority.update(true, false, 0, null)
+                        seek.complete(Unit)
+                    }
+                },
+            )
+            try {
+                withTimeout(5_000) {
+                    val sha = "a".repeat(64)
+                    val cover = async { repository.metadataArtwork(TRACK, sha) }
+                    seek.await()
+                    val stale = async(start = CoroutineStart.UNDISPATCHED) { repository.trackMetadata(ENTRY) }
+                    stale.cancelAndJoin()
+                    assertEquals(RECORDING, repository.playbackVariantId(TRACK))
+                    assertEquals("7", repository.playbackGainMetadata(TRACK)["revision"].toString())
+                    repository.checkAccountConnection()
+                    assertEquals(3, server.requestCount)
+                    priority.update(true, true, 5_000, null)
+                    assertEquals("cover", cover.await().decodeToString())
+                    priority.update(true, true, 500, null)
+                    val metadata = async(start = CoroutineStart.UNDISPATCHED) { repository.trackMetadata(TRACK) }
+                    assertEquals(4, server.requestCount)
+                    priority.update(true, true, 1_000, 1_000)
+                    assertEquals("9", metadata.await()["revision"].toString())
+                    val paths = List(5) { server.takeRequest(500, TimeUnit.MILLISECONDS)?.path }
+                    assertEquals(listOf(
+                        "/api/v1/vault/user-tracks/$TRACK/playback-variant",
+                        "/api/v1/music/user-tracks/$TRACK/metadata",
+                        "/api/v1/library/entries?limit=1",
+                        "/api/v1/music/user-tracks/$TRACK/artwork/$sha",
+                        "/api/v1/music/user-tracks/$TRACK/metadata",
+                    ), paths)
+                }
+            } finally {
+                priority.update(false, false, 0, null)
+            }
+        }
+    }
+
     @Test
     fun collectionConfirmationWaitsForLargeSavesAndRecoversACommittedResponse() = runBlocking {
         fun collection(state: String) = """

@@ -68,6 +68,7 @@ internal data class CoreCommandActions(
     val startArtistTracks: (ArtistPlayback, List<String>) -> Unit,
     val startReleaseEntry: (CoreReleaseDetail, String) -> Unit,
     val startAlbum: (app.autplay.application.recommendation.AlbumWave, List<String>, suspend () -> List<String>) -> Unit,
+    val startEditionEntry: (Int, suspend () -> List<Pair<String, String>>) -> Unit,
     val startPlaylistEntry: (String) -> Unit,
     val startShuffledPlaylist: (String) -> Unit,
     val updateLibraryMembership: (String, Boolean) -> Unit,
@@ -79,49 +80,15 @@ internal class LibraryWaveCommand(val queue: LibraryCollectionWave) {
     var starting by mutableStateOf(false)
 }
 
+/** A pending wave must yield to a newer playback choice even before that choice reaches Room. */
+internal fun beginWaveSelection(selection: AtomicLong, allowed: () -> Boolean): () -> Boolean {
+    val request = selection.incrementAndGet()
+    return { selection.get() == request && allowed() }
+}
+
 @Composable
 internal fun rememberLibraryWaveCommand(context: Context): LibraryWaveCommand = remember(context) {
     LibraryWaveCommand(LibraryCollectionWave(AutPlayRuntime.database(context)))
-}
-
-internal fun buildAlbumPlaybackAction(
-    context: Context,
-    owner: ClientEventBinding?,
-    title: String?,
-    artist: String?,
-    localTracks: List<app.autplay.application.library.CoreReleaseDetailTrack>,
-    tracklist: app.autplay.application.server.AlbumTracklist?,
-    projector: app.autplay.application.search.VaultSearchProjector,
-    prepareVaultTargets: suspend (ClientEventBinding, List<VaultSearchResult>) -> List<Pair<String, String>>,
-    startAlbum: (app.autplay.application.recommendation.AlbumWave, List<String>, suspend () -> List<String>) -> Unit,
-): (() -> Unit)? {
-    val album = title?.let { app.autplay.application.recommendation.AlbumWave(it, artist) } ?: return null
-    val edition = tracklist?.tracks.orEmpty()
-    if (localTracks.none { it.localUserTrackRefId != null } &&
-        edition.none { it.inVault == true && it.recording != null }) return null
-    return {
-        val local = localTracks.sortedWith(compareBy<app.autplay.application.library.CoreReleaseDetailTrack> {
-            it.mediumPosition ?: 1
-        }.thenBy { it.sequenceNo ?: Int.MAX_VALUE }).mapNotNull { it.localUserTrackRefId }
-        startAlbum(album, local) {
-            val matched = app.autplay.ui.localEditionRows(tracklist, localTracks)
-            val ids = edition.mapNotNull { it.recording.takeIf { _ -> it.inVault == true } }.toSet()
-            val remote = if (owner == null || ids.isEmpty()) emptyMap() else {
-                val server = AutPlayRuntime.serverFeatures(context, owner)
-                val found = server.searchLibrary(album.title.take(200), 100, LibrarySearchKind.Album, includeCatalog = true)
-                val rows = projector.project(owner.serverProfileId.value, found)
-                    .filter { it.recordingId in ids && it.playable }.distinctBy { it.recordingId }
-                val refs = prepareVaultTargets(owner, rows).toMap()
-                rows.associate { it.recordingId to refs[it.remoteLibraryEntryId] }
-            }
-            edition.withIndex().sortedWith(
-                compareBy<IndexedValue<app.autplay.application.server.AlbumPosition>> { it.value.disc ?: 1 }
-                    .thenBy { it.value.position.toIntOrNull() ?: Int.MAX_VALUE },
-            ).mapNotNull { (index, row) ->
-                matched[index]?.localUserTrackRefId ?: remote[row.recording]
-            } + local
-        }
-    }
 }
 
 @UnstableApi
@@ -366,14 +333,13 @@ internal fun buildCoreCommandActions(
             val actionKey = "play:library-wave"
             if (!actionGate.begin(actionKey)) return@libraryWave
             val owner = binding()
-            val request = playbackSelection.incrementAndGet()
-            fun stillActive(): Boolean = binding() == owner && playbackSelection.get() == request && myWaveAllowed()
+            val stillActive = beginWaveSelection(playbackSelection) { binding() == owner && myWaveAllowed() }
             scope.launch {
                 libraryCollectionWave.starting = true
                 try {
                     val replacement = coreProductRepository.ordinaryPlaybackReplacementGuard(owner?.serverProfileId?.value)
                         ?: return@launch
-                    val snapshot = libraryCollectionWave.queue.start(owner, replacement, myWaveVaultAvailable(), ::stillActive)
+                    val snapshot = libraryCollectionWave.queue.start(owner, replacement, myWaveVaultAvailable(), stillActive)
                     if (stillActive()) {
                         if (snapshot == null) reportError("LIBRARY_WAVE_EMPTY")
                         else playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
@@ -392,33 +358,25 @@ internal fun buildCoreCommandActions(
             if (!myWaveAllowed()) return@myWave
             val actionKey = "play:my-wave"
             if (!actionGate.begin(actionKey)) return@myWave
-            playbackSelection.incrementAndGet()
             val ownerBinding = myWaveCurrentBinding()
             val profileId = ownerBinding?.serverProfileId?.value
+            val stillActive = beginWaveSelection(playbackSelection) {
+                myWaveCurrentBinding() == ownerBinding && myWaveAllowed()
+            }
             myWaveScope.launch {
                 try {
-                    runCatching {
-                        val replacement = coreProductRepository.ordinaryPlaybackReplacementGuard(profileId)
-                            ?: return@runCatching
-                        val snapshotId = personalWaveQueue.start(
-                            ownerBinding, replacement, myWaveVaultAvailable(),
-                            stillActive = { myWaveCurrentBinding() == ownerBinding && myWaveAllowed() },
-                            mix = mix,
-                            fetch = fetchWave,
-                        )
-                        if (snapshotId == null) {
-                            if (myWaveCurrentBinding() == ownerBinding) {
-                                reportError(if (mix == null) "MY_WAVE_EMPTY" else "WHEEL_MIX_EMPTY")
-                            }
-                            return@runCatching
-                        }
-                        if (myWaveCurrentBinding() == ownerBinding && myWaveAllowed()) {
-                            playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshotId))
-                        }
-                    }.onFailure {
-                        if (it is CancellationException) throw it
-                        if (myWaveCurrentBinding() == ownerBinding) reportError("PLAYBACK_UNAVAILABLE")
+                    val replacement = coreProductRepository.ordinaryPlaybackReplacementGuard(profileId) ?: return@launch
+                    val snapshotId = personalWaveQueue.start(
+                        ownerBinding, replacement, myWaveVaultAvailable(), stillActive, mix, fetchWave,
+                    )
+                    if (stillActive()) {
+                        if (snapshotId == null) reportError(if (mix == null) "MY_WAVE_EMPTY" else "WHEEL_MIX_EMPTY")
+                        else playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshotId))
                     }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    if (stillActive()) reportError("PLAYBACK_UNAVAILABLE")
                 } finally {
                     actionGate.complete(actionKey)
                 }
@@ -496,6 +454,9 @@ internal fun buildCoreCommandActions(
         startReleaseEntry = { detail, entryId ->
             val rows = detail.tracks.mapNotNull { row -> row.localUserTrackRefId?.let { row.localReleaseTrackId to it } }
             if (rows.any { it.first == entryId }) playCollection("LIBRARY", detail.localReleaseId, entryId) { rows }
+        },
+        startEditionEntry = { index, rows ->
+            selectedDetail()?.let { target -> playCollection("LIBRARY", target.stableId, index.toString(), rows) }
         },
         startAlbum = startAlbum@{ album, localTracks, loadEdition ->
             if (!myWaveAllowed() || !actionGate.begin("album-wave")) return@startAlbum

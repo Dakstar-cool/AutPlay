@@ -113,7 +113,7 @@ internal fun rememberLibraryBrowseState(
             error = error,
             mostListenedArtists = mostListenedArtists,
             listenedArtistSummaries = listenedArtists.orEmpty(),
-        ).withSavedCollections(favorites)
+        ).withSavedCollections(favorites, likedAlbumsOnly = true)
     }
 }
 

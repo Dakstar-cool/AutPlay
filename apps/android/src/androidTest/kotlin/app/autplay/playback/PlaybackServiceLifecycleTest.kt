@@ -72,13 +72,14 @@ class PlaybackServiceLifecycleTest {
         }
 
     @Test fun backgroundPlaybackKeepsControlsAndPreloadsTheNextCurrentArtist() = runBlocking {
-        val fixture = Fixture(2)
+        // The service warms the current artist and three distinct successors.
+        val fixture = Fixture(5)
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val presentationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         val artistPort = RoomArtistCatalogPort(fixture.database)
         var adapter: PlaybackPresentationAdapter? = null
         try {
-            fixture.start(listOf("readable", "readable")) {
+            fixture.start(List(fixture.tracks.size) { "readable" }) {
                 val dao = fixture.database.libraryDao()
                 for (trackId in fixture.tracks) {
                     val track = requireNotNull(dao.trackRef(trackId))
@@ -96,24 +97,35 @@ class PlaybackServiceLifecycleTest {
                     ActiveQueueContextRepository.fromDatabase(fixture.database, presentationScope),
                 )
             }.also { adapter = it }
-            val secondArtist = withTimeout(5_000) {
-                artistPort.observeTrackArtists(artistScope(null), fixture.tracks[1]).first { it.isNotEmpty() }.single()
+            val artists = withTimeout(5_000) {
+                fixture.tracks.map { trackId ->
+                    artistPort.observeTrackArtists(artistScope(null), trackId).first { it.isNotEmpty() }.single()
+                }
             }
+            assertEquals(5, artists.map { it.key }.toSet().size)
+            val secondArtist = artists[1]
+            val fifthArtist = artists[4]
+            val pages = fixture.main { AutPlayRuntime.artistPages(context) }
             fixture.await("first track ready") {
                 presentation.state.value.let {
                     it.localTrackRefId == fixture.tracks[0] && it.isPlaying && it.controls == PlaybackControlGate.Allowed
                 }
             }
+            fixture.await("current artist and three successors preloaded") {
+                fixture.main { artists.take(4).all { pages.page(null, it.key)?.completedRevision != null } }
+            }
             fixture.main {
                 owner.lifecycle.currentState = Lifecycle.State.CREATED
                 assertEquals(PlaybackConnectionState.Connected, presentation.state.value.connection)
-                assertNull(AutPlayRuntime.artistPages(context).page(null, secondArtist.key))
+                assertEquals(fixture.tracks[0], presentation.state.value.localTrackRefId)
+                assertNull(pages.page(null, fifthArtist.key))
             }
             fixture.owner.dispatch(PlaybackCommand.Next)
-            fixture.await("second track and preloaded artist while stopped") {
+            fixture.await("second track and newly preloaded fifth artist while stopped") {
                 fixture.main {
                     presentation.state.value.let { it.localTrackRefId == fixture.tracks[1] && it.isPlaying } &&
-                        AutPlayRuntime.artistPages(context).page(null, secondArtist.key)?.completedRevision != null
+                        pages.page(null, secondArtist.key)?.completedRevision != null &&
+                        pages.page(null, fifthArtist.key)?.completedRevision != null
                 }
             }
             fixture.await("second track controls ready") { presentation.state.value.controls == PlaybackControlGate.Allowed }
@@ -323,6 +335,63 @@ class PlaybackServiceLifecycleTest {
         } finally { fixture.close() }
     }
 
+    @Test fun moodWaveRecordsOnlyDeliberateNextCommandsAsSkips() = runBlocking {
+        val fixture = Fixture(9)
+        val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL", genre = "calm")
+        try {
+            fixture.start(List(9) { "readable" }, sourceContextId = wave.queueContext(null), sourceOrigin = "WAVE")
+            val platform = fixture.platformController()
+            suspend fun leave(index: Int, expected: String, action: suspend () -> Unit) {
+                val id = fixture.entries[index].value
+                fixture.await("playing occurrence $index") {
+                    fixture.main { fixture.controller?.let { it.isPlaying && it.currentMediaItem?.mediaId == id } == true } &&
+                        fixture.database.queueDao().activeSnapshotOnce()?.let {
+                            it.currentEntryId == id && it.activeListeningEventId != null
+                        } == true
+                }
+                val queue = requireNotNull(fixture.database.queueDao().activeSnapshotOnce())
+                val listen = requireNotNull(queue.activeListeningEventId)
+                val pending = app.autplay.beginWaveSelection(PlaybackRuntimeState.selection) { true }
+                action()
+                val history = fixture.database.historyDao()
+                fixture.await("finalized occurrence $index") { history.event(listen) != null }
+                val event = requireNotNull(history.event(listen))
+                assertEquals(fixture.tracks[index], event.localUserTrackRefId)
+                assertEquals("calm", event.waveActivityId)
+                assertEquals(queue.queueSnapshotId, event.waveSessionId)
+                assertEquals("occurrence $index", expected, event.waveEndReason)
+                // A manual selection must win even when the queue ID is unchanged.
+                if (expected == "MANUAL_NEXT") assertFalse("pending wave at $index", pending())
+                if (expected == "AUTO") assertTrue("natural transition at $index", pending())
+            }
+
+            // In-app buttons and swipes both dispatch Next. Exercise both system transports too.
+            leave(0, "MANUAL_NEXT") { fixture.owner.dispatch(PlaybackCommand.Next) }
+            leave(1, "MANUAL_NEXT") { fixture.main { fixture.controller?.seekToNextMediaItem() } }
+            leave(2, "MANUAL_NEXT") { platform.transportControls.skipToNext() }
+            leave(3, "MANUAL_NEXT") {
+                for (action in listOf(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.ACTION_UP)) {
+                    platform.dispatchMediaButtonEvent(android.view.KeyEvent(action, android.view.KeyEvent.KEYCODE_MEDIA_NEXT))
+                }
+            }
+            leave(4, "AUTO") { fixture.owner.dispatch(PlaybackCommand.SeekTo(39_550)) }
+            leave(5, "EXIT") { fixture.owner.dispatch(PlaybackCommand.NextIfCurrent(fixture.entries[5])) }
+            leave(6, "SLEEP_TIMER") {
+                fixture.owner.dispatch(PlaybackCommand.StopAfterCurrentItem(fixture.entries[6]))
+                fixture.await { PlaybackRuntimeState.state.value.stopAfterQueueEntryId == fixture.entries[6].value }
+                fixture.owner.dispatch(PlaybackCommand.SeekTo(39_550))
+                fixture.await { fixture.main { fixture.controller?.playWhenReady == false } }
+                fixture.owner.dispatch(PlaybackCommand.Next)
+            }
+            fixture.owner.dispatch(PlaybackCommand.Resume)
+            leave(7, "EXIT") {
+                fixture.owner.dispatch(PlaybackCommand.Pause)
+                fixture.await { fixture.main { fixture.controller?.playWhenReady == false } }
+                fixture.owner.dispatch(PlaybackCommand.Next)
+            }
+        } finally { fixture.close() }
+    }
+
     @Test fun completedTrackAutomaticallyStartsSuccessorAndPersistsNewEntry() = runBlocking {
         val fixture = Fixture()
         try {
@@ -335,6 +404,77 @@ class PlaybackServiceLifecycleTest {
             }
             fixture.await { fixture.database.queueDao().activeSnapshotOnce()?.currentEntryId == fixture.entries[1].value }
             assertEquals(fixture.entries[1].value, PlaybackRuntimeState.state.value.queueEntryId)
+        } finally { fixture.close() }
+    }
+
+    @Test fun pausedQueueSelectionStartsExactDuplicateAtZeroAndRejectsStaleIds() = runBlocking {
+        val fixture = Fixture(2)
+        try {
+            fixture.start(listOf("readable", "readable"))
+            fixture.await { fixture.main { fixture.controller?.isPlaying == true } }
+            fixture.owner.dispatch(PlaybackCommand.Pause)
+            fixture.await { fixture.main { fixture.controller?.playWhenReady == false } }
+            val dao = fixture.database.queueDao()
+            val stale = LocalId(requireNotNull(dao.activeSnapshotOnce()).queueSnapshotId)
+            val snapshot = LocalId.random()
+            val entries = listOf(0, 1, 0).map { track ->
+                NewPlaybackQueueEntry(LocalId.random(), LocalId(fixture.tracks[track]), "ORGANIC", "LOCAL_THEN_VAULT")
+            }
+            val first = entries.first().queueEntryId
+            val duplicate = entries.last().queueEntryId
+            fixture.rememberSnapshot(snapshot)
+            PlaybackPersistenceRepository(fixture.database).activateQueue(
+                snapshot, entries, "USER", null, null, "GENERAL", System.currentTimeMillis(),
+            )
+            fixture.owner.dispatch(PlaybackCommand.StartQueue(snapshot))
+            fixture.await("replacement queue playing its first occurrence") {
+                fixture.main { fixture.controller?.let {
+                    it.isPlaying && it.currentMediaItem?.mediaId == first.value && it.duration == 40_000L
+                } == true }
+            }
+            fixture.owner.dispatch(PlaybackCommand.Pause)
+            fixture.await { fixture.main { fixture.controller?.playWhenReady == false } }
+            fixture.owner.dispatch(PlaybackCommand.SeekTo(12_000, first))
+            fixture.await("paused at twelve seconds") {
+                dao.activeSnapshotOnce()?.let {
+                    it.currentEntryId == first.value && it.currentPositionMs == 12_000L && it.repeatMode == "OFF"
+                } == true && fixture.main { fixture.controller?.currentPosition == 12_000L }
+            }
+
+            suspend fun reject(command: PlaybackCommand.SelectQueueEntry, repeat: String) {
+                fixture.owner.dispatch(command)
+                // Wait for a later checkpoint under the service mutex before checking the rejected selection.
+                fixture.owner.dispatch(PlaybackCommand.SetRepeatMode(repeat))
+                fixture.await("repeat checkpoint after rejected selection") { dao.activeSnapshotOnce()?.repeatMode == repeat }
+                val persisted = requireNotNull(dao.activeSnapshotOnce())
+                assertEquals(snapshot.value, persisted.queueSnapshotId)
+                assertEquals(first.value, persisted.currentEntryId)
+                assertEquals(12_000L, persisted.currentPositionMs)
+                fixture.main {
+                    val player = requireNotNull(fixture.controller)
+                    assertFalse(player.playWhenReady)
+                    assertEquals(first.value, player.currentMediaItem?.mediaId)
+                    assertEquals(12_000L, player.currentPosition)
+                }
+            }
+            reject(PlaybackCommand.SelectQueueEntry(stale, entries[1].queueEntryId), "ALL")
+            reject(PlaybackCommand.SelectQueueEntry(snapshot, LocalId.random()), "OFF")
+
+            fixture.owner.dispatch(PlaybackCommand.SelectQueueEntry(snapshot, duplicate))
+            fixture.await("third entry playing from the beginning") {
+                fixture.main { fixture.controller?.let {
+                    it.isPlaying && it.currentMediaItem?.mediaId == duplicate.value &&
+                        it.currentMediaItemIndex == 2 && it.currentPosition in 0L..3_000L
+                } == true }
+            }
+            fixture.await("selected duplicate persisted without replacing the queue") {
+                dao.activeSnapshotOnce()?.let {
+                    it.queueSnapshotId == snapshot.value && it.currentEntryId == duplicate.value &&
+                        it.activeListeningEventId != null && it.currentPositionMs in 0L..3_000L
+                } == true
+            }
+            assertEquals(entries.map { it.queueEntryId.value }, dao.entries(snapshot.value, 4).map { it.queueEntryId })
+            assertEquals(fixture.tracks[0], PlaybackRuntimeState.state.value.localUserTrackRefId)
         } finally { fixture.close() }
     }
 
@@ -876,7 +1016,8 @@ class PlaybackServiceLifecycleTest {
         }
 
         suspend fun start(sources: List<String>, smooth: Boolean = false, queueType: String = "USER", startPositionMs: Long = 0,
-            sourceContextId: String? = null, queueIndices: List<Int> = sources.indices.toList(), beforePlayback: suspend () -> Unit = {}) {
+            sourceContextId: String? = null, queueIndices: List<Int> = sources.indices.toList(),
+            sourceOrigin: String = "ORGANIC", beforePlayback: suspend () -> Unit = {}) {
             if (original == null) { original = settings.settings.first(); settings.update(NonSecretSettings()) }
             smoothTransitions(smooth)
             main { context.stopService(Intent(context, AutPlayPlaybackService::class.java)) }
@@ -904,7 +1045,7 @@ class PlaybackServiceLifecycleTest {
                         "AVAILABLE", "USER_IMPORT", 640_044, null, null, 1, 1))
                 }
             }
-            val snapshot = activate(queueIndices, queueType, sourceContextId)
+            val snapshot = activate(queueIndices, queueType, sourceContextId, sourceOrigin)
             if (startPositionMs > 0) PlaybackPersistenceRepository(database).selectIdleEntry(
                 snapshot, entries[0], startPositionMs, "OFF", "OFF", null, System.currentTimeMillis(),
             )
@@ -913,12 +1054,13 @@ class PlaybackServiceLifecycleTest {
             connect()
         }
 
-        suspend fun activate(indices: List<Int>, queueType: String = "USER", sourceContextId: String? = null): LocalId {
+        suspend fun activate(indices: List<Int>, queueType: String = "USER", sourceContextId: String? = null,
+            sourceOrigin: String = "ORGANIC"): LocalId {
             val snapshot = LocalId.random()
             if (snapshots.isNotEmpty()) indices.forEach { entries[it] = LocalId.random() }
             snapshots += snapshot.value
             PlaybackPersistenceRepository(database).activateQueue(snapshot,
-                indices.map { NewPlaybackQueueEntry(entries[it], LocalId(tracks[it]), "ORGANIC", "LOCAL_THEN_VAULT") },
+                indices.map { NewPlaybackQueueEntry(entries[it], LocalId(tracks[it]), sourceOrigin, "LOCAL_THEN_VAULT") },
                 queueType, sourceContextId, null, "GENERAL", System.currentTimeMillis())
             return snapshot
         }
@@ -1014,7 +1156,16 @@ class PlaybackServiceLifecycleTest {
                 for (snapshot in snapshots) connection.usePrepared("DELETE FROM queue_snapshot WHERE queue_snapshot_id = ?") { it.bindText(1, snapshot); it.step() }
                 for (track in tracks) {
                     connection.usePrepared("DELETE FROM local_mutation_outbox WHERE aggregate_local_id = ?") { it.bindText(1, track); it.step() }
-                    for (table in listOf("user_track_preference", "listening_event", "library_entry", "local_audio_state", "download_intent", "user_track_ref")) {
+                    for (history in listOf("listening_event", "recommendation_listen")) {
+                        connection.usePrepared("""
+                            DELETE FROM local_mutation_outbox WHERE aggregate_local_id IN
+                            (SELECT listening_event_id FROM $history WHERE local_user_track_ref_id = ?)
+                        """.trimIndent()) { it.bindText(1, track); it.step() }
+                    }
+                    for (table in listOf("track_search_content", "track_metadata_projection",
+                        "user_track_preference", "listening_event", "recommendation_listen",
+                        "listening_track_totals", "portable_listening_pending", "library_entry", "local_audio_state",
+                        "download_intent", "user_track_ref")) {
                         connection.usePrepared("DELETE FROM $table WHERE local_user_track_ref_id = ?") { it.bindText(1, track); it.step() }
                     }
                 }

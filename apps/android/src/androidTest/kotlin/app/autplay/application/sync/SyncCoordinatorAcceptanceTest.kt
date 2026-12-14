@@ -2,6 +2,7 @@ package app.autplay.application.sync
 
 import android.util.Base64
 import androidx.room3.Room
+import androidx.room3.useWriterConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -26,6 +27,10 @@ import app.autplay.application.artist.RoomArtistCatalogPort
 import app.autplay.application.search.LocalTrackSearchRepository
 import app.autplay.application.search.SafeFtsQueryBuilder
 import app.autplay.application.recommendation.selectSongRefs
+import app.autplay.application.recommendation.ActivityListening
+import app.autplay.application.recommendation.rankActivityTracks
+import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.application.portableaccount.PortableDataPage
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
@@ -99,6 +104,115 @@ class SyncCoordinatorAcceptanceTest {
         } finally { collector.cancelAndJoin(); updates.close() }
     }
 
+    @Test fun nativeAndPortableReplayShareOneWaveOutcomeAcrossTwoDatabases(): Unit = runBlocking {
+        val name = "wave-sender-${System.nanoTime()}.db"
+        val source = AutPlayDatabase.open(context, name)
+        try {
+            val now = System.currentTimeMillis()
+            val sender = binding.copy(serverProfileId = otherProfile, deviceId = DeviceId(UUID.randomUUID().toString()),
+                journalEpoch = LocalId.random())
+            val account = binding.userId.value
+            val original = LocalId.random()
+            val target = LocalId.random()
+            val ref = UUID.randomUUID().toString()
+            val track = UserTrackRefEntity(original.value, ref, null, null, "UNRESOLVED",
+                "Song", null, null, null, null, "CLEAN", null, 0, 1, 1, null, otherProfile.value)
+            source.libraryDao().upsertTrackRef(track)
+            db.libraryDao().upsertTrackRef(track.copy(localUserTrackRefId = target.value, serverProfileId = profile.value))
+            seed(profile, "initial")
+            val outgoing = PortableAccountDataRepository(source)
+            val incoming = PortableAccountDataRepository(db)
+            outgoing.persistOwnership(account, otherProfile.value)
+            incoming.persistOwnership(account, profile.value)
+            val library = LibraryVerticalSliceRepository(source)
+            val events = mutableListOf<RemoteEvent>()
+            suspend fun listen(activity: String, reason: String, played: Long, excluded: Boolean = false) {
+                val id = LocalId.random()
+                library.recordListening(sender, id, original, played, 180_000, excluded, "WAVE",
+                    now = now, startedAtMs = now - 900_000L + events.size * 180_000L, waveActivityId = activity,
+                    waveSessionId = LocalId.random().value, waveMetadataRevision = 17, waveEndReason = reason)
+                val fact = requireNotNull(source.journalDao().event(id.value))
+                assertEquals(!excluded, fact.payloadJson.contains("\"wave_activity\""))
+                events += RemoteEvent(fact.eventId, fact.deviceSequence, fact.eventType, fact.schemaVersion, fact.payloadJson)
+            }
+            listen("sleep", "MANUAL_NEXT", 0)
+            listen("sleep", "MANUAL_NEXT", 5_000)
+            listen("sleep", "SLEEP_TIMER", 2_000)
+            listen("calm", "AUTO", 160_000)
+            listen("sleep", "MANUAL_NEXT", 1_000, excluded = true)
+            val scope = requireNotNull(source.portableAccountDao().scope(otherProfile.value))
+            assertTrue(outgoing.capturePage(account, otherProfile.value, scope, "LISTENING"))
+            val records = requireNotNull(outgoing.uploadPage(account, otherProfile.value)).records
+            assertEquals(4, records.count { "wave_activity" in it.document })
+            val candidates = listOf(target.value, LocalId.random().value, LocalId.random().value)
+            val expected = source.historyDao().activityListens(otherProfile.value, 0, now, null)
+            val expectedScores = ActivityListening.preferences(expected, now)
+            assertTrue(expectedScores.getValue("calm") > expectedScores.getValue("sleep"))
+            suspend fun compare() {
+                val rows = db.historyDao().activityListens(profile.value, 0, now, null)
+                assertEquals(expected.map { it.copy(refId = target.value) }, rows)
+                assertEquals(expectedScores, ActivityListening.preferences(rows, now))
+                assertEquals(2.0, ActivityListening.penalties(rows, "sleep", now).getValue(target.value), .01)
+                assertEquals(target.value, db.rankActivityTracks(profile.value, "sleep", candidates, now).last())
+                assertEquals(candidates, db.rankActivityTracks(profile.value, "calm", candidates, now))
+                assertEquals(candidates, db.rankActivityTracks(otherProfile.value, "sleep", candidates, now))
+            }
+            suspend fun pull(page: List<RemoteEvent>) {
+                val reply = PullPage(UUID.randomUUID().toString(), false, page)
+                assertTrue(SyncCoordinator(db, FakeTransport(pull = reply)).run(binding))
+            }
+            pull(events.take(1))
+            assertEquals(17L, db.historyDao().event(events.first().eventId)?.waveMetadataRevision)
+            assertEquals(1, db.historyDao().activityListens(profile.value, 0, now, null).size)
+            repeat(2) {
+                incoming.applyPage(account, profile.value, "records", PortableDataPage(account, records, null, null))
+                compare()
+                pull(events)
+                compare()
+            }
+            db.libraryDao().upsertPreference(app.autplay.data.local.entity.UserTrackPreferenceEntity(
+                target.value, "NEUTRAL", null, true, "CLEAN", 0, now, profile.value))
+            assertTrue(db.historyDao().activityListens(profile.value, 0, now, null).isEmpty())
+        } finally {
+            source.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test fun replayOfEvictedListenDoesNotIncreaseRecommendationTime() = runBlocking {
+        val name = "wave-sync-${System.nanoTime()}.db"
+        val database = AutPlayDatabase.open(context, name)
+        try {
+            seed(profile, "before-listening", database)
+            val ref = UUID.randomUUID().toString()
+            val local = UUID.randomUUID().toString()
+            database.libraryDao().upsertTrackRef(UserTrackRefEntity(local, ref, null, null, "UNRESOLVED",
+                "Song", null, null, null, null, "CLEAN", null, 0, 1, 1, null, profile.value))
+            val start = System.currentTimeMillis() - 150_000L
+            val events = (1L..101L).map { seq ->
+                RemoteEvent(UUID.randomUUID().toString(), seq, "LISTENING_EVENT_RECORDED", 1,
+                    """{"local_user_track_ref_id":"$ref","server_user_track_ref_id":null,"started_at_ms":${start + seq * 1000},"played_ms":1000}""")
+            }
+            for (page in events.chunked(50) + listOf(events.take(1))) {
+                val coordinator = SyncCoordinator(database, FakeTransport(pull = PullPage(UUID.randomUUID().toString(), false, page)))
+                assertTrue(coordinator.run(binding))
+            }
+            assertNull(database.historyDao().event(events.first().eventId))
+            assertTrue(database.syncDao().isServerEventApplied(profile.value, events.first().eventId))
+            assertEquals(101_000L, database.historyDao().ownerListenedMs(profile.value, System.currentTimeMillis()))
+            assertEquals(1_000L, database.useWriterConnection { connection ->
+                connection.usePrepared("SELECT sum(played_ms) FROM recommendation_listen") { row ->
+                    check(row.step())
+                    row.getLong(0)
+                }
+            })
+        } finally {
+            database.close()
+            context.deleteDatabase(name)
+        }
+        Unit
+    }
+
     @Test fun aRemoteMusicResetClearsTheOfflineJournalBeforeAcknowledging() = runBlocking {
         seed(profile, "before-reset")
         val pending = pending(1)
@@ -107,6 +221,17 @@ class SyncCoordinatorAcceptanceTest {
             null, "LOCAL_ONLY", null, 0, 1, 1, null, profile.value)
         db.libraryDao().upsertTrackRef(own)
         db.libraryDao().upsertTrackRef(own.copy(localUserTrackRefId = "other", serverProfileId = otherProfile.value))
+        db.useWriterConnection { connection ->
+            connection.usePrepared("""
+                INSERT INTO recommendation_listen (server_profile_id,listening_event_id,local_user_track_ref_id,
+                    started_at_ms,played_ms,event_origin)
+                VALUES (?, 'event1', 'owned', 1, 1000, 'ORGANIC'), (?, 'event2', 'other', 1, 1000, 'ORGANIC')
+            """) { row ->
+                row.bindText(1, profile.value)
+                row.bindText(2, otherProfile.value)
+                row.step()
+            }
+        }
         val operation = "c0000000-0000-4000-8000-000000000001"
         val methods = mutableListOf<String>()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
@@ -126,6 +251,13 @@ class SyncCoordinatorAcceptanceTest {
         assertNull(db.journalDao().event(pending.eventId))
         assertNull(db.libraryDao().trackRef("owned"))
         assertNotNull(db.libraryDao().trackRef("other"))
+        db.useWriterConnection { connection ->
+            connection.usePrepared("SELECT server_profile_id FROM recommendation_listen") { rows ->
+                assertTrue(rows.step())
+                assertEquals(otherProfile.value, rows.getText(0))
+                assertFalse(rows.step())
+            }
+        }
         assertEquals(recovered, reset.recover(binding))
         assertEquals(1, stops)
         assertEquals(listOf("GET", "PUT", "GET", "PUT"), methods)
@@ -577,10 +709,10 @@ class SyncCoordinatorAcceptanceTest {
         val snapshot = BootstrapPage("14141414-1414-4414-8414-141414141414", null, "library", false, listOf(
             RemoteEvent(ref, 0, "USER_TRACK_REF_CREATED", 1, """{"title":"From account"}""", "USER_TRACK_REF", ref, 1),
             RemoteEvent(ref, 0, "USER_TRACK_PREFERENCE_SET", 1,
-                """{"server_user_track_ref_id":"$ref","preference":"LIKED"}""", "USER_TRACK_PREFERENCE", ref, 1),
+                """{"server_user_track_ref_id":"$ref","preference":"LIKED","updated_at_ms":9000}""", "USER_TRACK_PREFERENCE", ref, 1),
         ), personalLibraryVersion = 2)
         val portable = RemoteEvent("15151515-1515-4515-8515-151515151515", 1, "PORTABLE_TRACK_PREFERENCE_PROJECTED", 1,
-            """{"server_user_track_ref_id":"$other","title":"Portable favorite","preference":"LIKED"}""",
+            """{"server_user_track_ref_id":"$other","title":"Portable favorite","preference":"LIKED","liked_at_ms":3200}""",
             "USER_TRACK_PREFERENCE", other, 1)
         val remote = FakeTransport(pull = PullPage("current", false, listOf(portable), 2), bootstrapPages = listOf(snapshot))
         assertTrue(SyncCoordinator(db, remote).run(binding))
@@ -595,8 +727,24 @@ class SyncCoordinatorAcceptanceTest {
             assertTrue(favorites.none { it.onDevice })
             assertEquals(2, db.syncDao().cursor(profile.value)?.personalLibraryVersion)
 
-            val removeLike = RemoteEvent("16161616-1616-4616-8616-161616161616", 2, "USER_TRACK_PREFERENCE_SET", 1,
-                """{"server_user_track_ref_id":"$ref","preference":"NEUTRAL"}""", "USER_TRACK_PREFERENCE", ref, 2)
+            val original = favorites.single { it.serverUserTrackRefId == ref }
+            assertNull(original.likedAtMs)
+            assertEquals(3200L, favorites.single { it.serverUserTrackRefId == other }.likedAtMs)
+
+            val imported = RemoteEvent("17171717-1717-4717-8717-171717171717", 2, "EXTERNAL_COLLECTION_PROJECTED", 1,
+                """{"server_user_track_ref_id":"$ref","preference":"LIKED","liked_at_ms":4100,"updated_at_ms":10000}""",
+                "USER_TRACK_PREFERENCE", ref, 2)
+            val edit = RemoteEvent("18181818-1818-4818-8818-181818181818", 3, "USER_TRACK_PREFERENCE_SET", 1,
+                """{"server_user_track_ref_id":"$ref","preference":"LIKED","excluded_from_taste":true,"updated_at_ms":20000}""",
+                "USER_TRACK_PREFERENCE", ref, 3)
+            val afterImport = PullPage("after-import", false, listOf(imported, edit), 2)
+            assertTrue(SyncCoordinator(db, FakeTransport(pull = afterImport)).run(binding))
+            val edited = requireNotNull(db.libraryDao().preference(original.localUserTrackRefId))
+            assertTrue(edited.excludedFromTaste)
+            assertEquals(4100L, edited.likedAtMs)
+
+            val removeLike = RemoteEvent("16161616-1616-4616-8616-161616161616", 4, "USER_TRACK_PREFERENCE_SET", 1,
+                """{"server_user_track_ref_id":"$ref","preference":"NEUTRAL"}""", "USER_TRACK_PREFERENCE", ref, 4)
             assertTrue(SyncCoordinator(db, FakeTransport(pull = PullPage("after-unlike", false, listOf(removeLike), 2))).run(binding))
             val afterSync = kotlinx.coroutines.withTimeout(5_000) {
                 var currentlyLiked: List<String?>
@@ -606,6 +754,7 @@ class SyncCoordinatorAcceptanceTest {
                 currentlyLiked
             }
             assertEquals(listOf("Portable favorite"), afterSync)
+            assertNull(requireNotNull(db.libraryDao().preference(original.localUserTrackRefId)).likedAtMs)
         } finally {
             collector.cancelAndJoin()
         }
@@ -1190,7 +1339,7 @@ class SyncCoordinatorAcceptanceTest {
     private fun historyFact(event: OfflineJournalEventEntity) =
         RemoteHistoryEntry(event.eventId, "track", "recording", 1234, "ORGANIC", Instant.ofEpochMilli(2_000))
 
-    private suspend fun seed(id: ServerProfileId, cursor: String) {
+    private suspend fun seed(id: ServerProfileId, cursor: String, db: AutPlayDatabase = this.db) {
         val lineage = JournalLineageEntity("77777777-7777-4777-8777-777777777777", binding.userId.value, binding.deviceId.value, binding.journalEpoch!!.value, 1, 1)
         if (db.journalDao().lineageById(lineage.lineageId) == null) db.journalDao().insertLineage(lineage)
         db.syncDao().upsertCursor(SyncCursorEntity(id.value, lineage.lineageId, lineage.deviceId, lineage.journalEpoch, cursor, 0, 0, null, "READY", null, 1))

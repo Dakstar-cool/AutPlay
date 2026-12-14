@@ -1100,6 +1100,19 @@ def test_trusted_device_block_state_is_current_and_account_scoped(
         current = adapter.trusted_devices(owner)[0]
         assert current.key_reference == item.key_reference and current.blocked is blocked
         assert current.active_session_count == 1
+    # An unrevoked sign-in stops counting at its expiry, even before cleanup.
+    session_id = UUID(str(enrolled["session_id"]))
+    expires_at = admission_runtime.clock.value + timedelta(minutes=1)
+    database_connection.execute(
+        "UPDATE account.user_session SET expires_at=%s WHERE session_id=%s",
+        (expires_at, session_id),
+    )
+    database_connection.commit()
+    admission_runtime.clock.advance(timedelta(minutes=1))
+    assert adapter.trusted_devices(owner)[0].active_session_count == 0
+    assert database_connection.execute(
+        "SELECT revoked_at IS NULL FROM account.user_session WHERE session_id=%s", (session_id,)
+    ).fetchone() == (True,)
     adapter.manage_trusted_device(
         owner, item.key_reference, "REVOKE_AND_REMOVE", uuid4(), b"d" * 32
     )

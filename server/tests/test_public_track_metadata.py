@@ -1,13 +1,18 @@
 """Provider parsing and ambiguity are tested without depending on live catalog contents."""
 
 from collections.abc import Iterable
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import pytest
 from autplay.adapters.media.track_metadata import fields_from_tags
+from autplay.adapters.postgresql import confirmed_edition
+from autplay.adapters.postgresql.models import UserTrackRefRow
+from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.adapters.public_track_metadata import (
     MusicBrainzMetadataProvider,
     PublicMetadataHttp,
@@ -15,7 +20,14 @@ from autplay.adapters.public_track_metadata import (
     validate_public_url,
 )
 from autplay.domain.musicbrainz_performances import PERFORMANCE, REMIX
-from autplay.domain.track_metadata import MetadataQuery, automatic_candidate, parse_source_metadata
+from autplay.domain.track_metadata import (
+    FieldEvidence,
+    MetadataQuery,
+    album_group_document,
+    album_group_for,
+    automatic_candidate,
+    parse_source_metadata,
+)
 from autplay.ports.track_metadata import MetadataProviderError
 
 
@@ -406,6 +418,83 @@ def test_maximum_three_rungs_do_not_remove_version_markers_or_duration() -> None
     )
 
 
+@pytest.mark.parametrize(
+    "conflict", [None, "recording_members", "track_members", "release_members", "between_lists"]
+)
+def test_edition_checks_canonical_names_but_preserves_credited_aliases(
+    monkeypatch: pytest.MonkeyPatch, conflict: str | None
+) -> None:
+    document = release_document()
+    track = document["media"][0]["tracks"][0]
+    track["id"] = str(UUID(int=20))
+    artist = {"id": str(UUID(int=50)), "name": "Canonical"}
+    aliases = [
+        {"artist": artist, "name": "Alias One", "joinphrase": "/"},
+        {"artist": artist, "name": "Alias Two"},
+    ]
+    track["recording"]["artist-credit"] = deepcopy(aliases)
+    track["artist-credit"] = deepcopy(aliases)
+    document["artist-credit"] = deepcopy(aliases)
+    query = MetadataQuery(
+        "Song",
+        "Alias One/Alias Two",
+        "Album",
+        180000,
+        str(UUID(int=1)),
+        release_mbid=document["id"],
+        release_track_mbid=track["id"],
+    )
+    provider = MusicBrainzMetadataProvider(Http(document))
+    candidate = automatic_candidate(query, provider.search(query))
+    assert candidate is not None
+    evidence = FieldEvidence("MUSICBRAINZ", candidate.source_id, "2026-01-01T00:00:00+00:00")
+    group = album_group_for(candidate, evidence)
+    assert group is not None
+    row = TrackMetadataRow(
+        document={"fields": candidate.fields, "album_group_v1": album_group_document(group)}
+    )
+    ref = UserTrackRefRow(recording_id=UUID(int=99))
+    session = Mock(spec_set=[])
+    project = Mock(return_value=False)
+    monkeypatch.setattr(confirmed_edition, "project_edition", project)
+    confirmed_edition.store_confirmed_edition(session, ref, row, candidate)
+    snapshot = confirmed_edition.current_snapshot(row)
+    assert snapshot is not None
+    project.assert_called_once_with(session, ref, snapshot)
+    members = snapshot["recording_members"]
+    assert [item["credited_name"] for item in members] == ["Alias One", "Alias Two"]
+    assert {item["mbid"] for item in members} == {artist["id"]}
+    if conflict is None:
+        return
+
+    project.reset_mock()
+    before = deepcopy(row.document)
+    if conflict == "between_lists":
+        for item in document["artist-credit"]:
+            item["artist"]["name"] = "Other"
+        key = "release_members"
+    else:
+        key = conflict
+        target = {
+            "recording_members": track["recording"],
+            "track_members": track,
+            "release_members": document,
+        }[key]
+        target["artist-credit"] = deepcopy(aliases)
+        target["artist-credit"][1]["artist"] = {**artist, "name": "Other"}
+    changed = automatic_candidate(query, provider.search(query))
+    assert changed is not None
+    confirmed_edition.store_confirmed_edition(session, ref, row, changed)
+    assert row.document == before
+    project.assert_not_called()
+    # A legacy conflicting snapshot remains intact but cannot reach projection on reuse.
+    legacy = {**snapshot, key: list(getattr(changed, key))}
+    row.document = {**before, "catalog_identity_v1": legacy}
+    old = deepcopy(row.document)
+    assert confirmed_edition.current_snapshot(row) is None
+    assert row.document == old
+
+
 def test_exact_known_edition_uses_direct_complete_membership_lookup() -> None:
     http = Http(release_document())
     query = MetadataQuery(
@@ -725,3 +814,17 @@ def test_joined_source_title_can_retrieve_a_spaced_instrumental_by_artist_and_du
     match = automatic_candidate(query, MusicBrainzMetadataProvider(http).search(query))
     assert match and match.fields["mb_recording_id"] == str(UUID(int=2))
     assert http.urls[-1] == 'artist:"aldn" AND dur:[133941 TO 137941]'
+
+
+def test_acousticbrainz_uses_only_exact_confident_recording_labels() -> None:
+    recording = str(UUID(int=14))
+    high = {
+        "mood_relaxed": {"value": "relaxed", "probability": 0.83},
+        "mood_aggressive": {"value": "aggressive", "probability": 0.55},
+    }
+    http = Http({recording: {"0": {"highlevel": high}}})
+    provider = MusicBrainzMetadataProvider(http)
+    assert provider.recording_moods(recording) == ("calm",)
+    assert http.urls == [f"https://acousticbrainz.org/api/v1/high-level?recording_ids={recording}"]
+    assert provider.recording_moods(str(UUID(int=15))) == ()
+    assert provider.recording_moods("ambiguous title") == ()

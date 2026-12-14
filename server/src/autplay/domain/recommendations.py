@@ -128,7 +128,7 @@ class RecommendationInputSnapshot:
     policy_version: str = "1"
 
     def __post_init__(self) -> None:
-        if self.policy_version not in {"1", "2", "3", "4", "5"}:
+        if self.policy_version not in {"1", "2", "3", "4", "5", "6"}:
             raise ValueError("unsupported recommendation snapshot policy")
         recording_ids = tuple(track.recording_id for track in self.tracks)
         if len(recording_ids) != len(set(recording_ids)):

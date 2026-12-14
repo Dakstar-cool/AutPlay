@@ -16,6 +16,25 @@ from autplay.domain.profile_pairing import ProfilePairingError
 from autplay.runtime.http import ApiError
 
 _NO_STORE: Final = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+_LIST_BYTES: Final = 64 * 1024
+
+
+def _list_response(document: dict[str, object], field: str) -> JSONResponse:
+    """Keep the longest priority-ordered prefix accepted by the v1 Android reader."""
+    response = JSONResponse(document, headers=_NO_STORE)
+    if len(response.body) <= _LIST_BYTES:
+        return response
+
+    rows = document[field]
+    if not isinstance(rows, list):
+        raise TypeError("Expected a profile list")
+    # Account for the envelope, UTF-8 bytes, escaping and commas between whole items.
+    remaining = _LIST_BYTES - len(JSONResponse({**document, field: []}).body)
+    for index, row in enumerate(rows):
+        remaining -= len(JSONResponse(row).body) + int(index > 0)
+        if remaining < 0:
+            return JSONResponse({**document, field: rows[:index]}, headers=_NO_STORE)
+    return response
 
 
 class InvitationRequest(BaseModel):
@@ -151,13 +170,13 @@ def create_profile_pairing_router(
     def devices(request: Request) -> JSONResponse:
         if service is None:
             raise _error("capability_missing", 503)
-        return JSONResponse(service.list_devices(_principal(request)), headers=_NO_STORE)
+        return _list_response(service.list_devices(_principal(request)), "devices")
 
     @router.get("/account/sessions", dependencies=[Depends(authenticated)])
     def sessions(request: Request) -> JSONResponse:
         if service is None:
             raise _error("capability_missing", 503)
-        return JSONResponse(service.list_sessions(_principal(request)), headers=_NO_STORE)
+        return _list_response(service.list_sessions(_principal(request)), "sessions")
 
     @router.post("/account/sessions/rotate")
     def rotate(body: RotationRequest) -> JSONResponse:

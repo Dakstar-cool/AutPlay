@@ -69,18 +69,13 @@ class OkHttpSocialPort(
 
     override suspend fun contactCard(profileId: ServerProfileId) = request(profileId, "GET", "/social/contact-card", null) { card(it) }
     override suspend fun snapshot(profileId: ServerProfileId) = request(profileId, "GET", "/social/snapshot", null) { snapshot(it) }
-    internal suspend fun updateWavePush(
-        profileId: ServerProfileId, endpoint: String?, publicKey: String?, auth: String?,
-    ): SocialResult<Unit> = request(
-        profileId, if (endpoint == null) "DELETE" else "PUT", "/social/wave-push",
-        endpoint?.let { buildJsonObject {
-            put("endpoint", it)
-            put("public_key", requireNotNull(publicKey))
-            put("auth", requireNotNull(auth))
-        } }, MAX_SETTINGS_RESPONSE_CHARS,
-    ) { root -> require(root["registered"]?.jsonPrimitive?.booleanOrNull == (endpoint != null)) }
+    internal suspend fun unregisterLegacyWavePush(profileId: ServerProfileId): SocialResult<Unit> =
+        request(profileId, "DELETE", "/social/wave-push", null, MAX_SETTINGS_RESPONSE_CHARS) { root ->
+            require(root["registered"]?.jsonPrimitive?.booleanOrNull == false)
+        }
     override suspend fun friendshipCommand(profileId: ServerProfileId, command: FriendshipCommand) = request(profileId, "POST", "/social/friendships/commands", buildJsonObject {
         put("operation_id", command.operationId); put("action", command.action.name); command.targetAccountId?.let { put("target_account_id", it) }; command.contactCard?.let { put("contact_card", it) }
+        command.expectedRequestId?.let { put("expected_request_id", it) }
     }) { Unit }
     override suspend fun updatePresence(profileId: ServerProfileId, operationId: String, settings: PresenceSettings) = request(profileId, "PUT", "/social/presence/settings", buildJsonObject {
         put("operation_id", operationId); put("friend_presence_visibility_enabled", settings.friendsCanSeePresence); put("room_activity_sharing_enabled", settings.shareRoomActivity); put("invite_availability_enabled", settings.availableToInvite)
@@ -193,7 +188,10 @@ class OkHttpSocialPort(
         return SocialSnapshot(
             friends, invitations(root, "sent_room_invitations"), invitations(root, "received_room_invitations"),
             presence(root["presence_settings"]?.jsonObject ?: buildJsonObject {}),
-            root["push_origin"]?.jsonPrimitive?.contentOrNull?.take(255),
+            supportsExpectedRequestId = root["supports_expected_request_id"]?.jsonPrimitive?.let {
+                require(!it.isString)
+                requireNotNull(it.booleanOrNull)
+            } ?: false,
         )
     }
     private fun presence(root: JsonObject): PresenceSettings = PresenceSettings(root["friend_presence_visibility_enabled"]?.jsonPrimitive?.booleanOrNull ?: false, root["room_activity_sharing_enabled"]?.jsonPrimitive?.booleanOrNull ?: false, root["invite_availability_enabled"]?.jsonPrimitive?.booleanOrNull ?: false)

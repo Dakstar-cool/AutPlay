@@ -43,7 +43,8 @@ class PortableAccountDataWorker(context: Context, parameters: WorkerParameters) 
         val binding = captured.m5Binding ?: return Result.success()
         if (captured.activeUserId?.value != accountId || captured.activeServerProfileId?.value != profileId || captured.serverBaseUrl == null) return Result.success()
         return try {
-            val repository = PortableAccountDataRepository(AutPlayRuntime.database(applicationContext))
+            val database = AutPlayRuntime.database(applicationContext)
+            val repository = PortableAccountDataRepository(database)
             check(repository.scopes(accountId).any { it.profileId == profileId }) { "ACCOUNT_SCOPE_REQUIRED" }
             val transport = OkHttpPortableAccountDataTransport(
                 captured.serverBaseUrl.trimEnd('/') + "/api/v1", ServerProfileId(profileId),
@@ -57,7 +58,10 @@ class PortableAccountDataWorker(context: Context, parameters: WorkerParameters) 
                 },
             )
             when (PortableAccountDataSync(repository, transport).run(accountId, profileId)) {
-                PortableAccountDataSyncOutcome.COMPLETE -> Result.success()
+                PortableAccountDataSyncOutcome.COMPLETE -> {
+                    app.autplay.data.local.ProfileUpgradeCheck.completed(database, captured, transport.waveActivitySupported)
+                    Result.success()
+                }
                 PortableAccountDataSyncOutcome.CONTINUE -> {
                     PortableAccountWork.continuePass(applicationContext, accountId, profileId)
                     Result.success()

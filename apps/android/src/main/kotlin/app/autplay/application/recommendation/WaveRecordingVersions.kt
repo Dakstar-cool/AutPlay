@@ -10,10 +10,11 @@ private val variationRoles = setOf("REMIX", "COVER", "VERSION")
 
 internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String>, now: Long, wave: Boolean,
     confirmedVariationRecordings: Set<String> = emptySet(), lessFrequentRecordings: Set<String> = emptySet(),
-    previousArtists: List<String?> = emptyList(), queued: List<WaveRecordingRow> = emptyList(),
-    queueSize: Int = 0, topRankedRefs: Set<String>? = null, balanceArtists: Boolean = false): List<String> {
+    queued: List<WaveRecordingRow> = emptyList(),
+    queueSize: Int = 0, topRankedRefs: Set<String>? = null, balanceArtists: Boolean = false,
+    generalWave: Boolean = false, preloaded: List<WaveRecordingRow>? = null): List<String> {
     if (ids.isEmpty()) return emptyList()
-    val rows = waveRecordings(profile, ids).associateBy { it.refId }
+    val rows = (preloaded ?: waveRecordings(profile, ids)).associateBy { it.refId }
     val versions = rows.mapValues { waveVersion(it.value) }
     val surface = if (wave) "personal_wave" else "home"
     val counts = if (versions.values.any { it.kind != null }) variationSkips(profile, now)
@@ -55,7 +56,7 @@ internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String
         if (row.catalogRecordingId in confirmedVariationRecordings && row.performanceRole !in variationRoles) return@mapNotNull null
         row.takeIf { !version.alternate || version.song in unlocked }
     }
-    if (!wave) return selectSongs(eligible, history.map { it.recording } + queued, false, likedSources, previousArtists)
+    if (!wave) return selectSongs(eligible, history.map { it.recording } + queued, false, likedSources)
     val favoriteCandidates = eligible.filter { row ->
         !versions.getValue(row.refId).alternate && (topRankedRefs == null || row.refId in topRankedRefs)
     }.map { it.refId }
@@ -63,6 +64,16 @@ internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String
         queueSize % WAVE_FAVORITE_SPACING + eligible.size >= WAVE_FAVORITE_SPACING - 1) {
         favoriteWaveRefs(profile, now - FAVORITE_HISTORY_DAYS * WAVE_DAY_MS, now, favoriteCandidates, ranked = topRankedRefs != null).toSet()
     } else emptySet()
-    val policy = WaveRepeatPolicy(history.map { it.recording to it.lastPlayedAtMs }, favorites, now, queueSize, balanceArtists)
-    return selectSongs(eligible, queued, true, likedSources, previousArtists, policy)
+    val artists = waveArtistKeys(eligible + queued + history.map { it.recording })
+    // Sona normally limits a performer to two slots. Rebalance older packs and
+    // credits which collapsed into a single performer after metadata sync.
+    val crowded = generalWave && eligible.mapNotNull { artists[it.refId] }
+        .groupingBy { it }.eachCount().values.any { it > 2 }
+    val policy = WaveRepeatPolicy(history.map { it.recording to it.lastPlayedAtMs }, favorites, now, queueSize,
+        balanceArtists || crowded, artists)
+    val selected = selectSongs(eligible, queued, true, likedSources, repeatPolicy = policy)
+    if (!generalWave || selected.size <= WAVE_PREVIEW_SIZE || history.isEmpty()) return selected
+    val cooldown = recentArtistRun(recentWaveListens(profile, now - WAVE_DAY_MS, now), artists, now) ?: return selected
+    val reserved = favorites + versions.filterValues { it.alternate }.keys
+    return cooldown.space(selected, artists, reserved, queued.lastOrNull()?.let { artists[it.refId] })
 }

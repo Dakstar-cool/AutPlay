@@ -25,6 +25,8 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.LocalConfiguration
+import java.time.ZoneId
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -53,18 +55,15 @@ import kotlinx.coroutines.launch
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.layout.onVisibilityChanged
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.edit
 import app.autplay.R
 import app.autplay.application.artist.TrackTitleQuery
 import app.autplay.application.search.LibrarySearchKind
@@ -91,6 +90,8 @@ public data class CoreTrackUiItem(
     public val downloaded: Boolean = false,
     public val loved: Boolean = false,
     public val canRemove: Boolean = true,
+    public val likedAtMs: Long? = null,
+    public val genre: String? = null,
 )
 
 public data class CoreCollectionUiItem(
@@ -253,16 +254,7 @@ public data class LibraryScreenUiState(
 public fun HomeProductScreen(
     state: HomeScreenUiState,
     contentPadding: PaddingValues,
-    onRecommendationVisible: (String) -> Unit,
-    onLike: (String) -> Unit,
-    onDislike: (String) -> Unit,
-    onRetry: () -> Unit = {},
     onPlayTrack: (String) -> Unit = {},
-    onPlayRecommendation: (String) -> Unit = {},
-    recommendationPlaybackAllowed: Boolean = true,
-    onOpenOffline: () -> Unit = {},
-    onOpenHistory: (() -> Unit)? = null,
-    onOpenProblems: () -> Unit = {},
     playerState: PlaybackPresentationState = PlaybackPresentationState(),
     currentTrackRefId: String? = null,
     currentTrackLiked: Boolean = false,
@@ -308,14 +300,6 @@ public fun HomeProductScreen(
     val resumeActiveTrack = heroState.hasActivePlayback && heroState.playPauseEnabled
     val resumeSavedTrack = !heroState.hasActivePlayback && heroState.trackId != null
     val listState = rememberLazyListState()
-    val appContext = LocalContext.current.applicationContext
-    val recommendationHintPrefs = remember(appContext) {
-        appContext.getSharedPreferences("home-education", android.content.Context.MODE_PRIVATE)
-    }
-    val recommendationHintKey = "recommendation-feedback-seen"
-    var showRecommendationHint by remember(recommendationHintPrefs) {
-        mutableStateOf(!recommendationHintPrefs.getBoolean(recommendationHintKey, false))
-    }
     val showFirstTrack = state.localMode && state.localLibraryEmpty && heroState.trackId == null && !heroState.hasActivePlayback
     Box(Modifier.fillMaxWidth().padding(contentPadding)) {
         LazyColumn(
@@ -329,212 +313,104 @@ public fun HomeProductScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-        if (otherPlaybackDevice != null || transferringOnlinePlayback || onlinePlaybackError != null) {
-            item(key = "home:online-playback") {
-                val status = when {
-                    transferringOnlinePlayback -> stringResource(R.string.online_playback_transferring)
-                    onlinePlaybackError == "track" -> stringResource(R.string.online_playback_track_unavailable)
-                    onlinePlaybackError == "connection" -> stringResource(R.string.online_playback_connection)
-                    otherPlaybackDevice.isNullOrBlank() -> stringResource(R.string.online_playback_other_device)
-                    else -> stringResource(R.string.online_playback_named_device, otherPlaybackDevice)
-                }
-                Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(status, style = MaterialTheme.typography.bodyMedium)
-                    if (otherPlaybackDevice != null || transferringOnlinePlayback) {
-                        Button(
-                            onClick = onTransferOnlinePlayback,
-                            enabled = !transferringOnlinePlayback,
-                            modifier = Modifier.testTag("transfer-online-playback"),
-                        ) { Text(stringResource(R.string.online_playback_transfer)) }
-                    }
-                }
-            }
-        }
-        item(key = "home:playback-hero") {
-            BoxWithConstraints(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
-                val heroModifier = Modifier.requiredWidth(maxWidth + 40.dp)
-                if (showArtwork) {
-                    DisposableEffect(onTimelineObserving) {
-                        onTimelineObserving(true)
-                        onDispose { onTimelineObserving(false) }
-                    }
-                    HomePlaybackHero(
-                        state = heroState,
-                        localMode = state.localMode,
-                        onOpenPlayer = onOpenPlayer,
-                        onOpenArtist = onOpenHeroArtist,
-                        onPlayTrack = onPlayTrack,
-                        onTogglePlayPause = onTogglePlayPause,
-                        onLike = onLikeHeroTrack,
-                        modifier = heroModifier,
-                        playerState = playerState,
-                        onSeek = onSeek,
-                        swipeTargets = swipeTargets,
-                        onPrevious = onPreviousTrack,
-                        onNext = onNextTrack,
-                        artists = heroArtists,
-                        waveTitle = namedWaveTitle ?: myWaveTitle,
-                        onReturnToMyWave = returnToMyWave,
-                        returnToMyWaveEnabled = myWaveAllowed,
-                    )
-                } else {
-                    HomeWaveStartHero(
-                        state = heroState,
-                        waveTitle = namedWaveTitle ?: myWaveTitle,
-                        enabled = resumeActiveTrack || (myWaveAllowed && !showFirstTrack && !firstWaveSyncing),
-                        firstWaveHint = when {
-                            firstWaveSyncing -> stringResource(R.string.home_first_wave_syncing)
-                            firstWaveGuide && myWaveAllowed && !resumeActiveTrack && !resumeSavedTrack ->
-                                stringResource(R.string.home_first_wave_ready)
-                            else -> null
-                        },
-                        waveAllowed = myWaveAllowed,
-                        emptyLibrary = showFirstTrack,
-                        onPlay = when {
-                            resumeActiveTrack -> onTogglePlayPause
-                            resumeSavedTrack -> onContinueListening
-                            else -> onStartMyWave
-                        },
-                        onOpenTrack = if (heroState.hasActivePlayback) onOpenPlayer else onContinueListening,
-                        onLike = onLikeHeroTrack,
-                        modifier = heroModifier,
-                        onReturnToMyWave = returnToMyWave,
-                        onOpenArtist = onOpenHeroArtist,
-                    )
-                }
-            }
-        }
-        if (!heroState.isPersonalWave && namedWaveTitle == null && (showArtwork || resumeActiveTrack || resumeSavedTrack)) {
-            item(key = "home:start-wave") {
-                OutlinedButton(onClick = onStartMyWave, enabled = myWaveAllowed,
-                    modifier = Modifier.fillMaxWidth().testTag(if (showArtwork) "home-my-wave" else "home-start-new-wave")) {
-                    Text(myWaveTitle)
-                }
-            }
-        }
-        if (showFirstTrack) {
-            item(key = "home:first-track") {
-                Button(onClick = onAddLocal, enabled = !importingLocalTrack,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("home-add-first-track")) {
-                    Text(stringResource(if (importingLocalTrack) R.string.library_adding_local else R.string.library_add_local))
-                }
-            }
-        }
-        item(key = "home:contexts:${state.wheelOwner}") {
-            HomeWaveWheel(
-                state.wheelOrder, state.wheelMixes, myWaveAllowed, playerState.isPlaying,
-                playingGenre = heroState.waveGenre, onPlay = onPlayWheelMix,
-            )
-        }
-        if (state.offlineFallback) {
-            item {
-                AutPlayStateSurface(
-                    AutPlayStateKind.Offline,
-                    stringResource(R.string.home_offline_fallback),
-                )
-            }
-        }
-        item(key = "home:new-releases") {
-            HomeReleaseSection(releases = state.releases, onOpenRelease = onOpenRelease)
-        }
-        val recentItems = state.recentlyPlayed.ifEmpty { state.recentlyAdded }.distinctBy { it.id }.take(3)
-        if (state.recommendationError) {
-            item {
-                AutPlayStateSurface(
-                    AutPlayStateKind.Error,
-                    stringResource(R.string.state_error_body),
-                    actionLabel = stringResource(R.string.action_retry),
-                    onAction = onRetry,
-                )
-            }
-        } else if (state.recommendationLoading) {
-            item {
-                AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.home_loading))
-            }
-        }
-        if (state.recommendations.isNotEmpty()) {
-            item("home:recommendations-heading") { Text(stringResource(R.string.home_recommendations), style = MaterialTheme.typography.titleMedium) }
-            if (showRecommendationHint && state.recommendations.any { it.feedbackEnabled }) {
-                item("home:recommendations-hint") {
-                    AutPlayCard(modifier = Modifier.onVisibilityChanged(minFractionVisible = 0.5f) { visible ->
-                        if (visible && !recommendationHintPrefs.getBoolean(recommendationHintKey, false)) {
-                            recommendationHintPrefs.edit { putBoolean(recommendationHintKey, true) }
+            item(key = "home:playback-hero") {
+                Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                    if (otherPlaybackDevice != null || transferringOnlinePlayback || onlinePlaybackError != null) {
+                        val status = when {
+                            transferringOnlinePlayback -> stringResource(R.string.online_playback_transferring)
+                            onlinePlaybackError == "track" -> stringResource(R.string.online_playback_track_unavailable)
+                            onlinePlaybackError == "connection" -> stringResource(R.string.online_playback_connection)
+                            otherPlaybackDevice.isNullOrBlank() -> stringResource(R.string.online_playback_other_device)
+                            else -> stringResource(R.string.online_playback_named_device, otherPlaybackDevice)
                         }
-                    }) {
-                        Column {
-                            Text(stringResource(R.string.home_recommendation_hint), style = MaterialTheme.typography.bodyMedium)
-                            androidx.compose.material3.TextButton(onClick = {
-                                recommendationHintPrefs.edit { putBoolean(recommendationHintKey, true) }
-                                showRecommendationHint = false
-                            }) { Text(stringResource(R.string.home_recommendation_hint_dismiss)) }
+                        Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(status, style = MaterialTheme.typography.bodyMedium)
+                            if (otherPlaybackDevice != null || transferringOnlinePlayback) {
+                                Button(
+                                    onClick = onTransferOnlinePlayback,
+                                    enabled = !transferringOnlinePlayback,
+                                    modifier = Modifier.testTag("transfer-online-playback"),
+                                ) { Text(stringResource(R.string.online_playback_transfer)) }
+                            }
+                        }
+                    }
+                    BoxWithConstraints(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val heroModifier = Modifier.requiredWidth(maxWidth + 40.dp)
+                        if (showArtwork) {
+                            DisposableEffect(onTimelineObserving) {
+                                onTimelineObserving(true)
+                                onDispose { onTimelineObserving(false) }
+                            }
+                            HomePlaybackHero(
+                                state = heroState,
+                                localMode = state.localMode,
+                                onOpenPlayer = onOpenPlayer,
+                                onOpenArtist = onOpenHeroArtist,
+                                onPlayTrack = onPlayTrack,
+                                onTogglePlayPause = onTogglePlayPause,
+                                onLike = onLikeHeroTrack,
+                                modifier = heroModifier,
+                                playerState = playerState,
+                                onSeek = onSeek,
+                                swipeTargets = swipeTargets,
+                                onPrevious = onPreviousTrack,
+                                onNext = onNextTrack,
+                                artists = heroArtists,
+                                waveTitle = namedWaveTitle ?: myWaveTitle,
+                                onReturnToMyWave = returnToMyWave,
+                                returnToMyWaveEnabled = myWaveAllowed,
+                            )
+                        } else {
+                            HomeWaveStartHero(
+                                state = heroState,
+                                waveTitle = namedWaveTitle ?: myWaveTitle,
+                                enabled = resumeActiveTrack || (myWaveAllowed && !showFirstTrack && !firstWaveSyncing),
+                                firstWaveHint = when {
+                                    firstWaveSyncing -> stringResource(R.string.home_first_wave_syncing)
+                                    firstWaveGuide && myWaveAllowed && !resumeActiveTrack && !resumeSavedTrack ->
+                                        stringResource(R.string.home_first_wave_ready)
+                                    else -> null
+                                },
+                                waveAllowed = myWaveAllowed,
+                                emptyLibrary = showFirstTrack,
+                                onPlay = when {
+                                    resumeActiveTrack -> onTogglePlayPause
+                                    resumeSavedTrack -> onContinueListening
+                                    else -> onStartMyWave
+                                },
+                                onOpenTrack = if (heroState.hasActivePlayback) onOpenPlayer else onContinueListening,
+                                onLike = onLikeHeroTrack,
+                                modifier = heroModifier,
+                                onReturnToMyWave = returnToMyWave,
+                                onOpenArtist = onOpenHeroArtist,
+                            )
+                        }
+                    }
+                    if (!heroState.isPersonalWave && namedWaveTitle == null && (showArtwork || resumeActiveTrack || resumeSavedTrack)) {
+                        OutlinedButton(onClick = onStartMyWave, enabled = myWaveAllowed,
+                            modifier = Modifier.fillMaxWidth().testTag(if (showArtwork) "home-my-wave" else "home-start-new-wave")) {
+                            Text(myWaveTitle)
+                        }
+                    }
+                    if (showFirstTrack) {
+                        Button(onClick = onAddLocal, enabled = !importingLocalTrack,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("home-add-first-track")) {
+                            Text(stringResource(if (importingLocalTrack) R.string.library_adding_local else R.string.library_add_local))
                         }
                     }
                 }
             }
-        }
-        items(state.recommendations, key = HomeRecommendationUiItem::id) { item ->
-            AutPlayTrackRow(
-                title = item.title,
-                artist = item.artist,
-                trackId = item.artworkTrackId,
-                onPlay = { onPlayRecommendation(item.id) },
-                playEnabled = item.feedbackEnabled && recommendationPlaybackAllowed,
-                modifier = Modifier.testTag("home-recommendation")
-                    .onVisibilityChanged(minFractionVisible = 0.01f) { onRecommendationVisible(item.id) },
-            ) {
-                val feedbackTint = AutPlayTokens.colors.mutedText
-                AutPlayIconButton(AutPlayIcon.ThumbDown, R.string.home_recommendation_less, { onDislike(item.id) },
-                    enabled = item.feedbackEnabled, tint = feedbackTint)
-                AutPlayIconButton(AutPlayIcon.ThumbUp, R.string.home_recommendation_more, { onLike(item.id) },
-                    enabled = item.feedbackEnabled, tint = feedbackTint)
-            }
-        }
-        val openHistory = onOpenHistory?.takeIf { !state.localMode || state.recentlyPlayed.isNotEmpty() }
-        if (recentItems.isNotEmpty() || openHistory != null) {
-            item("home:recent-heading") {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween) {
-                    if (recentItems.isNotEmpty()) {
-                        Text(stringResource(if (state.recentlyPlayed.isEmpty()) R.string.home_recent_additions else R.string.home_recent_tracks),
-                            modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    }
-                    if (openHistory != null) {
-                        androidx.compose.material3.TextButton(onClick = openHistory) { Text(stringResource(R.string.home_full_history)) }
-                    }
-                }
-            }
-            items(recentItems, key = { "home-recent:${it.id}" }) { track ->
-                AutPlayTrackRow(track.title, track.artist, track.id, { onPlayTrack(track.id) }, Modifier.testTag("home-recent"))
-            }
-        }
-        if (state.offlineReady.isNotEmpty()) {
-            val shown = recentItems.mapTo(mutableSetOf()) { it.id }
-            state.recommendations.mapNotNullTo(shown) { it.artworkTrackId }
-            val downloads = state.offlineReady.filter { it.id !in shown }
-            if (downloads.isNotEmpty()) {
-                item("home:downloads-heading") { Text(stringResource(R.string.home_downloaded_tracks), style = MaterialTheme.typography.titleMedium) }
-            }
-            items(downloads, key = { "home-offline:${it.id}" }) { track ->
-                AutPlayTrackRow(track.title, track.artist, track.id, { onPlayTrack(track.id) })
-            }
-            item(key = "home:offline-open") {
-                OutlinedButton(onClick = onOpenOffline, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.home_offline_open))
-                }
-            }
-        }
-        if (state.problems.isNotEmpty()) {
-            items(state.problems, key = { "home-problem:${it.id}" }) { problem ->
-                AutPlayStateSurface(
-                    AutPlayStateKind.Offline,
-                    problem.message,
-                    actionLabel = stringResource(R.string.home_problems_open),
-                    onAction = onOpenProblems,
+            item(key = "home:contexts:${state.wheelOwner}") {
+                HomeWaveWheel(
+                    state.wheelOrder, state.wheelMixes, myWaveAllowed, playerState.isPlaying,
+                    playingGenre = heroState.waveGenre, onPlay = onPlayWheelMix,
                 )
             }
+            item(key = "home:new-releases") {
+                HomeReleaseSection(releases = state.releases, onOpenRelease = onOpenRelease)
             }
         }
     }
@@ -628,7 +504,7 @@ public fun SearchProductScreen(
                 modifier = Modifier.fillMaxWidth().testTag("unified-search-query"),
             )
         }
-        item(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
+        if (showQueryField) item(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
         if (automaticRequest && state.kind != LibrarySearchKind.Artist) {
             item(key = "search:internet") { InternetMusicSearchSection(state.query, 1, state.kind,
                 vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
@@ -769,7 +645,10 @@ public fun SearchProductScreen(
 }
 
 @Composable
-internal fun LibrarySearchField(query: String, onChange: (String) -> Unit, onSearch: () -> Unit, modifier: Modifier) {
+internal fun LibrarySearchField(
+    query: String, onChange: (String) -> Unit, onSearch: () -> Unit, modifier: Modifier,
+    category: LibrarySearchCategory, select: (LibrarySearchCategory) -> Unit,
+) {
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     OutlinedTextField(
         value = query,
@@ -777,11 +656,17 @@ internal fun LibrarySearchField(query: String, onChange: (String) -> Unit, onSea
         modifier = modifier.testTag("unified-search-query"),
         placeholder = { Text(stringResource(R.string.search_hint)) },
         leadingIcon = { AutPlayPlatformIcon(AutPlayIcon.Search, null) },
-        trailingIcon = if (query.isBlank()) null else { {
-            AutPlayIconButton(AutPlayIcon.Close, R.string.personal_search_clear, onClick = { onChange("") })
-        } },
+        label = { Text(stringResource(category.label), maxLines = 1) },
+        trailingIcon = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (query.isNotBlank()) {
+                    AutPlayIconButton(AutPlayIcon.Close, R.string.personal_search_clear, onClick = { onChange("") })
+                }
+                LibraryCategoryMenu(category, select)
+            }
+        },
         singleLine = true,
-        shape = MaterialTheme.shapes.large,
+        shape = androidx.compose.foundation.shape.CircleShape,
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
         keyboardActions = KeyboardActions(onSearch = { onSearch(); keyboard?.hide() }),
     )
@@ -829,6 +714,7 @@ public fun LibraryProductScreen(
     }
     val search = query.trim()
     var likedArtistsOnly by rememberSaveable { mutableStateOf(false) }
+    var likedGrouping by rememberSaveable { mutableStateOf(LikedGrouping.Flat) }
     fun visibleArtists(source: LibraryScreenUiState): LibraryScreenUiState =
         if (likedArtistsOnly && source.section == LibrarySection.Artists) {
             source.copy(artists = source.likedArtists, artistBrowseState = ArtistBrowseUiState.Ready)
@@ -836,9 +722,17 @@ public fun LibraryProductScreen(
     val displayState = visibleArtists(state.copy(section = state.section.browseSection(), filter = state.filter.browseFilter()))
     var addTrackToPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
     val listContextKey = "library:${displayState.section}:${displayState.sort}:${displayState.filter}"
-    val activeListContext = if (displayState.section == LibrarySection.Artists && likedArtistsOnly) "$listContextKey:liked" else listContextKey
+    val favorites = displayState.section == LibrarySection.Tracks && displayState.filter == LibraryFilter.Loved
+    val grouping = if (favorites) likedGrouping else LikedGrouping.Flat
+    val activeListContext = when {
+        displayState.section == LibrarySection.Artists && likedArtistsOnly -> "$listContextKey:liked"
+        grouping != LikedGrouping.Flat -> "$listContextKey:$grouping"
+        else -> listContextKey
+    }
     Column(Modifier.fillMaxSize().padding(top = contentPadding.calculateTopPadding() + 4.dp)) {
-        if (unifiedSearchBar != null) unifiedSearchBar() else Row(
+        if (unifiedSearchBar != null) {
+            if (overview) unifiedSearchBar()
+        } else Row(
             Modifier.fillMaxWidth().padding(horizontal = AutPlayTokens.dimensions.screenPadding),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -868,6 +762,9 @@ public fun LibraryProductScreen(
             unifiedSearchResults(PaddingValues(bottom = contentPadding.calculateBottomPadding()))
             return@Column
         }
+        LibraryBrowseControls(displayState, onSectionChange, onFilterChange, onSortChange,
+            likedArtistsOnly, onArtistFilterChange = { likedArtistsOnly = it },
+            grouping = grouping, onGroupChange = { likedGrouping = it })
         if (overview) {
             LibraryOverview(
                 state = state.overview,
@@ -884,7 +781,14 @@ public fun LibraryProductScreen(
             )
             return@Column
         }
-        val listKeys = libraryListKeys(displayState)
+        val locale = LocalConfiguration.current.locales[0]
+        val zone = ZoneId.systemDefault()
+        val unknownDate = stringResource(R.string.liked_unknown_date)
+        val unknownGenre = stringResource(R.string.liked_unknown_genre)
+        val groups = remember(displayState.tracks, grouping, locale, zone, unknownDate, unknownGenre) {
+            groupLikedTracks(displayState.tracks, grouping, locale, zone, unknownDate, unknownGenre)
+        }
+        val listKeys = remember(displayState, groups) { libraryListKeys(displayState, groups) }
         val gridState = remember(activeListContext) { LazyGridState() }
         RestoreContentAnchor(activeListContext, listAnchor, listKeys, onListAnchorChange, gridState::scrollToItem) {
             val first = gridState.firstVisibleItemIndex
@@ -894,8 +798,6 @@ public fun LibraryProductScreen(
                 ListAnchor(activeListContext, item.key as String, if (item.index == first) gridState.firstVisibleItemScrollOffset else 0)
             }
         }
-        LibraryBrowseControls(displayState, onSectionChange, onFilterChange, onSortChange,
-            likedArtistsOnly, onArtistFilterChange = { likedArtistsOnly = it })
         if (displayState.section == LibrarySection.Tracks && displayState.filter == LibraryFilter.Removed) {
             AutPlayChip(stringResource(R.string.library_removed_tracks), true, { onFilterChange(LibraryFilter.All) },
                 Modifier.padding(horizontal = AutPlayTokens.dimensions.screenPadding))
@@ -924,12 +826,9 @@ public fun LibraryProductScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (displayState.section == LibrarySection.Tracks && displayState.filter == LibraryFilter.Loved) {
+            if (favorites) {
                 fullWidthItem(key = "library:favorites-header") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(stringResource(R.string.library_liked_title), style = MaterialTheme.typography.headlineSmall)
-                        CollectionWaveCard(libraryWaveAllowed, libraryWaveStarting, onStartLibraryWave)
-                    }
+                    CollectionWaveCard(libraryWaveAllowed, libraryWaveStarting, onStartLibraryWave)
                 }
             }
             state.lastImportedTitle?.let { title ->
@@ -970,14 +869,22 @@ public fun LibraryProductScreen(
                             )
                         }
                     }
-                    gridItems(state.tracks, key = { "$LIBRARY_TRACK_PREFIX${it.id}" }) { track ->
-                        if (displayState.filter == LibraryFilter.Removed) RemovedLibraryTrack(track, onRemoveOrRestore)
-                        else LibraryTrackCard(
-                            track, onSelect, onRemoveOrRestore, onLike,
-                            onPlayNext, onAddToQueue, onDownload, onRepairAccess,
-                            onAddToPlaylist = { addTrackToPlaylistId = it },
-                            downloadsAvailable = !state.localMode,
-                        )
+                    groups.forEach { group ->
+                        if (group.headerKey != null && group.title != null) {
+                            fullWidthItem(key = group.headerKey) {
+                                Text(group.title, Modifier.padding(top = 12.dp).testTag(group.headerKey),
+                                    style = MaterialTheme.typography.titleMedium)
+                            }
+                        }
+                        gridItems(group.tracks, key = { "$LIBRARY_TRACK_PREFIX${it.id}" }) { track ->
+                            if (displayState.filter == LibraryFilter.Removed) RemovedLibraryTrack(track, onRemoveOrRestore)
+                            else LibraryTrackCard(
+                                track, onSelect, onRemoveOrRestore, onLike,
+                                onPlayNext, onAddToQueue, onDownload, onRepairAccess,
+                                onAddToPlaylist = { addTrackToPlaylistId = it },
+                                downloadsAvailable = !state.localMode,
+                            )
+                        }
                     }
                 }
                 LibrarySection.Artists -> when (displayState.artistBrowseState) {
@@ -1137,7 +1044,7 @@ private fun searchListKeys(
     playlists: List<CoreCollectionUiItem>,
 ): List<String> = buildList {
     if (showQueryField) add("search:query")
-    add("search:kind")
+    if (showQueryField) add("search:kind")
     if (state.kind == LibrarySearchKind.Artist) return@buildList
     if (automaticRequest) add("search:internet")
     if (state.loading || (state.vaultAvailable && state.vaultLoading)) add("search:loading")
@@ -1154,7 +1061,8 @@ private fun searchListKeys(
     if (state.vaultNextCursor != null) add("search:vault-more")
 }
 
-private fun libraryListKeys(state: LibraryScreenUiState): List<String> = buildList {
+internal fun libraryListKeys(state: LibraryScreenUiState, groups: List<LikedTrackGroup>): List<String> = buildList {
+    if (state.section == LibrarySection.Tracks && state.filter == LibraryFilter.Loved) add("library:favorites-header")
     state.lastImportedTitle?.let { add("library:import-success:$it") }
     if (state.tracks.isEmpty() && state.section == LibrarySection.Tracks && state.filter == LibraryFilter.All) add("library:picker-help")
     if (state.error) add("library:error")
@@ -1162,7 +1070,10 @@ private fun libraryListKeys(state: LibraryScreenUiState): List<String> = buildLi
         LibrarySection.Overview, LibrarySection.FavoriteArtists -> Unit
         LibrarySection.Tracks, LibrarySection.Offline, LibrarySection.Unavailable -> {
             if (state.tracks.isEmpty()) add("library:tracks-empty")
-            state.tracks.forEach { add("$LIBRARY_TRACK_PREFIX${it.id}") }
+            groups.forEach { group ->
+                group.headerKey?.let { add(it) }
+                group.tracks.forEach { add("$LIBRARY_TRACK_PREFIX${it.id}") }
+            }
         }
         LibrarySection.Artists -> when (state.artistBrowseState) {
             ArtistBrowseUiState.Unavailable -> add("library:artists-unavailable")

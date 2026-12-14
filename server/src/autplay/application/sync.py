@@ -17,7 +17,19 @@ from typing import Any, Final
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import rfc8785
-from sqlalchemy import Engine, String, Uuid, bindparam, cast, delete, func, select, text, true
+from sqlalchemy import (
+    Engine,
+    String,
+    Uuid,
+    bindparam,
+    cast,
+    delete,
+    func,
+    select,
+    text,
+    true,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
@@ -38,6 +50,7 @@ from autplay.adapters.postgresql.models import (
     MediumRow,
     PlaylistEntryRow,
     PlaylistRow,
+    PortableAccountRecordRow,
     RecommendationItemRow,
     RecommendationRequestRow,
     RecordingRedirectRow,
@@ -55,6 +68,7 @@ from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.application.metadata_projection import metadata_view
 from autplay.domain.auth import Principal
 from autplay.domain.recommendations import FAVORITES_PLAYBACK_SOURCE
+from autplay.domain.wave_activities import validate_wave_activity
 
 _MAX_PAYLOAD_BYTES: Final = 262_144
 _MAX_BATCH: Final = 100
@@ -722,6 +736,15 @@ class SyncService:
                 raise ValueError("ratio")
             if not isinstance(payload.get("excluded_from_taste"), bool):
                 raise ValueError("excluded")
+            if "wave_activity" in payload:
+                validate_wave_activity(
+                    payload["wave_activity"], origin, payload["excluded_from_taste"]
+                )
+            # A pre-ACK local ID can be specific to the originating profile. Publish the
+            # resolved owner reference, keeping the original payload and its inbox hash intact.
+            if payload.get("server_user_track_ref_id") is None:
+                payload = {**payload, "server_user_track_ref_id": str(ref.user_track_ref_id)}
+                _canonical_payload_bytes(payload)
         except KeyError, TypeError, ValueError, SyncError, _ProjectionConflict:
             return _rejected(event, "REQUEST_VALIDATION_FAILED", request_id)
         event_id = event["event_id"]
@@ -754,9 +777,25 @@ class SyncService:
                 existing is None
                 or existing.user_id != principal.user_id
                 or existing.played_ms != played
+                or (existing.excluded_from_taste and "wave_activity" in payload)
                 or abs(existing.started_at - started_at) >= timedelta(milliseconds=1)
             ):
                 return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
+            if "wave_activity" in payload:
+                portable = session.scalar(
+                    select(PortableAccountRecordRow.document).where(
+                        PortableAccountRecordRow.user_id == principal.user_id,
+                        PortableAccountRecordRow.kind == "LISTENING",
+                        PortableAccountRecordRow.document["event_ids"].op("?")(str(event_id)),
+                    )
+                )
+                if portable and (
+                    portable["excluded_from_taste"]
+                    or portable["event_origin"] not in ("WAVE", "RECOMMENDED")
+                    or portable.get("wave_activity", payload["wave_activity"])
+                    != payload["wave_activity"]
+                ):
+                    return _rejected(event, "EVENT_HASH_MISMATCH", request_id)
             if existing.user_track_ref_id != ref.user_track_ref_id:
                 existing_ref = session.get(UserTrackRefRow, existing.user_track_ref_id)
                 if (
@@ -863,6 +902,7 @@ class SyncService:
                 **published_payload,
                 "server_user_track_ref_id": str(row.user_track_ref_id),
                 "rating": row.rating,
+                "liked_at_ms": row.liked_at_ms,
                 "updated_at_ms": int(row.updated_at.timestamp() * 1000),
             }
         if isinstance(row, UserTrackRefRow) and event["payload"].get("shared_playlist_id"):
@@ -955,7 +995,20 @@ class SyncService:
                     raise _ProjectionConflict
             else:
                 _owner(row, principal)
+            if isinstance(row, PlaylistRow) and base is None and event["local_identity_only"]:
+                base = _prior_playlist_version(session, principal, event)
             _require_version(row, base)
+            if isinstance(row, PlaylistRow):
+                session.execute(
+                    update(PlaylistEntryRow)
+                    .where(
+                        PlaylistEntryRow.playlist_id == row.playlist_id,
+                        PlaylistEntryRow.removed_at.is_(None),
+                    )
+                    .values(
+                        removed_at=now, updated_at=now, row_version=PlaylistEntryRow.row_version + 1
+                    )
+                )
             if not hasattr(row, "removed_at") and not hasattr(row, "deleted_at"):
                 raise ValueError("append only")
             if hasattr(row, "removed_at"):
@@ -1098,6 +1151,13 @@ class SyncService:
             ref_id = _resolve_track_ref(session, principal, event).user_track_ref_id
             preference = _enum(payload, "preference", {"NEUTRAL", "LIKED", "DISLIKED"})
             excluded_from_taste = _boolean(payload, "excluded_from_taste")
+            liked_at = payload.get("liked_at_ms")
+            if liked_at is not None and (
+                type(liked_at) is not int
+                or not 0 <= liked_at <= 8_640_000_000_000_000
+                or preference != "LIKED"
+            ):
+                raise ValueError("liked_at_ms")
             row = session.get(UserTrackPreferenceRow, ref_id)
             if row is None:
                 if base is not None:
@@ -1105,6 +1165,7 @@ class SyncService:
                 row = UserTrackPreferenceRow(
                     user_track_ref_id=ref_id,
                     preference=preference,
+                    liked_at_ms=liked_at,
                     excluded_from_taste=excluded_from_taste,
                     updated_by_event_id=None,
                     created_at=now,
@@ -1113,6 +1174,8 @@ class SyncService:
                 session.add(row)
             else:
                 _require_version(row, base) if base is not None else None
+                if preference != "LIKED" or row.liked_at_ms is None:
+                    row.liked_at_ms = liked_at
                 row.preference = preference
                 row.excluded_from_taste = excluded_from_taste
                 row.updated_by_event_id, row.updated_at = None, now
@@ -1155,6 +1218,8 @@ class SyncService:
                 raise ValueError("playlist required")
             playlist_id = entry.playlist_id
         playlist = _owned_row(session, PlaylistRow, playlist_id, principal)
+        if playlist.deleted_at is not None:
+            raise _ProjectionConflict
         if entry is None:
             if base is not None:
                 raise _ProjectionConflict
@@ -1180,23 +1245,7 @@ class SyncService:
             if entry.playlist_id != playlist.playlist_id:
                 raise _ProjectionConflict
             if kind == "PLAYLIST_ENTRY_MOVED" and base is None and event["local_identity_only"]:
-                # An offline move can follow its own creation before Android receives the ACK.
-                # Only an ACK for this device and entry can supply the missing base version.
-                prior_ack = session.scalar(
-                    select(DeviceEventInboxRow.terminal_ack)
-                    .where(
-                        DeviceEventInboxRow.user_id == principal.user_id,
-                        DeviceEventInboxRow.device_id == principal.device_id,
-                        DeviceEventInboxRow.aggregate_type == "PLAYLIST_ENTRY",
-                        DeviceEventInboxRow.aggregate_id == aggregate_id,
-                        DeviceEventInboxRow.aggregate_local_id == event["aggregate_local_id"],
-                        DeviceEventInboxRow.apply_status == "APPLIED",
-                        DeviceEventInboxRow.device_sequence < event["device_sequence"],
-                    )
-                    .order_by(DeviceEventInboxRow.device_sequence.desc())
-                    .limit(1)
-                )
-                base = prior_ack.get("server_row_version") if isinstance(prior_ack, dict) else None
+                base = _prior_playlist_version(session, principal, event)
             _require_version(entry, base)
             entry.position_key, rebalanced_entries = _playlist_position(
                 session, playlist.playlist_id, payload, aggregate_id
@@ -1719,6 +1768,28 @@ def _owned_row[T](session: Session, model: type[T], identifier: UUID, principal:
         raise _ProjectionConflict
     _owner(row, principal)
     return row
+
+
+def _prior_playlist_version(
+    session: Session, principal: Principal, event: dict[str, Any]
+) -> int | None:
+    """An offline edit can precede the ACK for the same device and local identity."""
+    prior_ack = session.scalar(
+        select(DeviceEventInboxRow.terminal_ack)
+        .where(
+            DeviceEventInboxRow.user_id == principal.user_id,
+            DeviceEventInboxRow.device_id == principal.device_id,
+            DeviceEventInboxRow.aggregate_type == event["aggregate_type"],
+            DeviceEventInboxRow.aggregate_id == event["aggregate_id"],
+            DeviceEventInboxRow.aggregate_local_id == event["aggregate_local_id"],
+            DeviceEventInboxRow.apply_status == "APPLIED",
+            DeviceEventInboxRow.device_sequence < event["device_sequence"],
+        )
+        .order_by(DeviceEventInboxRow.device_sequence.desc())
+        .limit(1)
+    )
+    version = prior_ack.get("server_row_version") if isinstance(prior_ack, dict) else None
+    return version if isinstance(version, int) else None
 
 
 def _require_version(row: object, base: int | None) -> None:
@@ -2257,6 +2328,7 @@ def _bootstrap_projections(
                         "server_user_track_ref_id": str(pref.user_track_ref_id),
                         "preference": pref.preference,
                         "rating": pref.rating,
+                        "liked_at_ms": pref.liked_at_ms,
                         "excluded_from_taste": pref.excluded_from_taste,
                         "updated_at_ms": int(pref.updated_at.timestamp() * 1000),
                     },

@@ -26,7 +26,7 @@ def test_complete_table_and_column_inventory() -> None:
     assert set(metadata.tables) == set(EXPECTED_TABLE_KEYS)
     assert len(metadata.tables) == 195
     assert sum(len(table.columns) for table in metadata.tables.values()) == EXPECTED_COLUMN_COUNT
-    assert EXPECTED_COLUMN_COUNT == 2168
+    assert EXPECTED_COLUMN_COUNT == 2169
     assert {
         key: len(table.columns) for key, table in metadata.tables.items()
     } == EXPECTED_TABLE_COLUMN_COUNTS
@@ -118,4 +118,4 @@ def test_complete_mapping_definition_fingerprint() -> None:
     )
     fingerprint = hashlib.sha256("\n".join(statements).encode()).hexdigest()
 
-    assert fingerprint == "27490207bef72988992db632f0a81389e4a8e5883d6e3d8cd376a8c5ffaa1d76"
+    assert fingerprint == "42a5b35b8142bb2dee27a508bf2f26d54b07863605cb26b2c0c665816fca047a"

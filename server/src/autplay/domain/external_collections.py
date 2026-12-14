@@ -10,6 +10,7 @@ from uuid import UUID
 from autplay.domain.import_identity import MAX_IMPORT_ROWS
 
 YANDEX_HOSTS = {"music.yandex.ru", "music.yandex.com", "music.yandex.kz", "music.yandex.by"}
+YANDEX_ARTIST_KEY = re.compile(r"artist/([1-9][0-9]{0,16})")
 
 
 class CollectionError(ValueError):
@@ -29,6 +30,10 @@ class CollectionLink:
             raise CollectionError("choose_favorites")
         if self.kind == "ALBUM" and favorites:
             raise CollectionError("album_is_not_favorites")
+        if self.kind == "ARTIST":
+            if favorites:
+                raise CollectionError("artist_is_not_favorites")
+            return "PLAYLIST"
         return "FAVORITES" if favorites else self.kind
 
 
@@ -45,6 +50,9 @@ def parse_collection_link(value: str) -> CollectionLink:
     if any(part in {".", ".."} for part in path.split("/")):
         raise CollectionError("unsupported_link")
     if host in YANDEX_HOSTS:
+        key = url.path.removeprefix("/").removesuffix("/").removesuffix("/tracks")
+        if YANDEX_ARTIST_KEY.fullmatch(key):
+            return CollectionLink("yandex", "ARTIST", key)
         if path in {"/collection", "/collection/tracks"}:
             return CollectionLink("yandex", "LIKES", "me")
         if match := re.fullmatch(r"/album/([0-9]{1,19})", path):

@@ -20,6 +20,46 @@ AUTH_SECRET = "api-signing-secret-with-at-least-thirty-two-bytes"
 PUBLIC_SOURCE_SECRET = "public-access-source-hmac-secret-at-least-thirty-two-bytes"
 
 
+def test_artist_lookup_can_be_disabled_independently(tmp_path: Path) -> None:
+    overrides = {
+        "database_url": DATABASE_URL,
+        "auth_signing_secret": AUTH_SECRET,
+        "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
+    }
+    default = load_api_settings(overrides=overrides, environ={})
+    assert not default.internet_music_enabled and default.yandex_artist_lookup
+    config = tmp_path / "api.toml"
+    config.write_text("[api]\ninternet_music_enabled = true\nyandex_artist_lookup = false\n")
+    disabled = load_api_settings(config_file=config, overrides=overrides, environ={})
+    assert disabled.internet_music_enabled and not disabled.yandex_artist_lookup
+    assert load_api_settings(
+        config_file=config, overrides=overrides, environ={"AUTPLAY_YANDEX_ARTIST_LOOKUP": "1"}
+    ).yandex_artist_lookup
+
+
+def test_legacy_wave_push_configuration_ignores_retired_token_files(tmp_path: Path) -> None:
+    config = tmp_path / "old-api.toml"
+    config.write_text(
+        '[api]\nwave_push_origin = "https://push.example.test"\n'
+        'wave_push_publish_origin = "https://publish.example.test"\n'
+        'wave_push_publish_token_file = "retired-token"\n',
+        encoding="utf-8",
+    )
+    settings = load_api_settings(
+        config_file=config,
+        overrides={
+            "database_url": DATABASE_URL,
+            "auth_signing_secret": AUTH_SECRET,
+            "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
+        },
+        environ={
+            "AUTPLAY_WAVE_PUSH_ORIGIN": "https://older.example.test",
+            "AUTPLAY_WAVE_PUSH_PUBLISH_TOKEN_FILE": str(tmp_path / "removed"),
+        },
+    )
+    assert not any(key.startswith("wave_push_") for key in settings.model_dump())
+
+
 def test_native_capture_is_opt_in_and_requires_consent_authority(tmp_path: Path) -> None:
     overrides = {
         "database_url": DATABASE_URL,

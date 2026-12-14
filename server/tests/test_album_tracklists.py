@@ -8,9 +8,11 @@ from autplay.adapters.discogs_tracklist import annotate_discogs_positions
 from autplay.adapters.filesystem.catalog_child import execute
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.application.music_discovery import MusicDiscoveryService
+from autplay.application.music_library import MusicError
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.catalog_artwork import catalogue_api_url, discogs_thumbnail
 from autplay.ports.track_metadata import MetadataProviderError
+from autplay.runtime.catalog_io import CatalogProcessCoordinator
 
 
 def test_musicbrainz_complete_edition_wins_and_vault_depends_on_owner() -> None:
@@ -95,6 +97,64 @@ def test_missing_primary_reads_linked_discogs_without_search_token() -> None:
         ("A1", True),
         ("B1", None),
     ]
+
+
+def test_album_recovers_from_short_backoff_at_coordinator_only() -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    edition = uuid4()
+    hit = {"id": str(edition), "title": "Original", "artist-credit": [{"name": "Artist"}]}
+    busy = MetadataProviderError("metadata_provider_busy", retry_after_seconds=1)
+    provider = Mock()
+    coordinator = CatalogProcessCoordinator(provider, tree_factory=Mock())
+    service = MusicDiscoveryService(Mock(), read_public=coordinator.get)
+    rows = [{"title": "Song"}]
+    replies = [busy, json.dumps({"count": 1, "releases": [hit]}).encode()]
+    with (
+        patch.object(coordinator, "_execute", side_effect=replies) as execute_call,
+        patch.object(service, "_album_mb_rows", return_value=rows) as tracks,
+        patch("autplay.runtime.catalog_io.sleep") as wait,
+    ):
+        result = service.album_tracklist(owner, None, None, "Original", "Artist", None)
+    assert execute_call.call_count == provider.plan.call_count == 2
+    tracks.assert_called_once_with(owner, edition)
+    provider.require_current.assert_called_once()
+    wait.assert_called_once_with(1.1)
+    assert result == {"source": "musicbrainz", "id": str(edition), "tracks": rows}
+
+
+@pytest.mark.parametrize("delay, attempts", [(1, 2), (60, 1)])
+def test_album_search_respects_coordinator_retry_limit(delay: int, attempts: int) -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    failure = MetadataProviderError("metadata_provider_busy", retry_after_seconds=delay)
+    coordinator = CatalogProcessCoordinator(Mock(), tree_factory=Mock())
+    service = MusicDiscoveryService(Mock(), read_public=coordinator.get)
+    with (
+        patch.object(coordinator, "_execute", side_effect=failure) as execute_call,
+        patch("autplay.runtime.catalog_io.sleep") as wait,
+        pytest.raises(MusicError) as error,
+    ):
+        service.album_tracklist(owner, None, None, "Original", "Artist", None)
+    assert error.value.retry_after_seconds == delay
+    assert execute_call.call_count == attempts and wait.call_count == attempts - 1
+
+
+@pytest.mark.parametrize("busy_at", ["edition", "link"])
+def test_busy_selected_edition_never_falls_back_to_title_search(busy_at: str) -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.USER)
+    failure = MetadataProviderError("metadata_provider_busy", retry_after_seconds=2)
+    read = Mock()
+    service = MusicDiscoveryService(Mock(), read_public=read, discogs_search=True)
+    with (
+        patch.object(service, "_album_mb_rows", return_value=[]) as tracks,
+        patch("autplay.application.music_discovery.linked_discogs", side_effect=failure) as links,
+        pytest.raises(MusicError) as error,
+    ):
+        if busy_at == "edition":
+            tracks.side_effect = failure
+        service.album_tracklist(owner, uuid4(), None, "Original", "Artist", None)
+    assert error.value.status_code == 503 and error.value.retry_after_seconds == 2
+    assert tracks.call_count == 1 and links.call_count == int(busy_at == "link")
+    read.assert_not_called()
 
 
 def test_search_keeps_ambiguous_editions_separate() -> None:

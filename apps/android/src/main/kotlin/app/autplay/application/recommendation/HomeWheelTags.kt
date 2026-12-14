@@ -21,15 +21,6 @@ internal object HomeWheelTags {
     )
     private val spellings = mapOf("trip hop" to "Trip-hop", "post rock" to "Post-rock", "r&b" to "R&B",
         "edm" to "EDM", "idm" to "IDM", "ebm" to "EBM", "k pop" to "K-pop", "j pop" to "J-pop")
-    private val moods = mapOf(
-        "energy" to "energy", "energetic" to "energy", "энергия" to "energy", "энергичный" to "energy",
-        "running" to "running", "workout" to "running", "для бега" to "running",
-        "focus" to "focus", "concentration" to "focus", "концентрация" to "focus",
-        "calm" to "calm", "relaxing" to "calm", "спокойствие" to "calm", "спокойный" to "calm",
-        "evening" to "evening", "вечер" to "evening",
-        "sleep" to "sleep", "bedtime" to "sleep", "перед сном" to "sleep",
-    )
-
     private fun normalized(raw: String) = Normalizer.normalize(raw, Normalizer.Form.NFKC)
         .lowercase(Locale.ROOT).replace(separators, " ").trim()
 
@@ -60,7 +51,7 @@ internal object HomeWheelTags {
         }
     }
 
-    fun mood(value: String): String? = moods[normalized(value)]
+    fun mood(value: String): String? = WaveActivities.fromTag(value)
 
     fun customLabel(key: String): String? {
         if (!key.startsWith(PREFIX)) return null

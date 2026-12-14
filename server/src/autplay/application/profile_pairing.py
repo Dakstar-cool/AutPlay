@@ -473,7 +473,13 @@ class ProfilePairingService:
             rows = s.scalars(
                 select(DeviceRow)
                 .where(DeviceRow.user_id == principal.user_id)
-                .order_by(DeviceRow.created_at.desc())
+                # Apply the v1 cap after prioritizing installations still eligible for display.
+                .order_by(
+                    DeviceRow.revoked_at.is_(None).desc(),
+                    (DeviceRow.device_id == principal.device_id).desc(),
+                    DeviceRow.created_at.desc(),
+                    DeviceRow.device_id.desc(),
+                )
                 .limit(100)
             ).all()
             return {
@@ -504,7 +510,15 @@ class ProfilePairingService:
             rows = s.scalars(
                 select(UserSessionRow)
                 .where(UserSessionRow.user_id == principal.user_id)
-                .order_by(UserSessionRow.issued_at.desc())
+                # Rotated predecessors must not displace live sign-ins on quieter devices.
+                .order_by(
+                    (
+                        UserSessionRow.revoked_at.is_(None) & (UserSessionRow.expires_at > _now())
+                    ).desc(),
+                    (UserSessionRow.session_id == principal.session_id).desc(),
+                    UserSessionRow.issued_at.desc(),
+                    UserSessionRow.session_id.desc(),
+                )
                 .limit(200)
             ).all()
             return {
@@ -1809,6 +1823,7 @@ class ProfilePairingService:
     def list_trusted_device_keys(self, principal: Principal | WebActor) -> dict[str, object]:
         """M6-safe projection: raw cryptographic thumbprints never enter HTML."""
         with self._sessions() as s:
+            observed_at = _database_now(s)
             rows = s.execute(
                 select(
                     TrustedDeviceKeyRow,
@@ -1852,6 +1867,7 @@ class ProfilePairingService:
                     .where(
                         UserSessionRow.user_id == principal.user_id,
                         UserSessionRow.revoked_at.is_(None),
+                        UserSessionRow.expires_at > observed_at,
                         DeviceRow.revoked_at.is_(None),
                         DeviceRow.public_key_thumbprint_sha256 == row.device_key_thumbprint_sha256,
                     )

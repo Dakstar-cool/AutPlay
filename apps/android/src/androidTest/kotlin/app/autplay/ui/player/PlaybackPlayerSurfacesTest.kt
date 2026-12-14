@@ -113,6 +113,24 @@ class PlaybackPlayerSurfacesTest {
         }
     }
 
+    @Test fun unknownDurationShowsAdvancingElapsedTimeUntilTheSeekRangeArrives() {
+        val state = androidx.compose.runtime.mutableStateOf(ordinaryState().copy(
+            durationMs = null, positionMs = 134_000L, isSeekable = false, seekEnabled = false,
+        ))
+        composeRule.setContent { AutPlayTheme { PlaybackTimeline(state.value) {} } }
+        val slider = composeRule.onNodeWithContentDescription(context.getString(R.string.player_seek_description))
+        val unknown = composeRule.onNodeWithText(context.getString(R.string.player_timeline_unknown))
+        unknown.assertIsDisplayed()
+        composeRule.onNodeWithText("2:14").assertIsDisplayed()
+        slider.assertDoesNotExist()
+        composeRule.runOnIdle { state.value = state.value.copy(positionMs = 137_000L) }
+        composeRule.onNodeWithText("2:17").assertIsDisplayed()
+        composeRule.runOnIdle { state.value = ordinaryState().copy(positionMs = 137_000L) }
+        unknown.assertDoesNotExist()
+        slider.assertIsEnabled()
+        composeRule.onNodeWithText("2:17").assertIsDisplayed()
+    }
+
     @Test fun timelineThumbAndRailShareAPixelCenterAtFractionalDensity() {
         composeRule.setContent {
             AutPlayTheme {
@@ -126,7 +144,7 @@ class PlaybackPlayerSurfacesTest {
         assertEquals((rail.top + rail.height / 2).value, (thumb.top + thumb.height / 2).value, .01f)
     }
 
-    @Test fun miniPlayerScrollsAnOverflowingTitle() {
+    @Test fun miniPlayerRespectsSystemMotionForAnOverflowingTitle() {
         val title = "A long track title that does not fit beside the mini-player controls"
         composeRule.mainClock.autoAdvance = false
         composeRule.setContent {
@@ -140,7 +158,9 @@ class PlaybackPlayerSurfacesTest {
         composeRule.mainClock.advanceTimeBy(96)
         val atStart = label.captureToImage().asAndroidBitmap()
         composeRule.mainClock.advanceTimeBy(800)
-        assertTrue(!atStart.sameAs(label.captureToImage().asAndroidBitmap()))
+        val moved = !atStart.sameAs(label.captureToImage().asAndroidBitmap())
+        assertEquals("Overflowing title motion", android.animation.ValueAnimator.areAnimatorsEnabled(), moved)
+        label.assertIsDisplayed()
     }
 
     @Test fun artistAvatarOpensOneArtistDirectlyAndOffersPortraitsForSeveral() {
@@ -267,6 +287,88 @@ class PlaybackPlayerSurfacesTest {
             assertEquals(0, openCalls)
             assertEquals(0, toggleCalls)
         }
+    }
+
+    @Test fun miniPlayerSlidesWithTheFingerAndCommitsOnlyAvailablePlaylistNeighbors() {
+        org.junit.Assume.assumeTrue(android.animation.ValueAnimator.areAnimatorsEnabled())
+        val index = androidx.compose.runtime.mutableIntStateOf(0)
+        val calls = mutableListOf<String>()
+        val entries = listOf("First", "Last")
+        fun neighbor(i: Int) = entries.getOrNull(i)?.let { HomeSwipeTarget(it, it, it, "Artist", it) }
+        composeRule.setContent { AutPlayTheme {
+            val current = index.intValue
+            val previous = neighbor(current - 1)
+            val next = neighbor(current + 1)
+            Box(Modifier.width(320.dp)) {
+                PlaybackMiniPlayer(
+                    ordinaryState().copy(
+                        mediaId = entries[current], title = entries[current],
+                        context = ActiveQueueContext.Loaded("queue", entries[current], "PLAYLIST"),
+                        previousMediaId = previous?.key, nextMediaId = next?.key,
+                    ),
+                    { calls += "open" }, { calls += "toggle" }, {},
+                    swipeTargets = HomeSwipeTargets(previous, next),
+                    onPrevious = { calls += "previous"; index.intValue = 0 },
+                    onNext = { calls += "next"; index.intValue = 1 },
+                )
+            }
+        } }
+        composeRule.waitForIdle()
+        composeRule.mainClock.autoAdvance = false
+        val mini = composeRule.onNodeWithTag("persistent-mini-player")
+        val track = composeRule.onNodeWithTag("mini-player-track", useUnmergedTree = true)
+        val like = composeRule.onNodeWithTag("mini-player-like", useUnmergedTree = true)
+        fun trackLeft() = track.getUnclippedBoundsInRoot().left.value
+        val origin = trackLeft()
+        val likeLeft = like.getUnclippedBoundsInRoot().left
+        fun drag(dp: Int, available: Boolean, cancelGesture: Boolean = false) {
+            val count = calls.size
+            mini.performTouchInput {
+                down(center)
+                moveBy(Offset(dp.dp.toPx(), 0f), delayMillis = 100L)
+            }
+            composeRule.mainClock.advanceTimeBy(32)
+            val travel = trackLeft() - origin
+            if (available) assertEquals(dp.toFloat(), travel, 1f)
+            else assertTrue(kotlin.math.abs(travel) < 20f)
+            assertEquals(likeLeft, like.getUnclippedBoundsInRoot().left)
+            assertEquals(count, calls.size)
+            mini.performTouchInput { if (cancelGesture) cancel() else up() }
+            composeRule.mainClock.advanceTimeBy(480)
+            assertEquals(origin, trackLeft(), 1f)
+        }
+        drag(100, available = false)
+        drag(-28, available = true)
+        drag(-100, available = true, cancelGesture = true)
+        assertTrue(calls.isEmpty())
+        drag(-100, available = true)
+        drag(-100, available = false)
+        assertEquals(listOf("next"), calls)
+        drag(100, available = true)
+        assertEquals(listOf("next", "previous"), calls)
+    }
+
+    @Test fun miniPlayerReducedMotionSkipsOnceWithoutSliding() {
+        var next = 0
+        composeRule.setContent { AutPlayTheme {
+            CompositionLocalProvider(app.autplay.ui.LocalInterfaceAnimationsEnabled provides false) {
+                PlaybackMiniPlayer(ordinaryState().copy(nextMediaId = "next"), {}, {}, {},
+                    onNext = { next++ },
+                    swipeTargets = HomeSwipeTargets(next = HomeSwipeTarget("next", "next", "Next", "Artist")),
+                )
+            }
+        } }
+        val mini = composeRule.onNodeWithTag("persistent-mini-player")
+        val track = composeRule.onNodeWithTag("mini-player-track", useUnmergedTree = true)
+        val original = track.getUnclippedBoundsInRoot()
+        mini.performTouchInput {
+            down(center)
+            moveBy(Offset(-100.dp.toPx(), 0f), delayMillis = 100L)
+        }
+        assertEquals(original, track.getUnclippedBoundsInRoot())
+        assertEquals(0, next)
+        mini.performTouchInput { up() }
+        composeRule.runOnIdle { assertEquals(1, next) }
     }
 
     @Test fun miniPlayerClaimsHorizontalDragsOverButtonsAndKeepsShortDragsFromSkipping() {

@@ -56,7 +56,11 @@ internal class MainCollectionPreferences(
                 ?: favorites.firstOrNull { row -> row.kind == "artist" && row.route == detail.stableId }?.target
                 ?: artistMbid?.let { id -> "mb:$id" } ?: artistPreferenceTarget(it))
         }
-        DetailKind.Release -> albumId?.let { "album" to (releaseMbid?.let { id -> "mb:$id" } ?: it) }
+        DetailKind.Release -> albumId?.let { localId ->
+            // Metadata can attach an MBID after a local like. Remove that original event by its own key.
+            val savedAlbum = favorites.firstOrNull { it.kind == "album" && (it.target == localId || it.route == localId) }
+            "album" to (savedAlbum?.target ?: releaseMbid?.let { id -> "mb:$id" } ?: localId)
+        }
         DetailKind.CatalogRelease -> "album" to "mb:${detail.stableId}"
         DetailKind.CatalogArtistTracks -> {
             val id = "mb:${detail.stableId}"

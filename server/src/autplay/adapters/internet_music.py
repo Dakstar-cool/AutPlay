@@ -28,6 +28,9 @@ class InternetMusicProviderError(RuntimeError):
 
 
 class InternetMusicProvider:
+    def __init__(self, *, release_details: bool = False) -> None:
+        self.release_details = release_details
+
     def search(self, query: str) -> list[dict[str, Any]]:
         return self._search(query, released_performance=False)
 
@@ -50,6 +53,7 @@ class InternetMusicProvider:
                 query,
                 *(["--released-performance"] if released_performance else []),
                 *(["--include-explicit"] if include_explicit else []),
+                *(["--release-details"] if self.release_details else []),
             ],
             capture_output=True,
             timeout=35,

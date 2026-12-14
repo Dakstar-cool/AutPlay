@@ -26,6 +26,9 @@ import app.autplay.application.library.AddLocalTrackCommand
 import app.autplay.application.library.LocalLibraryCommandRepository
 import app.autplay.application.library.LibraryVerticalSliceRepository
 import app.autplay.application.library.CoreProductRepository
+import app.autplay.application.sync.ClientEventBinding
+import app.autplay.domain.DeviceId
+import app.autplay.domain.UserId
 import app.autplay.data.local.CollectionPreferenceEvent
 import app.autplay.data.local.observeCollectionFavorites
 import app.autplay.domain.LocalId
@@ -53,6 +56,158 @@ class PortableAccountDataSyncTest {
         context.deleteDatabase("${name}.second")
     }
 
+    @Test fun upgradeResendsOnlyMissingWaveActivityEvenIfLastGetExhaustsWorkerBudget(): Unit = runBlocking {
+        val account = id(1)
+        val profile = id(2)
+        val repository = PortableAccountDataRepository(db)
+        repository.persistOwnership(account, profile)
+        val wave = PortableAccountDataCodec.listening(PortableLocalListeningRow(id(9), null, id(3), null,
+            null, null, 1, 0, null, false, "WAVE", "GENERAL", 2, "sleep", id(5), null, "MANUAL_NEXT"))
+        repository.mergeRecords(account, listOf(wave, listening(id(8), null)))
+        val received = mutableListOf<PortableDataRecord>()
+        suspend fun runPass(upgraded: Boolean, pages: Int): PortableAccountDataSyncOutcome {
+            val server = object : PortableAccountDataTransport {
+                override var waveActivitySupported: Boolean? = null
+                override suspend fun upload(accountId: String, records: List<PortableDataRecord>) {
+                    if (upgraded) received.addAll(records)
+                    waveActivitySupported = upgraded
+                }
+                override suspend fun download(accountId: String, source: String, after: PortableDataCursor): PortableDataPage {
+                    waveActivitySupported = upgraded
+                    return PortableDataPage(account, emptyList(), null, null)
+                }
+            }
+            return PortableAccountDataSync(repository, server, maxPages = pages).run(account, profile)
+        }
+        assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(false, 32))
+        assertTrue(received.isEmpty())
+        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(true, 12))
+        assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(true, 1))
+        assertEquals(listOf(wave), received)
+        assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(true, 12))
+        assertEquals(listOf(wave), received)
+    }
+
+    private fun preferenceForRetry(track: String, date: Long?, updated: Long = 900, state: String = "LIKED") =
+        PortableAccountDataCodec.checked(PortableAccountDataRepository.stableId(id(1), "preference:v1:$track"),
+            "PREFERENCE", buildJsonObject {
+                put("version", 1); put("updated_at_ms", updated); put("track_key", track)
+                put("title", "Song"); put("artist", JsonNull); put("rating", JsonNull)
+                put("preference", state); put("excluded_from_taste", false)
+                date?.let { put("liked_at_ms", it) }
+            })
+
+    @Test fun upgradeResendsMissingLikeDatesAcrossRestartAndFailedReplayOnlyOnce(): Unit = runBlocking {
+        val account = id(1); val profile = id(2)
+        val repository = PortableAccountDataRepository(db)
+        repository.persistOwnership(account, profile)
+        val dated = (0..32).map { preferenceForRetry(id(100 + it), it.toLong()) }
+        (dated + preferenceForRetry(id(200), null) + listening(id(8), null)).chunked(32).forEach {
+            repository.mergeRecords(account, it)
+        }
+        val received = mutableListOf<PortableDataRecord>()
+        suspend fun runPass(upgraded: Boolean, pages: Int): PortableAccountDataSyncOutcome {
+            val server = object : PortableAccountDataTransport {
+                override var likeDatesOmitted = false
+                override suspend fun upload(accountId: String, records: List<PortableDataRecord>) {
+                    assertTrue(records.size in 1..32)
+                    likeDatesOmitted = !upgraded
+                    if (upgraded) received.addAll(records)
+                }
+                override suspend fun download(accountId: String, source: String, after: PortableDataCursor) =
+                    PortableDataPage(account, emptyList(), null, null)
+            }
+            return PortableAccountDataSync(PortableAccountDataRepository(db), server, maxPages = pages).run(account, profile)
+        }
+        assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(false, 32))
+        assertNull(repository.uploadPage(account, profile))
+        assertNull(repository.pendingLikeDatePage(account, id(3)))
+        assertNull(repository.pendingLikeDatePage(id(3), profile))
+        db.close()
+        db = AutPlayDatabase.open(context, name)
+        // The last GET ends this worker's budget. A fresh worker still encounters the
+        // old server, so its successful fallback must not advance the replay cursor.
+        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(false, 12))
+        assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(false, 1))
+        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(true, 13))
+        assertEquals(dated.take(32), received)
+        assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(true, 1))
+        assertEquals(dated, received)
+        assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(true, 12))
+        assertEquals(dated, received)
+    }
+
+    @Test fun likeDateReplayUsesServerIdentityAndNeverReplaysAnUnlikeOrANewerUpload(): Unit = runBlocking {
+        val repository = PortableAccountDataRepository(db)
+        val account = id(1); val profile = id(2)
+        repository.persistOwnership(account, profile)
+        val local = id(50); val server = id(51)
+        val removedLocal = id(52); val removedServer = id(53)
+        listOf(local to server, removedLocal to removedServer).forEach { (key, canonical) ->
+            db.libraryDao().upsertTrackRef(UserTrackRefEntity(key, canonical, null, null, "UNRESOLVED", "Song",
+                null, null, null, null, "CLEAN", 1, 0, 1, 1, null, profile))
+        }
+        repository.mergeRecords(account, listOf(preferenceForRetry(local, 10), preferenceForRetry(removedLocal, 20),
+            preferenceForRetry(id(54), 30)))
+        val first = checkNotNull(repository.uploadPage(account, profile))
+        repository.acknowledgeUpload(account, profile, first.throughRevision, omittedLikeDates = true)
+        repository.mergeRecords(account, listOf(
+            preferenceForRetry(removedServer, null, 901, "NEUTRAL"),
+            preferenceForRetry(id(54), null, 901, "DISLIKED"),
+            preferenceForRetry(id(55), 901, 901),
+        ))
+        val current = checkNotNull(repository.uploadPage(account, profile))
+        repository.acknowledgeUpload(account, profile, current.throughRevision)
+        val replay = checkNotNull(repository.pendingLikeDatePage(account, profile))
+        assertEquals(listOf(preferenceForRetry(server, 10)), replay.records)
+        repository.acknowledgeLikeDatePage(account, profile, replay.throughRevision)
+        assertNull(repository.pendingLikeDatePage(account, profile))
+        assertNull(repository.uploadPage(account, profile))
+    }
+
+    @Test fun anEvictedOfflineSkipGainsItsJournalAliasOnFirstBind(): Unit = runBlocking {
+        val account = id(1)
+        val profile = id(2)
+        val owner = ClientEventBinding(UserId(account), DeviceId(id(3)), ServerProfileId(profile))
+        val track = LocalId(id(10))
+        val repository = PortableAccountDataRepository(db)
+        repository.persistOwnership(account, null)
+        LocalLibraryCommandRepository(db).add(AddLocalTrackCommand(null, track, LocalId(id(11)), LocalId(id(12)), "Track", "Artist", 1))
+        val library = LibraryVerticalSliceRepository(db)
+        library.recordListening(null, LocalId(id(13)), track, 0, 60_000, false, "WAVE", now = 2,
+            waveActivityId = "sleep", waveSessionId = id(15), waveEndReason = "MANUAL_NEXT")
+        assertTrue(repository.capturePage(account, profile, repository.scopes(account).single(), "LISTENING"))
+        repeat(100) { index ->
+            library.recordListening(null, LocalId.random(), track, 1_000, 10_000, false, "ORGANIC", now = 3L + index)
+        }
+        assertNull(db.historyDao().event(id(13)))
+        repository.persistOwnership(account, profile)
+        library.materializeStandalone(owner, LocalId(id(12)), LocalId(id(16)), 105)
+        library.materializeStandalone(owner, LocalId(id(13)), LocalId(id(14)), 106)
+        val scope = requireNotNull(db.portableAccountDao().scope(profile))
+        assertTrue(repository.capturePage(account, profile, scope, "LISTENING"))
+        val record = repository.listeningPage(account).single()
+        assertEquals(listOf(id(13), id(14)), record.document.getValue("event_ids").jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(1, db.historyDao().activityListens(profile, 0, 106, null).size)
+    }
+
+    @Test fun portableExclusionAppliesBeforeTheTrackArrivesAndIsIsolatedByAccount(): Unit = runBlocking {
+        val repository = PortableAccountDataRepository(db)
+        repository.persistOwnership(id(1), id(2))
+        repository.persistOwnership(id(3), id(4))
+        val wave = PortableAccountDataCodec.listening(PortableLocalListeningRow(id(6), null, id(8), null, null,
+            null, 1, 120_000, 130_000, false, "WAVE", "GENERAL", 120_001, "sad", id(9), null, "AUTO"))
+        val preference = PortableAccountDataCodec.checked(id(7), "PREFERENCE", buildJsonObject {
+            put("version", 1); put("updated_at_ms", 120_002); put("track_key", id(8))
+            put("title", JsonNull); put("artist", JsonNull); put("rating", JsonNull)
+            put("preference", "NEUTRAL"); put("excluded_from_taste", true)
+        })
+        repository.mergeRecords(id(1), listOf(wave))
+        repository.mergeRecords(id(3), listOf(wave, preference))
+        assertEquals(1, db.historyDao().activityListens(id(2), 0, 130_000, null).size)
+        assertTrue(db.historyDao().activityListens(id(4), 0, 130_000, null).isEmpty())
+    }
+
     @Test fun portablePreferenceKeepsServerIdentityWhenItIsCapturedAgain() = runBlocking {
         val repository = PortableAccountDataRepository(db)
         val account = id(1); val profile = id(2)
@@ -60,7 +215,7 @@ class PortableAccountDataSyncTest {
         repository.persistOwnership(account, profile)
         db.libraryDao().upsertTrackRef(UserTrackRefEntity(local, server, null, null, "UNRESOLVED", "Adieu",
             "Rammstein", null, null, null, "CLEAN", 1, 0, 1, 1, null, profile))
-        db.libraryDao().upsertPreference(UserTrackPreferenceEntity(local, "LIKED", null, false, "CLEAN", 0, 2, profile))
+        db.libraryDao().upsertPreference(UserTrackPreferenceEntity(local, "LIKED", null, false, "CLEAN", 0, 2, profile, likedAtMs = 1))
         val scope = checkNotNull(db.portableAccountDao().scope(profile))
 
         assertTrue(repository.capturePage(account, profile, scope, "PREFERENCE"))
@@ -68,6 +223,8 @@ class PortableAccountDataSyncTest {
         val preference = checkNotNull(repository.uploadPage(account, profile)).records.single()
         assertEquals(PortableAccountDataRepository.stableId(account, "preference:v1:$server"), preference.recordId)
         assertEquals(server, preference.document.getValue("track_key").jsonPrimitive.content)
+        assertEquals(1L, preference.document.getValue("liked_at_ms").jsonPrimitive.long)
+        assertEquals(2L, preference.document.getValue("updated_at_ms").jsonPrimitive.long)
     }
 
     @Test fun uploadRewritesStagedPreferenceAliasOnlyForItsOwnProfile() = runBlocking {

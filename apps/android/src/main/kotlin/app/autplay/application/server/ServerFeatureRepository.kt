@@ -3,6 +3,7 @@ package app.autplay.application.server
 import app.autplay.application.library.ArtistWelcomeStatus
 import app.autplay.application.library.WelcomeArtist
 import app.autplay.application.library.ExternalCollection
+import app.autplay.application.library.YandexArtistResults
 import app.autplay.application.library.MusicShareLink
 import app.autplay.application.library.PlaylistImportFile
 import app.autplay.application.library.SharedPlaylist
@@ -20,12 +21,14 @@ import app.autplay.data.security.SessionRequiredException
 import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.network.readCancellable
 import app.autplay.domain.ServerProfileId
+import app.autplay.playback.PlaybackNetworkPriority
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Duration
 import java.time.Instant
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -207,6 +210,10 @@ class ServerFeatureRepository(
     private val beforeRequest: suspend () -> Unit = {},
 ) : InternetMetadataDiscoveryPort {
     private val client = client.withAutPlayRedirectPolicy()
+    // Resolving an album can require several sequential catalogue lookups before the first byte.
+    private val albumTracklistClient by lazy {
+        this.client.newBuilder().readTimeout(REQUEST_TIMEOUT).callTimeout(REQUEST_TIMEOUT).build()
+    }
     private val collectionSaveClient by lazy {
         this.client.newBuilder().readTimeout(Duration.ofMinutes(2)).callTimeout(Duration.ofMinutes(2)).build()
     }
@@ -231,7 +238,14 @@ class ServerFeatureRepository(
         return authorized(emptyPost("/music/user-tracks/$refId/prepare-upload")).jsonObject.requiredString("recording_id", UUID_TEXT_LENGTH)
     }
 
-    suspend fun trackMetadata(refId: String): JsonObject {
+    suspend fun trackMetadata(refId: String): JsonObject = PlaybackNetworkPriority.current.afterAudio {
+        metadataDocument(refId)
+    }
+
+    // The enabled ReplayGain processor needs this value before it can prepare the decoder.
+    internal suspend fun playbackGainMetadata(refId: String): JsonObject = metadataDocument(refId)
+
+    private suspend fun metadataDocument(refId: String): JsonObject {
         requireUuidLike(refId)
         return authorized(Request.Builder().url("$apiBaseUrl/music/user-tracks/$refId/metadata").get().build()).jsonObject
     }
@@ -271,8 +285,7 @@ class ServerFeatureRepository(
     }
 
     internal suspend fun artistPortraitOverride(target: ArtistPortraitTarget): ByteArray? {
-        val result = authorizedRaw(Request.Builder().url(artistPortraitUrl(target, "/image")).build(),
-            expectBody = true, binary = true)
+        val result = artwork(Request.Builder().url(artistPortraitUrl(target, "/image")).build())
         return result.bytes?.takeIf { result.status != 204 && it.isNotEmpty() }
     }
 
@@ -310,7 +323,7 @@ class ServerFeatureRepository(
     private suspend fun catalogueArtwork(path: String, automaticPortrait: Boolean = false): HttpResult {
         val suffix = if (automaticPortrait) "&automatic=true" else ""
         val request = Request.Builder().url("$apiBaseUrl/music/discovery/$path?deferred=true$suffix").get().build()
-        val result = authorizedRaw(request, expectBody = true, binary = true)
+        val result = artwork(request)
         if (result.status == 202) {
             val seconds = result.headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
                 ?.value?.toLongOrNull()?.coerceIn(1, 6) ?: 2
@@ -322,8 +335,12 @@ class ServerFeatureRepository(
     suspend fun metadataArtwork(refId: String, sha: String): ByteArray {
         requireUuidLike(refId)
         require(SHA256_REGEX.matches(sha))
-        return checkNotNull(authorizedRaw(Request.Builder().url("$apiBaseUrl/music/user-tracks/$refId/artwork/$sha").get().build(),
-            expectBody = true, binary = true).bytes)
+        val request = Request.Builder().url("$apiBaseUrl/music/user-tracks/$refId/artwork/$sha").get().build()
+        return checkNotNull(artwork(request).bytes)
+    }
+
+    private suspend fun artwork(request: Request): HttpResult = PlaybackNetworkPriority.current.afterAudio {
+        authorizedRaw(request, expectBody = true, binary = true)
     }
 
     suspend fun publishMusicUpload(refId: String, uploadId: String): String {
@@ -390,6 +407,11 @@ class ServerFeatureRepository(
     suspend fun updateWelcomeArtists(selected: List<String>) {
         val body = WelcomeArtist.choices(selected, requireMinimum = false).toString().toRequestBody(JSON_MEDIA_TYPE)
         authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/preferences").put(body).build())
+    }
+
+    internal suspend fun yandexArtists(name: String): YandexArtistResults {
+        val body = YandexArtistResults.query(name)
+        return YandexArtistResults.decode(musicPost("/music/discovery/yandex/artists", body))
     }
 
     suspend fun startCollection(link: String, favorites: Boolean, operation: String, newCopy: Boolean): ExternalCollection =
@@ -578,7 +600,7 @@ class ServerFeatureRepository(
         title?.let { url.addQueryParameter("title", it.take(500)) }
         artist?.let { url.addQueryParameter("artist", it.take(500)) }
         year?.let { url.addQueryParameter("year", it) }
-        return authorized(Request.Builder().url(url.build()).get().build()).jsonObject
+        return authorized(Request.Builder().url(url.build()).get().build(), requestClient = albumTracklistClient).jsonObject
     }
 
     private suspend fun discoveryTracks(collection: String, id: String, limit: Int, offset: Int, resource: String = "tracks"): InternetMetadataDiscoveryPage {
@@ -1273,6 +1295,12 @@ class ServerFeatureRepository(
         authorizedRaw(request, expectBody, requestClient = requestClient).body?.let(Json::parseToJsonElement)
             ?: JsonObject(emptyMap())
 
+    // Wait outside credential rotation locks so an optional read can never block the stream.
+    private suspend fun beforeResourceRequest() {
+        val priority = coroutineContext[PlaybackNetworkPriority]
+        if (priority == null) beforeRequest() else priority.awaitAudio(beforeRequest)
+    }
+
     private suspend fun authorizedRaw(
         request: Request,
         expectBody: Boolean,
@@ -1280,14 +1308,14 @@ class ServerFeatureRepository(
         requestClient: OkHttpClient = client,
     ): HttpResult =
         withContext(Dispatchers.IO) {
-            beforeRequest()
+            beforeResourceRequest()
             var access = sessionCredentials.access(profileId)
             try {
                 var result = executeOnce(requestClient, request, access, expectBody, binary)
                 if (result.status == 401) {
                     val rejectedGeneration = access.generation
                     access.close()
-                    beforeRequest()
+                    beforeResourceRequest()
                     access = sessionCredentials.refreshAfterRejection(profileId, rejectedGeneration)
                     result = executeOnce(requestClient, request, access, expectBody, binary)
                 }
@@ -1307,12 +1335,11 @@ class ServerFeatureRepository(
         expectBody: Boolean,
         binary: Boolean,
     ): HttpResult {
-        beforeRequest()
         val authorized = request.newBuilder()
             .header("Authorization", "Bearer ${access.token.toString(StandardCharsets.UTF_8)}")
             .header("Cache-Control", "no-store")
             .build()
-        return requestClient.newCall(authorized).readCancellable { response ->
+        suspend fun read() = requestClient.newCall(authorized).readCancellable { response ->
             HttpResult(
                 response.code,
                 if (expectBody && !binary) response.body.readBoundedUtf8(MAX_RESPONSE_BYTES) else null,
@@ -1320,6 +1347,13 @@ class ServerFeatureRepository(
                 if (expectBody && binary) response.body.readBoundedBytes(MAX_RESPONSE_BYTES) else null,
             )
         }
+        // Cancel only the optional body transfer, never credential rotation or a mutating call.
+        val priority = coroutineContext[PlaybackNetworkPriority]
+        if (binary && request.method == "GET" && priority != null) {
+            return priority.readArtwork(beforeRequest, ::read)
+        }
+        beforeResourceRequest()
+        return read()
     }
 
     private suspend fun executePublic(url: String): Int = client.newCall(Request.Builder().url(url).get().build())
@@ -1410,8 +1444,9 @@ class ServerFeatureRepository(
     private data class HttpResult(val status: Int, val body: String?, val headers: Map<String, String>, val bytes: ByteArray? = null)
 
     private companion object {
+        val REQUEST_TIMEOUT = Duration.ofSeconds(45)
         // Per-request credentials stay on the request. Connections can span repository instances.
-        val sharedClient = OkHttpClient.Builder().callTimeout(Duration.ofSeconds(45)).build()
+        val sharedClient = OkHttpClient.Builder().callTimeout(REQUEST_TIMEOUT).build()
         val JSON_MEDIA_TYPE = "application/json".toMediaType()
         val OFFSET_MEDIA_TYPE = "application/offset+octet-stream".toMediaType()
         val UUID_REGEX = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")

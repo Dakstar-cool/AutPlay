@@ -98,6 +98,26 @@ class OfflineRecommendationPackTest {
     }
 
     @Test
+    fun repeatLimitCountsTheLeadArtistAcrossGuestsButKeepsDifferentIds() {
+        val pack = OfflineRecommendationPackCodec.decode(entity(payload(itemCount = 8)), BINDING, NOW)
+        val labels = listOf("Joji", "JOJI (feat. A)", "Joji ft. B", "25 17", "25/17", "Same", "Same", "Alias")
+        val evidence = pack.items.mapIndexed { i, item ->
+            evidence(item, labels[i]).copy(artistKey = when (i) {
+                5, 7 -> "id:first"
+                6 -> "id:second"
+                else -> null
+            })
+        }
+        for (result in listOf(
+            LocalRecommendationReranker.baseOrder(pack, evidence, maxArtistRepeats = 1),
+            LocalRecommendationReranker.rerank(pack, evidence, NOW, maxArtistRepeats = 1),
+        )) {
+            assertEquals(listOf(1, 4, 6, 7), result.map { it.sourceRank })
+            assertEquals(listOf("Joji", "25 17", "Same", "Same"), result.map { it.artist })
+        }
+    }
+
+    @Test
     fun explicitExclusionAlwaysWinsOverFreshLike() {
         val decoded = OfflineRecommendationPackCodec.decode(entity(payload(itemCount = 1)), BINDING, NOW)
         val ranked = LocalRecommendationReranker.rerank(

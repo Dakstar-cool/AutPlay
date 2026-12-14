@@ -74,8 +74,8 @@ android {
         manifestPlaceholders["musicShareHost"] = qaAppLinksHost ?: "api.autplay.win"
         minSdk = 26
         targetSdk = 36
-        versionCode = 55
-        versionName = "1.1.6"
+        versionCode = 56
+        versionName = "1.1.7"
         releaseVersionCodeOverride?.let { versionCode = it }
         releaseVersionNameOverride?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -169,6 +169,7 @@ dependencies {
     implementation(libs.java.json.canonicalization)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.work.runtime)
+    // Upgrade-only unregister API. No receiver, registration, or delivery service is installed.
     implementation(libs.unifiedpush.connector) {
         exclude(group = "com.google.crypto.tink", module = "tink")
     }

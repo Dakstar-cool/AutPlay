@@ -158,12 +158,11 @@ internal fun CollectionWaveCard(allowed: Boolean, starting: Boolean, onStart: ()
 private fun LibrarySectionTiles(artwork: Map<LibrarySection, String>, onOpen: (LibrarySection) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val sections = listOf(
-        LibrarySectionTile(LibrarySection.Tracks, R.string.library_section_tracks, AutPlayIcon.Library, colors.primary),
         LibrarySectionTile(LibrarySection.Albums, R.string.library_section_albums, AutPlayIcon.Album, colors.secondary),
         LibrarySectionTile(LibrarySection.Playlists, R.string.library_section_playlists, AutPlayIcon.Playlist, colors.tertiary),
     )
     BoxWithConstraints(Modifier.fillMaxWidth().testTag("library-overview-sections")) {
-        val columns = if (maxWidth >= 280.dp && LocalDensity.current.fontScale <= 1.3f) 3 else 1
+        val columns = if (maxWidth >= 280.dp && LocalDensity.current.fontScale <= 1.3f) sections.size else 1
         FlowRow(
             maxItemsInEachRow = columns,
             horizontalArrangement = Arrangement.spacedBy(8.dp),

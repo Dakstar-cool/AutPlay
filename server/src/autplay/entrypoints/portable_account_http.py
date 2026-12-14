@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Request
@@ -108,7 +108,24 @@ def create_portable_account_router(
             result = PortableAccountDataService(service.sessions).get(
                 actor(request), source, timestamp, after_id
             )
-            return JSONResponse(result, headers=_HEADERS)
+            # Old Android codecs reject the whole page on an unknown document member.
+            hidden = {
+                key
+                for key, header in (
+                    ("liked_at_ms", "X-AutPlay-Liked-At-Ms"),
+                    ("wave_activity", "X-AutPlay-Wave-Activity"),
+                )
+                if request.headers.get(header) != "1"
+            }
+            for record in cast(list[dict[str, Any]], result["records"]):
+                if hidden.intersection(record["document"]):
+                    record["document"] = {
+                        k: v for k, v in record["document"].items() if k not in hidden
+                    }
+            headers = dict(_HEADERS)
+            if "wave_activity" not in hidden:
+                headers["X-AutPlay-Wave-Activity"] = "1"
+            return JSONResponse(result, headers=headers)
         except ProfilePairingError as error:
             raise _error(error.code) from None
         except ValueError:

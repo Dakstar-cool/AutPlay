@@ -2,9 +2,11 @@ package app.autplay.ui
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.ComposeShader
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
 import android.graphics.Shader
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -17,7 +19,7 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private const val Segments = 96
+private const val Segments = 160
 private const val InkWidth = 640
 private const val InkHeight = 96
 private const val Inner = -.095f
@@ -73,7 +75,9 @@ internal class CoverRingMesh(
         }
     }
 
-    fun draw(canvas: Canvas, pulse: PlaybackPulse) {
+    private var meshPulse: PlaybackPulse? = null
+
+    private fun updateMesh(pulse: PlaybackPulse) {
         val spread = .82f + .60f * pulse.bass
         val cp = cos(pulse.phase)
         val sp = sin(pulse.phase)
@@ -87,6 +91,14 @@ internal class CoverRingMesh(
                 vertices[j] = cx + x[n] * radiusPx
                 vertices[j + 1] = cy + y[n] * radiusPx
             }
+        }
+    }
+
+    fun draw(canvas: Canvas, pulse: PlaybackPulse) {
+        // Rotation changes the canvas transform. Reuse the polar mesh between beat updates.
+        if (meshPulse != pulse) {
+            updateMesh(pulse)
+            meshPulse = pulse
         }
         var count = MinCoverRings
         while (count < MaxCoverRings && coverRingOpacity(count, pulse.level) >= 1f) count++
@@ -113,40 +125,51 @@ internal class CoverRingMesh(
     }
 
     private fun filament(canvas: Canvas, layer: Int) {
-        ink.style = Paint.Style.STROKE
         ink.shader = if (layer % 2 == 0) back else light
-        ink.strokeWidth = 2.2f * stroke
-        ink.alpha = 24
-        canvas.drawPath(lines[layer], ink)
-        ink.strokeWidth = .70f * stroke
-        ink.alpha = 150
-        canvas.drawPath(lines[layer], ink)
+        trace(canvas, lines[layer])
+    }
+
+    private fun trace(canvas: Canvas, line: Path) {
+        ink.style = Paint.Style.STROKE
+        for (band in 4 downTo 1) {
+            ink.strokeWidth = band * .93f * stroke
+            ink.alpha = 184 / (band * band * band)
+            canvas.drawPath(line, ink)
+        }
     }
 
     private fun ribbon(canvas: Canvas, shader: Shader, secondary: Boolean) {
-        val spreads = floatArrayOf(1f, .85f, .70f, .55f, .41f, .29f, .18f, .09f)
-        val opacities = floatArrayOf(.026f, .045f, .066f, .10f, .145f, .22f, .38f, .72f)
-        val center = FloatArray(Segments) { i ->
-            if (secondary) .017f - .031f * cos(2 * angle[i] + .45f) + .008f * sin(3 * angle[i] + .8f) else 0f
+        // Bake one continuous, transparent-edged falloff and bend it along the centerline.
+        val opacity = IntArray(InkHeight) { row ->
+            val t = row.toFloat() / (InkHeight - 1)
+            val distance = if (t < .25f) 1f - 4f * t else (t - .25f) / .75f
+            val strength = (1f - distance).pow(3f) * if (secondary) .65f else .85f
+            (255f * strength).roundToInt() shl 24
         }
-        val depth = FloatArray(Segments) { (.028f + .070f * (.5f + .5f * y[it])) * (if (secondary) .58f else 1f) }
+        val falloff = LinearGradient(0f, 0f, 0f, InkHeight.toFloat(), opacity, null, Shader.TileMode.CLAMP)
+        ink.shader = ComposeShader(shader, falloff, PorterDuff.Mode.DST_IN)
         ink.style = Paint.Style.FILL
-        ink.shader = shader
-        for (k in spreads.indices) {
-            val path = Path()
-            for (i in 0..Segments) {
-                val n = i % Segments
-                val py = radial(center[n] + depth[n] * spreads[k])
-                if (i == 0) path.moveTo(0f, py) else path.lineTo(i.toFloat() * InkWidth / Segments, py)
-            }
-            for (i in Segments downTo 0) {
-                val n = i % Segments
-                path.lineTo(i.toFloat() * InkWidth / Segments, radial(center[n] - .27f * depth[n] * spreads[k]))
-            }
-            path.close()
-            ink.alpha = (255 * opacities[k] * (if (secondary) .8f else 1f)).roundToInt()
-            canvas.drawPath(path, ink)
+        ink.alpha = 255
+        val strip = texture()
+        Canvas(strip).drawPaint(ink)
+
+        val points = FloatArray(vertices.size)
+        val line = Path()
+        for (i in 0..Segments) {
+            val n = i % Segments
+            val center = if (secondary) .017f - .031f * cos(2 * angle[n] + .45f) + .008f * sin(3 * angle[n] + .8f) else 0f
+            val depth = (.028f + .070f * (.5f + .5f * y[n])) * (if (secondary) .58f else 1f)
+            val px = i.toFloat() * InkWidth / Segments
+            if (i == 0) line.moveTo(px, radial(center)) else line.lineTo(px, radial(center))
+            val outer = (Segments + 1 + i) * 2
+            points[i * 2] = px
+            points[i * 2 + 1] = radial(center - depth / 3f)
+            points[outer] = px
+            points[outer + 1] = radial(center + depth)
         }
+        canvas.drawBitmapMesh(strip, Segments, 1, points, 0, null, 0, paint)
+        ink.shader = shader
+        trace(canvas, line)
     }
 
     private fun texture() = createBitmap(InkWidth, InkHeight)

@@ -634,10 +634,15 @@ class ProfilePairingRuntime(
         when (val result = port.lifecycle(connected.snapshot.serverProfileId, command)) {
             is PairingNetworkResult.Success -> {
                 if (otherDevice != null) {
-                    if ((mutableState.value.pairing as? PairingState.Connected)?.snapshot != connected.snapshot) return false
-                    mutableState.value = mutableState.value.copy(pendingLifecycle = null, lastUnknownLifecycle = null,
-                        devices = mutableState.value.devices.filterNot { it.deviceId == otherDevice })
-                    refreshCapabilities(connected.snapshot, requireNotNull(current.m5Binding).sessionId, false)
+                    val active = mutableState.value.pairing as? PairingState.Connected ?: return false
+                    if (active.snapshot != connected.snapshot) return false
+                    mutableState.update { state ->
+                        if (state.pairing !== active) state else state.copy(
+                            pendingLifecycle = null, lastUnknownLifecycle = null,
+                            devices = state.devices.filterNot { it.deviceId == otherDevice },
+                        )
+                    }
+                    refreshDeviceList(active)
                     return true
                 }
                 if (!clearLocal(connected.snapshot.serverProfileId, capturedCommit, root?.keyThumbprint)) return false
@@ -1221,26 +1226,39 @@ class ProfilePairingRuntime(
                 )
                 firstBindGate.release(FirstBindCeremonyOwner.M5)
                 firstBindGate.release(FirstBindCeremonyOwner.PUBLIC_ACCESS)
-                scope.launch {
-                    try { loadDeviceList(next) }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { reportSafeError("PAIRING_DEVICE_LIST_UNAVAILABLE") }
-                }
+                refreshDeviceList(next)
             }
         }
     }
 
-    private suspend fun loadDeviceList(connected: PairingState.Connected) {
+    private fun refreshDeviceList(connected: PairingState.Connected) {
+        val previous = mutableState.value.devices
+        scope.launch {
+            if (mutableState.value.pairing !== connected) return@launch
+            try { loadDeviceList(connected, previous) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { reportSafeError("PAIRING_DEVICE_LIST_UNAVAILABLE") }
+        }
+    }
+
+    private suspend fun loadDeviceList(connected: PairingState.Connected, previous: List<DeviceSummary>) {
         val snapshot = connected.snapshot
-        val devices = (port.devices(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value.orEmpty().take(100)
+        val devices = (port.devices(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value?.take(100) ?: return
         if (mutableState.value.pairing !== connected) return
-        val sessions = (port.sessions(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value.orEmpty().take(100)
-        val labels = devices.associate { it.deviceId to it.label }
+        // A device registration can outlive a session. Two registrations can share a name.
+        val counts = (port.sessions(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value.orEmpty()
+            .distinctBy { it.sessionId }.groupingBy { it.deviceId }.eachCount()
+        val installations = devices.distinctBy { it.deviceId }.map {
+            it.copy(
+                current = it.deviceId == snapshot.expectedDeviceId,
+                authorizationCount = counts[it.deviceId] ?: 0,
+            )
+        }
         mutableState.update { state ->
-            if (state.pairing !== connected) state else state.copy(
-                devices = devices.distinctBy { it.deviceId }.map { it.copy(current = it.deviceId == snapshot.expectedDeviceId) },
-                sessions = sessions.mapNotNull { labels[it.deviceId] },
-                deviceLabel = labels[snapshot.expectedDeviceId] ?: state.deviceLabel,
+            // A later revocation can replace the list while this same profile stays connected.
+            if (state.pairing !== connected || state.devices !== previous) state else state.copy(
+                devices = installations,
+                deviceLabel = installations.firstOrNull { it.current }?.label ?: state.deviceLabel,
             )
         }
     }
@@ -1818,7 +1836,6 @@ class ProfilePairingRuntime(
 data class ProfilePairingRuntimeState(
     val pairing: PairingState = PairingState.NotConnected,
     val devices: List<DeviceSummary> = emptyList(),
-    val sessions: List<String> = emptyList(),
     val localDataChoiceRequired: Boolean = false,
     val pendingLifecycle: RuntimeLifecycleAction? = null,
     val serverLabel: String? = null,

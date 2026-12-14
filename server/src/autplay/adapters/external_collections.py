@@ -17,12 +17,14 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 import requests
 
 from autplay.domain.external_collections import (
+    YANDEX_ARTIST_KEY,
     CollectionError,
     CollectionLink,
     CollectionPage,
     SourceTrack,
     parse_collection_link,
 )
+from autplay.domain.web_artwork import discography_url
 
 ORIGINS = {
     "yandex": "https://api.music.yandex.net",
@@ -246,6 +248,9 @@ class CollectionReader:
     ) -> CollectionPage:
         try:
             if link.provider == "yandex":
+                if link.kind == "ARTIST":
+                    link.action(favorites)
+                    return self._yandex_artist(link.key, cursor)
                 return self._yandex(link, favorites, token)
             if token is None:
                 raise CollectionError("source_access_required", 403)
@@ -254,6 +259,48 @@ class CollectionReader:
             return self._soundcloud(link, cursor, token)
         except (AttributeError, KeyError, TypeError, IndexError) as error:
             raise CollectionError("invalid_source_response", 502) from error
+
+    def _yandex_artist(self, key: str, cursor: str | None) -> CollectionPage:
+        artist = YANDEX_ARTIST_KEY.fullmatch(key)
+        if not artist or (cursor is not None and not re.fullmatch(r"[1-9]|1[01]", cursor)):
+            raise CollectionError("invalid_source_response", 502)
+        page = int(cursor or 0)
+        path = discography_url(artist[1], page).removeprefix(ORIGINS["yandex"])
+        # Artist links read public metadata only, even when the owner connected a private account.
+        result = document(self.fetch("yandex", path, None)["result"])
+        pager, items = document(result["pager"]), result["tracks"]
+        total = number(pager.get("total"), 1)
+        if total is None or number(pager.get("page")) != page or not isinstance(items, list):
+            raise CollectionError("invalid_source_response", 502)
+        if total > 12 * 70:
+            raise CollectionError("collection_too_large", 413)
+        size = min(70, total - page * 70)
+        if size <= 0 or len(items) != size or number(pager.get("perPage")) not in {size, 70}:
+            raise CollectionError("invalid_source_response", 502)
+
+        name = None
+        tracks: list[SourceTrack] = []
+        for item in items:
+            credits = document(item).get("artists")
+            if not isinstance(credits, list) or "track" in item:
+                raise CollectionError("invalid_source_response", 502)
+            credit = next((a for a in credits if identifier(a.get("id")) == artist[1]), None)
+            current = label(credit.get("name"), 120) if credit else None
+            track = yandex_track(item)
+            if (
+                not current
+                or (name and name != current)
+                or not track.track_id
+                or not track.title
+                or not track.artist
+            ):
+                raise CollectionError("invalid_source_response", 502)
+            name = current
+            tracks.append(track)
+        if not name:
+            raise CollectionError("invalid_source_response", 502)
+        next_cursor = str(page + 1) if (page + 1) * 70 < total else None
+        return CollectionPage(name, total, tracks, next_cursor)
 
     def _yandex(self, link: CollectionLink, favorites: bool, token: str | None) -> CollectionPage:
         def read(path: str) -> dict[str, Any]:

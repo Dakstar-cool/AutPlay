@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="liked_grouping">Группировка</string>
+    <string name="liked_group_flat">Обычный список</string>
+    <string name="liked_group_month">По месяцу лайка</string>
+    <string name="liked_group_genre">По жанру</string>
+    <string name="liked_group_mood">По настроению</string>
+    <string name="liked_group_soon">Скоро</string>
+    <string name="liked_unknown_date">Дата неизвестна</string>
+    <string name="liked_unknown_genre">Жанр не указан</string>
+</resources>

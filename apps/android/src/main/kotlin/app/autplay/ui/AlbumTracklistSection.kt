@@ -18,9 +18,8 @@ import app.autplay.application.library.CoreReleaseDetailTrack
 import app.autplay.application.server.AlbumEditionChoice
 import app.autplay.application.server.CATALOG_PAGE_FRESH_MS
 import app.autplay.albumDocumentKey
+import app.autplay.albumRecordingRefs
 import app.autplay.savedAlbumDocument
-import app.autplay.ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS
-import kotlinx.coroutines.withTimeoutOrNull
 import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.server.readAlbumTracklist
 import app.autplay.data.local.entity.CatalogPage
@@ -35,6 +34,7 @@ import kotlinx.coroutines.CancellationException
 
 data class AlbumTracklistState(val result: AlbumTracklist? = null, val loading: Boolean = false,
     val failed: Boolean = false, val selected: AlbumEditionChoice? = null,
+    val recordingRefs: Map<String, String> = emptyMap(),
     val choose: (AlbumEditionChoice?) -> Unit = {})
 
 @Composable
@@ -46,6 +46,15 @@ internal fun rememberAlbumTracklist(context: Context, binding: ClientEventBindin
         var attempt by remember { mutableIntStateOf(0) }
         var result by remember(choice) { mutableStateOf<AlbumTracklist?>(null) }
         var failed by remember(choice, attempt) { mutableStateOf(false) }
+        var libraryRevision by remember { mutableStateOf<String?>(null) }
+        val recordingRefs by key(result, libraryRevision) {
+            produceState<Map<String, String>>(emptyMap()) {
+                val ids = result?.tracks.orEmpty().mapNotNull { row ->
+                    row.recording?.takeIf { row.inVault == true }
+                }.toSet()
+                if (ids.isNotEmpty()) value = albumRecordingRefs(context, binding, ids)
+            }
+        }
         LaunchedEffect(choice, attempt) {
             val profile = binding.serverProfileId.value
             val dao = AutPlayRuntime.database(context).catalogProjectionDao()
@@ -53,6 +62,7 @@ internal fun rememberAlbumTracklist(context: Context, binding: ClientEventBindin
             val discogs = choice?.id?.takeIf { choice?.source == "discogs" }
             val key = albumDocumentKey(binding, release, discogs, title, artist, year)
             dao.observeAlbumLibraryRevision(profile).distinctUntilChanged().collectLatest { revision ->
+                libraryRevision = revision
                 var retry = attempt > 0
                 var retryDelay = 15_000L
                 while (true) {
@@ -60,9 +70,8 @@ internal fun rememberAlbumTracklist(context: Context, binding: ClientEventBindin
                     val saved = savedAlbumDocument(row)
                     try {
                         readAlbumTracklist(saved, retry, System.currentTimeMillis(), { result = it; failed = false }, {
-                            withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
-                                AutPlayRuntime.serverFeatures(context, binding).albumTracklistDocument(release, discogs, title, artist, year)
-                            } ?: throw java.io.IOException("Album catalogue request timed out")
+                            AutPlayRuntime.serverFeatures(context, binding)
+                                .albumTracklistDocument(release, discogs, title, artist, year)
                         }, { document ->
                             val envelope = buildJsonObject { put("revision", revision); put("page", document) }
                             dao.putCatalogPage(CatalogPage(profile, key, envelope.toString(), System.currentTimeMillis()))
@@ -90,7 +99,7 @@ internal fun rememberAlbumTracklist(context: Context, binding: ClientEventBindin
                 }
             }
         }
-        AlbumTracklistState(result, result == null && !failed, failed, choice) { selected ->
+        AlbumTracklistState(result, result == null && !failed, failed, choice, recordingRefs) { selected ->
             choice = selected
             attempt++
         }
@@ -120,7 +129,7 @@ internal fun localEditionRows(result: AlbumTracklist?, local: List<CoreReleaseDe
 
 internal fun LazyListScope.albumTracklistItems(state: AlbumTracklistState, local: Map<Int, CoreReleaseDetailTrack>,
     albumArtist: String?,
-    play: (CoreReleaseDetailTrack) -> Unit, add: (String) -> Unit, currentIndex: Int? = null) {
+    play: (CoreReleaseDetailTrack) -> Unit, actions: AlbumRowActions, currentIndex: Int? = null) {
     val result = state.result
     item(key = "online-tracklist-header") {
         Column {
@@ -170,20 +179,26 @@ internal fun LazyListScope.albumTracklistItems(state: AlbumTracklistState, local
         if (multipleDiscs && (index == 0 || (result.tracks[index - 1].disc ?: 1) != disc)) {
             AlbumDiscHeading(disc)
         }
-        CollectionTrackRow(number,
-            row.title, albumTrackArtist(row.artist, albumArtist), row.durationMs, match?.let { { play(it) } }, "edition-position-$index",
-            onAdd = match?.localUserTrackRefId?.let { { add(it) } },
-            current = index == currentIndex,
-            status = if (match != null) null else stringResource(when (row.inVault) {
+        val ref = match?.localUserTrackRefId ?: state.recordingRefs[row.recording]
+        val canResolve = row.inVault == true && row.recording != null && actions.playback != null
+        val onPlay = when {
+            actions.playback != null && (ref != null || canResolve) -> ({ actions.playback.playFrom(index) })
+            match != null -> ({ play(match) })
+            ref != null -> ({ actions.playTrack(ref) })
+            else -> null
+        }
+        AlbumTrackRow(
+            number, row.title, row.artist ?: match?.artistName, albumArtist, row.durationMs ?: match?.durationMs,
+            onPlay, "edition-position-$index", actions, ref, index == currentIndex,
+            resolve = if (canResolve) row else null,
+            status = if (onPlay != null) null else stringResource(when (row.inVault) {
                 true -> R.string.catalogue_in_vault
                 false -> R.string.album_vault_absent
                 null -> R.string.album_vault_unknown
-            }))
+            }),
+        )
     }
 }
-
-internal fun albumTrackArtist(trackArtist: String?, albumArtist: String?): String? =
-    trackArtist?.takeUnless { musicSearchKey(it) == musicSearchKey(albumArtist.orEmpty()) }
 
 @Composable
 internal fun AlbumDiscHeading(disc: Int) {

@@ -65,7 +65,7 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
     scripts = ScriptDirectory.from_config(config)
     heads = scripts.get_heads()
 
-    assert heads == ["0089_account_music_reset"]
+    assert heads == ["0090_track_liked_at"]
     assert heads == [EXPECTED_MIGRATION_HEAD]
 
     database_harness.upgrade(empty_database_name)
@@ -265,6 +265,7 @@ def test_every_revision_has_one_linear_predecessor(database_harness: DatabaseHar
         "0087_friend_request_push",
         "0088_online_playback",
         "0089_account_music_reset",
+        "0090_track_liked_at",
     ]
     assert all(not isinstance(revision.down_revision, tuple) for revision in revisions)
 

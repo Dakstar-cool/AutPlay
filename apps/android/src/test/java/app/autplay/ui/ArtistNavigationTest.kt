@@ -24,6 +24,126 @@ class ArtistNavigationTest {
         assertEquals(listOf(first), displayArtists(first, CommaArtistCredits(emptyList(), listOf(lead, first))))
     }
 
+    @Test fun theLegacyKinoPairDoesNotTurnSlashesIntoGeneralSeparators() {
+        assertEquals(listOf("Виктор Цой", "Кино"), displayArtists("Виктор Цой / группа Кино"))
+        for (solo in listOf("Виктор Цой", "Кино", "AC/DC", "25/17", "Other/Group")) {
+            assertEquals(listOf(solo), displayArtists(solo))
+        }
+    }
+
+    @Test fun legacyKinoPairAlsoWorksInsideGuestListsWithoutSplittingVerifiedNames() {
+        val pair = "Виктор Цой / группа Кино"
+        val names = listOf("Север", "Виктор Цой", "Кино", "AC/DC", "Other/Group")
+        val evidence = CommaArtistCredits(names, emptyList())
+        assertEquals(names.take(3), displayArtists("Север feat. $pair"))
+        assertEquals(names, displayArtists("Север (feat. $pair, AC/DC, Other/Group)", evidence))
+        assertEquals(names.take(3), displayArtists("Север [FT. $pair, Кино]", evidence))
+        val single = CommaArtistCredits(listOf(pair), emptyList())
+        assertEquals(listOf("Север", pair), displayArtists("Север feat. $pair", single))
+    }
+
+    @Test fun aSemicolonInAVerifiedGuestNameDoesNotCreateAnotherArtist() {
+        val band = "Name;Name"
+        val evidence = CommaArtistCredits(listOf(band, "Name"), emptyList())
+        assertEquals(listOf("Lead", band), displayArtists("Lead (feat. $band)", evidence))
+        assertEquals(listOf("Lead", "A", band, "AC/DC"),
+            displayArtists("Lead [FT. A, $band, AC/DC]", evidence))
+        assertEquals(listOf("Lead", "A", "B", "AC/DC"),
+            displayArtists("Lead [FT. A; B]; AC/DC", evidence))
+    }
+
+    @Test fun verifiedGuestInsideABareListKeepsItsSemicolon() {
+        val members = listOf("Lead", "A", "Name;Name", "AC/DC")
+        assertEquals(members, displayArtists("Lead feat. A, Name;Name, AC/DC", CommaArtistCredits(members, emptyList())))
+    }
+
+    @Test fun repeatedGuestMarkersInBracketsMatchTheBareList() {
+        val members = listOf("Lead", "AC/DC", "B")
+        val evidence = CommaArtistCredits(members, emptyList())
+        for (credit in listOf("Lead (feat. AC/DC feat. B)", "Lead [FT. AC/DC feat. B]", "Lead feat. AC/DC ft. B")) {
+            assertEquals(members, displayArtists(credit))
+            assertEquals(members, displayArtists(credit, evidence))
+        }
+        val single = "AC/DC feat. B"
+        val exact = CommaArtistCredits(listOf(single), emptyList())
+        assertEquals(listOf("Lead", single), displayArtists("Lead (feat. $single)", exact))
+        assertEquals(listOf("Lead", single), displayArtists("Lead feat. $single", exact))
+    }
+
+    @Test fun onlySemicolonsInsideVerifiedNamesAreProtected() {
+        val names = listOf("A", "B", "Name;Name", "AC/DC")
+        val evidence = CommaArtistCredits(names, emptyList())
+        assertEquals(names, displayArtists("A; B feat. Name;Name; AC/DC", evidence))
+        assertEquals(listOf("Name;Name", "B", "AC/DC"), displayArtists("Name;Name; B feat. AC/DC", evidence))
+        assertEquals(listOf("A", "B", "Name;Name", "Unknown, Band"),
+            displayArtists("A; B feat. Name;Name; Unknown, Band", evidence))
+    }
+
+    @Test fun explicitGuestsKeepTheirNamesAndOrderAcrossBracketStyles() {
+        for (marker in listOf("(feat. Мая)", "[FT. Мая]", "(featuring Мая)")) {
+            assertEquals(listOf("Север", "Мая"), displayArtists("Север $marker"))
+        }
+        assertEquals(listOf("Север", "Мая", "AC/DC"), displayArtists("Север (feat. Мая, AC/DC)"))
+        assertEquals(listOf("Виктор Цой", "Кино", "Гость"), displayArtists("Виктор Цой/группа Кино feat. Гость"))
+        assertEquals(listOf("Группа (Live)"), displayArtists("Группа (Live)"))
+        assertEquals(listOf("Группа (feat. Мая]"), displayArtists("Группа (feat. Мая]"))
+    }
+
+    @Test fun guestPunctuationStaysInsideItsCredit() {
+        assertEquals(listOf("Lead", "A", "B", "AC/DC"), displayArtists("Lead [FT. A; B]; AC/DC"))
+        assertEquals(listOf("Lead", "A", "B"), displayArtists("Lead (feat. A) [FT. B]"))
+    }
+
+    @Test fun verifiedPunctuationSurvivesInsideLongerGuestLists() {
+        val band = "Earth, Wind & Fire"
+        val evidence = CommaArtistCredits(listOf(band, "Name;Name"), emptyList())
+        assertEquals(listOf("Lead", "A", band, "AC/DC"),
+            displayArtists("Lead (feat. A, $band, AC/DC)", evidence))
+        assertEquals(listOf("Name;Name"), displayArtists("Name;Name", evidence))
+    }
+
+    @Test fun ambiguousGuestNamesRequireEvidenceAndRespectConfirmedBands() {
+        val band = "Earth, Wind & Fire"
+        val evidence = CommaArtistCredits(listOf(band, "Simon & Garfunkel", "North", "South"), emptyList())
+        assertEquals(listOf("Lead", band), displayArtists("Lead (feat. $band)", evidence))
+        assertEquals(listOf("Lead", "Simon & Garfunkel"), displayArtists("Lead feat. Simon & Garfunkel", evidence))
+        assertEquals(listOf("Lead", "North", "South"), displayArtists("Lead feat. North & South", evidence))
+        assertEquals(listOf("Lead", "North & South"), displayArtists("Lead feat. North & South"))
+        assertEquals(listOf("Simon & Garfunkel"), displayArtists("Simon & Garfunkel", evidence))
+        assertEquals(listOf("AC/DC", "25/17"), displayArtists("AC/DC feat. 25-17, AC/DC"))
+    }
+
+    @Test fun existingGuestAliasAndTitleCreditIdentifyTheSameArtist() {
+        val stage = "Публика Выбирает Сама"
+        for ((artist, expected) in listOf(
+            "Lead [FT. Е. Алехин]" to "Lead [FT. $stage]",
+            "Lead (feat. A, Е. Алехин)" to "Lead (feat. A, $stage)",
+            "Lead feat. AC/DC & Е. Алёхин" to "Lead feat. AC/DC & $stage",
+        )) {
+            val names = app.autplay.application.artist.trackNames("Song (feat. Е. Алехин)", artist)
+            assertEquals("Song", names.title)
+            assertEquals(expected, names.artist)
+            assertEquals(names, app.autplay.application.artist.trackNames(names.title, names.artist))
+        }
+        assertEquals(listOf("Lead", "A", stage), displayArtists("Lead [FT. A, Е. Алехин]"))
+        val broken = "Lead [FT. Е. Алехин)"
+        assertEquals(listOf(broken), displayArtists(broken))
+    }
+
+    @Test fun guestAliasesAreNormalizedBeforeDuplicatesAreRemoved() {
+        val stage = "Публика Выбирает Сама"
+        for ((lead, guest, expected) in listOf(
+            Triple("Другой", "Е. Алехин", "Другой feat. $stage"),
+            Triple(stage, "Е. Алехин", stage),
+            Triple("25/17", "25-17", "25/17"),
+        )) {
+            val names = app.autplay.application.artist.trackNames("Трек (feat. $guest)", lead)
+            assertEquals("Трек", names.title)
+            assertEquals(expected, names.artist)
+            assertEquals(names, app.autplay.application.artist.trackNames(names.title, names.artist))
+        }
+    }
+
     @Test fun commasInBareCreditsKeepArtistNamesWhole() {
         val band = "Chunk! No, Captain Chunk!"
         assertEquals(listOf(band), app.autplay.application.artist.displayArtists(band))
@@ -50,6 +170,7 @@ class ArtistNavigationTest {
         check("Song [Ft. A & B] (Live)", "Lead feat. A", "Song (Live)", "Lead feat. A, B")
         check("Song featuring Guest", "Lead, Guest", "Song", "Lead, Guest")
         check("death bed | Feat. beabadoobee", "Powfu", "death bed", "Powfu feat. beabadoobee")
+        check("Song feat. B", "Lead (feat. A)", "Song", "Lead (feat. A, B)")
         check("6 ft Under", "Singer", "6 ft Under", "Singer")
         check("[IKO NICE ft DJ BEN]", "NAITA", "IKO NICE", "NAITA feat. DJ BEN")
         check("[NAITA ft DJ BEN]", "NAITA", "[NAITA ft DJ BEN]", "NAITA")

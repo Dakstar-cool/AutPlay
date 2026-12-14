@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid5
 
@@ -41,6 +41,19 @@ from autplay.domain.import_identity import (
     extract_version_markers,
     normalize_text,
 )
+
+
+def _source_like_time(value: object) -> int | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        date = datetime.fromisoformat(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        delta = date - datetime(1970, 1, 1, tzinfo=UTC)
+        return delta // timedelta(milliseconds=1) if delta.days >= 0 else None
+    except OverflowError, ValueError:
+        return None
 
 
 def track_key(owner: UUID, provider: str, track: dict[str, Any]) -> UUID | None:
@@ -575,9 +588,13 @@ def project_collection(session: Session, row: CollectionImportRow) -> None:
                 )
                 library.add(ref_id)
             if row.action == "FAVORITES" and ref_id not in preferences and t["track_id"]:
+                liked_at_ms = _source_like_time(t.get("liked_at"))
                 session.add(
                     UserTrackPreferenceRow(
-                        user_track_ref_id=ref_id, preference="LIKED", excluded_from_taste=True
+                        user_track_ref_id=ref_id,
+                        preference="LIKED",
+                        excluded_from_taste=True,
+                        liked_at_ms=liked_at_ms,
                     )
                 )
                 _sync(
@@ -588,6 +605,7 @@ def project_collection(session: Session, row: CollectionImportRow) -> None:
                     {
                         "server_user_track_ref_id": str(ref_id),
                         "preference": "LIKED",
+                        "liked_at_ms": liked_at_ms,
                         "rating": None,
                         "excluded_from_taste": True,
                         "updated_at_ms": int(now.timestamp() * 1000),

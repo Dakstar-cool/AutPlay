@@ -1372,7 +1372,7 @@ def test_migration_preserves_old_snapshot_and_refuses_receipt_loss(
             (search_id, owner, b"r" * 32),
         )
         head_before = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert head_before == ("0089_account_music_reset",)
+        assert head_before == ("0090_track_liked_at",)
         purge_before = conn.execute(
             "SELECT pg_get_functiondef('account.purge_account(uuid,uuid)'::regprocedure)"
         ).fetchone()
@@ -1397,3 +1397,38 @@ def test_migration_preserves_old_snapshot_and_refuses_receipt_loss(
         assert conn.execute(
             "SELECT count(*) FROM discovery.internet_search_context"
         ).fetchone() == (1,)
+
+
+def test_catalogue_release_order_is_frozen_and_manual_choice_survives(
+    admission: AdmissionHarness,
+) -> None:
+    actor = admission.actor()
+    receipt = context(admission, actor)
+    provider = Mock(spec_set=InternetMusicProvider)
+    source = dict(
+        provider="YouTube", title="Song", artist="Artist", duration_ms=180000, _linked=True
+    )
+    provider.search.return_value = [
+        dict(source, candidate_id="candidate00", rank=1, _album="Unknown"),
+        dict(source, candidate_id="candidate01", rank=2, _album="Edition"),
+    ]
+    lookup = Mock(return_value={})
+    service = InternetMusicService(admission.sessions, object(), provider, release_lookup=lookup)
+    identity = uuid4()
+    response = service.search(actor, "Artist Song", identity, receipt)
+    rows = response["candidates"]
+    assert [(row["candidate_id"], row["rank"]) for row in rows] == [
+        ("candidate01", 1),
+        ("candidate00", 2),
+    ]
+    assert all("_album" not in row and "_linked" not in row for row in rows)
+    provider.search.return_value = []
+    assert service.search(actor, "Artist Song", identity, receipt) == response
+    lookup.assert_called_once()
+    provider.search.assert_called_once()
+    selected = service.select(actor, identity, "candidate00")
+    with admission.sessions() as session:
+        record = session.get_one(InternetAcquisitionRow, UUID(selected["acquisition_id"]))
+        assert record.candidate_id == "candidate00"
+        assert "_album" not in record.selected_snapshot
+        assert "_linked" not in record.selected_snapshot

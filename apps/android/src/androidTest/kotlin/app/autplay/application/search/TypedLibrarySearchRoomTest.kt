@@ -6,6 +6,11 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.library.projectMetadata
 import app.autplay.application.server.RemoteLibraryEntry
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.ArtistCreditNameProjectionEntity
+import app.autplay.data.local.entity.ArtistCreditProjectionEntity
+import app.autplay.data.local.entity.ArtistProjectionEntity
+import app.autplay.data.local.entity.CatalogArtistCreditLinkEntity
+import app.autplay.data.local.entity.CatalogArtistCreditLinkOwnerEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.DownloadIntentEntity
 import kotlinx.coroutines.flow.first
@@ -46,6 +51,40 @@ class TypedLibrarySearchRoomTest {
         db.close(); db = AutPlayDatabase.open(context, name)
         assertEquals(setOf("album"), LocalTrackSearchRepository(db).search("signal", "owner", kind = LibrarySearchKind.Album)
             .map { it.localUserTrackRefId }.toSet())
+    }
+
+    @Test fun linkedCreditsMatchUnicodeNamesAndAliasesWithinTheirProfile() = runBlocking {
+        val catalog = db.catalogProjectionDao()
+        suspend fun link(id: String, alias: String, owner: String = "owner", complete: Boolean = true) {
+            seed(id, owner, "Song $id", "Unrelated label", null)
+            val ref = requireNotNull(db.libraryDao().trackRef(id))
+            db.libraryDao().upsertTrackRef(ref.copy(serverRecordingId = id))
+            catalog.upsertArtists(listOf(ArtistProjectionEntity(owner, owner, "singer", "Виктор Цой",
+                null, null, null, null, "ACTIVE", 1, 1)))
+            catalog.upsertArtistCredits(listOf(ArtistCreditProjectionEntity(id, owner, id, alias, 1, 1)))
+            catalog.upsertArtistCreditNames(listOf(ArtistCreditNameProjectionEntity(id, owner, id,
+                "singer", 1, alias, "", "PRIMARY")))
+            catalog.upsertArtistCreditLinks(listOf(CatalogArtistCreditLinkEntity(id, owner, "RECORDING",
+                id, id, "scope", 1, 0, complete, 1, 1, 1)))
+            catalog.upsertArtistCreditLinkOwners(listOf(CatalogArtistCreditLinkOwnerEntity(id, owner,
+                "RECORDING", id, "scope", id)))
+        }
+        link("a", "Автор [Сцена]")
+        link("b", "Виктор Цой")
+        link("other", "Чужой", "foreign")
+        link("partial", "Скрытый", complete = false)
+        val repository = LocalTrackSearchRepository(db)
+        for (query in listOf("виктор цой", "ВИКТОР", "цой", "Цо", "[сцена]")) {
+            for (kind in listOf(LibrarySearchKind.All, LibrarySearchKind.Artist)) {
+                assertEquals(query, listOf("a", "b"), repository.search(query, "owner", kind = kind)
+                    .map { it.localUserTrackRefId })
+            }
+        }
+        for (query in listOf("Чужой", "Скрытый", "Цо?", "Цо*", "Цо_", "Цо%")) {
+            assertTrue(query, repository.search(query, "owner").isEmpty())
+        }
+        assertTrue(repository.search("цой", "owner", kind = LibrarySearchKind.Track).isEmpty())
+        assertEquals(1, repository.search("цой", "owner", limit = 1).size)
     }
 
     @Test fun explicitNullDoesNotFallBackAndCandidateDescriptionsAreNeverSearchable() = runBlocking {

@@ -125,6 +125,122 @@ def _make_friends(
     )
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_remove_friend_survives_reopen_and_allows_another_request(
+    database_url: str, reverse: bool
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+    now = datetime.now(UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    try:
+        with sessions.begin() as session:
+            first = _principal(session, "First", now)
+            second = _principal(session, "Second", now)
+            _instance(session, key, now)
+        social = SocialService(sessions, key)
+        _make_friends(social, first, second, now)
+        pair = ((first, second), (second, first))
+        for owner, friend in pair:
+            friends = social.snapshot(owner, now)["friends"]
+            assert isinstance(friends, list)
+            assert [r["account_id"] for r in friends] == [str(friend.user_id)]
+        operation: dict[str, object] = {
+            "operation_id": str(uuid4()),
+            "action": "REMOVE_FRIEND",
+            "target_account_id": str(second.user_id),
+        }
+        assert social.command(first, operation, now)["state"] == "REMOVED"
+        reopened = SocialService(sessions, key)
+        later = now + timedelta(seconds=5)
+        for owner, _ in pair:
+            assert not reopened.snapshot(owner, later)["friends"]
+        requester, recipient = pair[int(reverse)]
+        _make_friends(reopened, requester, recipient, later)
+        # Replaying the original command must not destroy the new friendship.
+        assert reopened.command(first, operation, later)["state"] == "REMOVED"
+        for owner, friend in pair:
+            friends = reopened.snapshot(owner, later)["friends"]
+            assert isinstance(friends, list)
+            assert [r["account_id"] for r in friends] == [str(friend.user_id)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("action", "result"),
+    [
+        ("ACCEPT_REQUEST", "MUTUAL"),
+        ("DECLINE_REQUEST", "DECLINED"),
+        ("CANCEL_REQUEST", "CANCELLED"),
+    ],
+)
+def test_friend_decision_targets_only_the_displayed_request(
+    database_url: str, action: str, result: str
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+    now = datetime.now(UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    try:
+        with sessions.begin() as session:
+            sender = _principal(session, "Sender", now)
+            recipient = _principal(session, "Recipient", now)
+            _instance(session, key, now)
+        social = SocialService(sessions, key)
+        card = social.contact_card(recipient, now)
+
+        def send() -> str:
+            social.command(
+                sender,
+                {"operation_id": str(uuid4()), "action": "SEND_REQUEST", "contact_card": card},
+                now,
+            )
+            snapshot = social.snapshot(recipient, now)
+            assert snapshot["supports_expected_request_id"] is True
+            incoming = snapshot["incoming_requests"]
+            outgoing = social.snapshot(sender, now)["outgoing_requests"]
+            assert isinstance(incoming, list) and isinstance(outgoing, list)
+            assert incoming[0]["request_id"] == outgoing[0]["request_id"]
+            return str(incoming[0]["request_id"])
+
+        old = send()
+        cancel: dict[str, object] = {
+            "operation_id": str(uuid4()),
+            "action": "CANCEL_REQUEST",
+            "target_account_id": str(recipient.user_id),
+            "expected_request_id": old,
+        }
+        receipt = social.command(sender, cancel, now)
+        fresh = send()
+        assert old != fresh
+        assert social.command(sender, cancel, now) == receipt
+        with pytest.raises(SocialError) as conflict:
+            social.command(sender, {**cancel, "expected_request_id": fresh}, now)
+        assert conflict.value.code == "operation_conflict"
+
+        actor, peer = (sender, recipient) if action == "CANCEL_REQUEST" else (recipient, sender)
+        decision: dict[str, object] = {
+            "operation_id": str(uuid4()),
+            "action": action,
+            "target_account_id": str(peer.user_id),
+            "expected_request_id": old,
+        }
+        with pytest.raises(SocialError) as stale:
+            social.command(actor, decision, now)
+        assert stale.value.code == "friend_request_unavailable"
+        assert social.snapshot(recipient, now)["friends"] == []
+        requests = social.snapshot(recipient, now)["incoming_requests"]
+        assert isinstance(requests, list) and [r["request_id"] for r in requests] == [fresh]
+        decision.update(operation_id=str(uuid4()), expected_request_id=fresh)
+        assert social.command(actor, decision, now)["state"] == result
+        assert social.command(actor, decision, now)["state"] == result
+        assert not social.snapshot(recipient, now)["incoming_requests"]
+        assert not social.snapshot(sender, now)["outgoing_requests"]
+    finally:
+        engine.dispose()
+
+
 def test_social_friend_presence_invite_and_active_room_block(database_url: str) -> None:
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
@@ -239,54 +355,34 @@ def test_social_friend_presence_invite_and_active_room_block(database_url: str) 
         engine.dispose()
 
 
-def test_wave_push_delivery_retries_and_skips_invalid_invitations(database_url: str) -> None:
-    class FakePush:
-        attempted: list[str]
-        origin = "https://push.example.test"
-        status = 503
-
-        def __init__(self) -> None:
-            self.attempted = []
-
-        def subscription(
-            self, endpoint: str, public_key: str, auth_secret: str
-        ) -> tuple[str, bytes, bytes]:
-            return endpoint, b"p" * 65, b"a" * 16
-
-        def wake_for_friend_request(
-            self, topic: str, public_key: bytes, auth_secret: bytes, ttl: int
-        ) -> int:
-            assert 0 < ttl <= 900
-            self.attempted.append("friend:" + topic)
-            return 200
-
-        def send(
-            self,
-            topic: str,
-            public_key: bytes,
-            auth_secret: bytes,
-            ttl: int,
-            invitation_id: UUID,
-            expires_at: datetime,
-        ) -> int:
-            assert 0 < ttl <= 600
-            self.attempted.append(topic)
-            return self.status
-
+def test_in_app_invitations_and_old_device_subscription_cleanup(database_url: str) -> None:
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
     now = datetime(2026, 8, 25, 13, tzinfo=UTC)
     key = ec.generate_private_key(ec.SECP256R1())
-    push = FakePush()
-    social = SocialService(sessions, key, wave_push=push)
+    social = SocialService(sessions, key)
     wave = SqlAlchemyWaveService(sessions)
     try:
         with sessions.begin() as session:
             host = _principal(session, "Host", now)
             friend = _principal(session, "Friend", now)
-            unregistered = _device_principal(session, friend.user_id, "Other phone", now)
+            other = _device_principal(session, friend.user_id, "Other phone", now)
             _instance(session, key, now)
-        social.update_wave_push(friend, now, ("topic-friend", "public", "auth"))
+            for device in (friend, other):
+                session.execute(
+                    text("""
+                        INSERT INTO social.wave_push_subscription
+                            (user_id,device_id,topic,public_key,auth_secret)
+                        VALUES (:user,:device,:topic,:key,:auth)
+                    """),
+                    {
+                        "user": device.user_id,
+                        "device": device.device_id,
+                        "topic": str(uuid4()),
+                        "key": b"p" * 65,
+                        "auth": b"a" * 16,
+                    },
+                )
         request: dict[str, object] = {
             "operation_id": str(uuid4()),
             "action": "SEND_REQUEST",
@@ -297,10 +393,22 @@ def test_wave_push_delivery_retries_and_skips_invalid_invitations(database_url: 
         inbound = social.snapshot(friend, now)["incoming_requests"]
         assert isinstance(inbound, list) and len(inbound) == 1
         assert inbound[0]["request_id"]
-        assert social.dispatch_friend_push(now)
-        assert not social.dispatch_friend_push(now)
-        assert push.attempted == ["friend:topic-friend"]
-        push.attempted.clear()
+        request_id = UUID(inbound[0]["request_id"])
+        outbound = social.snapshot(host, now)["outgoing_requests"]
+        assert isinstance(outbound, list) and len(outbound) == 1
+        assert outbound[0]["request_id"] == str(request_id)
+        assert outbound[0]["expires_at"] == inbound[0]["expires_at"]
+        assert outbound[0]["account_id"] == str(friend.user_id)
+        assert social.snapshot(friend, now)["push_origin"] is None
+        with sessions.begin() as session:
+            assert not session.scalar(
+                text("SELECT count(*) FROM social.friend_request_push_delivery")
+            )
+            session.execute(
+                text("""INSERT INTO social.friend_request_push_delivery
+                    (request_id,device_id,next_attempt_at) VALUES (:id,:device,:now)"""),
+                {"id": request_id, "device": friend.device_id, "now": now},
+            )
         social.command(
             friend,
             {
@@ -321,37 +429,172 @@ def test_wave_push_delivery_retries_and_skips_invalid_invitations(database_url: 
             },
             now,
         )
-        social.update_wave_push(friend, now, ("topic-friend", "public", "auth"))
-        social.update_wave_push(host, now, ("topic-host", "public", "auth"))
-        assert social.update_wave_push(unregistered, now, None) == {"registered": False}
-
         room = wave.create(host, now, ())
         op = uuid4()
         invitation = social.create_invitation(host, room.room_id, friend.user_id, op, now)
         assert social.create_invitation(host, room.room_id, friend.user_id, op, now) == invitation
-        assert social.dispatch_wave_push(now)
-        assert not social.dispatch_wave_push(now)
-        push.status = 200
-        assert social.dispatch_wave_push(now + timedelta(seconds=5))
-        assert not social.dispatch_wave_push(now + timedelta(seconds=5))
-        assert push.attempted == ["topic-friend", "topic-friend"]
-
         invitation_id = UUID(str(invitation["invitation_id"]))
-        social.cancel_invitation(host, invitation_id, uuid4(), now + timedelta(seconds=6))
-        cancelled = social.create_invitation(
-            host, room.room_id, friend.user_id, uuid4(), now + timedelta(seconds=7)
-        )
-        social.cancel_invitation(
-            host, UUID(str(cancelled["invitation_id"])), uuid4(), now + timedelta(seconds=8)
-        )
-        assert social.dispatch_wave_push(now + timedelta(seconds=8))
-        assert push.attempted == ["topic-friend", "topic-friend"]
+        with sessions.begin() as session:
+            assert not session.scalar(text("SELECT count(*) FROM social.wave_push_delivery"))
+            session.execute(
+                text("""INSERT INTO social.wave_push_delivery
+                    (invitation_id,device_id,next_attempt_at) VALUES (:id,:device,:now)"""),
+                {"id": invitation_id, "device": friend.device_id, "now": now},
+            )
+
+        for _ in range(2):
+            assert social.unregister_wave_push(friend, now) == {"registered": False}
+        with sessions.begin() as session:
+            remaining = session.scalars(text("SELECT device_id FROM social.wave_push_subscription"))
+            assert list(remaining) == [other.device_id]
+            assert not session.scalar(text("SELECT count(*) FROM social.wave_push_delivery"))
+            assert not session.scalar(
+                text("SELECT count(*) FROM social.friend_request_push_delivery")
+            )
+            assert session.get(FriendRequestRow, request_id) is not None
+
+        for device in (friend, other):
+            invitations = social.snapshot(device, now)["received_room_invitations"]
+            assert isinstance(invitations, list) and len(invitations) == 1
+            assert invitations[0]["invitation_id"] == str(invitation_id)
+            assert invitations[0]["state"] == "PENDING"
+        wave.close(room.room_id, host, now + timedelta(seconds=1))
+        closed = social.snapshot(friend, now + timedelta(seconds=2))["received_room_invitations"]
+        assert isinstance(closed, list) and closed[0]["state"] == "UNAVAILABLE"
+        with pytest.raises(SocialError, match="room_changed"):
+            social.accept_invitation(friend, invitation_id, uuid4(), now + timedelta(seconds=2))
+
         with sessions.begin() as session:
             session.execute(
                 text("UPDATE account.device SET revoked_at=:now WHERE device_id=:device"),
-                {"now": now, "device": friend.device_id},
+                {"now": now, "device": other.device_id},
             )
-            assert session.scalar(text("SELECT count(*) FROM social.wave_push_subscription")) == 1
+            assert not session.scalar(text("SELECT count(*) FROM social.wave_push_subscription"))
+    finally:
+        engine.dispose()
+
+
+def _set_invites(social: SocialService, target: Principal, enabled: bool, now: datetime) -> None:
+    social.set_settings(
+        target,
+        {
+            "operation_id": str(uuid4()),
+            "friend_presence_visibility_enabled": False,
+            "room_activity_sharing_enabled": False,
+            "invite_availability_enabled": enabled,
+        },
+        now,
+    )
+
+
+def test_invitation_actions_follow_private_settings_and_join_by_code(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+    now = datetime.now(UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    try:
+        with sessions.begin() as session:
+            host = _principal(session, "Host", now)
+            target = _principal(session, "Target", now)
+            other = _device_principal(session, target.user_id, "Other device", now)
+            _instance(session, key, now)
+        social = SocialService(sessions, key)
+        wave = SqlAlchemyWaveService(sessions)
+        _make_friends(social, host, target, now)
+        _set_invites(social, target, True, now)
+        room = wave.create(host, now, allow_code_join=True)
+        invite = social.create_invitation(host, room.room_id, target.user_id, uuid4(), now)
+        invitation_id = UUID(str(invite["invitation_id"]))
+        fields = ("invitation_id", "room_id", "room_epoch", "expires_at")
+        public = {field: invite[field] for field in fields}
+
+        def views(received: str, sent: str = "PENDING") -> None:
+            outgoing = social.snapshot(host, now)["sent_room_invitations"]
+            assert outgoing == [{**public, "state": sent}]
+            for device in (target, other):
+                assert social.snapshot(device, now)["received_room_invitations"] == [
+                    {**public, "state": received}
+                ]
+
+        views("PENDING")
+        _set_invites(social, other, False, now)
+        views("UNAVAILABLE")
+        with pytest.raises(SocialError, match="room_changed"):
+            social.accept_invitation(target, invitation_id, uuid4(), now)
+        views("UNAVAILABLE")
+        _set_invites(social, target, True, now)
+        views("PENDING")
+
+        wave.join(room.code, other, now)
+        views("UNAVAILABLE")
+        with pytest.raises(SocialError, match="room_invitation_unavailable"):
+            social.accept_invitation(target, invitation_id, uuid4(), now)
+        views("UNAVAILABLE")
+        wave.leave(room.room_id, other, now)
+        views("PENDING")
+
+        _set_invites(social, target, False, now)
+        social.cancel_invitation(host, invitation_id, uuid4(), now)
+        views("CANCELLED", "CANCELLED")
+        _set_invites(social, target, True, now)
+        views("CANCELLED", "CANCELLED")
+    finally:
+        engine.dispose()
+
+
+def test_host_transfer_releases_pending_slots_and_allows_reinviting_same_friend(
+    database_url: str,
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+    now = datetime.now(UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    try:
+        with sessions.begin() as session:
+            host = _principal(session, "First host", now)
+            successor = _principal(session, "Next host", now)
+            friends = [_principal(session, f"Friend {i}", now) for i in range(8)]
+            _instance(session, key, now)
+        social = SocialService(sessions, key)
+        wave = SqlAlchemyWaveService(sessions)
+        room = wave.create(host, now, allow_code_join=True)
+        wave.join(room.code, successor, now)
+        old_ids: list[UUID] = []
+        for friend in friends:
+            _make_friends(social, host, friend, now)
+            _set_invites(social, friend, True, now)
+            invite = social.create_invitation(host, room.room_id, friend.user_id, uuid4(), now)
+            old_ids.append(UUID(str(invite["invitation_id"])))
+        target = friends[0]
+        _make_friends(social, successor, target, now)
+        later = now + timedelta(seconds=1)
+        wave.transfer_host(room.room_id, host, successor.device_id, later)
+        with pytest.raises(SocialError, match="room_changed"):
+            social.accept_invitation(target, old_ids[0], uuid4(), later)
+
+        op = uuid4()
+        fresh = social.create_invitation(successor, room.room_id, target.user_id, op, later)
+        assert fresh["state"] == "PENDING" and fresh["room_epoch"] == 2
+        assert social.create_invitation(successor, room.room_id, target.user_id, op, later) == fresh
+        with pytest.raises(SocialError, match="room_invitation_unavailable"):
+            social.create_invitation(successor, room.room_id, target.user_id, uuid4(), later)
+        with sessions.begin() as session:
+            old = session.scalars(
+                select(FriendRoomInvitationRow).where(
+                    FriendRoomInvitationRow.invitation_id.in_(old_ids)
+                )
+            ).all()
+            assert len(old) == 8
+            assert all(row.state == "ROOM_CHANGED" and row.terminal_at == later for row in old)
+        rows = social.snapshot(target, later)["received_room_invitations"]
+        assert isinstance(rows, list)
+        assert [(row["invitation_id"], row["state"]) for row in rows] == [
+            (fresh["invitation_id"], "PENDING"),
+            (str(old_ids[0]), "UNAVAILABLE"),
+        ]
+        fresh_id = UUID(str(fresh["invitation_id"]))
+        joined = social.accept_invitation(target, fresh_id, uuid4(), later)
+        assert joined["membership_state"] == "MEMBER"
     finally:
         engine.dispose()
 
@@ -430,6 +673,14 @@ def test_expired_request_and_invitation_can_be_recreated_before_cleanup(
                 )
             ).all()
             assert sorted(invite_states) == ["EXPIRED", "PENDING"]
+        _set_invites(social, second, False, now)
+        expiry = now + timedelta(minutes=10)
+        for enabled in (False, True):
+            if enabled:
+                _set_invites(social, second, True, expiry)
+            rows = social.snapshot(second, expiry)["received_room_invitations"]
+            assert isinstance(rows, list) and len(rows) == 2
+            assert all(row["state"] == "EXPIRED" for row in rows)
     finally:
         engine.dispose()
 
@@ -679,7 +930,9 @@ def test_snapshot_recovers_received_pending_invite_despite_large_sent_history(
                     created_at=now,
                 )
             )
-        snapshot = SocialService(sessions, key).snapshot(first, now)
+        social = SocialService(sessions, key)
+        _set_invites(social, first, True, now)
+        snapshot = social.snapshot(first, now)
         received = snapshot["received_room_invitations"]
         assert isinstance(received, list)
         assert len(received) == 100

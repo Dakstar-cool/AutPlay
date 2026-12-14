@@ -61,6 +61,7 @@ def capture(
     status: str = "COLLECTED",
     identity_status: str = "ACTIVE",
     policy_version: str = "1",
+    pipeline_version: str | None = None,
     seed: int = 0,
 ) -> NativeCaptureRow:
     created = START + timedelta(days=days)
@@ -69,8 +70,8 @@ def capture(
             recording_id=recording,
             user_track_ref_id=UUID(int=110) if policy_version == "2" else None,
             artist_key="artist",
-            artist_acts=("lead", "guest") if policy_version in {"3", "4", "5"} else (),
-            diversity_artist_key="lead" if policy_version == "5" else None,
+            artist_acts=("lead", "guest") if policy_version in {"3", "4", "5", "6"} else (),
+            diversity_artist_key="lead" if policy_version in {"5", "6"} else None,
             release_key=None,
             metadata_tokens=("rock",),
             availability="LOCAL",
@@ -87,7 +88,7 @@ def capture(
             owner_identity_decision_id=UUID(int=111) if policy_version == "2" else None,
             verified_audio_variant_id=UUID(int=112) if policy_version == "2" else None,
             favorites_play_age_ms=86_400_000
-            if policy_version in {"4", "5"} and recording == RECORDING
+            if policy_version in {"4", "5", "6"} and recording == RECORDING
             else None,
         )
         for recording in (RECORDING, UUID(int=99))
@@ -110,7 +111,9 @@ def capture(
         reference, tracks, created + timedelta(days=180), policy_version
     )
     query = RecommendationQuery(OWNER, RecommendationSurface.RECOMMENDATIONS, limit=2, seed=seed)
-    pipeline = baseline_pipeline_definition(policy_version)
+    pipeline = baseline_pipeline_definition(
+        policy_version if pipeline_version is None else pipeline_version
+    )
     request = request_document(query, pipeline, reference)
     ranking = RecommendationPipelineRunner().run(query, baseline, pipeline)
     doc: dict[str, Any] = {
@@ -181,6 +184,53 @@ def test_v5_native_capture_replays_the_frozen_artist_group() -> None:
     parsed = decode(capture([], policy_version="5"))
     assert parsed.baseline.policy_version == "5"
     assert parsed.baseline.tracks[0].diversity_artist_key == "lead"
+
+
+def test_v6_native_capture_replays_with_the_frozen_v5_pipeline() -> None:
+    previous = decode(capture([], policy_version="5"))
+    parsed = decode(capture([], policy_version="6", pipeline_version="5"))
+    doc = parsed.document
+    assert parsed.baseline.policy_version == "6"
+    assert parsed.baseline.tracks == previous.baseline.tracks
+    assert doc["candidate_policy_cap"] == doc["input_snapshot"]["max_tracks"] == 1024
+    assert doc["input_snapshot"]["selection_policy"] == (
+        "recent_favorites_then_artist_reserve_then_recent_added_v6"
+    )
+    assert doc["input_snapshot_sha256"] != previous.document["input_snapshot_sha256"]
+    assert doc["request_sha256"] != previous.document["request_sha256"]
+    assert doc["request"]["pipeline"] == previous.document["request"]["pipeline"]
+    assert doc["request"]["pipeline"]["key"] == "cpu-baseline"
+    assert doc["request"]["pipeline"]["version"] == "5"
+    assert doc["ranking"]["items"]
+    assert doc["ranking"] == previous.document["ranking"]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "reason"),
+    [
+        ("snapshot", "SNAPSHOT_HASH_MISMATCH"),
+        ("pipeline", "REQUEST_HASH_OR_PIPELINE_MISMATCH"),
+        ("bound", "CAPTURE_BOUND_MISMATCH"),
+        ("ranking", "RANKING_REPLAY_MISMATCH"),
+    ],
+)
+def test_v6_native_capture_rejects_rehashed_substitutions(mutation: str, reason: str) -> None:
+    row = capture([], policy_version="6", pipeline_version="5")
+    doc = json.loads(row.payload)
+    if mutation == "snapshot":
+        previous = json.loads(capture([], policy_version="5").payload)
+        doc["input_snapshot"] = previous["input_snapshot"]
+        doc["input_snapshot_sha256"] = previous["input_snapshot_sha256"]
+    elif mutation == "pipeline":
+        doc["request"]["pipeline"]["version"] = "4"
+        doc["request_sha256"] = canonical_sha256(doc["request"])
+    elif mutation == "bound":
+        doc["candidate_policy_cap"] = 1023
+    elif mutation == "ranking":
+        doc["ranking"]["items"][0]["source_rank"] = 99
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(NativeDatasetRejected, match=reason):
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
 
 
 def facts_for(first: NativeCaptureRow) -> list[dict[str, Any]]:

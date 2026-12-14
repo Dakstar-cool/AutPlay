@@ -17,6 +17,8 @@ import app.autplay.WaveRoomScreen
 import app.autplay.application.library.CoreLibraryEntrySummary
 import app.autplay.application.social.FriendSummary
 import app.autplay.application.social.FriendshipStatus
+import app.autplay.application.social.RoomInvitationStatus
+import app.autplay.application.social.RoomInvitationSummary
 import app.autplay.application.social.SocialRuntimeState
 import app.autplay.application.social.SocialSnapshot
 import app.autplay.application.wave.WaveQueueItem
@@ -74,6 +76,81 @@ class WaveRoomScreenTest {
         compose.onNodeWithTag("wave-join").performScrollTo().performClick().assertIsNotEnabled()
         compose.onNodeWithTag("wave-create").assertIsNotEnabled()
         compose.runOnIdle { assertEquals("01ABCDEFGH", joined) }
+    }
+
+    @Test fun incomingInvitationsOnlyJoinAfterAnExplicitTapInRooms() {
+        val pending = RoomInvitationSummary(
+            "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222",
+            "epoch", RoomInvitationStatus.PENDING, "2099-01-01T00:00:00Z",
+        )
+        val ended = pending.copy(
+            invitationId = "33333333-3333-4333-8333-333333333333", status = RoomInvitationStatus.EXPIRED,
+        )
+        val received = mutableStateOf(listOf(ended))
+        val joined = mutableListOf<String>()
+        compose.setContent {
+            AutPlayTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    WaveRoomScreen(WaveUiState(), available = true,
+                        social = SocialRuntimeState(snapshot = SocialSnapshot(receivedInvitations = received.value)),
+                        socialActions = SocialActions(acceptInvitation = { joined.add(it) }),
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("wave-accept-${ended.invitationId}").assertDoesNotExist()
+        compose.runOnIdle { received.value = listOf(ended, pending) }
+        compose.onNodeWithTag("wave-accept-${pending.invitationId}").assertExists()
+        compose.runOnIdle { assertEquals(emptyList<String>(), joined) }
+        compose.onNodeWithTag("wave-accept-${pending.invitationId}").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(pending.invitationId), joined)
+            received.value = listOf(ended)
+        }
+        compose.onNodeWithTag("wave-accept-${pending.invitationId}").assertDoesNotExist()
+    }
+
+    @Test fun roomRefreshDropsUnavailableActionsAndNeverJoinsAfterRemoteAcceptance() {
+        val invite = RoomInvitationSummary(
+            "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222",
+            "epoch", RoomInvitationStatus.PENDING, "2099-01-01T00:00:00Z",
+        )
+        val state = mutableStateOf(SocialRuntimeState())
+        var next = invite
+        var refreshes = 0
+        compose.setContent {
+            AutPlayTheme {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    WaveRoomScreen(WaveUiState(), available = true, social = state.value,
+                        socialActions = SocialActions(
+                            refreshInvitations = {
+                                refreshes++
+                                state.value = SocialRuntimeState(snapshot = SocialSnapshot(receivedInvitations = listOf(next)))
+                            },
+                            acceptInvitation = { error("Unexpected automatic join") },
+                        ),
+                    )
+                }
+            }
+        }
+        val refresh = compose.onNodeWithTag("wave-refresh-invitations")
+        val join = compose.onNodeWithTag("wave-accept-${invite.invitationId}")
+        val terminal = listOf(RoomInvitationStatus.ACCEPTED, RoomInvitationStatus.CANCELLED, RoomInvitationStatus.EXPIRED,
+            RoomInvitationStatus.UNAVAILABLE, RoomInvitationStatus.FULL)
+        for (status in terminal) {
+            join.assertDoesNotExist()
+            compose.runOnIdle { next = invite }
+            refresh.performScrollTo().performClick()
+            join.assertExists()
+            compose.runOnIdle { next = invite.copy(status = status) }
+            refresh.performScrollTo().performClick()
+            join.assertDoesNotExist()
+        }
+        compose.runOnIdle {
+            assertEquals(2 * terminal.size, refreshes)
+            state.value = state.value.copy(loading = true)
+        }
+        refresh.assertIsNotEnabled()
     }
 
     @Test fun hostCanInviteAConfirmedFriendFromTheRoom() {

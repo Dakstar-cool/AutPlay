@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://autplay.local/contracts/events/v1/listening-event-recorded-payload.schema.json",
   "title": "AutPlay Listening Event Recorded Payload v1",
+  "$comment": "The optional wave_activity extension uses the same closed object as contracts/portable-account/v1/account-record.schema.json#/$defs/LISTENING/properties/wave_activity. It describes the activity at playback start and the final transition for a WAVE or RECOMMENDED listen eligible for taste. Omit for all other listens. Identity and replay are those of the containing event.",
   "type": "object",
   "additionalProperties": {"$ref": "client-event.schema.json#/$defs/safeValue"},
   "propertyNames": {

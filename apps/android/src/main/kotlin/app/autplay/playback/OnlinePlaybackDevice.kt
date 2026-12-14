@@ -6,6 +6,7 @@ import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.sync.ClientEventBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -33,6 +34,7 @@ internal class OnlinePlaybackDevice(
     private val applyCheckpoint: suspend (OnlinePlaybackCheckpoint, ClientEventBinding) -> Boolean,
     private val call: suspend (ClientEventBinding, String?, String?, OnlinePlaybackCheckpoint?) -> OnlinePlaybackReply,
     private val publish: (OnlinePlaybackUi) -> Unit,
+    private val authorizationChanged: () -> Unit = {},
 ) {
     private data class Lease(val owner: ClientEventBinding, val id: String, val deadline: Long)
 
@@ -40,11 +42,22 @@ internal class OnlinePlaybackDevice(
     private var lease: Lease? = null
     private var expiry: Job? = null
     private var requested: Job? = null
+    var awaitingAuthorization = false
+        private set(value) {
+            if (field == value) return
+            field = value
+            authorizationChanged()
+        }
     private var unsupported: ClientEventBinding? = null
     private var ui = OnlinePlaybackUi()
 
     fun requiresAuthorization(): Boolean =
         connected() && queueId() != null && binding()?.let { it != unsupported } == true
+
+    // A valid grant lets the session execute the original play command. Returning SKIPPED
+    // after playing synchronously can leave the requesting controller at the paused position.
+    fun needsPlaybackGrant(): Boolean =
+        requiresAuthorization() && binding()?.let { !lease.validFor(it) } == true
 
     fun start(action: () -> Unit = play) {
         val owner = binding()
@@ -53,8 +66,8 @@ internal class OnlinePlaybackDevice(
             action()
             return
         }
-        cancelStart()
-        requested = scope.launch {
+        val previous = requested
+        val attempt = scope.launch(start = CoroutineStart.LAZY) {
             operations.withLock {
                 if (binding() != owner || queueId() != snapshot || !connected()) return@withLock
                 val sent = now()
@@ -70,11 +83,22 @@ internal class OnlinePlaybackDevice(
                 }
             }
         }
+        // A replaced request must not let optional traffic through during its successor.
+        requested = attempt
+        previous?.cancel()
+        awaitingAuthorization = true
+        attempt.invokeOnCompletion {
+            scope.launch {
+                if (requested === attempt) awaitingAuthorization = false
+            }
+        }
+        attempt.start()
     }
 
     fun cancelStart() {
         requested?.cancel()
         requested = null
+        awaitingAuthorization = false
     }
 
     fun transfer() {
@@ -100,7 +124,8 @@ internal class OnlinePlaybackDevice(
                                     play()
                                     return@withLock
                                 }
-                                release()
+                                // The local queue was never adopted. Leave the source checkpoint available for retry.
+                                release(saveCheckpoint = false)
                                 failure = "track"
                             } else if (response?.state == "empty") {
                                 failure = "track"
@@ -117,7 +142,7 @@ internal class OnlinePlaybackDevice(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                operations.withLock { release() }
+                operations.withLock { release(saveCheckpoint = false) }
                 update(ui.copy(error = "connection"))
             } finally {
                 update(ui.copy(transferring = false))
@@ -189,10 +214,10 @@ internal class OnlinePlaybackDevice(
         return true
     }
 
-    private suspend fun release() {
+    private suspend fun release(saveCheckpoint: Boolean = true) {
         val previous = lease ?: return
         forgetLease()
-        val details = if (binding() == previous.owner && queueId() != null) readCheckpoint() else null
+        val details = if (saveCheckpoint && binding() == previous.owner && queueId() != null) readCheckpoint() else null
         request(previous.owner, "release", previous.id, details)
     }
 

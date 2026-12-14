@@ -1,17 +1,54 @@
 package app.autplay.ui.profilepairing
 
+import app.autplay.application.accountrecovery.AccountRecoveryRecipientState
 import app.autplay.application.profilepairing.AdmissionCheckpoint
 import app.autplay.application.profilepairing.AdmissionState
 import app.autplay.application.profilepairing.PairingState
 import app.autplay.application.publicaccess.AccountInvitationParser
 import app.autplay.application.publicaccess.OwnerProvisioningUiState
 import app.autplay.application.publicaccess.PublicAccountRegistrationState
+import app.autplay.application.selfpairing.SelfPairingRecipientState
+import app.autplay.application.selfpairing.SelfPairingSourceState
+import app.autplay.application.selfpairing.SelfPairingStatus
 import app.autplay.domain.ServerProfileId
+import java.time.Instant
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ProfilePairingSecureWindowTest {
+    @Test fun ordinarySettingsAndCompletedCeremoniesDoNotHoldTheWindow() {
+        val settings = ProfilePairingUiState(PairingState.NotConnected)
+        assertFalse(requiresSecureProfileWindow(settings))
+        assertFalse(requiresSecureProfileWindow(settings.copy(
+            selfPairing = SelfPairingUiState(SelfPairingSourceState.ExpiredStart, SelfPairingRecipientState.Connected),
+            accountRecovery = AccountRecoveryUiState(recipient = AccountRecoveryRecipientState.Connected),
+            publicAccountRegistration = PublicAccountRegistrationState.Connected,
+        )))
+        assertFalse(requiresSecureProfileWindow(settings.copy(
+            selfPairing = SelfPairingUiState(SelfPairingSourceState.Blocked("unavailable")),
+            accountRecovery = AccountRecoveryUiState(recipient = AccountRecoveryRecipientState.Blocked("unavailable", false, false)),
+        )))
+    }
+
+    @Test fun pairingQrAndComparisonCodeAreProtectedUntilHidden() {
+        fun secure(state: String, qr: String?): Boolean {
+            val status = SelfPairingStatus(
+                ceremonyId = "11111111-1111-4111-8111-111111111111", state = state, revision = 2,
+                expiresAt = Instant.parse("2099-01-01T12:15:00Z"),
+                claimId = null, claimHash = null, deviceName = "Fixture", keyThumbprint = null,
+                comparisonCode = "123456789012".takeIf { state == "CLAIMED" },
+                accountId = null, accountLabel = null, approvalOperationId = null, deviceId = null,
+            )
+            return requiresSecureProfileWindow(ProfilePairingUiState(PairingState.NotConnected,
+                selfPairing = SelfPairingUiState(source = SelfPairingSourceState.Ready(status, qr))))
+        }
+        assertTrue(secure("CREATED", "fixture"))
+        assertTrue(secure("CLAIMED", null))
+        assertFalse(secure("EXCHANGED", null))
+    }
+
     @Test
     fun recoveredAdmissionComparisonRequiresSecureWindow() {
         val checkpoint = AdmissionCheckpoint(

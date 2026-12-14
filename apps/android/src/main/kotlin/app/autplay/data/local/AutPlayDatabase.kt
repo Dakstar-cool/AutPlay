@@ -105,6 +105,7 @@ import kotlinx.coroutines.Dispatchers
         QueueEntryEntity::class,
         ListeningEventEntity::class,
         ListeningTrackTotals::class,
+        RecommendationListen::class,
         PortableListeningPending::class,
         JournalLineageEntity::class,
         OfflineJournalEventEntity::class,
@@ -137,7 +138,7 @@ import kotlinx.coroutines.Dispatchers
         GuestWavePreflightEntity::class,
         GuestWaveQueueProjectionEntity::class,
     ],
-    version = 24,
+    version = 28,
     exportSchema = true,
 )
 abstract class AutPlayDatabase : RoomDatabase() {
@@ -177,6 +178,23 @@ abstract class AutPlayDatabase : RoomDatabase() {
         val MIGRATION_17_18: Migration = PortableAccountDataMigration
         val MIGRATION_21_22: Migration = ListeningHistoryRetentionMigration
         val MIGRATION_22_23: Migration = ListeningHistorySequenceMigration
+        val MIGRATION_24_25: Migration = RecommendationHistoryMigration
+        val MIGRATION_27_28: Migration = WaveHistoryMigration
+        val MIGRATION_26_27: Migration = object : Migration(26, 27) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE queue_snapshot ADD COLUMN active_wave_metadata_revision INTEGER")
+                connection.execSQL("ALTER TABLE listening_event ADD COLUMN wave_activity_id TEXT")
+                connection.execSQL("ALTER TABLE listening_event ADD COLUMN wave_session_id TEXT")
+                connection.execSQL("ALTER TABLE listening_event ADD COLUMN wave_metadata_revision INTEGER")
+                connection.execSQL("ALTER TABLE listening_event ADD COLUMN wave_end_reason TEXT")
+            }
+        }
+        val MIGRATION_25_26: Migration = object : Migration(25, 26) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                // Older rows only recorded the last preference edit, which can be a taste setting.
+                connection.execSQL("ALTER TABLE user_track_preference ADD COLUMN liked_at_ms INTEGER")
+            }
+        }
         val MIGRATION_23_24: Migration = object : Migration(23, 24) {
             override suspend fun migrate(connection: SQLiteConnection) {
                 connection.execSQL("ALTER TABLE queue_snapshot ADD COLUMN room_return_snapshot_id TEXT")
@@ -218,7 +236,16 @@ abstract class AutPlayDatabase : RoomDatabase() {
         }
 
         /** Opens the non-destructive database with bundled SQLite, WAL, and all migrations. */
-        fun open(context: Context, name: String = DATABASE_NAME): AutPlayDatabase =
+        fun open(context: Context, name: String = DATABASE_NAME): AutPlayDatabase {
+            val check = if (name == DATABASE_NAME) ProfileUpgradeCheck.claim() else null
+            val app = context.applicationContext
+            return open(app, name, check, { check?.capture(app, it) }, { check?.capture(app, it, afterMigration = true) })
+        }
+
+        internal fun open(
+            context: Context, name: String, check: ProfileUpgradeSession?,
+            capture: suspend (SQLiteConnection) -> Unit, compare: suspend (SQLiteConnection) -> Unit,
+        ): AutPlayDatabase =
             Room.databaseBuilder<AutPlayDatabase>(
                 context = context.applicationContext,
                 name = context.getDatabasePath(name).absolutePath,
@@ -226,10 +253,29 @@ abstract class AutPlayDatabase : RoomDatabase() {
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .setQueryCoroutineContext(Dispatchers.IO)
                 .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18)
-                .addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24)
+                .addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28)
+                .apply {
+                    if (check != null) {
+                        addMigrations(object : Migration(24, 28) {
+                            override suspend fun migrate(connection: SQLiteConnection) {
+                                check.observe { capture(connection) }
+                                // Keep all actual migration work outside the optional diagnostic guard.
+                                MIGRATION_24_25.migrate(connection)
+                                MIGRATION_25_26.migrate(connection)
+                                MIGRATION_26_27.migrate(connection)
+                                MIGRATION_27_28.migrate(connection)
+                                check.observe { compare(connection) }
+                            }
+                        })
+                    }
+                }
                 .addCallback(object : Callback() {
+                    override suspend fun onOpen(connection: SQLiteConnection) {
+                        check?.opened()
+                    }
+
                     override suspend fun onCreate(connection: SQLiteConnection) {
-                        installHistoryRetention(connection)
+                        installHistoryRetention(connection, retainActivities = true)
                     }
                 })
                 .build()

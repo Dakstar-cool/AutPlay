@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -73,10 +75,13 @@ internal fun AccountDeletionCard(state: AccountDeletionUiState, actions: Account
         }
     }
     AccountRecoveryCard(state.cancellation, actions.cancellation)
-    app.autplay.ui.SecureAccountWindow(confirm)
-    if (confirm) AutPlayDialog(onDismissRequest = { confirm = false; account = ""; code = "" },
+    if (confirm) AutPlayDialog(secure = true, adjustForIme = true,
+        onDismissRequest = { confirm = false; account = ""; code = "" },
         title = { Text(stringResource(R.string.deletion_request)) }, text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(stringResource(R.string.deletion_warning))
                 OutlinedTextField(account, { account = it.take(36) }, label = { Text(stringResource(R.string.deletion_confirm_id)) }, singleLine = true)
                 OutlinedTextField(code, { code = it.take(96) }, label = { Text(stringResource(R.string.recovery_code)) },

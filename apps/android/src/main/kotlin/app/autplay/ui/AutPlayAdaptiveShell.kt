@@ -85,7 +85,7 @@ public fun AutPlayAdaptiveShell(
     backdropTint: Color? = null,
     artistDetailTitle: String? = null,
     artistDetailCollapsed: Boolean = false,
-    libraryConnectionLabel: String? = null,
+    librarySectionTitle: String? = null,
     content: @Composable (
         destination: UiDestination,
         contentPadding: PaddingValues,
@@ -125,7 +125,7 @@ public fun AutPlayAdaptiveShell(
                     onDownloadsClick = { onDestinationSelected(UiDestination.Downloads) },
                     titleOverride = when {
                         artistDetailTitle != null -> artistDetailTitle.takeIf { artistDetailCollapsed }.orEmpty()
-                        selectedDestination == UiDestination.Library -> libraryConnectionLabel
+                        selectedDestination == UiDestination.Library -> librarySectionTitle
                         else -> null
                     },
                     containerColor = backdropTint ?: background,

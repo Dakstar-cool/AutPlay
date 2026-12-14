@@ -93,6 +93,7 @@ _SEPARATE_NOTICE = re.compile(
     + r"(?=\s*(?:$|[\[(|]|\s[-\u2013—]\s))",
     re.I,
 )
+_PLACEHOLDERS = {"unknown artist", "<unknown>"}
 _DERIVED = {"FILENAME", "SOURCE_LABEL"}
 _PROVISIONAL = _DERIVED | {"EMBEDDED", "SOURCE_NATIVE"}
 _HCWW_VIDEO_CREDIT = re.compile(
@@ -193,6 +194,10 @@ def _remove_notice(match: re.Match[str]) -> str:
     return " "
 
 
+def _source_artist(value: str) -> str:
+    return display_credit(_BAND.sub("25/17", value))
+
+
 def track_names(
     title: str | None,
     artist: str | None,
@@ -205,7 +210,9 @@ def track_names(
     name, credit = _source_names(
         title, artist, filename=filename, source_id=source_id, catalog=catalog
     )
-    return featured_names(name, credit) if move_featured and name and credit else (name, credit)
+    if not move_featured or not name or not credit:
+        return name, credit
+    return featured_names(name, credit, guest_name=None if catalog else _source_artist)
 
 
 def _source_names(
@@ -215,6 +222,7 @@ def _source_names(
     filename: bool = True,
     source_id: str | None = None,
     catalog: RecordingCredit | None = None,
+    infer_placeholder: bool = True,
 ) -> tuple[str | None, str | None]:
     """Clean provisional source labels; a verified catalog title keeps its published spelling."""
     name = display(title) if title else title
@@ -225,13 +233,7 @@ def _source_names(
         if label:
             label = strip_source_site(label) or None
     linked = catalog if catalog and label and catalog.matches(label) else None
-    credit = (
-        linked.preferred
-        if linked
-        else display_credit(_BAND.sub("25/17", label))
-        if label
-        else label
-    )
+    credit = linked.preferred if linked else _source_artist(label) if label else label
     if not filename or not name:
         return name, credit
     is_file = bool(_AUDIO.search(name))
@@ -270,9 +272,9 @@ def _source_names(
         _remove_notice, _GROUP_NOTICE.sub(_remove_notice, strip_video_credit(stem))
     )
     stem = display(_SEPARATE_NOTICE.sub(lambda m: f" ({m[1]}) " if m[1] else " ", groups)) or stem
-    known = (
-        search_label(credit) if credit and credit not in {"Unknown artist", "<unknown>"} else None
-    )
+    known = search_label(credit) if credit else None
+    if infer_placeholder and not linked and known in _PLACEHOLDERS:
+        known = None
     while (separator := _SEPARATOR.search(stem)) is not None:
         prefix, rest = stem[: separator.start()], stem[separator.end() :]
         matches = known and (
@@ -284,7 +286,7 @@ def _source_names(
         if not rest or not prefix or not (matches or infer):
             break
         if infer:
-            credit = display_credit(_BAND.sub("25/17", prefix))
+            credit = _source_artist(prefix)
             stage = single_stage_credit(credit)
             known = search_label(credit)
         stem = rest
@@ -382,16 +384,32 @@ def project_names(
         if declared and declared.stage.casefold() == hint.casefold():
             hint = original
     native_id = (document.get("acquisition_evidence") or {}).get("source_id")
+    infer_placeholder = (
+        not canonical
+        and not protected("artist")
+        and ("artist" not in fields or artist_proof.get("source") in _PROVISIONAL)
+    )
     title, artist = _source_names(
         raw_title,
         hint,
         source_id=native_id if isinstance(native_id, str) else None,
         catalog=catalog,
+        infer_placeholder=infer_placeholder,
+    )
+    # A name recovered from a filename must not be attributed to an embedded placeholder.
+    recovered_artist = (
+        infer_placeholder
+        and isinstance(hint, str)
+        and search_label(hint) in _PLACEHOLDERS
+        and artist
+        and search_label(artist) not in _PLACEHOLDERS
     )
     title_proof = proofs.get("title") or {}
     stored_title = fields.get("title")
     if isinstance(stored_title, str) and title_proof.get("source") in {"EMBEDDED", "SOURCE_NATIVE"}:
-        title = _source_names(stored_title, hint, catalog=catalog)[0]
+        title = _source_names(
+            stored_title, hint, catalog=catalog, infer_placeholder=infer_placeholder
+        )[0]
         # The embedded tag can be the only evidence for a guest after an earlier projection.
         original_title = (originals.get("title") or {}).get("value")
         if (
@@ -399,7 +417,9 @@ def project_names(
             and isinstance(original_title, str)
             and artist
         ):
-            original_name = _source_names(original_title, hint, catalog=catalog)[0]
+            original_name = _source_names(
+                original_title, hint, catalog=catalog, infer_placeholder=infer_placeholder
+            )[0]
             if (
                 original_name
                 and original_name != title
@@ -424,7 +444,10 @@ def project_names(
     if "title" in movable and display_title and display_artist:
         credit = display_artist if "artist" in movable else fields.get("artist")
         if isinstance(credit, str):
-            name, combined = featured_names(display_title, credit)
+            normalize = "artist" in movable and not canonical and not catalog
+            name, combined = featured_names(
+                display_title, credit, guest_name=_source_artist if normalize else None
+            )
             if name != display_title and (combined == credit or "artist" in movable):
                 moved = {"title": name, "artist": combined}
     changed = False
@@ -438,16 +461,20 @@ def project_names(
             if key == "artist" and catalog and catalog.matches(value):
                 value = catalog.preferred
             source, source_id = "MUSICBRAINZ", canonical["mb_recording_id"]
-        elif key in fields and proof.get("source") not in _DERIVED and not cleared_source_tag(key):
+        elif (
+            key in fields
+            and proof.get("source") not in _DERIVED
+            and not cleared_source_tag(key)
+            and not (key == "artist" and recovered_artist)
+        ):
             if not isinstance(old, str):
                 continue
             value = display(old)
             if key == "artist":
-                value = (
-                    catalog.preferred
-                    if catalog and catalog.matches(value)
-                    else display_credit(_BAND.sub("25/17", value))
-                )
+                if catalog and catalog.matches(value):
+                    value = catalog.preferred
+                elif proof.get("source") in _PROVISIONAL:
+                    value = _source_artist(value)
                 if proof.get("source") in _PROVISIONAL:
                     value = artist if restore_credit else strip_source_site(value) or None
             if key == "title" and proof.get("source") in {"EMBEDDED", "SOURCE_NATIVE"}:

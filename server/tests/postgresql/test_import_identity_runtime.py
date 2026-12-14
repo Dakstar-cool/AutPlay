@@ -774,6 +774,113 @@ def test_overlapping_merges_cannot_leave_redirect_to_merged_target(
         engine.dispose()
 
 
+@pytest.mark.parametrize("edit", ["none", "credit", "recording", "missing_members", "no_decision"])
+def test_confirmed_edition_upgrades_only_untouched_import_credits(
+    database_url: str, edit: str
+) -> None:
+    from autplay.adapters.postgresql.confirmed_edition import project_edition
+    from autplay.adapters.postgresql.models import ArtistCreditNameRow, ArtistCreditRow
+
+    engine, sessions, actor = _runtime(database_url)
+    try:
+        # Keep a separate same-name recording in the catalog. Create the private
+        # recording through the actual import review, without seeding memberships.
+        unrelated = _insert_recording(engine, "Song", "Solo")
+        service = ImportService(sessions)
+        receipt = service.start(
+            actor,
+            payload=b'[{"title":"Song","artist":"Solo","duration_ms":180000}]',
+            format_name="JSON",
+            schema_version="1",
+            mode="LIBRARY_ONLY",
+        )
+        assert _run_import_worker(sessions) is WorkerOutcome.COMPLETED
+        (entry,) = service.report(actor, receipt.import_job_id).entries
+        assert entry.decision_id is not None
+        service.review(
+            actor,
+            receipt.import_job_id,
+            entry.import_entry_id,
+            predecessor_decision_id=entry.decision_id,
+            action="CREATE_RECORDING",
+            selected_rank=None,
+            idempotency_key="edition-create:" + str(entry.import_entry_id),
+        )
+        with sessions.begin() as session:
+            imported = session.get(ImportEntryRow, entry.import_entry_id)
+            assert imported and imported.user_track_ref_id and imported.selected_recording_id
+            ref_id, recording_id = imported.user_track_ref_id, imported.selected_recording_id
+            recording = session.get(RecordingRow, recording_id)
+            other = session.get(RecordingRow, unrelated)
+            assert recording and other and recording_id != unrelated
+            previous, other_credit = recording.artist_credit_id, other.artist_credit_id
+            old = session.get(ArtistCreditRow, previous)
+            assert old and old.display_name == "Solo" and old.row_version == 1
+            assert not session.scalar(
+                select(ArtistCreditNameRow.artist_id).where(
+                    ArtistCreditNameRow.artist_credit_id == previous
+                )
+            )
+            # Restoring the spelling must not erase the fact that an editor intervened.
+            if edit == "credit":
+                old.display_name = "Edited"
+                session.flush()
+                old.display_name = "Solo"
+            elif edit == "recording":
+                recording.title = "Edited"
+                session.flush()
+                recording.title = "Song"
+
+        artists = [
+            dict(name=n, mbid=str(uuid4()), credited_name=n, join_phrase=join, role="PRIMARY")
+            for n, join in (("Solo", "/"), ("AC/DC", ""))
+        ]
+        snapshot = {
+            "fields": {
+                "mb_recording_id": str(uuid4()),
+                "mb_release_id": str(uuid4()),
+                "mb_release_group_id": str(uuid4()),
+                "title": "Song",
+                "album": "Confirmed album",
+                "disc_number": 1,
+                "track_number": 1,
+            },
+            "release_track": str(uuid4()),
+            "recording_members": artists,
+            "release_members": [artists[1]],
+            "track_members": artists,
+            "type": "Album",
+        }
+        with sessions.begin() as session:
+            ref = session.get(UserTrackRefRow, ref_id)
+            assert ref and ref.recording_id == recording_id
+            if edit == "missing_members":
+                snapshot["recording_members"] = []
+            elif edit == "no_decision":
+                # Simulate a plain text credit without a current review decision.
+                session.expunge(ref)
+                ref.current_match_decision_id = None
+            assert project_edition(session, ref, snapshot) is (edit == "none")
+            assert not project_edition(session, ref, snapshot)
+        with sessions() as session:
+            recording = session.get(RecordingRow, recording_id)
+            other = session.get(RecordingRow, unrelated)
+            assert recording and other and other.artist_credit_id == other_credit
+            if edit != "none":
+                assert recording.artist_credit_id == previous
+                return
+            assert recording.artist_credit_id != previous
+            members = session.scalars(
+                select(ArtistCreditNameRow)
+                .where(ArtistCreditNameRow.artist_credit_id == recording.artist_credit_id)
+                .order_by(ArtistCreditNameRow.position)
+            ).all()
+            assert [member.credited_name for member in members] == ["Solo", "AC/DC"]
+            assert len({member.artist_id for member in members}) == 2
+    finally:
+        engine.dispose()
+
+
 def test_personal_library_keeps_manual_save_and_excludes_automatic_vault_receipt(
     database_url: str,
 ) -> None:

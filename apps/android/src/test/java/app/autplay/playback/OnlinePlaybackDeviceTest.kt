@@ -10,10 +10,12 @@ import app.autplay.domain.UserId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.UUID
@@ -96,6 +98,157 @@ class OnlinePlaybackDeviceTest {
         }
     }
 
+    @Test fun unavailableTransferDoesNotReplaceTheRemoteCheckpointWithTheIdleLocalQueue() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val source = OnlinePlaybackCheckpoint(listOf(
+                PortablePlaybackEntry(uuid(10), uuid(11), uuid(12), "Source", "Artist"),
+            ), uuid(10), 14_000, waveMode = "GENERAL", genre = "calm")
+            val local = source.copy(positionMs = 900, genre = "rock")
+            var saved = source
+            var available = false
+            val failed = CompletableDeferred<Unit>()
+            val resumed = CompletableDeferred<Unit>()
+            val received = mutableListOf<OnlinePlaybackCheckpoint>()
+            val player = OnlinePlaybackDevice(scope, { binding(2) }, { uuid(20) }, { true },
+                System::currentTimeMillis, { false }, {}, { resumed.complete(Unit) }, { local },
+                { checkpoint, _ -> received += checkpoint; available },
+                { _, action, _, checkpoint ->
+                    when (action) {
+                        "transfer" -> OnlinePlaybackReply("granted", null, uuid(3), 12_000, saved)
+                        "release" -> {
+                            if (checkpoint != null) saved = checkpoint
+                            OnlinePlaybackReply("idle", null, null, null, null)
+                        }
+                        else -> error("unexpected command")
+                    }
+                },
+                { if (!it.transferring && it.error == "track") failed.complete(Unit) },
+            )
+            player.transfer()
+            withTimeout(3_000) { failed.await() }
+            assertFalse(resumed.isCompleted)
+            assertEquals(source, saved)
+            available = true
+            player.transfer()
+            withTimeout(3_000) { resumed.await() }
+            assertEquals(listOf(source, source), received)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun cancelAndDeniedStartEachReleaseAuthorizationWithoutPlaying() = runBlocking {
+        val changes = mutableListOf<Boolean>()
+        val entered = CompletableDeferred<Unit>()
+        val denied = CompletableDeferred<Unit>()
+        var conflict: String? = null
+        var starts = 0
+        lateinit var device: OnlinePlaybackDevice
+        device = OnlinePlaybackDevice(this, { binding(1) }, { uuid(20) }, { true },
+            System::currentTimeMillis, { false }, {}, { starts++ }, { null }, { _, _ -> false },
+            { _, action, _, _ ->
+                assertEquals("acquire", action)
+                if (entered.complete(Unit)) awaitCancellation()
+                OnlinePlaybackReply("busy", "Other phone", null, null, null)
+            },
+            { conflict = it.otherDevice },
+            authorizationChanged = {
+                changes += device.awaitingAuthorization
+                if (!device.awaitingAuthorization && conflict != null) denied.complete(Unit)
+            },
+        )
+        assertFalse(device.awaitingAuthorization)
+        device.start()
+        assertTrue(device.awaitingAuthorization)
+        withTimeout(2_000) { entered.await() }
+        device.cancelStart()
+        device.cancelStart()
+        assertFalse(device.awaitingAuthorization)
+        assertEquals(listOf(true, false), changes)
+
+        device.start()
+        assertTrue(device.awaitingAuthorization)
+        withTimeout(2_000) { denied.await() }
+        assertEquals("Other phone", conflict)
+        assertFalse(device.awaitingAuthorization)
+        assertEquals(listOf(true, false, true, false), changes)
+        assertEquals(0, starts)
+    }
+
+    @Test fun rapidRestartsKeepAuthorizationPendingUntilOnlyTheLatestStartPlays() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val events = mutableListOf<String>()
+            val first = CompletableDeferred<Unit>()
+            val replacement = CompletableDeferred<Unit>()
+            val grant = CompletableDeferred<Unit>()
+            val released = CompletableDeferred<Unit>()
+            var calls = 0
+            lateinit var device: OnlinePlaybackDevice
+            device = OnlinePlaybackDevice(scope, { binding(1) }, { uuid(20) }, { true },
+                System::currentTimeMillis, { false }, {}, { events += "play" }, { null }, { _, _ -> false },
+                { _, _, _, _ ->
+                    calls++
+                    if (first.complete(Unit)) awaitCancellation()
+                    replacement.complete(Unit)
+                    grant.await()
+                    OnlinePlaybackReply("granted", null, uuid(3), 12_000, null)
+                }, {},
+                authorizationChanged = {
+                    if (device.awaitingAuthorization) events += "waiting" else {
+                        events += "released"
+                        released.complete(Unit)
+                    }
+                },
+            )
+            device.start { events += "obsolete" }
+            withTimeout(2_000) { first.await() }
+            // Replace both an in-flight call and its queued successor before that successor can run.
+            device.start { events += "superseded" }
+            device.start()
+            withTimeout(2_000) { replacement.await() }
+            yield() // Let completion callbacks from both cancelled jobs run while the new call is held.
+            assertTrue(device.awaitingAuthorization)
+            assertEquals(listOf("waiting"), events)
+            grant.complete(Unit)
+            withTimeout(2_000) { released.await() }
+            assertFalse(device.awaitingAuthorization)
+            assertEquals(listOf("waiting", "play", "released"), events)
+            assertEquals(2, calls)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun onlyAnUnexpiredGrantForThisOwnerAllowsDirectSessionResume() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            var owner = binding(1)
+            var now = 100L
+            var starts = 0
+            var requests = 0
+            val granted = CompletableDeferred<Unit>()
+            val device = OnlinePlaybackDevice(scope, { owner }, { uuid(20) }, { true },
+                { now }, { false }, {}, { starts++; granted.complete(Unit) }, { null }, { _, _ -> false },
+                { _, _, _, _ ->
+                    requests++
+                    OnlinePlaybackReply("granted", null, uuid(3), 12_000, null)
+                }, {},
+            )
+            assertTrue(device.needsPlaybackGrant())
+            device.start()
+            withTimeout(2_000) { granted.await() }
+            assertTrue(device.requiresAuthorization())
+            assertFalse(device.needsPlaybackGrant())
+            owner = binding(2)
+            assertTrue(device.needsPlaybackGrant())
+            owner = binding(1)
+            now = 11_749L
+            assertFalse(device.needsPlaybackGrant())
+            now++
+            assertTrue(device.needsPlaybackGrant())
+            assertEquals(1, starts)
+            assertEquals(1, requests)
+        } finally { scope.cancel() }
+    }
+
     @Test fun offlinePlaybackNeverNeedsTheAccountLease() = runBlocking {
         var played = false
         val owner = binding(1)
@@ -103,6 +256,7 @@ class OnlinePlaybackDeviceTest {
             System::currentTimeMillis, { played }, {}, { played = true }, { null },
             { _, _ -> false }, { _, _, _, _ -> error("Offline player contacted Sona") }, {},
         )
+        assertFalse(device.needsPlaybackGrant())
         device.start()
         assertTrue(played)
     }

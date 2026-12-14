@@ -46,7 +46,7 @@ class HomeMyWaveTest {
         compose.setContent {
             AutPlayTheme {
                 HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
-                    PaddingValues(), {}, {}, {}, playerState = state.value, currentTrackRefId = state.value.mediaId)
+                    PaddingValues(), playerState = state.value, currentTrackRefId = state.value.mediaId)
             }
         }
         compose.onNodeWithText(context.getString(R.string.home_album_wave, "Selected album")).assertIsDisplayed()
@@ -66,7 +66,7 @@ class HomeMyWaveTest {
         compose.setContent {
             AutPlayTheme {
                 HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
-                    PaddingValues(), {}, {}, {}, otherPlaybackDevice = "Tablet",
+                    PaddingValues(), otherPlaybackDevice = "Tablet",
                     onTransferOnlinePlayback = { transfers++ })
             }
         }
@@ -83,7 +83,6 @@ class HomeMyWaveTest {
                 HomeProductScreen(
                     state = HomeScreenUiState(true, false, false, emptyList(), emptyList(), localLibraryEmpty = true),
                     contentPadding = PaddingValues(),
-                    onRecommendationVisible = {}, onLike = {}, onDislike = {},
                     onAddLocal = { imports++ }, onStartMyWave = { starts++ },
                 )
             }
@@ -103,7 +102,7 @@ class HomeMyWaveTest {
         compose.setContent {
             AutPlayTheme {
                 HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
-                    PaddingValues(), {}, {}, {}, playerState = state.value,
+                    PaddingValues(), playerState = state.value,
                     onSeek = { targetMs = it; commits++ }, onOpenPlayer = { opens++ })
             }
         }
@@ -128,7 +127,7 @@ class HomeMyWaveTest {
             AutPlayTheme {
                 HomeProductScreen(
                     HomeScreenUiState(false, false, false, emptyList(), emptyList()),
-                    PaddingValues(), {}, {}, {},
+                    PaddingValues(),
                     currentTrackRefId = "pending-track",
                     playerState = PlaybackPresentationState(mediaId = "pending-entry"),
                 )
@@ -169,7 +168,6 @@ class HomeMyWaveTest {
                 HomeProductScreen(
                     state = HomeScreenUiState(true, false, false, emptyList(), emptyList(), continueListening = saved),
                     contentPadding = PaddingValues(), playerState = player.value,
-                    onRecommendationVisible = {}, onLike = {}, onDislike = {},
                     onStartMyWave = { waveStarts++ }, onContinueListening = { resumes++ },
                     onTogglePlayPause = { toggles++ },
                 )
@@ -213,7 +211,7 @@ class HomeMyWaveTest {
         compose.setContent {
             AutPlayTheme {
                 HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
-                    PaddingValues(), {}, {}, {}, playerState = player.value, onStartMyWave = {
+                    PaddingValues(), playerState = player.value, onStartMyWave = {
                         starts++
                         player.value = player.value.copy(
                             context = ActiveQueueContext.Loaded(general.id.value, "entry", "USER", general.queueContext(null)),
@@ -259,7 +257,6 @@ class HomeMyWaveTest {
                 HomeProductScreen(
                     state = HomeScreenUiState(true, false, false, emptyList(), emptyList()),
                     contentPadding = PaddingValues(),
-                    onRecommendationVisible = {}, onLike = {}, onDislike = {},
                     onStartMyWave = start, myWaveAllowed = allowed,
                 )
             }

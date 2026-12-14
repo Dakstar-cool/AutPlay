@@ -11,9 +11,9 @@ from ytmusicapi import YTMusic
 from autplay.domain.acquisition_policy import track_review_reasons
 from autplay.domain.featured_artists import featured_names
 from autplay.domain.music_discovery import source_preference
+from autplay.domain.music_search import MAX_INTERNET_TRACKS
 from autplay.domain.track_names import strip_source_site
 
-MAX_INTERNET_TRACKS = 25
 _PROVIDER_SCAN_LIMIT = 2 * MAX_INTERNET_TRACKS
 _AUDIO_TRACK = "MUSIC_VIDEO_TYPE_ATV"
 
@@ -24,7 +24,11 @@ def _catalog() -> YTMusic:
 
 
 def song_candidates(
-    query: str, *, released_performance: bool = False, include_explicit: bool = False
+    query: str,
+    *,
+    released_performance: bool = False,
+    include_explicit: bool = False,
+    release_details: bool = False,
 ) -> list[dict[str, Any]]:
     query = strip_source_site(query)
     if not query.strip() or track_review_reasons(
@@ -51,20 +55,22 @@ def song_candidates(
             or not isinstance(artists, list)
             or not isinstance(album, dict)
             or not isinstance(album.get("name"), str)
-            or not album["name"].strip()
+            or not 1 <= len(album["name"].strip()) <= 500
             or type(seconds) is not int
             or track_review_reasons(
                 seconds, title, album["name"], released_performance=released_performance
             )
         ):
             continue
-        artist = ", ".join(
-            name
+        names = [
+            strip_source_site(a["name"]).strip()
             for a in artists
-            if isinstance(a, dict)
-            and isinstance(a.get("name"), str)
-            and (name := strip_source_site(a["name"]).strip())
-        )
+            if isinstance(a, dict) and isinstance(a.get("name"), str)
+        ]
+        if len(names) != len(artists) or not all(names):
+            # A missing guest must not turn a collaboration into a solo recording.
+            continue
+        artist = ", ".join(names)
         if not 1 <= len(artist) <= 500:
             continue
         title, artist = featured_names(title, artist)
@@ -78,13 +84,35 @@ def song_candidates(
                 "duration_ms": seconds * 1000,
             }
         )
+        # Keep release metadata inside the source search. IDs indicate a structured
+        # catalogue credit, never an identity match with another provider.
+        album_id = album.get("id")
+        linked = (
+            isinstance(album_id, str)
+            and bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", album_id))
+            and all(
+                isinstance(member.get("id"), str)
+                and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", member["id"])
+                for member in artists
+            )
+        )
+        candidates[-1]["_linked"] = linked
+        if release_details:
+            candidates[-1]["_album"] = album["name"].strip()
         if include_explicit and type(row.get("isExplicit")) is bool:
             candidates[-1]["explicit"] = row["isExplicit"]
-    candidates.sort(key=lambda c: source_preference(query, c["title"], c["artist"]))
-    return [
-        dict(candidate, rank=rank)
-        for rank, candidate in enumerate(candidates[:MAX_INTERNET_TRACKS], 1)
-    ]
+
+    def preference(candidate: dict[str, Any]) -> tuple[bool, ...]:
+        priority = source_preference(query, candidate["title"], candidate["artist"])
+        # Do not reorder unrelated songs in an artist browse.
+        return (*priority, not priority[1] and not candidate["_linked"])
+
+    candidates.sort(key=preference)
+    if not release_details:
+        for candidate in candidates:
+            del candidate["_linked"]
+        candidates = candidates[:MAX_INTERNET_TRACKS]
+    return [dict(candidate, rank=rank) for rank, candidate in enumerate(candidates, 1)]
 
 
 def current_song_duration(candidate_id: str, *, released_performance: bool = False) -> int | None:
@@ -118,6 +146,7 @@ if __name__ == "__main__":
                 sys.argv[1],
                 released_performance="--released-performance" in sys.argv[2:],
                 include_explicit="--include-explicit" in sys.argv[2:],
+                release_details="--release-details" in sys.argv[2:],
             ),
             ensure_ascii=True,
             allow_nan=False,

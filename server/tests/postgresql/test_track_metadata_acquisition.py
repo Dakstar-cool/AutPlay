@@ -159,7 +159,7 @@ def claim(sessions: sessionmaker[Session]) -> tuple[JobLease, JobExecutionContex
 
 
 class Work:
-    def read_audio(self) -> EmbeddedMetadata:
+    def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata:
         return EmbeddedMetadata({})
 
     def fingerprint(self) -> ChromaprintEvidence:
@@ -167,6 +167,15 @@ class Work:
 
     def normalize_artwork(self, payload: bytes, *, catalog_cover: bool = False) -> bytes:
         return payload
+
+
+class AcquisitionWork(Work):
+    def __init__(self) -> None:
+        self.requests: list[bool] = []
+
+    def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata:
+        self.requests.append(analyze_moods)
+        return EmbeddedMetadata({}, inferred_moods=("calm",) if analyze_moods else ())
 
 
 class Provider(MusicBrainzMetadataProvider):
@@ -645,6 +654,254 @@ def test_old_terminal_vault_metadata_backfills_once(database_url: str) -> None:
     engine.dispose()
 
 
+def test_background_sweep_never_requests_audio_mood_analysis(database_url: str) -> None:
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    try:
+        variant = publish_audio(sessions, principal, ref_id)
+        assert service.enqueue_missing(principal.user_id) == 1
+        lease, context = claim(sessions)
+        requests: list[bool] = []
+
+        class BackgroundWork(Work):
+            def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata:
+                requests.append(analyze_moods)
+                return EmbeddedMetadata({}, inferred_moods=("energy",))
+
+        audio = MetadataAudioTarget(
+            uuid4(),
+            variant,
+            uuid4(),
+            OpaqueStorageKey("synthetic"),
+            VerifiedStagedFile(1024, Sha256Digest(b"x" * 32)),
+        )
+        TrackMetadataHandler(
+            service, BackgroundWork(), Provider(), audio=audio, freeze_renewals=lambda: None
+        )(context, lease)
+        assert requests == [False]
+        assert "audio_moods_v1" not in service.get(principal, ref_id)
+        with sessions.begin() as session:
+            PostgresJobRepository(session).complete(lease.fence)
+            row = session.get_one(TrackMetadataRow, ref_id)
+            assert row.document["enrichment_version"] == 3
+        assert service.enqueue_missing(principal.user_id) == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("worker_finishes", [True, False])
+def test_running_sweep_cannot_consume_a_new_acquisition_refresh(
+    database_url: str, worker_finishes: bool
+) -> None:
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    try:
+        variant = publish_audio(sessions, principal, ref_id)
+        assert service.enqueue_missing(principal.user_id) == 1
+        lease, context = claim(sessions)
+        service.apply_worker(
+            ref_id,
+            1,
+            context,
+            audio_variant_id=variant,
+            expected_acquisition_sha256=acquisition_sha256({}),
+        )
+        # The content digest is unchanged when the download has no native tags.
+        service.accept_acquisition(principal, ref_id, operation_id=uuid4(), evidence={})
+        assert service.enqueue_missing(principal.user_id) == 0
+        if worker_finishes:
+            service.apply_worker(ref_id, 1, context, state="READY")
+        with sessions.begin() as session:
+            PostgresJobRepository(session).complete(lease.fence)
+        assert service.enqueue_missing(principal.user_id) == 1
+        with sessions() as session:
+            row = session.get_one(TrackMetadataRow, ref_id)
+            assert row.document["mood_analysis_generation"] == row.generation == 2
+        assert service.enqueue_missing(principal.user_id) == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("prior_sweep", [False, True])
+def test_acquisition_replacement_retains_unstarted_mood_analysis(
+    database_url: str, prior_sweep: bool
+) -> None:
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    try:
+        variant = publish_audio(sessions, principal, ref_id)
+        if prior_sweep:
+            # Empty native tags have the same digest as the earlier background sweep.
+            assert service.enqueue_missing(principal.user_id) == 1
+            old, context = claim(sessions)
+            service.apply_worker(
+                ref_id,
+                1,
+                context,
+                audio_variant_id=variant,
+                expected_acquisition_sha256=acquisition_sha256({}),
+                state="READY",
+            )
+            with sessions.begin() as session:
+                PostgresJobRepository(session).complete(old.fence)
+
+        service.accept_acquisition(principal, ref_id, operation_id=uuid4(), evidence={})
+        failed, _ = claim(sessions)
+        with sessions.begin() as session:
+            PostgresJobRepository(session).fail_terminal(
+                failed.fence, JobError("metadata_protocol_failure", {})
+            )
+        assert service.enqueue_missing(principal.user_id) == 1
+        assert service.enqueue_missing(principal.user_id) == 0
+        lease, context = claim(sessions)
+        work = AcquisitionWork()
+        audio = MetadataAudioTarget(
+            uuid4(),
+            variant,
+            uuid4(),
+            OpaqueStorageKey("synthetic"),
+            VerifiedStagedFile(1024, Sha256Digest(b"x" * 32)),
+        )
+        TrackMetadataHandler(service, work, Provider(), audio=audio, freeze_renewals=lambda: None)(
+            context, lease
+        )
+        assert work.requests == [True]
+        assert service.get(principal, ref_id)["fields"]["moods"] == ["calm"]
+        with sessions.begin() as session:
+            PostgresJobRepository(session).complete(lease.fence)
+        assert service.enqueue_missing(principal.user_id) == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("labels", [("calm",), ()])
+def test_provider_retry_reuses_mood_analysis_until_explicit_refresh(
+    database_url: str, labels: tuple[str, ...]
+) -> None:
+    from autplay.domain.jobs import RetryPolicy
+
+    requests: list[bool] = []
+
+    class RetryWork(Work):
+        def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata:
+            requests.append(analyze_moods)
+            return EmbeddedMetadata({}, inferred_moods=labels if analyze_moods else ())
+
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    try:
+        variant = publish_audio(sessions, principal, ref_id)
+        service.accept_acquisition(principal, ref_id, operation_id=uuid4(), evidence={})
+        audio = MetadataAudioTarget(
+            uuid4(),
+            variant,
+            uuid4(),
+            OpaqueStorageKey("synthetic"),
+            VerifiedStagedFile(1024, Sha256Digest(b"x" * 32)),
+        )
+        provider = Provider()
+        provider.search_error = MetadataProviderError("provider_busy")
+        handler = TrackMetadataHandler(
+            service, RetryWork(), provider, audio=audio, freeze_renewals=lambda: None
+        )
+        first, context = claim(sessions)
+        with pytest.raises(RetryableJobError, match="provider_busy") as failure:
+            handler(context, first)
+        assert requests == [True]
+        with sessions.begin() as session:
+            row = session.get_one(TrackMetadataRow, ref_id)
+            assert row.state == "RETRY" and row.document["audio_moods_v1"] == list(labels)
+            PostgresJobRepository(session).fail_retryable(
+                first.fence, failure.value.error, RetryPolicy()
+            )
+            session.execute(
+                text("UPDATE jobs.job SET scheduled_at=now() WHERE job_id=:id"),
+                {"id": first.fence.job_id},
+            )
+
+        provider.search_error = None
+        retry, context = claim(sessions)
+        assert retry.fence.job_id == first.fence.job_id and retry.fence.attempt_no == 2
+        handler(context, retry)
+        assert requests == [True, False]
+        with sessions.begin() as session:
+            PostgresJobRepository(session).complete(retry.fence)
+        view = service.get(principal, ref_id)
+        assert view["fields"].get("moods", []) == list(labels)
+        service.command(
+            principal,
+            ref_id,
+            operation_id=uuid4(),
+            expected_revision=view["revision"],
+            action="REFRESH",
+        )
+        fresh, context = claim(sessions)
+        assert fresh.payload["generation"] != first.payload["generation"]
+        handler(context, fresh)
+        assert requests == [True, False, True]
+        with sessions.begin() as session:
+            PostgresJobRepository(session).complete(fresh.fence)
+    finally:
+        engine.dispose()
+
+
+def test_mood_projection_is_versioned_and_preserves_a_manual_clear(database_url: str) -> None:
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    try:
+        variant = publish_audio(sessions, principal, ref_id)
+        service.command(
+            principal, ref_id, operation_id=uuid4(), expected_revision=0, action="REFRESH"
+        )
+        lease, context = claim(sessions)
+        generation = lease.payload["generation"]
+        assert type(generation) is int
+        service.apply_worker(
+            ref_id, generation, context, audio_variant_id=variant, inferred_moods=("calm",)
+        )
+        view = service.get(principal, ref_id)
+        assert view["fields"]["moods"] == view["audio_moods_v1"] == ["calm"]
+        with sessions.begin() as session:
+            row = session.get_one(TrackMetadataRow, ref_id)
+            assert view["audio_mood_version"] == row.document["audio_mood_version"] == 6
+            original_key = (ref_id, view["revision"])
+            assert session.get_one(TrackMetadataRevisionRow, original_key).snapshot == view
+            assert row.document["mood_analysis_generation"] == generation
+            boot = _bootstrap_projections(session, principal.user_id)
+            assert (
+                next(item[3] for item in boot if item[0] == "USER_TRACK_REF")["metadata_v1"] == view
+            )
+            event = session.scalar(
+                select(SyncEventRow)
+                .where(SyncEventRow.aggregate_id == ref_id)
+                .order_by(SyncEventRow.server_row_version.desc())
+            )
+            assert event is not None and isinstance(event.payload, dict)
+            assert event.payload["metadata_v1"] == view
+            row.document = {**row.document, "audio_mood_version": 5}
+        previous = service.get(principal, ref_id)
+        assert "audio_moods_v1" not in previous and "moods" not in previous["fields"]
+        assert "audio_mood_version" not in previous
+        for explicit in (["Focus"], None):
+            service.command(
+                principal,
+                ref_id,
+                operation_id=uuid4(),
+                expected_revision=previous["revision"],
+                action="EDIT",
+                fields={"moods": explicit},
+            )
+            service.apply_worker(
+                ref_id, generation, context, audio_variant_id=variant, inferred_moods=("energy",)
+            )
+            previous = service.get(principal, ref_id)
+            assert previous["fields"]["moods"] == explicit
+            assert previous["provenance"]["moods"]["locked"] is True
+            assert "audio_moods_v1" not in previous
+            assert "audio_mood_version" not in previous
+            with sessions() as session:
+                key = (ref_id, previous["revision"])
+                assert session.get_one(TrackMetadataRevisionRow, key).snapshot == previous
+                assert session.get_one(TrackMetadataRevisionRow, original_key).snapshot == view
+    finally:
+        engine.dispose()
+
+
 def test_changed_native_snapshot_replaces_its_old_group_without_media_mutation(
     database_url: str,
 ) -> None:
@@ -757,19 +1014,28 @@ def test_worker_late_provider_error_cannot_clear_new_acquisition(database_url: s
 
 def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
     database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    index = tmp_path / "moods.tsv"
+    index.write_text(
+        "TRACK_ID\tARTIST_ID\tALBUM_ID\tPATH\tDURATION\tTAGS\ntrack_0000017\ta\tb\tp\t180\tmood/theme---relaxing\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AUTPLAY_MTG_JAMENDO_MOOD_TSV", str(index))
     engine, sessions, principal, ref_id, service = setup(database_url)
     variant = publish_audio(sessions, principal, ref_id)
     service.accept_acquisition(principal, ref_id, operation_id=uuid4(), evidence=native())
     lease, context = claim(sessions)
 
     class EmbeddedWork(Work):
-        def read_audio(self) -> EmbeddedMetadata:
+        def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata:
             return EmbeddedMetadata(
                 {"album": "Embedded", "release_date": "1990"},
                 None,
                 180000,
                 TrackLoudness(4.25, 0.12),
+                inferred_moods=("energy",),
             )
 
     provider = Provider()
@@ -788,6 +1054,7 @@ def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
     view = service.get(principal, ref_id)
     assert view["fields"]["album"] == "Embedded" and view["album_group_v1"] is None
     assert view["provenance"]["album"]["source"] == "EMBEDDED"
+    assert view["fields"]["moods"] == ["calm", "energy"]
     assert view["loudness_v1"] == {
         "gain_db": 4.25,
         "true_peak": 0.12,
@@ -797,8 +1064,44 @@ def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
     generation = lease.payload["generation"]
     assert type(generation) is int
     service.apply_worker(ref_id, generation, context, audio_variant_id=uuid4())
+    assert service.get(principal, ref_id)["fields"]["moods"] == ["calm"]
     assert "loudness_v1" not in service.get(principal, ref_id)
     engine.dispose()
+
+
+def test_exact_external_mood_reaches_owner_and_survives_provider_outage(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    try:
+        publish_audio(sessions, principal, ref_id)
+        evidence = native()
+        recording = str(uuid4())
+        fields = evidence["fields"]
+        assert isinstance(fields, dict)
+        fields["mb_recording_id"] = recording
+        service.accept_acquisition(principal, ref_id, operation_id=uuid4(), evidence=evidence)
+        lease, context = claim(sessions)
+        provider = Provider()
+        assert isinstance(provider.http, Mock)
+        provider.http.json.side_effect = lambda url: (
+            {
+                recording: {
+                    "0": {"highlevel": {"mood_relaxed": {"value": "relaxed", "probability": 0.92}}}
+                }
+            }
+            if "acousticbrainz.org" in url
+            else {}
+        )
+        run(service, lease, context, provider)
+        assert service.get(principal, ref_id)["fields"]["moods"] == ["calm"]
+        unavailable = Mock(side_effect=MetadataProviderError("metadata_network_unavailable"))
+        monkeypatch.setattr(provider, "recording_moods", unavailable)
+        run(service, lease, context, provider)
+        assert service.get(principal, ref_id)["fields"]["moods"] == ["calm"]
+        unavailable.assert_called_once_with(recording)
+    finally:
+        engine.dispose()
 
 
 def test_optional_art_protocol_failure_retains_confirmed_edition(database_url: str) -> None:
@@ -996,11 +1299,19 @@ def test_exited_app_handoff_stages_until_real_ingest_then_sweep_groups(
             assert isinstance(native_names, dict)
             assert row.document["fields"]["title"] == native_names["title"]
             assert row.document["fields"]["artist"] == native_names["artist"]
+        audio = metadata_audio(session, session.get_one(UserTrackRefRow, target.ref_id))
+        assert audio is not None
     assert service.enqueue_missing(target.user_id) == 1
     lease, context = claim(admission.sessions)
-    run(service, lease, context, Provider())
+    work = AcquisitionWork()
+    handler = TrackMetadataHandler(
+        service, work, Provider(), audio=audio, freeze_renewals=lambda: None
+    )
+    handler(context, lease)
+    assert work.requests == [True]
     principal = admission.actor(target.user_id)
     result = service.get(principal, target.ref_id)
+    assert result["fields"]["moods"] == ["calm"]
     if old_cover == "selected":
         assert previous_group is not None
         assert result["album_group_v1"]["key"] == previous_group["key"]
@@ -1009,9 +1320,17 @@ def test_exited_app_handoff_stages_until_real_ingest_then_sweep_groups(
         assert result["album_group_v1"]["key"] == "native:youtube:album:42"
         assert result["artwork_sha256"] is None
     assert result["fields"]["artist"] == "Artist" and result["fields"]["genres"] == ["Rock"]
-    with admission.sessions() as session:
-        row = session.get(TrackMetadataRow, target.ref_id)
-        assert row is not None and "pending_acquisition_evidence" not in row.document
+    with admission.sessions.begin() as session:
+        PostgresJobRepository(session).complete(lease.fence)
+        row = session.get_one(TrackMetadataRow, target.ref_id)
+        assert "pending_acquisition_evidence" not in row.document
+        # A later catalogue backfill must not repeat the acquisition's audio analysis.
+        row.document = {k: v for k, v in row.document.items() if k != "enrichment_version"}
+    assert service.enqueue_missing(target.user_id) == 1
+    next_lease, next_context = claim(admission.sessions)
+    handler(next_context, next_lease)
+    assert work.requests == [True, False]
+    assert service.get(principal, target.ref_id)["fields"]["moods"] == ["calm"]
 
 
 def test_staged_producer_fence_replay_and_rollback(
@@ -1197,7 +1516,7 @@ class ContextWork(Work):
     def __init__(self, duration_ms: int | None = 180000) -> None:
         self.duration_ms = duration_ms
 
-    def read_audio(self) -> EmbeddedMetadata:
+    def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata:
         return EmbeddedMetadata({}, duration_ms=self.duration_ms)
 
 
@@ -1253,6 +1572,66 @@ def context_card() -> CatalogueTrackCard:
         1,
         2,
     )
+
+
+def test_reusing_ready_audio_needs_a_targeted_refresh_for_legacy_moods(
+    admission: AdmissionHarness, tmp_path: Path
+) -> None:
+    actor, ref_id, service, audio = publish_context_acquisition(
+        admission, tmp_path, context_card(), native()
+    )
+    lease, context = claim(admission.sessions)
+    # Represent a completed, pre-analysis publication from the previous release.
+    with admission.sessions.begin() as session:
+        row = session.get_one(TrackMetadataRow, ref_id)
+        row.document = {k: v for k, v in row.document.items() if k != "mood_analysis_generation"}
+    work = AcquisitionWork()
+    handler = TrackMetadataHandler(
+        service, work, Provider(), audio=audio, freeze_renewals=lambda: None
+    )
+    handler(context, lease)
+    with admission.sessions.begin() as session:
+        PostgresJobRepository(session).complete(lease.fence)
+    music = InternetMusicService(admission.sessions, object(), SearchProvider())
+    search = music.search(actor, "Original Artist", uuid4())
+    selected = music.select(actor, UUID(search["search_id"]), "candidate00")
+    assert selected["state"] == "READY" and selected["user_track_ref_id"] == str(ref_id)
+    assert selected["audio_variant_id"] == str(audio.audio_variant_id)
+    assert service.enqueue_missing(actor.user_id) == 0
+    before = service.get(actor, ref_id)
+    assert "moods" not in before["fields"]
+    service.command(
+        actor, ref_id, operation_id=uuid4(), expected_revision=before["revision"], action="REFRESH"
+    )
+    refreshed, current = claim(admission.sessions)
+    handler(current, refreshed)
+    assert work.requests == [False, True]
+    assert service.get(actor, ref_id)["fields"]["moods"] == ["calm"]
+
+
+@pytest.mark.parametrize("manual", [["Focus"], None])
+def test_manual_mood_or_clear_blocks_analysis_after_publication(
+    admission: AdmissionHarness, tmp_path: Path, manual: list[str] | None
+) -> None:
+    actor, ref_id, service, audio = publish_context_acquisition(
+        admission, tmp_path, context_card(), native()
+    )
+    service.command(
+        actor,
+        ref_id,
+        operation_id=uuid4(),
+        expected_revision=service.get(actor, ref_id)["revision"],
+        action="EDIT",
+        fields={"moods": manual},
+    )
+    lease, context = claim(admission.sessions)
+
+    work = AcquisitionWork()
+    TrackMetadataHandler(service, work, Provider(), audio=audio, freeze_renewals=lambda: None)(
+        context, lease
+    )
+    assert work.requests == [False]
+    assert service.get(actor, ref_id)["fields"]["moods"] == manual
 
 
 def test_original_catalogue_context_bounds_exact_edition_and_occurrence_after_publication(
@@ -1356,7 +1735,7 @@ def test_two_closed_sources_publish_one_native_album_with_independent_embedded_c
     admission: AdmissionHarness, tmp_path: Path
 ) -> None:
     class EmbeddedAlbumWork(ContextWork):
-        def read_audio(self) -> EmbeddedMetadata:
+        def read_audio(self, *, analyze_moods: bool = False) -> EmbeddedMetadata:
             return EmbeddedMetadata(
                 {"album": "Album", "album_artist": "Known Artist"}, duration_ms=180000
             )

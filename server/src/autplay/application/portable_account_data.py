@@ -31,6 +31,7 @@ from autplay.application.music_account_reset import music_reset_generations
 from autplay.application.portable_account import PortableAccountService
 from autplay.domain.auth import Principal
 from autplay.domain.profile_pairing import ProfilePairingError, iso8601
+from autplay.domain.wave_activities import validate_wave_activity
 
 MAX_BYTES = 67_108_864
 MAX_RECORDS = 200_000
@@ -115,6 +116,13 @@ def validate_portable_record(record: dict[str, Any]) -> tuple[UUID, str, dict[st
             _integer(document["duration_ms"], 1, 604_800_000)
         if type(document.get("excluded_from_taste")) is not bool:
             raise ValueError("taste flag")
+        if "wave_activity" in document:
+            expected.add("wave_activity")
+            validate_wave_activity(
+                document["wave_activity"],
+                document.get("event_origin"),
+                document["excluded_from_taste"],
+            )
         for name, maximum in (("event_origin", 100), ("context", 50)):
             if (
                 re.fullmatch(r"[A-Z][A-Z0-9_]{0," + str(maximum - 1) + "}", str(document.get(name)))
@@ -138,6 +146,11 @@ def validate_portable_record(record: dict[str, Any]) -> tuple[UUID, str, dict[st
             or type(document.get("excluded_from_taste")) is not bool
         ):
             raise ValueError("preference")
+        if "liked_at_ms" in document:
+            expected.add("liked_at_ms")
+            if document["preference"] != "LIKED":
+                raise ValueError("liked_at_ms")
+            _integer(document["liked_at_ms"], 0, 8_640_000_000_000_000)
         if document.get("rating") is not None:
             _integer(document["rating"], 1, 5)
     elif kind == ARTIST_PREFERENCE:
@@ -222,6 +235,68 @@ def _merge_artist_preference(old: dict[str, Any], new: dict[str, Any]) -> dict[s
     return dict(winner, artist_aliases=aliases) if aliases else winner
 
 
+def _journal_outcomes(
+    session: Session, owner: UUID, documents: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Fetch only owner-scoped playback facts for one bounded page of aliases."""
+    ids = {UUID(alias) for doc in documents for alias in doc["event_ids"]}
+    if not ids:
+        return {}
+    rows = session.execute(
+        select(
+            ListeningEventRow.listening_event_id,
+            ListeningEventRow.excluded_from_taste,
+            SyncEventRow.payload["event_origin"].astext,
+            SyncEventRow.payload["wave_activity"],
+        )
+        .outerjoin(
+            SyncEventRow,
+            (SyncEventRow.event_id == ListeningEventRow.listening_event_id)
+            & (SyncEventRow.user_id == owner)
+            & (SyncEventRow.event_type == "LISTENING_EVENT_RECORDED"),
+        )
+        .where(
+            ListeningEventRow.user_id == owner,
+            ListeningEventRow.listening_event_id.in_(ids),
+        )
+    )
+    outcomes: dict[str, dict[str, Any]] = {}
+    for event_id, excluded, origin, activity in rows:
+        if excluded:
+            outcomes[str(event_id)] = {"excluded_from_taste": True}
+        elif activity is not None:
+            # Earlier versions accepted arbitrary additive fields in the journal. Never
+            # copy an unvalidated extension into strict portable records or an owner export.
+            try:
+                validate_wave_activity(activity, origin, excluded)
+            except ValueError:
+                continue
+            outcomes[str(event_id)] = {"wave_activity": activity}
+    return outcomes
+
+
+def _with_journal_outcomes(
+    document: dict[str, Any], outcomes: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    matches = [outcomes[key] for key in document["event_ids"] if key in outcomes]
+    if not matches or document["excluded_from_taste"]:
+        return document
+    result = dict(document)
+    if any(item.get("excluded_from_taste") for item in matches):
+        result["excluded_from_taste"] = True
+        result.pop("wave_activity", None)
+    else:
+        for item in matches:
+            activity = item["wave_activity"]
+            if (
+                result["event_origin"] not in ("WAVE", "RECOMMENDED")
+                or result.get("wave_activity", activity) != activity
+            ):
+                raise ProfilePairingError("account_record_identity_conflict")
+            result["wave_activity"] = activity
+    return result
+
+
 class PortableAccountDataService:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self.sessions = sessions
@@ -256,6 +331,11 @@ class PortableAccountDataService:
             # _actor holds the account row lock. Never let a changed row fall behind a cursor,
             # including clock rollback and two changes to the same UUID in one microsecond.
             changed_at = max(now, latest + timedelta(microseconds=1) if latest else now)
+            outcomes = _journal_outcomes(
+                session,
+                actor.user_id,
+                [doc for _, kind, doc, _ in validated if kind == "LISTENING"],
+            )
             accepted = []
             for record_id, kind, document, digest in validated:
                 if kind == ARTIST_PREFERENCE and record_id != uuid5(
@@ -320,7 +400,8 @@ class PortableAccountDataService:
                         if row.kind != kind or row.document["played_ms"] != document["played_ms"]:
                             raise ProfilePairingError("account_record_identity_conflict")
                         document = self._merge_listening(row.document, document)
-                        digest = hashlib.sha256(rfc8785.dumps(document)).digest()
+                    document = _with_journal_outcomes(document, outcomes)
+                    digest = hashlib.sha256(rfc8785.dumps(document)).digest()
                     record_id = min(UUID(value) for value in document["event_ids"])
                     collision = session.get(PortableAccountRecordRow, (actor.user_id, record_id))
                     if collision is not None and collision is not row and collision not in matches:
@@ -328,6 +409,24 @@ class PortableAccountDataService:
                     if row is not None and row.record_id != record_id:
                         row.record_id = record_id
                         identity_changed = True
+                if (
+                    kind == "PREFERENCE"
+                    and row is not None
+                    and document["preference"] == row.document["preference"] == "LIKED"
+                ):
+                    # Old clients edit taste without knowing the date. Resolve the revision
+                    # first, then carry forward an otherwise missing date from the same like.
+                    if (document["updated_at_ms"], digest) < (
+                        row.document["updated_at_ms"],
+                        row.content_hash,
+                    ):
+                        winner, other = row.document, document
+                    else:
+                        winner, other = document, row.document
+                    if "liked_at_ms" not in winner and "liked_at_ms" in other:
+                        document = dict(winner, liked_at_ms=other["liked_at_ms"])
+                        digest = hashlib.sha256(rfc8785.dumps(document)).digest()
+                        identity_changed = digest != row.content_hash
                 if kind == ARTIST_PREFERENCE and row is not None:
                     document = _merge_artist_preference(row.document, document)
                     digest = hashlib.sha256(rfc8785.dumps(document)).digest()
@@ -423,6 +522,22 @@ class PortableAccountDataService:
         result["excluded_from_taste"] = old["excluded_from_taste"] or new["excluded_from_taste"]
         for name in ("context", "event_origin"):
             result[name] = min(old[name], new[name])
+        if result["excluded_from_taste"]:
+            result.pop("wave_activity", None)
+        elif "wave_activity" in old or "wave_activity" in new:
+            # A legacy relay can omit this fact, but cannot replace the original session.
+            if old["event_origin"] not in ("WAVE", "RECOMMENDED") or new["event_origin"] not in (
+                "WAVE",
+                "RECOMMENDED",
+            ):
+                raise ProfilePairingError("account_record_identity_conflict")
+            if (
+                "wave_activity" in old
+                and "wave_activity" in new
+                and old["wave_activity"] != new["wave_activity"]
+            ):
+                raise ProfilePairingError("account_record_identity_conflict")
+            result["wave_activity"] = old.get("wave_activity") or new["wave_activity"]
         for name in ("title", "artist", "duration_ms"):
             values = [value[name] for value in (old, new) if value[name] is not None]
             result[name] = min(values) if values else None
@@ -549,8 +664,16 @@ class PortableAccountDataService:
         elif row.kind == "PREFERENCE":
             track = cls._track(session, actor, document, now)
             preference = session.get(UserTrackPreferenceRow, track)
+            liked_at = document.get("liked_at_ms")
+            if liked_at is None and preference is not None and document["preference"] == "LIKED":
+                liked_at = preference.liked_at_ms
             previous = (
-                (preference.preference, preference.rating, preference.excluded_from_taste)
+                (
+                    preference.preference,
+                    preference.rating,
+                    preference.excluded_from_taste,
+                    preference.liked_at_ms,
+                )
                 if preference is not None
                 else None
             )
@@ -558,6 +681,7 @@ class PortableAccountDataService:
                 preference = UserTrackPreferenceRow(
                     user_track_ref_id=track,
                     preference=document["preference"],
+                    liked_at_ms=liked_at,
                     rating=document["rating"],
                     excluded_from_taste=document["excluded_from_taste"],
                     updated_at=effective_at,
@@ -568,6 +692,7 @@ class PortableAccountDataService:
                 or (previous_synced_at is not None and preference.updated_at <= previous_synced_at)
             ) and (
                 preference.updated_at < effective_at
+                or preference.liked_at_ms != liked_at
                 or (preference.preference, preference.rating, preference.excluded_from_taste)
                 != (document["preference"], document["rating"], document["excluded_from_taste"])
             ):
@@ -579,11 +704,13 @@ class PortableAccountDataService:
                     bool(document["excluded_from_taste"]),
                     effective_at,
                 )
+                preference.liked_at_ms = liked_at
                 preference.row_version += 1
             if previous != (
                 preference.preference,
                 preference.rating,
                 preference.excluded_from_taste,
+                preference.liked_at_ms,
             ):
                 # Other signed-in devices may have completed their initial library snapshot already.
                 session.flush()
@@ -609,6 +736,7 @@ class PortableAccountDataService:
                             "resolution_status": reference.resolution_status,
                             "preference": preference.preference,
                             "rating": preference.rating,
+                            "liked_at_ms": preference.liked_at_ms,
                             "excluded_from_taste": preference.excluded_from_taste,
                             "updated_at_ms": int(effective_at.timestamp() * 1000),
                         },
@@ -766,6 +894,12 @@ class PortableAccountDataService:
                     cursor = {"time": iso8601(row.updated_at), "id": str(row.record_id)}
             else:
                 records, cursor = self._legacy_page(session, actor, source, after_time, after_id)
+            listens = [record for record in records if record["kind"] == "LISTENING"]
+            outcomes = _journal_outcomes(
+                session, actor.user_id, [record["document"] for record in listens]
+            )
+            for record in listens:
+                record["document"] = _with_journal_outcomes(record["document"], outcomes)
             return {
                 "account_id": str(actor.user_id),
                 "records": records,
@@ -826,7 +960,7 @@ class PortableAccountDataService:
             "preferences": """SELECT p.user_track_ref_id AS id,p.updated_at AS time,
                 p.user_track_ref_id AS track_id,'PREFERENCE' AS kind,
                 jsonb_build_object('preference',p.preference,'rating',p.rating,
-                'excluded_from_taste',p.excluded_from_taste) AS document
+                'excluded_from_taste',p.excluded_from_taste,'liked_at_ms',p.liked_at_ms) AS document
                 FROM library.user_track_preference p JOIN library.user_track_ref u
                 ON u.user_track_ref_id=p.user_track_ref_id WHERE u.user_id=:owner""",
             "playlists": """SELECT p.playlist_id AS id,p.updated_at AS time,
@@ -901,6 +1035,8 @@ class PortableAccountDataService:
                     metadata = {"track_key": metadata["track_key"]}
                 document.update(metadata)
             if kind == "PREFERENCE":
+                if document.get("liked_at_ms") is None:
+                    document.pop("liked_at_ms", None)
                 record_id = _preference_id(actor.user_id, document["track_key"])
             elif legacy_taste:
                 record_id = uuid5(record_id, "autplay:portable-taste:v1:" + document["interaction"])

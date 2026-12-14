@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -103,6 +103,51 @@ def _owner(connection: Connection[Any]) -> Principal:
     )
     connection.commit()
     return Principal(UUID(str(row[0])), device_id, session_id, AccountRole.OWNER)
+
+
+def test_live_profile_rows_survive_newer_revocations_and_expiry(
+    pairing_service: ProfilePairingService, database_connection: Connection[Any]
+) -> None:
+    db = database_connection
+    current = _owner(db)
+    peer, live = uuid4(), uuid4()
+    with db.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO account.device "
+            "(device_id,user_id,device_name,platform,app_version,created_at,revoked_at) "
+            "VALUES (%s,%s,'Owner phone','ANDROID','test',%s,%s)",
+            [
+                (peer, current.user_id, NOW - timedelta(days=2), None),
+                *[(uuid4(), current.user_id, NOW - timedelta(days=1), NOW) for _ in range(100)],
+            ],
+        )
+        cursor.executemany(
+            "INSERT INTO account.user_session "
+            "(session_id,user_id,device_id,refresh_token_hash,issued_at,expires_at,revoked_at) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            [
+                (
+                    sid,
+                    current.user_id,
+                    peer,
+                    hashlib.sha256(sid.bytes).digest(),
+                    NOW - timedelta(days=2 if i == 0 else 1),
+                    NOW if i % 2 else NOW + timedelta(days=1),
+                    NOW if i and i % 2 == 0 else None,
+                )
+                for i, sid in enumerate([live, *(uuid4() for _ in range(200))])
+            ],
+        )
+    db.commit()
+
+    devices = cast(list[dict[str, object]], pairing_service.list_devices(current)["devices"])
+    sessions = cast(list[dict[str, object]], pairing_service.list_sessions(current)["sessions"])
+    assert len(devices) == 100
+    assert len(sessions) == 200
+    assert [row["device_id"] for row in devices[:2]] == [str(current.device_id), str(peer)]
+    assert [row["session_id"] for row in sessions[:2]] == [str(current.session_id), str(live)]
+    assert [row["current"] for row in sessions[:2]] == [True, False]
+    assert pairing_service.list_sessions(current)["sessions"] == sessions
 
 
 def _exchange_request(

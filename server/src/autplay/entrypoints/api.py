@@ -5,12 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import logging
 import sys
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict
-from datetime import UTC, datetime
 from typing import Any, Final
 
 import uvicorn
@@ -52,7 +50,6 @@ from autplay.application.playlist_shares import PlaylistShares
 from autplay.application.profile_pairing import ProfilePairingService
 from autplay.application.public_access import PublicAccessService
 from autplay.application.resource_policy import ResourcePolicyService
-from autplay.application.social import SocialService
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.track_metadata import TrackMetadataService
 from autplay.application.training_consent import TrainingConsentService
@@ -292,6 +289,9 @@ def create_app(
     catalog = catalog_runtime
     catalog_unavailable: ReadinessResult | None = None
     music_discovery = music_discovery_service
+    yandex_artist_lookup = (
+        resolved_settings.internet_music_enabled and resolved_settings.yandex_artist_lookup
+    )
     catalogue_context = catalogue_context_service
     if resolved_settings.internet_music_enabled and (
         music_discovery is None or catalogue_context is None
@@ -325,20 +325,6 @@ def create_app(
                 catalog_sessions, catalogue_http_factory, page_cache
             )
 
-    async def serve_wave_push(stopped: asyncio.Event) -> None:
-        while not stopped.is_set():
-            try:
-                now = datetime.now(UTC)
-                invitation = await asyncio.to_thread(social.dispatch_wave_push, now)
-                request = await asyncio.to_thread(social.dispatch_friend_push, now)
-                dispatched = invitation or request
-            except Exception:
-                logging.getLogger(__name__).warning("Wave push dispatch failed")
-                dispatched = False
-            if not dispatched:
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(stopped.wait(), timeout=2)
-
     managed_admin_views = (
         build_admin_view_service(engine, vault_root=resolved_settings.vault_root)
         if resolved_settings.admin_web_enabled and admin_view_service is None
@@ -348,8 +334,6 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         deletion_evidence.reset()
-        stop_wave_push = asyncio.Event()
-        wave_push_task = None
         disk_sample_task = None
         try:
             deletion_evidence.restore_guard()
@@ -360,8 +344,6 @@ def create_app(
                 resource_runtime.start()
             elif resource_io is not None:
                 resource_io.start()
-            if isinstance(social, SocialService) and social.wave_push is not None:
-                wave_push_task = asyncio.create_task(serve_wave_push(stop_wave_push))
             if managed_admin_views is not None:
                 disk_sample_task = asyncio.create_task(managed_admin_views.keep_disk_sample_fresh())
             yield
@@ -370,9 +352,6 @@ def create_app(
                 disk_sample_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await disk_sample_task
-            stop_wave_push.set()
-            if wave_push_task is not None:
-                await wave_push_task
             if isinstance(pairing, ProfilePairingService):
                 # Invalidate prepared reads before waiting on any shutdown owner.
                 pairing.configure_media_source_policy(enabled=False)
@@ -443,7 +422,10 @@ def create_app(
     )
     api_router.include_router(
         external_collection_router(
-            ExternalCollections(sessionmaker(engine, expire_on_commit=False)),
+            ExternalCollections(
+                sessionmaker(engine, expire_on_commit=False),
+                yandex_artist_lookup=yandex_artist_lookup,
+            ),
             bearer_authentication(authentication),
         )
     )
@@ -474,7 +456,9 @@ def create_app(
         )
     )
     internet_sources = InternetMusicService(
-        sessionmaker(engine, class_=Session, expire_on_commit=False), uploads
+        sessionmaker(engine, class_=Session, expire_on_commit=False),
+        uploads,
+        release_lookup=music_discovery.recording_sources if music_discovery else None,
     )
     catalogue_acquisition = (
         AcquisitionControlService(
@@ -496,6 +480,7 @@ def create_app(
     api_router.include_router(
         create_music_discovery_router(
             music_discovery,
+            yandex_artist_lookup=yandex_artist_lookup,
             portraits=ArtistPortraitOverrides(sessionmaker(engine)),
             downloads=CatalogDownloads(
                 sessionmaker(engine, class_=Session, expire_on_commit=False),

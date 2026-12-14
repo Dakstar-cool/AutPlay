@@ -53,6 +53,8 @@ class PlaybackPresentationAdapter(
     initialMiniPlayerDismissed: Boolean = false,
     private val onMiniPlayerDismissedChanged: (Boolean) -> Unit = {},
     settingsStore: NonSecretSettingsStore = applicationNonSecretSettingsStore(context.applicationContext),
+    private val controllerConnector: (Context, SessionToken, MediaController.Listener) -> ListenableFuture<MediaController> =
+        { app, token, listener -> MediaController.Builder(app, token).setListener(listener).buildAsync() },
 ) : DefaultLifecycleObserver, AutoCloseable {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -65,6 +67,9 @@ class PlaybackPresentationAdapter(
     private var controller: MediaController? = null
     private var foreground = false
     private var connectionFuture: ListenableFuture<MediaController>? = null
+    private var bindTimeout: Job? = null
+    private var reconnectJob: Job? = null
+    private var retryIndex = 0
     private var closed = false
     private val observingSurfaces = mutableSetOf<String>()
     private var ticker: Job? = null
@@ -102,11 +107,15 @@ class PlaybackPresentationAdapter(
             PlaybackRuntimeState.state.map {
                 Triple(it.queueEntryId to it.localUserTrackRefId, it.repeatMode, it.unavailableReason)
             }
-                .distinctUntilChanged().collect { publishFromController() }
+                .distinctUntilChanged().collect {
+                    publishFromController()
+                    resumeVisibleRetry()
+                }
         }
         scope.launch {
             queueContextRepository.context.collect {
                 publishFromController()
+                resumeVisibleRetry()
             }
         }
     }
@@ -129,6 +138,7 @@ class PlaybackPresentationAdapter(
     /** Call from each visible player surface with a stable local surface id. */
     fun setSurfaceObserving(surfaceId: String, observing: Boolean) {
         if (observing) observingSurfaces += surfaceId else observingSurfaces -= surfaceId
+        if (observing) resumeVisibleRetry()
         updateTicker()
     }
 
@@ -224,25 +234,80 @@ class PlaybackPresentationAdapter(
     }
 
     private fun connect() {
-        if (closed || !foreground || !dismissalRestored || controller != null || connectionFuture != null) return
+        if (closed || !foreground || !dismissalRestored || controller != null ||
+            connectionFuture != null || reconnectJob != null
+        ) return
         val token = SessionToken(appContext, ComponentName(appContext, AutPlayPlaybackService::class.java))
-        val future = MediaController.Builder(appContext, token).setListener(controllerListener).buildAsync()
+        val future = try {
+            controllerConnector(appContext, token, controllerListener)
+        } catch (_: IllegalStateException) {
+            retryConnection()
+            return
+        }
         connectionFuture = future
+        bindTimeout = scope.launch {
+            delay(BIND_TIMEOUT_MS)
+            if (connectionFuture !== future || future.isDone) return@launch
+            // Detach first. Cancelling the bind can also dispatch its listener.
+            connectionFuture = null
+            bindTimeout = null
+            MediaController.releaseFuture(future)
+            retryConnection()
+        }
         publishFromController()
         future.addListener(
             {
                 if (connectionFuture !== future) return@addListener
+                bindTimeout?.cancel()
+                bindTimeout = null
                 connectionFuture = null
-                val resolved = runCatching { future.get() }.getOrNull()
-                controller = resolved?.also {
-                    it.addListener(listener)
-                    // A play request can arrive from system controls while this Activity is stopped.
-                    if (it.playWhenReady) setMiniPlayerDismissed(false)
+                val resolved = try {
+                    future.get()
+                } catch (_: java.util.concurrent.ExecutionException) {
+                    null
+                } catch (_: java.util.concurrent.CancellationException) {
+                    null
                 }
+                if (resolved == null || !resolved.isConnected) {
+                    resolved?.release()
+                    retryConnection()
+                    return@addListener
+                }
+                retryIndex = 0
+                controller = resolved
+                resolved.addListener(listener)
+                // A play request can arrive from system controls while this Activity is stopped.
+                if (resolved.playWhenReady) setMiniPlayerDismissed(false)
                 publishFromController()
             },
             ContextCompat.getMainExecutor(appContext),
         )
+    }
+
+    private fun visibleQueueNeedsController(): Boolean =
+        foreground && observingSurfaces.isNotEmpty() &&
+            (PlaybackRuntimeState.state.value.queueEntryId != null ||
+                (queueContextRepository.context.value as? ActiveQueueContext.Loaded)?.currentEntryId != null)
+
+    // The queue or the player surface may appear after the initial retries have stopped.
+    private fun resumeVisibleRetry() {
+        if (retryIndex == RECONNECT_DELAYS_MS.size && controller == null &&
+            connectionFuture == null && reconnectJob == null && visibleQueueNeedsController()
+        ) retryConnection()
+    }
+
+    // A failed bind has no connected controller to deliver onDisconnected.
+    private fun retryConnection() {
+        publishFromController()
+        if (closed || !foreground || reconnectJob != null) return
+        val slowRetry = retryIndex == RECONNECT_DELAYS_MS.size
+        if (slowRetry && !visibleQueueNeedsController()) return
+        val waitMs = if (slowRetry) RECONNECT_DELAYS_MS.last() else RECONNECT_DELAYS_MS[retryIndex++]
+        reconnectJob = scope.launch {
+            delay(waitMs)
+            reconnectJob = null
+            if (!slowRetry || visibleQueueNeedsController()) connect()
+        }
     }
 
     private fun publishFromController() {
@@ -250,6 +315,11 @@ class PlaybackPresentationAdapter(
         val current = controller ?: run {
             publishDisconnected()
             updateTicker()
+            return
+        }
+        if (!current.isConnected) {
+            releaseController()
+            connect()
             return
         }
         val context = commandContext(current)
@@ -384,6 +454,11 @@ class PlaybackPresentationAdapter(
     }
 
     private fun releaseController() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        retryIndex = 0
+        bindTimeout?.cancel()
+        bindTimeout = null
         val future = connectionFuture
         connectionFuture = null
         future?.let { MediaController.releaseFuture(it) }
@@ -450,6 +525,8 @@ class PlaybackPresentationAdapter(
 
     companion object {
         const val PRESENTATION_TICK_MS = PlaybackPresentationCadence.intervalMs
+        private const val BIND_TIMEOUT_MS = 8_000L
+        private val RECONNECT_DELAYS_MS = longArrayOf(500, 1_000, 2_000, 4_000, 8_000)
         private val dismissalPersistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     }
 }

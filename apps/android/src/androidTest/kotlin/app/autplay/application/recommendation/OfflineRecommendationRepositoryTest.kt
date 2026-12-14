@@ -525,6 +525,92 @@ class OfflineRecommendationRepositoryTest {
         assertTrue(dao.selectSongRefs(PROFILE, listOf(TRACK), now, wave = false, lessFrequentRecordings = setOf(RECORDING)).isEmpty())
     }
 
+    @Test fun firstWaveAndRefillSpaceOneCatalogArtistAcrossAliasesAndIgnoreRecentTracks() = runBlocking {
+        val library = database.libraryDao()
+        val template = requireNotNull(library.trackRef(TRACK))
+        val entry = requireNotNull(library.entry(LIBRARY_ENTRY))
+        val catalog = database.catalogProjectionDao()
+        fun id() = LocalId.random().value
+        val artist = id()
+        val credit = id()
+        catalog.upsertArtists(listOf(app.autplay.data.local.entity.ArtistProjectionEntity(
+            id(), PROFILE, artist, "Joji", null, null, null, null, null, 1, 1)))
+        catalog.upsertArtistCredits(listOf(app.autplay.data.local.entity.ArtistCreditProjectionEntity(
+            id(), PROFILE, credit, "Joji", 1, 1)))
+        catalog.upsertArtistCreditNames(listOf(app.autplay.data.local.entity.ArtistCreditNameProjectionEntity(
+            id(), PROFILE, credit, artist, 1, "Joji", "", "PRIMARY")))
+        val tracks = List(33) { id() }
+        val recordings = List(33) { id() }
+        val joji = tracks.filterIndexed { i, _ -> i % 16 < 8 && i < 32 }.toSet()
+        for ((i, ref) in tracks.withIndex()) {
+            val name = if (ref in joji) "Credit $i" else "Other $i"
+            library.upsertTrackRef(template.copy(localUserTrackRefId = ref, localRecordingId = null,
+                serverRecordingId = recordings[i], rawTitle = "Song $i", rawArtist = name))
+            library.upsertEntry(entry.copy(localLibraryEntryId = id(), localUserTrackRefId = ref))
+            seedWaveAudio(ref)
+            if (ref in joji) {
+                val scope = id()
+                catalog.upsertArtistCreditLinks(listOf(app.autplay.data.local.entity.CatalogArtistCreditLinkEntity(
+                    id(), PROFILE, "RECORDING", recordings[i], credit, scope, 1, 0, true, 1, 0, 1)))
+                catalog.upsertArtistCreditLinkOwners(listOf(app.autplay.data.local.entity.CatalogArtistCreditLinkOwnerEntity(
+                    id(), PROFILE, "RECORDING", recordings[i], scope, recordings[i])))
+            }
+        }
+        assertEquals(joji, library.waveRecordings(PROFILE, tracks).filter { it.primaryArtistId == artist }.map { it.refId }.toSet())
+        val now = System.currentTimeMillis()
+        database.historyDao().insert(app.autplay.data.local.entity.ListeningEventEntity(
+            id(), tracks.last(), recordings.last(), now - 60_000, 30_000, 180_000, null,
+            "ORGANIC", "GENERAL", null, "NONE", false, "CLEAN", now, serverProfileId = PROFILE))
+        fun response(batch: List<String>) = app.autplay.application.server.ServerRecommendationResult(
+            id(), "served", batch.mapIndexed { i, recording ->
+                app.autplay.application.server.ServerRecommendationItem(recording, i + 1, 1.0, "BASELINE", "recommendations")
+            })
+        val first = recordings.take(16) + recordings.last()
+        val repo = app.autplay.application.playback.PlaybackPersistenceRepository(database)
+        fun checkOrder(ids: List<String>, expected: Int) {
+            assertEquals(expected, ids.size)
+            assertEquals(expected, ids.distinct().size)
+            assertFalse(tracks.last() in ids)
+            assertTrue(ids.zipWithNext().none { (a, b) -> a in joji && b in joji })
+        }
+        for (mode in listOf("online", "prepared", "local", "pack")) {
+            val queue = PersonalWaveQueue(database)
+            val active = database.queueDao().activeSnapshotOnce()
+            val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(
+                active?.queueSnapshotId, active?.queueType, PROFILE)
+            if (mode == "pack") {
+                val home = OfflineRecommendationRepository(database)
+                home.storeVerifiedPack(pack(expiresAtMs = now + 60_000, recordings = first), BINDING, now)
+                val cards = home.loadHomeFeed(BINDING, now).recommendationSections.values.flatten()
+                assertEquals(2, cards.count { it.localUserTrackRefId in joji })
+            }
+            val prepared = CompletableDeferred<List<LocalId>>()
+            val job = if (mode == "prepared") launch {
+                queue.prepare(BINDING, { _, _ -> response(first) }) { prepared.complete(it) }
+            } else null
+            val snapshot = try {
+                if (job != null) withTimeout(5_000) { prepared.await() }
+                requireNotNull(queue.start(BINDING, guard, mode == "online" || job != null, { true }) { _, _ ->
+                    check(mode == "online")
+                    response(first)
+                })
+            } finally { job?.cancelAndJoin() }
+            val initial = database.queueDao().entries(snapshot.value, 100)
+            val ids = initial.map { it.localUserTrackRefId }
+            checkOrder(ids, if (mode == "local") 32 else 16)
+            if (mode == "local") {
+                assertTrue(initial.all { it.sourceOrigin == "WAVE" })
+                continue
+            }
+            assertTrue(initial.all { it.sourceOrigin == "RECOMMENDED" })
+            if (mode == "pack") assertTrue(initial.all { it.recommendationRequestId == REQUEST })
+            if (mode == "prepared") assertEquals(prepared.await().map { it.value }, ids.take(3))
+            val more = repo.extendWave(snapshot.value, initial.last().queueEntryId, initial.size, BINDING, true,
+                response(recordings.drop(16) + recordings.first()))
+            checkOrder(ids + more.map { it.localUserTrackRefId }, 32)
+        }
+    }
+
     @Test fun homePreparationServesOnePlayAndLeavesHistoryUntouched() = runBlocking {
         seedWaveAudio(TRACK)
         val queue = PersonalWaveQueue(database)

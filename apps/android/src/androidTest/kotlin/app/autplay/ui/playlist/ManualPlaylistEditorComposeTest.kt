@@ -83,6 +83,30 @@ class ManualPlaylistEditorComposeTest {
     }
 
     @Test
+    fun overflowDeletionNamesThePlaylistAndRequiresConfirmation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val deleted = mutableListOf<String>()
+        composeRule.setContent {
+            AutPlayTheme {
+                CoreProductDetailScreen(CoreProductDetailUiState(target = null,
+                    playlist = CorePlaylistDetail("mine", "Night drive", null, "MANUAL", emptyList())),
+                    manualPlaylistActions = ManualPlaylistActions(delete = { deleted.add(it) }))
+            }
+        }
+        fun openConfirmation() {
+            composeRule.onNodeWithTag("playlist-actions").performClick()
+            composeRule.onNodeWithTag("playlist-delete").performClick()
+            composeRule.onNode(hasText("Night drive") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        }
+        openConfirmation()
+        composeRule.onNodeWithText(context.getString(R.string.action_cancel)).performClick()
+        composeRule.runOnIdle { assertEquals(emptyList<String>(), deleted) }
+        openConfirmation()
+        composeRule.onNode(hasText(context.getString(R.string.playlist_delete)) and hasAnyAncestor(isDialog())).performClick()
+        composeRule.runOnIdle { assertEquals(listOf("mine"), deleted) }
+    }
+
+    @Test
     fun lazilyEditsTheExactEntryAcrossPagesIncludingDuplicates() {
         val entries = (0 until 105).map { index ->
             CorePlaylistDetailEntry("entry-$index", "repeat-${index % 2}", "Track $index", "Artist", null, false)

@@ -8,6 +8,7 @@ import app.autplay.application.artist.ArtistPortraitStore
 import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.applicationNonSecretSettingsStore
+import app.autplay.playback.PlaybackNetworkPriority
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -27,8 +28,9 @@ internal class ArtistPortraitWorker(context: Context, parameters: WorkerParamete
             val server = AutPlayRuntime.serverFeatures(applicationContext, ClientEventBinding(user, device, profile))
             val name = inputData.getString("artist_name")
             val mbid = if (name == null) id else {
-                server.artistRanking(id, name, inputData.getString("country"), inputData.getString("note"))["artist_mbid"]
-                    ?.jsonPrimitive?.contentOrNull ?: return Result.success()
+                PlaybackNetworkPriority.current.afterAudio {
+                    server.artistRanking(id, name, inputData.getString("country"), inputData.getString("note"))
+                }["artist_mbid"]?.jsonPrimitive?.contentOrNull ?: return Result.success()
             }
             val photo = ArtistPortraitStore(applicationContext).load(mbid, server, pinned = true)
             if (photo == null && runAttemptCount < 2) Result.retry() else Result.success()

@@ -42,6 +42,18 @@ def _unstarted() -> ProcessExitEvidence:
     return ProcessExitEvidence(ExitKind.NOT_STARTED, b"n" * 32)
 
 
+# Allow for a slow gate update while keeping expiry inside the five-second I/O grant.
+_EXPIRY_LIFETIME = timedelta(seconds=3)
+
+
+def _wait_expired(item: MetadataFixture, ticket: CatalogExecutionTicket) -> None:
+    with item.sessions() as session:
+        row = session.get(CatalogExecutionRow, ticket.execution_id)
+        assert row is not None and row.deadline_at - row.created_at == _EXPIRY_LIFETIME
+        session.execute(select(func.pg_sleep_until(row.deadline_at)))
+        assert session.scalar(select(func.clock_timestamp() >= row.deadline_at))
+
+
 def _wait_ready(item: MetadataFixture) -> None:
     with item.sessions() as session:
         gate = session.get(MetadataProviderGateRow, 1)
@@ -111,12 +123,12 @@ def test_expired_catalog_retains_slot_until_exact_exit(
     started: bool,
 ) -> None:
     item = metadata_work
-    repo = PostgresCatalogExecutionRepository(item.sessions, lifetime=timedelta(seconds=0.2))
+    repo = PostgresCatalogExecutionRepository(item.sessions, lifetime=_EXPIRY_LIFETIME)
     ticket = repo.plan(item.principal, uuid4())
     repo.prepare(ticket)
     if started:
         repo.start(ticket, IDENTITY)
-    sleep(0.25)
+    _wait_expired(item, ticket)
     with pytest.raises(ResourceAdmissionError, match="stale"):
         repo.start(ticket, IDENTITY)
     with pytest.raises(ResourceAdmissionError, match="busy"):
@@ -440,10 +452,10 @@ def test_runtime_readiness_tracks_unconfirmed_expired_catalog(
     )
     try:
         assert runtime.check().ready
-        repo = PostgresCatalogExecutionRepository(item.sessions, lifetime=timedelta(seconds=0.15))
+        repo = PostgresCatalogExecutionRepository(item.sessions, lifetime=_EXPIRY_LIFETIME)
         ticket = repo.plan(item.principal, uuid4())
         repo.prepare(ticket)
-        sleep(0.2)
+        _wait_expired(item, ticket)
         assert runtime.check().code == "metadata_catalog_exit_unconfirmed"
         repo.confirm(ticket, _unstarted())
         assert runtime.check().ready

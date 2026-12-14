@@ -3,19 +3,103 @@
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID, uuid4
 
+import pytest
 from autplay.adapters.postgresql.models import DeviceRow
 from autplay.adapters.postgresql.online_playback import OnlinePlaybackService
 from autplay.domain.auth import AccountRole, Principal
-from autplay.entrypoints.online_playback_http import create_online_playback_router
+from autplay.entrypoints.online_playback_http import (
+    PlaybackCheckpoint,
+    create_online_playback_router,
+)
+from autplay.runtime.http import install_error_handlers
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from .test_wave_runtime import _principal
 
 
-def test_online_playback_handoff_fences_the_first_device(database_url: str) -> None:
+@pytest.mark.parametrize(
+    "genre",
+    [
+        None,
+        "workout",
+        "hip_hop",
+        "a" * 24,
+        "tag:post rock",
+        "tag:deathcore",
+        "tag:r&b",
+        "tag:фолк/эмбиент",
+        "tag:90s (lo\u2019fi)",
+        "tag:" + "a" * 100,
+    ],
+)
+def test_checkpoint_accepts_wave_keys_without_rewriting(genre: str | None) -> None:
+    entry = uuid4()
+    checkpoint = PlaybackCheckpoint.model_validate(
+        {
+            "items": [{"entry_id": entry}],
+            "current_entry_id": entry,
+            "position_ms": 1000,
+            "wave_mode": "GENERAL",
+            "genre": genre,
+        }
+    )
+    assert checkpoint.model_dump(mode="json")["genre"] == genre
+
+
+@pytest.mark.parametrize(
+    "genre",
+    [
+        "a" * 25,
+        "post rock",
+        "tag:",
+        "tag:123",
+        "tag:rock",
+        "tag:unknown",
+        "tag:дэткор",
+        "tag:Post Rock",
+        "tag:post-rock",
+        "tag:post  rock",
+        "tag:post rock ",
+        "tag:ambient|private",
+        "tag:ambient\n",
+        "tag:ambient\u202e",
+        "tag:https://example.invalid",
+        "tag:" + "a" * 101,
+    ],
+)
+def test_checkpoint_rejects_noncanonical_genre(genre: str) -> None:
+    entry = uuid4()
+    with pytest.raises(ValidationError):
+        PlaybackCheckpoint.model_validate(
+            {
+                "items": [{"entry_id": entry}],
+                "current_entry_id": entry,
+                "position_ms": 0,
+                "wave_mode": "GENERAL",
+                "genre": genre,
+            }
+        )
+
+
+def test_checkpoint_only_accepts_custom_tags_in_a_wave() -> None:
+    entry = uuid4()
+    with pytest.raises(ValidationError):
+        PlaybackCheckpoint.model_validate(
+            {
+                "items": [{"entry_id": entry}],
+                "current_entry_id": entry,
+                "position_ms": 0,
+                "genre": "tag:metal",
+            }
+        )
+
+
+@pytest.mark.parametrize("wave", [False, True])
+def test_online_playback_handoff_fences_the_first_device(database_url: str, wave: bool) -> None:
     engine = create_engine(database_url)
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
     try:
@@ -39,6 +123,7 @@ def test_online_playback_handoff_fences_the_first_device(database_url: str) -> N
             request.state.principal = actors[request.headers["authorization"]]
 
         app = FastAPI()
+        install_error_handlers(app)
         app.include_router(
             create_online_playback_router(OnlinePlaybackService(sessions), authenticate)
         )
@@ -49,6 +134,8 @@ def test_online_playback_handoff_fences_the_first_device(database_url: str) -> N
             "current_entry_id": entry,
             "position_ms": 1200,
         }
+        if wave:
+            checkpoint.update(wave_mode="GENERAL", genre="tag:post rock")
         with TestClient(app) as http:
 
             def command(
@@ -76,6 +163,20 @@ def test_online_playback_handoff_fences_the_first_device(database_url: str) -> N
             old = (first, second)[index]
             new = (second, first)[index]
             original_lease = str(results[index]["lease_id"])
+            if wave:
+                rejected = http.post(
+                    "/online-playback",
+                    headers={"authorization": str(old.device_id)},
+                    json={
+                        "action": "checkpoint",
+                        "lease_id": original_lease,
+                        "checkpoint": {**checkpoint, "genre": "tag:private|label"},
+                    },
+                )
+                assert rejected.status_code == 422
+                assert "private" not in rejected.text
+                assert command(other, "transfer")["state"] == "empty"
+                assert command(old, "checkpoint", original_lease, checkpoint)["state"] == "granted"
             assert command(new, "transfer")["state"] == "pending"
             assert command(old, "checkpoint", original_lease)["state"] == "yield"
             assert command(new, "transfer")["state"] == "pending"
@@ -96,6 +197,8 @@ def test_online_playback_handoff_fences_the_first_device(database_url: str) -> N
             assert queue[0]["entry_id"] == entry
             assert queue[0]["track_ref_id"] == track_ref_id
             assert saved["position_ms"] == 8700
+            assert saved["genre"] == ("tag:post rock" if wave else None)
+            assert saved["wave_mode"] == ("GENERAL" if wave else None)
             assert command(old, "checkpoint", original_lease, checkpoint)["state"] == "lost"
             assert command(old, "acquire")["state"] == "busy"
             UUID(str(accepted["lease_id"]))

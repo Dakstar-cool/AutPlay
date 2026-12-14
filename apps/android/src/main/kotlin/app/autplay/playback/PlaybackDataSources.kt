@@ -18,6 +18,7 @@ import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mp3.Mp3Extractor
+import androidx.media3.extractor.ts.AdtsExtractor
 import app.autplay.download.MediaDownloadComponents
 import java.io.IOException
 
@@ -200,7 +201,8 @@ private class VaultFileDataSource(
     }
 }
 
-/** Keep native CBR/Xing/VBRI seeking; index only MP3 files whose seek table is missing. */
+/** Index MP3s missing a seek table and estimate seek positions for known-length ADTS audio. */
 @UnstableApi
 internal fun playbackExtractorsFactory(): DefaultExtractorsFactory = DefaultExtractorsFactory()
     .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
+    .setAdtsExtractorFlags(AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING)

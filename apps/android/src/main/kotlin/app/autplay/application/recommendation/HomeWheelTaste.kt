@@ -24,6 +24,7 @@ internal data class WheelSeeds(
 internal data class HomeWheelTaste(
     val scores: Map<String, Double> = emptyMap(),
     val related: Map<String, Map<String, Double>> = emptyMap(),
+    val activityScores: Map<String, Double> = emptyMap(),
 ) {
     companion object {
         private const val HISTORY_WINDOW_MS = 30L * 24 * 60 * 60_000
@@ -72,7 +73,7 @@ internal data class HomeWheelTaste(
     fun arrange(fallback: List<String>, playable: Set<String>): List<String> {
         if (scores.isEmpty()) return fallback
         val ranked = scores.keys.sortedWith(compareByDescending<String> { scores.getValue(it) }.thenBy { it })
-        val lead = ranked.firstOrNull(playable::contains) ?: ranked.first()
+        val lead = ranked.firstOrNull { playable.isEmpty() || it in playable } ?: return fallback
         val order = (fallback + lead).distinct()
         val group = HomeWheelTags.family(lead) ?: lead
         fun relationship(id: String): Int {

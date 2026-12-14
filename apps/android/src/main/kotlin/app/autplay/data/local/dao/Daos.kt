@@ -9,6 +9,9 @@ import androidx.room3.Query
 import androidx.room3.Transaction
 import androidx.room3.Upsert
 import androidx.room3.Update
+import app.autplay.data.local.RECOMMENDATION_LISTENS
+import app.autplay.data.local.RECOMMENDATION_OUTCOMES
+import app.autplay.data.local.RECOMMENDATION_SEQUENCE
 import app.autplay.data.local.entity.*
 import kotlinx.coroutines.flow.Flow
 
@@ -46,6 +49,8 @@ data class LibraryBrowseRow(
     val projectedSourceTitle: Boolean = false,
     val serverUserTrackRefId: String? = null,
     val preferenceOnly: Boolean = false,
+    val likedAtMs: Long? = null,
+    val genre: String? = null,
 )
 
 // Every personal collection view uses the same three independent reasons for membership.
@@ -131,15 +136,28 @@ interface CatalogProjectionDao {
           SELECT 1 FROM catalog_artist_credit_link l JOIN artist_credit_name_projection n
             ON n.server_profile_id=l.server_profile_id AND n.server_artist_credit_id=l.server_artist_credit_id
           JOIN artist_projection a ON a.server_profile_id=n.server_profile_id AND a.server_artist_id=n.server_artist_id
+          JOIN artist_credit_projection c ON c.server_profile_id=l.server_profile_id
+            AND c.server_artist_credit_id=l.server_artist_credit_id AND c.deleted_at_ms IS NULL
           JOIN catalog_artist_credit_link_owner o ON o.server_profile_id=l.server_profile_id
             AND o.subject_type=l.subject_type AND o.subject_server_id=l.subject_server_id AND o.owner_scope_id=l.owner_scope_id
           WHERE l.server_profile_id=u.server_profile_id AND l.subject_type='RECORDING' AND l.owner_scope_complete=1
             AND l.deleted_at_ms IS NULL AND a.deleted_at_ms IS NULL AND l.subject_server_id=u.server_recording_id
-            AND o.owner_recording_id=u.server_recording_id AND (a.name LIKE :pattern ESCAPE '!' OR n.credited_name LIKE :pattern ESCAPE '!'
-              OR (a.identity_status='ACTIVE' AND EXISTS (SELECT 1 FROM artist_credit_name_projection other
-                  WHERE other.server_profile_id=n.server_profile_id AND other.server_artist_id=n.server_artist_id
-                    AND other.credited_name LIKE :pattern ESCAPE '!'))))
-          AND u.local_user_track_ref_id=(SELECT c.local_user_track_ref_id FROM user_track_ref c
+            AND o.owner_recording_id=u.server_recording_id
+            AND ((' ' || a.name) GLOB :pattern OR (' ' || n.credited_name) GLOB :pattern
+              OR (a.identity_status='ACTIVE' AND n.server_artist_id IN (
+                  SELECT other.server_artist_id FROM artist_credit_name_projection other
+                  JOIN artist_credit_projection credit ON credit.server_profile_id=other.server_profile_id
+                    AND credit.server_artist_credit_id=other.server_artist_credit_id AND credit.deleted_at_ms IS NULL
+                  WHERE other.server_profile_id=:profile AND (' ' || other.credited_name) GLOB :pattern
+                    AND EXISTS (SELECT 1 FROM catalog_artist_credit_link link
+                      CROSS JOIN catalog_artist_credit_link_owner owner ON owner.server_profile_id=link.server_profile_id
+                        AND owner.subject_type=link.subject_type AND owner.subject_server_id=link.subject_server_id
+                        AND owner.owner_scope_id=link.owner_scope_id
+                      JOIN user_track_ref owned INDEXED BY index_user_track_ref_server_recording_id
+                        ON owned.server_profile_id=owner.server_profile_id AND owned.server_recording_id=owner.owner_recording_id
+                      WHERE link.server_profile_id=other.server_profile_id AND link.server_artist_credit_id=other.server_artist_credit_id
+                        AND link.owner_scope_complete=1 AND link.deleted_at_ms IS NULL AND owned.deleted_at_ms IS NULL)))))
+          AND u.local_user_track_ref_id=(SELECT c.local_user_track_ref_id FROM user_track_ref c INDEXED BY index_user_track_ref_server_recording_id
             WHERE c.server_profile_id=u.server_profile_id AND c.server_recording_id=u.server_recording_id AND c.deleted_at_ms IS NULL
             ORDER BY c.server_user_track_ref_id IS NULL, c.server_user_track_ref_id, c.created_at_ms, c.local_user_track_ref_id LIMIT 1)
         ORDER BY u.raw_title COLLATE NOCASE, u.server_recording_id LIMIT :limit""")
@@ -314,8 +332,28 @@ interface CatalogProjectionDao {
     suspend fun ownedSubjectLinksForArtist(profileId: String, artistIds: List<String>, limit: Int, personal: Boolean, offset: Int = 0): List<ArtistAppearanceRow>
 }
 
+data class WaveListen(val refId: String, val startedAtMs: Long, val playedMs: Long, val origin: String)
+
 @Dao
 interface LibraryDao {
+    @Query("""
+        SELECT refId, started_at_ms AS startedAtMs, playedMs, origin FROM (
+            SELECT local_user_track_ref_id AS refId, started_at_ms, played_ms AS playedMs, event_origin AS origin, listening_event_id
+            FROM """ + RECOMMENDATION_LISTENS + """
+            WHERE server_profile_id = :profile AND started_at_ms > :since AND started_at_ms <= :now
+            UNION ALL
+            SELECT e.local_user_track_ref_id, s.active_session_started_at_ms, s.active_session_observed_played_ms,
+                   CASE WHEN e.source_origin = 'LIBRARY' THEN 'ORGANIC' ELSE e.source_origin END, s.active_listening_event_id
+            FROM queue_snapshot s JOIN queue_entry e ON e.queue_snapshot_id = s.queue_snapshot_id AND e.queue_entry_id = s.current_entry_id
+            WHERE s.is_active = 1 AND COALESCE(s.server_profile_id, 'legacy-unscoped') = :profile
+              AND s.active_listening_event_id IS NOT NULL AND s.active_session_observed_played_ms > 0
+              AND s.session_excluded_from_taste = 0 AND s.active_listen_excluded_from_taste = 0
+              AND s.active_session_started_at_ms > :since AND s.active_session_started_at_ms <= :now
+        )
+        ORDER BY started_at_ms, listening_event_id
+    """)
+    suspend fun recentWaveListens(profile: String, since: Long, now: Long): List<WaveListen>
+
     /** Likes and active manual playlists remain visible beyond the window of recent saves. */
     @Query(LIBRARY_MEMBERSHIP + """, recent AS (
             SELECT local_user_track_ref_id FROM library_entry
@@ -351,6 +389,11 @@ interface LibraryDao {
                (u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
                     AND u.resolution_status = 'RESOLVED') AS serverPlaybackCandidate,
                COALESCE(p.preference = 'LIKED', 0) AS loved,
+               CASE WHEN p.preference = 'LIKED' THEN p.liked_at_ms END AS likedAtMs,
+               CASE WHEN p.preference = 'LIKED' AND json_array_length(m.payload_json, '$.fields.genres') BETWEEN 1 AND 12
+                    THEN (SELECT trim(tag.value) FROM json_each(m.payload_json, '$.fields.genres') AS tag
+                          WHERE tag.type = 'text' AND length(trim(tag.value)) BETWEEN 1 AND 100
+                          LIMIT 1) END AS genre,
                (COALESCE(p.preference = 'LIKED', 0) AND u.server_recording_id IS NULL
                     AND l.local_library_entry_id IS NULL
                     AND u.local_user_track_ref_id NOT IN (SELECT local_user_track_ref_id FROM playlist_saves)
@@ -534,12 +577,10 @@ interface LibraryDao {
 
     @Query("""
         SELECT local_user_track_ref_id AS refId, variation_kind AS kind,
-               coalesce(variation_surface, CASE WHEN event_origin = 'RECOMMENDED' AND json_valid(recommendation_attribution_json)
-                  THEN CASE json_extract(recommendation_attribution_json, '$.surface')
-                    WHEN 'home' THEN 'home' WHEN 'offline_pack' THEN 'home' WHEN 'personal_wave' THEN 'personal_wave' END END) AS surface,
+               variation_surface AS surface,
                count(*) AS plays, sum(CASE WHEN played_ms < 30000 OR completion_ratio <= 0.2 THEN 1 ELSE 0 END) AS skips
-        FROM listening_event
-        WHERE server_profile_id = :profile AND excluded_from_taste = 0 AND started_at_ms > :since AND started_at_ms <= :through
+        FROM """ + RECOMMENDATION_OUTCOMES + """
+        WHERE server_profile_id = :profile AND started_at_ms > :since AND started_at_ms <= :through
           AND (event_origin = 'RECOMMENDED' OR (event_origin = 'WAVE' AND variation_surface = 'personal_wave'))
           AND local_user_track_ref_id IN (:refs)
         GROUP BY local_user_track_ref_id, kind, surface
@@ -548,8 +589,8 @@ interface LibraryDao {
 
     @Query(WAVE_RECORDINGS + """
         WHERE u.server_profile_id = :profile AND u.local_user_track_ref_id IN (
-            SELECT local_user_track_ref_id FROM listening_event WHERE server_profile_id = :profile
-            AND started_at_ms > :since AND started_at_ms <= :through AND excluded_from_taste = 0
+            SELECT local_user_track_ref_id FROM """ + RECOMMENDATION_OUTCOMES + """ WHERE server_profile_id = :profile
+            AND started_at_ms > :since AND started_at_ms <= :through
             AND (event_origin = 'RECOMMENDED' OR (event_origin = 'WAVE' AND variation_surface = 'personal_wave')))
         AND u.local_user_track_ref_id > :after ORDER BY u.local_user_track_ref_id LIMIT 200
     """)
@@ -572,8 +613,8 @@ interface LibraryDao {
         ) track
         JOIN (
             SELECT refId, max(startedAt) AS lastPlayedAtMs FROM (
-                SELECT local_user_track_ref_id AS refId, started_at_ms AS startedAt FROM listening_event
-                WHERE server_profile_id = :profileId AND excluded_from_taste = 0 AND played_ms > 0
+                SELECT local_user_track_ref_id AS refId, started_at_ms AS startedAt FROM """ + RECOMMENDATION_LISTENS + """
+                WHERE server_profile_id = :profileId
                   AND local_user_track_ref_id > :after AND started_at_ms > :since AND started_at_ms <= :now
                 UNION ALL
                 SELECT e.local_user_track_ref_id AS refId, s.active_session_started_at_ms AS startedAt
@@ -595,17 +636,17 @@ interface LibraryDao {
     @Query("""
         WITH listens AS (
             SELECT coalesce(server_recording_id, local_user_track_ref_id) AS recordingKey,
-                   listening_event_id, started_at_ms, event_origin, played_ms,
-                   CASE WHEN coalesce(session_start_position_ms, 0) <= 5000 AND excluded_from_taste = 0
+                   listening_event_id, started_at_ms, event_origin, played_ms, break_after,
+                   CASE WHEN excluded_from_taste = 0 AND coalesce(session_start_position_ms, 0) <= 5000
                          AND (event_origin IN ('ORGANIC', 'SEARCH', 'PLAYLIST', 'RECOMMENDED')
                               OR (event_origin = 'WAVE' AND variation_surface = 'personal_wave'))
                          AND (completion_ratio >= 0.6 OR (completion_ratio IS NULL AND played_ms >= 30000))
                         THEN 1 ELSE 0 END AS qualified
-            FROM listening_event
-            WHERE server_profile_id = :profile AND started_at_ms > :since AND started_at_ms <= :now
-              AND played_ms > 0
+            FROM """ + RECOMMENDATION_SEQUENCE + """
+            WHERE server_profile_id = :profile AND started_at_ms > :since AND started_at_ms <= :now AND played_ms > 0
         ), sequential AS (
-            SELECT *, lag(recordingKey) OVER chron AS previousKey, lag(qualified) OVER chron AS previousQualified,
+            SELECT *, lag(recordingKey) OVER chron AS previousKey,
+                   lag(CASE WHEN break_after = 0 THEN qualified ELSE 0 END) OVER chron AS previousQualified,
                    lag(started_at_ms) OVER chron AS previousStart, lag(played_ms) OVER chron AS previousPlayed
             FROM listens
             WINDOW chron AS (ORDER BY started_at_ms, listening_event_id)
@@ -798,6 +839,18 @@ interface ServerFeatureProjectionDao {
 @Dao
 interface PlaylistDao {
     @Upsert suspend fun upsertPlaylist(row: PlaylistEntity)
+    // Deleting a playlist emits one journal event for the parent, never one per entry.
+    // Only settle pending removals from that exact event. Preserve unrelated local edits.
+    @Query("""
+        UPDATE playlist_entry SET removed_at_ms = COALESCE(removed_at_ms, :now),
+            active_position_key = NULL, sync_state = 'CLEAN'
+        WHERE server_profile_id = :profile AND local_playlist_id = :playlistId AND (
+            (sync_state = 'CLEAN' AND (removed_at_ms IS NULL OR active_position_key IS NOT NULL))
+            OR (sync_state = 'DIRTY' AND removed_at_ms IS NOT NULL AND last_local_sequence = :sequence)
+        )
+    """)
+    suspend fun applyPlaylistDeletion(profile: String, playlistId: String, now: Long, sequence: Long?)
+
     @Upsert suspend fun upsertEntry(row: PlaylistEntryEntity)
     @Upsert suspend fun upsertEntries(rows: List<PlaylistEntryEntity>)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertPlaylist(row: PlaylistEntity)
@@ -928,6 +981,11 @@ interface QueueDao {
     @Query("SELECT e.* FROM queue_entry e JOIN queue_snapshot s ON s.queue_snapshot_id = e.queue_snapshot_id WHERE s.active_slot = 'ACTIVE' ORDER BY e.position ASC LIMIT :limit") fun activeEntries(limit: Int): Flow<List<QueueEntryEntity>>
     @Query("SELECT * FROM queue_snapshot WHERE active_slot = 'ACTIVE' LIMIT 1") suspend fun activeSnapshotOnce(): QueueSnapshotEntity?
     @Query("""
+        SELECT s.* FROM queue_snapshot s JOIN queue_entry e ON e.queue_snapshot_id = s.queue_snapshot_id
+        WHERE s.active_slot = 'ACTIVE' AND e.queue_entry_id = :entryId
+    """)
+    suspend fun activeSnapshotForEntry(entryId: String): QueueSnapshotEntity?
+    @Query("""
         SELECT * FROM queue_snapshot WHERE active_slot IS NULL AND active_listening_event_id IS NOT NULL
             AND (:liveEventId IS NULL OR active_listening_event_id <> :liveEventId)
         ORDER BY updated_at_ms ASC LIMIT :limit
@@ -967,8 +1025,10 @@ interface QueueDao {
         sessionServerProfileId: String?,
         nowMs: Long,
     ): Int
-    @Query("UPDATE queue_snapshot SET active_listen_excluded_from_taste = 0, updated_at_ms = :nowMs WHERE queue_snapshot_id = :snapshotId AND active_slot = 'ACTIVE'")
-    suspend fun beginActiveListenTasteExclusion(snapshotId: String, nowMs: Long): Int
+    @Query("""UPDATE queue_snapshot SET active_listen_excluded_from_taste = 0,
+        active_wave_metadata_revision = :revision, updated_at_ms = :nowMs
+        WHERE queue_snapshot_id = :snapshotId AND active_slot = 'ACTIVE'""")
+    suspend fun beginActiveListenTasteExclusion(snapshotId: String, nowMs: Long, revision: Long?): Int
     @Query("""
         UPDATE queue_snapshot
         SET current_entry_id = :entryId, current_position_ms = :positionMs, shuffle_mode = :shuffleMode,
@@ -1074,8 +1134,90 @@ interface GuestRoomDao {
     }
 }
 
+data class ActivityListen(
+    val eventId: String,
+    val refId: String,
+    val sessionId: String,
+    val activity: String,
+    val reason: String,
+    val startedAtMs: Long,
+    val playedMs: Long,
+    val durationMs: Long?,
+)
+
 @Dao
 interface HistoryDao {
+
+    // A materialized standalone listen can have two IDs. Use its account alias for deduplication
+    // and prefer a native track binding over a portable key. A private copy vetoes both paths.
+    // Unary + on the outer profile check lets SQLite use the four indexed identity lookups
+    // instead of scanning the entire profile for every portable listen.
+    @Query("""
+        WITH local_history AS (
+            SELECT listening_event_id, local_user_track_ref_id, wave_session_id, wave_activity_id, wave_end_reason,
+                started_at_ms, played_ms, track_duration_ms, excluded_from_taste
+            FROM listening_event WHERE server_profile_id=:profile AND started_at_ms BETWEEN :since AND :now
+            UNION ALL
+            SELECT listening_event_id, local_user_track_ref_id, wave_session_id, wave_activity_id, wave_end_reason,
+                started_at_ms, played_ms, track_duration_ms, 0
+            FROM recommendation_listen WHERE server_profile_id=:profile AND started_at_ms BETWEEN :since AND :now
+                AND wave_activity_id IS NOT NULL
+        ), portable AS (
+            SELECT coalesce(original.record_id,r.record_id) AS record_id, r.document_json AS doc, r.wave_started_at_ms,
+                json_extract(r.document_json,'$.track_key') AS track_key
+            FROM portable_account_scope s JOIN portable_account_record r ON r.account_id=s.account_id
+            LEFT JOIN local_mutation_outbox o ON o.materialized_event_id=r.record_id
+            LEFT JOIN portable_listening_alias original ON original.account_id=s.account_id AND original.event_id=o.local_change_id
+            WHERE s.profile_id=:profile AND r.kind='LISTENING' AND r.wave_started_at_ms BETWEEN :since AND :now
+        ), account_preferences AS (
+            SELECT json_extract(r.document_json,'$.track_key') AS track_key,
+                json_extract(r.document_json,'$.excluded_from_taste') AS excluded,
+                json_extract(r.document_json,'$.updated_at_ms') AS changed,
+                row_number() OVER (PARTITION BY json_extract(r.document_json,'$.track_key')
+                    ORDER BY json_extract(r.document_json,'$.updated_at_ms') DESC, r.content_hash DESC) AS priority
+            FROM portable_account_scope s JOIN portable_account_record r ON r.account_id=s.account_id
+            WHERE s.profile_id=:profile AND r.kind='PREFERENCE'
+        ), exclusions AS (
+            SELECT track_key, max(changed) AS changed
+            FROM account_preferences WHERE priority=1 AND excluded=1 GROUP BY track_key
+        ), copies AS (
+            SELECT coalesce(a.record_id,b.record_id,l.listening_event_id) AS eventId, l.local_user_track_ref_id AS refId,
+                l.wave_session_id AS sessionId, l.wave_activity_id AS activity, l.wave_end_reason AS reason,
+                l.started_at_ms AS startedAtMs, l.played_ms AS playedMs, l.track_duration_ms AS durationMs,
+                l.excluded_from_taste OR coalesce(json_extract(r.document_json,'$.excluded_from_taste'),0) AS excluded,
+                0 AS portableCopy, coalesce(json_extract(r.document_json,'$.track_key'), t.server_recording_id,
+                    t.server_user_track_ref_id, t.local_recording_id, l.local_user_track_ref_id) AS trackKey
+            FROM local_history l
+            LEFT JOIN user_track_ref t ON t.server_profile_id=:profile AND t.local_user_track_ref_id=l.local_user_track_ref_id
+            LEFT JOIN portable_account_scope s ON s.profile_id=:profile
+            LEFT JOIN local_mutation_outbox o ON o.local_change_id=l.listening_event_id
+            LEFT JOIN portable_listening_alias a ON a.account_id=s.account_id AND a.event_id=l.listening_event_id
+            LEFT JOIN portable_listening_alias b ON b.account_id=s.account_id AND b.event_id=o.materialized_event_id
+            LEFT JOIN portable_account_record r ON r.account_id=s.account_id AND r.record_id=coalesce(a.record_id,b.record_id)
+            WHERE l.wave_activity_id IS NOT NULL OR l.excluded_from_taste=1
+            UNION ALL
+            SELECT w.record_id, coalesce(u.local_user_track_ref_id,''), json_extract(w.doc,'$.wave_activity.session_id'),
+                json_extract(w.doc,'$.wave_activity.id'), json_extract(w.doc,'$.wave_activity.end_reason'),
+                w.wave_started_at_ms, json_extract(w.doc,'$.played_ms'), json_extract(w.doc,'$.duration_ms'),
+                json_extract(w.doc,'$.excluded_from_taste'), 1, w.track_key
+            FROM portable w LEFT JOIN user_track_ref u ON +u.server_profile_id=:profile AND u.deleted_at_ms IS NULL
+                AND (u.server_recording_id=w.track_key OR (u.server_profile_id=:profile AND u.server_user_track_ref_id=w.track_key)
+                    OR u.local_recording_id=w.track_key OR u.local_user_track_ref_id=w.track_key)
+        ), ranked AS (
+            SELECT c.*, row_number() OVER (PARTITION BY eventId ORDER BY portableCopy,refId) AS priority,
+                max(c.excluded OR coalesce(p.excluded_from_taste,0)
+                    OR coalesce(ap.changed>=coalesce(p.updated_at_ms,0),0))
+                    OVER (PARTITION BY eventId) AS privateEvent
+            FROM copies c LEFT JOIN user_track_preference p
+                ON p.server_profile_id=:profile AND p.local_user_track_ref_id=c.refId
+            LEFT JOIN exclusions ap ON ap.track_key=c.trackKey
+        )
+        SELECT eventId, refId, sessionId, activity, reason, startedAtMs, playedMs, durationMs
+        FROM ranked WHERE priority=1 AND privateEvent=0 AND sessionId IS NOT NULL AND reason IS NOT NULL
+            AND activity IS NOT NULL AND (:activity IS NULL OR activity=:activity)
+        ORDER BY startedAtMs DESC, eventId LIMIT 10000
+    """)
+    suspend fun activityListens(profile: String, since: Long, now: Long, activity: String?): List<ActivityListen>
 
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insert(event: ListeningEventEntity)
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertOnce(event: ListeningEventEntity): Long
@@ -1162,6 +1304,12 @@ interface HistoryDao {
             last_started_at_ms=max(last_started_at_ms, excluded.last_started_at_ms)
     """)
     suspend fun addCompactedListen(profile: String, track: String, recording: String, playedMs: Long, startedAtMs: Long)
+
+    @Query("""
+        UPDATE recommendation_listen SET server_profile_id=:profile
+        WHERE server_profile_id='legacy-unscoped' AND listening_event_id=:eventId AND started_at_ms > :now - 2592000000
+    """)
+    suspend fun moveCompactedRecommendation(eventId: String, profile: String, now: Long)
 
     /** Includes every retained playback outcome, even when its track is removed from the library. */
     @Query(OWNER_LISTENS + "SELECT COALESCE(SUM(played_ms), 0) FROM owner_listens")
@@ -1705,25 +1853,21 @@ interface RecommendationPackDao {
             COALESCE(p.preference, 'NEUTRAL') AS preference,
             COALESCE(p.excluded_from_taste, 0) AS excludedFromTaste,
             COALESCE(p.updated_at_ms, 0) AS preferenceUpdatedAtMs,
-            (
-                SELECT MAX(h.started_at_ms) FROM listening_event h
-                WHERE h.server_profile_id = :profileId
-                  AND h.local_user_track_ref_id = u.local_user_track_ref_id
-            ) AS latestListenedAtMs,
-            (
-                SELECT MAX(h.started_at_ms) FROM listening_event h
-                WHERE h.server_profile_id = :profileId
-                  AND h.local_user_track_ref_id = u.local_user_track_ref_id
-                  AND (
-                    (h.completion_ratio IS NOT NULL AND h.completion_ratio < 0.2)
-                    OR (h.completion_ratio IS NULL AND h.played_ms < 30000)
-                  )
-            ) AS latestSkipAtMs
+            recent.lastListen AS latestListenedAtMs,
+            recent.lastSkip AS latestSkipAtMs
         FROM sync_cursor sc
         JOIN journal_lineage owner
           ON owner.lineage_id = sc.journal_lineage_id
          AND owner.user_id = :userId
         JOIN user_track_ref u ON u.server_profile_id = sc.server_profile_id
+        LEFT JOIN (
+            SELECT local_user_track_ref_id, max(started_at_ms) AS lastListen,
+                   max(CASE WHEN completion_ratio < 0.2 OR (completion_ratio IS NULL AND played_ms < 30000)
+                            THEN started_at_ms END) AS lastSkip
+            FROM """ + RECOMMENDATION_OUTCOMES + """
+            WHERE server_profile_id = :profileId AND started_at_ms > :now - 2592000000 AND started_at_ms <= :now
+            GROUP BY local_user_track_ref_id
+        ) recent ON recent.local_user_track_ref_id = u.local_user_track_ref_id
         LEFT JOIN recording_projection r ON r.local_recording_id = u.local_recording_id
         LEFT JOIN library_entry le
           ON le.local_user_track_ref_id = u.local_user_track_ref_id
@@ -1763,6 +1907,7 @@ interface RecommendationPackDao {
         limit: Int,
         activeLibraryOnly: Boolean = false,
         requireDeviceAudio: Boolean = false,
+        now: Long = System.currentTimeMillis(),
     ): List<LocalRecommendationCandidateRow>
 
     @Query(
@@ -1808,9 +1953,9 @@ interface RecommendationPackDao {
             WHERE server_profile_id = :profile AND preference = 'LIKED' AND excluded_from_taste = 0
             UNION ALL
             SELECT DISTINCT e.local_user_track_ref_id, 0, e.started_at_ms / 86400000
-            FROM listening_event e
+            FROM """ + RECOMMENDATION_LISTENS + """ e
             WHERE e.server_profile_id = :profile AND e.started_at_ms BETWEEN :since AND :through
-              AND e.excluded_from_taste = 0 AND (e.played_ms >= 30000 OR e.completion_ratio >= 0.8)
+              AND (e.played_ms >= 30000 OR e.completion_ratio >= 0.8)
         )
         SELECT DISTINCT coalesce(r.display_artist,u.raw_artist,'') AS artist,
             CASE WHEN liked = 1 THEN coalesce(u.server_recording_id,u.local_user_track_ref_id) END AS likedTrack,

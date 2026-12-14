@@ -25,7 +25,23 @@ internal const val WAVE_RECORDINGS = """
                 THEN json_extract(m.payload_json, '$.musicbrainz_performance_v1.role') END AS performanceRole,
            json_extract(m.payload_json, '$.musicbrainz_performance_v1.original_recording_id') AS originalRecordingMbid,
            COALESCE(u.server_recording_id, r.server_recording_id, u.local_recording_id) AS catalogRecordingId,
-           coalesce(json_extract(m.payload_json, '$.musicbrainz_performance_v1.live'), 0) AS livePerformance
+           coalesce(json_extract(m.payload_json, '$.musicbrainz_performance_v1.live'), 0) AS livePerformance,
+           (SELECT n.server_artist_id
+            FROM catalog_artist_credit_link l
+            JOIN artist_credit_projection c ON c.server_profile_id = l.server_profile_id
+                AND c.server_artist_credit_id = l.server_artist_credit_id AND c.deleted_at_ms IS NULL
+            JOIN artist_credit_name_projection n ON n.server_profile_id = c.server_profile_id
+                AND n.server_artist_credit_id = c.server_artist_credit_id
+            JOIN artist_projection a ON a.server_profile_id = n.server_profile_id
+                AND a.server_artist_id = n.server_artist_id AND a.deleted_at_ms IS NULL
+            WHERE l.server_profile_id = u.server_profile_id AND l.subject_type = 'RECORDING'
+              AND l.subject_server_id = u.server_recording_id AND l.deleted_at_ms IS NULL
+              AND l.owner_scope_complete = 1 AND upper(n.role) NOT IN ('GUEST', 'FEATURED', 'FEATURING')
+              AND EXISTS (SELECT 1 FROM catalog_artist_credit_link_owner o
+                  WHERE o.server_profile_id = l.server_profile_id AND o.subject_type = l.subject_type
+                    AND o.subject_server_id = l.subject_server_id AND o.owner_scope_id = l.owner_scope_id
+                    AND o.owner_recording_id = u.server_recording_id)
+            ORDER BY n.position, n.server_artist_id LIMIT 1) AS primaryArtistId
     FROM user_track_ref u
     LEFT JOIN recording_projection r ON r.local_recording_id = u.local_recording_id
     LEFT JOIN track_metadata_projection m ON m.local_user_track_ref_id = u.local_user_track_ref_id

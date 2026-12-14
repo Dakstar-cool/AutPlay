@@ -45,6 +45,8 @@ from autplay.domain.music_discovery import (
     discovery_page_bounds,
     discovery_query,
 )
+from autplay.domain.web_artwork import yandex_search_url
+from autplay.domain.yandex_artists import artist_query, artist_suggestions
 from autplay.ports.music_discovery import MusicDiscoveryProvider
 from autplay.ports.track_metadata import MetadataProviderError
 
@@ -349,6 +351,32 @@ class MusicDiscoveryService:
         credit = saved[0].get("credit")
         return credit if isinstance(credit, dict) else None
 
+    def yandex_artists(self, principal: Principal, name: str) -> dict[str, object]:
+        """One explicit, uncached lookup, without publishing any catalogue or library state."""
+        try:
+            query = artist_query(name)
+        except ValueError as exc:
+            raise MusicError(
+                "music_discovery_query_invalid", "Check the artist name.", 422
+            ) from exc
+        try:
+            if self.read_public is None:
+                raise MetadataProviderError("metadata_provider_unavailable")
+            document = self._public_document(principal, yandex_search_url(query))
+            return artist_suggestions(query, document)
+        except MetadataProviderError as exc:
+            raise MusicError(
+                "music_discovery_unavailable",
+                "Artist lookup is unavailable.",
+                503,
+                retryable=exc.retryable,
+                retry_after_seconds=exc.retry_after_seconds,
+            ) from exc
+        except ValueError as exc:
+            raise MusicError(
+                "music_discovery_unavailable", "Invalid catalogue response.", 503
+            ) from exc
+
     def artist_by_name(
         self, principal: Principal, name: str, country: str | None, note: str | None
     ) -> str | None:
@@ -595,6 +623,22 @@ class MusicDiscoveryService:
             schedule=schedule,
         )
 
+    def recording_sources(self, principal: Principal, recording: UUID) -> dict[str, object]:
+        """One cached public recording lookup only when admitted sources compete."""
+        if self.read_public is None:
+            return {}
+        url = (
+            f"https://musicbrainz.org/ws/2/recording/{recording}"
+            "?inc=artist-credits+url-rels+releases+release-groups&fmt=json"
+        )
+
+        def lookup() -> dict[str, object]:
+            return self._public_document(principal, url)
+
+        if self.page_cache is None:
+            return lookup()
+        return self.page_cache.read(f"musicbrainz:source-v1:{recording}", lookup)
+
     def official_recordings(self, principal: Principal, recordings: list[UUID]) -> set[str]:
         """Check one discography page by recording ID. Missing release evidence is neutral."""
         if not recordings or self.read_public is None:
@@ -788,10 +832,16 @@ class MusicDiscoveryService:
                         "metadata_response_invalid", retryable=False
                     )
                 if mbid:
+                    # The coordinator already handles short backoffs. A busy provider cannot
+                    # verify the link to Discogs, so keep the selected edition for a retry.
+                    if primary_error and primary_error.code == "metadata_provider_busy":
+                        raise primary_error
                     try:
                         discogs_id, mb_title, mb_artist = linked_discogs(read, mbid)
                         title, artist = mb_title or title, mb_artist or artist
                     except MetadataProviderError as exc:
+                        if exc.code == "metadata_provider_busy":
+                            raise
                         primary_error = primary_error or exc
                     except ValueError, KeyError, TypeError, AttributeError:
                         primary_error = primary_error or MetadataProviderError(

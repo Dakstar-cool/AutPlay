@@ -47,14 +47,38 @@ class _SoundCloudSession:
     release_key: str | None = None
 
 
+def _artist_playlist(tracks: list[dict[str, Any]], total: int | None) -> list[dict[str, Any]]:
+    # Check provider occurrences before removing repeats from different editions.
+    if not tracks or len(tracks) != total:
+        raise CollectionError("invalid_source_response", 502)
+    unique: dict[str, dict[str, Any]] = {}
+    for track in tracks:
+        key = track.get("track_id")
+        if not key:
+            raise CollectionError("invalid_source_response", 502)
+        first = unique.setdefault(key, track)
+        if any(first[k] != track[k] for k in ("title", "artist", "version", "duration_ms")):
+            raise CollectionError("invalid_source_response", 502)
+    return list(unique.values())
+
+
 class ExternalCollections:
     def __init__(
-        self, sessions: sessionmaker[Session], reader: CollectionReader | None = None
+        self,
+        sessions: sessionmaker[Session],
+        reader: CollectionReader | None = None,
+        *,
+        yandex_artist_lookup: bool = False,
     ) -> None:
         self.sessions = sessions
         self.reader = reader or CollectionReader()
+        self._yandex_artist_lookup = yandex_artist_lookup
         self._sc_lock = Lock()
         self._sc_sessions: dict[tuple[UUID, UUID], tuple[_SoundCloudSession, Timer]] = {}
+
+    def _check_lookup(self, kind: str) -> None:
+        if kind == "ARTIST" and not self._yandex_artist_lookup:
+            raise CollectionError("artist_lookup_disabled", 403)
 
     def _take_sc(self, owner: UUID, operation: UUID) -> _SoundCloudSession | None:
         with self._sc_lock:
@@ -96,8 +120,11 @@ class ExternalCollections:
         self, owner: UUID, operation: UUID, url: str, *, favorites: bool, new_copy: bool
     ) -> dict[str, Any]:
         link = resolve_link(url)
+        self._check_lookup(link.kind)
         action = link.action(favorites)
-        collection = uuid5(owner, f"external-collection:{link.provider}:{link.key}:{action}")
+        # A playlist owned by a user called "artist" can also have the key "artist/42".
+        scope = "external-artist" if link.kind == "ARTIST" else "external-collection"
+        collection = uuid5(owner, f"{scope}:{link.provider}:{link.key}:{action}")
         if new_copy:
             collection = uuid5(collection, str(operation))
         with self.sessions.begin() as session:
@@ -167,13 +194,18 @@ class ExternalCollections:
             row = self._row(session, owner, operation, lock=True)
             if row.state in {"PREVIEW", "SAVED", "CANCELLED"}:
                 return self._view(session, row)
+            self._check_lookup(row.kind)
             snapshot, revision = row.snapshot, row.revision
             link = CollectionLink(row.provider, row.kind, row.source_key)
             favorites = row.action == "FAVORITES"
             remaining = ceil(snapshot.get("retry_at", 0) - time())
             if remaining > 0:
                 raise CollectionError("rate_limited", 429, remaining)
-            token = collection_access.access_token(row.provider, snapshot, owner)
+            token = (
+                None
+                if link.kind == "ARTIST"
+                else collection_access.access_token(row.provider, snapshot, owner)
+            )
             if link.provider == "spotify" and link.kind != "ALBUM" and not token:
                 url, nonce = collection_access.spotify_authorization(
                     owner, operation, likes=link.kind == "LIKES"
@@ -211,6 +243,7 @@ class ExternalCollections:
             if snapshot.get("cursor") and (
                 page.source_revision != snapshot.get("source_revision")
                 or page.expected != snapshot.get("expected")
+                or (row.kind == "ARTIST" and page.name != snapshot.get("name"))
             ):
                 row.snapshot = {k: v for k, v in snapshot.items() if k == "grant"}
                 row.state, row.revision = "READING", revision + 1
@@ -218,10 +251,14 @@ class ExternalCollections:
             tracks = [*snapshot.get("tracks", []), *(asdict(t) for t in page.tracks)]
             if len(tracks) > MAX_IMPORT_ROWS:
                 raise CollectionError("collection_too_large", 413)
+            expected = page.expected
+            if row.kind == "ARTIST" and page.next_cursor is None:
+                tracks = _artist_playlist(tracks, expected)
+                expected = len(tracks)
             row.snapshot = {
                 **snapshot,
                 "name": page.name,
-                "expected": page.expected,
+                "expected": expected,
                 "likes_count": page.likes_count,
                 "tracks": tracks,
                 "cursor": page.next_cursor,
@@ -508,6 +545,9 @@ class ExternalCollections:
                 row.state = "PREVIEW"
             if row.state != "PREVIEW":
                 raise CollectionError("preview_required", 409)
+            self._check_lookup(row.kind)
+            if row.kind == "ARTIST" and not self._complete(row):
+                raise CollectionError("preview_required", 409)
             newer = session.scalar(
                 select(CollectionImportRow.operation_id)
                 .where(
@@ -537,7 +577,9 @@ class ExternalCollections:
             session.flush()
             refresh_saved_collection(session, row)
             if row.action in {"PLAYLIST", "FAVORITES"} and row.import_job_id is not None:
-                enqueue_collection_tracks(session, row.owner, row.import_job_id)
+                enqueue_collection_tracks(
+                    session, row.owner, row.import_job_id, artist_playlist=row.kind == "ARTIST"
+                )
                 if row.action == "FAVORITES":
                     enqueue_favorites_plan(session, row.owner, row.import_job_id)
             if (
@@ -599,6 +641,10 @@ class ExternalCollections:
     def _complete(row: CollectionImportRow) -> bool:
         doc = row.snapshot
         count = len(doc.get("tracks", []))
+        if row.kind == "ARTIST" and (
+            doc.get("cursor") or not count or doc.get("expected") != count
+        ):
+            return False
         return (
             row.state in {"PREVIEW", "SAVED"}
             and ExternalCollections._expected(row) in {None, count}

@@ -14,18 +14,8 @@ data class TrackMetadata(val revision: Long, val state: String, val fields: Json
     fun text(name: String, fallback: String? = null): String? = if (fields.containsKey(name))
         (fields[name] as? JsonPrimitive)?.contentOrNull else fallback
 
-    fun genres(): List<String> = tags("genres")
-    fun moods(): List<String> = tags("moods")
-
-    private fun tags(key: String): List<String> {
-        val values = fields[key] as? JsonArray ?: return emptyList()
-        if (values.size > 12) return emptyList()
-        return values.mapNotNull { value ->
-            (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {
-                it.length in 1..100 && it.none { character -> character.code < 32 }
-            }
-        }.distinctBy { it.lowercase(Locale.ROOT) }
-    }
+    fun genres(): List<String> = fields.tags("genres")
+    fun moods(): List<String> = fields.tags("moods")
 
     companion object {
         fun decode(root: JsonObject): TrackMetadata {
@@ -45,6 +35,16 @@ data class TrackMetadata(val revision: Long, val state: String, val fields: Json
             return TrackMetadata(revision, state, fields, sources, candidates, sha, root)
         }
     }
+}
+
+private fun JsonObject.tags(key: String): List<String> {
+    val values = this[key] as? JsonArray ?: return emptyList()
+    if (values.size > 12) return emptyList()
+    return values.mapNotNull { value ->
+        (value as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf {
+            it.length in 1..100 && it.none { character -> character.code < 32 }
+        }
+    }.distinctBy { it.lowercase(Locale.ROOT) }
 }
 
 internal fun TrackMetadataEntity.decoded(): TrackMetadata = TrackMetadata.decode(Json.parseToJsonElement(payloadJson).jsonObject)
@@ -97,13 +97,31 @@ internal suspend fun AutPlayDatabase.projectMetadata(profile: String, track: Str
     val serverFields = server.fields.filterKeys { key ->
         (server.provenance[key] as? JsonObject)?.get("source_id")?.jsonPrimitive?.contentOrNull != "local-file"
     }.toMutableMap()
+    val moodProof = server.provenance["moods"] as? JsonObject
+    val protectedMoods = (moodProof?.get("locked") as? JsonPrimitive)?.booleanOrNull == true ||
+        (moodProof?.get("source") as? JsonPrimitive)?.contentOrNull == "USER"
+    if (protectedMoods && "moods" !in serverFields) serverFields["moods"] = JsonNull
+    // Sona marks only inferred values. A local re-read can restore this revision's estimate
+    // from beneath a file tag. Never carry the estimate over to another server revision.
+    val inferredMoods = (server.payload["audio_moods_v1"] as? JsonArray)?.takeIf {
+        !protectedMoods && it.isNotEmpty() && (it == serverFields["moods"] ||
+            (server !== parsed && "moods" !in serverFields))
+    }
+    if (inferredMoods != null) serverFields["moods"] = inferredMoods
     val serverProofs = server.provenance.filterKeys { it in serverFields }.toMutableMap()
     if (parsed.state == "LOCAL" && server !== parsed) {
+        // Restoring an estimate also drops the previous file's source, even for equal labels.
+        // A current file tag adds its own proof below when it wins.
+        if (inferredMoods != null && moodProof?.get("source_id")?.jsonPrimitive?.contentOrNull == "local-file") {
+            serverProofs.remove("moods")
+        }
         (server.payload["server_name_fields"] as? JsonObject)?.let(serverFields::putAll)
         (server.payload["server_name_provenance"] as? JsonObject)?.let(serverProofs::putAll)
     }
     val nameKeys = setOf("title", "artist")
     val chosenLocal = localFields.filterKeys { key ->
+        if (key == "moods") return@filterKeys (inferredMoods != null || key !in serverFields) &&
+            localFields.tags(key).isNotEmpty()
         if (key !in nameKeys) return@filterKeys key !in serverFields && (!selectedEdition || key == "composer")
         val proof = serverProofs[key] as? JsonObject
         key !in serverFields || (serverFields[key] != JsonNull &&

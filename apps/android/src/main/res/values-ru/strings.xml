@@ -44,21 +44,8 @@
     <string name="home_context_running">Для бега</string>
     <string name="home_context_focus">Сосредоточиться</string>
     <string name="home_context_evening">Вечер</string>
-    <string name="home_loading">Загружаем локальную Главную</string>
     <string name="home_offline_fallback">Офлайн-рекомендации показывают только музыку, доступную на этом устройстве.</string>
-    <string name="home_offline_open">Открыть офлайн-музыку</string>
-    <string name="home_problems_open">Проверить</string>
-    <plurals name="home_problem_total_count">
-        <item quantity="one">%d объект требует внимания</item>
-        <item quantity="few">%d объекта требуют внимания</item>
-        <item quantity="many">%d объектов требуют внимания</item>
-        <item quantity="other">%d объекта требуют внимания</item>
-    </plurals>
     <string name="home_recommendations">Для вас</string>
-    <string name="home_recommendation_less">Меньше похожих рекомендаций</string>
-    <string name="home_recommendation_more">Больше похожих рекомендаций</string>
-    <string name="home_recommendation_hint">Нажмите на палец вверх или вниз, чтобы видеть больше или меньше похожих треков в рекомендациях.</string>
-    <string name="home_recommendation_hint_dismiss">Понятно</string>
     <string name="home_empty_releases">Пока нет подходящих новых релизов</string>
 
     <string name="search_hint">Поиск в медиатеке</string>
@@ -170,7 +157,7 @@
     <string name="player_unknown_artist">Неизвестный исполнитель</string>
     <string name="player_buffering">Буферизация</string>
     <string name="player_vault_network_unavailable">Нет связи с Vault для воспроизведения этого трека.</string>
-    <string name="player_timeline_unknown">Шкала времени недоступна</string>
+    <string name="player_timeline_unknown">Длительность неизвестна</string>
     <string name="player_timeline_live">Прямая трансляция или неизвестная длительность</string>
     <string name="player_timeline_locked_wave">Позицию воспроизведения контролирует ведущий комнаты.</string>
     <string name="player_timeline_recovering">Восстанавливаем управление воспроизведением…</string>
@@ -292,7 +279,7 @@
     <string name="playlist_select_target">Добавить в плейлист</string>
     <string name="playlist_move_up">Выше</string>
     <string name="playlist_move_down">Ниже</string>
-    <string name="playlist_confirm_delete">Удалить этот плейлист и все его записи?</string>
+    <string name="playlist_confirm_delete">Удалить плейлист? Треки останутся в медиатеке и других плейлистах.</string>
     <string name="playlist_empty">Плейлист пуст. Добавляйте треки из их карточек.</string>
     <string name="action_save">Сохранить</string>
     <string name="history_count">Записей в истории: %1$d</string>
@@ -454,7 +441,9 @@
         <item quantity="other">Ожидают синхронизации %1$d локального изменения</item>
     </plurals>
     <string name="profile_connected_devices">Подключённые устройства</string>
-    <string name="profile_connected_sessions">Активные сеансы</string>
+    <string name="profile_connected_sessions">Входы на устройствах Android из списка</string>
+    <string name="profile_authorizations_explained">Здесь учтены действующие входы для установок из списка. Вход сохраняется, даже когда приложение закрыто. Время регистрации или синхронизации не показывает, когда играла музыка.</string>
+    <string name="device_last_seen">Последняя отметка на сервере — %1$s</string>
     <string name="profile_account_named">Аккаунт: %1$s</string>
     <string name="profile_device_named">Это устройство: %1$s</string>
     <string name="profile_local_data_choice_title">Выберите, что сделать с локальными изменениями</string>
@@ -689,6 +678,8 @@
     <string name="detail_collection_listen">Слушать</string>
     <string name="detail_artist_popular">Вы слушали у этого исполнителя</string>
     <string name="artist_track_heard">Вы слушали</string>
+    <string name="artist_public_plays">Прослушивания в ListenBrainz · %1$,d</string>
+    <string name="artist_personal_plays">Ваши прослушивания · %1$,d</string>
     <string name="detail_finish_edit">Готово</string>
     <string name="detail_open_artist">Открыть исполнителя</string>
     <string name="personal_library_search">Поиск в моей музыке</string>

@@ -17,6 +17,8 @@ internal class PlaybackRecoveryPolicy {
     private var revision = 0L
     private var exhausted = false
 
+    fun awaitingRetry(current: PlaybackRecoveryOwner?): Boolean = current == owner && dueAt != null && !terminal
+
     fun takeExhaustion(): Boolean = exhausted.also { exhausted = false }
 
     fun owns(ticket: PlaybackRecoveryTicket): Boolean = owner == ticket.owner && revision == ticket.revision
@@ -67,7 +69,9 @@ internal class PlaybackRecoveryPolicy {
                 if (now - requireNotNull(stalledAt) >= STALL_MS) schedule(now)
             } else stalledAt = null
         }
-        if (failedAt?.let { now - it >= RECOVERY_WINDOW_MS } == true) {
+        // Expire unresolved failures only. A late recovery can still be building up
+        // the 30 seconds of continuous playback required to renew its retry budget.
+        if (!progressing && failedAt?.let { now - it >= RECOVERY_WINDOW_MS } == true) {
             terminal = true
             exhausted = true
             dueAt = null

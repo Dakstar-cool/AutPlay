@@ -172,7 +172,7 @@ class OkHttpProfilePairingPortTest {
         try {
             server.enqueue(
                 MockResponse().setBody(
-                    """{"devices":[{"device_id":"$activeDevice","device_name":"Ptica · SM-A556E","platform":"ANDROID","revoked_at":null},{"device_id":"$revokedDevice","device_name":"Ptica · old","platform":"ANDROID","revoked_at":"2026-09-01T00:00:00Z"},{"device_id":"$serviceDevice","device_name":"Ptica · importer","platform":"OTHER","revoked_at":null}]}""",
+                    """{"devices":[{"device_id":"$activeDevice","device_name":"listener · SM-A556E","platform":"ANDROID","revoked_at":null,"last_seen_at":"2026-09-10T07:12:34Z"},{"device_id":"$revokedDevice","device_name":"listener · old","platform":"ANDROID","revoked_at":"2026-09-01T00:00:00Z"},{"device_id":"$serviceDevice","device_name":"listener · importer","platform":"OTHER","revoked_at":null}]}""",
                 ),
             )
             server.enqueue(
@@ -184,7 +184,8 @@ class OkHttpProfilePairingPortTest {
             val devices = port.devices(profile) as PairingNetworkResult.Success<List<DeviceSummary>>
             val sessions = port.sessions(profile) as PairingNetworkResult.Success<List<SessionSummary>>
 
-            assertEquals(listOf("Ptica · SM-A556E"), devices.value.map { it.label })
+            assertEquals(listOf("listener · SM-A556E"), devices.value.map { it.label })
+            assertEquals(java.time.Instant.parse("2026-09-10T07:12:34Z").toEpochMilli(), devices.value.single().lastSeenAtMs)
             assertEquals(1, sessions.value.size)
             assertTrue(sessions.value.single().current)
         } finally {

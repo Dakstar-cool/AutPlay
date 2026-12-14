@@ -234,37 +234,21 @@ class AdaptiveShellTest {
     }
 
     @Test
-    fun homeFailureIsTruthfulAndRetryable() {
+    fun unavailableRecommendationFeedLeavesTheWheelAndEmptyReleasesVisible() {
         composeRule.setContent {
-            var retried by remember { mutableStateOf(false) }
             AutPlayTheme {
-                if (retried) {
-                    Text("retry-requested")
-                } else {
-                    HomeProductScreen(
-                        state = HomeScreenUiState(
-                            false,
-                            false,
-                            false,
-                            emptyList(),
-                            emptyList(),
-                            recommendationError = true,
-                        ),
-                        contentPadding = PaddingValues(),
-                        onRecommendationVisible = {},
-                        onLike = {},
-                        onDislike = {},
-                        onRetry = { retried = true },
-                    )
-                }
+                HomeProductScreen(
+                    state = HomeScreenUiState(false, false, true, emptyList(), emptyList(), recommendationError = true),
+                    contentPadding = PaddingValues(),
+                )
             }
         }
-
-        composeRule.onNodeWithTag("home-product-list")
-            .performScrollToNode(hasText(context.getString(R.string.state_error_title)))
-        composeRule.onNodeWithText(context.getString(R.string.state_error_title)).assertIsDisplayed()
-        composeRule.onNodeWithText(context.getString(R.string.action_retry)).performScrollTo().assertIsDisplayed().performClick()
-        composeRule.onNodeWithText("retry-requested").assertIsDisplayed()
+        val home = composeRule.onNodeWithTag("home-product-list")
+        home.performScrollToNode(hasTestTag("home-wave-wheel"))
+        home.performScrollToNode(hasTestTag("home-releases-section"))
+        composeRule.onNodeWithText(context.getString(R.string.home_empty_releases)).assertIsDisplayed()
+        composeRule.onNodeWithText(context.getString(R.string.home_offline_fallback)).assertDoesNotExist()
+        composeRule.onNodeWithText(context.getString(R.string.action_retry)).assertDoesNotExist()
     }
 
     @Test
@@ -297,8 +281,7 @@ class AdaptiveShellTest {
                     HomeProductScreen(
                         state = HomeScreenUiState(true, false, false, emptyList(), emptyList(),
                             recentlyPlayed = (1..30).map { HomeTrackUiItem("$it", "Recent $it", "Artist") }),
-                        contentPadding = padding, onRecommendationVisible = {},
-                        onLike = {}, onDislike = {}, playerState = player,
+                        contentPadding = padding, playerState = player,
                     )
                 }
             }
@@ -339,7 +322,7 @@ class AdaptiveShellTest {
     }
 
     @Test
-    fun homeLocalSectionsRemainPresentWhenRecommendationsFail() {
+    fun homeLocalReleaseRemainsPresentWhenRecommendationsFail() {
         composeRule.setContent {
             AutPlayTheme {
                 HomeProductScreen(
@@ -353,22 +336,14 @@ class AdaptiveShellTest {
                         recommendationError = true,
                     ),
                     contentPadding = PaddingValues(),
-                    onRecommendationVisible = {},
-                    onLike = {},
-                    onDislike = {},
                 )
             }
         }
 
-        composeRule.onNodeWithTag("home-product-list").performScrollToNode(hasTestTag("home-recent"))
-        composeRule.onNodeWithTag("home-recent")
-            .assert(hasText("Local recent"))
-            .assertIsDisplayed()
-        composeRule.onNodeWithTag("home-product-list").performScrollToNode(hasText("Local release"))
+        composeRule.onNodeWithTag("home-product-list").performScrollToNode(hasTestTag("home-releases-section"))
         composeRule.onNodeWithText("Local release").assertIsDisplayed()
-        composeRule.onNodeWithTag("home-product-list")
-            .performScrollToNode(hasText(context.getString(R.string.state_error_title)))
-        composeRule.onNodeWithText(context.getString(R.string.state_error_title)).assertIsDisplayed()
+        composeRule.onNodeWithTag("home-recent").assertDoesNotExist()
+        composeRule.onNodeWithText(context.getString(R.string.state_error_title)).assertDoesNotExist()
     }
 
     @Test
@@ -629,13 +604,7 @@ class AdaptiveShellTest {
         composeRule.setContent {
             var selectedDetail by remember { mutableStateOf<DetailTarget?>(null) }
             val actions = CoreProductRouteActions(
-                recommendationVisible = {},
-                likeRecommendation = {},
-                dislikeRecommendation = {},
-                retryHome = {},
                 resumeHomeQueue = {},
-                openOffline = {},
-                openProblems = {},
                 changeQuery = {},
                 submitSearch = {},
                 playSearchResult = {},

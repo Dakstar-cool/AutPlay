@@ -1,6 +1,9 @@
 package app.autplay.download
 
+import android.content.Intent
+import androidx.core.content.IntentCompat
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.offline.DownloadRequest
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadNotificationHelper
 import androidx.media3.exoplayer.offline.DownloadService
@@ -26,9 +29,14 @@ class AutPlayDownloadService : DownloadService(
     0,
 ) {
     private lateinit var repository: DownloadIntentRepository
+    // Main-thread only. An ADD that launched this service can still be missing from
+    // Media3's asynchronous index when startup recovery reads the pending Room rows.
+    private val startupAdds = mutableSetOf<String>()
+    private var commandReceived = false
+    private var recoveryStarted = false
     private val listener = object : DownloadManager.Listener {
         override fun onInitialized(manager: DownloadManager) {
-            reconciliationScope.launch { reconciliationMutex.withLock { repository.reconcileAll(manager, System.currentTimeMillis()) } }
+            recoverOnceReady(manager)
         }
         override fun onDownloadChanged(manager: DownloadManager, download: androidx.media3.exoplayer.offline.Download, finalException: Exception?) {
             reconciliationScope.launch { reconciliationMutex.withLock { repository.reconcile(download, finalException, System.currentTimeMillis()) } }
@@ -40,7 +48,35 @@ class AutPlayDownloadService : DownloadService(
         repository = DownloadIntentRepository(applicationContext, AutPlayRuntime.database(applicationContext))
         val manager = getDownloadManager()
         manager.addListener(listener)
-        if (manager.isInitialized) reconciliationScope.launch { reconciliationMutex.withLock { repository.reconcileAll(manager, System.currentTimeMillis()) } }
+        currentStartup = startupAdds
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (currentStartup === startupAdds && intent?.action == ACTION_ADD_DOWNLOAD) {
+            IntentCompat.getParcelableExtra(intent, KEY_DOWNLOAD_REQUEST, DownloadRequest::class.java)
+                ?.let { startupAdds.add(it.id) }
+        }
+        val result = super.onStartCommand(intent, flags, startId)
+        commandReceived = true
+        recoverOnceReady(getDownloadManager())
+        return result
+    }
+
+    private fun recoverOnceReady(manager: DownloadManager) {
+        if (recoveryStarted || !commandReceived || !manager.isInitialized) return
+        recoveryStarted = true
+        reconciliationScope.launch {
+            try {
+                reconciliationMutex.withLock {
+                    repository.reconcileAll(manager, System.currentTimeMillis()) { id ->
+                        currentStartup === startupAdds && id !in startupAdds
+                    }
+                }
+            } finally {
+                if (currentStartup === startupAdds) currentStartup = null
+                startupAdds.clear()
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -62,6 +98,8 @@ class AutPlayDownloadService : DownloadService(
     private companion object {
         // Completion reconciliation must outlive a service instance. Media3 may stop the service
         // immediately after the terminal callback; startup reconciliation covers process death.
+        // A replacement service owns recovery even while the old service finishes callbacks.
+        var currentStartup: Set<String>? = null
         val reconciliationMutex = Mutex()
         val reconciliationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         const val DOWNLOAD_CHANNEL_ID = "autplay_downloads"

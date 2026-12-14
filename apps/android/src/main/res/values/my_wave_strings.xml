@@ -16,4 +16,8 @@
     <string name="home_first_wave_syncing">Syncing music for your first mix…</string>
     <string name="settings_recommendations">Recommendations</string>
     <string name="settings_edit_artist_choices">Change your artist choices</string>
+    <string name="home_wheel_workout">Workout</string>
+    <string name="home_wheel_wake_up">Wake up</string>
+    <string name="home_wheel_happy">Joy</string>
+    <string name="home_wheel_sad">Sadness</string>
 </resources>

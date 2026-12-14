@@ -174,6 +174,9 @@ class LibraryRepository:
             row = UserTrackPreferenceRow(
                 user_track_ref_id=user_track_ref_id,
                 preference=preference.value,
+                liked_at_ms=int(now.timestamp() * 1000)
+                if preference == PreferenceValue.LIKED
+                else None,
                 rating=rating,
                 excluded_from_taste=excluded_from_taste,
                 created_at=now,
@@ -181,6 +184,10 @@ class LibraryRepository:
             )
             self._session.add(row)
         else:
+            if preference != PreferenceValue.LIKED:
+                row.liked_at_ms = None
+            elif row.preference != PreferenceValue.LIKED:
+                row.liked_at_ms = int(now.timestamp() * 1000)
             row.preference, row.rating, row.excluded_from_taste = (
                 preference.value,
                 rating,

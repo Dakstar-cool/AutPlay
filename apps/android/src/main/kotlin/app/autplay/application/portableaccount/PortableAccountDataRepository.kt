@@ -102,6 +102,7 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
                     put("version", 1); put("updated_at_ms", row.updatedAtMs); put("track_key", row.trackKey)
                     putNullable("title", PortableAccountDataCodec.safeDescription(row.title, 2000)); putNullable("artist", PortableAccountDataCodec.safeDescription(row.artist, 2000))
                     put("preference", row.preference); put("rating", row.rating?.let(::JsonPrimitive) ?: JsonNull); put("excluded_from_taste", row.excluded)
+                    row.likedAtMs?.let { put("liked_at_ms", it) }
                 })
             }
             "PLAYLIST" -> dao.localPlaylistPage(scope.profileId, since, after, 32).map { row ->
@@ -143,7 +144,12 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
     suspend fun uploadPage(accountId: String, profileId: String, artistPreferences: Boolean = false): PortableUploadPage? = database.withReadTransaction {
         val source = if (artistPreferences) ARTIST_UPLOAD else UPLOAD
         val rows = dao.uploadPage(accountId, cursor(accountId, profileId, source).uploadedRevision, 32, artistPreferences)
-        val through = rows.lastOrNull()?.revision ?: return@withReadTransaction null
+        if (rows.isEmpty()) return@withReadTransaction null
+        normalizeUpload(accountId, profileId, rows)
+    }
+
+    private suspend fun normalizeUpload(accountId: String, profileId: String,
+        rows: List<PortableAccountRecordEntity>, datesOnly: Boolean = false): PortableUploadPage {
         val records = rows.map(::decode)
         val preferenceKeys = records.filter { it.kind == "PREFERENCE" }.map(::trackKey)
         // Previous versions may already have staged a profile-local ID for upload.
@@ -156,15 +162,65 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
                 stableId(accountId, "preference:v1:$serverId"), record.kind,
                 JsonObject(record.document + ("track_key" to JsonPrimitive(serverId))),
             )
-            normalized.merge(outgoing.recordId, outgoing, PortableAccountDataCodec::merge)
+            // A staged local alias can outlive a later unlike on its canonical track.
+            val current = if (datesOnly && serverId != null) dao.record(accountId, outgoing.recordId) else null
+            val resolved = if (current == null) outgoing else PortableAccountDataCodec.merge(outgoing, decode(current))
+            normalized.merge(resolved.recordId, resolved, PortableAccountDataCodec::merge)
         }
-        PortableUploadPage(normalized.values.toList(), through)
+        val result = normalized.values.filter { !datesOnly || "liked_at_ms" in it.document }
+        return PortableUploadPage(result, rows.last().revision)
     }
 
     private fun trackKey(record: PortableDataRecord): String = record.document.getValue("track_key").jsonPrimitive.content
 
-    suspend fun acknowledgeUpload(accountId: String, profileId: String, revision: Long, artistPreferences: Boolean = false): Unit = database.withWriteTransaction {
+    suspend fun acknowledgeUpload(accountId: String, profileId: String, revision: Long,
+        artistPreferences: Boolean = false, omittedWave: Boolean = false, omittedLikeDates: Boolean = false): Unit = database.withWriteTransaction {
         val state = cursor(accountId, profileId, if (artistPreferences) ARTIST_UPLOAD else UPLOAD)
+        if (omittedWave && dao.cursor(accountId, profileId, WAVE_RETRY)?.complete != false) {
+            dao.putCursor(PortableAccountCursorEntity(accountId, profileId, WAVE_RETRY, uploadedRevision = state.uploadedRevision))
+        }
+        if (omittedLikeDates) {
+            // Save the skipped interval atomically with the normal ACK. Later supported
+            // uploads and newly edited preferences must not enter this replay.
+            if (dao.cursor(accountId, profileId, LIKE_DATE_RETRY)?.complete != false) {
+                dao.putCursor(PortableAccountCursorEntity(accountId, profileId, LIKE_DATE_RETRY, uploadedRevision = state.uploadedRevision))
+            }
+            val last = cursor(accountId, profileId, LIKE_DATE_END)
+            dao.putCursor(last.copy(uploadedRevision = maxOf(last.uploadedRevision, revision)))
+        }
+        dao.putCursor(state.copy(uploadedRevision = maxOf(state.uploadedRevision, revision)))
+    }
+
+    internal suspend fun pendingLikeDatePage(accountId: String, profileId: String): PortableUploadPage? = database.withWriteTransaction {
+        val state = dao.cursor(accountId, profileId, LIKE_DATE_RETRY)?.takeUnless { it.complete } ?: return@withWriteTransaction null
+        val through = cursor(accountId, profileId, LIKE_DATE_END).uploadedRevision
+        val rows = dao.pendingLikeDatePage(accountId, state.uploadedRevision, through)
+        if (rows.isEmpty()) {
+            dao.putCursor(state.copy(complete = true))
+            return@withWriteTransaction null
+        }
+        normalizeUpload(accountId, profileId, rows, datesOnly = true)
+    }
+
+    internal suspend fun acknowledgeLikeDatePage(accountId: String, profileId: String, revision: Long): Unit = database.withWriteTransaction {
+        val state = cursor(accountId, profileId, LIKE_DATE_RETRY)
+        dao.putCursor(state.copy(uploadedRevision = maxOf(state.uploadedRevision, revision)))
+    }
+
+    /** A legacy Sona acknowledged the listen only. Replay its attribution after a capability upgrade. */
+    internal suspend fun pendingWavePage(accountId: String, profileId: String): PortableUploadPage? = database.withWriteTransaction {
+        val state = dao.cursor(accountId, profileId, WAVE_RETRY)?.takeUnless { it.complete } ?: return@withWriteTransaction null
+        val through = cursor(accountId, profileId, UPLOAD).uploadedRevision
+        val rows = dao.pendingWavePage(accountId, state.uploadedRevision, through)
+        if (rows.isEmpty()) {
+            dao.putCursor(state.copy(complete = true))
+            return@withWriteTransaction null
+        }
+        PortableUploadPage(rows.map(::decode), rows.last().revision)
+    }
+
+    internal suspend fun acknowledgeWavePage(accountId: String, profileId: String, revision: Long): Unit = database.withWriteTransaction {
+        val state = cursor(accountId, profileId, WAVE_RETRY)
         dao.putCursor(state.copy(uploadedRevision = maxOf(state.uploadedRevision, revision)))
     }
 
@@ -254,7 +310,9 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         val previous = dao.record(accountId, merged.recordId)
         if (previous?.contentHash == hash && previous.kind == merged.kind && copies.size <= 1) return
         val revision = Math.addExact(dao.latestRevision(accountId), 1)
-        dao.putRecord(PortableAccountRecordEntity(accountId, merged.recordId, merged.kind, PortableAccountDataCodec.canonical(merged.document), hash, revision))
+        val waveStart = if ("wave_activity" in merged.document) merged.document.getValue("started_at_ms").jsonPrimitive.long else null
+        dao.putRecord(PortableAccountRecordEntity(accountId, merged.recordId, merged.kind,
+            PortableAccountDataCodec.canonical(merged.document), hash, revision, waveStart))
         if (merged.kind == "LISTENING") {
             dao.removeMergedCopies(accountId, copies.map { it.recordId }.filter { it != merged.recordId })
             dao.putAliases(merged.document["event_ids"]!!.jsonArray.map { PortableListeningAliasEntity(accountId, it.jsonPrimitive.content, merged.recordId) })
@@ -265,6 +323,9 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         const val STANDALONE_PROFILE: String = "legacy-unscoped"
         internal const val PASS: String = "pass"
         internal const val UPLOAD: String = "upload"
+        private const val WAVE_RETRY: String = "wave-activity-retry"
+        private const val LIKE_DATE_RETRY = "like-date-retry"
+        private const val LIKE_DATE_END = "like-date-end"
         private const val ARTIST_UPLOAD: String = "artist-upload"
         private const val ARTIST_BACKFILL: String = "artist-preference-backfill"
         val localKinds: List<String> = listOf("LISTENING", "PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY", "TASTE")

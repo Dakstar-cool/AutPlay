@@ -23,7 +23,9 @@ class RoomSchemaExportTest {
             val expectedTables = when (version) {
                 8 -> APPROVED_TABLES + P09_TABLES + P10_TABLES
                 9 -> APPROVED_TABLES + P09_TABLES + P10_TABLES + P11_TABLES
-                15, 16 -> APPROVED_TABLES + P09_TABLES + P10_TABLES + P11_TABLES + P12_TO_P15_TABLES
+                15, 16 -> V15_TABLES
+                24 -> V24_TABLES
+                in 25..28 -> V24_TABLES + "recommendation_listen"
                 else -> APPROVED_TABLES
             }
             assertEquals(expectedTables, tableNames)
@@ -53,6 +55,11 @@ class RoomSchemaExportTest {
             9 to "f7764762cdc29efe25c285e53b0cce6c513dfba0e4a491dfc9ffd2bdcb915d62",
             15 to "23659cec8bc0df1acc7ce8bc6b561de22694f63d71f4b65602e31ac99efcfadd",
             16 to "e97b8b27b944f77dcd25ce76080ec13d3cfe593f4a2c235205c5b447fb56578d",
+            24 to "85aad2a863b1458bed61462594ae7713b082b6489450da092f4f10a44b0cf170",
+            25 to "7396037340a7a569c81b40bfcb6548e6c2604601b4768db998bbd791dcf3c2e7",
+            26 to "e063dea201356669a3ff98d0196bd7b9cf62268baa868b36000d6b134b04f19e",
+            27 to "5bb76de23a9c0f041289c3c4f467fa9aebe4157e77d5404d6dc29d102b937cbc",
+            28 to "96aaf786a14f24ba54aa1922016609899e06074d15db59f4624b1b45b8c64400",
         )
 
         val APPROVED_TABLES = setOf(
@@ -115,6 +122,22 @@ class RoomSchemaExportTest {
             "guest_room_projection",
             "guest_wave_preflight",
             "guest_wave_queue_projection",
+        )
+
+        val V15_TABLES = APPROVED_TABLES + P09_TABLES + P10_TABLES + P11_TABLES + P12_TO_P15_TABLES
+        val V24_TABLES = V15_TABLES + setOf(
+            "portable_account_scope",
+            "portable_account_record",
+            "portable_listening_alias",
+            "portable_account_cursor",
+            "portable_account_statistics",
+            "track_metadata_projection",
+            "metadata_artwork_cache",
+            "collection_preference_event",
+            "catalog_edition_track",
+            "catalog_page",
+            "listening_track_totals",
+            "portable_listening_pending",
         )
     }
 

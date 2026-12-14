@@ -43,9 +43,6 @@
     <string name="settings_account_check_failed">Could not verify the connection</string>
     <string name="settings_account_check_network">Could not complete the request. Check your connection and, if enabled, your VPN.</string>
     <string name="settings_account_service_unavailable">Service temporarily unavailable (HTTP 503). Try again later.</string>
-    <string name="home_recent_tracks">Recently played</string>
-    <string name="home_recent_additions">Recently added</string>
-    <string name="home_full_history">Full history</string>
     <string name="home_downloaded_tracks">Downloaded to this device</string>
     <string name="account_offline_password_invalid">The offline password is incorrect.</string>
     <string name="account_sign_in_check_credentials">Check your ID and password. For an account connected by phone QR, set up password sign-in on the connected phone first.</string>

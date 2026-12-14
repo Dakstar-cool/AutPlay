@@ -9,6 +9,18 @@ import org.junit.Test
 import java.util.UUID
 
 class ArtistRecordingsTest {
+    @Test fun catalogLinksKeepNamesakesAndUseEachValidArtistIdOnce() {
+        val members = kotlinx.serialization.json.Json.parseToJsonElement("""[
+            {"mbid":"${id(1)}","name":null},
+            {"mbid":"${id(1)}","name":"Same"},
+            {"mbid":"${id(1)}","name":"Alias"},
+            {"mbid":"${id(2)}","name":"Same"},
+            {"mbid":"${id(3)}","name":" "},
+            {"mbid":"bad","name":"AC/DC"}
+        ]""") as kotlinx.serialization.json.JsonArray
+        assertEquals(listOf(id(1) to "Same", id(2) to "Same"), performerLinks(members))
+    }
+
     @Test
     fun queueFollowsPopularRowsWithPublicLocalAndUnknownCounts() {
         val local = recording("local", "Welcome to Horrorwood", 14)
@@ -43,6 +55,22 @@ class ArtistRecordingsTest {
             listOf("tied", "local", "catalogue-only", "public-copy", "unknown"),
             artistPlaybackTrackIds(rows, available.filterNot { it.trackId == "public" }, state.publicCounts),
         )
+    }
+
+    @Test
+    fun catalogCountsAndPersonalPlaysStayDistinctAfterReloadAndWithIncompleteData() {
+        val known = recording("known", "Known", 12)
+        val local = recording("local", "Local", 7)
+        val zero = recording("zero", "Zero", 99)
+        val unknown = recording("unknown", "Unknown", 0)
+        val state = CoreProductDetailUiState(null, artistAppearances = listOf(unknown, local, zero, known),
+            libraryRecordings = mapOf(id(1) to known.displayKey, id(2) to zero.displayKey),
+            publicCounts = mapOf(id(1) to 19L), ranking = mapOf(zero.displayKey to 0L))
+        val rows = artistRecordings(state)
+        assertEquals(listOf(known, local, zero, unknown), rows.map { it.local })
+        assertEquals(listOf(19L, null, 0L, null), rows.map { it.publicCount })
+        assertEquals(listOf(12L, 7L, 99L, null), rows.map { it.personalCount })
+        assertEquals(rows, artistRecordings(state.copy(artistAppearances = state.artistAppearances.reversed())))
     }
 
     @Test
