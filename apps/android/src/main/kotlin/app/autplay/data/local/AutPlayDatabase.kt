@@ -236,7 +236,16 @@ abstract class AutPlayDatabase : RoomDatabase() {
         }
 
         /** Opens the non-destructive database with bundled SQLite, WAL, and all migrations. */
-        fun open(context: Context, name: String = DATABASE_NAME): AutPlayDatabase =
+        fun open(context: Context, name: String = DATABASE_NAME): AutPlayDatabase {
+            val check = if (name == DATABASE_NAME) ProfileUpgradeCheck.claim() else null
+            val app = context.applicationContext
+            return open(app, name, check, { check?.capture(app, it) }, { check?.capture(app, it, afterMigration = true) })
+        }
+
+        internal fun open(
+            context: Context, name: String, check: ProfileUpgradeSession?,
+            capture: suspend (SQLiteConnection) -> Unit, compare: suspend (SQLiteConnection) -> Unit,
+        ): AutPlayDatabase =
             Room.databaseBuilder<AutPlayDatabase>(
                 context = context.applicationContext,
                 name = context.getDatabasePath(name).absolutePath,
@@ -245,7 +254,26 @@ abstract class AutPlayDatabase : RoomDatabase() {
                 .setQueryCoroutineContext(Dispatchers.IO)
                 .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18)
                 .addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28)
+                .apply {
+                    if (check != null) {
+                        addMigrations(object : Migration(24, 28) {
+                            override suspend fun migrate(connection: SQLiteConnection) {
+                                check.observe { capture(connection) }
+                                // Keep all actual migration work outside the optional diagnostic guard.
+                                MIGRATION_24_25.migrate(connection)
+                                MIGRATION_25_26.migrate(connection)
+                                MIGRATION_26_27.migrate(connection)
+                                MIGRATION_27_28.migrate(connection)
+                                check.observe { compare(connection) }
+                            }
+                        })
+                    }
+                }
                 .addCallback(object : Callback() {
+                    override suspend fun onOpen(connection: SQLiteConnection) {
+                        check?.opened()
+                    }
+
                     override suspend fun onCreate(connection: SQLiteConnection) {
                         installHistoryRetention(connection, retainActivities = true)
                     }

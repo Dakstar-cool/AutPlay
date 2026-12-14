@@ -176,20 +176,44 @@ class AutPlayPlaybackService : MediaSessionService() {
         // The system player and headset can use either Media3 command. Intercept the
         // actual player call, after controller authorization, instead of guessing from a seek.
         val sessionPlayer = object : ForwardingPlayer(player) {
+            // COMMAND_PLAY_PAUSE alone cannot distinguish a second pause from a new play.
+            // Keep the command in Media3's queue and check the grant at the actual play call.
+            override fun play() {
+                if (accountSignedOut != false) return
+                if (onlinePlayback.needsPlaybackGrant() ||
+                    (onlinePlayback.requiresAuthorization() && missingWaveAudio())) {
+                    onlinePlayback.start()
+                } else if (!resumeEndedWave()) {
+                    super.play()
+                }
+            }
+
+            override fun pause() {
+                onlinePlayback.cancelStart()
+                waveAdvancePastMissingEntry = null
+                super.pause()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                if (playWhenReady) play() else pause()
+            }
+
+            override fun seekToDefaultPosition() {
+                // handlePlayButtonAction seeks to the beginning before play on an ended item.
+                // A personal wave continues at the tail instead of replaying the last entry.
+                if (playbackState == Player.STATE_ENDED &&
+                    PersonalWaveSession.isPersonalQueue(restored?.snapshot?.sourceContextId)) return
+                super.seekToDefaultPosition()
+            }
+
             override fun seekToNextMediaItem() = seekManualNext()
             override fun seekToNext() = seekManualNext(allowLiveEdge = true)
         }
         mediaSession = MediaSession.Builder(this, sessionPlayer)
             .setSessionActivity(PlaybackNotification.sessionActivity(this))
             .setMediaButtonPreferences(PlaybackNotification.buttons(this, null, null, false))
-            .setCallback(AutPlaySessionCallback(packageName, ::handleNotificationFeedback, canUseAccount = { accountSignedOut == false },
-                interceptEndedPlay = {
-                    if (!player.playWhenReady && onlinePlayback.requiresAuthorization()) {
-                        onlinePlayback.start()
-                        true
-                    } else resumeEndedWave()
-                }) { command ->
-                if (command == Player.COMMAND_STOP || (command == Player.COMMAND_PLAY_PAUSE && player.playWhenReady)) {
+            .setCallback(AutPlaySessionCallback(packageName, ::handleNotificationFeedback, canUseAccount = { accountSignedOut == false }) { command ->
+                if (command == Player.COMMAND_STOP) {
                     onlinePlayback.cancelStart()
                     waveAdvancePastMissingEntry = null
                 }
@@ -1658,9 +1682,12 @@ class AutPlayPlaybackService : MediaSessionService() {
         if (changed) publishRuntimeState()
     }
 
+    private fun missingWaveAudio(): Boolean =
+        currentUnavailableReason().isMissingPlaybackAudio() &&
+            PersonalWaveSession.isPersonalQueue(restored?.snapshot?.sourceContextId)
+
     private fun resumeSelectedTrack() {
-        if (currentUnavailableReason().isMissingPlaybackAudio() &&
-            PersonalWaveSession.isPersonalQueue(restored?.snapshot?.sourceContextId)) {
+        if (missingWaveAudio()) {
             if (advancePastMissingWaveSource()) player.playWhenReady = true
             return
         }
@@ -1772,15 +1799,19 @@ class AutPlayPlaybackService : MediaSessionService() {
                     latest.serverBaseUrl != settings.serverBaseUrl || latest.streamBaseUrl != settings.streamBaseUrl ||
                     latest.m5Binding?.bindingCommitId != settings.m5Binding?.bindingCommitId) return@withLock
 
+                val appendCheck = app.autplay.data.local.ProfileUpgradeCheck.beginExtension()
                 val additions = persistence.extendWave(
                     queue.snapshot.queueSnapshotId, queue.entries.last().queueEntryId, queue.entries.size, binding,
-                    app.autplay.myWaveNetworkAvailable(applicationContext), remote,
+                    app.autplay.myWaveNetworkAvailable(applicationContext), remote, appendCheck,
                 )
                 val advanceFromMissing = waveAdvancePastMissingEntry != null &&
                     waveAdvancePastMissingEntry == player.currentMediaItem?.mediaId &&
                     currentUnavailableReason().isMissingPlaybackAudio() && !hasDifferentSuccessor()
                 waveAdvancePastMissingEntry = null
                 if (additions.isEmpty()) return@withLock
+                if (appendCheck != null) {
+                    app.autplay.data.local.ProfileUpgradeCheck.extended(AutPlayRuntime.database(applicationContext), latest, appendCheck)
+                }
                 val updated = active.copy(entries = active.entries + additions)
                 restored = updated
                 queueEntryIndices = updated.entries.mapIndexed { i, entry -> entry.queueEntryId to i }.toMap()
@@ -2126,13 +2157,11 @@ internal class AutPlaySessionCallback(
         Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
     },
     private val canUseAccount: () -> Boolean = { true },
-    private val interceptEndedPlay: () -> Boolean = { false },
     private val onPlayerCommand: (Int) -> Unit = {},
 ) : MediaSession.Callback {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onPlayerCommandRequest(session: MediaSession, controller: MediaSession.ControllerInfo, playerCommand: Int): Int {
         if (!canUseAccount() || !isControllerAllowed(controller.packageName, controller.isTrusted)) return SessionError.ERROR_PERMISSION_DENIED
-        if (playerCommand == Player.COMMAND_PLAY_PAUSE && interceptEndedPlay()) return SessionResult.RESULT_INFO_SKIPPED
         onPlayerCommand(playerCommand)
         return SessionResult.RESULT_SUCCESS
     }

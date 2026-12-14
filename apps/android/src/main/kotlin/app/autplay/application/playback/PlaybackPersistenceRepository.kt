@@ -243,6 +243,7 @@ class PlaybackPersistenceRepository(
     internal suspend fun extendWave(
         snapshotId: String, lastEntry: String, size: Int, binding: ClientEventBinding?, online: Boolean,
         remote: ServerRecommendationResult? = null,
+        appendCheck: app.autplay.data.local.WaveAppendCheck? = null,
     ): List<QueueEntryEntity> =
         database.withWriteTransaction {
             val dao = database.queueDao()
@@ -296,7 +297,19 @@ class PlaybackPersistenceRepository(
             val additions = next.take(minOf(20, MAX_QUEUE_ENTRIES - size)).mapIndexed { index, entry ->
                 queueEntry(snapshotId, entry, size + index, now)
             }
-            if (additions.isNotEmpty()) dao.insertEntries(additions)
+            if (additions.isNotEmpty()) {
+                dao.insertEntries(additions)
+                if (appendCheck != null) {
+                    // This indexed read is opt-in. The normal append must not depend on diagnostic success.
+                    appendCheck.unchanged = try {
+                        dao.activeSnapshotOnce() == snapshot
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
             additions
         }
 

@@ -136,6 +136,9 @@ class YtDlpProvider:
         }
         if source:
             request["source_url"] = source.url
+        elif self.name == "yt_dlp" and item.catalogue_id is not None:
+            request["recording_mbid"] = item.catalogue_id
+            request["album"] = item.album
         if self._client_id:
             request["soundcloud_client_id"] = self._client_id
         if proxy_url is not None:

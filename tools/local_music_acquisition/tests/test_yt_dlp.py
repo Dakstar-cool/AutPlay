@@ -5,16 +5,48 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from local_music_acquisition.models import PlaylistItem, ProviderFailure, ProviderMiss
+from local_music_acquisition.playlist import CATALOGUE_HEADER, parse_playlist
 from local_music_acquisition.providers._yt_dlp_worker import _find_exact, _find_with_metadata
+from local_music_acquisition.providers.music_sites import BandcampProvider
 from local_music_acquisition.providers.yt_dlp import (
     YtDlpProvider,
     _terminate_process_tree,
     candidate_matches,
 )
+from local_music_acquisition.source_catalog import ReviewedSource
+
+
+@pytest.mark.parametrize("route", ["catalogue", "direct", "playlist", "bandcamp"])
+def test_catalogue_context_reaches_only_unpinned_youtube_search(
+    route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording = "cff27eab-95fb-409c-93ec-9374af2c01fe"
+    payload = f"{CATALOGUE_HEADER}\n{recording}\tArtist\tSong\tEdition\t233000\n"
+    item = parse_playlist(payload.encode()).rows[0]
+    assert item.catalogue_id == recording
+    if route == "playlist":
+        item = PlaylistItem(1, "Artist", "Song", "Edition")
+    sources = Mock()
+    link = ReviewedSource("yt_dlp", "https://youtu.be/abcdefghijk", 233, "test")
+    sources.find.return_value = link if route == "direct" else None
+    provider = (BandcampProvider if route == "bandcamp" else YtDlpProvider)(source_catalog=sources)
+    worker = Mock(return_value={"status": "miss", "code": "exact_match_not_found"})
+    monkeypatch.setattr(provider, "_call_worker", worker)
+    with pytest.raises(ProviderMiss):
+        provider.acquire(item, tmp_path)
+    request = worker.call_args.args[0]
+    if route == "catalogue":
+        assert request["recording_mbid"] == recording
+        assert request["album"] == "Edition"
+    else:
+        assert "recording_mbid" not in request and "album" not in request
+    if route == "direct":
+        assert request["source_url"] == link.url
 
 
 def test_candidate_match_accepts_only_exact_artist_and_title() -> None:

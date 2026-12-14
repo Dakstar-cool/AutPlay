@@ -1,0 +1,21 @@
+<resources>
+    <string name="upgrade_check_title">Check the update on this phone</string>
+    <string name="upgrade_check_prompt">Compare the paused queue, position and listening history before and after the update. The check runs in memory and sends nothing. Normal account sync still works. View results in Settings → Diagnostics for up to 15 minutes while the app runs.</string>
+    <string name="upgrade_check_start">Check and open</string>
+    <string name="upgrade_check_open">Open AutPlay</string>
+    <string name="upgrade_check_cancel">Cancel</string>
+    <string name="upgrade_check_late">The app has already opened the database. The original state is unavailable for comparison.</string>
+    <string name="upgrade_check_local">Local comparison only. Results last up to 15 minutes. Keep playback paused until sync completes.</string>
+    <string name="upgrade_check_migration">Database upgrade</string>
+    <string name="upgrade_check_queue">Queue and position</string>
+    <string name="upgrade_check_history">Listening history</string>
+    <string name="upgrade_check_sync">After account sync</string>
+    <string name="upgrade_check_repeat">History on the next sync</string>
+    <string name="upgrade_check_extension">Wave continuation</string>
+    <string name="upgrade_check_waiting">pending</string>
+    <string name="upgrade_check_match">verified</string>
+    <string name="upgrade_check_unavailable">unavailable</string>
+    <string name="upgrade_check_inconclusive">could not verify</string>
+    <string name="upgrade_check_row">%1$s — %2$s</string>
+    <string name="upgrade_check_stop">Stop and clear results</string>
+</resources>

@@ -54,6 +54,11 @@ internal class OnlinePlaybackDevice(
     fun requiresAuthorization(): Boolean =
         connected() && queueId() != null && binding()?.let { it != unsupported } == true
 
+    // A valid grant lets the session execute the original play command. Returning SKIPPED
+    // after playing synchronously can leave the requesting controller at the paused position.
+    fun needsPlaybackGrant(): Boolean =
+        requiresAuthorization() && binding()?.let { !lease.validFor(it) } == true
+
     fun start(action: () -> Unit = play) {
         val owner = binding()
         val snapshot = queueId()

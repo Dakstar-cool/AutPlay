@@ -290,6 +290,15 @@ class LongQueueDeviceTest {
     }
 
     private suspend fun verifyPaused(i: Int, row: JSONObject) {
+        val online = args.getString("verifyOnlineResume") == "true"
+        if (online) {
+            // Pause just after a successful heartbeat, away from the next lease release.
+            val start = stream.report().getInt("qaCheckpoints")
+            fixture.await("online checkpoint before pause", 5_000) {
+                stream.report().getInt("qaCheckpoints") > start
+            }
+            row.put("leaseBeforePause", stream.report())
+        }
         fixture.main { controller.pause() }
         fixture.await("pause reaches service and session") {
             fixture.main { service?.isPlaying == false && !controller.playWhenReady &&
@@ -305,6 +314,54 @@ class LongQueueDeviceTest {
             listOf("service", "controller", "system").all { abs(second.getLong(it) - first.getLong(it)) <= 150 })
         fixture.main { controller.play() }
         progress(i, row, "resumed")
+        if (online) {
+            val after = stream.report()
+            row.put("leaseAfterResume", after)
+            val before = row.getJSONObject("leaseBeforePause")
+            check(after.getInt("qaGrants") == before.getInt("qaGrants") && before.getInt("qaGrants") > 0)
+            check(after.getInt("qaReleases") == before.getInt("qaReleases"))
+        }
+    }
+
+    private suspend fun verifyDelayedGrant(i: Int, row: JSONObject) {
+        val before = stream.report()
+        fixture.main { controller.pause() }
+        fixture.await("release on a longer pause", 6_000) {
+            stream.report().getInt("qaReleases") > before.getInt("qaReleases") &&
+                platform.playbackState?.state == PlaybackState.STATE_PAUSED
+        }
+        val paused = sample(i)
+        fixture.main {
+            controller.pause()
+            controller.playWhenReady = false
+        }
+        delay(400)
+        val repeated = stream.report()
+        check(repeated.getInt("qaGrants") == before.getInt("qaGrants"))
+        check(fixture.main { service?.playWhenReady == false && !controller.playWhenReady })
+        stream.holdNextGrant()
+        try {
+            fixture.main { controller.play() }
+            fixture.await("blocked acquire", 3_000) { stream.holdEntered.count == 0L }
+            fixture.main { controller.pause() }
+            delay(350)
+        } finally {
+            stream.allowGrant()
+        }
+        fixture.await("delayed reply sent", 3_000) {
+            stream.report().getInt("qaGrants") > before.getInt("qaGrants")
+        }
+        delay(600)
+        val cancelled = sample(i)
+        check(fixture.main { service?.playWhenReady == false && !controller.playWhenReady })
+        check(platform.playbackState?.state == PlaybackState.STATE_PAUSED)
+        check(abs(cancelled.getLong("service") - paused.getLong("service")) <= 150)
+        check(stream.report().getInt("qaGrants") == before.getInt("qaGrants") + 1)
+        row.put("repeatedPause", repeated).put("cancelledGrant", cancelled)
+        fixture.main { controller.playWhenReady = true }
+        progress(i, row, "reacquired")
+        check(stream.report().getInt("qaGrants") == before.getInt("qaGrants") + 2)
+        row.put("afterReacquire", stream.report())
     }
 
     private suspend fun background(scenario: ActivityScenario<MainActivity>, i: Int, row: JSONObject) {
@@ -456,7 +513,7 @@ class LongQueueDeviceTest {
             fixture.main { AutPlayPlaybackService.qaPlayerObserver = observer }
             report.put("lockRequested", lockRequested)
             publish("starting", index)
-            stream.install()
+            stream.install(online = args.getString("verifyOnlineResume") == "true")
             settings.mutate { it.copy(onboardingRevision = CURRENT_ONBOARDING_REVISION,
                 pendingPublicId = "queue_fixture", appLanguage = AppLanguage.English.storedValue) }
             fixture.start(List(COUNT) { if (it == STREAM) "vault" else "readable" }) { seed() }
@@ -500,6 +557,10 @@ class LongQueueDeviceTest {
                     if (i == 5) {
                         stage = "pause"
                         verifyPaused(i, row)
+                    }
+                    if (i == 19 && args.getString("verifyOnlineResume") == "true") {
+                        stage = "delayedGrant"
+                        verifyDelayedGrant(i, row)
                     }
                     publish("playing", i)
                     stage = "advance"

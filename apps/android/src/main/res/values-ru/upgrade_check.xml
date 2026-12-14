@@ -1,0 +1,21 @@
+<resources>
+    <string name="upgrade_check_title">Проверка обновления на телефоне</string>
+    <string name="upgrade_check_prompt">Сверить очередь на паузе, позицию и историю до и после обновления? Проверка проходит в памяти телефона и ничего не отправляет. Обычная синхронизация аккаунта продолжит работать. Результаты доступны в настройках в разделе диагностики до 15 минут, пока приложение работает.</string>
+    <string name="upgrade_check_start">Проверить и открыть</string>
+    <string name="upgrade_check_open">Открыть AutPlay</string>
+    <string name="upgrade_check_cancel">Отмена</string>
+    <string name="upgrade_check_late">Приложение уже открыло базу. Исходное состояние для сравнения недоступно.</string>
+    <string name="upgrade_check_local">Сверка выполняется на телефоне. Результаты доступны до 15 минут. Оставьте плеер на паузе до завершения синхронизации.</string>
+    <string name="upgrade_check_migration">Обновление базы</string>
+    <string name="upgrade_check_queue">Очередь и позиция</string>
+    <string name="upgrade_check_history">История прослушивания</string>
+    <string name="upgrade_check_sync">После синхронизации</string>
+    <string name="upgrade_check_repeat">История при повторном обмене</string>
+    <string name="upgrade_check_extension">Продолжение волны</string>
+    <string name="upgrade_check_waiting">ожидание</string>
+    <string name="upgrade_check_match">проверено</string>
+    <string name="upgrade_check_unavailable">нет данных</string>
+    <string name="upgrade_check_inconclusive">не удалось подтвердить</string>
+    <string name="upgrade_check_row">%1$s — %2$s</string>
+    <string name="upgrade_check_stop">Остановить и удалить результаты</string>
+</resources>

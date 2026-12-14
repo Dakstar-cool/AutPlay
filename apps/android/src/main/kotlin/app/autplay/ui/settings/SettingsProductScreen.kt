@@ -268,6 +268,9 @@ internal fun SettingsProductScreen(
             }
         }
         UiDestination.SettingsDiagnostics -> Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            val check = app.autplay.data.local.ProfileUpgradeCheck
+            val status by check.state.collectAsState()
+            if (status.enabled) SettingsPageSurface { UpgradeCheckResults(status, check::stop) }
             SettingsPageSurface {
                 key(settings.activeServerProfileId, settings.activeUserId, checkConnection != null) {
                     AccountConnectionCheck(checkConnection, lastSyncAtMs) { onNavigate(UiDestination.SettingsAccount) }

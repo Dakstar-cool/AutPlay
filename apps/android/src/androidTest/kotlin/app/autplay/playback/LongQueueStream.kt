@@ -45,10 +45,43 @@ internal class LongQueueStream(
 
     private fun elapsed() = SystemClock.elapsedRealtime() - started
 
-    suspend fun install() {
+    private val grants = AtomicInteger()
+    private val holdNext = java.util.concurrent.atomic.AtomicBoolean()
+    private val grantGate = CountDownLatch(1)
+    val holdEntered = CountDownLatch(1)
+    fun holdNextGrant() { check(holdNext.compareAndSet(false, true)) }
+    fun allowGrant() = grantGate.countDown()
+    private val leaseChecks = AtomicInteger()
+    private val releases = AtomicInteger()
+    private val leasePath = "/api/v1/online-playback"
+    suspend fun install(online: Boolean = false) {
         require(audio.size > 96_044) // More than six seconds of mono PCM16 at 8 kHz.
         fixture.vaultServer(object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.requestUrl?.encodedPath == leasePath) {
+                    if (request.method == "GET") return MockResponse().setBody("""{"state":"idle"}""")
+                    if (request.method != "POST") return MockResponse().setResponseCode(405)
+                    val body = JSONObject(request.body.readUtf8())
+                    when (body.optString("action")) {
+                        "acquire" -> {
+                            if (holdNext.compareAndSet(true, false)) {
+                                holdEntered.countDown()
+                                check(grantGate.await(3, TimeUnit.SECONDS))
+                            }
+                            grants.incrementAndGet()
+                        }
+                        "checkpoint" -> {
+                            if (body.optString("lease_id") != "fixture") return MockResponse().setResponseCode(400)
+                            leaseChecks.incrementAndGet()
+                        }
+                        "release" -> {
+                            releases.incrementAndGet()
+                            return MockResponse().setBody("""{"state":"idle"}""")
+                        }
+                        else -> return MockResponse().setResponseCode(400)
+                    }
+                    return MockResponse().setBody("""{"state":"granted","lease_id":"fixture","lease_ms":60000}""")
+                }
                 if (request.requestUrl?.encodedPath != path) return MockResponse().setResponseCode(404)
                 if (request.method == "HEAD") {
                     heads.incrementAndGet()
@@ -81,7 +114,7 @@ internal class LongQueueStream(
                 }
                 return audioResponse(request, audio)
             }
-        })
+        }, if (online) setOf(leasePath) else emptySet())
     }
 
     /** Called during the first seconds of this item. Never send a transport command here. */
@@ -149,6 +182,7 @@ internal class LongQueueStream(
         .put("playWhenReady", player.playWhenReady).put("error", player.playerError?.errorCode ?: 0)
 
     fun report(): JSONObject = JSONObject()
+        .put("qaGrants", grants.get()).put("qaCheckpoints", leaseChecks.get()).put("qaReleases", releases.get())
         .put("index", index).put("cutBytes", CUT).put("sizeBytes", audio.size)
         .put("heads", heads.get()).put("gets", gets.get()).put("ranges", JSONArray(ranges))
         .put("openedMs", openedMs).put("rangeMs", rangeMs).put("bufferingMs", bufferingMs)

@@ -1,4 +1,4 @@
-"""Immutable top-five Internet lookup and durable explicit candidate acquisition."""
+"""Immutable Internet lookup and durable explicit candidate acquisition."""
 
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ from autplay.adapters.postgresql.vault_track_match import (
 )
 from autplay.application.job_worker import JobExecutionContext, JobLeaseLost, JobResourceWait
 from autplay.application.music_library import MusicError, MusicLibraryService
+from autplay.application.source_selection import ReleaseLookup, ranked_sources
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.vault_uploads import VaultNotFoundError, VaultPrincipal
 from autplay.domain.acquisition_policy import (
@@ -82,11 +83,14 @@ class InternetMusicService:
         sessions: sessionmaker[Session],
         vault: Any,
         provider: InternetMusicProvider | None = None,
+        *,
+        release_lookup: ReleaseLookup | None = None,
     ) -> None:
         self.sessions = sessions
         self.vault = vault
         self.library = MusicLibraryService(sessions, vault)
-        self.provider = provider or InternetMusicProvider()
+        self.provider = provider or InternetMusicProvider(release_details=True)
+        self.release_lookup = release_lookup
 
     def search(
         self,
@@ -99,6 +103,7 @@ class InternetMusicService:
         if not 1 <= len(query) <= 200:
             raise MusicError("music_query_invalid", "Enter a music query.", 422)
         performance = None
+        card = None
         with self.sessions() as session:
             row = session.get(InternetSearchRow, operation_id)
             if row is not None:
@@ -150,6 +155,7 @@ class InternetMusicService:
                         measured_duration_ms=item["duration_ms"],
                     )
                 ]
+            candidates = ranked_sources(candidates, card, principal, self.release_lookup)
         except Exception as error:
             raise MusicError(
                 "music_search_unavailable",

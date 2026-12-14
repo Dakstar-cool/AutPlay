@@ -18,9 +18,9 @@ from yt_dlp import YoutubeDL
 from yt_dlp.globals import plugin_dirs
 from yt_dlp.utils import DownloadError
 
-from ..acquisition_policy import track_review_reasons
+from ..acquisition_policy import album_edit_conflict, track_review_reasons
 from ..audio_validation import audio_duration
-from ..matching import SEARCH_LIMIT
+from ..matching import SEARCH_LIMIT, normalize
 from ..preflight import node_status
 from ..source_catalog import track_url
 from ..source_metadata import yt_dlp_metadata
@@ -131,23 +131,126 @@ def _find_exact(entries: object, *, artist: str, title: str) -> dict[str, object
     return None
 
 
+def _audio_metric(value: object) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf"):
+        return value
+    return 0
+
+
+def _search_rank(
+    detail: dict[str, object],
+    *,
+    artist: str,
+    title: str,
+    recording_mbid: str | None,
+    album: str | None,
+) -> tuple[float, ...] | None:
+    # Rank only evidence that survives the same validation as the acquisition receipt.
+    metadata = yt_dlp_metadata(detail, provider="yt_dlp") or {}
+    fields, ids = metadata.get("fields"), metadata.get("external_ids")
+    if (
+        not isinstance(fields, dict)
+        or not isinstance(ids, dict)
+        or not fields.get("album")
+        or not candidate_matches(
+            {"artist": fields.get("artist"), "track": fields.get("title")},
+            artist=artist,
+            title=title,
+        )
+    ):
+        return None
+
+    requested_album = ""
+    if recording_mbid is not None:
+        # A recording may occur on several releases. Reject a conflicting recording
+        # or arrangement, then prefer the requested edition over other publications.
+        if fields.get("mb_recording_id", recording_mbid) != recording_mbid or album_edit_conflict(
+            fields["album"], title, album
+        ):
+            return None
+        requested_album = normalize(album or "")
+
+    def same_artist(value: object) -> bool:
+        return candidate_matches(
+            {"artist": value, "track": fields["title"]}, artist=artist, title=title
+        )
+
+    # yt-dlp collapses artist and ordinary badges. A verified channel associated
+    # with the artist is supporting evidence only, never proof of official status.
+    channel, artist_id = detail.get("channel_id"), ids.get("native_artist_id")
+    linked = (
+        detail.get("channel_is_verified") is True
+        and isinstance(channel, str)
+        and re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel) is not None
+        and (channel == artist_id if artist_id else same_artist(detail.get("channel")))
+    )
+    # The search pass selects the same audio-only format as the download pass.
+    return (
+        int(bool(requested_album) and normalize(fields["album"]) == requested_album),
+        int(recording_mbid is not None and fields.get("mb_recording_id") == recording_mbid),
+        int("isrc" in ids or "mb_recording_id" in fields),
+        int("native_album_id" in ids or "mb_release_id" in fields),
+        int(bool(artist_id)),
+        int(linked),
+        int(same_artist(fields.get("album_artist"))),
+        int("release_date" in fields) + int("track_number" in fields),
+        _audio_metric(detail.get("abr")),
+        _audio_metric(detail.get("asr")),
+        _audio_metric(detail.get("audio_channels")),
+    )
+
+
 def _find_with_metadata(
-    ydl: Any, entries: object, *, artist: str, title: str
+    ydl: Any,
+    entries: object,
+    *,
+    artist: str,
+    title: str,
+    expected_duration_seconds: object = None,
+    recording_mbid: str | None = None,
+    album: str | None = None,
 ) -> dict[str, object] | None:
     if not isinstance(entries, list):
         return None
+    best = protected = None
+    best_rank: tuple[float, ...] = ()
+    error = None
+    seen: set[str] = set()
     for entry in entries[:5]:
         if not isinstance(entry, dict) or entry.get("ie_key") != "Youtube":
             continue
         video_id = entry.get("id")
-        if not isinstance(video_id, str) or not _VIDEO_ID.fullmatch(video_id):
+        if not isinstance(video_id, str) or not _VIDEO_ID.fullmatch(video_id) or video_id in seen:
             continue
-        detail = _find_url(
-            ydl, f"https://www.youtube.com/watch?v={video_id}", artist=artist, title=title
+        seen.add(video_id)
+        try:
+            detail = _find_url(
+                ydl, f"https://www.youtube.com/watch?v={video_id}", artist=artist, title=title
+            )
+        except DownloadError as exc:
+            error = exc
+            continue
+        if detail is None:
+            continue
+        if detail.get("has_drm"):
+            protected = detail
+            continue
+        # Match the catalogue queue's two-second limit before downloading.
+        if expected_duration_seconds is not None and not (
+            isinstance(expected_duration_seconds, (int, float))
+            and not isinstance(expected_duration_seconds, bool)
+            and expected_duration_seconds > 0
+            and abs(_audio_metric(detail["duration"]) - expected_duration_seconds) <= 2
+        ):
+            continue
+        rank = _search_rank(
+            detail, artist=artist, title=title, recording_mbid=recording_mbid, album=album
         )
-        if detail is not None:
-            return detail
-    return None
+        if rank is not None and rank > best_rank:
+            best, best_rank = detail, rank
+    if best is None and protected is None and error is not None:
+        raise error
+    return best or protected
 
 
 def _find_url(ydl: Any, url: str, *, artist: str, title: str) -> dict[str, object] | None:
@@ -202,17 +305,35 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
     source_url = request.get("source_url")
     if "source_url" in request and track_url(source_url, "yt_dlp") is None:
         return {"status": "failed", "code": "source_url_invalid"}
+    recording_mbid = request.get("recording_mbid") if source_url is None else None
+    album = request.get("album") if recording_mbid is not None else None
+    if album is not None and not isinstance(album, str):
+        return {"status": "failed", "code": "request_invalid"}
+    if recording_mbid is not None and (
+        not isinstance(recording_mbid, str)
+        or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", recording_mbid)
+    ):
+        return {"status": "failed", "code": "request_invalid"}
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         return {"status": "failed", "code": "ffmpeg_unavailable"}
     node = node_status()
     if node != "configured":
         return {"status": "failed", "code": node}
 
+    audio_format = (
+        "bestaudio[protocol=https]/bestaudio[protocol=http]/"
+        "bestaudio[protocol=m3u8_native]/bestaudio[protocol=http_dash_segments]"
+        if request.get("proxy_url")
+        else "bestaudio"
+    )
     search_options = _options(request.get("proxy_url")) | {
         "extract_flat": "in_playlist",
         "playlistend": SEARCH_LIMIT,
         "skip_download": True,
     }
+    if source_url is None:
+        # Select the actual audio stream in metadata without probing media URLs.
+        search_options.update({"format": audio_format, "check_formats": False})
     try:
         with YoutubeDL(search_options) as ydl:
             if isinstance(source_url, str):
@@ -229,6 +350,9 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
                     search.get("entries") if isinstance(search, dict) else None,
                     artist=artist,
                     title=title,
+                    expected_duration_seconds=request.get("expected_duration_seconds"),
+                    recording_mbid=recording_mbid,
+                    album=album,
                 )
     except DownloadError:
         return {"status": "failed", "code": "search_failed"}
@@ -247,12 +371,7 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="local-music-ytdlp-") as temporary_value:
         temporary = Path(temporary_value)
         download_options = _options(request.get("proxy_url")) | {
-            "format": (
-                "bestaudio[protocol=https]/bestaudio[protocol=http]/"
-                "bestaudio[protocol=m3u8_native]/bestaudio[protocol=http_dash_segments]"
-                if request.get("proxy_url")
-                else "bestaudio"
-            ),
+            "format": audio_format,
             "outtmpl": str(temporary / "%(id)s.%(ext)s"),
             "max_filesize": max_bytes,
             "overwrites": False,
@@ -271,6 +390,19 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
                 downloaded_info = ydl.process_ie_result(selected, download=True)
         except DownloadError:
             return {"status": "failed", "code": "download_failed"}
+        if recording_mbid is not None and (
+            not isinstance(downloaded_info, dict)
+            or downloaded_info.get("id") != video_id
+            or _search_rank(
+                downloaded_info,
+                artist=artist,
+                title=title,
+                recording_mbid=recording_mbid,
+                album=album,
+            )
+            is None
+        ):
+            return {"status": "miss", "code": "exact_match_not_found"}
         candidates = [
             path for path in temporary.iterdir() if path.is_file() and path.suffix == ".mp3"
         ]

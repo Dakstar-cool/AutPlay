@@ -623,6 +623,22 @@ class MusicDiscoveryService:
             schedule=schedule,
         )
 
+    def recording_sources(self, principal: Principal, recording: UUID) -> dict[str, object]:
+        """One cached public recording lookup only when admitted sources compete."""
+        if self.read_public is None:
+            return {}
+        url = (
+            f"https://musicbrainz.org/ws/2/recording/{recording}"
+            "?inc=artist-credits+url-rels+releases+release-groups&fmt=json"
+        )
+
+        def lookup() -> dict[str, object]:
+            return self._public_document(principal, url)
+
+        if self.page_cache is None:
+            return lookup()
+        return self.page_cache.read(f"musicbrainz:source-v1:{recording}", lookup)
+
     def official_recordings(self, principal: Principal, recordings: list[UUID]) -> set[str]:
         """Check one discography page by recording ID. Missing release evidence is neutral."""
         if not recordings or self.read_public is None:

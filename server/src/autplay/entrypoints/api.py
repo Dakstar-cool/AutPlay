@@ -456,7 +456,9 @@ def create_app(
         )
     )
     internet_sources = InternetMusicService(
-        sessionmaker(engine, class_=Session, expire_on_commit=False), uploads
+        sessionmaker(engine, class_=Session, expire_on_commit=False),
+        uploads,
+        release_lookup=music_discovery.recording_sources if music_discovery else None,
     )
     catalogue_acquisition = (
         AcquisitionControlService(

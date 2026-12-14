@@ -68,7 +68,16 @@ def test_resume_deduplicates_rows_and_verifies_real_audio(tmp_path: Path, audio:
     assert str(tmp_path) not in json.dumps(second)
 
 
-def test_catalogue_job_rejects_mismatched_download_before_publishing(tmp_path, audio):
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"title": "Other"},
+        {"album": "Karaoke"},
+        {"album": "Album (Sped Up)"},
+        {"mb_recording_id": "cff27eab-95fb-409c-93ec-9374af2c01fe"},
+    ],
+)
+def test_catalogue_job_rejects_mismatched_download_before_publishing(tmp_path, audio, mismatch):
     recording = str(uuid4())
     root, output = setup_queue(
         tmp_path,
@@ -80,7 +89,7 @@ def test_catalogue_job_rejects_mismatched_download_before_publishing(tmp_path, a
     first, second = Provider(audio), Provider(audio)
     first.name = "jamendo"
     first.source_metadata = native_metadata(
-        first.name, "11", {"title": "Other", "artist": "Artist"}
+        first.name, "11", {"title": "Track", "artist": "Artist"} | mismatch
     )
     second.name = "soundcloud"
     second.source_metadata = native_metadata(
@@ -102,6 +111,11 @@ def test_catalogue_job_rejects_mismatched_download_before_publishing(tmp_path, a
     write_json(manifest_path, manifest)
     assert queue.catalogue_pass_receipts(root, output=output)[recording] == expected
     assert next((output / "tracks").glob("*/soundcloud/track.wav")).read_bytes() == audio
+    receipt_path = next(output.glob("tracks/*/receipt.json"))
+    receipt = read_json(receipt_path)
+    receipt["source_metadata"]["fields"].update(mismatch)
+    write_json(receipt_path, receipt)
+    assert not queue.catalogue_pass_receipts(root, output=output)
 
 
 def test_native_evidence_survives_atomic_receipt_restart_without_redownload(tmp_path, audio):

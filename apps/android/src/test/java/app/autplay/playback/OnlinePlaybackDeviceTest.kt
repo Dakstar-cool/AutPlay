@@ -217,6 +217,38 @@ class OnlinePlaybackDeviceTest {
         } finally { scope.cancel() }
     }
 
+    @Test fun onlyAnUnexpiredGrantForThisOwnerAllowsDirectSessionResume() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            var owner = binding(1)
+            var now = 100L
+            var starts = 0
+            var requests = 0
+            val granted = CompletableDeferred<Unit>()
+            val device = OnlinePlaybackDevice(scope, { owner }, { uuid(20) }, { true },
+                { now }, { false }, {}, { starts++; granted.complete(Unit) }, { null }, { _, _ -> false },
+                { _, _, _, _ ->
+                    requests++
+                    OnlinePlaybackReply("granted", null, uuid(3), 12_000, null)
+                }, {},
+            )
+            assertTrue(device.needsPlaybackGrant())
+            device.start()
+            withTimeout(2_000) { granted.await() }
+            assertTrue(device.requiresAuthorization())
+            assertFalse(device.needsPlaybackGrant())
+            owner = binding(2)
+            assertTrue(device.needsPlaybackGrant())
+            owner = binding(1)
+            now = 11_749L
+            assertFalse(device.needsPlaybackGrant())
+            now++
+            assertTrue(device.needsPlaybackGrant())
+            assertEquals(1, starts)
+            assertEquals(1, requests)
+        } finally { scope.cancel() }
+    }
+
     @Test fun offlinePlaybackNeverNeedsTheAccountLease() = runBlocking {
         var played = false
         val owner = binding(1)
@@ -224,6 +256,7 @@ class OnlinePlaybackDeviceTest {
             System::currentTimeMillis, { played }, {}, { played = true }, { null },
             { _, _ -> false }, { _, _, _, _ -> error("Offline player contacted Sona") }, {},
         )
+        assertFalse(device.needsPlaybackGrant())
         device.start()
         assertTrue(played)
     }

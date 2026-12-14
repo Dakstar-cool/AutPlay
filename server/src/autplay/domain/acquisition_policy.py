@@ -36,6 +36,40 @@ _EDITORIAL = re.compile(
 )
 
 
+_VERSION_GROUPS = (
+    r"covers?|кавер\w*",
+    r"tribute|трибьют\w*",
+    r"remix(?:es)?|ремикс\w*",
+    r"karaoke|караоке|минусовк\w*",
+    r"acoustic|unplugged|акустич\w*",
+    r"instrumentals?|инструментал\w*",
+    r"spee?d\s*up|nightcore|ускоренн\w*",
+    r"slowed|slow\s*down|замедленн\w*",
+    r"demo|демо",
+    r"remaster(?:ed)?|ремастер\w*",
+    r"radio\s+edit",
+    r"extended",
+    r"mono",
+    r"stereo",
+)
+
+
+def album_edit_conflict(album: object, title: str, requested_album: str | None = None) -> bool:
+    """An unrequested edit may be labelled only on the source album."""
+    if not isinstance(album, str) or not album:
+        return False
+
+    def markers(label: str) -> set[str]:
+        folded = unicodedata.normalize("NFKC", label).casefold().replace("ё", "е")
+        words = re.sub(r"[\W_]+", " ", folded)
+        found = {group for group in _VERSION_GROUPS if re.search(rf"\b(?:{group})\b", words)}
+        if _LIVE.search(folded):
+            found.add("live")
+        return found
+
+    return bool(markers(album) - markers(title) - markers(requested_album or ""))
+
+
 def _normalized_labels(labels: tuple[object, ...]) -> list[str]:
     return [
         " ".join(unicodedata.normalize("NFKC", s).casefold().split())

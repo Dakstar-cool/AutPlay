@@ -53,7 +53,7 @@ def provider(kind, payload, tmp_path, monkeypatch):
         candidate = jamendo._parse_candidate(
             {
                 "id": "123",
-                "name": "Song (Live)",
+                "name": "Song (Remix)",
                 "artist_name": "Artist",
                 "artist_id": "8",
                 "album_name": "Native Album",
@@ -79,7 +79,7 @@ def provider(kind, payload, tmp_path, monkeypatch):
         monkeypatch.setattr(jamendo, "download_track", download)
         return result
     if kind == "yandex":
-        track = Track("123", title="Song", version="Live", artists=[Artist("8", name="Artist")])
+        track = Track("123", title="Song", version="Remix", artists=[Artist("8", name="Artist")])
         track.albums = [
             Album(
                 id=44,
@@ -117,7 +117,7 @@ def provider(kind, payload, tmp_path, monkeypatch):
         extractor._extract_data_attr("fixture", "song")
         return {
             "id": "123",
-            "track": "Song (Live)",
+            "track": "Song (Remix)",
             "artist": "Artist",
             "album": "Native Album",
             "album_artists": ["Album Artist"],
@@ -151,7 +151,7 @@ def provider(kind, payload, tmp_path, monkeypatch):
 def test_actual_native_producer_receipt_and_server_parser_roundtrip(tmp_path, monkeypatch, kind):
     selected_provider = provider(kind, audio(), tmp_path, monkeypatch)
     playlist = tmp_path / "playlist.txt"
-    playlist.write_text("Artist\tSong (Live)\n", encoding="utf-8")
+    playlist.write_text("Artist\tSong (Remix)\n", encoding="utf-8")
     root, output = tmp_path / "queue", tmp_path / "music"
     queue.enqueue(playlist, root, output)
     rights = frozenset({"yandex"}) if kind == "yandex" else frozenset()
@@ -168,7 +168,7 @@ def test_actual_native_producer_receipt_and_server_parser_roundtrip(tmp_path, mo
     assert source_metadata_document(parse_source_metadata(native)) == native
     assert native["provider"] == kind.upper()
     assert native["external_ids"]["native_album_id"] == "44"
-    assert native["fields"]["title"] == "Song (Live)"
+    assert native["fields"]["title"] == "Song (Remix)"
     assert native["fields"]["album"] == "Native Album"
     if kind == "jamendo":
         assert "album_artist" not in native["fields"]
@@ -185,3 +185,21 @@ def test_actual_native_producer_receipt_and_server_parser_roundtrip(tmp_path, mo
     repeated = bridge.read_receipt(path, output)
     assert repeated.identity == initial_identity
     assert repeated.metadata_sha256 == initial_metadata_hash
+
+
+@pytest.mark.parametrize("kind", ["jamendo", "yandex", "bandcamp"])
+def test_unsupervised_live_source_stays_in_review(tmp_path, monkeypatch, kind):
+    selected_provider = provider(kind, audio(), tmp_path, monkeypatch)
+
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("unconfirmed live performance reached a downloader")
+
+    monkeypatch.setattr(selected_provider, "acquire", unexpected_download)
+    playlist = tmp_path / "playlist.txt"
+    playlist.write_text("Artist\tSong (Live)\n", encoding="utf-8")
+    root, output = tmp_path / "queue", tmp_path / "music"
+    queue.enqueue(playlist, root, output)
+    rights = frozenset({"yandex"}) if kind == "yandex" else frozenset()
+    report = queue.run_queue(root, providers=(selected_provider,), rights_confirmed=rights)
+    assert report["needs_review"] == 1 and report["downloaded"] == 0
+    assert not list(output.glob("tracks/*/receipt.json"))

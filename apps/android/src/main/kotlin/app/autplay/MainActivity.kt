@@ -259,10 +259,32 @@ class MainActivity : ComponentActivity() {
     private val pendingMusicShare = MutableStateFlow<MusicShareLink?>(null)
     private val pendingPlaybackOpen = MutableStateFlow(false)
     private var downloadResumeRequested = false
+    private var awaitingUpgradeChoice = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (intent?.action == app.autplay.ui.settings.REQUEST_UPGRADE_CHECK) {
+            awaitingUpgradeChoice = true
+            setContent {
+                app.autplay.ui.settings.UpgradeCheckPrompt(
+                    enable = { app.autplay.data.local.ProfileUpgradeCheck.enable() },
+                    open = {
+                        if (awaitingUpgradeChoice) {
+                            awaitingUpgradeChoice = false
+                            setIntent(Intent(Intent.ACTION_MAIN))
+                            startAutPlay(null)
+                        }
+                    },
+                    cancel = { finish() },
+                )
+            }
+            return
+        }
+        startAutPlay(savedInstanceState)
+    }
+
+    private fun startAutPlay(savedInstanceState: Bundle?) {
         val database = AutPlayRuntime.database(applicationContext)
         val settingsStore = applicationNonSecretSettingsStore(applicationContext)
         val syncScheduler = AutPlayRuntime.syncScheduler(applicationContext)
@@ -303,7 +325,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus || downloadResumeRequested || isFinishing || isDestroyed) return
+        if (awaitingUpgradeChoice || !hasFocus || downloadResumeRequested || isFinishing || isDestroyed) return
         // onCreate can run while Android still treats this process as background.
         // Recover durable download intent only after the app's window is visible.
         try {
@@ -318,6 +340,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (awaitingUpgradeChoice || intent.action == app.autplay.ui.settings.REQUEST_UPGRADE_CHECK) return
         setIntent(intent)
         consumePlaybackOpen(intent)
         consumeSharedWaveLink(intent)
