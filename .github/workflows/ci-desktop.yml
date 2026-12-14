@@ -1,22 +1,6 @@
 name: CI / macOS desktop
 
 on:
-  push:
-    branches:
-      - master
-      - codex/macos-port-*
-    paths:
-      - shared/**
-      - apps/desktop/**
-      - tools/macos-audio-spike/**
-      - gradle/**
-      - build.gradle.kts
-      - settings.gradle.kts
-      - gradle.properties
-      - scripts/check-desktop.*
-      - scripts/macos_ci.py
-      - tests/tools/test_macos_ci.py
-      - .github/workflows/ci-desktop.yml
   workflow_dispatch:
 
 permissions:

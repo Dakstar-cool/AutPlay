@@ -257,12 +257,13 @@ ACL. GitHub receives only encrypted Actions secrets `AUTPLAY_COMMUNITY_P12` and
 separately protected backup before relying on the identity for long-term updates.
 Losing or replacing this key changes the identity and is not an automatic migration.
 
-[`CI / macOS community`](../../.github/workflows/ci-macos-community.yml) uses the
-standard public-repository `macos-26` runner (`macos-15` is an explicit manual
-choice), pinned JDK/Python and strict Gradle
-dependency verification. It does not run on pull requests or use a paid larger
-runner. Private signing material is installed in an ephemeral signing keychain;
-synthetic account tests use a different disposable keychain. The CI-only
+[`CI / macOS community`](../../.github/workflows/ci-macos-community.yml) runs only
+on manual dispatch. In GitHub Actions, select **Run workflow** and choose the
+branch and acceptance options. The default runner is `macos-26`. You can select
+`macos-15` instead. Both are standard public-repository runners. The workflow uses
+pinned JDK and Python versions and strict Gradle dependency verification.
+Private signing material is installed in an ephemeral signing keychain.
+Synthetic account tests use a different disposable keychain. The CI-only
 `apple-tool:,apple:` grant belongs to the signing certificate, never to account
 items. Temporary keychains are removed and the previous search/default keychain
 settings restored even on failure. Neither build nor runtime acceptance adds the
