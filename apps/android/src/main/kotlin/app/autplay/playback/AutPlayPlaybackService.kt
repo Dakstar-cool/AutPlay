@@ -1657,7 +1657,9 @@ class AutPlayPlaybackService : MediaSessionService() {
         val expectedGeneration = queueGeneration
         val monitor = WaveDriftMonitor()
         waveDriftJob = scope.launch {
-            delay((anchor.startElapsedRealtimeMs - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            val leadMs = anchor.startElapsedRealtimeMs - SystemClock.elapsedRealtime()
+            val seekTarget = WaveSeekTarget(scheduledInAdvance = leadMs > 0)
+            delay(leadMs.coerceAtLeast(0))
             stateMutex.withLock {
                 if (!ownsWaveAnchor(anchor, expectedGeneration)) return@withLock
                 if (SystemClock.elapsedRealtime() >= anchor.validUntilElapsedRealtimeMs ||
@@ -1679,10 +1681,15 @@ class AutPlayPlaybackService : MediaSessionService() {
                         cancelWaveSynchronization()
                         return@withLock
                     }
-                    when (val decision = monitor.sample(
-                        SystemClock.elapsedRealtime(), current.startElapsedRealtimeMs, current.validUntilElapsedRealtimeMs,
-                        sourcePositionMs(), player.isPlaying, player.playbackState == Player.STATE_BUFFERING,
-                    )) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val positionMs = sourcePositionMs()
+                    val decision = monitor.sample(
+                        nowMs, current.startElapsedRealtimeMs, current.validUntilElapsedRealtimeMs,
+                        positionMs, player.isPlaying, player.playbackState == Player.STATE_BUFFERING,
+                    )
+                    val driftMs = positionMs - (nowMs - current.startElapsedRealtimeMs)
+                    val targetMs = seekTarget.observe(decision, driftMs, player.duration)
+                    when (decision) {
                         WaveDriftDecision.Wait -> Unit
                         WaveDriftDecision.Degraded -> {
                             cancelWaveSynchronization(degraded = true)
@@ -1693,7 +1700,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                             is DriftAction.Seek -> {
                                 waveSpeedResetJob?.cancel(); waveSpeedResetJob = null
                                 player.playbackParameters = PlaybackParameters(1f)
-                                player.seekTo(action.positionMs)
+                                player.seekTo(checkNotNull(targetMs))
                             }
                             is DriftAction.Speed -> {
                                 player.playbackParameters = PlaybackParameters(action.multiplier)
