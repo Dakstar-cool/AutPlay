@@ -2070,7 +2070,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                 val next = newPosition.mediaItem
                 PlaybackRangeSeek.mark(next?.localConfiguration?.uri?.takeIf {
                     oldPosition.mediaItemIndex == newPosition.mediaItemIndex &&
-                        old?.mediaId == next.mediaId && old?.localConfiguration?.uri == it
+                        old?.mediaId == next.mediaId && old.localConfiguration?.uri == it
                 })
             }
             if (oldPosition.mediaItem?.mediaId != newPosition.mediaItem?.mediaId ||

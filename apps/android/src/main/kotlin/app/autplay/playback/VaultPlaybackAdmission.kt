@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import android.os.SystemClock
+import androidx.core.content.edit
 import app.autplay.BuildConfig
 import app.autplay.application.profilepairing.OriginNormalizer
 import java.io.Closeable
@@ -29,6 +30,7 @@ internal object PlaybackRangeSeek {
     }
     @Volatile private var last: Seek? = null
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun mark(uri: Uri?) {
         val previous = last
         when {
@@ -363,7 +365,8 @@ internal object VaultPlaybackAdmission {
                     accept(request("/" + operation, null))
                     release(fence().put("reason", "CANCEL"))
                 }
-                if (result.optString("state") == "RELEASED") prefs.edit().remove(key).commit()
+                // start() can replace a released operation if the process exits before the disk write.
+                if (result.optString("state") == "RELEASED") prefs.edit { remove(key) }
             } catch (_: IOException) {
                 // Keep the replay identity until the next acquire resolves the uncertain release.
             }

@@ -129,7 +129,7 @@ def test_discography_uses_the_next_matching_audio_if_the_first_source_disappears
     assert item["state"] == "available" and "acquisition" not in item
     service._download(actor, operation, state)
     sources.select.assert_called_once_with(
-        actor, search, "second", recording_mbid=recording, bulk=True
+        actor, search, "second", recording_mbid=recording, bulk=True, catalog_operation=operation
     )
     assert item["state"] == "vault"
 

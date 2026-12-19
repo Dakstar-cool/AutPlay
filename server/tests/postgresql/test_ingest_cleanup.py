@@ -393,15 +393,45 @@ def test_restored_pending_cleanup_survives_upgrade_and_blocks_unsafe_downgrade(
     function = (
         "SELECT pg_get_functiondef('app_private.protect_ingest_cleanup_execution()'::regprocedure)"
     )
+    # Publish using the current runtime before removing the 0092/0094 dispatch tables.
+    # On 0090 only the historical supervisor exit remains to be recorded.
+    work, claim = finalized(ingest, close=False)
+    proof = ProcessExitEvidence(ExitKind.SUPERVISOR_EXIT, b"s" * 32, 137, IDENTITY)
     database_harness.downgrade(name, previous)
     with database_harness.connect(name) as connection:
         before = connection.execute(function).fetchone()
-    work, claim = finalized(ingest, close=False)
-    PostgresIngestExecutionRepository(ingest.sessions).confirm(
-        work, ProcessExitEvidence(ExitKind.SUPERVISOR_EXIT, b"s" * 32, 137, IDENTITY)
-    )
+        assert before is not None and "w.closure_kind='PROCESS_EXIT'" in before[0]
+        closed = connection.execute(
+            """
+            UPDATE vault.ingest_execution w
+            SET state='CLOSED', closed_at=clock_timestamp(), closure_kind=%s,
+                closure_evidence_sha256=%s, exit_code=%s
+            FROM vault.ingest_cleanup_claim c
+            WHERE w.execution_id=%s AND w.owner_run_id=%s AND w.state='RUNNING'
+              AND w.child_pid=%s AND w.child_identity_sha256=%s
+              AND c.work_execution_id=w.execution_id AND c.claim_id=w.upload_session_id
+              AND c.claim_id=%s AND c.completed_at IS NULL
+            RETURNING w.execution_id
+            """,
+            (
+                proof.kind.value,
+                proof.evidence_sha256,
+                proof.exit_code,
+                work.execution_id,
+                work.owner_run_id,
+                IDENTITY.pid,
+                IDENTITY.identity_sha256,
+                claim.claim_id,
+            ),
+        ).fetchone()
+        assert closed == (work.execution_id,)
+        connection.commit()
     database_harness.upgrade(name)
+    # The current repository must accept an exact replay of that retained evidence.
+    restored = PostgresIngestExecutionRepository(ingest.sessions).confirm(work, proof)
+    assert restored.state == ExecutionState.CLOSED and restored.child == IDENTITY
     repository = PostgresIngestCleanupRepository(ingest.sessions)
+    assert repository.get(claim.claim_id) == claim
     with pytest.raises(DBAPIError, match="Finish restored ingest cleanup"):
         database_harness.downgrade(name, previous)
     assert repository.pending() == (claim.claim_id,)

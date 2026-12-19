@@ -161,9 +161,12 @@ def test_stream_if_range_and_owner_auth_are_fail_closed() -> None:
 def test_stream_storage_outage_is_retryable_before_opening_audio(
     stage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def unavailable(*_args: object) -> None:
+    reads: list[bool] = []
+
+    def unavailable(*_args: object, direct_read: bool = False) -> None:
         if stage == "auth":
             raise AccessAuthenticationUnavailableError()
+        reads.append(direct_read)
         raise OperationalError("private query", None, OSError("private details"))
 
     storage = Storage()
@@ -190,6 +193,7 @@ def test_stream_storage_outage_is_retryable_before_opening_audio(
                 assert b"private" not in result.content
             else:
                 assert not result.content
+    assert reads == ([True, False] if stage == "lookup" else [])
 
 
 def test_stream_disconnect_stops_iteration_and_closes_reader() -> None:

@@ -80,10 +80,12 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
 
     assert heads == ["0095_artist_subscription"]
     assert heads == [EXPECTED_MIGRATION_HEAD]
+    # 0095 adds artist_subscription, follow_policy and follow_addition to the 0094 schema.
+    expected_tables = 198 + 3
 
     database_harness.upgrade(empty_database_name)
     assert _current_revision(database_harness, empty_database_name) == heads[0]
-    assert _object_count(database_harness, empty_database_name) == 199
+    assert _object_count(database_harness, empty_database_name) == expected_tables
 
     database_harness.downgrade(empty_database_name, "base")
     assert _current_revision(database_harness, empty_database_name) is None
@@ -91,7 +93,7 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
 
     database_harness.upgrade(empty_database_name)
     assert _current_revision(database_harness, empty_database_name) == heads[0]
-    assert _object_count(database_harness, empty_database_name) == 199
+    assert _object_count(database_harness, empty_database_name) == expected_tables
 
 
 def test_artist_welcome_only_for_new_accounts(

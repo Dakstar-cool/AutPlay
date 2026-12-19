@@ -442,10 +442,30 @@ def test_dynamic_slot_lost_before_lock_or_at_commit(
     if internal:
         PostgresIngestExecutionRepository(ingest.sessions).prepare(ticket_for(ingest))
     request_dynamic(policy)
+    # Exercise a loss at the intended phase, even when CI delays authorization.
+    # Rotate real locks once per probe interval. Keep the 120 ms observation window,
+    # lock acquisition checks and required two further rotations on slow paths.
+    monkeypatch.setattr(dispatch_witness, "_INTERVAL", dispatch_witness._POLL)
     assert watch.tick() == "C"
+    with h.sessions() as probe:
+        view = read_control(probe)
+        assert view is not None and view.limits.mode == "C"
+        writer = view.state.writer_pid, view.state.writer_channel
+        assert dispatch_witness.progressed(probe, *writer) is not None
+
+    ticket = inventory_ticket()
 
     def lose_writer(connection: Connection) -> None:
         assert connection.scalar(text("SELECT current_setting('autplay.extra_grant', true)"))
+        pending = connection.execute(
+            text("SELECT scope, operation_id, generation FROM account.dispatch_pending")
+        ).one()
+        expected = (
+            ("provider_maintenance", ticket.execution_id, 0)
+            if internal
+            else ("TRANSFER", requests[1].operation_id, 1)
+        )
+        assert tuple(pending) == expected
         watch.close()
 
     observed = 0
@@ -512,7 +532,6 @@ def test_dynamic_slot_lost_before_lock_or_at_commit(
 
         monkeypatch.setattr(dispatch_pending, "progressed", lost)
         maintenance = PostgresProviderMaintenanceRepository(h.sessions)
-        ticket = inventory_ticket()
         try:
             if internal:
                 with pytest.raises(OSError if loss == "lost_response" else ResourceAdmissionError):
@@ -587,7 +606,7 @@ def test_dynamic_slot_lost_before_lock_or_at_commit(
     try:
         with pytest.raises(DBAPIError) as rejected:
             if internal:
-                PostgresProviderMaintenanceRepository(h.sessions).prepare(inventory_ticket())
+                PostgresProviderMaintenanceRepository(h.sessions).prepare(ticket)
             else:
                 h.service.acquire(actors[1], requests[1])
         assert getattr(rejected.value.orig, "sqlstate", None) == "AP008"
@@ -602,6 +621,7 @@ def test_dynamic_slot_lost_before_lock_or_at_commit(
             text("SELECT count(*) FROM account.resource_admission WHERE operation_id=:op"),
             {"op": requests[1].operation_id},
         )
+        assert not s.scalar(text("SELECT count(*) FROM account.dispatch_pending"))
         assert not s.scalar(text("SELECT current_setting('autplay.extra_grant', true)"))
     assert fence(h.service.renew(actors[0], first)) == first
     monkeypatch.setattr(dispatch_limits, "progressed", progress)

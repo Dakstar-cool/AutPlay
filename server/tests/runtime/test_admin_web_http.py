@@ -787,7 +787,8 @@ def test_actual_renderer_renders_dashboard_table_and_status() -> None:
         assert response.status_code == 200 and text in response.text
     jobs = client.get("/admin/jobs?live=1")
     assert '<meta http-equiv="refresh"' in jobs.text
-    assert "discovery.acquire" in jobs.text
+    assert "<strong>Download music</strong>" in jobs.text
+    assert "discovery.acquire" not in jobs.text
     vault = client.get("/admin/vault")
     assert vault.status_code == 503 and "This information is unavailable" in vault.text
 
