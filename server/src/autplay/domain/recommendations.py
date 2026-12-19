@@ -14,6 +14,8 @@ type JsonValue = JsonScalar | list[JsonValue] | dict[str, JsonValue]
 SUPPORTED_CONTEXTS = frozenset({"GENERAL", "WORKOUT", "CYCLING", "WORK", "SLEEP", "PARTY"})
 MAX_RECOMMENDATION_ITEMS = 100
 MAX_RECOMMENDATION_EXCLUSIONS = 10_000
+# Canonical JSON must round-trip a signed seed without changing the replay hash.
+MAX_RECOMMENDATION_SEED = (1 << 53) - 1
 MAX_PACK_BYTES = 524_288
 FAVORITES_PLAYBACK_SOURCE = "FAVORITES_MANUAL"
 SHORT_TERM_PRIMARY_MS = 24 * 60 * 60 * 1000
@@ -44,6 +46,8 @@ class RecommendationQuery:
     excluded_recording_ids: tuple[UUID, ...] = ()
 
     def __post_init__(self) -> None:
+        if not valid_recommendation_seed(self.seed):
+            raise ValueError("recommendation seed is invalid")
         if self.context not in SUPPORTED_CONTEXTS:
             raise ValueError("recommendation context is unsupported")
         if not 1 <= self.limit <= MAX_RECOMMENDATION_ITEMS:
@@ -60,6 +64,11 @@ class RecommendationQuery:
             object.__setattr__(
                 self, "excluded_recording_ids", tuple(sorted(set(self.excluded_recording_ids)))
             )
+
+
+def valid_recommendation_seed(seed: object) -> bool:
+    """Accept signed JVM hashes and the exact integer range of canonical JSON."""
+    return type(seed) is int and -MAX_RECOMMENDATION_SEED <= seed <= MAX_RECOMMENDATION_SEED
 
 
 def decode_recommendation_exclusions(value: JsonValue) -> tuple[UUID, ...]:
@@ -298,6 +307,7 @@ class RecommendationNotFound(RecommendationError):
 __all__ = (
     "MAX_PACK_BYTES",
     "MAX_RECOMMENDATION_ITEMS",
+    "MAX_RECOMMENDATION_SEED",
     "SUPPORTED_CONTEXTS",
     "Candidate",
     "CandidateContribution",
@@ -319,4 +329,5 @@ __all__ = (
     "ReplayInputUnavailable",
     "ScoredCandidate",
     "SnapshotTrack",
+    "valid_recommendation_seed",
 )

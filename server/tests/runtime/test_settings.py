@@ -27,6 +27,10 @@ def test_artist_lookup_can_be_disabled_independently(tmp_path: Path) -> None:
         "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
     }
     default = load_api_settings(overrides=overrides, environ={})
+    assert not default.artist_subscriptions_enabled
+    assert load_api_settings(
+        overrides=overrides, environ={"AUTPLAY_ARTIST_SUBSCRIPTIONS_ENABLED": "1"}
+    ).artist_subscriptions_enabled
     assert not default.internet_music_enabled and default.yandex_artist_lookup
     config = tmp_path / "api.toml"
     config.write_text("[api]\ninternet_music_enabled = true\nyandex_artist_lookup = false\n")

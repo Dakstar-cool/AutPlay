@@ -4,7 +4,9 @@ param(
     [string]$StateDirectory = (Join-Path $env:LOCALAPPDATA "AutPlayServer"),
     [string]$ProjectName = "autplay-personal",
     [string]$UpgradeFromImage,
-    [switch]$NoStart
+    [switch]$NoStart,
+    [ValidateSet("default", "sona-static-v1")]
+    [string]$DispatchProfile
 )
 
 Set-StrictMode -Version Latest
@@ -170,6 +172,21 @@ if (Test-Path -LiteralPath $existingEnvironmentFile) {
         throw "STATE_VERSION_MISMATCH"
     }
 }
+if ($DispatchProfile -and -not $NoStart) { throw "DISPATCH_PROFILE_REQUIRES_NO_START" }
+$savedProfile = "default"
+if (Test-Path -LiteralPath $existingEnvironmentFile) {
+    $values = @(Get-Content -LiteralPath $existingEnvironmentFile | Where-Object { $_ -clike "AUTPLAY_INSTALLER_DISPATCH_PROFILE=*" })
+    if ($values.Count -gt 1) { throw "STATE_DISPATCH_PROFILE_INVALID" }
+    if ($values.Count -eq 1) {
+        $savedProfile = $values[0].Substring("AUTPLAY_INSTALLER_DISPATCH_PROFILE=".Length)
+        if ($savedProfile -cnotin @("default", "sona-static-v1")) { throw "STATE_DISPATCH_PROFILE_INVALID" }
+    }
+}
+if (-not $DispatchProfile) { $DispatchProfile = $savedProfile }
+$DispatchProfile = $DispatchProfile.ToLowerInvariant()
+if ($DispatchProfile -eq "sona-static-v1" -and -not (Test-Path -LiteralPath (Join-Path $bundleRoot "compose.dispatch-b.yaml") -PathType Leaf)) {
+    throw "COMPOSE_INPUT_MISSING"
+}
 $secretRoot = Join-Path $stateRoot "secrets"
 if (Test-Path -LiteralPath $secretRoot) {
     if (-not (Test-PrivateDirectoryAcl $secretRoot)) { throw "STATE_DIRECTORY_NOT_PRIVATE" }
@@ -244,6 +261,7 @@ function To-ComposePath([string]$Path) {
 $envFile = Join-Path $stateRoot "server.env"
 $environmentLines = @(
     "AUTPLAY_SERVER_IMAGE=$imageTag",
+    "AUTPLAY_INSTALLER_DISPATCH_PROFILE=$DispatchProfile",
     "AUTPLAY_RELEASE_TAG=$([string]$manifest.release_tag)",
     "AUTPLAY_SOURCE_COMMIT=$([string]$manifest.source_commit)",
     "AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE=$(To-ComposePath (Join-Path $databaseDirectory 'postgres-password.txt'))",
@@ -268,8 +286,10 @@ $composeFiles = @(
     "compose.yaml",
     "compose.runtime.yaml",
     "compose.admin-local.yaml",
-    "compose.installer-database.yaml", "compose.release.yaml"
+    "compose.installer-database.yaml"
 )
+if ($DispatchProfile -eq "sona-static-v1") { $composeFiles += "compose.dispatch-b.yaml" }
+$composeFiles += "compose.release.yaml"
 $composeArguments = @("compose", "--project-name", $ProjectName, "--env-file", $envFile)
 foreach ($file in $composeFiles) {
     $path = Join-Path $bundleRoot $file

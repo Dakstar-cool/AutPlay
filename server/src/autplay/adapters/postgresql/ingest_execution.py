@@ -24,8 +24,13 @@ from autplay.domain.resource_execution import (
 )
 from autplay.domain.vault import OpaqueStorageKey
 
+from .dispatch_pending import closing, preparing, require_confirmed
 from .ingest_execution_guard import ingest_status, require_ingest_execution
-from .internal_io import internal_io_wait_required, require_internal_io_capacity
+from .internal_io import (
+    internal_io_wait_required,
+    lock_for_internal_io,
+    require_internal_io_capacity,
+)
 from .internet_ingest_authority import lock_internet_ingest_scope
 from .jobs_runtime import PostgresJobRepository
 from .models.ingest_cleanup import IngestCleanupExecutionRow
@@ -64,7 +69,7 @@ class PostgresIngestExecutionRepository:
         cancelled = False
         deferred = False
         with self._sessions.begin() as session:
-            lock_resource_admission(session)
+            check = lock_for_internal_io(session)
             jobs = PostgresJobRepository(session)
             cancellation = jobs._lock_active_lease(fence)
             if cancellation is None:
@@ -78,7 +83,7 @@ class PostgresIngestExecutionRepository:
                 PostgresVaultRuntime(session)._require_ingest_fence(fence, upload_id)
                 session.get(UploadSessionRow, upload_id, with_for_update=True)
                 deferred = (
-                    internal_io_wait_required(session)
+                    internal_io_wait_required(session, check, job_id=fence.job_id)
                     or upload_has_unclosed_writer(session, upload_id)
                     or bool(
                         session.scalar(
@@ -134,8 +139,8 @@ class PostgresIngestExecutionRepository:
         return row
 
     def prepare(self, ticket: IngestExecutionTicket) -> IngestExecutionStatus:
-        with self._sessions.begin() as session:
-            lock_resource_admission(session)
+        with preparing(self._sessions, "ingest_execution", ticket.execution_id) as session:
+            check = lock_for_internal_io(session)
             row = session.get(IngestExecutionRow, ticket.execution_id)
             if row is not None:
                 if ingest_status(row).ticket != ticket:
@@ -149,7 +154,7 @@ class PostgresIngestExecutionRepository:
             )
             if ingest is None or ingest.staging_key != ticket.staging_key:
                 raise ResourceAdmissionError("ingest_execution_stale")
-            require_internal_io_capacity(session)
+            require_internal_io_capacity(session, check=check, job_id=ticket.fence.job_id)
             row = IngestExecutionRow(
                 execution_id=ticket.execution_id,
                 owner_run_id=ticket.owner_run_id,
@@ -209,6 +214,7 @@ class PostgresIngestExecutionRepository:
         with self._sessions.begin() as session:
             self._authorize_locks(session, ticket)
             row = self._locked(session, ticket)
+            require_confirmed(session, "ingest_execution", ticket.execution_id)
             if row.state == "RUNNING" and ingest_status(row).child == child:
                 require_ingest_execution(session, ticket.upload_session_id, ingest_status(row))
             elif row.state == "PREPARED":
@@ -259,7 +265,7 @@ class PostgresIngestExecutionRepository:
     def confirm(
         self, ticket: IngestExecutionTicket, proof: ProcessExitEvidence
     ) -> IngestExecutionStatus:
-        with self._sessions.begin() as session:
+        with closing(self._sessions, "ingest_execution", ticket.execution_id) as session:
             lock_resource_admission(session)
             row = self._locked(session, ticket)
             current = ingest_status(row)

@@ -12,8 +12,10 @@ from autplay.adapters.postgresql.catalog_changes import PostgresCatalogChangeRep
 from autplay.adapters.postgresql.enrichment import SqlAlchemyEnrichmentRuntime
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
 from autplay.adapters.postgresql.models import (
+    ArtistSubscriptionRow,
     CatalogChangeItemRow,
     CatalogChangeSetRow,
+    FollowPolicyRow,
     LibraryEntryRow,
     MatchDecisionRow,
     RecommendationInputSnapshotRow,
@@ -305,6 +307,11 @@ def test_purge_removes_owner_and_preserves_another_account(
     other = uuid4()
     with Session(pair.engine) as session, session.begin():
         session.add(UserAccountRow(user_id=other, display_name="Survivor", role="USER"))
+        session.flush()
+        artist = uuid4()
+        for owner in (pair.actor.user_id, other):
+            session.add(ArtistSubscriptionRow(user_id=owner, artist_mbid=artist))
+            session.add(FollowPolicyRow(user_id=owner, enabled=True, provider="YouTube"))
     operation = overdue(pair, monkeypatch)
     with pair.engine.begin() as connection:
         count = connection.scalar(
@@ -315,6 +322,10 @@ def test_purge_removes_owner_and_preserves_another_account(
     with Session(pair.engine) as session:
         assert session.get(UserAccountRow, pair.actor.user_id) is None
         assert required(session.get(UserAccountRow, other)).display_name == "Survivor"
+        assert session.get(ArtistSubscriptionRow, (pair.actor.user_id, artist)) is None
+        assert session.get(ArtistSubscriptionRow, (other, artist)) is not None
+        assert session.get(FollowPolicyRow, pair.actor.user_id) is None
+        assert session.get(FollowPolicyRow, other) is not None
         assert session.scalar(text("SELECT count(*) FROM app_private.privacy_purge_context")) == 0
         assert session.scalar(text("SELECT count(*) FROM account.account_purge_receipt")) == 1
 

@@ -1,0 +1,230 @@
+"""Cross-check a joint v3 report against a frozen recipe and operation intervals offline."""
+
+import argparse
+import hashlib
+import json
+import math
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from autplay.adapters.postgresql.readiness import EXPECTED_MIGRATION_HEAD
+from autplay.domain.internal_io import TRAINING_IO_PATHS, InternalIoMeasurement
+from autplay.domain.resource_admission import ResourceAdmissionError
+from autplay.domain.resource_measurements import MEASUREMENT_PATHS, ResourceMeasurement
+
+_PLAYBACK = {"PLAYBACK_CURRENT_NEXT", "RANGE_SEEK"}
+_ALL = MEASUREMENT_PATHS | TRAINING_IO_PATHS
+_GROUPS = ("playback", "transfer", "internal")
+_OUTCOMES = ("successful", "failed", "timed_out")
+
+
+def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _load(raw: bytes) -> dict[str, Any]:
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    if not isinstance(doc, dict):
+        raise ValueError("object expected")
+    return doc
+
+
+def _check(test: bool, code: str) -> None:
+    if not test:
+        raise ValueError(code)
+
+
+def _same(a: object, b: object) -> bool:
+    # Python otherwise treats true and 1 as equal for explicitly frozen criteria.
+    return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(
+        b, sort_keys=True, allow_nan=False
+    )
+
+
+def _identity(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 128
+        and value.isprintable()
+        and bool(value.strip())
+    )
+
+
+def sustained(intervals: list[tuple[int, int, str]], duration: int) -> int:
+    """Minimum distinct active rights, grouping equal boundaries before the next span."""
+    changes: dict[int, Counter[str]] = defaultdict(Counter)
+    changes[0] = Counter()
+    changes[duration] = Counter()
+    for start, stop, slot in intervals:
+        start, stop = max(0, start), min(duration, stop)
+        if start >= stop:
+            raise ValueError("operation outside measured interval")
+        changes[start][slot] += 1
+        changes[stop][slot] -= 1
+    active: Counter[str] = Counter()
+    floor = len(intervals)
+    for at in sorted(changes):
+        if at == duration:
+            break
+        for slot, delta in changes[at].items():
+            active[slot] += delta
+            if not active[slot]:
+                del active[slot]
+        floor = min(floor, len(active))
+    return floor
+
+
+def _operations(
+    rows: object, duration: int, metrics: dict[str, float], joint: dict[str, Any]
+) -> dict[str, int]:
+    _check(isinstance(rows, list) and bool(rows), "operations required")
+    assert isinstance(rows, list)
+    intervals: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    counts: Counter[str] = Counter()
+    useful: Counter[str] = Counter()
+    seen: set[str] = set()
+    paths: set[str] = set()
+    for row in rows:
+        _check(
+            isinstance(row, dict)
+            and row.keys()
+            == {"id", "slot", "path", "start_ms", "end_ms", "result", "useful_bytes"},
+            "operation fields",
+        )
+        key, slot, path = row["id"], row["slot"], row["path"]
+        start, stop, result, size = (
+            row["start_ms"],
+            row["end_ms"],
+            row["result"],
+            row["useful_bytes"],
+        )
+        _check(
+            _identity(key) and _identity(slot) and key not in seen,
+            "duplicate operation or invalid slot",
+        )
+        seen.add(key)
+        _check(
+            type(start) is int
+            and type(stop) is int
+            and max(start, 0) < min(stop, duration)
+            and path in _ALL
+            and result in _OUTCOMES
+            and type(size) is int
+            and size >= 0,
+            "invalid operation",
+        )
+        counts[result] += 1
+        if result != "successful":
+            _check(size == 0, "bytes from failed operation")
+            continue
+        paths.add(path)
+        group = (
+            "playback"
+            if path in _PLAYBACK
+            else "transfer"
+            if path in MEASUREMENT_PATHS
+            else "internal"
+        )
+        intervals[group].append((start, stop, slot))
+        useful[group] += size
+    _check(paths == _ALL, "missing successful workload path")
+    for result in _OUTCOMES:
+        _check(metrics[result + "_operations"] == counts[result], "operation count")
+    _check(len(intervals["internal"]) == joint["successful_internal_operations"], "internal count")
+    counts_by_group = {}
+    report = joint["resource_measurement"]
+    claimed = [
+        report["simultaneous_playbacks"],
+        report["simultaneous_transfers"],
+        joint["simultaneous_internal_io"],
+    ]
+    for group, target in zip(_GROUPS, claimed, strict=True):
+        observed = sustained(intervals[group], duration)
+        _check(observed == target, f"unverified {group} concurrency")
+        rate = useful[group] * 1000 / (duration * 1048576)
+        asserted = (joint if group == "internal" else metrics)[group + "_mib_per_second"]
+        _check(math.isclose(rate, asserted, rel_tol=1e-9, abs_tol=1e-12), f"incorrect {group} rate")
+        counts_by_group[group] = observed
+    return counts_by_group
+
+
+def verify(
+    environment: bytes, workload: bytes, resource: bytes, internal: bytes, trace: bytes
+) -> dict[str, object]:
+    env, recipe, base, joint, records = map(
+        _load, (environment, workload, resource, internal, trace)
+    )
+    parsed = ResourceMeasurement.parse(resource)
+    combined = InternalIoMeasurement.parse(internal)
+    _check(combined.version == 3 and joint["resource_measurement"] == base, "report pair mismatch")
+    _check(
+        parsed.environment_sha256 == hashlib.sha256(environment).hexdigest()
+        and parsed.workload_sha256 == hashlib.sha256(workload).hexdigest(),
+        "recipe digest mismatch",
+    )
+    _check(
+        env["migration"] == EXPECTED_MIGRATION_HEAD
+        and env["direct_upload"] is False
+        and env["direct_ingest"] is False
+        and env["isolated"] is True
+        and env["server_instance_id"] == str(parsed.server_instance_id)
+        and type(env["identity_epoch"]) is int
+        and env["identity_epoch"] == parsed.identity_epoch,
+        "topology mismatch",
+    )
+    _check(
+        all(_same(recipe[key], base[key]) for key in ("acceptance_maxima", "acceptance_minima"))
+        and all(
+            _same(recipe[key], joint[key])
+            for key in ("minimum_successful_internal_operations", "minimum_internal_mib_per_second")
+        )
+        and recipe["workload_paths"] == sorted(_ALL),
+        "criteria changed",
+    )
+    _check(
+        records["measurement_id"] == str(parsed.measurement_id)
+        and records["measured_at"] == base["measured_at"]
+        and type(records["sample_count"]) is int
+        and type(records["duration_seconds"]) is int
+        and records["duration_seconds"] == parsed.duration_seconds
+        and records["sample_count"] == parsed.sample_count,
+        "window mismatch",
+    )
+    measured = _operations(
+        records["operations"], parsed.duration_seconds * 1000, dict(parsed.metrics), joint
+    )
+    return {
+        "sustained": measured,
+        "resource_sha256": parsed.report_sha256,
+        "internal_sha256": combined.report_sha256,
+        "trace_sha256": hashlib.sha256(trace).hexdigest(),
+        "environment_sha256": parsed.environment_sha256,
+        "workload_sha256": parsed.workload_sha256,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("environment", "workload", "resource", "internal", "trace"):
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        result = verify(*(path.read_bytes() for path in vars(args).values()))
+    except OSError, KeyError, TypeError, ArithmeticError, RecursionError, ResourceAdmissionError:
+        print("Invalid or unavailable measurement input.", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Evidence rejected. {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

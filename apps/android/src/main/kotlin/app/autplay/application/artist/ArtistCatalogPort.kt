@@ -1,6 +1,7 @@
 package app.autplay.application.artist
 
 import android.util.LruCache
+import androidx.room3.withReadTransaction
 import app.autplay.application.library.names
 import app.autplay.application.library.decoded
 import app.autplay.data.local.AutPlayDatabase
@@ -163,11 +164,32 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
     private fun isUnresolvedArtistName(name: String): Boolean =
         isPlaceholderArtist(name) || nameKey(name) == "unknown"
 
+    // Read membership once, then rebuild the display index without writing back
+    // derived names. Evidence for a credit can come from a different page.
+    private fun uncreditedTracks(profile: String, personal: Boolean): Flow<List<LibraryArtistTrack>> =
+        database.invalidationTracker.createFlow(
+            "track_metadata_projection", "user_track_ref", "recording_projection", "library_entry",
+            "user_track_preference", "playlist", "playlist_entry", "catalog_artist_credit_link",
+            "artist_credit_name_projection", "artist_projection", "catalog_artist_credit_link_owner",
+        ).map {
+            val dao = database.catalogProjectionDao()
+            database.withReadTransaction {
+                val ids = dao.trackIdsWithoutArtistCredit(profile, personal)
+                val tracks = ArrayList<LibraryArtistTrack>(ids.size)
+                for (page in ids.asSequence().chunked(MAX_PAGE)) {
+                    currentCoroutineContext().ensureActive()
+                    val rows = dao.libraryArtistTracks(profile, page).associateBy { it.trackId }
+                    page.mapTo(tracks) { id -> rows.getValue(id) }
+                }
+                tracks
+            }
+        }
+
     private fun artistGroups(profile: ServerProfileId, personal: Boolean): Flow<List<ArtistGroup>> {
         val dao = database.catalogProjectionDao()
         val catalog = if (personal) dao.observeOwnedArtists(profile.artistStorageScope, Int.MAX_VALUE)
             else dao.observeAccessibleArtists(profile.artistStorageScope, Int.MAX_VALUE)
-        return combine(catalog, dao.libraryTracksWithoutArtistCredit(profile.artistStorageScope, personal)) { rows, tracks ->
+        return combine(catalog, uncreditedTracks(profile.artistStorageScope, personal)) { rows, tracks ->
             val context = currentCoroutineContext()
             val namedTracks = tracks.map { row ->
                 context.ensureActive()

@@ -135,8 +135,8 @@ class SyncCoordinatorAcceptanceTest {
                 assertEquals(!excluded, fact.payloadJson.contains("\"wave_activity\""))
                 events += RemoteEvent(fact.eventId, fact.deviceSequence, fact.eventType, fact.schemaVersion, fact.payloadJson)
             }
+            listen("sleep", "MANUAL_NEXT", 4_000)
             listen("sleep", "MANUAL_NEXT", 0)
-            listen("sleep", "MANUAL_NEXT", 5_000)
             listen("sleep", "SLEEP_TIMER", 2_000)
             listen("calm", "AUTO", 160_000)
             listen("sleep", "MANUAL_NEXT", 1_000, excluded = true)
@@ -161,9 +161,13 @@ class SyncCoordinatorAcceptanceTest {
                 val reply = PullPage(UUID.randomUUID().toString(), false, page)
                 assertTrue(SyncCoordinator(db, FakeTransport(pull = reply)).run(binding))
             }
-            pull(events.take(1))
+            repeat(2) {
+                pull(events.take(2))
+                assertTrue(db.libraryDao().recentlyPlayedWaveRecordings(profile.value, 0, now, "", 10).isEmpty())
+                assertEquals(2, db.historyDao().activityListens(profile.value, 0, now, "sleep").size)
+                assertEquals(null, db.libraryDao().preference(target.value))
+            }
             assertEquals(17L, db.historyDao().event(events.first().eventId)?.waveMetadataRevision)
-            assertEquals(1, db.historyDao().activityListens(profile.value, 0, now, null).size)
             repeat(2) {
                 incoming.applyPage(account, profile.value, "records", PortableDataPage(account, records, null, null))
                 compare()

@@ -1,0 +1,153 @@
+"""Joint budget evidence is only checked offline. There is no policy writer here."""
+
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from autplay.adapters.postgresql.readiness import EXPECTED_MIGRATION_HEAD
+from autplay.domain.internal_io import TRAINING_IO_PATHS
+from autplay.domain.resource_measurements import MEASUREMENT_PATHS
+from autplay.entrypoints.resource_evidence import sustained, verify
+
+
+def document(server: UUID) -> dict[str, Any]:
+    metrics = {
+        "cpu_peak_percent": 35,
+        "disk_busy_peak_percent": 20,
+        "network_busy_peak_percent": 20,
+        "disk_read_mib_per_second": 5,
+        "disk_write_mib_per_second": 5,
+        "network_receive_mib_per_second": 5,
+        "network_send_mib_per_second": 5,
+        "database_p95_ms": 10,
+        "queue_wait_p95_ms": 10,
+        "queue_depth_max": 1,
+        "playback_mib_per_second": 1,
+        "transfer_mib_per_second": 5,
+        "successful_operations": 10,
+        "failed_operations": 0,
+        "timed_out_operations": 0,
+    }
+    return {
+        "version": 1,
+        "measurement_id": str(uuid4()),
+        "server_instance_id": str(server),
+        "identity_epoch": 1,
+        "environment_sha256": "a" * 64,
+        "workload_sha256": "b" * 64,
+        "measured_at": (datetime.now(UTC) - timedelta(minutes=2))
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "duration_seconds": 120,
+        "sample_count": 20,
+        "simultaneous_playbacks": 4,
+        "simultaneous_transfers": 4,
+        "metrics": metrics,
+        "acceptance_maxima": {
+            name: 0 if name in {"failed_operations", "timed_out_operations"} else 100
+            for name in metrics
+        },
+        "acceptance_minima": {
+            "duration_seconds": 60,
+            "sample_count": 10,
+            "playback_mib_per_second": 0.1,
+            "transfer_mib_per_second": 0.1,
+            "successful_operations": 10,
+        },
+        "workload_paths": sorted(MEASUREMENT_PATHS),
+    }
+
+
+def _raw(data: object) -> bytes:
+    return json.dumps(data, sort_keys=True).encode()
+
+
+def fixture() -> tuple[dict[str, Any], ...]:
+    base = document(uuid4())
+    base["metrics"].update(
+        successful_operations=17, playback_mib_per_second=2, transfer_mib_per_second=4
+    )
+    env = dict(
+        server_instance_id=base["server_instance_id"],
+        identity_epoch=base["identity_epoch"],
+        migration=EXPECTED_MIGRATION_HEAD,
+        isolated=True,
+        direct_upload=False,
+        direct_ingest=False,
+    )
+    paths = sorted(MEASUREMENT_PATHS | TRAINING_IO_PATHS)
+    minima = dict(minimum_internal_mib_per_second=0.5, minimum_successful_internal_operations=10)
+    recipe = dict(
+        acceptance_maxima=base["acceptance_maxima"],
+        acceptance_minima=base["acceptance_minima"],
+        workload_paths=paths,
+        **minima,
+    )
+    base.update(
+        environment_sha256=hashlib.sha256(_raw(env)).hexdigest(),
+        workload_sha256=hashlib.sha256(_raw(recipe)).hexdigest(),
+        simultaneous_playbacks=1,
+        simultaneous_transfers=4,
+    )
+    joint = dict(
+        version=3,
+        resource_measurement=base,
+        simultaneous_internal_io=11,
+        workload_paths=sorted(TRAINING_IO_PATHS),
+        internal_mib_per_second=11,
+        successful_internal_operations=11,
+        worst_permitted_mix=True,
+        **minima,
+    )
+    trace = {
+        k: base[k] for k in ("measurement_id", "duration_seconds", "sample_count", "measured_at")
+    }
+    trace["operations"] = [
+        dict(
+            id=str(i),
+            slot="same" if path in {"PLAYBACK_CURRENT_NEXT", "RANGE_SEEK"} else str(i),
+            path=path,
+            result="successful",
+            start_ms=-10,
+            end_ms=121000,
+            useful_bytes=120 * 1048576,
+        )
+        for i, path in enumerate(paths)
+    ]
+    return env, recipe, base, joint, trace
+
+
+def test_sweep_never_adds_a_duplicate_slot_or_ignores_a_gap() -> None:
+    assert sustained([(0, 50, "a"), (50, 100, "b"), (-1, 15, "a")], 100) == 1
+    assert sustained([(0, 50, "a"), (51, 100, "b")], 100) == 0
+    assert sustained([(0, 100, "a"), (1, 99, "b")], 100) == 1
+    assert sustained([(0, 100, "a"), (0, 100, "a")], 100) == 1
+    assert sustained([(0, 100, "a"), (0, 100, "b")], 100) == 2
+
+
+def test_report_pair_and_trace_must_match_the_frozen_inputs() -> None:
+    env, workload, resource, joint, trace = fixture()
+    inputs = [_raw(obj) for obj in (env, workload, resource, joint, trace)]
+    output = verify(*inputs)
+    assert output["sustained"] == {"playback": 1, "transfer": 4, "internal": 11}
+    with pytest.raises(ValueError, match="digest"):
+        verify(inputs[0] + b" ", *inputs[1:])
+    for value, expected in (
+        (dict(start_ms=1), "concurrency"),
+        (dict(id="1"), "duplicate"),
+        (dict(useful_bytes=0), "rate"),
+        (dict(result="timed_out", useful_bytes=0), "missing"),
+    ):
+        altered = [dict(row) for row in trace["operations"]]
+        altered[0].update(value)
+        with pytest.raises(ValueError, match=expected):
+            verify(
+                inputs[0], inputs[1], inputs[2], inputs[3], _raw(dict(trace, operations=altered))
+            )
+    env["direct_upload"] = True
+    resource["environment_sha256"] = hashlib.sha256(_raw(env)).hexdigest()
+    with pytest.raises(ValueError, match="topology"):
+        verify(_raw(env), _raw(workload), _raw(resource), _raw(joint), _raw(trace))

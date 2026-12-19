@@ -22,6 +22,7 @@ from autplay.adapters.postgresql.sona_native_capture import (
     SqlAlchemySonaNativeCapture,
     cleanup_native_capture,
 )
+from autplay.adapters.postgresql.sona_native_dataset import audit_native_dataset
 from autplay.application.recommendations import (
     RecommendationService,
     StaticRecommendationVersionRegistry,
@@ -462,3 +463,49 @@ def test_history_identity_is_frozen_outside_the_p11_candidate_list(pair: Pairing
     assert fact["listening_projection"]["played_ms"] == 1000
     assert fact["recording_context"]["recording_id"] == str(recording_id)
     assert fact["recording_context"]["artist_key"] == str(artist_id)
+
+
+def test_read_only_audit_isolates_broken_event_without_exporting_its_payload(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    consent = service(pair)
+    consent.decide(pair.actor, command(pair, "GRANTED"))
+    _track(pair)
+    event = _fact(pair)
+    recommendations, _ = _runtime(pair)
+    query = RecommendationQuery(pair.actor.user_id, RecommendationSurface.HOME, seed=-17)
+    recommendations.recommend(query)
+    original = sona_native_capture._capture_payload
+
+    def corrupt(document: dict[str, JsonValue], canonical_input: bytes) -> bytes:
+        doc = json.loads(original(document, canonical_input))
+        doc["source_facts"][0].pop("device_sequence")
+        doc["source_facts"][0]["private"] = "never print this"
+        return rfc8785.dumps(doc)
+
+    monkeypatch.setattr(sona_native_capture, "_capture_payload", corrupt)
+    recommendations.recommend(query)
+    before = _documents(pair)
+    with Session(pair.engine) as session:
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        report = audit_native_dataset(
+            session,
+            consent=consent,
+            history=pair.consent_ledger.read(),
+            train_end_ms=1,
+            validation_end_ms=2,
+            excluded_event_ids=frozenset({event}),
+        )
+    assert _documents(pair) == before
+    assert report["stored_capture_count"] == 2
+    assert report["capture_count"] == 1
+    assert report["unique_excluded_listens"] == 1
+    assert report["capture_decode_rejections"] == {"INVALID_CAPTURE_DOCUMENT": 1}
+    version = before[0]["input_snapshot"]["schema_version"]
+    assert report["capture_decode_diagnostics"] == {
+        f"v{version}/facts/device_sequence/INVALID_CAPTURE_DOCUMENT": 1
+    }
+    encoded = json.dumps(report)
+    for secret in ("never print this", str(event), str(pair.actor.user_id)):
+        assert secret not in encoded
+    assert report["training_started"] is False

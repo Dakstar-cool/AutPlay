@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from time import monotonic
 from uuid import UUID
 
 from sqlalchemy import func, select, text, update
@@ -22,16 +23,41 @@ from .models.resource_admission import (
 )
 
 RESOURCE_ADMISSION_LOCK = 0x415554504C515401
+_ACQUIRED_AT = "autplay.resource_admission_acquired_at"
 _ADMISSION_TRANSACTION_INFO = "autplay.resource_admission_transaction"
 
 
 def lock_resource_admission(session: Session) -> None:
     """Call before account/device/session/job locks; never hold it during network I/O."""
     session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": RESOURCE_ADMISSION_LOCK})
+    if not holds_resource_admission_lock(session):
+        session.info[_ACQUIRED_AT] = monotonic()
     session.info[_ADMISSION_TRANSACTION_INFO] = (
         session.get_transaction(),
         session.get_nested_transaction(),
     )
+
+
+def require_unmeasured_vault(session: Session) -> None:
+    """Legacy direct I/O is only valid before admission is configured."""
+    allowed = session.scalar(
+        text("""
+        SELECT q.global_playbacks IS NULL AND q.global_transfers IS NULL
+          AND i.active_limit IS NULL AND NOT EXISTS (SELECT FROM account.dispatch_control)
+        FROM account.resource_quota_policy q
+        JOIN account.internal_io_policy i USING (singleton_id)
+        WHERE q.singleton_id=1
+    """)
+    )
+    if allowed is not True:
+        raise ResourceAdmissionError("capability_missing")
+
+
+def admission_acquired_at(session: Session) -> float | None:
+    if not holds_resource_admission_lock(session):
+        return None
+    value = session.info.get(_ACQUIRED_AT)
+    return value if isinstance(value, float) else None
 
 
 def holds_resource_admission_lock(session: Session) -> bool:

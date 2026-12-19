@@ -29,7 +29,7 @@ private val cleanLabel = Regex("""(?:clean|censored)(?: edit| version)?|с це�
 private val presentationLabel = Regex("""official (?:audio|video|music video)|lyrics?|hd|4k""", RegexOption.IGNORE_CASE)
 
 internal sealed interface WaveOrigin
-internal data class WaveSongKey(val artist: String, val title: String) : WaveOrigin
+internal data class WaveSongKey(val artist: String, val title: String, val artistId: String? = null) : WaveOrigin
 internal data class WorkRecording(val work: String, val recording: String) : WaveOrigin
 internal data class MusicBrainzRecording(val id: String) : WaveOrigin
 internal data class MusicBrainzWork(val id: String) : WaveOrigin
@@ -88,6 +88,27 @@ internal fun waveVersion(row: WaveRecordingRow): WaveVersion {
     return WaveVersion(alternate, key, performance, kind)
 }
 
+/** Text-only credits may join a single known artist, but cannot bridge namesakes.
+ * A cover's primary ID belongs to the cover artist, not the named original. */
+internal class WaveArtistIdentities(rows: Collection<WaveRecordingRow>) {
+    private val byName = mutableMapOf<String, String?>()
+
+    init {
+        for (row in rows) {
+            val name = row.artist?.let(::normalized) ?: continue
+            val id = row.primaryArtistId?.takeIf(String::isNotBlank) ?: continue
+            if (name !in byName) byName[name] = id
+            else if (byName[name] != id) byName[name] = null
+        }
+    }
+
+    fun song(row: WaveRecordingRow, version: WaveVersion): WaveOrigin? {
+        val key = version.song as? WaveSongKey ?: return version.song
+        val id = row.primaryArtistId?.takeIf { it.isNotBlank() && version.kind != "COVER" }
+        return key.copy(artistId = id ?: byName[key.artist])
+    }
+}
+
 internal const val WAVE_DAY_MS = 86_400_000L
 internal const val WAVE_FAVORITE_SPACING = 10
 
@@ -98,6 +119,7 @@ internal data class WaveRepeatPolicy(
     val queueSize: Int,
     val balanceArtists: Boolean = false,
     val artistKeys: Map<String, String?> = emptyMap(),
+    val allowRecentFallback: Boolean = true,
 )
 
 /** Match known works and source recordings across titles. Ambiguous text never joins two known works. */
@@ -106,8 +128,10 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
     repeatPolicy: WaveRepeatPolicy? = null): List<String> {
     val rows = (ranked + history + sources + repeatPolicy?.recent.orEmpty().map { it.first }).distinctBy { it.refId }
     val versions = rows.associate { it.refId to waveVersion(it) }
+    val identities = WaveArtistIdentities(rows)
+    val songs = rows.associate { it.refId to identities.song(it, versions.getValue(it.refId)) }
     val worksByTitle = rows.filter { it.performanceRole != null && it.workMbid != null }
-        .groupBy { versions.getValue(it.refId).song }.mapValues { (_, same) -> same.mapNotNull { it.workMbid }.distinct() }
+        .groupBy { songs[it.refId] }.mapValues { (_, same) -> same.mapNotNull { it.workMbid }.distinct() }
     fun keys(row: WaveRecordingRow): Set<WaveOrigin> = buildSet {
         add(TrackRef(row.refId))
         row.catalogRecordingId?.let { add(CatalogRecording(it)) }
@@ -116,7 +140,7 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
             row.workMbid?.let { add(MusicBrainzWork(it)) }
             row.originalRecordingMbid?.let { add(MusicBrainzRecording(it)) }
         }
-        val song = versions.getValue(row.refId).song
+        val song = songs[row.refId]
         if (song is WaveSongKey && worksByTitle[song].orEmpty().size <= 1) add(song)
     }
     // A source recording may supply the only bridge between a retitled remix and a live performance.
@@ -152,8 +176,15 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
         } ?: 1L
         policy.nowMs - days * WAVE_DAY_MS
     } ?: Long.MAX_VALUE
+    // Exhaust the normal windows before recycling. Only already eligible originals
+    // can return, ordered by the latest listen to any copy of the song.
+    val recycle = wave && repeatPolicy?.allowRecentFallback == true && ranked.none { row ->
+        val family = root(TrackRef(row.refId))
+        !versions.getValue(row.refId).alternate && family !in seen &&
+            (lastPlayed[family] ?: Long.MIN_VALUE) <= cutoff
+    }
     val favorites = ArrayDeque<Pair<String, WaveOrigin>>()
-    if (repeatPolicy != null && repeatPolicy.favorites.isNotEmpty()) {
+    if (!recycle && repeatPolicy != null && repeatPolicy.favorites.isNotEmpty()) {
         val favoriteCutoff = repeatPolicy.nowMs - WAVE_DAY_MS / 4
         for (row in ranked) {
             if (row.refId !in repeatPolicy.favorites || versions.getValue(row.refId).alternate) continue
@@ -181,9 +212,11 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
         }
     }
     addPending()
-    for (row in ranked) {
+    val order = if (recycle) ranked.sortedBy { lastPlayed[root(TrackRef(it.refId))] } else ranked
+    for (row in order) {
         val family = root(TrackRef(row.refId))
-        if (family in seen || (lastPlayed[family] ?: Long.MIN_VALUE) > cutoff) continue
+        if (family in seen || (!recycle && (lastPlayed[family] ?: Long.MIN_VALUE) > cutoff)) continue
+        if (recycle && versions.getValue(row.refId).alternate) continue
         if (wave && versions.getValue(row.refId).alternate) {
             deferred.addLast(row.refId to family)
         } else {
@@ -194,18 +227,19 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
         addPending()
     }
     if (!wave) return selected
-    // Space performers after deduplication while preserving reserved slots.
+    // Resolve the artist after deduplication, including reservations and the previous batch.
     val byId = ranked.associateBy(WaveRecordingRow::refId)
     fun artistOf(row: WaveRecordingRow): String? =
         if (repeatPolicy?.artistKeys.isNullOrEmpty()) waveArtistKey(row.artist) else repeatPolicy.artistKeys[row.refId]
     val choices = selected.map { id -> id to artistOf(byId.getValue(id)) }
+    if (repeatPolicy != null) {
+        return spaceWaveArtists(choices, reserved, versions, history.map(::artistOf),
+            repeatPolicy.balanceArtists && !recycle)
+    }
     val ordinary = choices.filterNot { it.first in reserved }.toMutableList()
     val artistCounts = ordinary.groupingBy { it.second }.eachCount().toMutableMap()
-    // With a repeat policy, history contains the ordered active queue. Older
-    // listens are in repeatPolicy.recent and affect song eligibility only.
-    val tail = if (repeatPolicy == null) emptyList() else history.takeLast(2)
-    var lastArtist = tail.lastOrNull()?.let(::artistOf)
-    var earlierArtist = tail.getOrNull(tail.size - 2)?.let(::artistOf)
+    var lastArtist: String? = null
+    var earlierArtist: String? = null
     val exposure = history.groupingBy(::artistOf).eachCount().toMutableMap()
     return choices.mapIndexed { position, choice ->
         val (id, artist) = if (choice.first in reserved) choice else {
@@ -221,7 +255,7 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
                 // first. Otherwise choosing rarer names can leave a repeated tail.
                 dominant != null && artistCounts.getValue(dominant) * 2 == ordinary.size + 1 &&
                     dominant != reservedNext -> ordinary.indexOfFirst { it.second == dominant }
-                repeatPolicy?.balanceArtists == true || reservedNext != null -> ordinary.indices.minWithOrNull(
+                reservedNext != null -> ordinary.indices.minWithOrNull(
                     compareBy<Int> { index ->
                         val candidate = ordinary[index].second
                         when {
@@ -244,6 +278,76 @@ internal fun selectSongs(ranked: List<WaveRecordingRow>, history: List<WaveRecor
         earlierArtist = lastArtist
         lastArtist = artist
         id
+    }
+}
+
+/**
+ * If a majority cannot alternate, divide its remaining songs between all
+ * remaining gaps. Spending the other artists up front leaves an imported
+ * discography at the end. A new batch always gives the first turn to a
+ * different artist when possible.
+ */
+private fun spaceWaveArtists(
+    choices: List<Pair<String, String?>>,
+    reserved: Set<String>,
+    versions: Map<String, WaveVersion>,
+    history: List<String?>,
+    balance: Boolean,
+): List<String> {
+    val ordinary = choices.filterNot { it.first in reserved }.toMutableList()
+    val pending = ArrayDeque(choices.withIndex().filter { it.value.first in reserved })
+    val counts = choices.groupingBy { it.second }.eachCount().toMutableMap()
+    val exposure = history.groupingBy { it }.eachCount().toMutableMap()
+    val lastPosition = mutableMapOf<String?, Int>()
+    history.forEachIndexed { index, artist -> lastPosition[artist] = index }
+    var last = history.lastOrNull()
+    var previous = history.getOrNull(history.size - 2)
+    var run = 0
+    var sinceVariant = 0
+    return buildList {
+        while (ordinary.isNotEmpty() || pending.isNotEmpty()) {
+            val reservation = pending.firstOrNull()
+            val due = reservation?.takeIf { it.index <= size &&
+                (!versions.getValue(it.value.first).alternate || sinceVariant >= 19) }
+            val remaining = ordinary.size + pending.size
+            val majority = counts.entries.firstOrNull { it.key != null && it.value * 2 > remaining }
+            val dominant = majority?.key
+            val gaps = remaining - (majority?.value ?: 0) + 1
+            val inProgress = if (dominant == last) run else 0
+            // Break an exact tie in favor of the alternative now, not a longer run.
+            val targetRun = ((majority?.value ?: 0) + inProgress + (gaps - 1) / 2) / gaps
+            val force = dominant != null && (dominant != last || (run > 0 && run < targetRun))
+            val nextReserved = reservation?.takeIf { it.index == size + 1 }?.value?.second
+            val useReserved = due != null && (ordinary.isEmpty() ||
+                ((due.value.second == null || due.value.second != last || ordinary.none { it.second != last }) &&
+                    (!force || dominant == due.value.second || ordinary.none { it.second == dominant })))
+            val (id, artist) = when {
+                useReserved -> pending.removeFirst().value
+                ordinary.isEmpty() -> break // A shifted variant still needs 19 ordinary songs.
+                else -> {
+                    val index = ordinary.indices.minWithOrNull(compareBy<Int> { i ->
+                        val candidate = ordinary[i].second
+                        when {
+                            force && candidate == dominant -> -1
+                            candidate != null && candidate == last -> 3
+                            candidate != null && candidate == nextReserved -> 2
+                            candidate != null && candidate == previous -> 1
+                            else -> 0
+                        }
+                    }.thenBy { if (balance) exposure[ordinary[it].second] ?: 0 else 0 }
+                        .thenBy { if (balance) lastPosition[ordinary[it].second] ?: -1 else 0 }) ?: 0
+                    ordinary.removeAt(index)
+                }
+            }
+            lastPosition[artist] = history.size + size
+            add(id)
+            counts[artist] = counts.getValue(artist) - 1
+            exposure[artist] = (exposure[artist] ?: 0) + 1
+            sinceVariant = if (versions.getValue(id).alternate) 0 else sinceVariant + 1
+            run = if (artist == last) run + 1 else 1
+            previous = last
+            last = artist
+        }
     }
 }
 

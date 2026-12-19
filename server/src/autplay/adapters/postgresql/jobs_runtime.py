@@ -13,7 +13,16 @@ from sqlalchemy.dialects.postgresql import INTERVAL, JSONB, TIMESTAMP
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 
-from autplay.adapters.postgresql.resource_limits import lock_resource_admission
+from autplay.adapters.postgresql.dispatch_limits import (
+    JOB_CLASS_SQL,
+    JOB_TYPES,
+    job_counts,
+    read_control,
+)
+from autplay.adapters.postgresql.resource_limits import (
+    lock_resource_admission,
+    require_unmeasured_vault,
+)
 from autplay.domain.jobs import (
     MAX_WORKER_ID_LENGTH,
     CancelRequestResult,
@@ -30,6 +39,7 @@ from autplay.domain.jobs import (
     LeaseTransition,
     ResourceWaitTransition,
     RetryPolicy,
+    TerminalJobError,
     validate_job_document,
 )
 from autplay.ports.jobs import (
@@ -75,52 +85,66 @@ _FIND_IDEMPOTENT = text(
     """
 )
 
-_HEARTBEAT = text(
+# A row lock may outlive the lease. Check the wall clock only after FOR UPDATE
+# has returned the current attempt, even if the transaction began much earlier.
+_CHECK_LEASE: Final = """
+    WITH locked AS MATERIALIZED (
+        SELECT job_id, lease_deadline, cancel_requested_at
+        FROM jobs.job
+        WHERE job_id = :job_id
+          AND state = 'RUNNING'
+          AND lease_owner = :worker_id
+          AND attempt_count = :attempt_no
+        FOR UPDATE
+    ), checked AS MATERIALIZED (
+        SELECT *, clock_timestamp() AS checked_at FROM locked
+    )
     """
-    UPDATE jobs.job
-    SET heartbeat_at = now(),
-        lease_deadline = now() + :lease_interval
-    WHERE job_id = :job_id
-      AND state = 'RUNNING'
-      AND lease_owner = :worker_id
-      AND attempt_count = :attempt_no
-      AND lease_deadline > now()
-    RETURNING lease_deadline, cancel_requested_at
+
+_HEARTBEAT = text(
+    _CHECK_LEASE
+    + """
+    UPDATE jobs.job AS j
+    SET heartbeat_at = checked.checked_at,
+        lease_deadline = checked.checked_at + :lease_interval
+    FROM checked
+    WHERE j.job_id = checked.job_id AND checked.lease_deadline > checked.checked_at
+    RETURNING j.lease_deadline, j.cancel_requested_at
     """
 ).bindparams(bindparam("lease_interval", type_=INTERVAL()))
 
 _SAVE_CHECKPOINT = text(
-    """
-    UPDATE jobs.job
-    SET checkpoint = :checkpoint,
+    _CHECK_LEASE
+    + """
+    UPDATE jobs.job AS j
+    SET checkpoint = CASE WHEN job_type = 'music.internet.acquire'
+        THEN (CAST(:checkpoint AS jsonb) - 'catalogue_consumers' - 'follow_until') ||
+            CASE WHEN checkpoint ? 'catalogue_consumers'
+                THEN jsonb_build_object('catalogue_consumers',checkpoint->'catalogue_consumers')
+                ELSE '{}'::jsonb END ||
+            CASE WHEN checkpoint ? 'follow_until'
+                THEN jsonb_build_object('follow_until',checkpoint->'follow_until')
+                ELSE '{}'::jsonb END
+        ELSE :checkpoint END,
         progress_current = :progress_current,
         progress_total = :progress_total
-    WHERE job_id = :job_id
-      AND state = 'RUNNING'
-      AND lease_owner = :worker_id
-      AND attempt_count = :attempt_no
-      AND lease_deadline > now()
-    RETURNING cancel_requested_at
+    FROM checked
+    WHERE j.job_id = checked.job_id AND checked.lease_deadline > checked.checked_at
+    RETURNING j.cancel_requested_at
     """
 ).bindparams(bindparam("checkpoint", type_=JSONB()))
 
 _LOCK_ACTIVE_LEASE = text(
-    """
-    SELECT cancel_requested_at
-    FROM jobs.job
-    WHERE job_id = :job_id
-      AND state = 'RUNNING'
-      AND lease_owner = :worker_id
-      AND attempt_count = :attempt_no
-      AND lease_deadline > now()
-    FOR UPDATE
+    _CHECK_LEASE
+    + """
+    SELECT cancel_requested_at FROM checked WHERE lease_deadline > checked_at
     """
 )
 
 _CLOSE_ATTEMPT = text(
     """
     UPDATE jobs.job_attempt
-    SET finished_at = now(),
+    SET finished_at = clock_timestamp(),
         outcome = :outcome,
         error_code = :error_code,
         metrics = :metrics
@@ -140,14 +164,14 @@ _SET_JOB_STATE = text(
         resource_waiting = false,
         resource_wake_until = NULL,
         scheduled_at = CASE
-            WHEN :state = 'RETRY_WAIT' THEN now() + :retry_delay
+            WHEN :state = 'RETRY_WAIT' THEN clock_timestamp() + :retry_delay
             ELSE scheduled_at
         END,
         lease_owner = NULL,
         lease_deadline = NULL,
         heartbeat_at = NULL,
         completed_at = CASE
-            WHEN :state IN ('COMPLETED', 'FAILED', 'CANCELLED') THEN now()
+            WHEN :state IN ('COMPLETED', 'FAILED', 'CANCELLED') THEN clock_timestamp()
             ELSE NULL
         END,
         error_code = :error_code,
@@ -204,9 +228,12 @@ _CANCEL_PENDING_JOB = text(
 class PostgresJobRepository:
     """Implement durable job operations inside a caller-owned ``Session``."""
 
-    def __init__(self, session: Session, *, claim_owner: UUID | None = None) -> None:
+    def __init__(
+        self, session: Session, *, claim_owner: UUID | None = None, direct_vault: bool = False
+    ) -> None:
         self._session = session
         self._claim_owner = claim_owner
+        self._direct_vault = direct_vault
 
     def enqueue(self, command: EnqueueJob) -> EnqueueResult:
         """Insert or safely replay one job without committing the transaction."""
@@ -281,6 +308,42 @@ class PostgresJobRepository:
         if self._claim_owner is not None:
             predicate = f"({predicate}) AND j.user_id = :claim_owner"
             params["claim_owner"] = self._claim_owner
+        if any(key.job_type == "music.internet.acquire" for key in supported_keys):
+            # Take the next READ COMMITTED snapshot only after the previous claim committed.
+            # Do not keep this lock during the provider call.
+            self._session.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('autplay:internet-claim:v1',0))"
+                )
+            )
+        if self._direct_vault:
+            # Even an already running legacy worker must not take another assignment.
+            require_unmeasured_vault(self._session)
+        # Serialize managed batches before reading RUNNING, including unrecovered attempts.
+        # Jobs outside this policy (e.g. authority cleanup) keep their existing claim path.
+        if any(key.job_type in JOB_TYPES for key in supported_keys):
+            control = read_control(self._session, exclusive=True)
+            if control is not None:
+                counts = job_counts(self._session)
+                tiers = [
+                    i
+                    for i, cap in enumerate(control.limits.jobs, 1)
+                    if counts.get(i, (0, 0))[0] < cap
+                ]
+                params.update(
+                    managed_types=list(JOB_TYPES),
+                    open_tiers=tiers if control.assigning else [],
+                    allow_enrichment=control.state.enrichment is True,
+                    second_internet=control.second_internet,
+                )
+                predicate = f"""({predicate}) AND (j.job_type<>ALL(:managed_types) OR (
+                    ({JOB_CLASS_SQL})=ANY(CAST(:open_tiers AS integer[]))
+                    AND (:allow_enrichment OR j.job_type<>'music.metadata.enrich')
+                    AND ((:second_internet AND j.job_type='music.internet.acquire' AND j.priority=2)
+                      OR NOT EXISTS (SELECT FROM jobs.job active WHERE active.state='RUNNING'
+                         AND active.job_type=j.job_type))))"""
+                # One claim per locked snapshot, including the optional manual slot.
+                params["limit"] = 1
         statement = text(_claim_sql(predicate)).bindparams(
             bindparam("lease_interval", type_=INTERVAL())
         )
@@ -485,6 +548,55 @@ UPDATE jobs.job SET resource_wait_count=resource_wait_count+1, resource_waiting=
 WHERE job_id=:job_id
             """),
             {"job_id": fence.job_id},
+        )
+        return ResourceWaitTransition.DEFERRED
+
+    def defer_for_ingest(self, fence: LeaseFence, upload_id: UUID) -> ResourceWaitTransition:
+        """Wait for this acquisition's sealed upload without polling or burning attempts."""
+        cancelled = self._lock_active_lease(fence)
+        if cancelled is None:
+            return ResourceWaitTransition.LOST_LEASE
+        if cancelled:
+            self._finish(
+                fence, outcome=JobAttemptOutcome.CANCELLED, state=JobState.CANCELLED, error=None
+            )
+            return ResourceWaitTransition.CANCELLED
+        child = self._session.execute(
+            text("""
+            SELECT i.job_id,i.state
+            FROM jobs.job p JOIN discovery.internet_acquisition a
+                ON a.job_id=p.job_id AND a.user_id=p.user_id
+            JOIN vault.upload_session u ON u.upload_session_id=a.upload_id AND u.user_id=p.user_id
+            JOIN jobs.job i ON i.job_id=u.job_id AND i.user_id=p.user_id
+            WHERE p.job_id=:parent AND p.job_type='music.internet.acquire'
+              AND p.payload->>'acquisition_id'=CAST(a.acquisition_id AS text)
+              AND u.upload_session_id=:upload
+              AND (u.source_internet_acquisition_id IS NULL
+                   OR u.source_internet_acquisition_id=a.acquisition_id)
+              AND i.job_type='vault.ingest'
+              AND i.payload->>'upload_session_id'=CAST(u.upload_session_id AS text)
+            """),
+            {"parent": fence.job_id, "upload": upload_id},
+        ).one_or_none()
+        if child is None:
+            raise JobPersistenceInvariantError("unbound ingest dependency")
+        if child.state in ("FAILED", "CANCELLED"):
+            raise TerminalJobError("music_ingest_failed")
+        self._session.execute(
+            text("""
+            INSERT INTO jobs.job_dependency(job_id,depends_on_job_id,dependency_policy)
+            VALUES (:parent,:child,'REQUIRE_TERMINAL') ON CONFLICT DO NOTHING
+            """),
+            {"parent": fence.job_id, "child": child.job_id},
+        )
+        self._finish(
+            fence, outcome=JobAttemptOutcome.RESOURCE_WAIT, state=JobState.RETRY_WAIT, error=None
+        )
+        self._session.execute(
+            text(
+                "UPDATE jobs.job SET resource_wait_count=resource_wait_count+1 WHERE job_id=:parent"
+            ),
+            {"parent": fence.job_id},
         )
         return ResourceWaitTransition.DEFERRED
 
@@ -718,8 +830,11 @@ WHERE job_id=:job_id
 
 def _claim_sql(supported_predicate: str) -> str:
     return f"""
-    WITH candidate AS MATERIALIZED (
-        SELECT j.job_id, j.resource_waiting, (j.resource_wake_until IS NOT NULL) AS resource_ready
+    WITH eligible AS MATERIALIZED (
+        SELECT j.job_id, j.job_type, j.user_id, j.priority, j.scheduled_at, j.created_at,
+               j.resource_waiting, coalesce(j.resource_wake_until>now(),false) AS resource_ready,
+               j.job_type='music.internet.acquire' AND j.priority<>2 AS bulk_internet,
+               {JOB_CLASS_SQL} AS work_class
         FROM jobs.job AS j
         WHERE j.state IN ('QUEUED', 'RETRY_WAIT')
           AND j.scheduled_at <= now()
@@ -739,11 +854,51 @@ def _claim_sql(supported_predicate: str) -> str:
                      AND prerequisite.state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED'))
                 )
           )
-        ORDER BY (j.resource_wake_until IS NOT NULL) DESC, j.resource_waiting ASC,
-                 j.priority ASC, j.scheduled_at ASC,
-                 j.created_at ASC, j.job_id ASC
+    -- Cold queues can have no statistics yet. Never rescan attempt history per eligible job.
+    ), served AS MATERIALIZED (
+        SELECT h.user_id,h.priority, max(a.started_at) AS last_turn
+        FROM jobs.job h JOIN jobs.job_attempt a USING(job_id)
+        JOIN (SELECT DISTINCT user_id FROM eligible WHERE user_id IS NOT NULL
+            AND job_type='music.internet.acquire') owners
+          ON owners.user_id=h.user_id
+        WHERE h.job_type='music.internet.acquire' AND a.started_at>now()-interval '1 hour'
+        GROUP BY h.user_id,h.priority
+    ), ranked AS (
+        SELECT e.*, s.last_turn,
+            row_number() OVER (PARTITION BY e.job_type,e.work_class,e.user_id
+                ORDER BY e.resource_waiting AND NOT e.resource_ready,
+                         e.scheduled_at,e.created_at,e.job_id) AS owner_turn
+        FROM eligible e LEFT JOIN served s ON s.user_id=e.user_id AND s.priority=e.priority
+            AND e.job_type='music.internet.acquire'
+    ), ordered AS (
+        SELECT r.*, row_number() OVER (
+            ORDER BY r.resource_waiting AND NOT r.resource_ready,
+                     r.work_class,
+                     CASE WHEN r.job_type='music.internet.acquire' THEN r.owner_turn ELSE 1 END,
+                     r.last_turn ASC NULLS FIRST, r.resource_ready DESC, r.priority,
+                     r.scheduled_at,r.created_at,r.job_id
+        ) AS position
+        FROM ranked r
+        WHERE NOT r.bulk_internet OR NOT EXISTS (
+            SELECT 1 FROM jobs.job active WHERE active.job_type='music.internet.acquire'
+              AND active.state='RUNNING' AND active.priority<>2
+        )
+    ), choices AS MATERIALIZED (
+        SELECT job_id, position FROM ordered
+        WHERE NOT bulk_internet OR position=(
+            SELECT min(position) FROM ordered WHERE bulk_internet)
+    ), candidate AS MATERIALIZED (
+        SELECT j.job_id, choices.position
+        FROM jobs.job AS j JOIN choices USING (job_id)
+        WHERE j.state IN ('QUEUED','RETRY_WAIT') AND j.scheduled_at<=now()
+          AND j.cancel_requested_at IS NULL
+        ORDER BY choices.position
         FOR UPDATE OF j SKIP LOCKED
         LIMIT :limit
+    ),
+    -- Waiting for the dispatch lock and ranking candidates do not consume a new lease.
+    ready AS MATERIALIZED (
+        SELECT job_id, position, clock_timestamp() AS claimed_at FROM candidate
     ),
     claimed AS (
         UPDATE jobs.job AS j
@@ -751,25 +906,24 @@ def _claim_sql(supported_predicate: str) -> str:
             resource_waiting = false,
             resource_wake_until = NULL,
             lease_owner = :worker_id,
-            lease_deadline = now() + :lease_interval,
-            heartbeat_at = now(),
-            started_at = COALESCE(j.started_at, now()),
+            lease_deadline = ready.claimed_at + :lease_interval,
+            heartbeat_at = ready.claimed_at,
+            started_at = COALESCE(j.started_at, ready.claimed_at),
             attempt_count = j.attempt_count + 1,
             completed_at = NULL,
             error_code = NULL,
             error_detail = NULL
-        FROM candidate
-        WHERE j.job_id = candidate.job_id
+        FROM ready
+        WHERE j.job_id = ready.job_id
         RETURNING j.job_id, j.job_type, j.schema_version, j.user_id, j.priority,
                   j.payload, j.checkpoint, j.attempt_count, j.lease_owner,
                   j.lease_deadline, j.cancel_requested_at, j.scheduled_at,
                   j.created_at, j.resource_wait_count,
-                  candidate.resource_waiting AS was_resource_waiting,
-                  candidate.resource_ready AS was_resource_ready
+                  j.heartbeat_at, ready.position AS dispatch_position
     ),
     attempts AS (
         INSERT INTO jobs.job_attempt (job_id, attempt_no, worker_id, started_at)
-        SELECT job_id, attempt_count, lease_owner, now()
+        SELECT job_id, attempt_count, lease_owner, heartbeat_at
         FROM claimed
         RETURNING job_id, attempt_no
     )
@@ -778,9 +932,7 @@ def _claim_sql(supported_predicate: str) -> str:
     JOIN attempts
       ON attempts.job_id = claimed.job_id
      AND attempts.attempt_no = claimed.attempt_count
-    ORDER BY claimed.was_resource_ready DESC, claimed.was_resource_waiting ASC,
-             claimed.priority ASC, claimed.scheduled_at ASC,
-             claimed.created_at ASC, claimed.job_id ASC
+    ORDER BY claimed.dispatch_position
     """
 
 

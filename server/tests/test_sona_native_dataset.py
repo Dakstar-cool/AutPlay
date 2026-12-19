@@ -23,6 +23,7 @@ from autplay.application.recommendations import (
     request_document,
 )
 from autplay.application.sona_native_dataset import (
+    CaptureRejected,
     NativeCapture,
     NativeCaptureRow,
     NativeDatasetRejected,
@@ -326,8 +327,9 @@ def teacher(request: SonaInferenceRequest) -> SonaTeacherSnapshot:
     )
 
 
-def test_native_capture_to_real_training_contract_without_future_history() -> None:
-    first = capture([])
+@pytest.mark.parametrize("seed", [0, -2040805797, -(1 << 31), (1 << 31) - 1, (1 << 53) - 1])
+def test_native_capture_to_real_training_contract_without_future_history(seed: int) -> None:
+    first = capture([], seed=seed)
     later = capture(facts_for(first), number=10, days=1)
     cases, report = build_native_training_cases(
         [decode(later), decode(first)],
@@ -348,6 +350,7 @@ def test_native_capture_to_real_training_contract_without_future_history() -> No
         teacher=teacher,
     )
     assert example.target_recording_id == RECORDING
+    assert example.request.seed == seed
     assert example.request.history == ()
     assert len(example.ranking_targets) == 2
     assert example.ranking_targets[0].labels[0] == 1
@@ -463,11 +466,32 @@ def test_purge_entire_label_window_and_require_complete_tokenizer() -> None:
         )
 
 
-def test_negative_replay_seed_is_rejected_at_native_capture_admission() -> None:
-    first = capture([], seed=-1)
-    assert json.loads(first.payload)["request"]["seed"] == -1
-    with pytest.raises(NativeDatasetRejected, match=r"^INVALID_INTEGER$"):
-        decode(first)
+def test_signed_android_seed_preserves_historical_v6_request_and_ranking() -> None:
+    row = capture([], policy_version="6", pipeline_version="5", seed=-2040805797)
+    result = decode(row)
+    assert result.query.seed == -2040805797
+    assert result.document["request_sha256"] == (
+        "d0ee94982c737d3ca815c9a77bb8f6076703503d9e7ecea662b0dfa47bca7c2b"
+    )
+    assert canonical_sha256(result.document["ranking"]) == (
+        "10566ba578e845efd2ab49b41deebbb9643bbc7cb3f7459dcc9ed7807ee72312"
+    )
+
+
+@pytest.mark.parametrize("seed", [-(1 << 53), 1 << 53, True])
+def test_out_of_range_request_seed_is_rejected_before_hashing(seed: int) -> None:
+    with pytest.raises(ValueError, match="seed"):
+        capture([], seed=seed)
+
+
+def test_native_seed_is_strict_without_relaxing_unsigned_fields() -> None:
+    row = capture([])
+    for field, invalid, code in (("seed", True, "INVALID_SEED"), ("limit", -1, "INVALID_INTEGER")):
+        document = json.loads(row.payload)
+        document["request"][field] = invalid
+        payload = rfc8785.dumps(document)
+        with pytest.raises(NativeDatasetRejected, match=code):
+            decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
 
 
 def test_provisional_catalog_and_portable_facts_are_explicit_blockers() -> None:
@@ -512,3 +536,139 @@ def test_conflicting_repeated_fact_quarantines_owner_and_report_has_no_ids() -> 
     assert not cases
     assert report["rejection_counts"] == {"CONFLICTING_REPEATED_FACT": 3}
     assert all(str(identifier) not in json.dumps(report) for identifier in (OWNER, DEVICE, LISTEN))
+
+
+@pytest.mark.parametrize("offset_ms", [-1, 0, 1])
+def test_native_case_requires_closed_observation_window(offset_ms: int) -> None:
+    first = capture([], policy_version="6", pipeline_version="5")
+    later = capture(facts_for(first), number=10, days=1, policy_version="6", pipeline_version="5")
+    inspected = START + timedelta(milliseconds=SONA_MAX_LABEL_DELAY_MS + offset_ms)
+    cases, report = build_native_training_cases(
+        [decode_native_capture(row, current_revision=1, now=inspected) for row in (first, later)],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    # The last millisecond is still a valid arrival time for a label.
+    if offset_ms <= 0:
+        assert len(cases) == 0
+        counts = report["rejection_counts"]
+        assert isinstance(counts, dict) and counts["OPEN_LABEL_WINDOW"] == 1
+    else:
+        assert len(cases) == 1
+        assert report["training_started"] is False and report["quality_eligible"] is False
+
+
+def test_private_listen_is_neither_a_label_nor_a_later_history_token() -> None:
+    earlier = capture([], policy_version="6", pipeline_version="5")
+    private = facts_for(earlier)
+    for document in (private[1]["payload"], private[1]["listening_projection"]):
+        document["excluded_from_taste"] = True
+    first = capture(private, number=10, days=1, policy_version="6", pipeline_version="5")
+    outcome = facts_for(first)
+    impression, listen = str(UUID(int=101)), str(UUID(int=102))
+    for sequence, fact in enumerate(outcome, start=3):
+        fact["device_sequence"] = fact["server_sequence"] = sequence
+        fact["event_id"] = fact["aggregate_id"] = impression if sequence == 3 else listen
+        fact["payload"]["recommendation"]["impression_event_local_id"] = impression
+    outcome[0]["interaction_projection"].update(
+        interaction_id=impression, payload=deepcopy(outcome[0]["payload"])
+    )
+    outcome[1]["listening_projection"]["listening_event_id"] = listen
+    later = capture(private + outcome, number=11, days=2, policy_version="6", pipeline_version="5")
+    cases, report = build_native_training_cases(
+        [decode(earlier), decode(first), decode(later)],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    counts = report["rejection_counts"]
+    assert isinstance(counts, dict) and counts["NONCAUSAL_OUTCOME"] == 1
+    assert len(cases) == 1 and cases[0].capture.row.request_id == first.request_id
+    example = materialize_native_training_example(
+        cases[0],
+        semantic_ids={RECORDING: SonaSemanticId(1, 2, 3), UUID(int=99): SonaSemanticId(4, 5, 6)},
+        tokenizer_sha256="a" * 64,
+        model_manifest_sha256="b" * 64,
+        teacher=teacher,
+    )
+    assert len(example.request.history) == 0
+    assert not cases[0].evidence
+
+
+@pytest.mark.parametrize(
+    ("path", "invalid", "location"),
+    [
+        ("request.seed", True, "request/seed/INVALID_SEED"),
+        ("request.user_id", {"private": "do not log"}, "request/user_id/INVALID_CAPTURE_DOCUMENT"),
+        ("request.snapshot.snapshot_id", None, "reference/snapshot_id/INVALID_CAPTURE_DOCUMENT"),
+        ("request.pipeline.version", "do not log", "pipeline/version/INVALID_CAPTURE_DOCUMENT"),
+        (
+            "request.exclude_recording_ids",
+            [False],
+            "request/exclude_recording_ids/INVALID_CAPTURE_DOCUMENT",
+        ),
+        ("input_snapshot.tracks", [None], "snapshot/tracks/INVALID_CAPTURE_DOCUMENT"),
+        ("cutoff_at", "do not log", "contract/cutoff_at/INVALID_CAPTURE_DOCUMENT"),
+        ("ranking", {}, "replay/ranking/RANKING_REPLAY_MISMATCH"),
+    ],
+)
+def test_safe_capture_diagnostic(path: str, invalid: object, location: str) -> None:
+    row = capture([], policy_version="6", pipeline_version="5")
+    doc = json.loads(row.payload)
+    current = doc
+    *parents, field = path.split(".")
+    for parent in parents:
+        current = current[parent]
+    current[field] = invalid
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected) as caught:
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+    assert caught.value.diagnostic == "v6/" + location
+
+
+def test_repeated_listening_facts_count_distinct_events_not_captures() -> None:
+    first = capture([])
+    facts = facts_for(first)
+    facts[1]["provenance_matches"] = False
+    rows = [decode(capture(facts, number=i, days=i)) for i in (1, 2, 3)]
+    cases, report = build_native_training_cases(
+        rows,
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+        excluded_event_ids=frozenset({LISTEN}),
+    )
+    assert not cases
+    assert report["capture_count"] == 3
+    assert report["unique_sync_events"] == 2
+    assert report["unique_listening_events"] == 1
+    assert report["unique_listening_gaps"] == 1
+    assert report["unique_excluded_listens"] == 1
+
+
+def test_repeated_excluded_outcome_is_one_event_but_two_blocked_histories() -> None:
+    first = capture([])
+    facts = facts_for(first)
+    cases, report = build_native_training_cases(
+        [
+            decode(first),
+            decode(capture(facts, number=10, days=1)),
+            decode(capture(facts, number=11, days=2)),
+        ],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+        excluded_event_ids=frozenset({LISTEN}),
+    )
+    assert not cases
+    reasons = report["rejection_counts"]
+    assert isinstance(reasons, dict)
+    assert reasons["EXCLUDED_TEST_OUTCOME"] == 1
+    assert reasons["EXCLUDED_TEST_EVENT_IN_HISTORY"] == 2
+
+
+def test_invalid_track_reports_only_schema_field() -> None:
+    row = capture([])
+    doc = json.loads(row.payload)
+    doc["input_snapshot"]["tracks"][0]["artist_key"] = ["private value"]
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected) as caught:
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+    assert caught.value.diagnostic == "v1/snapshot/tracks.artist_key/INVALID_CAPTURE_DOCUMENT"

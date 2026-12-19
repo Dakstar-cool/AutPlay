@@ -771,6 +771,51 @@ def test_acquisition_replacement_retains_unstarted_mood_analysis(
         engine.dispose()
 
 
+@pytest.mark.usefixtures("internal_io_budget")
+def test_six_provider_attempts_after_budget_waits(database_url: str) -> None:
+    from autplay.adapters.postgresql.metadata_execution import PostgresMetadataExecutionRepository
+    from autplay.application.job_worker import JobResourceWait
+    from autplay.domain.jobs import RetryPolicy, TerminalJobError
+
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    try:
+        assert service.enqueue_missing() == 1
+        provider = Provider()
+        provider.search_error = MetadataProviderError("provider_busy")
+        repository = PostgresMetadataExecutionRepository(sessions)
+        for delivery in range(1, 9):
+            lease, context = claim(sessions)
+            if delivery <= 2:
+                ticket = repository.plan(
+                    ref_id, int(str(lease.payload["generation"])), lease.fence, uuid4()
+                )
+                with pytest.raises(JobResourceWait):
+                    repository.defer(ticket)
+            elif delivery < 8:
+                assert lease.retry_attempt_no == delivery - 2
+                with pytest.raises(RetryableJobError, match="provider_busy") as retry:
+                    run(service, lease, context, provider)
+                with sessions.begin() as session:
+                    PostgresJobRepository(session).fail_retryable(
+                        lease.fence, retry.value.error, RetryPolicy(max_attempts=6)
+                    )
+            else:
+                assert lease.retry_attempt_no == 6
+                with pytest.raises(TerminalJobError, match="provider_busy") as terminal:
+                    run(service, lease, context, provider)
+                with sessions.begin() as session:
+                    PostgresJobRepository(session).fail_terminal(lease.fence, terminal.value.error)
+            with sessions.begin() as session:
+                session.execute(
+                    text("UPDATE jobs.job SET scheduled_at=now() WHERE job_id=:id"),
+                    {"id": lease.fence.job_id},
+                )
+        assert service.get(principal, ref_id)["state"] == "FAILED"
+        assert service.enqueue_missing() == 0
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("labels", [("calm",), ()])
 def test_provider_retry_reuses_mood_analysis_until_explicit_refresh(
     database_url: str, labels: tuple[str, ...]

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import stat
-from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 from autplay.domain.vault import (
@@ -29,56 +28,15 @@ from autplay.domain.vault import (
 )
 from autplay.ports.vault import RangeReader
 
-
-class _FileRangeReader:
-    """Private descriptor-backed range iterator which closes on cancellation."""
-
-    def __init__(
-        self,
-        descriptor: int,
-        *,
-        length: int,
-        block_size: int,
-        cancelled: Callable[[], bool] | None,
-    ) -> None:
-        self._descriptor = descriptor
-        self._remaining = length
-        self._block_size = block_size
-        self._cancelled = cancelled
-        self._closed = False
-
-    def __iter__(self) -> Iterator[bytes]:
-        try:
-            while self._remaining > 0:
-                if self._cancelled is not None and self._cancelled():
-                    return
-                payload = os.read(self._descriptor, min(self._remaining, self._block_size))
-                if not payload:
-                    raise StorageSafetyError()
-                self._remaining -= len(payload)
-                yield payload
-        finally:
-            self.close()
-
-    def close(self) -> None:
-        """Close exactly once, including after a client-disconnect cancellation."""
-
-        if not self._closed:
-            os.close(self._descriptor)
-            self._closed = True
+from .vault_files import VaultFiles
 
 
-class FilesystemVaultStorage:
+class FilesystemVaultStorage(VaultFiles):
     """Filesystem/NAS Vault with private staging and immutable SHA-256 CAS objects.
 
     The root is initialized once by trusted server configuration.  Public methods
     only accept server-generated opaque keys, never user-provided paths.
     """
-
-    _STAGING = "staging"
-    _OBJECTS = "objects"
-    _QUARANTINE = "quarantine"
-    _BINARY = getattr(os, "O_BINARY", 0)
 
     def __init__(
         self,
@@ -87,34 +45,16 @@ class FilesystemVaultStorage:
         limits: VaultLimits | None = None,
         _initialize: bool = True,
     ) -> None:
-        self._root = root.resolve(strict=False)
         self._limits = limits or VaultLimits()
-        try:
-            if _initialize:
-                self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._require_directory(self._root)
-            for name in (self._STAGING, self._OBJECTS, self._QUARANTINE):
-                directory = self._root / name
-                if _initialize:
-                    directory.mkdir(mode=0o700, exist_ok=True)
-                self._require_directory(directory)
-            if (
-                os.stat(self._root / self._STAGING).st_dev
-                != os.stat(self._root / self._OBJECTS).st_dev
-            ):
-                raise StorageSafetyError()
-            if _initialize:
-                # Directory creation may be a retry after a child died before fsync.
-                # Sync entries even when mkdir found them present. Start with the
-                # three Vault subdirectories, then publish root and every ancestor
-                # that mkdir(parents=True) could have created on an earlier attempt.
-                self._fsync_parent(self._root / self._STAGING)
-                directory = self._root
-                while directory != directory.parent:
-                    self._fsync_parent(directory)
-                    directory = directory.parent
-        except OSError as error:
-            raise StorageOperationError() from error
+        self._open_layout(root, initialize=_initialize)
+        if _initialize:
+            # Directory creation can be a retry after a child died before fsync.
+            # Publish the three Vault directories and any newly created ancestors.
+            self._fsync_parent(self._root / self._STAGING)
+            directory = self._root
+            while directory != directory.parent:
+                self._fsync_parent(directory)
+                directory = directory.parent
 
     @classmethod
     def open_existing(
@@ -126,6 +66,9 @@ class FilesystemVaultStorage:
 
     def available_bytes(self) -> int:
         """Return free bytes without exposing the configured filesystem path."""
+
+        # Isolated readers never need the upload capacity probe.
+        import shutil
 
         try:
             free = shutil.disk_usage(self._root).free
@@ -326,33 +269,15 @@ class FilesystemVaultStorage:
     ) -> RangeReader:
         """Open an exact subset while its commit-time size/mtime proof remains valid."""
 
-        path = self._object_path(key)
-        descriptor = self._open_regular(path, missing_as_staged=False, writable=False)
-        try:
-            observed = os.fstat(descriptor)
-            if verified_at.tzinfo is None or expected_size < 1:
-                raise StorageSafetyError()
-            verified_utc = verified_at.astimezone(UTC)
-            verified_ns = (
-                int(verified_utc.timestamp()) * 1_000_000_000 + verified_utc.microsecond * 1_000
-            )
-            if (
-                observed.st_size != expected_size
-                or byte_range.end >= observed.st_size
-                or observed.st_mtime_ns > verified_ns
-                or (os.name != "nt" and observed.st_mode & 0o222)
-            ):
-                raise StorageSafetyError()
-            os.lseek(descriptor, byte_range.start, os.SEEK_SET)
-            return _FileRangeReader(
-                descriptor,
-                length=byte_range.length,
-                block_size=self._limits.io_block_bytes,
-                cancelled=cancelled,
-            )
-        except OSError, StorageSafetyError:
-            os.close(descriptor)
-            raise
+        return self._open_verified_range(
+            key.value,
+            byte_range.start,
+            byte_range.end,
+            block_bytes=self._limits.io_block_bytes,
+            expected_size=expected_size,
+            verified_at=verified_at,
+            cancelled=cancelled,
+        )
 
     def quarantine(self, key: OpaqueStorageKey, quarantine_key: OpaqueStorageKey) -> None:
         """Move a staging file to a non-processing location without exposing its path."""
@@ -402,11 +327,7 @@ class FilesystemVaultStorage:
         return self._root / self._QUARANTINE / key.value
 
     def _object_path(self, key: OpaqueStorageKey) -> Path:
-        if len(key.value) != 64 or any(
-            character not in "0123456789abcdef" for character in key.value
-        ):
-            raise StorageSafetyError()
-        return self._root / self._OBJECTS / key.value[:2] / key.value[2:4] / key.value
+        return self._cas_path(key.value)
 
     @staticmethod
     def _write_all(descriptor: int, payload: bytes) -> None:
@@ -441,66 +362,6 @@ class FilesystemVaultStorage:
                 break
             output.extend(payload)
         return bytes(output)
-
-    def _open_regular(self, path: Path, *, missing_as_staged: bool, writable: bool) -> int:
-        self._assert_safe_file(path, missing_as_staged=missing_as_staged)
-        flags = os.O_RDWR if writable else os.O_RDONLY
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
-        try:
-            descriptor = os.open(path, flags | nofollow | self._BINARY)
-        except FileNotFoundError as error:
-            if missing_as_staged:
-                raise StagedFileNotFoundError() from error
-            raise StorageSafetyError() from error
-        except OSError as error:
-            raise StorageOperationError() from error
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise StorageSafetyError()
-            return descriptor
-        except BaseException:
-            os.close(descriptor)
-            raise
-
-    def _assert_safe_file(self, path: Path, *, missing_as_staged: bool) -> None:
-        self._require_safe_ancestors(path.parent)
-        try:
-            observed = os.lstat(path)
-        except FileNotFoundError as error:
-            if missing_as_staged:
-                raise StagedFileNotFoundError() from error
-            raise StorageSafetyError() from error
-        except OSError as error:
-            raise StorageOperationError() from error
-        if not stat.S_ISREG(observed.st_mode) or self._is_reparse(observed):
-            raise StorageSafetyError()
-
-    def _require_safe_ancestors(self, directory: Path) -> None:
-        try:
-            directory.relative_to(self._root)
-        except ValueError as error:
-            raise StorageSafetyError() from error
-        current = self._root
-        self._require_directory(current)
-        for part in directory.relative_to(self._root).parts:
-            current = current / part
-            self._require_directory(current)
-
-    @staticmethod
-    def _require_directory(path: Path) -> None:
-        try:
-            observed = os.lstat(path)
-        except OSError as error:
-            raise StorageSafetyError() from error
-        if not stat.S_ISDIR(observed.st_mode) or FilesystemVaultStorage._is_reparse(observed):
-            raise StorageSafetyError()
-
-    @staticmethod
-    def _is_reparse(observed: os.stat_result) -> bool:
-        return bool(
-            getattr(observed, "st_file_attributes", 0)
-            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-        )
 
     def _verify_final(self, path: Path) -> VerifiedStagedFile:
         descriptor = self._open_regular(path, missing_as_staged=False, writable=False)

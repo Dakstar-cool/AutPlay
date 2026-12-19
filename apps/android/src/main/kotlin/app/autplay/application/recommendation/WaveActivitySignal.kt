@@ -26,7 +26,7 @@ internal class WaveActivitySignal private constructor(
             origin: String, excluded: Boolean, id: String?, session: String?, revision: Long?, reason: String?,
         ): WaveActivitySignal? {
             if (excluded || (origin != "WAVE" && origin != "RECOMMENDED")) return null
-            if (id == null || id.length > 50 || WaveActivities.fromTag(id) != id || reason == null || reason !in reasons) return null
+            if (id == null || id.length > 50 || !WaveActivities.isHistoryId(id) || reason == null || reason !in reasons) return null
             if (session?.length != 36 || runCatching { UUID.fromString(session).toString() }.getOrNull() != session) return null
             if (revision != null && revision !in 0..9_007_199_254_740_991L) return null
             return WaveActivitySignal(id, session, revision, reason)

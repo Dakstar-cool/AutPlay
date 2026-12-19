@@ -26,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
@@ -169,12 +170,23 @@ class LibrarySearchRefreshTest {
     }
 
     @Test
-    fun connectedSearchDisplaysVaultAndInternetWithoutASeparateRequest() {
+    fun connectedSearchDisplaysVaultAndInternetWithoutASeparateRequest() = checkConnectedSearch()
+
+    @Test
+    fun emptyVaultKeepsLocalResultsPlayableOnDeniedAndUnavailableSearch() = checkConnectedSearch(emptyVault = true)
+
+    private fun checkConnectedSearch(emptyVault: Boolean = false) {
+        val played = mutableListOf<String>()
         val settings = applicationNonSecretSettingsStore(context)
         val previous = runBlocking { settings.settings.first() }
         val profile = ServerProfileId(UUID.randomUUID().toString())
         val credentials = AndroidKeystoreCredentialStore(context)
         MockWebServer().use { server ->
+            if (emptyVault) {
+                server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":{"code":"forbidden"}}"""))
+                server.enqueue(MockResponse().setResponseCode(503).setBody(
+                    """{"error":{"code":"music_search_disabled","retryable":true}}"""))
+            }
             server.enqueue(MockResponse().setBody("""
                 {"contract_version":"internet-music-v1","search_id":"${UUID.randomUUID()}",
                  "candidates":[{"candidate_id":"fixture","title":"Internet match","artist":"Fixture artist",
@@ -198,10 +210,11 @@ class LibrarySearchRefreshTest {
                                 vaultAvailable = true,
                                 vaultSelected = false,
                                 vaultSearched = true,
-                                vaultResults = listOf(VaultSearchUiItem("vault-a", "Vault match", null, "VAULT", "AVAILABLE", true)),
+                                vaultResults = if (emptyVault) emptyList() else
+                                    listOf(VaultSearchUiItem("vault-a", "Vault match", null, "VAULT", "AVAILABLE", true)),
                             ),
                             contentPadding = PaddingValues(),
-                            onQueryChange = {}, onSearch = {}, onPlay = {},
+                            onQueryChange = {}, onSearch = {}, onPlay = { played += it },
                             showQueryField = false,
                             automaticInternet = true,
                         )
@@ -210,14 +223,26 @@ class LibrarySearchRefreshTest {
                 val request = requireNotNull(server.takeRequest(12, TimeUnit.SECONDS))
                 assertEquals("/api/v1/music/internet/search?limit=25", request.path)
                 assertTrue(request.body.readUtf8().contains("\"query\":\"music\""))
+                if (emptyVault) {
+                    for (error in listOf(R.string.music_need_server, R.string.music_internet_error)) {
+                        val message = context.getString(error)
+                        compose.waitUntil(10_000) { compose.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
+                        compose.onNodeWithTag("local-result-local-a").performScrollTo().performClick()
+                        compose.onNodeWithText(context.getString(R.string.search_empty)).assertDoesNotExist()
+                        compose.onNodeWithTag("source-http-retry").performScrollTo().performClick()
+                    }
+                    compose.runOnIdle { assertEquals(listOf("local-a", "local-a"), played) }
+                }
                 compose.waitUntil(10_000) { compose.onAllNodesWithText("Internet match").fetchSemanticsNodes().isNotEmpty() }
                 compose.onNodeWithTag("internet-music-results").assertIsDisplayed()
                 compose.onNodeWithText(context.getString(R.string.music_search_internet)).assertDoesNotExist()
                 val list = compose.onNodeWithTag("search-product-list")
                 list.performScrollToNode(hasTestTag("local-result-local-a"))
                 compose.onNodeWithTag("local-result-local-a").assertIsDisplayed()
-                list.performScrollToNode(hasTestTag("vault-result-vault-a"))
-                compose.onNodeWithTag("vault-result-vault-a").assertIsDisplayed()
+                if (!emptyVault) {
+                    list.performScrollToNode(hasTestTag("vault-result-vault-a"))
+                    compose.onNodeWithTag("vault-result-vault-a").assertIsDisplayed()
+                }
             } finally {
                 runBlocking { settings.update(previous); credentials.clear(profile) }
             }

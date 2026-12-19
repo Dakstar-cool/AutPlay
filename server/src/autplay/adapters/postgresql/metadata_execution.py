@@ -19,7 +19,14 @@ from autplay.domain.resource_execution import (
 )
 from autplay.domain.vault import OpaqueStorageKey, Sha256Digest, VerifiedStagedFile
 
-from .internal_io import internal_io_policy, internal_io_wait_required, require_internal_io_capacity
+from .dispatch_pending import closing, preparing, require_confirmed
+from .internal_io import (
+    internal_io_policy,
+    internal_io_wait_required,
+    lock_for_internal_io,
+    prepare_internal_io,
+    require_internal_io_capacity,
+)
 from .jobs_runtime import PostgresJobRepository
 from .metadata_authority import lock_metadata_job, metadata_audio
 from .models.jobs import JobRow
@@ -153,8 +160,8 @@ class PostgresMetadataExecutionRepository:
             )
 
     def prepare(self, ticket: MetadataExecutionTicket) -> MetadataStatus:
-        with self._sessions.begin() as session:
-            lock_resource_admission(session)
+        with preparing(self._sessions, "metadata_execution", ticket.execution_id) as session:
+            check = lock_for_internal_io(session)
             old = session.get(MetadataExecutionRow, ticket.execution_id)
             if old is not None:
                 if _status(old).ticket != ticket:
@@ -173,7 +180,7 @@ class PostgresMetadataExecutionRepository:
                 raise ResourceAdmissionError("metadata_execution_busy")
             if internal_io_policy(session).workload_version < 2:
                 raise ResourceAdmissionError("metadata_budget_unconfigured")
-            require_internal_io_capacity(session)
+            require_internal_io_capacity(session, check=check, job_id=ticket.fence.job_id)
             row = MetadataExecutionRow(
                 execution_id=ticket.execution_id,
                 owner_run_id=ticket.owner_run_id,
@@ -207,6 +214,7 @@ class PostgresMetadataExecutionRepository:
         with self._sessions.begin() as session:
             job = _authority(session, ticket)
             row = _locked(session, ticket)
+            require_confirmed(session, "metadata_execution", ticket.execution_id)
             if row.state == "PREPARED":
                 row.state, row.started_at = "RUNNING", _now(session)
                 row.child_pid, row.child_identity_sha256 = child.pid, child.identity_sha256
@@ -242,7 +250,7 @@ class PostgresMetadataExecutionRepository:
     def confirm(
         self, ticket: MetadataExecutionTicket, proof: ProcessExitEvidence
     ) -> MetadataStatus:
-        with self._sessions.begin() as session:
+        with closing(self._sessions, "metadata_execution", ticket.execution_id) as session:
             lock_resource_admission(session)
             row = _locked(session, ticket)
             current = _status(row)
@@ -303,11 +311,12 @@ class PostgresMetadataExecutionRepository:
     def defer(self, ticket: MetadataExecutionTicket) -> None:
         deferred = False
         with self._sessions.begin() as session:
+            check = prepare_internal_io(session)
             _, _, job = lock_metadata_job(
                 session, ticket.user_track_ref_id, ticket.generation, ticket.fence
             )
             deferred = (
-                internal_io_wait_required(session)
+                internal_io_wait_required(session, check, job_id=ticket.fence.job_id)
                 or internal_io_policy(session).workload_version < 2
             )
             deferred = (

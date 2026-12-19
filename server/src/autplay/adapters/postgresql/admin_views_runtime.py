@@ -58,10 +58,16 @@ class SqlAlchemyAdminViewService:
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        hide_completed: bool = False,
     ) -> AdminPage:
         with self._sessions() as session:
             return AdminViewService(PostgreSqlAdminViews(session)).page(
-                actor, surface, limit=limit, after=after, session_filters=session_filters
+                actor,
+                surface,
+                limit=limit,
+                after=after,
+                session_filters=session_filters,
+                hide_completed=hide_completed,
             )
 
     def status(self, actor: WebActor, surface: str) -> object:

@@ -1695,22 +1695,28 @@ private fun OfflineLibraryScreen(
     val allLibraryTrackSummaries = remember(libraryEntries, localAudioStates, downloadedTrackIds, binding != null, untitledLibraryTrack) {
         buildLibraryTrackSummaries(libraryEntries, localAudioStates, downloadedTrackIds, binding != null, untitledLibraryTrack)
     }
-    val homeScreenState = buildHomeScreenUiState(
-        localMode = binding == null,
-        recommendationLoading = binding != null && activeHomeFeed == null,
-        offlineFallback = activeHomeFeed?.isStaleFallback == true,
-        releases = homeContent.releases,
-        recommendations = homeContent.recommendations,
-        continueListening = homeActiveQueue,
-        recentlyPlayed = homeRecentlyPlayed,
-        recentlyAdded = homeRecentlyAdded,
-        libraryTracks = allLibraryTrackSummaries,
-        problems = emptyList(),
-        recommendationError = homeError,
-        untitledTrack = untitledTrack,
-        unknownArtist = stringResource(R.string.library_unknown_artist),
-    ).copy(wheelOrder = homeContent.wheelOrder, wheelOwner = homeContent.visit,
-        wheelMixes = homeContent.wheel.mixes)
+    // Playback progress and navigation must not rebuild the full library's like and availability sets.
+    val unknownHomeArtist = stringResource(R.string.library_unknown_artist)
+    val homeScreenState = remember(binding == null, activeHomeFeed == null, activeHomeFeed?.isStaleFallback,
+        homeContent, homeActiveQueue, homeRecentlyPlayed, homeRecentlyAdded, allLibraryTrackSummaries,
+        homeError, untitledTrack, unknownHomeArtist) {
+        buildHomeScreenUiState(
+            localMode = binding == null,
+            recommendationLoading = binding != null && activeHomeFeed == null,
+            offlineFallback = activeHomeFeed?.isStaleFallback == true,
+            releases = homeContent.releases,
+            recommendations = homeContent.recommendations,
+            continueListening = homeActiveQueue,
+            recentlyPlayed = homeRecentlyPlayed,
+            recentlyAdded = homeRecentlyAdded,
+            libraryTracks = allLibraryTrackSummaries,
+            problems = emptyList(),
+            recommendationError = homeError,
+            untitledTrack = untitledTrack,
+            unknownArtist = unknownHomeArtist,
+        ).copy(wheelOrder = homeContent.wheelOrder, wheelOwner = homeContent.visit,
+            wheelMixes = homeContent.wheel.mixes)
+    }
     val libraryScreenState = rememberLibraryBrowseState(
         coreProductRepository, activeProfileId, untitledLibraryTrack, allLibraryTrackSummaries, coreProductState,
         selectedTrackRefId, playlists, libraryReleases, repositorySnapshot, importJob?.reviewRequiredCount ?: 0,
@@ -1786,7 +1792,7 @@ private fun OfflineLibraryScreen(
     val coreDetailUiState = CoreProductDetailUiState(
         albumTracklist = tracklist,
         albumFocusTrack = albumFocus.trackFor(selectedCollection?.stableId),
-        playingAlbumTrack = rememberPlayingAlbumTrack(coreProductRepository, activeProfileId, displayedTrackRefId,
+        playingAlbumTrack = rememberPlayingAlbumTrack(coreProductRepository, activeProfileId, playerState,
             presentedReleaseDetail != null || publicAlbum != null),
         albumPlayback = buildAlbumPlaybackActions(
             context, binding, publicAlbum?.label ?: presentedReleaseDetail?.title,
@@ -1795,6 +1801,8 @@ private fun OfflineLibraryScreen(
         ),
         navigationDepth = detailHistory.size,
         collectionLiked = collectionPreferences.liked(collectionPreference),
+        artistSubscription = rememberArtistSubscription(context, binding,
+            publicArtistId.takeIf { onArtistOverview || catalogArtist != null }),
         playArtistTracks = { id, name, tracks ->
             coreCommandActions.startArtistTracks(app.autplay.application.playback.ArtistPlayback(id, name, catalogArtist != null), tracks)
         },
@@ -3010,12 +3018,13 @@ private fun homeFeedContent(
     searchingWaves: Boolean,
 ): HomeFeedContent {
     val wheelOwner = homeWheelOwner(coreBindingKey, binding, commit)
+    val followedReleases = rememberFollowedReleases(context, binding, view == "Home", homeRetryNonce)
     val catalogueReleases = rememberHomeCatalogueReleases(
         context, binding, activeHomeFeed?.releaseArtists.orEmpty(), view == "Home", homeRetryNonce,
     )
     // Keep a listener's chosen position until the next visit to Home.
     val visit = rememberSaveable(wheelOwner, view) { java.util.UUID.randomUUID().toString() }
-    val wheelHour = remember(view, wheelOwner) { java.time.LocalTime.now().hour }
+    val wheelHour = rememberWheelHour(context, view == "Home", wheelOwner)
     var wheelSuggestions by remember(wheelOwner) {
         mutableStateOf(app.autplay.application.recommendation.HomeWheelSuggestions())
     }
@@ -3051,10 +3060,11 @@ private fun homeFeedContent(
             )
             val connection = if (coreBindingKey == LEGACY_PROFILE_ID) flowOf(false)
                 else networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java))
-            combine(changes, connection) { _, online -> online }.collectLatest { online ->
+            val colors = app.autplay.application.recommendation.PulsePalette.snapshots(context, wheelOwner)
+            combine(changes, connection, colors) { _, online, palette -> online to palette }.collectLatest { (online, palette) ->
                 try {
                     wheelSuggestions = app.autplay.application.recommendation.HomeWheelRanking.suggestions(
-                        database, coreBindingKey, activeHomeFeed, vaultAvailable = online, seeds = seeds,
+                        database, coreBindingKey, activeHomeFeed, vaultAvailable = online, seeds = seeds, palette = palette,
                     )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -3099,5 +3109,5 @@ private fun homeFeedContent(
             app.autplay.application.recommendation.isWeeklyArtistRelease(it.artistName, it.releaseDateText, artists, releaseDay)
         }.distinctBy(CoreReleaseSummary::stableId).sortedByDescending { it.releaseDateText }
     }
-    return HomeFeedContent(visit, mergeHomeWeeklyReleases(homeReleases, catalogueReleases), homeRecommendations, wheelOrder, wheelSuggestions)
+    return HomeFeedContent(visit, mergeHomeWeeklyReleases(homeReleases, catalogueReleases, followedReleases, libraryReleases), homeRecommendations, wheelOrder, wheelSuggestions)
 }

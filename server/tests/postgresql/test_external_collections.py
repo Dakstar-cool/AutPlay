@@ -1010,3 +1010,127 @@ def test_confirmed_favorites_plan_allocates_by_unique_artist_tracks(database_url
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(UserTrackPreferenceRow)) == 19
     engine.dispose()
+
+
+@pytest.mark.parametrize(("size", "budget"), [(50, 60), (150, 50), (400, 25)])
+def test_favorites_expansion_respects_budget_without_extra_likes_or_plays(
+    database_url: str, size: int, budget: int
+) -> None:
+    from collections import Counter
+    from datetime import timedelta
+
+    from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
+    from autplay.adapters.postgresql.models import ListeningEventRow
+    from autplay.application.playlist_vault import (
+        FAVORITES_ARTIST,
+        FAVORITES_PLAN,
+        PlaylistVaultHandler,
+    )
+
+    # Two distinct favorites per artist give each a quota of three. Repeat all
+    # source IDs to catch both duplicate jobs and sizing the budget by raw rows.
+    rows = {
+        str(index + 1): {
+            "id": str(index + 1),
+            "title": f"Favorite {index % 2}",
+            "artists": [{"name": f"Artist {index // 2:03}"}],
+        }
+        for index in range(size)
+    }
+
+    def fetch(_provider: str, path: str, _token: str | None) -> dict[str, Any]:
+        if path.endswith("/likes/tracks"):
+            likes = [{"id": key} for key in rows] * 2
+            return {"result": {"library": {"tracks": likes}}}
+        return {"result": {"title": "Favorites", "kind": 3, "owner": {"uid": 7}, "tracks": []}}
+
+    def search(artist: str) -> list[dict[str, Any]]:
+        return [
+            {"artist": "Unrelated", "title": "Skip"},
+            {"artist": artist, "title": "Favorite 0"},
+            {"artist": artist, "title": "Extra 0"},
+            *({"artist": artist, "title": f"Extra {i}"} for i in range(5)),
+        ]
+
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    try:
+        with sessions.begin() as session:
+            owner = _principal(session, "Favorites budget").user_id
+        service = ExternalCollections(
+            sessions, CollectionReader(fetch, yandex_details=lambda ids, _: [rows[i] for i in ids])
+        )
+        operation = uuid4()
+        preview = service.start(
+            owner,
+            operation,
+            f"https://music.yandex.ru/playlists/lk.{uuid4()}",
+            favorites=True,
+            new_copy=False,
+        )
+        for _ in range(2):
+            service.confirm(owner, operation, preview["revision"])
+
+        def preferences() -> dict[UUID, str]:
+            with sessions() as session:
+                assert not session.scalar(select(func.count()).select_from(ListeningEventRow))
+                return dict(
+                    session.execute(
+                        select(
+                            UserTrackPreferenceRow.user_track_ref_id,
+                            UserTrackPreferenceRow.preference,
+                        )
+                    )
+                    .tuples()
+                    .all()
+                )
+
+        before = preferences()
+        assert len(before) == size and set(before.values()) == {"LIKED"}
+        with sessions.begin() as session:
+            assert (
+                session.scalar(
+                    text("SELECT count(*) FROM jobs.job WHERE job_type='music.collection.track'")
+                )
+                == size
+            )
+            (plan,) = PostgresJobRepository(session).claim(
+                worker_id="budget-plan",
+                supported=(FAVORITES_PLAN,),
+                lease_interval=timedelta(minutes=1),
+                limit=2,
+            )
+        acquire = Mock(return_value=None)
+        handler = PlaylistVaultHandler(sessions, search, acquire)
+        handler(Mock(), plan)
+        handler(Mock(), plan)
+        with sessions.begin() as session:
+            leases = PostgresJobRepository(session).claim(
+                worker_id="budget-artists",
+                supported=(FAVORITES_ARTIST,),
+                lease_interval=timedelta(minutes=1),
+                limit=25,
+            )
+        quotas: dict[str, int] = {}
+        for lease in leases:
+            artist, limit = lease.payload["artist"], lease.payload["limit"]
+            assert isinstance(artist, str) and type(limit) is int
+            quotas[artist] = limit
+        assert len(quotas) == len(leases)
+        assert sorted(quotas.values()) == sorted(
+            [3] * (budget // 3) + ([budget % 3] if budget % 3 else [])
+        )
+        for lease in leases:
+            handler(Mock(), lease)
+        extra = [(c.args[0]["artist"], c.args[0]["title"]) for c in acquire.call_args_list]
+        assert len(extra) == len(set(extra)) == budget
+        assert Counter(artist for artist, _ in extra) == quotas
+        assert all(title.startswith("Extra ") for _, title in extra)
+        assert all(call.kwargs == {"supplemental": True} for call in acquire.call_args_list)
+        assert preferences() == before
+        print(
+            f"favorites: raw={size * 2} unique={size} budget={budget} "
+            f"artists={len(leases)} supplemental={len(extra)} likes={len(before)} plays=0"
+        )
+    finally:
+        engine.dispose()

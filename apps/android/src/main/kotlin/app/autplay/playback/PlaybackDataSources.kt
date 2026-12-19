@@ -8,6 +8,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.HttpUtil
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
@@ -15,12 +16,16 @@ import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheKeyFactory
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.ContentMetadataMutations
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.mp3.Mp3Extractor
 import androidx.media3.extractor.ts.AdtsExtractor
 import app.autplay.download.MediaDownloadComponents
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import okhttp3.OkHttpClient
 
 /** Delegates only stable Vault URIs to auth-aware HTTP; local content stays in Android providers. */
 @UnstableApi
@@ -71,7 +76,7 @@ class RoutingPlaybackDataSource(
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
         private val local = DefaultDataSource.Factory(applicationContext, http)
-        private val vault = VaultPlaybackDataSource.productionFactory(applicationContext, http)
+        private val vault = VaultPlaybackDataSource.productionFactory(applicationContext, http, playback = true)
 
         override fun createDataSource(): DataSource = RoutingPlaybackDataSource(local, vault)
     }
@@ -79,34 +84,56 @@ class RoutingPlaybackDataSource(
 
 @UnstableApi
 object PlaybackMediaSourceFactory {
-    internal fun cachedVault(context: Context): DataSource.Factory {
+    // Closing a partial HTTP/2 response cancels only that stream. Reuse the
+    // connection across ranges, while Vault resolves the grant for every open.
+    internal fun streamHttp(): HttpDataSource.Factory = OkHttpDataSource.Factory(
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .build(),
+    )
+
+    internal fun cachedVault(
+        context: Context,
+        http: HttpDataSource.Factory = streamHttp(),
+    ): DataSource.Factory {
         val components = MediaDownloadComponents.get(context.applicationContext)
-        val http = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(false)
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(15_000)
         return cachedVaultDataSourceFactory(
-            components.downloadCache, components.streamCache, VaultPlaybackDataSource.productionFactory(context, http),
+            components.downloadCache, components.streamCache, VaultPlaybackDataSource.productionFactory(context, http, playback = true),
         )
     }
 
     internal fun create(
         context: Context,
         onTimeline: ((androidx.media3.common.MediaItem, PlaybackSourceTimeline) -> Unit)? = null,
+        vaultSources: DataSource.Factory = cachedVault(context),
     ): androidx.media3.exoplayer.source.MediaSource.Factory {
-        val cachedVault = cachedVault(context)
+        val streamCache = MediaDownloadComponents.get(context.applicationContext).streamCache
         val local = DefaultDataSource.Factory(context, DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(false).setConnectTimeoutMs(10_000).setReadTimeoutMs(15_000))
         val routing = DataSource.Factory {
             // Local content already has durable storage; copying it into both caches delays reads.
-            RoutingPlaybackDataSource(local, cachedVault)
+            RoutingPlaybackDataSource(local, vaultSources)
         }
         val delegate = DefaultMediaSourceFactory(routing, playbackExtractorsFactory())
             .setLoadErrorHandlingPolicy(PlaybackLoadErrorPolicy())
         val measured = object : androidx.media3.exoplayer.source.MediaSource.Factory by delegate {
             override fun createMediaSource(mediaItem: androidx.media3.common.MediaItem): androidx.media3.exoplayer.source.MediaSource {
-                val loudness = mediaItem.localConfiguration?.tag as? ServerLoudness
-                    ?: return delegate.createMediaSource(mediaItem)
+                val config = mediaItem.localConfiguration
+                val loudness = config?.tag as? ServerLoudness
+                if (config?.uri?.scheme == AndroidPlaybackSourceResolver.VAULT_SCHEME) {
+                    // Recheck the paused buffer before a large progressive read crosses a cache gap.
+                    val extractors = loudness?.let { MeasuredAudioExtractors(it, streamCache) }
+                        ?: playbackExtractorsFactory(streamCache)
+                    return ProgressiveMediaSource.Factory(routing, extractors)
+                        .setContinueLoadingCheckIntervalBytes(16 * 1024)
+                        .setLoadErrorHandlingPolicy(PlaybackLoadErrorPolicy())
+                        .createMediaSource(mediaItem)
+                }
+                if (loudness == null) return delegate.createMediaSource(mediaItem)
                 return DefaultMediaSourceFactory(routing, MeasuredAudioExtractors(loudness))
                     .setLoadErrorHandlingPolicy(PlaybackLoadErrorPolicy()).createMediaSource(mediaItem)
             }
@@ -203,6 +230,9 @@ private class VaultFileDataSource(
 
 /** Index MP3s missing a seek table and estimate seek positions for known-length ADTS audio. */
 @UnstableApi
-internal fun playbackExtractorsFactory(): DefaultExtractorsFactory = DefaultExtractorsFactory()
-    .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
-    .setAdtsExtractorFlags(AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING)
+internal fun playbackExtractorsFactory(cache: Cache? = null) = VaultPlaybackExtractors(
+    DefaultExtractorsFactory()
+        .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
+        .setAdtsExtractorFlags(AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING),
+    cache,
+)

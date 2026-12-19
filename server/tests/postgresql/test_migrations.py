@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,18 @@ def _current_revision(database_harness: DatabaseHarness, database_name: str) -> 
         return None if row is None else str(row[0])
 
 
+def test_in_process_migration_preserves_log_capture(
+    database_harness: DatabaseHarness, empty_database_name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = logging.getLogger("autplay.test.migration")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        logger.info("before_migration")
+        database_harness.upgrade(empty_database_name, "base")
+        logger.info("after_migration")
+    assert "before_migration" in caplog.messages
+    assert "after_migration" in caplog.messages
+
+
 def test_clean_upgrade_downgrade_and_upgrade_again(
     database_harness: DatabaseHarness, empty_database_name: str
 ) -> None:
@@ -65,12 +78,12 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
     scripts = ScriptDirectory.from_config(config)
     heads = scripts.get_heads()
 
-    assert heads == ["0090_track_liked_at"]
+    assert heads == ["0095_artist_subscription"]
     assert heads == [EXPECTED_MIGRATION_HEAD]
 
     database_harness.upgrade(empty_database_name)
     assert _current_revision(database_harness, empty_database_name) == heads[0]
-    assert _object_count(database_harness, empty_database_name) == 196
+    assert _object_count(database_harness, empty_database_name) == 199
 
     database_harness.downgrade(empty_database_name, "base")
     assert _current_revision(database_harness, empty_database_name) is None
@@ -78,7 +91,7 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
 
     database_harness.upgrade(empty_database_name)
     assert _current_revision(database_harness, empty_database_name) == heads[0]
-    assert _object_count(database_harness, empty_database_name) == 196
+    assert _object_count(database_harness, empty_database_name) == 199
 
 
 def test_artist_welcome_only_for_new_accounts(
@@ -266,6 +279,11 @@ def test_every_revision_has_one_linear_predecessor(database_harness: DatabaseHar
         "0088_online_playback",
         "0089_account_music_reset",
         "0090_track_liked_at",
+        "0091_ingest_restore_cleanup",
+        "0092_dispatch_control",
+        "0093_dispatch_commit",
+        "0094_dispatch_pending",
+        "0095_artist_subscription",
     ]
     assert all(not isinstance(revision.down_revision, tuple) for revision in revisions)
 

@@ -34,7 +34,10 @@ from autplay.application.recommendations import (
 )
 from autplay.application.sona import build_sona_inference_request
 from autplay.application.sona_shadow import recommendation_ranking_document
-from autplay.application.sona_source_materialization import snapshot_track_from_document
+from autplay.application.sona_source_materialization import (
+    SourceFieldError,
+    snapshot_track_from_document,
+)
 from autplay.application.sona_source_reconstruction import (
     AcceptedSyncEvent,
     classify_sona_0026_listening_outcome,
@@ -54,12 +57,15 @@ from autplay.domain.adaptive_recommendations import (
     project_temporal_profile,
 )
 from autplay.domain.recommendations import (
+    MAX_RECOMMENDATION_ITEMS,
+    SUPPORTED_CONTEXTS,
     JsonValue,
     RecommendationInputSnapshot,
     RecommendationQuery,
     RecommendationSnapshotRef,
     RecommendationSurface,
     decode_recommendation_exclusions,
+    valid_recommendation_seed,
 )
 from autplay.domain.sona import (
     SONA_MAX_CANDIDATES,
@@ -74,7 +80,7 @@ from autplay.domain.sona_training import (
     SonaTrainingExample,
 )
 
-ADAPTER_VERSION = "AUTPLAY_NATIVE_DATASET_ADAPTER_V1"
+ADAPTER_VERSION = "AUTPLAY_NATIVE_DATASET_ADAPTER_V2"
 NAMESPACE = uuid5(NAMESPACE_URL, "https://autplay.local/sona/native-dataset/v1")
 MAX_CAPTURES = 4096
 MAX_BATCH_BYTES = 64 * 1024 * 1024
@@ -103,6 +109,7 @@ class NativeCapture:
     baseline: RecommendationInputSnapshot
     facts: tuple[dict[str, Any], ...]
     blockers: tuple[str, ...]
+    inspected_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,8 +150,70 @@ def _digest(value: Any) -> str:
     return str(value)
 
 
+class CaptureRejected(NativeDatasetRejected):
+    """Only fixed field names and known version numbers may reach the audit log."""
+
+    def __init__(self, code: str, position: _ReadPosition) -> None:
+        super().__init__(code)
+        self.diagnostic = f"{position.version}/{position.stage}/{position.field}/{code}"
+
+
+@dataclass
+class _ReadPosition:
+    version: str = "unknown"
+    stage: str = "envelope"
+    field: str = "payload"
+
+    def read(self, mapping: dict[str, Any], key: str) -> Any:
+        self.field = key
+        return mapping[key]
+
+
+_FACT_IDENTITY_FIELDS = (
+    "payload",
+    "source_request_sha256",
+    "device_id",
+    "device_sequence",
+    "server_sequence",
+    "event_type",
+    "occurred_at",
+    "received_at",
+    "provenance_matches",
+)
+
+
 def decode_native_capture(
     row: NativeCaptureRow,
+    *,
+    current_revision: int,
+    now: datetime,
+) -> NativeCapture:
+    position = _ReadPosition()
+    try:
+        return _decode_capture(row, position, current_revision=current_revision, now=now)
+    except SourceFieldError as error:
+        if error.field != "track":
+            position.field = "tracks." + error.field
+        raise CaptureRejected("INVALID_CAPTURE_DOCUMENT", position) from None
+    except NativeDatasetRejected as error:
+        raise CaptureRejected(str(error), position) from None
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        OverflowError,
+        AttributeError,
+        RecursionError,
+        IndexError,
+        OSError,
+    ):
+        # Never pass parser messages, unknown keys, IDs or payload values to the report.
+        raise CaptureRejected("INVALID_CAPTURE_DOCUMENT", position) from None
+
+
+def _decode_capture(
+    row: NativeCaptureRow,
+    position: _ReadPosition,
     *,
     current_revision: int,
     now: datetime,
@@ -158,59 +227,91 @@ def decode_native_capture(
         _ms(row.retained_until) <= _ms(row.created_at) + 180 * 86400000,
         "CAPTURE_RETENTION_INVALID",
     )
+    position.stage = "json"
     doc = json.loads(row.payload)
+    if isinstance(doc, dict) and isinstance(doc.get("input_snapshot"), dict):
+        version = doc["input_snapshot"].get("schema_version")
+        if type(version) is int and 1 <= version <= 6:
+            position.version = f"v{version}"
+    position.stage = "contract"
     _require(isinstance(doc, dict) and rfc8785.dumps(doc) == row.payload, "NONCANONICAL_CAPTURE")
     _require(
-        doc["schema"] == "AUTPLAY_P11_NATIVE_COLLECTION_V1"
-        and doc["producer"] == "ORIGINAL_REQUEST_TRANSACTION"
-        and doc["quality_eligible"] is False
-        and doc["admission_blocker"] == "TEMPORAL_SCHEMA2_DATASET_ADAPTER_REQUIRED",
+        position.read(doc, "schema") == "AUTPLAY_P11_NATIVE_COLLECTION_V1"
+        and position.read(doc, "producer") == "ORIGINAL_REQUEST_TRANSACTION"
+        and position.read(doc, "quality_eligible") is False
+        and position.read(doc, "admission_blocker") == "TEMPORAL_SCHEMA2_DATASET_ADAPTER_REQUIRED",
         "UNSUPPORTED_CAPTURE_CONTRACT",
     )
     _require(
-        doc["request_id"] == str(row.request_id)
-        and doc["owner_user_id"] == str(row.owner_user_id)
-        and _integer(doc["consent_revision"]) == row.consent_revision
-        and datetime.fromisoformat(doc["cutoff_at"]) == row.created_at,
+        position.read(doc, "request_id") == str(row.request_id)
+        and position.read(doc, "owner_user_id") == str(row.owner_user_id)
+        and _integer(position.read(doc, "consent_revision")) == row.consent_revision
+        and datetime.fromisoformat(position.read(doc, "cutoff_at")) == row.created_at,
         "CAPTURE_ROW_BINDING_MISMATCH",
     )
-    raw = doc["request"]
+    position.stage = "request"
+    raw = position.read(doc, "request")
+    _require(valid_recommendation_seed(position.read(raw, "seed")), "INVALID_SEED")
+    context = position.read(raw, "context")
+    _require(context in SUPPORTED_CONTEXTS, "INVALID_CAPTURE_DOCUMENT")
+    limit = _integer(position.read(raw, "limit"))
+    _require(1 <= limit <= MAX_RECOMMENDATION_ITEMS, "INVALID_CAPTURE_DOCUMENT")
+    exploration = position.read(raw, "exploration")
+    _require(
+        type(exploration) in (float, int) and 0 <= exploration <= 1, "INVALID_CAPTURE_DOCUMENT"
+    )
+    schema = _integer(position.read(raw, "schema_version"))
+    _require(schema == 1, "INVALID_CAPTURE_DOCUMENT")
+    canonicalization = _integer(position.read(raw, "canonicalization_version"))
+    _require(canonicalization == 1, "INVALID_CAPTURE_DOCUMENT")
+    shadow = position.read(raw, "shadow")
+    _require(shadow is False, "INVALID_REQUEST_OWNER")
+    position.field = "exclude_recording_ids"
+    exclusions = decode_recommendation_exclusions(raw.get("exclude_recording_ids", []))
     query = RecommendationQuery(
-        user_id=UUID(raw["user_id"]),
-        surface=RecommendationSurface(raw["surface"]),
-        context=raw["context"],
-        limit=_integer(raw["limit"]),
-        exploration=raw["exploration"],
-        seed=_integer(raw["seed"]),
-        schema_version=_integer(raw["schema_version"]),
-        canonicalization_version=_integer(raw["canonicalization_version"]),
-        shadow=raw["shadow"],
-        excluded_recording_ids=decode_recommendation_exclusions(
-            raw.get("exclude_recording_ids", [])
-        ),
+        user_id=UUID(position.read(raw, "user_id")),
+        surface=RecommendationSurface(position.read(raw, "surface")),
+        context=context,
+        limit=limit,
+        exploration=exploration,
+        seed=position.read(raw, "seed"),
+        schema_version=schema,
+        canonicalization_version=canonicalization,
+        shadow=shadow,
+        excluded_recording_ids=exclusions,
     )
-    _require(query.user_id == row.owner_user_id and query.shadow is False, "INVALID_REQUEST_OWNER")
-    _require(query.surface.value == doc["surface"], "SURFACE_MISMATCH")
-    snap = raw["snapshot"]
+    position.field = "user_id"
+    _require(query.user_id == row.owner_user_id, "INVALID_REQUEST_OWNER")
+    _require(query.surface.value == position.read(doc, "surface"), "SURFACE_MISMATCH")
+    position.stage = "reference"
+    snap = position.read(raw, "snapshot")
+    reference = RecommendationSnapshotRef(
+        snapshot_id=UUID(position.read(snap, "snapshot_id")),
+        input_snapshot_sha256=_digest(position.read(snap, "input_snapshot_sha256")),
+        interaction_watermark=_integer(position.read(snap, "interaction_watermark")),
+        catalog_snapshot=_integer(position.read(snap, "catalog_snapshot")),
+        availability_snapshot=_digest(position.read(snap, "availability_snapshot")),
+        policy_snapshot_sha256=_digest(position.read(snap, "policy_snapshot_sha256")),
+    )
+    position.stage = "snapshot"
+    frozen = position.read(doc, "input_snapshot")
+    policy = str(_integer(position.read(frozen, "schema_version")))
+    _require(policy in {"1", "2", "3", "4", "5", "6"}, "INVALID_CAPTURE_DOCUMENT")
     baseline = RecommendationInputSnapshot(
-        reference=RecommendationSnapshotRef(
-            snapshot_id=UUID(snap["snapshot_id"]),
-            input_snapshot_sha256=_digest(snap["input_snapshot_sha256"]),
-            interaction_watermark=_integer(snap["interaction_watermark"]),
-            catalog_snapshot=_integer(snap["catalog_snapshot"]),
-            availability_snapshot=_digest(snap["availability_snapshot"]),
-            policy_snapshot_sha256=_digest(snap["policy_snapshot_sha256"]),
-        ),
-        tracks=tuple(snapshot_track_from_document(t) for t in doc["input_snapshot"]["tracks"]),
+        reference=reference,
+        tracks=tuple(snapshot_track_from_document(t) for t in position.read(frozen, "tracks")),
         retained_until=row.retained_until,
-        policy_version=str(_integer(doc["input_snapshot"]["schema_version"])),
+        policy_version=policy,
     )
-    pipeline = baseline_pipeline_definition(raw["pipeline"]["version"])
+    position.stage = "pipeline"
+    manifest = position.read(raw, "pipeline")
+    pipeline = baseline_pipeline_definition(position.read(manifest, "version"))
     _require(
         request_document(query, pipeline, baseline.reference) == raw
-        and canonical_sha256(raw) == doc["request_sha256"],
+        and canonical_sha256(raw) == position.read(doc, "request_sha256"),
         "REQUEST_HASH_OR_PIPELINE_MISMATCH",
     )
+    position.stage, position.field = "snapshot", "schema_version"
     expected_snapshot = recommendation_input_snapshot_document(
         query.user_id,
         interaction_watermark=baseline.reference.interaction_watermark,
@@ -218,45 +319,72 @@ def decode_native_capture(
         policy_version=baseline.policy_version,
     )
     _require(
-        expected_snapshot == doc["input_snapshot"]
+        expected_snapshot == position.read(doc, "input_snapshot")
         and canonical_sha256(expected_snapshot)
-        == doc["input_snapshot_sha256"]
+        == position.read(doc, "input_snapshot_sha256")
         == baseline.reference.input_snapshot_sha256,
         "SNAPSHOT_HASH_MISMATCH",
     )
+    position.field = "availability_snapshot"
     _require(
         canonical_sha256(recommendation_availability_snapshot_document(baseline.tracks))
-        == baseline.reference.availability_snapshot
-        and canonical_sha256(recommendation_policy_snapshot_document(baseline.tracks))
+        == baseline.reference.availability_snapshot,
+        "CANDIDATE_POLICY_MISMATCH",
+    )
+    position.field = "policy_snapshot_sha256"
+    _require(
+        canonical_sha256(recommendation_policy_snapshot_document(baseline.tracks))
         == baseline.reference.policy_snapshot_sha256,
         "CANDIDATE_POLICY_MISMATCH",
     )
+    position.stage = "bounds"
     _require(
-        doc["candidate_policy_cap"] == recommendation_snapshot_limit(baseline.policy_version)
-        and doc["source_fact_cap"] == 10000
-        and _integer(doc["candidate_count"])
+        position.read(doc, "candidate_policy_cap")
+        == recommendation_snapshot_limit(baseline.policy_version)
+        and position.read(doc, "source_fact_cap") == 10000
+        and _integer(position.read(doc, "candidate_count"))
         == len(baseline.tracks)
         <= recommendation_snapshot_limit(baseline.policy_version),
         "CAPTURE_BOUND_MISMATCH",
     )
-    facts = tuple(doc["source_facts"])
+    position.stage = "facts"
+    source = position.read(doc, "source_facts")
+    _require(isinstance(source, list), "INVALID_CAPTURE_DOCUMENT")
+    facts = tuple(source)
     _require(len(facts) <= 10000 and all(isinstance(f, dict) for f in facts), "SOURCE_LIMIT")
-    status = doc["collection_status"]
+    for fact in facts:
+        if fact.get("kind") != "SYNC":
+            continue
+        # The batch deduplication pass needs these keys before any per-case validation.
+        # Missing inbox evidence can legitimately produce null values for unproven events.
+        event_id = position.read(fact, "event_id")
+        _require(
+            isinstance(event_id, str) and str(UUID(event_id)) == event_id,
+            "INVALID_CAPTURE_DOCUMENT",
+        )
+        for key in _FACT_IDENTITY_FIELDS:
+            position.read(fact, key)
+        _require(isinstance(position.read(fact, "payload"), dict), "INVALID_CAPTURE_DOCUMENT")
+    status = position.read(doc, "collection_status")
     _require(status in {"COLLECTED", "SOURCE_LIMIT", "SOURCE_PROVENANCE_GAP"}, "UNKNOWN_STATUS")
     blockers: set[str] = set()
     if status == "SOURCE_LIMIT":
         blockers.add("SOURCE_LIMIT")
     else:
-        _require(_integer(doc["source_count_lower_bound"]) == len(facts), "SOURCE_COUNT_MISMATCH")
+        _require(
+            _integer(position.read(doc, "source_count_lower_bound")) == len(facts),
+            "SOURCE_COUNT_MISMATCH",
+        )
     if status == "SOURCE_PROVENANCE_GAP" or any(
         f.get("kind") == "SYNC" and f.get("provenance_matches") is not True for f in facts
     ):
         blockers.add("SOURCE_PROVENANCE_GAP")
     if any(f.get("kind") != "SYNC" for f in facts):
         blockers.add("PORTABLE_DEDUPLICATION_REQUIRED")
+    position.stage, position.field = "replay", "ranking"
     authority = RecommendationPipelineRunner()
     ranking = recommendation_ranking_document(authority.run(query, baseline, pipeline))
-    _require(ranking == doc["ranking"], "RANKING_REPLAY_MISMATCH")
+    _require(ranking == position.read(doc, "ranking"), "RANKING_REPLAY_MISMATCH")
     count = len(authority.filter_snapshot_tracks(query, baseline))
     if not ranking["items"]:
         blockers.add("EMPTY_RANKING")
@@ -264,7 +392,7 @@ def decode_native_capture(
         blockers.add("NO_ELIGIBLE_CANDIDATES")
     if count > SONA_MAX_CANDIDATES:
         blockers.add("SONA_CANDIDATE_CAP_EXCEEDED")
-    return NativeCapture(row, doc, query, baseline, facts, tuple(sorted(blockers)))
+    return NativeCapture(row, doc, query, baseline, facts, tuple(sorted(blockers)), now)
 
 
 def _validate_fact(capture: NativeCapture, fact: dict[str, Any]) -> None:
@@ -402,6 +530,10 @@ def _history(capture: NativeCapture) -> tuple[TemporalEvidence, ...]:
         event = _accepted_event(capture, fact)
         if event.recommendation_request_id is not None:
             _verify_impression(capture, event, cutoff=0, watermark=0)
+        # Keep the original fact for audit, but never encode a private listen as a
+        # recording-specific EXCLUDE token in a later training example.
+        if event.source_event_type == "LISTENING_EVENT_RECORDED" and event.excluded_from_taste:
+            continue
         evidence.extend(
             normalize_accepted_sync_event(
                 event,
@@ -523,27 +655,17 @@ def build_native_training_cases(
     # may legitimately change, so history always uses its own frozen binding.
     seen: dict[tuple[UUID, str], str] = {}
     conflict_owners: set[UUID] = set()
+    listening: set[tuple[UUID, str]] = set()
+    excluded_outcomes: set[tuple[UUID, str]] = set()
+    excluded = {str(event_id) for event_id in excluded_event_ids}
     for capture in captures:
         for fact in capture.facts:
             if fact.get("kind") != "SYNC":
                 continue
             key = (capture.row.owner_user_id, fact["event_id"])
-            identity = canonical_sha256(
-                {
-                    k: fact[k]
-                    for k in (
-                        "payload",
-                        "source_request_sha256",
-                        "device_id",
-                        "device_sequence",
-                        "server_sequence",
-                        "event_type",
-                        "occurred_at",
-                        "received_at",
-                        "provenance_matches",
-                    )
-                }
-            )
+            identity = canonical_sha256({k: fact[k] for k in _FACT_IDENTITY_FIELDS})
+            if fact["event_type"] == "LISTENING_EVENT_RECORDED":
+                listening.add(key)
             if key in seen and seen[key] != identity:
                 conflict_owners.add(capture.row.owner_user_id)
             seen[key] = identity
@@ -553,7 +675,7 @@ def build_native_training_cases(
         blockers = set(capture.blockers)
         if capture.row.owner_user_id in conflict_owners:
             blockers.add("CONFLICTING_REPEATED_FACT")
-        if any(f.get("event_id") in {str(e) for e in excluded_event_ids} for f in capture.facts):
+        if any(f.get("event_id") in excluded for f in capture.facts):
             blockers.add("EXCLUDED_TEST_EVENT_IN_HISTORY")
         if blockers:
             counters.update(blockers)
@@ -578,8 +700,11 @@ def build_native_training_cases(
                         "recommendation_request_id"
                     ) != str(capture.row.request_id):
                         continue
-                    if UUID(fact["event_id"]) in excluded_event_ids:
-                        counters["EXCLUDED_TEST_OUTCOME"] += 1
+                    if fact["event_id"] in excluded:
+                        key = (later.row.owner_user_id, fact["event_id"])
+                        if key not in excluded_outcomes:
+                            counters["EXCLUDED_TEST_OUTCOME"] += 1
+                            excluded_outcomes.add(key)
                         continue
                     event = _causal_outcome(capture, later, fact)
                     outcomes.setdefault(event.source_event_id, (later, event))
@@ -592,6 +717,11 @@ def build_native_training_cases(
             )
             cutoff = _ms(capture.row.created_at)
             end = cutoff + SONA_MAX_LABEL_DELAY_MS
+            # Label arrivals at the inclusive endpoint are still valid. A future
+            # split boundary cannot establish that the inspection window has closed.
+            if _ms(capture.inspected_at) <= end:
+                counters["OPEN_LABEL_WINDOW"] += 1
+                continue
             if cutoff < train_end_ms:
                 split, boundary = "train", train_end_ms
             elif cutoff < validation_end_ms:
@@ -642,12 +772,16 @@ def build_native_training_cases(
             )
         except NativeDatasetRejected as error:
             counters[str(error)] += 1
-        except ValueError, KeyError, TypeError:
+        except ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError:
             counters["INVALID_FROZEN_SOURCE_FACT"] += 1
     report: dict[str, JsonValue] = {
         "adapter_version": ADAPTER_VERSION,
         "capture_count": len(captures),
         "unique_provenance_gaps": len(gaps),
+        "unique_sync_events": len(seen),
+        "unique_listening_events": len(listening),
+        "unique_listening_gaps": len(listening & gaps),
+        "unique_excluded_listens": sum(event_id in excluded for _, event_id in listening),
         "structurally_valid_cases": len(cases),
         "split_counts": {
             s: sum(c.split == s for c in cases) for s in ("train", "validation", "test")
@@ -669,9 +803,8 @@ def build_native_training_cases(
 def verify_native_training_case(case: NativeTrainingCase) -> None:
     """Recompute private case ancestry from the immutable captured bytes."""
     # Rebuild canonical sources: frozen dataclasses still contain mutable JSON.
-    now = case.outcome_capture.row.created_at
     originals = [
-        decode_native_capture(c.row, current_revision=c.row.consent_revision, now=now)
+        decode_native_capture(c.row, current_revision=c.row.consent_revision, now=c.inspected_at)
         for c in (case.capture, case.outcome_capture)
     ]
     rebuilt, _ = build_native_training_cases(

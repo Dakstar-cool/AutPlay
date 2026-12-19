@@ -56,7 +56,9 @@ class HistoryRepository(private val database: AutPlayDatabase) {
         size: Int,
     ): HistoryPage = database.withReadTransaction {
         val profile = profileId ?: LEGACY_PROFILE_ID
-        val owner = accountId?.takeIf { database.portableAccountDao().scope(profile)?.accountId == it }
+        val owner = accountId?.let { database.portableAccountDao().scope(profile)?.accountId }
+        // A stale profile during an account switch must not fall back to its native history.
+        if (owner != null && owner != accountId) return@withReadTransaction HistoryPage(emptyList(), null)
         val rows = if (owner != null) {
             database.historyDao().accountPresentationPage(
                 owner, profile, cursor?.startedAtMs, cursor?.listeningEventId, size + 1,

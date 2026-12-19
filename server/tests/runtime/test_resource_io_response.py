@@ -265,3 +265,51 @@ def test_concurrent_control_failure_preserves_diagnostic_when_body_receive_finis
         assert wire.sent[0]["status"] == 503 and not wire.aborted
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cause", ["asgi", "transport", "deadline"])
+def test_interrupted_send_only_classifies_confirmed_disconnect_as_expected(
+    cause: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from autplay.runtime.http import RequestRuntimeMiddleware
+    from autplay.runtime.metrics import RuntimeMetrics
+
+    async def scenario() -> None:
+        wire = Wire("2.4")
+        wire.scope.update(method="GET", path="/api/v1/stream/audio-variants/test")
+        transport_lost = asyncio.Event()
+        wire.scope["extensions"][TRANSPORT_EXTENSION]["disconnected"] = transport_lost
+        disconnect = cause != "deadline"
+        io = Io(ResourceIoDeadline(0, clock=lambda: 0))
+
+        async def interrupted_send(message: Message) -> None:
+            await wire.send(message)
+            if message["type"] == "http.response.body":
+                if disconnect:
+                    (transport_lost if cause == "transport" else wire.disconnected).set()
+                    while not wire.aborted:
+                        await asyncio.sleep(0)
+                else:
+                    io.deadline.stop()
+
+        boundary = ResourceIoScope(wire.scope, wire.receive, interrupted_send)
+
+        async def app(scope: Scope, receive: Receive, send: Send) -> None:
+            await receive()
+            boundary.bind(cast(VaultIoSession, io))
+            await send({"type": "http.response.start", "status": 206})
+            await send({"type": "http.response.body", "body": b"part", "more_body": True})
+            pytest.fail("stopped response resumed")
+
+        with caplog.at_level(logging.INFO, logger="autplay.http"):
+            async with asyncio.timeout(2):
+                await boundary.run(RequestRuntimeMiddleware(app, metrics=RuntimeMetrics()))
+        assert wire.aborted and io.finishes > 0
+        assert [msg["type"] for msg in wire.sent] == ["http.response.start", "http.response.body"]
+        assert ("unhandled_request_error" in caplog.messages) == (not disconnect)
+        if disconnect:
+            assert "resource_io_disconnected" in caplog.messages
+
+    asyncio.run(scenario())

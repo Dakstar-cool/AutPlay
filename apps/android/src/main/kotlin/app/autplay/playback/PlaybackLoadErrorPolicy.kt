@@ -32,10 +32,20 @@ internal fun isTransientPlaybackFailure(error: Throwable): Boolean {
     ) }
 }
 
-/** Small loader budget plus the service budget; permanent HTTP failures fail immediately. */
+// A reset can precede admission recovery. Keep the same load and byte offset
+// while the API is unavailable instead of repeatedly rebuilding the player.
+private const val ADMISSION_RETRIES = 5
+
 @UnstableApi
-internal class PlaybackLoadErrorPolicy : DefaultLoadErrorHandlingPolicy(2) {
+internal class PlaybackLoadErrorPolicy : DefaultLoadErrorHandlingPolicy(ADMISSION_RETRIES) {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-        if (loadErrorInfo.errorCount > 2 || !isTransientPlaybackFailure(loadErrorInfo.exception)) C.TIME_UNSET
-        else loadErrorInfo.errorCount * 1_000L
+        retryDelayMs(loadErrorInfo.exception, loadErrorInfo.errorCount)
+
+    internal fun retryDelayMs(error: IOException, count: Int): Long {
+        if (count > ADMISSION_RETRIES || !isTransientPlaybackFailure(error)) return C.TIME_UNSET
+        val admission = generateSequence<Throwable>(error) { it.cause }.take(16)
+            .filterIsInstance<VaultPlaybackAdmission.Rejected>().firstOrNull()
+        if (admission?.status == 503 && admission.fromServer) return 5_000L
+        return if (count <= 2) count * 1_000L else C.TIME_UNSET
+    }
 }

@@ -469,6 +469,48 @@ class ArtistIdProjectionTest {
         } finally { db.close() }
     }
 
+    @Test fun oldCreditsUseEvidenceAcrossPagesWithoutRewritingMetadata(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val name = "paged-artists-${System.nanoTime()}.db"
+        var db = AutPlayDatabase.open(context, name)
+        try {
+            val names = listOf("North", "East", "South")
+            val text = names.joinToString(", ")
+            val profile = ServerProfileId(PROFILE_ONE)
+            val original = track("a", "", "", PROFILE_ONE).copy(localRecordingId = null, serverRecordingId = null,
+                serverUserTrackRefId = "original", rawTitle = "Old name", rawArtist = text, rawAlbum = "Old album")
+            val document = """{"revision":7,"state":"READY","fields":{"title":"Edited","artist":"$text",
+                "release_date":"1999","album":"Edited album"},"provenance":{"title":{"source":"MANUAL","locked":true}},
+                "catalog_artist_image_v1":{"pinned":true,"id":"portrait"}}"""
+            val metadata = TrackMetadataEntity(PROFILE_ONE, "a", 7, document, null, 1234)
+            db.libraryDao().upsertTrackRef(original)
+            db.trackMetadataDao().upsert(metadata)
+            assertEquals(text, RoomArtistCatalogPort(db).observeTrackArtists(profile, "a").first().single().name)
+            db.libraryDao().upsertTrackRefs(List(500) { i ->
+                original.copy(localUserTrackRefId = "filler-$i", serverUserTrackRefId = null, rawArtist = "Solo")
+            } + names.map { artist ->
+                original.copy(localUserTrackRefId = "z-$artist", serverUserTrackRefId = null, rawArtist = artist)
+            })
+            db.close()
+            db = AutPlayDatabase.open(context, name)
+            val port = RoomArtistCatalogPort(db)
+            val links = port.observeTrackArtists(profile, "a").first()
+            assertEquals(names, links.map { it.name })
+            for (artist in links) {
+                val joint = port.allAppearances(artist.key).single { it.localTarget == ArtistLocalTarget.Track("a") }
+                assertEquals("Edited", joint.title)
+                assertEquals(links.map { it.key }, joint.performers.map { it.key })
+                assertEquals("original", db.trackMetadataDao().portraitSources(PROFILE_ONE,
+                    artist.portraitTrackIds, artist.portraitArtistIds).first().single().ref)
+            }
+            assertEquals(original, db.libraryDao().trackRef("a"))
+            assertEquals(metadata, db.trackMetadataDao().get(PROFILE_ONE, "a"))
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun legacyCommaCollaborationsAppearOnceForEachPerformer(): Unit = runBlocking {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val name = "collaboration-artists-${System.nanoTime()}.db"

@@ -1,0 +1,400 @@
+package app.autplay.playback
+
+import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.domain.ServerProfileId
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class VaultPlaybackAdmissionTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private fun id() = UUID.randomUUID().toString()
+
+    @UnstableApi
+    @Test
+    fun onlyServerAdmissionUnavailableGetsExtendedPlaybackRetries() {
+        val policy = PlaybackLoadErrorPolicy()
+        fun failure(code: Int, server: Boolean = true) =
+            VaultAuthorizationTransportException(VaultPlaybackAdmission.Rejected(code, fromServer = server))
+
+        for (attempt in 1..5) {
+            assertEquals(5_000L, policy.retryDelayMs(IOException(failure(503)), attempt))
+        }
+        assertEquals(C.TIME_UNSET, policy.retryDelayMs(failure(503), 6))
+        assertEquals(C.TIME_UNSET, policy.retryDelayMs(failure(503, server = false), 3))
+        assertEquals(1_000L, policy.retryDelayMs(failure(502), 1))
+        assertEquals(2_000L, policy.retryDelayMs(failure(502), 2))
+        assertEquals(C.TIME_UNSET, policy.retryDelayMs(failure(502), 3))
+        assertEquals(C.TIME_UNSET, policy.retryDelayMs(VaultPlaybackAdmission.Rejected(403, true), 1))
+        assertEquals(C.TIME_UNSET, policy.retryDelayMs(VaultAuthorizationUnavailableException(), 1))
+    }
+
+    private fun withPlaybackRanges(
+        releaseTimeoutMs: Long = 1500,
+        exercise: VaultAuthorization.(Uri, () -> VaultPlaybackAdmission.Lease, CountDownLatch) -> Unit,
+    ) {
+        val profile = id()
+        val variant = id()
+        val recording = id()
+        val activation = id()
+        val released = CountDownLatch(1)
+        val requests = AtomicInteger()
+        val server = MockWebServer()
+        var operation = ""
+        var player = ""
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                val body = JSONObject(request.body.readUtf8())
+                val step = requests.incrementAndGet()
+                if (step == 1) {
+                    check(path == "/api/v1/account/resource-admissions")
+                    operation = body.getString("operation_id")
+                    player = body.getString("resource_id")
+                    check(body.getString("resource_type") == "PLAY_INSTANCE")
+                } else {
+                    check(body.getString("activation_id") == activation && body.getLong("generation") == 7L)
+                    if (step == 2) {
+                        check(path.endsWith("/$operation/attachments"))
+                        check(body.getString("current_recording_id") == recording)
+                    } else {
+                        check(path.endsWith("/$operation/release"))
+                        check(body.getString("reason") == "COMPLETE")
+                        released.countDown()
+                    }
+                }
+                val status = JSONObject().put("contract_version", "v1").put("schema_version", 1)
+                    .put("operation_id", operation).put("resource_id", player)
+                    .put("resource_type", "PLAY_INSTANCE").put("kind", "PLAYBACK")
+                    .put("activation_id", activation).put("generation", 7)
+                    .put("state", if (step == 3) "RELEASED" else "ACTIVE")
+                    .put("attachment_revision", if (step == 1) 0 else 1)
+                return MockResponse().setBody(status.toString())
+            }
+        }
+        PlaybackRangeSeek.clear()
+        server.start()
+        try {
+            val auth = VaultAuthorization(Uri.EMPTY, "test-fixture", 1, server.url("/").toString(), id())
+            VaultPlaybackAdmission.remember(profile, variant, recording)
+            val uri = Uri.parse("autplay-vault://$profile/audio-variants/$variant")
+            fun open() = requireNotNull(VaultPlaybackAdmission.open(context, profile, variant, auth)).also {
+                assertEquals("7", it.headers["AutPlay-Generation"])
+                assertEquals(activation, it.headers["AutPlay-Activation-ID"])
+            }
+            auth.exercise(uri, ::open, released)
+            assertTrue(released.await(releaseTimeoutMs, TimeUnit.MILLISECONDS))
+            assertEquals(3, requests.get())
+        } finally {
+            PlaybackRangeSeek.clear()
+            server.shutdown()
+        }
+    }
+
+    private enum class ReadEnd { INTERRUPTED, ZERO, IO, TIMEOUT, EOF, NO_DATA, NO_FLAG, NO_SEEK }
+
+    @UnstableApi
+    private fun exerciseReadEnd(end: ReadEnd) = withPlaybackRanges { uri, _, released ->
+        val auth = copy(streamUri = Uri.parse("https://vault.test/fixture"))
+        val requests = mutableListOf<DataSpec>()
+        val defaults = DefaultHttpDataSource.Factory()
+        val http = object : HttpDataSource.Factory by defaults {
+            override fun createDataSource(): HttpDataSource = object : HttpDataSource by defaults.createDataSource() {
+                private var first = true
+                override fun open(dataSpec: DataSpec): Long {
+                    requests += dataSpec
+                    return 8L - dataSpec.position
+                }
+                override fun getResponseCode() = 206
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (length == 0) return 0
+                    if (first && end != ReadEnd.NO_DATA) {
+                        first = false
+                        buffer[offset] = 1
+                        return 1
+                    }
+                    val cause = when (end) {
+                        ReadEnd.EOF -> return C.RESULT_END_OF_INPUT
+                        ReadEnd.IO -> IOException()
+                        ReadEnd.TIMEOUT -> SocketTimeoutException()
+                        else -> InterruptedIOException()
+                    }
+                    val failure = HttpDataSource.HttpDataSourceException.createForIOException(
+                        cause, requests.last(), HttpDataSource.HttpDataSourceException.TYPE_READ,
+                    )
+                    if (end != ReadEnd.NO_FLAG) Thread.currentThread().interrupt()
+                    throw failure
+                }
+            }
+        }
+        val provider = object : VaultAuthorizationProvider {
+            override fun authorize(profileId: ServerProfileId, audioVariantId: String, rejectedGeneration: Long?) = auth
+        }
+        val source = VaultPlaybackDataSource(http, provider, context)
+        val bytes = ByteArray(2)
+        try {
+            assertEquals(8L, source.open(DataSpec(uri)))
+            if (end != ReadEnd.NO_DATA) assertEquals(1, source.read(bytes, 0, bytes.size))
+            if (end == ReadEnd.ZERO) {
+                assertEquals(0, source.read(bytes, 0, 0))
+            } else {
+                val error = try {
+                    runCatching { source.read(bytes, 0, bytes.size) }.exceptionOrNull()
+                } finally {
+                    Thread.interrupted()
+                }
+                assertTrue(error is HttpDataSource.HttpDataSourceException)
+            }
+        } finally {
+            source.close()
+        }
+        if (end != ReadEnd.NO_SEEK) PlaybackRangeSeek.mark(uri)
+        if (end == ReadEnd.INTERRUPTED || end == ReadEnd.ZERO) {
+            assertFalse(released.await(700, TimeUnit.MILLISECONDS))
+            try {
+                assertEquals(4L, source.open(DataSpec.Builder().setUri(uri).setPosition(4L).build()))
+                assertEquals("7", requests.first().httpRequestHeaders["AutPlay-Generation"])
+                assertEquals(requests.first().httpRequestHeaders, requests.last().httpRequestHeaders)
+            } finally {
+                source.close()
+            }
+        }
+    }
+
+    @UnstableApi
+    @Test fun interruptedLoaderReopensPartialSourceAfterSeek() {
+        exerciseReadEnd(ReadEnd.INTERRUPTED)
+        exerciseReadEnd(ReadEnd.ZERO)
+    }
+
+    @UnstableApi
+    @Test fun failedOrUnmarkedReadsReleasePlaybackPromptly() {
+        for (end in ReadEnd.entries) {
+            if (end != ReadEnd.INTERRUPTED && end != ReadEnd.ZERO) exerciseReadEnd(end)
+        }
+    }
+
+    @Test fun interruptedLastCloseReleasesExactlyOnceAfterOverlappingRanges() {
+        withPlaybackRanges(releaseTimeoutMs = 5000) { _, open, released ->
+            val one = open()
+            val two = open()
+            assertEquals(one.headers, two.headers)
+            one.close()
+            one.close()
+            assertFalse(released.await(150, TimeUnit.MILLISECONDS))
+            val loader = thread {
+                Thread.currentThread().interrupt()
+                two.close()
+                two.close()
+            }
+            loader.join(2000)
+            assertFalse(loader.isAlive)
+        }
+    }
+
+    @Test fun seekReopensSameRangeGrantAfterBufferedReplay() {
+        withPlaybackRanges { uri, open, released ->
+            val first = open()
+            PlaybackRangeSeek.mark(uri)
+            first.closeAfterPartialRead(uri)
+            first.close()
+            assertFalse(released.await(2250, TimeUnit.MILLISECONDS))
+            // Seeking again on the same item must not invalidate the idle grant
+            // while the player resolves the next range.
+            PlaybackRangeSeek.mark(uri)
+            assertFalse(released.await(500, TimeUnit.MILLISECONDS))
+            open().use { next ->
+                assertEquals(first.headers, next.headers)
+                // Cross the original idle deadline while the next reader is active.
+                assertFalse(released.await(1100, TimeUnit.MILLISECONDS))
+            }
+        }
+    }
+
+    @Test fun clearingSeekReleasesIdleGrantPromptly() {
+        withPlaybackRanges { uri, open, released ->
+            val lease = open()
+            lease.closeAfterPartialRead(uri)
+            // The loader may close just before the player dispatches the seek.
+            PlaybackRangeSeek.mark(uri)
+            assertFalse(released.await(700, TimeUnit.MILLISECONDS))
+            PlaybackRangeSeek.clear()
+        }
+    }
+
+    @Test fun seekWithoutAnotherRangeReleasesEvenWithoutClear() {
+        withPlaybackRanges { uri, open, released ->
+            val lease = open()
+            PlaybackRangeSeek.mark(uri)
+            lease.closeAfterPartialRead(uri)
+            assertFalse(released.await(2400, TimeUnit.MILLISECONDS))
+            PlaybackRangeSeek.mark(uri)
+            // The second seek cannot extend the deadline of the first close.
+            assertFalse(released.await(600, TimeUnit.MILLISECONDS))
+        }
+    }
+
+    @Test fun seekDoesNotHoldOtherVariantsOrOrdinaryCloses() {
+        withPlaybackRanges { uri, open, _ ->
+            val lease = open()
+            PlaybackRangeSeek.mark(Uri.parse("autplay-vault://${uri.authority}/audio-variants/${id()}"))
+            lease.closeAfterPartialRead(uri)
+        }
+        withPlaybackRanges { uri, open, _ ->
+            val lease = open()
+            PlaybackRangeSeek.mark(uri)
+            lease.close()
+        }
+    }
+
+    @Test fun staleSeekDoesNotHoldLaterPartialClose() {
+        withPlaybackRanges { uri, open, _ ->
+            val lease = open()
+            PlaybackRangeSeek.mark(uri)
+            Thread.sleep(1200)
+            lease.closeAfterPartialRead(uri)
+        }
+    }
+
+    @Test fun downloadAndUploadUseDifferentOperationsOnTheSameAccount() {
+        val profile = id()
+        val binding = id()
+        val server = MockWebServer()
+        val released = CountDownLatch(2)
+        val requests = java.util.concurrent.ConcurrentHashMap<String, JSONObject>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                val body = JSONObject(request.body.readUtf8())
+                if (path.endsWith("/release")) {
+                    val operation = path.substringBeforeLast("/").substringAfterLast("/")
+                    val reply = requireNotNull(requests[operation])
+                    check(body.getString("activation_id") == reply.getString("activation_id"))
+                    check(body.getLong("generation") == reply.getLong("generation"))
+                    released.countDown()
+                    return MockResponse().setBody(reply.put("state", "RELEASED").toString())
+                }
+                check(path == "/api/v1/account/resource-admissions" && body.getString("kind") == "TRANSFER")
+                val operation = body.getString("operation_id")
+                body.put("activation_id", id()).put("state", "ACTIVE").put("generation", 2)
+                check(requests.putIfAbsent(operation, body) == null)
+                return MockResponse().setBody(body.toString())
+            }
+        }
+        server.start()
+        try {
+            val grants = VaultPlaybackAdmission.Purpose.entries.map { purpose ->
+                val intent = id()
+                val target = id()
+                val lease = requireNotNull(VaultPlaybackAdmission.openTransfer(
+                    context, profile, server.url("/").toString(), binding, "fixture", purpose, intent, target,
+                ))
+                val operation = lease.headers.getValue("AutPlay-Operation-ID")
+                val body = requireNotNull(requests[operation])
+                assertEquals(intent, body.getString("resource_id"))
+                assertEquals(target, body.getString("target_id"))
+                assertEquals(purpose.name, body.getString("resource_type"))
+                assertEquals(purpose.name, lease.headers["AutPlay-Resource-Type"])
+                assertEquals(body.getString("activation_id"), lease.headers["AutPlay-Activation-ID"])
+                assertEquals("2", lease.headers["AutPlay-Generation"])
+                lease
+            }
+            assertEquals(2, requests.size)
+            grants.forEach { it.close() }
+            assertTrue(released.await(5, TimeUnit.SECONDS))
+            assertEquals(4, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test fun admissionForAnotherTargetCannotAuthorizeATransfer() {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val reply = JSONObject(request.body.readUtf8()).put("target_id", id())
+                    .put("state", "ACTIVE").put("activation_id", id()).put("generation", 1)
+                return MockResponse().setBody(reply.toString())
+            }
+        }
+        server.start()
+        try {
+            val failure = runCatching {
+                VaultPlaybackAdmission.openTransfer(
+                    context, id(), server.url("/").toString(), id(), "fixture",
+                    VaultPlaybackAdmission.Purpose.DOWNLOAD_INTENT, id(), id(),
+                )?.close()
+            }.exceptionOrNull()
+            assertTrue(failure is IOException)
+            assertEquals(1, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test fun interruptedUploadCancelsWaitingOperationEvenIfPromotedMeanwhile() {
+        val server = MockWebServer()
+        val done = CountDownLatch(1)
+        val digest = "a".repeat(64)
+        val activation = id()
+        lateinit var reply: JSONObject
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                if (path.endsWith("/resource-admissions")) {
+                    reply = JSONObject(request.body.readUtf8()).put("state", "WAITING")
+                        .put("operation_sha256", digest).put("retry_after_seconds", 1)
+                } else if (request.method == "GET") {
+                    check(path.endsWith("/" + reply.getString("operation_id")))
+                    reply.put("state", "ACTIVE").put("activation_id", activation).put("generation", 4)
+                } else {
+                    check(path.endsWith("/" + reply.getString("operation_id") + "/release"))
+                    val body = JSONObject(request.body.readUtf8())
+                    check(body.getString("reason") == "CANCEL")
+                    if (body.optString("operation_sha256") == digest) return MockResponse().setResponseCode(409)
+                    check(body.getString("activation_id") == activation && body.getLong("generation") == 4L)
+                    reply.put("state", "RELEASED")
+                    done.countDown()
+                }
+                return MockResponse().setBody(reply.toString())
+            }
+        }
+        server.start()
+        try {
+            val failure = runCatching {
+                VaultPlaybackAdmission.openTransfer(
+                    context, id(), server.url("/").toString(), id(), "fixture",
+                    VaultPlaybackAdmission.Purpose.UPLOAD_INTENT, id(), id(),
+                ) { throw InterruptedIOException() }
+            }.exceptionOrNull()
+            assertTrue(failure is InterruptedIOException)
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(4, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+}

@@ -136,6 +136,64 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
+## Rehearsing the 1.1.8 upgrade and recovery
+
+The designated release operator owns the stop decision and the recovery log. Record the
+operator and the owner approving the switch under the [deployment gate](DEPLOYMENT.md).
+Keep one writer. Treat the following as a rehearsal on isolated copies until the exact
+signed client, images and target have passed their own checks.
+
+1. Record Android package, signer, build 56 and Room 28, the 1.1.7 server head
+   `0090_track_liked_at`, agent and bridge hashes, queue positions, leases and receipts.
+   Pause intake, drain writers and retain the original installation. Check free space
+   separately for the database and WAL, Vault, temporary working files and the recovery
+   copy. Verify a [backup generation](BACKUP_RESTORE.md#isolated-restore) and retain the
+   independent deletion and consent ledgers.
+2. Compare a clean install with an upgraded copy. Run the new migrations once with
+   workers stopped. Check the [expected head](../../server/src/autplay/adapters/postgresql/readiness.py)
+   (`0095_artist_subscription` follows 0094). This revision includes explicit artist
+   subscriptions, account-specific follow settings and publication history. Reject the
+   earlier unnumbered QA database. Never deploy a rehearsal database. Start the matching API and Stream with admission configured
+   in verified static B. Drain direct reads and writes before activating budgets.
+   Check the [entry points and pool limits](RESOURCE_MEASUREMENT.md#маршруты-и-пулы-бд-в-118).
+   Keep external work paused. Reconcile unfinished jobs and
+   any pending grants before admitting new work.
+3. Start the compatible acquisition agent first. Verify its fresh heartbeat and
+   `catalogue_cancel_version=1` before allowing cancellations. Check bridge version,
+   receipt hashes and existing publication checkpoints before resuming the bridge
+   and workers. A 1.1.7 agent understands pause only. Keep cancelled queues isolated
+   from legacy resume commands, including requests already in the spool.
+4. Check the previous client against the approved server contract before opening access.
+   Upgrade the matching Android package in place to build 57. Verify Room 28, queue
+   identity and position, local bytes and permissions, manual edits, subscriptions,
+   current consent and a new write. Keep automatic work paused on any mismatch.
+
+### Choosing a recovery path
+
+- **Policy failure.** On stale metrics, lost coordination or unconfirmed quotas, stop
+  expansion and select B. Verify the applied mode and real service limits before
+  resuming background work. Drain in-flight operations without restarting Stream.
+- **Code failure.** On failed readiness, repeated startup failure or a playback or
+  authorization regression, freeze writes and drain workers. Before new writes, the
+  previous intact installation can take over after the candidate stops. After new
+  writes, retain the current generation. Use a compatible build or a forward fix.
+  An isolated 0090 clone can test the previous code. Never downgrade a live database,
+  bypass the migration guards or start 1.1.7 on 0094 or the QA schema. The QA downgrade
+  refuses to discard artist subscriptions. Preserve the current database and restore
+  a verified pre-upgrade backup if required.
+- **Data failure.** On corruption, missing bytes or unreconciled writes, keep both
+  installations offline for writes. Restore the verified generation to a fresh
+  database and Vault. Reconcile later changes and both independent ledgers before
+  admitting traffic. Preserve every newer write and withdrawal. A failed comparison
+  keeps the restored copy offline.
+
+After any switch, the operator records readiness, authorized playback and denied access,
+decoded audio, queue age and attempts, active slots, CPU and I/O pressure, available
+space and sync status. Check a fresh process against the same state and verify that
+cancelled work stays stopped and published receipts remain unique. Reopen intake in
+stages only after the owner accepts the results. Recheck audio and pressure under load
+before enabling dynamic limits.
+
 ## Upgrading Sona from 1.1.6 to 1.1.7
 
 The 1.1.6 readiness check expects `0089_account_music_reset`. Version 1.1.7 expects
@@ -161,7 +219,7 @@ client. This guard only covers those data formats. It does not certify a rollbac
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. The Android and Sona release set applies to AutPlay 1.1.5, 1.1.6 and 1.1.7.
+accompanies versions released on macOS. The Android and Sona release set applies to AutPlay 1.1.5, 1.1.6, 1.1.7 and the planned 1.1.8.
 GitHub supplies the ZIP and tar.gz source archives from the version tag. The publisher labels the
 server download and links it separately in the release notes.
 

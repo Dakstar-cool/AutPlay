@@ -10,6 +10,9 @@ import app.autplay.application.library.names
 import app.autplay.application.sync.P07PayloadCodec
 import app.autplay.playback.PlaybackCommand
 import app.autplay.playback.PlaybackSessionOwner
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
@@ -147,7 +150,8 @@ class QueueEditorRepository(
         return projection(snapshot, database.queueDao().entries(snapshot.queueSnapshotId, limit))
     }
 
-    private suspend fun projection(snapshot: QueueSnapshotEntity, entries: List<QueueEntryEntity>): OrdinaryQueueProjection {
+    // The editor is also observed from Compose. Resolving thousands of display names must not block input.
+    private suspend fun projection(snapshot: QueueSnapshotEntity, entries: List<QueueEntryEntity>) = withContext(Dispatchers.Default) {
         val currentIndex = entries.indexOfFirst { it.queueEntryId == snapshot.currentEntryId }
         val profile = snapshot.serverProfileId ?: LEGACY_UNSCOPED_PROFILE
         val chunks = entries.map { it.localUserTrackRefId }.distinct().chunked(500)
@@ -155,10 +159,11 @@ class QueueEditorRepository(
             .filter { it.serverProfileId == profile }.associateBy { it.localUserTrackRefId }
         val metadata = chunks.flatMap { database.trackMetadataDao().forTracks(profile, it) }
             .associateBy { it.localUserTrackRefId }
-        return OrdinaryQueueProjection(
+        OrdinaryQueueProjection(
             snapshotId = LocalId(snapshot.queueSnapshotId), queueType = snapshot.queueType,
             currentEntryId = snapshot.currentEntryId?.let(::LocalId),
             entries = entries.mapIndexed { index, entry ->
+                ensureActive()
                 val track = tracks[entry.localUserTrackRefId]
                 val names = metadata[entry.localUserTrackRefId]?.decoded().names(track?.rawTitle, track?.rawArtist)
                 OrdinaryQueueEntry(LocalId(entry.queueEntryId), LocalId(entry.localUserTrackRefId),

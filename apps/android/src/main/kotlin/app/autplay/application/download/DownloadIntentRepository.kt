@@ -33,6 +33,7 @@ import app.autplay.download.DownloadIntentState
 import app.autplay.download.DownloadStorageClass
 import app.autplay.download.DownloadStoragePolicy
 import app.autplay.download.MediaDownloadComponents
+import app.autplay.download.Media3Command
 import app.autplay.download.Media3DownloadSnapshot
 import app.autplay.download.Media3DownloadState
 import app.autplay.download.StorageAdmission
@@ -180,7 +181,11 @@ class DownloadIntentRepository(
                     existing.state !in setOf("FAILED", "CANCELLED", "CANCELED")
             }
             ?.let { existing ->
-                if (existing.state == "REQUESTED") enqueue(existing)
+                if (existing.state == "REQUESTED") {
+                    // ADD resets an in-flight Media3 task while its first Room callback is pending.
+                    // INIT lets startup reconciliation recover a missing command after process death.
+                    DownloadService.start(applicationContext, AutPlayDownloadService::class.java)
+                }
                 return@withLock existing
             }
         val intentId = LocalId.random().value
@@ -264,16 +269,7 @@ class DownloadIntentRepository(
 
     suspend fun reconcile(download: Download, finalException: Exception?, nowMs: Long) = database.withWriteTransaction {
         val intent = database.localAudioDao().downloadIntentByMedia3Id(download.request.id) ?: return@withWriteTransaction
-        val coreIntent = DownloadIntentSnapshot(
-            intentId = intent.downloadIntentId,
-            localUserTrackRefId = intent.localUserTrackRefId,
-            media3DownloadId = intent.media3DownloadId,
-            storageClass = intent.desiredStorageClass.toStorageClass(),
-            state = intent.state.toIntentState(),
-            failureCode = intent.failureCode?.let { code ->
-                runCatching { app.autplay.download.DownloadFailureCode.valueOf(code) }.getOrNull()
-            },
-        )
+        val coreIntent = intent.toIntentSnapshot()
         val media = download.toSnapshot(finalException)
         val result = DownloadIntentReconciler.reconcile(
             coreIntent,
@@ -293,6 +289,17 @@ class DownloadIntentRepository(
             ),
         )
     }
+
+    private fun DownloadIntentEntity.toIntentSnapshot() = DownloadIntentSnapshot(
+        intentId = downloadIntentId,
+        localUserTrackRefId = localUserTrackRefId,
+        media3DownloadId = media3DownloadId,
+        storageClass = desiredStorageClass.toStorageClass(),
+        state = state.toIntentState(),
+        failureCode = failureCode?.let { code ->
+            runCatching { app.autplay.download.DownloadFailureCode.valueOf(code) }.getOrNull()
+        },
+    )
 
     suspend fun reconcileAll(
         manager: DownloadManager,
@@ -316,10 +323,15 @@ class DownloadIntentRepository(
                 reconcile(download, null, nowMs)
                 continue
             }
-            if (intent.state in CANCELLABLE_STATES) intent.toDownloadRequestOrNull()?.let {
-                withContext(Dispatchers.Main.immediate) {
-                    // Re-adding an active request resets its progress and restarts the transfer.
-                    if (canRestore(it.id)) manager.addDownload(it)
+            if (intent.state !in CANCELLABLE_STATES) continue
+            val request = intent.toDownloadRequestOrNull() ?: continue
+            val command = DownloadIntentReconciler.reconcile(
+                intent.toIntentSnapshot(), DownloadIndexSnapshot(emptyMap()),
+            ).command as? Media3Command.Enqueue ?: continue
+            withContext(Dispatchers.Main.immediate) {
+                // Add stopped in one command. A separate stop could race the first read.
+                if (canRestore(request.id)) {
+                    manager.addDownload(request, if (command.paused) RESTORED_PAUSE_REASON else Download.STOP_REASON_NONE)
                 }
             }
         }
@@ -393,6 +405,8 @@ class DownloadIntentRepository(
     private companion object {
         val requestMutex = Mutex()
         val CANCELLABLE_STATES = setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
+        // An intact Media3 index keeps its original stop reason. Room only stores PAUSED.
+        const val RESTORED_PAUSE_REASON = 1
         const val MAX_TRACK_INTENTS = 32
         const val MAX_RECONCILE_INTENTS = 10_000
         const val DEFAULT_ADMISSION_BYTES = 64L * 1024 * 1024

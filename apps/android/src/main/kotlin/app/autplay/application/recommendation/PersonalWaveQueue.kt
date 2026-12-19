@@ -159,12 +159,10 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
             profile, binding != null && online, trackIds.size, balanceArtists = true, requireWaveAudio = true,
             onlyTrackIds = trackIds.toList(),
         )
-        val matching = database.trackMetadataDao().forTracks(profile, candidates)
-            .filter { genre in HomeWheelRanking.mixTags(it.payloadJson) }
-            .mapTo(hashSetOf()) { it.localUserTrackRefId }
+        val matching = WheelSelection(genre, database.trackMetadataDao().forTracks(profile, candidates))
         val account = binding?.userId?.value ?: database.portableAccountDao().scope(profile)?.accountId ?: profile
         val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
-        val ranked = database.rankActivityTracks(profile, genre, preferred, now)
+        val ranked = database.rankActivityTracks(profile, genre, matching.order(preferred), now)
         return library.selectSongRefs(profile, ranked, now, wave = true, balanceArtists = true)
             .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
     }
@@ -260,11 +258,9 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val genreRefs = wave.genre?.let { genre ->
             val refs = candidates.map { row -> row.localUserTrackRefId }
                 .filter { mix == null || it in mix.trackIds }
-            database.trackMetadataDao().forTracks(binding.serverProfileId.value, refs)
-                .filter { row -> genre in HomeWheelRanking.mixTags(row.payloadJson) }
-                .mapTo(hashSetOf()) { row -> row.localUserTrackRefId }
+            WheelSelection(genre, database.trackMetadataDao().forTracks(binding.serverProfileId.value, refs))
         }
-        val byRecording = candidates.filter { genreRefs == null || it.localUserTrackRefId in genreRefs }
+        val byRecording = candidates.filter { genreRefs == null || genreRefs.contains(it.localUserTrackRefId) }
             .groupBy { it.recordingId }
         val ranked = order.items.flatMap { item ->
             byRecording[item.recording.value].orEmpty().sortedByDescending { it.isLocallyAvailable }
@@ -274,7 +270,8 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val topRecordings = order.items.sortedBy { it.rank }.take((order.items.size + 4) / 5)
             .mapTo(hashSetOf()) { it.recording }
         val topRankedRefs = ranked.filterValues { it.recording in topRecordings }.keys
-        val activityOrder = database.rankActivityTracks(binding.serverProfileId.value, wave.genre, preferred, now)
+        val activityOrder = database.rankActivityTracks(binding.serverProfileId.value, wave.genre,
+            genreRefs?.order(preferred) ?: preferred, now)
         val eligible = database.libraryDao().selectSongRefs(binding.serverProfileId.value, activityOrder, now, wave = true,
             confirmedVariationRecordings = order.confirmedVariations, lessFrequentRecordings = order.lessFrequent,
             queued = queued, queueSize = queueSize, topRankedRefs = topRankedRefs,

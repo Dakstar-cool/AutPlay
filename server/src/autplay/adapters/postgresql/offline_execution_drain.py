@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 import rfc8785
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.offline_process_evidence import OfflineProcessEvidenceProbe
@@ -18,7 +18,10 @@ from autplay.adapters.postgresql.models.metadata_execution import (
     MetadataProviderGateRow,
 )
 from autplay.adapters.postgresql.models.provider_maintenance import ProviderMaintenanceRow
-from autplay.adapters.postgresql.models.resource_admission import ResourceIoExecutionRow
+from autplay.adapters.postgresql.models.resource_admission import (
+    DispatchPendingRow,
+    ResourceIoExecutionRow,
+)
 from autplay.adapters.postgresql.models.training_work import TrainingExecutionRow
 from autplay.adapters.postgresql.provider_staging_runtime import preserve_provider_exit
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
@@ -186,6 +189,22 @@ class PostgresOfflineExecutionDrain:
                     training_execution.exit_code = 137
                     training_execution.retain_checkpoint = False
             session.flush()
+            # Retire only the reservations closed by this host-empty proof.
+            # Training stays charged until its separate cleanup is acknowledged.
+            for scope, closed in (
+                ("ingest_execution", ingests),
+                ("ingest_cleanup_execution", ingest_cleanups),
+                ("provider_maintenance", maintenance),
+                ("metadata_execution", metadata),
+            ):
+                if closed:
+                    identifiers = [item.execution_id for item in closed]
+                    session.execute(
+                        delete(DispatchPendingRow).where(
+                            DispatchPendingRow.scope == scope,
+                            DispatchPendingRow.operation_id.in_(identifiers),
+                        )
+                    )
             return OfflineExecutionDrainReport(
                 len(resources),
                 len(ingests),

@@ -9,8 +9,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.confirmed_edition import (
@@ -27,6 +28,7 @@ from autplay.adapters.postgresql.models import (
     ArtistCreditNameRow,
     ArtistCreditRow,
     ArtistRow,
+    DeviceRow,
     LibraryEntryRow,
     MatchCandidateEvidenceRow,
     MatchDecisionRow,
@@ -34,6 +36,8 @@ from autplay.adapters.postgresql.models import (
     RecordingRow,
     SyncEventRow,
     UploadSessionRow,
+    UserAccountRow,
+    UserSessionRow,
     UserTrackRefRow,
 )
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
@@ -43,6 +47,7 @@ from autplay.application.identity_evidence import (
 )
 from autplay.application.sync import CatalogArtistSyncPublisher, _acquire_sync_owner_publish_lock
 from autplay.application.vault_names import project_owner_names
+from autplay.application.vault_uploads import VaultNotFoundError
 from autplay.domain.auth import Principal
 from autplay.domain.import_identity import (
     CANDIDATE_GENERATION_VERSION,
@@ -85,6 +90,7 @@ class MusicLibraryService:
 
     def prepare(self, principal: Principal, ref_id: UUID) -> UUID:
         with self.sessions.begin() as session:
+            self._lock_device_command(session, principal)
             return self.prepare_in_transaction(session, principal.user_id, ref_id)
 
     @staticmethod
@@ -203,15 +209,71 @@ class MusicLibraryService:
         CatalogArtistSyncPublisher().publish(session, owner_user_id, ref_ids=(ref_id,))
         return recording.recording_id
 
-    def publish(self, principal: Principal, ref_id: UUID, upload_id: UUID) -> UUID:
-        with self.sessions.begin() as session:
-            self._prepare_publication(
-                session, principal.user_id, ref_id, upload_id, principal.device_id
+    @staticmethod
+    def _lock_device_command(session: Session, principal: Principal) -> None:
+        # Authentication preceded the wait for this owner's publication lock. Recheck
+        # afterward. SHARE fences revocation until commit. Never wait here for a
+        # writer which might itself need the owner lock.
+        _acquire_sync_owner_publish_lock(session, principal.user_id)
+        try:
+            active = session.scalar(
+                select(UserSessionRow.session_id)
+                .select_from(UserAccountRow)
+                .join(DeviceRow, DeviceRow.user_id == UserAccountRow.user_id)
+                .join(
+                    UserSessionRow,
+                    (UserSessionRow.user_id == UserAccountRow.user_id)
+                    & (UserSessionRow.device_id == DeviceRow.device_id),
+                )
+                .where(
+                    UserAccountRow.user_id == principal.user_id,
+                    UserAccountRow.status == "ACTIVE",
+                    UserAccountRow.deleted_at.is_(None),
+                    UserAccountRow.music_reset_id == principal.music_reset_id,
+                    DeviceRow.device_id == principal.device_id,
+                    DeviceRow.revoked_at.is_(None),
+                    DeviceRow.music_reset_id == principal.music_reset_id,
+                    UserSessionRow.session_id == principal.session_id,
+                    UserSessionRow.revoked_at.is_(None),
+                    UserSessionRow.expires_at > func.clock_timestamp(),
+                )
+                .with_for_update(read=True, nowait=True)
             )
-        variant = self.vault.resolve_playback_variant(principal, ref_id)
+        except OperationalError as error:
+            if getattr(error.orig, "sqlstate", None) != "55P03":
+                raise
+            raise MusicError(
+                "music_authority_busy",
+                "Please retry this operation.",
+                503,
+                retryable=True,
+                retry_after_seconds=1,
+            ) from error
+        if active is None:
+            raise MusicError("auth_invalid", "Authentication is unavailable.", 401)
+
+    def publish(self, principal: Principal, ref_id: UUID, upload_id: UUID) -> UUID:
+        # Vault ingest also calls publish_in_transaction, so defer this import.
+        from autplay.adapters.postgresql.vault_runtime import PostgresVaultRuntime
+
         with self.sessions.begin() as session:
-            self._project_publication(session, principal.user_id, ref_id, upload_id)
-        return UUID(str(variant))
+            self._lock_device_command(session, principal)
+            vault = PostgresVaultRuntime(session)
+            try:
+                return self.publish_in_transaction(
+                    session,
+                    principal.user_id,
+                    ref_id,
+                    upload_id,
+                    device_id=principal.device_id,
+                    resolve_variant=lambda owner, ref: vault.resolve_owner_playback_variant(
+                        owner, ref, include_catalog=True
+                    ),
+                )
+            except VaultNotFoundError as error:
+                raise MusicError(
+                    "music_upload_not_found", "The upload is unavailable.", 404
+                ) from error
 
     @staticmethod
     def publish_in_transaction(
@@ -221,9 +283,12 @@ class MusicLibraryService:
         upload_id: UUID,
         *,
         resolve_variant: Callable[[UUID, UUID], UUID],
+        device_id: UUID | None = None,
     ) -> UUID:
-        """Publish authorized Internet ingest in the caller's transaction, including sync."""
-        MusicLibraryService._prepare_publication(session, owner_user_id, ref_id, upload_id, None)
+        """Publish one verified upload and sync projection in the caller's transaction."""
+        MusicLibraryService._prepare_publication(
+            session, owner_user_id, ref_id, upload_id, device_id
+        )
         session.flush()
         variant = resolve_variant(owner_user_id, ref_id)
         MusicLibraryService._project_publication(session, owner_user_id, ref_id, upload_id)

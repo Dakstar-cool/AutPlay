@@ -14,7 +14,7 @@ from uuid import UUID
 
 from .orchestrator import PlaylistDownloadError
 from .queue import catalogue_pass_receipts, queue_status, retry_unsuccessful, verify_downloads
-from .queue_store import exclusive_lock, read_json, sync_directory, write_json
+from .queue_store import exclusive_lock, make_directory, read_json, sync_directory, write_json
 
 _COUNTS = ("pending", "running", "retry", "downloaded", "not_found", "failed", "needs_review")
 _PROVIDERS = frozenset({"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex"})
@@ -74,11 +74,18 @@ class AcquisitionAgent:
     def tick(self) -> None:
         if self.process is not None and self.process.poll() is not None:
             self._finish_active()
-        # UUID filenames are random; preserve the order in which the web tier
-        # published requests to the spool.
+
+        # A queued cancellation takes precedence even if submit arrived first.
+        def order(path: Path) -> tuple[bool, int, str]:
+            try:
+                cancellation = read_json(path, max_bytes=4096).get("action") == "cancel"
+            except (OSError, PlaylistDownloadError, ValueError, TypeError):
+                cancellation = False
+            return (not cancellation, path.stat().st_mtime_ns, path.name)
+
         requests = sorted(
             (self.control / "requests").glob("*.json"),
-            key=lambda path: (path.stat().st_mtime_ns, path.name),
+            key=order,
         )
         for request in requests:
             self._handle_request(request)
@@ -94,6 +101,8 @@ class AcquisitionAgent:
                 "active_queue": str(self.active_id) if self.active_id is not None else None,
                 "sources": self.enabled_sources,
                 "catalogue_version": 1,
+                "catalogue_cancel_version": 1,
+                "catalogue_execution_version": 1,
             },
         )
 
@@ -124,7 +133,29 @@ class AcquisitionAgent:
             if str(queue_id) != value["queue_id"]:
                 raise ValueError("invalid queue id")
             action = value["action"]
-            if action == "submit":
+            queue = self.queues / str(queue_id)
+            if action == "cancel":
+                if set(value) != {"schema_version", "action", "queue_id"} or not self._is_catalogue(
+                    queue_id
+                ):
+                    raise ValueError("invalid cancellation")
+                make_directory(queue)
+                write_json(queue / "cancelled", {"version": 1})
+                write_json(queue / "pause", {"paused": True})
+                self._publish(queue_id)
+            elif (queue / "cancelled").exists():
+                # Even a submit left in the spool while the agent was busy is terminal.
+                self._publish(queue_id)
+            elif (
+                action == "submit"
+                and ((queue / "pause").exists() or (queue / "queue.json").is_file())
+                and self._is_catalogue(queue_id)
+            ):
+                # A crash can leave submit in the spool after the first launch.
+                # Archive it and let the locked recovery path inspect the queue.
+                if (queue / "pause").exists():
+                    self._publish(queue_id)
+            elif action == "submit":
                 if self.active_id is not None:
                     return
                 try:
@@ -154,8 +185,14 @@ class AcquisitionAgent:
                 if action in {"pause", "resume"} and self._is_catalogue(queue_id):
                     if not (self.queues / str(queue_id)).is_dir():
                         return
-                    if action == "resume" and self.active_id not in {None, queue_id}:
-                        return
+                    if action == "resume" and (queue / "pause").exists():
+                        if self.active_id is not None:
+                            return
+                        try:
+                            with exclusive_lock(queue / "queue.lock"):
+                                pass
+                        except PlaylistDownloadError:
+                            return  # The previous agent's child is still draining.
                 if self.active_id == queue_id and action in {"retry", "retry_not_found", "verify"}:
                     return
                 self._action(queue_id, action)
@@ -219,7 +256,13 @@ class AcquisitionAgent:
     def _action(self, queue_id: UUID, action: str) -> None:
         queue = self.queues / str(queue_id)
         catalogue = self._is_catalogue(queue_id)
-        if not (queue / "queue.json").is_file() and not (catalogue and action == "pause"):
+        if catalogue and action == "resume" and not (queue / "pause").exists():
+            return  # Do not relaunch a queue on replay of the same resume.
+        # A catalogue can be paused before the first child writes queue.json.
+        if not (queue / "queue.json").is_file() and not (
+            catalogue
+            and (action == "pause" or (action == "resume" and (queue / "pause").is_file()))
+        ):
             raise ValueError("queue missing")
         if action == "run":
             if self.active_id is not None:
@@ -307,6 +350,22 @@ class AcquisitionAgent:
                         if len(counts) == len(_PROVIDER_COUNTS) and isinstance(circuit, bool):
                             providers[name] = {**counts, "circuit_open": circuit}
                     status["providers"] = providers
+        if status.get("catalogue") is True:
+            cancelled = (queue / "cancelled").exists()
+            if cancelled or (queue / "pause").exists():
+                # A stop file expresses intent. The previous child may still hold the queue.
+                state = "cancelling" if cancelled else "running"
+                if self.active_id != queue_id:
+                    try:
+                        with exclusive_lock(queue / "queue.lock"):
+                            state = "cancelled" if cancelled else "paused"
+                    except PlaylistDownloadError:
+                        pass
+                status["paused"] = state == "paused"
+                if cancelled:
+                    status["cancel_version"] = 1
+            elif self.active_id == queue_id:
+                status["paused"] = False
         if state is not None:
             status["state"] = state
         if last_error is not None or clear_error:
@@ -339,26 +398,37 @@ class AcquisitionAgent:
                     continue
                 status = read_json(path, max_bytes=16_384)
                 queue = self.queues / str(queue_id)
+                if status.get("catalogue") is True and (queue / "cancelled").exists():
+                    if status.get("state") != "cancelled":
+                        write_json(queue / "pause", {"paused": True})
+                        self._publish(queue_id)
+                    continue
+                if status.get("catalogue") is True and (queue / "pause").exists():
+                    if status.get("state") != "paused":
+                        self._publish(queue_id)
+                    continue
                 if (
                     status.get("catalogue") is not True
                     or not (self.control / "handled" / path.name).is_file()
                     or self._catalogue_result(queue_id).exists()
-                    or (queue / "pause").exists()
                     or status.get("catalogue_restart_at", 0) > now
                 ):
                     continue
-                if (queue / "queue.json").is_file():
-                    summary = queue_status(queue)
-                    if summary["state"] == "finished":
-                        self._complete_catalogue(queue_id)
-                        self._publish(queue_id, clear_error=True)
-                        continue
-                    if (
-                        not summary["pending"]
-                        and not summary["running"]
-                        and summary["next_retry_unix"] > now
-                    ):
-                        continue
+                # A child can outlive the agent. Do not publish a result or retry
+                # its job while it still owns the queue. Release before spawning.
+                with exclusive_lock(queue / "queue.lock"):
+                    if (queue / "queue.json").is_file():
+                        summary = queue_status(queue)
+                        if summary["state"] == "finished":
+                            self._complete_catalogue(queue_id)
+                            self._publish(queue_id, clear_error=True)
+                            continue
+                        if (
+                            not summary["pending"]
+                            and not summary["running"]
+                            and summary["next_retry_unix"] > now
+                        ):
+                            continue
                 try:
                     self._start(queue_id, self._configuration(queue_id))
                 except OSError:
@@ -374,7 +444,7 @@ class AcquisitionAgent:
 
     def _finish_catalogue_pass(self, queue_id: UUID, successful: bool) -> None:
         queue = self.queues / str(queue_id)
-        if self._stopping or (queue / "pause").exists():
+        if self._stopping or (queue / "pause").exists() or (queue / "cancelled").exists():
             self._publish(queue_id)
             return
         summary = queue_status(queue) if (queue / "queue.json").is_file() else None

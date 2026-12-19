@@ -142,6 +142,7 @@ public data class HomeReleaseUiItem(
     public val inLibrary: Boolean = false,
     public val releaseMbid: String? = null,
     public val catalogueOnly: Boolean = false,
+    public val fromSubscription: Boolean = false,
 )
 
 public data class HomeRecommendationUiItem(

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from autplay.adapters.postgresql.acquisition_authority import (
     acquisition_generation,
+    permits_consumer,
     require_acquisition_session,
 )
 from autplay.adapters.postgresql.models import (
@@ -23,6 +24,11 @@ from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.domain.discovery import DiscoveryError
 from autplay.domain.music_search import SEARCH_POLICY
 from autplay.domain.resource_admission import ResourceAdmissionError
+
+
+def consumers_withdrawn(job: JobRow) -> bool:
+    # Missing means manual or legacy. Only the server records the last withdrawal.
+    return isinstance(job.checkpoint, dict) and job.checkpoint.get("catalogue_consumers") == []
 
 
 def lock_internet_ingest_scope(session: Session, upload_id: UUID) -> None:
@@ -80,6 +86,7 @@ def require_internet_ingest_authority(
         or job.payload.get("acquisition_id") != str(source_id)
         or job.state not in {"RUNNING", "RETRY_WAIT", "COMPLETED"}
         or job.cancel_requested_at is not None
+        or (source.state != "READY" and consumers_withdrawn(job))
     ):
         raise DiscoveryError("source_authorization_unavailable")
     # Catalog/identity and direct library writers also operate outside admission.
@@ -104,7 +111,7 @@ def require_internet_ingest_authority(
         .with_for_update()
     )
     now = session.scalar(select(func.clock_timestamp()))
-    if not isinstance(now, datetime):
+    if not isinstance(now, datetime) or not permits_consumer(job, now):
         raise DiscoveryError("source_authorization_unavailable")
     try:
         if acquisition_generation(session, source.user_id) != source.authority_generation:

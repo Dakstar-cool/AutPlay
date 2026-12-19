@@ -1,6 +1,10 @@
 package app.autplay.ui.downloads
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.hasText
@@ -9,6 +13,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import app.autplay.R
+import app.autplay.localizedAppContext
+import app.autplay.ui.AppLanguage
 import app.autplay.work.CatalogDownloadProgress
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -40,6 +46,20 @@ import org.junit.Test
 class CatalogDownloadProgressTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun cancellationRemainsVisibleUntilServerConfirmsIt() = runBlocking {
+        val store = CollectionDownloadStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        val profile = UUID.randomUUID().toString()
+        val key = "$profile:user:full-discography:artist:false"
+        val operation = UUID.randomUUID().toString()
+        store.begin(key, operation, emptySet(), 0)
+        store.setArtistPhase(operation, "cancelling")
+        val item = store.pendingArtists(profile, "user").first().single()
+        assertEquals(true, item.cancelling)
+        assertEquals(false, item.paused)
+        store.setArtistPhase(operation, "cancelled")
+        assertEquals(0, store.pendingArtists(profile, "user").first().size)
+    }
+
     @Test fun serverWaitReasonsSurviveWorkerProgressAndDelayedContinuation() {
         val acquisition = "catalog_download_waiting_for_acquisition"
         val state = Json.parseToJsonElement(
@@ -61,13 +81,16 @@ class CatalogDownloadProgressTest {
         assertEquals(R.string.download_catalog_waiting, catalogWaitLabel("future_reason"))
     }
 
+    @Test fun repeatDiscographyInEnglish() = verifyDiscography(partial = false, repeat = true, language = AppLanguage.English)
+    @Test fun repeatDiscographyKeepsVaultComparisonAfterCompletion() = verifyDiscography(partial = false, repeat = true)
     @Test fun vaultDiscographyShowsProgressAndFilledIconAtItsOriginalPosition() = verifyDiscography(partial = false)
     @Test fun localArtistStartsTheResolvedDiscographyInVault() = verifyDiscography(partial = false, resolveName = true)
     @Test fun unavailableRecordingsLeaveAnInlineRetry() = verifyDiscography(partial = true)
     @Test fun interruptedDiscographyResumesTheSameOperationAfterAFullWorkerBatch() =
         verifyDiscography(partial = false, interruptAfterBatch = true)
 
-    private fun verifyDiscography(partial: Boolean, interruptAfterBatch: Boolean = false, resolveName: Boolean = false): Unit = runBlocking {
+    private fun verifyDiscography(partial: Boolean, interruptAfterBatch: Boolean = false, resolveName: Boolean = false,
+        repeat: Boolean = false, language: AppLanguage = AppLanguage.Russian): Unit = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val store = applicationNonSecretSettingsStore(context)
         val previous = store.settings.first()
@@ -96,7 +119,9 @@ class CatalogDownloadProgressTest {
                     }
                     if (request.path?.endsWith("/preview") == true) {
                         previews.incrementAndGet()
-                        if (resolveName) submitted.set(request.body.readUtf8().contains(mbid))
+                        val body = request.body.readUtf8()
+                        if (resolveName) submitted.set(body.contains(mbid) && body.contains("\"deep_check\":true"))
+                        else submitted.set(!body.contains("deep_check"))
                     }
                     if (request.path?.contains("/music/discovery/downloads/") != true) return MockResponse().setResponseCode(404)
                     if (interruptAfterBatch && request.path?.endsWith("/advance") == true && stage.get() == -1) {
@@ -116,6 +141,10 @@ class CatalogDownloadProgressTest {
                         partial -> Triple("complete", 3, 1)
                         else -> Triple("complete", 4, 0)
                     }
+                    if (repeat && phase != "discovery") {
+                        val count = if (phase == "complete") 13 else 12
+                        return MockResponse().setBody("""{"phase":"$phase","total":13,"counts":{"vault":$count,"queued":${13-count},"available":0},"discography":{"already":12,"new":1}}""")
+                    }
                     return MockResponse().setBody("""{"phase":"$phase","total":4,"counts":{"vault":$saved,"missing":$missing,"queued":${4-saved-missing},"available":0}}""")
                 }
             }
@@ -129,16 +158,26 @@ class CatalogDownloadProgressTest {
                 credentials.write(profile, SessionCredentialEnvelopeCodec.encode(SessionCredentialEnvelope("qa-catalog-progress", null, 0)))
                 store.update(account)
                 stage.set(-1)
-                compose.setContent { AutPlayTheme {
-                    if (visible.value) CatalogDownloadAction("artist", artist, "Ice Nine Kills",
-                        libraryArtist = if (resolveName) app.autplay.application.artist.ArtistSummary(
-                            app.autplay.application.artist.ArtistKey(profile, app.autplay.application.artist.ArtistId(artist)),
-                            "Ice Nine Kills", null, "UNKNOWN", null, null, null) else null)
-                } }
+                val localized = if (repeat) localizedAppContext(context, language) else context
+                compose.setContent {
+                    CompositionLocalProvider(
+                        LocalContext provides localized,
+                        LocalResources provides localized.resources,
+                        LocalConfiguration provides localized.resources.configuration,
+                    ) {
+                        AutPlayTheme {
+                            if (visible.value) CatalogDownloadAction("artist", artist, "Ice Nine Kills",
+                                libraryArtist = if (resolveName) app.autplay.application.artist.ArtistSummary(
+                                    app.autplay.application.artist.ArtistKey(profile, app.autplay.application.artist.ArtistId(artist)),
+                                    "Ice Nine Kills", null, "UNKNOWN", null, null, null) else null)
+                        }
+                    }
+                }
                 val tag = "download-artist-$artist"
                 compose.waitUntil(10_000) { compose.onAllNodes(androidx.compose.ui.test.hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty() }
                 fun downloadToVault() {
                     compose.onNodeWithTag(tag).performClick()
+                    if (resolveName) compose.onNodeWithTag("discography-deep-check").performClick()
                     compose.onNodeWithTag("download-target-vault").performClick()
                 }
                 downloadToVault()
@@ -152,14 +191,15 @@ class CatalogDownloadProgressTest {
                     downloadToVault()
                     assertEquals(original, batch.operation(storeKey))
                 }
-                waitText(context.getString(R.string.download_catalog_processed, 1, 4))
-                if (resolveName) assertEquals(true, submitted.get())
+                val comparison = if (language == AppLanguage.Russian) "12 уже в Vault · 1 новый" else "12 already in Vault · 1 new"
+                waitText(if (repeat) comparison else context.getString(R.string.download_catalog_processed, 1, 4))
+                assertEquals(true, submitted.get())
                 val name = "catalog-download:${requireNotNull(batch.operation(storeKey))}:true"
                 compose.runOnIdle { visible.value = false }
                 compose.waitForIdle()
                 stage.set(1)
                 compose.runOnIdle { visible.value = true }
-                waitText(context.getString(R.string.download_catalog_processed, 3, 4))
+                waitText(if (repeat) comparison else context.getString(R.string.download_catalog_processed, 3, 4))
                 stage.set(2)
                 val result = withTimeout(15_000) {
                     manager.getWorkInfosForUniqueWorkFlow(name).first { jobs ->
@@ -174,6 +214,7 @@ class CatalogDownloadProgressTest {
                 } else {
                     val saved = androidx.compose.ui.test.hasTestTag("download-saved-$artist")
                     compose.waitUntil(8_000) { compose.onAllNodes(saved, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+                    if (repeat) waitText(comparison)
                     store.update(account.copy(activeUserId = UserId(UUID.randomUUID().toString())))
                     compose.waitUntil(8_000) { compose.onAllNodes(saved, useUnmergedTree = true).fetchSemanticsNodes().isEmpty() }
                 }

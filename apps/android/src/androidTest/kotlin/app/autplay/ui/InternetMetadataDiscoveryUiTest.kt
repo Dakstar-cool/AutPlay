@@ -3,13 +3,20 @@ package app.autplay.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.work.WorkInfo
 import app.autplay.R
+import app.autplay.localizedAppContext
 import app.autplay.application.search.LibrarySearchKind
 import app.autplay.application.server.*
 import app.autplay.application.sync.ClientEventBinding
@@ -54,6 +61,47 @@ class InternetMetadataDiscoveryUiTest {
         waitTag("catalogue-card-musicbrainz:release_track:$TRACK_ONE")
         compose.onNodeWithTag("catalogue-back").assertDoesNotExist()
         assertTrue(port.pages.isEmpty() && port.searches.isEmpty() && work.requests.isEmpty())
+    }
+
+    @Test fun artistCardsKeepRankButHideKnownZeroAndMissingCountsInBothLanguages() {
+        val name = "Lewis Del Mar"
+        val port = FakePort()
+        val session = InternetMusicUiSession(BINDING, port, FakeWork())
+        val songs = listOf(RECORDING to "High tide", TRACK_ONE to "Evening", TRACK_TWO to "Arrival")
+        port.artistTracks = { _, offset ->
+            page(songs.reversed().map { (id, title) ->
+                JsonObject(card("recording", id, title, null, id, null) + ("artist" to JsonPrimitive(name)))
+            }, offset)
+        }
+        val language = mutableStateOf(AppLanguage.Russian)
+        compose.setContent {
+            key(language.value) {
+                val localized = localizedAppContext(context, language.value)
+                CompositionLocalProvider(LocalContext provides localized, LocalResources provides localized.resources,
+                    LocalConfiguration provides localized.resources.configuration) {
+                    AutPlayTheme {
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            InternetMetadataDiscoverySection(name, LibrarySearchKind.Artist, 1, session,
+                                initialTarget = InternetMetadataBrowseTarget(InternetMetadataDiscoveryEntity.ARTIST, ARTIST),
+                                artistPublicCounts = mapOf(RECORDING to 19L, TRACK_ONE to 0L))
+                        }
+                    }
+                }
+            }
+        }
+        for (locale in listOf(AppLanguage.Russian, AppLanguage.English)) {
+            compose.runOnIdle { language.value = locale }
+            waitTag("catalogue-card-musicbrainz:recording:$RECORDING")
+            val positions = songs.map { (id, title) ->
+                val card = hasTestTag("catalogue-card-musicbrainz:recording:$id")
+                val texts = compose.onAllNodes(hasAnyAncestor(card) and
+                    SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) and !hasAnyAncestor(hasClickAction()),
+                    useUnmergedTree = true).fetchSemanticsNodes().map { it.config[SemanticsProperties.Text].single().text }
+                assertEquals(listOf(title, name, "2001"), texts)
+                compose.onNode(card).fetchSemanticsNode().positionInRoot.y
+            }
+            assertTrue(positions.zipWithNext().all { (first, next) -> first < next })
+        }
     }
 
     @Test fun pickerSelectsEveryKindWithoutStartingInternetWork() {

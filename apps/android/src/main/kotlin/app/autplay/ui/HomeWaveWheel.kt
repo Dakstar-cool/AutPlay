@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import app.autplay.application.recommendation.NamedWaveMix
 import app.autplay.application.recommendation.HomeWheelTags
 import app.autplay.R
 import app.autplay.application.recommendation.HomeWheelMix
@@ -56,9 +57,26 @@ private val cards = listOf(
     WaveChoice("classical", R.string.home_wheel_classical, Color(0xFF635380)),
 ).associateBy(WaveChoice::id)
 
+private val namedCards = listOf(
+    WaveChoice(NamedWaveMix.Groove.key, R.string.home_wheel_groove, Color(0xFF923852)),
+    WaveChoice(NamedWaveMix.Reading.key, R.string.home_wheel_reading, Color(0xFF335D61)),
+).filter { it.id in NamedWaveMix.available }.associateBy(WaveChoice::id)
+
 @Composable
 internal fun homeWaveGenreLabel(genre: String): String? =
-    cards[genre]?.label?.let { stringResource(it) } ?: HomeWheelTags.customLabel(genre)
+    (cards[genre] ?: namedCards[genre])?.label?.let { stringResource(it) } ?: HomeWheelTags.customLabel(genre)
+
+internal fun namedWaveSearchIndex(context: android.content.Context): Map<String, List<String>> {
+    if (NamedWaveMix.available.isEmpty()) return emptyMap()
+    val languages = AppLanguage.entries.map { app.autplay.localizedAppContext(context, it) }
+    return NamedWaveMix.available.mapValues { (key, mix) ->
+        val aliases = when (mix) {
+            NamedWaveMix.Groove -> R.array.home_wheel_groove_aliases
+            NamedWaveMix.Reading -> R.array.home_wheel_reading_aliases
+        }
+        languages.flatMap { listOf(it.getString(namedCards.getValue(key).label)) + it.resources.getStringArray(aliases) }
+    }
+}
 
 private val genreTints = cards.values.map(WaveChoice::tint)
 private const val WheelStart = Int.MAX_VALUE / 2
@@ -75,6 +93,8 @@ internal fun HomeWaveWheel(
         frozen?.let { previous -> previous.filter { it in order } + order.filterNot { it in previous } } ?: order
     }
     if (choices.isEmpty()) return
+    val signs = rememberPulseSigns()
+    val symbols = remember(signs, choices, mixes) { signs.wheelSymbols(choices, mixes) }
     fun idAt(index: Int) = choices[Math.floorMod(index - WheelStart, choices.size)]
     val wheel = rememberLazyListState(initialFirstVisibleItemIndex = WheelStart)
     val scope = rememberCoroutineScope()
@@ -100,7 +120,9 @@ internal fun HomeWaveWheel(
             ) {
                 items(Int.MAX_VALUE) { index ->
                     val id = idAt(index)
-                    val tint = cards[id]?.tint ?: genreTints[Math.floorMod(id.hashCode(), genreTints.size)]
+                    val sign = symbols[id]
+                    val tint = sign?.let { lerp(it.tint, Color(0xFF17162A), .64f) }
+                        ?: (cards[id] ?: namedCards[id])?.tint ?: genreTints[Math.floorMod(id.hashCode(), genreTints.size)]
                     val selected = index == centerIndex
                     val mix = mixes[id]
                     val playSelected = selected && mix != null
@@ -140,8 +162,11 @@ internal fun HomeWaveWheel(
                             .heightIn(min = 84.dp).padding(horizontal = 6.dp, vertical = 14.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(homeWaveGenreLabel(id).orEmpty(), style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, color = Color.White)
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            if (sign != null) PulseSymbol(sign, Modifier.size(26.dp))
+                            Text(homeWaveGenreLabel(id).orEmpty(), style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, color = Color.White)
+                        }
                     }
                 }
             }

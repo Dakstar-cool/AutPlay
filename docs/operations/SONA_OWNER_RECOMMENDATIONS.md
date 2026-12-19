@@ -90,9 +90,31 @@ accounts, captures and listening events.
 uv run --project server --frozen python -m pytest -q -c server/pyproject.toml server/tests/test_sona_native_dataset.py server/tests/test_sona_source_preflight.py server/tests/test_sona_source_planning.py
 ```
 
-The native dataset fixture keeps a training example only when the entire seven-day label window
-ends before the split boundary. It verifies the millisecond on either side of that boundary and
-the boundary itself. The P11 fixture produces a frozen request with seed `-1`. Sona rejects
-that capture with `INVALID_INTEGER` before materialization. The rejection counts identify missing
-impressions, inconsistent impression lineage, unserved outcomes and explicitly excluded history
-or outcomes.
+The native dataset adapter v2 requires the entire seven-day label window to end before both
+the database observation time and the next split boundary, if present. The final millisecond
+still accepts labels. An unfinished window counts as `OPEN_LABEL_WINDOW` and a window crossing
+the split counts as `PURGED_LABEL_WINDOW`. A private listen cannot become a label or a history
+token for a later example. Audit retains the underlying facts under the existing retention policy.
+The adapter version distinguishes these derived examples without modifying the original captures.
+
+The fixtures check both time boundaries, the signed Android seed in a schema 6 capture, and the
+link between an impression and a finalized listen. Structural validity alone grants no permission
+to train. Current consent, source approval and execution checks still apply.
+
+## Weekly native capture audit
+
+Use the read-only `autplay.entrypoints.sona_native_dataset` audit with the same
+`--train-end`, `--validation-end` and approved `--excluded-events-file` for both
+observations. Retain the timestamped counts locally. Check the current consent ledger
+before each comparison. Never edit a stored capture to make it pass.
+
+- Compare `stored_capture_count`, `capture_count` and `capture_decode_rejections` first.
+  Consent failures precede payload access. For approved rows, `capture_decode_diagnostics`
+  groups failures by snapshot version, stage, field and reason. Unknown versions and
+  malformed JSON use the fixed label `unknown`.
+- Compare `unique_listening_events`, `unique_listening_gaps` and `unique_excluded_listens`
+  separately. They count distinct owner/event pairs in decoded captures only.
+  One excluded outcome can invalidate several histories. Rejection reasons overlap.
+- Record changes in the cohort, retention and exclusions alongside the count differences.
+  An aggregate change cannot prove an individual repair. Check original events within
+  the authorized environment. The audit never starts training.

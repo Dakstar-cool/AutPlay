@@ -282,6 +282,8 @@ POST_0030_TABLES = frozenset(
         ("account", "account_quota_override"),
         ("account", "account_recovery_credential"),
         ("account", "account_recovery_operation"),
+        ("account", "dispatch_control"),
+        ("account", "dispatch_pending"),
         ("account", "internal_io_policy"),
         ("account", "quota_operation_receipt"),
         ("account", "resource_admission"),
@@ -398,6 +400,7 @@ POST_0030_FUNCTIONS = frozenset(
         "protect_upload_cleanup_owner",
         "protect_upload_maintenance_target",
         "queue_ingest_cleanup",
+        "verify_dispatch_commit",
     }
 )
 POST_0030_TRIGGERS = frozenset(
@@ -408,6 +411,7 @@ POST_0030_TRIGGERS = frozenset(
         "advance_training_cleanup_claim",
         "check_account_deletion",
         "check_deletion_account",
+        "dispatch_extra_commit",
         "finalized_ingest_upload_guard",
         "guard_catalog_actor_erasure",
         "guard_deletion_request",
@@ -502,9 +506,17 @@ def test_migrated_database_has_exact_named_inventory(
     assert len(table_names) == EXPECTED_TABLE_COUNT
     assert len(index_names) == EXPECTED_EXPLICIT_INDEX_COUNT
     assert len(function_names) == EXPECTED_FUNCTION_COUNT
-    # Trigger names are table-scoped and four names are intentionally reused;
+    # Trigger names are table-scoped and some names are intentionally reused;
     # the contract count covers catalog rows while the set below covers names.
     assert len(snapshot.triggers) == EXPECTED_TRIGGER_COUNT
+    assert {(row[0], row[1]) for row in snapshot.triggers if row[2] == "dispatch_extra_commit"} == {
+        ("account", "resource_admission"),
+        ("vault", "ingest_execution"),
+        ("vault", "ingest_cleanup_execution"),
+        ("vault", "provider_maintenance"),
+        ("library", "metadata_execution"),
+        ("ml", "training_execution"),
+    }
     assert table_names == (
         expected.tables
         | A1B_TABLES
@@ -518,6 +530,9 @@ def test_migrated_database_has_exact_named_inventory(
         | {
             ("ml", "sona_collection_window"),
             ("catalog", "browse_page"),
+            ("discovery", "artist_subscription"),
+            ("discovery", "follow_policy"),
+            ("discovery", "follow_addition"),
             ("discovery", "catalog_download"),
             ("importing", "collection_import"),
             ("discovery", "preservation_case"),
@@ -549,6 +564,7 @@ def test_migrated_database_has_exact_named_inventory(
             "self_pairing_v2_binding_commit",
             "ix_deletion_proof_user",
             "catalog_download_owner_idx",
+            "follow_addition_owner_time",
             "collection_import_owner_collection",
             "preservation_pending",
             "ix_friend_request_push_ready",

@@ -494,6 +494,13 @@ class LibraryVerticalSliceRepositoryTest {
         val addPayload = requireNotNull(database.journalDao().outbox(id(59).value)).payloadJson
         assertTrue(addPayload.contains("\"local_playlist_id\":\"${playlist.value}\""))
         assertTrue(addPayload.contains("\"before_local_playlist_entry_id\":null"))
+        assertEquals(listOf(id(58).value, id(56).value), detail.entries.map { it.localPlaylistEntryId })
+        repository.removePlaylistEntry(null, id(58), id(61), 6)
+        database.close()
+        database = AutPlayDatabase.open(context, name)
+        val reopened = requireNotNull(CoreProductRepository(database).playlistDetail(playlist.value, null))
+        assertEquals(id(56).value, reopened.entries.single().localPlaylistEntryId)
+        assertEquals(ids.track.value, reopened.entries.single().localUserTrackRefId)
     }
 
     @Test fun organicAndAttributedOwningEventsRemainDistinctAfterRestart() = runBlocking {

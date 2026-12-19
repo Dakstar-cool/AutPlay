@@ -4,8 +4,6 @@ import app.autplay.application.sync.ClientEventBinding
 import app.autplay.domain.LocalId
 import java.time.LocalDate
 import java.time.LocalDateTime
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 
 /** Frozen when a wave starts. Queue restoration and transport retries use these same values. */
 data class PersonalWaveSession(
@@ -22,12 +20,8 @@ data class PersonalWaveSession(
 
     internal val isGeneral: Boolean get() = mode == "GENERAL" && genre == null && album == null
 
-    fun requestContext() = buildJsonObject {
-        put("version", 1)
-        put("session_id", id.value)
-        put("local_date", date.toString())
-        put("local_hour", hour)
-    }
+    // Keep the signed JVM hash when restoring an existing queue, including Int.MIN_VALUE.
+    internal val seed: Int get() = id.value.hashCode()
 
     internal fun queueContext(binding: ClientEventBinding?): String = listOf(
         PREFIX, binding?.userId?.value.orEmpty(), binding?.deviceId?.value.orEmpty(),

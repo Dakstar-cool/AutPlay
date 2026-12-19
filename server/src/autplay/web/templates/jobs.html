@@ -7,6 +7,8 @@
     <p class="page-summary">{{ t(page_intro_key) }}</p>
   </div>
   <div class="jobs-controls" aria-label="{{ t('job_controls') }}">
+    <a class="button secondary compact-button" href="{{ hide_url }}">{{ t("job_show_done" if hide_completed else "job_hide_done") }}</a>
+    {% if show_history|default(false) %}<a class="button secondary compact-button" href="/admin/acquisition?lang={{ locale }}#automatic-download-history">{{ t("acquisition_history_title") }}</a>{% endif %}
     <a class="button secondary compact-button" href="/admin/imports?lang={{ locale }}">{{ t("imports_title") }}</a>
     {% if live %}<span class="live-indicator"><span aria-hidden="true"></span>{{ t("live_short") }}</span>{% endif %}
     <a class="button secondary compact-button" href="{{ refresh_url }}">{{ t("refresh_now") }}</a>
@@ -14,6 +16,7 @@
   </div>
 </header>
 
+{% if applied|default("") in ("retry", "cancel") %}<p class="notice" role="status">{{ t("job_applied_" ~ applied) }}</p>{% endif %}
 <section class="jobs-overview" aria-labelledby="job-summary-title">
   <h2 class="visually-hidden" id="job-summary-title">{{ t("job_statistics") }}</h2>
   <div class="job-stats">
@@ -21,18 +24,28 @@
     <article class="job-stat job-stat-{{ item.tone }}"><strong>{{ item.value }}</strong><span>{{ t(item.label) }}</span></article>
   {% endfor %}
   </div>
+  <div class="jobs-controls">{% for status, count in counts %}<span class="pill pill-neutral">{{ t("job_phase_" ~ status) }} · {{ count }}</span>{% endfor %}</div>
   <p class="statistics-scope">{{ t("job_statistics_scope") }}</p>
 </section>
 
 <section aria-labelledby="job-list-title">
   <div class="section-heading"><h2 id="job-list-title">{{ t("recent_jobs") }}</h2></div>
   {% if rows %}
+  {% if live %}<p class="page-summary">{{ t("job_live_hint") }}</p>{% endif %}
+  {% if can_select %}
+  <form method="post" action="/admin/jobs/selection?lang={{ locale }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="operation_id" value="{{ operation_id }}">
+    <p class="page-summary">{{ t("job_select_hint") }} <a href="#job-commands">{{ t("job_go_actions") }}</a></p>
+  {% endif %}
+  {% for group, group_rows in groups if group_rows %}
+  <div class="section-heading"><h3>{{ t("job_group_" ~ group) }} · {{ group_rows|length }}</h3></div>
   <div class="job-list">
-  {% for row in rows %}
+  {% for row in group_rows %}
     <article class="job-card job-card-{{ row.tone }}">
       <div class="job-card-heading">
-        <div class="job-kind-line"><code>{{ row.kind }}</code>{% if row.is_music_download %}<span class="job-type">{{ t("music_download") }}</span>{% endif %}</div>
-        <span class="pill pill-{{ row.tone }}">{{ t(row.state_key) }}</span>
+        <div class="job-kind-line"><code>P{{ row.tier }}</code><strong>{{ t(row.title) }}</strong>{% if row.id %}<code>#{{ row.id[-8:] }}</code>{% endif %}</div>
+        <span class="pill pill-{{ row.tone }}">{{ t("job_phase_" ~ row.status) }}</span>
       </div>
       <div class="job-progress">
         <div class="job-progress-label"><span>{{ t("created") }}: {{ row.created }}</span><strong>{{ row.progress_text }}</strong></div>
@@ -42,9 +55,29 @@
         <div class="progress-track progress-track-unknown" role="img" aria-label="{{ t('progress_unavailable') }}"><span></span></div>
         {% endif %}
       </div>
+      <dl class="health-metrics">
+        <div><dt>{{ t("job_step") }}</dt><dd>{{ t("job_phase_" ~ row.stage) }}</dd></div>
+        <div><dt>{{ t("acquisition_source") }}</dt><dd>{{ t("job_origin_" ~ row.source) }}</dd></div>
+        <div><dt>{{ t("job_idle") }}</dt><dd>{{ row.idle if row.idle != "—" else t("job_time_unknown") }}</dd></div>
+        <div><dt>{{ t("dashboard_queue_attempts") }}</dt><dd>{{ row.attempts }}</dd></div>
+        <div><dt>{{ t("job_check") }}</dt><dd>{{ row.check_at }}</dd></div>
+        {% if row.eta %}<div><dt>{{ t("job_eta") }}</dt><dd>{{ row.eta }}</dd></div>{% endif %}
+        {% if row.reason %}<div><dt>{{ t("reason") }}</dt><dd>{{ t("job_why_" ~ row.reason) }}</dd></div>{% endif %}
+      </dl>
+      {% if row.command and can_select %}
+      <label><input type="checkbox" name="pick_{{ row.id }}" value="1"> {{ t("job_choose_" ~ row.command) }} · {{ t(row.title) }} #{{ row.id[-8:] }}</label>
+      {% elif not row.command %}<p class="page-summary">{{ t("job_read_only") }}</p>{% endif %}
     </article>
   {% endfor %}
   </div>
+  {% endfor %}
+  {% if can_select %}
+    <div class="jobs-controls" id="job-commands">
+      <button type="submit" name="mode" value="cancel">{{ t("job_review_cancel") }}</button>
+      <button class="secondary" type="submit" name="mode" value="retry">{{ t("job_review_retry") }}</button>
+    </div>
+  </form>
+  {% endif %}
   {% else %}<section class="empty" aria-labelledby="empty-title"><h2 id="empty-title">{{ t("empty_title") }}</h2><p>{{ t("empty_body") }}</p></section>{% endif %}
 </section>
 

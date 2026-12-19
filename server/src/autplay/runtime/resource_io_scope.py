@@ -29,6 +29,12 @@ def resource_io_scope(scope: Scope) -> ResourceIoScope:
     return value
 
 
+def resource_io_disconnected(scope: Scope) -> bool:
+    """Only a confirmed disconnect that initiated the abort explains a stopped request."""
+    boundary = scope.get(_SCOPE_KEY)
+    return isinstance(boundary, ResourceIoScope) and boundary.disconnected
+
+
 class ResourceIoScope:
     """One raw receive owner; after the body only that owner watches disconnect.
 
@@ -42,6 +48,7 @@ class ResourceIoScope:
         self.io: VaultIoSession | None = None
         self._bound = asyncio.Event()
         self._abort_signal = asyncio.Event()
+        self.disconnected = False
         self._receive_lock = asyncio.Lock()
         self._body_complete = False
         self._response_started = self._response_complete = False
@@ -66,16 +73,17 @@ class ResourceIoScope:
             async def listen_transport() -> None:
                 await disconnected.wait()
                 if not self._response_complete:
-                    self.abort()
+                    self.abort(disconnected=True)
 
             self._transport_listener = asyncio.create_task(listen_transport())
             if disconnected.is_set():
-                self.abort()
+                self.abort(disconnected=True)
                 raise IoStopped()
 
-    def abort(self) -> None:
+    def abort(self, *, disconnected: bool = False) -> None:
         if self._abort_signal.is_set():
             return
+        self.disconnected = disconnected and self.io is not None and not self.io.deadline.stopped()
         self._abort_signal.set()
         if self.io is not None:
             self.io.deadline.stop()
@@ -146,7 +154,7 @@ class ResourceIoScope:
             # No request frame is valid after the terminal body frame.
             if message["type"] != "http.disconnect":
                 raise RuntimeError("unexpected ASGI message after request body")
-            self.abort()
+            self.abort(disconnected=True)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -164,7 +172,7 @@ class ResourceIoScope:
                     self._remaining()
                 message = await self._receive()
                 if message["type"] == "http.disconnect":
-                    self.abort()
+                    self.abort(disconnected=True)
                 elif message["type"] == "http.request" and not message.get("more_body", False):
                     self._body_complete = True
                     self._listen_after_body()

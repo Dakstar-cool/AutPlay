@@ -131,6 +131,15 @@ origins `ORGANIC`, `RECOMMENDED`, `PLAYLIST`, `SEARCH`, `WAVE`; contexts `GENERA
 Unknown future strings remain structurally parseable but are semantically rejected before the v1
 projection until a compatible storage/version change exists.
 
+A named wave carries its activity and transition reason in the listening journal. An early
+`MANUAL_NEXT` lowers the rank in that activity only. The threshold is below 70% of a known
+track or below 10 seconds when duration is unknown. Keep these events, including zero-time
+transitions, in activity history. Omit them from global repeat protection and play counts.
+Positive playback ending with `AUTO` or `SLEEP_TIMER` counts as listening. The portable
+history page carries the outcome without synthesizing an additional global `SKIP` for
+a short activity listen. Explicit feedback and taste exclusions retain their own semantics.
+Older history without an activity keeps its existing interpretation.
+
 ## 6. Persistence and versioning
 
 Existing `ml.embedding_model`, `ml.recording_embedding`, `ml.recommendation_request`,
@@ -157,6 +166,17 @@ user encoder caches and SONA tensors are not persisted speculatively.
 Every served request records the request schema/canonicalization version, resolved pipeline and
 component versions/config hashes, seed, interaction watermark, catalog/availability snapshot and
 the final ranked items. Versions alone are insufficient after user history or catalog mutation.
+
+The P11 request uses a signed JSON integer seed from −9,007,199,254,740,991 through
+9,007,199,254,740,991. Android sends the signed JVM string hash of the wave session ID,
+including negative results. Keep that value unchanged on continuation, snapshot capture,
+native dataset decoding and replay. Changing its sign or masking the high bit would change
+the request digest and seeded ordering. Other counters retain their existing bounds.
+
+Android freezes the local date and hour for selection and queue recovery. P11 advertises
+no `wave_session` capability, so the client omits the field on initial ranking, Home
+preparation, room creation and refill. Validation errors (HTTP 422) end that request.
+A future calendar extension requires explicit server support before use.
 
 A continuation may send `exclude_recording_ids` to `POST /api/v1/recommendations` with up to
 10,000 recording UUIDs from the current queue, including entries that already played. Exclusions

@@ -155,7 +155,7 @@ class RetainedVaultProcess[
                 raise ChildProtocolError()
             if not isinstance(nonce, str):
                 raise ChildProtocolError()
-            if len(nonce) != 32 or UUID(hex=nonce).hex != nonce:
+            if len(nonce) != 32 or any(c not in "0123456789abcdef" for c in nonce):
                 raise ChildProtocolError()
             identity = ProcessIdentity(process.pid, hashlib.sha256(payload).digest())
             with self._lock:

@@ -510,12 +510,19 @@ class LongQueueDeviceTest {
         var index = 0
         var stage = "start"
         try {
-            fixture.main { AutPlayPlaybackService.qaPlayerObserver = observer }
+            val silent = args.getString("silentOutput") == "true"
+            fixture.main {
+                AutPlayPlaybackService.qaSilentOutput = silent
+                AutPlayPlaybackService.qaPlayerObserver = observer
+            }
+            report.put("silentOutput", silent)
+            report.put("staticUi", args.getString("staticUi") == "true")
             report.put("lockRequested", lockRequested)
             publish("starting", index)
             stream.install(online = args.getString("verifyOnlineResume") == "true")
             settings.mutate { it.copy(onboardingRevision = CURRENT_ONBOARDING_REVISION,
-                pendingPublicId = "queue_fixture", appLanguage = AppLanguage.English.storedValue) }
+                pendingPublicId = "queue_fixture", appLanguage = AppLanguage.English.storedValue,
+                interfaceAnimationsEnabled = args.getString("staticUi") != "true") }
             fixture.start(List(COUNT) { if (it == STREAM) "vault" else "readable" }) { seed() }
             platform = fixture.platformController()
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
@@ -537,6 +544,11 @@ class LongQueueDeviceTest {
                     progress(i, row, "before")
                     stage = "transition"
                     transition(i, row)
+                    if (silent) {
+                        val muted = fixture.main { controller.volume == 0f && service?.volume == 0f }
+                        row.put("muted", muted)
+                        check(muted) { "Expected muted media output" }
+                    }
                     stage = "pcm"
                     verifyPcm(i, row)
                     stage = "screen"
@@ -598,7 +610,10 @@ class LongQueueDeviceTest {
                 service?.removeListener(observer)
                 service = null
             }
-            try { fixture.close() } finally { for (i in 0 until COUNT) clip(i).delete() }
+            try { fixture.close() } finally {
+                AutPlayPlaybackService.qaSilentOutput = false
+                for (i in 0 until COUNT) clip(i).delete()
+            }
         }
     }
 

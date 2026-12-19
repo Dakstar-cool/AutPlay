@@ -292,6 +292,7 @@ def test_identity_lock_precedes_admission_in_opposing_real_transactions(
         )
     assert trigger_names == (
         "a_training_execution_identity",
+        "dispatch_extra_commit",
         "m_training_io_admission",
         "training_execution_guard",
         "z_training_publication_seal_guard",

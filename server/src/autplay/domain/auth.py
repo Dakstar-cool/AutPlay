@@ -174,7 +174,7 @@ class InvalidAccessTokenError(AuthenticationError):
 
 
 class AccessAuthenticationUnavailableError(InvalidAccessTokenError):
-    """No principal was authenticated because the bounded storage pool timed out."""
+    """No principal was authenticated because the authentication store was unavailable."""
 
 
 class AccountReauthenticationRequiredError(AuthenticationError):

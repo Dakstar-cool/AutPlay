@@ -97,6 +97,13 @@ internal fun HomeReleaseSection(releases: List<HomeReleaseUiItem>, onOpenRelease
 
 @Composable
 private fun ReleaseCover(release: HomeReleaseUiItem, modifier: Modifier, onClick: () -> Unit) {
-    CollectionCoverTile(release.title, release.artworkTrackId, release.artist, modifier.testTag("home-release:${release.id}"),
-        caption = releaseYear(release.dateText), catalogCoverId = release.releaseMbid, onClick = onClick)
+    Column(modifier) {
+        CollectionCoverTile(release.title, release.artworkTrackId, release.artist,
+            Modifier.fillMaxWidth().testTag("home-release:${release.id}"),
+            caption = releaseYear(release.dateText), catalogCoverId = release.releaseMbid, onClick = onClick)
+        if (release.fromSubscription) {
+            val label = if (release.catalogueOnly) R.string.subscription_release_info else R.string.subscription_release
+            Text(stringResource(label), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        }
+    }
 }

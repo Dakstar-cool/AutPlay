@@ -121,13 +121,16 @@ internal fun DownloadsScreen(
                     Text(download.target.title ?: stringResource(R.string.catalog_download_artist),
                         style = MaterialTheme.typography.titleMedium)
                     val progress = download.progress
-                    if (!download.target.paused && download.waitReason != null) {
+                    app.autplay.ui.discographySummary(progress)?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                    val cancelling = download.target.cancelling || progress?.phase == "cancelling"
+                    if (!cancelling && !download.target.paused && download.waitReason != null) {
                         Text(stringResource(catalogWaitLabel(download.waitReason)))
                         if (progress != null && progress.sourceTotal > 0) {
                             Text(stringResource(R.string.download_catalog_sources_checked, progress.sourceProcessed, progress.sourceTotal))
                         }
                     }
-                    val label = if (download.target.paused) stringResource(R.string.download_state_paused) else when (progress?.phase) {
+                    val label = if (cancelling) stringResource(R.string.download_catalog_cancelling)
+                    else if (download.target.paused) app.autplay.ui.pausedCatalogLabel(progress) else when (progress?.phase) {
                         "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
                         "inspect", "preview" -> stringResource(R.string.download_catalog_checked, progress.processed, progress.total)
                         "downloading", "complete" -> stringResource(R.string.download_catalog_processed, progress.processed, progress.total)
@@ -135,7 +138,7 @@ internal fun DownloadsScreen(
                     }
                     Text(label, style = MaterialTheme.typography.bodyMedium)
                     val estimate = collectionWaitLabel(download.target.operationId,
-                        progress?.waitSample(download.waitReason).takeUnless { download.target.paused })
+                        progress?.waitSample(download.waitReason).takeUnless { download.target.paused || cancelling })
                     if (estimate != null) Text(estimate, style = MaterialTheme.typography.bodyMedium)
                     val fraction = progress?.savedFraction
                     if (fraction != null) androidx.compose.material3.LinearProgressIndicator(progress = { fraction.toFloat() }, modifier = Modifier.fillMaxWidth())
@@ -146,7 +149,7 @@ internal fun DownloadsScreen(
                             OutlinedButton(modifier = Modifier.testTag("discography-resume-${download.target.operationId}"), enabled = canControl, onClick = {
                                 actions.controlArtist(download.target, ArtistDownloadCommand.Resume)
                             }) { Text(stringResource(R.string.action_continue)) }
-                        } else {
+                        } else if (!cancelling) {
                             OutlinedButton(modifier = Modifier.testTag("discography-pause-${download.target.operationId}"), enabled = canControl && progress != null, onClick = {
                                 actions.controlArtist(download.target, ArtistDownloadCommand.Pause)
                             }) { Text(stringResource(R.string.action_pause)) }

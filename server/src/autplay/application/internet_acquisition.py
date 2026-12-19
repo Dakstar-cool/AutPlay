@@ -7,6 +7,7 @@ from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from autplay.application.acquisition_progress import AcquisitionProgress
 from autplay.application.job_worker import JobExecutionContext
 from autplay.application.resource_admission import ResourceAdmissionService
 from autplay.domain.jobs import JobLease, RetryableJobError, TerminalJobError
@@ -133,6 +134,7 @@ class ControlledInternetAcquisitionHandler:
             raise TerminalJobError("music_acquisition_invalid") from error
         claim = AcquisitionClaim(lease.fence, "INTERNET_ACQUISITION", identity)
         context.raise_if_cancelled()
+        progress = AcquisitionProgress(context, lease)
         target = self._repository.prepare(claim)
         if isinstance(target, InternetHandoffReceipt):
             return  # A lost completion reply never downloads or hashes again.
@@ -145,20 +147,33 @@ class ControlledInternetAcquisitionHandler:
                 break
             # This returns only for a concurrent grant/recheck; actual waiting
             # commits RESOURCE_WAIT and yields without spending a provider retry.
+            progress.save("RESOURCE_WAIT")
             context.defer_for_resource(claim.request.operation_id)
         if admitted is None:
             raise RetryableJobError("resource_service_unavailable")
-        result = self._executor.execute(
-            claim, admitted, target.candidate_id, released_performance=target.released_performance
-        )
-        context.raise_if_cancelled()
-        self._repository.handoff(
-            claim,
-            target,
-            result.execution_id,
-            result.verified,
-            source_metadata=result.source_metadata,
-        )
+        try:
+            progress.save("DOWNLOADING")
+            result = self._executor.execute(
+                claim,
+                admitted,
+                target.candidate_id,
+                released_performance=target.released_performance,
+            )
+            context.raise_if_cancelled()
+            progress.save(
+                "PROCESSING", offset=result.verified.byte_size, total=result.verified.byte_size
+            )
+            self._repository.handoff(
+                claim,
+                target,
+                result.execution_id,
+                result.verified,
+                source_metadata=result.source_metadata,
+            )
+        except Exception:
+            with suppress(ResourceAdmissionError, SQLAlchemyError):
+                self._admissions.expire_worker_attempt(claim, admitted)
+            raise
         # RELEASED is terminal for this stable operation ID. Failed attempts must
         # remain rebindable; their executions keep their own charge until exit.
         # Release only after the durable handoff, never from a retry's finally.

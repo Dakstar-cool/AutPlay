@@ -27,6 +27,7 @@ from autplay.domain.resource_policy import (
 from autplay.domain.web_admin import WebActor, WebAdminError
 from autplay.ports.resource_policy import ResourcePolicyRepository, ResourcePolicyUnitOfWork
 
+from .dispatch_control import dashboard
 from .models.account import DeviceRow, UserAccountRow
 from .models.audit import AuditEventRow
 from .models.profile_pairing import ServerInstanceRow
@@ -158,6 +159,7 @@ class SqlAlchemyResourcePolicyRepository:
             QuotaAccountItem(account.user_id, account.display_name, account.status)
             if account is not None
             else None,
+            dashboard(self._s) if target is None else None,
         )
 
     def accounts(self, actor_id: UUID, after: UUID | None) -> QuotaAccountPage:

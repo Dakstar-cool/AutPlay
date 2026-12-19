@@ -110,6 +110,50 @@ def publication(admission: AdmissionHarness) -> Iterator[PublicationFixture]:
     yield PublicationFixture(admission, actor, claim, upload_id)
 
 
+def test_ingest_dependency_yields_worker_and_preserves_retry_budget(
+    publication: PublicationFixture,
+) -> None:
+    from autplay.application.internet_music import INTERNET_ACQUIRE_JOB, InternetMusicService
+    from autplay.domain.jobs import JobLease, ResourceWaitTransition
+
+    sessions = publication.harness.sessions
+    fence = publication.claim.fence
+    service = InternetMusicService(sessions, object())
+    with sessions.begin() as session:
+        repo = PostgresJobRepository(session)
+        assert (
+            repo.defer_for_ingest(fence, publication.upload_id) is ResourceWaitTransition.DEFERRED
+        )
+        assert (
+            repo.defer_for_ingest(fence, publication.upload_id) is ResourceWaitTransition.LOST_LEASE
+        )
+
+    def claim_parent(session: Session) -> tuple[JobLease, ...]:
+        return PostgresJobRepository(session).claim(
+            worker_id="successor",
+            supported=(INTERNET_ACQUIRE_JOB,),
+            lease_interval=timedelta(minutes=1),
+            limit=1,
+        )
+
+    with sessions.begin() as session:
+        assert not claim_parent(session)
+        repo = PostgresJobRepository(session)
+        ingest = repo.claim(
+            worker_id="ingest",
+            supported=(JobKey("vault.ingest", 1),),
+            lease_interval=timedelta(minutes=1),
+            limit=1,
+        )[0]
+        repo.fail_terminal(ingest.fence, JobError("validation_failed", {}))
+    view = service.status(publication.actor, publication.claim.acquisition_id)
+    assert view["state"] == "FAILED" and view["progress"]["ingest_state"] == "FAILED"
+    with sessions.begin() as session:
+        resumed = claim_parent(session)[0]
+        assert resumed.fence.attempt_no == 2 and resumed.retry_attempt_no == 1
+        assert PostgresJobRepository(session).complete(fence) is LeaseTransition.LOST_LEASE
+
+
 @pytest.mark.parametrize("state", ["RUNNING", "COMPLETED", "RETRY_WAIT"])
 def test_handoff_authority_survives_source_completion_or_retry(
     publication: PublicationFixture, state: str

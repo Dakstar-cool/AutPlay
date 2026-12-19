@@ -9,6 +9,25 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ArtistNavigationTest {
+    @Test fun legacyListsRespectCompleteNamesAndIndependentEvidence() {
+        val artists = listOf("Dimitri Vegas", "Like Mike", "Vini Vici", "Liquid Soul")
+        val credit = artists.joinToString(", ")
+        assertEquals(artists, displayArtists(credit))
+        assertEquals(artists, displayArtists(credit, CommaArtistCredits(artists, emptyList())))
+        assertEquals(listOf(credit), displayArtists(credit, CommaArtistCredits(artists + credit, artists)))
+        val confirmed = CommaArtistCredits(listOf(credit), listOf(credit))
+        assertEquals(listOf("Like Mike, Liquid Soul"), displayArtists("Like Mike, Liquid Soul", confirmed))
+        val band = "Earth, Wind & Fire"
+        val names = listOf("North", band, "South")
+        val evidence = CommaArtistCredits(listOf(band), listOf("North", "South"))
+        assertEquals(names, displayArtists(names.joinToString(", "), evidence))
+        assertEquals(listOf("North", "South", band), displayArtists("North, South, $band", evidence))
+        assertEquals(listOf("North, East, South"), displayArtists("North, East, South", evidence))
+        assertEquals(listOf("North, , South"), displayArtists("North, , South", evidence))
+        assertEquals(listOf("North", "South", "East"), displayArtists("North, South, East, North",
+            CommaArtistCredits(emptyList(), listOf("North", "South", "East"))))
+    }
+
     @Test fun ambiguousCommaPairsRequireCatalogOrRecurringCreditEvidence() {
         val lead = "100 Атмосфер"
         val first = "$lead, enemyofthedream"

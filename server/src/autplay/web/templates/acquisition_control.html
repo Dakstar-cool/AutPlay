@@ -42,8 +42,8 @@
       <div class="job-list">
         {% for queue in queues %}
           <article class="job-card acquisition-queue">
-            {% set queue_tone = {'running': 'active', 'finished': 'good', 'paused': 'warn', 'failed': 'bad'}.get(queue.state, 'neutral') %}
-            <div class="job-card-heading"><div class="queue-heading"><h3>{{ t('acquisition_queue') }} {{ loop.index }}</h3><code class="queue-identifier" title="{{ queue.queue_id }}">#{{ (queue.queue_id|string)[:8] }}</code></div><span class="pill pill-{{ queue_tone }}">{{ t('acquisition_state_' ~ queue.state) if queue.state in ('queued', 'running', 'paused', 'finished', 'failed') else queue.state }}</span></div>
+            {% set queue_tone = {'running': 'active', 'finished': 'good', 'paused': 'warn', 'cancelling': 'warn', 'failed': 'bad'}.get(queue.state, 'neutral') %}
+            <div class="job-card-heading"><div class="queue-heading"><h3>{{ t('acquisition_queue') }} {{ loop.index }}</h3><code class="queue-identifier" title="{{ queue.queue_id }}">#{{ (queue.queue_id|string)[:8] }}</code></div><span class="pill pill-{{ queue_tone }}">{{ t('acquisition_state_' ~ queue.state) if queue.state in ('queued', 'running', 'paused', 'finished', 'failed', 'cancelling', 'cancelled') else queue.state }}</span></div>
             <dl class="facts acquisition-facts">
               <div><dt>{{ t("acquisition_requested") }}</dt><dd>{{ queue.requested }}</dd></div>
               <div><dt>{{ t("acquisition_downloaded") }}</dt><dd>{{ queue.counts.downloaded }}</dd></div>
@@ -63,8 +63,10 @@
               </details>
             {% endif %}
             {% if queue.last_error %}<p class="notice" role="alert">{{ queue.last_error }}</p>{% endif %}
+            {% if queue.state not in ('cancelling', 'cancelled') %}
             <form method="post" action="/admin/acquisition/{{ queue.queue_id }}/configure" class="auth-form"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ configure_operation_ids[queue.queue_id|string] }}">{{ concurrency(queue.workers, queue.yt_dlp_concurrency, queue.soundcloud_concurrency, true) }}</form>
             {% if queue.requested %}<div class="jobs-controls acquisition-actions">{% for action in ("run", "pause", "resume", "retry", "retry_not_found", "verify") %}<form method="post" action="/admin/acquisition/{{ queue.queue_id }}/{{ action }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="operation_id" value="{{ action_operation_ids[queue.queue_id|string][action] }}"><button type="submit" class="secondary compact-button">{{ t("acquisition_action_" + action) }}</button></form>{% endfor %}</div>{% endif %}
+            {% endif %}
           </article>
         {% endfor %}
       </div>

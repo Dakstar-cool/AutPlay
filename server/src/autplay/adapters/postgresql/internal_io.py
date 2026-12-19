@@ -4,12 +4,15 @@ from datetime import datetime
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import func, select, union_all
+from sqlalchemy import func, select, text, union_all
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql.selectable import Subquery
 
 from autplay.domain.internal_io import InitializeInternalIoBudget
 from autplay.domain.resource_admission import ResourceAdmissionError, positive_limit
 
+from .dispatch_limits import JOB_CLASS_SQL, ExtraCheck, allow_extra, prepare_extra, read_control
+from .dispatch_pending import record_internal_check
 from .models.audit import AuditEventRow
 from .models.ingest_cleanup import IngestCleanupExecutionRow
 from .models.ingest_execution import IngestExecutionRow
@@ -23,8 +26,8 @@ from .models.types import JsonValue
 from .resource_limits import lock_resource_admission
 
 
-def internal_io_usage(session: Session) -> int:
-    occupied = union_all(
+def _occupied() -> Subquery:
+    return union_all(
         *(
             select(model.execution_id).where(model.closed_at.is_(None))
             for model in (
@@ -36,7 +39,20 @@ def internal_io_usage(session: Session) -> int:
             )
         )
     ).subquery()
-    return int(session.scalar(select(func.count()).select_from(occupied)) or 0)
+
+
+def internal_io_usage(session: Session) -> int:
+    return int(session.scalar(select(func.count()).select_from(_occupied())) or 0)
+
+
+def prepare_internal_io(session: Session) -> ExtraCheck | None:
+    return prepare_extra(session, internal=True, demand=select(1).select_from(_occupied()).exists())
+
+
+def lock_for_internal_io(session: Session) -> ExtraCheck | None:
+    check = prepare_internal_io(session)
+    lock_resource_admission(session)
+    return check
 
 
 def internal_io_policy(session: Session) -> InternalIoPolicyRow:
@@ -62,17 +78,38 @@ def internal_io_policy(session: Session) -> InternalIoPolicyRow:
     return policy
 
 
-def require_internal_io_capacity(session: Session) -> None:
+def require_internal_io_capacity(
+    session: Session, *, job_id: UUID | None = None, tier: int = 1, check: ExtraCheck | None = None
+) -> None:
     """Caller holds the common admission lock through the PREPARED insertion."""
     policy = internal_io_policy(session)
     assert policy.active_limit is not None
-    if internal_io_usage(session) >= policy.active_limit:
+    limit = policy.active_limit
+    if (view := read_control(session)) is not None:
+        if job_id is not None:
+            tier = int(
+                session.scalar(
+                    text(f"SELECT {JOB_CLASS_SQL} FROM jobs.job j WHERE j.job_id=:id"),
+                    {"id": job_id},
+                )
+                or 3
+            )
+        if not view.limits.jobs[tier - 1]:
+            raise ResourceAdmissionError("internal_io_busy")
+        limit = min(limit, view.limits.internal)
+    occupied = internal_io_usage(session)
+    if occupied >= limit:
         raise ResourceAdmissionError("internal_io_busy")
+    if occupied > 0 and view is not None:
+        if check is None or not allow_extra(session, view, check):
+            raise ResourceAdmissionError("internal_io_busy")
+        record_internal_check(session, check)
 
 
-def internal_io_wait_required(session: Session) -> bool:
+def internal_io_wait_required(session: Session, check: ExtraCheck | None, *, job_id: UUID) -> bool:
+    """Recheck the claimed job's tier even if P1 still has capacity."""
     try:
-        require_internal_io_capacity(session)
+        require_internal_io_capacity(session, check=check, job_id=job_id)
     except ResourceAdmissionError:
         return True
     return False

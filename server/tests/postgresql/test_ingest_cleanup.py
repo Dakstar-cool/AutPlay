@@ -121,6 +121,9 @@ def test_offline_restore_drain_closes_absent_ingest_cleanup_process(
         row = present(session.get(IngestCleanupExecutionRow, ticket.execution_id))
         assert row.closure_kind == "SUPERVISOR_EXIT" and row.exit_code == 137
     assert repository.get(claim.claim_id) is not None
+    with pytest.raises(ResourceAdmissionError, match="ingest_cleanup_unconfirmed"):
+        repository.complete(claim, ticket.execution_id)
+    assert repository.pending() == (claim.claim_id,)
 
 
 def test_registered_finalization_queues_once_and_waits_for_exact_work_exit(
@@ -187,10 +190,14 @@ def test_sql_cannot_retarget_finalized_cleanup(ingest: IngestFixture, mutation: 
         session.flush()
 
 
+@pytest.mark.parametrize("exit_kind", [ExitKind.PROCESS_EXIT, ExitKind.SUPERVISOR_EXIT])
 def test_actual_cleanup_ignores_expired_job_and_replays_lost_completion_reply(
-    ingest: IngestFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ingest: IngestFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_kind: ExitKind
 ) -> None:
-    _, claim = finalized(ingest, exit_code=-9)
+    work, claim = finalized(ingest, close=False)
+    PostgresIngestExecutionRepository(ingest.sessions).confirm(
+        work, ProcessExitEvidence(exit_kind, b"e" * 32, -9, IDENTITY)
+    )
     with ingest.sessions.begin() as session:
         present(session.get(JobRow, ingest.lease.fence.job_id)).lease_deadline = datetime.now(
             UTC
@@ -376,6 +383,42 @@ def test_combined_full_registries_can_defer_without_losing_retry_budget(
     with ingest.sessions() as session:
         row = present(session.get(JobRow, successor.fence.job_id))
         assert row.resource_waiting and row.resource_wait_count == 1
+
+
+def test_restored_pending_cleanup_survives_upgrade_and_blocks_unsafe_downgrade(
+    ingest: IngestFixture, database_harness: DatabaseHarness, tmp_path: Path
+) -> None:
+    name = str(ingest.sessions.kw["bind"].url.database)
+    previous = "0090_track_liked_at"
+    function = (
+        "SELECT pg_get_functiondef('app_private.protect_ingest_cleanup_execution()'::regprocedure)"
+    )
+    database_harness.downgrade(name, previous)
+    with database_harness.connect(name) as connection:
+        before = connection.execute(function).fetchone()
+    work, claim = finalized(ingest, close=False)
+    PostgresIngestExecutionRepository(ingest.sessions).confirm(
+        work, ProcessExitEvidence(ExitKind.SUPERVISOR_EXIT, b"s" * 32, 137, IDENTITY)
+    )
+    database_harness.upgrade(name)
+    repository = PostgresIngestCleanupRepository(ingest.sessions)
+    with pytest.raises(DBAPIError, match="Finish restored ingest cleanup"):
+        database_harness.downgrade(name, previous)
+    assert repository.pending() == (claim.claim_id,)
+    coordinator = IngestCleanupCoordinator(
+        repository, IngestChildSettings(tmp_path), tree_factory=process_tree_factory()
+    )
+    assert IngestCleanupService(repository, coordinator).clean(claim.claim_id)
+    assert not coordinator.pending() and repository.pending() == ()
+    assert not (tmp_path / "staging" / claim.staging_key.value).exists()
+    assert (
+        ingest.storage.verify_object(OpaqueStorageKey(claim.expected.sha256.hex)) == claim.expected
+    )
+    database_harness.downgrade(name, previous)
+    with database_harness.connect(name) as connection:
+        assert connection.execute(function).fetchone() == before
+    database_harness.upgrade(name)
+    assert present(repository.get(claim.claim_id)).completed_execution_id is not None
 
 
 def test_downgrade_preserves_claim_history(

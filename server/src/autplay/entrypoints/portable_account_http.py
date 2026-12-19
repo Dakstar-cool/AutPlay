@@ -18,6 +18,7 @@ from autplay.application.portable_account_data import PortableAccountDataService
 from autplay.domain.auth import Principal
 from autplay.domain.profile_pairing import ProfilePairingError
 from autplay.domain.resource_admission import ResourceAdmissionError
+from autplay.domain.wave_activities import WAVE_MIX_IDS
 from autplay.runtime.http import ApiError
 
 _HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -117,11 +118,15 @@ def create_portable_account_router(
                 )
                 if request.headers.get(header) != "1"
             }
+            mixes = request.headers.get("X-AutPlay-Wave-Mixes") == "1"
             for record in cast(list[dict[str, Any]], result["records"]):
-                if hidden.intersection(record["document"]):
-                    record["document"] = {
-                        k: v for k, v in record["document"].items() if k not in hidden
-                    }
+                document = record["document"]
+                signal = document.get("wave_activity")
+                strip = hidden
+                if not mixes and isinstance(signal, dict) and signal.get("id") in WAVE_MIX_IDS:
+                    strip = hidden | {"wave_activity"}
+                if strip.intersection(document):
+                    record["document"] = {k: v for k, v in document.items() if k not in strip}
             headers = dict(_HEADERS)
             if "wave_activity" not in hidden:
                 headers["X-AutPlay-Wave-Activity"] = "1"

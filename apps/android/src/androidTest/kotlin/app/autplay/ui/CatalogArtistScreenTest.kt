@@ -54,6 +54,92 @@ import org.junit.Test
 class CatalogArtistScreenTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun explicitArtistSubscriptionSurvivesReopeningWithoutHistory() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        org.junit.Assume.assumeTrue(context.packageName == "app.autplay.qa.musicshare")
+        val settings = applicationNonSecretSettingsStore(context)
+        val before = runBlocking { settings.settings.first() }
+        check(before.activeServerProfileId == null)
+        val credentials = AndroidKeystoreCredentialStore(context)
+        fun id() = UUID.randomUUID().toString()
+        val profile = ServerProfileId(id())
+        val owner = UserId(id())
+        val device = DeviceId(id())
+        val artist = id()
+        val revision = id()
+        val binding = ClientEventBinding(owner, device, profile)
+        val visible = mutableStateOf(true)
+        val following = java.util.concurrent.atomic.AtomicBoolean()
+        val writes = java.util.concurrent.atomic.AtomicInteger()
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.requestUrl?.encodedPath != "/api/v1/music/discovery/artist-subscriptions/$artist" ||
+                        request.getHeader("Authorization") != "Bearer qa-follow") {
+                        return MockResponse().setResponseCode(404)
+                    }
+                    if (request.method == "PUT") {
+                        val change = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        val add = change.getValue("subscribed").jsonPrimitive.boolean
+                        if (!add && change["expected"] != JsonPrimitive(revision)) {
+                            return MockResponse().setResponseCode(409)
+                        }
+                        following.set(add)
+                        writes.incrementAndGet()
+                    }
+                    return MockResponse().setBody(buildJsonObject {
+                        put("artist_mbid", artist)
+                        put("subscription_id", if (following.get()) JsonPrimitive(revision) else JsonNull)
+                    }.toString())
+                }
+            }
+            val profileSettings = NonSecretSettings(activeServerProfileId = profile, activeUserId = owner,
+                deviceId = device, serverBaseUrl = server.url("/").toString().trimEnd('/'))
+            val summary = ArtistSummary(ArtistKey(profile, ArtistId(artist)), "QA Artist", null, null, null, null, null)
+            val button = hasTestTag("artist-subscription")
+            fun waitFor(subscribed: Boolean) {
+                val match = button and isEnabled() and (if (subscribed) isSelected() else isNotSelected())
+                compose.waitUntil(8_000) { compose.onAllNodes(match).fetchSemanticsNodes().size == 1 }
+                compose.onNode(match).assertIsDisplayed()
+            }
+            try {
+                runBlocking {
+                    credentials.write(profile, SessionCredentialEnvelopeCodec.encode(
+                        SessionCredentialEnvelope("qa-follow", null, 0)))
+                    settings.update(profileSettings)
+                }
+                compose.setContent {
+                    if (visible.value) AutPlayTheme(artworkSettings = profileSettings) {
+                        val follow = app.autplay.rememberArtistSubscription(context, binding, artist)
+                        CoreProductDetailScreen(CoreProductDetailUiState(
+                            DetailTarget(DetailKind.Artist, artist), artist = ArtistDetail(summary, emptyList()),
+                            artistSubscription = follow,
+                        ))
+                    }
+                }
+                waitFor(false)
+                assertEquals(0, writes.get())
+                compose.onNode(button).performClick()
+                waitFor(true)
+                compose.runOnIdle { visible.value = false }
+                compose.onNode(button).assertDoesNotExist()
+                compose.runOnIdle { visible.value = true }
+                waitFor(true)
+                assertEquals(1, writes.get())
+                compose.onNode(button).performClick()
+                waitFor(false)
+                assertEquals(2, writes.get())
+                assertTrue(!following.get())
+            } finally {
+                compose.runOnIdle { visible.value = false }
+                runBlocking {
+                    settings.update(before)
+                    credentials.clear(profile)
+                }
+            }
+        }
+    }
+
     @Test fun memberFixesASavedCoverAndOwnerSeesTheLockedPortrait() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val preferences = applicationNonSecretSettingsStore(context)
@@ -502,7 +588,7 @@ class CatalogArtistScreenTest {
         compose.runOnIdle { assertEquals(DetailTarget(DetailKind.Artist, panther.key.artistId.value), opened) }
     }
 
-    @Test fun cachedArtistRankingKeepsPublicAndPersonalLabelsAcrossReopen() = runBlocking {
+    @Test fun cachedArtistRankingKeepsOrderWithoutPlayLabelsAcrossReopen() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         fun id() = UUID.randomUUID().toString()
         val profile = ServerProfileId(id())
@@ -510,7 +596,7 @@ class CatalogArtistScreenTest {
         // Keep this binding inactive so even a cache miss fails before creating a server adapter.
         check(applicationNonSecretSettingsStore(context).settings.first().activeServerProfileId != profile)
         val artist = id()
-        val summary = ArtistSummary(ArtistKey(profile, ArtistId(artist)), "QA Quartet", null, null, null, null, null)
+        val summary = ArtistSummary(ArtistKey(profile, ArtistId(artist)), "Lewis Del Mar", null, null, null, null, null)
         fun track(title: String, listens: Int) = ArtistAppearance(null, "RECORDING", ServerId(id()),
             title, ArtistLocalTarget.Track(id()), listenCount = listens)
         val known = track("High tide", 12)
@@ -559,16 +645,11 @@ class CatalogArtistScreenTest {
             for (locale in listOf(AppLanguage.Russian, AppLanguage.English)) {
                 compose.runOnIdle { language = locale }
                 val strings = localizedAppContext(context, locale)
-                val labels = mapOf(
-                    known to strings.getString(R.string.artist_public_plays, 19L),
-                    personal to strings.getString(R.string.artist_personal_plays, 7L),
-                    zero to strings.getString(R.string.artist_public_plays, 0L),
-                )
+                val heights = mutableSetOf<Int>()
                 fun verifyRow(song: ArtistAppearance, section: String = "artist"): Float {
                     val node = compose.onNodeWithTag("$section-track-${song.displayKey}").assertIsDisplayed().fetchSemanticsNode()
-                    val label = if (section == "personal") strings.getString(R.string.artist_personal_plays, song.listenCount)
-                        else labels[song]
-                    assertEquals(listOfNotNull(song.title, summary.name, label), node.config[SemanticsProperties.Text].map { it.text })
+                    assertEquals(listOfNotNull(song.title, summary.name), node.config[SemanticsProperties.Text].map { it.text })
+                    heights += node.size.height
                     return node.positionInRoot.y
                 }
                 compose.waitUntil(10_000) { compose.onAllNodesWithTag("artist-header").fetchSemanticsNodes().isNotEmpty() }
@@ -579,16 +660,20 @@ class CatalogArtistScreenTest {
                 assertTrue(firstColumn.zipWithNext().all { (a, b) -> a < b })
                 preview.performScrollToIndex(1)
                 verifyRow(unknown)
-                for (song in listOf(zero, known)) {
-                    details.performScrollToNode(hasTestTag("personal-track-${song.displayKey}"))
-                    verifyRow(song, "personal")
-                }
+                val heard = strings.getString(R.string.detail_artist_popular)
+                details.performScrollToNode(hasText(heard))
+                compose.onNodeWithText(heard).assertIsDisplayed()
+                val history = listOf(zero, known, personal)
+                details.performScrollToNode(hasTestTag("personal-track-${personal.displayKey}"))
+                val positions = history.map { verifyRow(it, "personal") }
+                assertTrue(positions.zipWithNext().all { (a, b) -> a < b })
                 val heading = strings.getString(R.string.catalog_popular_tracks)
                 details.performScrollToNode(hasText(heading))
                 compose.onNodeWithText(heading).performClick()
                 compose.onNodeWithTag("artist-track-preview").assertDoesNotExist()
                 val fullList = expected.map { verifyRow(it) }
                 assertTrue(fullList.zipWithNext().all { (a, b) -> a < b })
+                assertEquals("All short rows must use the same two-line layout", 1, heights.size)
             }
         } finally {
             dao.deleteCatalogPage(profile.value, cacheKey)

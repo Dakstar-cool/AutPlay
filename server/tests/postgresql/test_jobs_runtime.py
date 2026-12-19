@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -384,6 +385,87 @@ def test_claim_rollback_leaves_no_attempt_and_can_be_reclaimed(
         "SELECT count(*) FROM jobs.job_attempt WHERE job_id = %s", (job_id,)
     ).fetchone()
     assert row == (1,)
+
+
+def test_lease_is_checked_after_waiting_for_row_lock(
+    database_connection: Connection[Any],
+    job_uow_factory: SqlAlchemyJobUnitOfWorkFactory,
+) -> None:
+    for _ in range(3):
+        _enqueue(job_uow_factory)
+    with job_uow_factory() as unit:
+        leases = unit.jobs.claim(
+            worker_id="blocked", supported=(TEST_KEY,), lease_interval=LEASE, limit=3
+        )
+        unit.commit()
+    assert len(leases) == 3
+
+    def change(index: int) -> bool:
+        fence = leases[index].fence
+        with job_uow_factory() as unit:
+            if index == 0:
+                accepted = unit.jobs.heartbeat(fence, LEASE) is not None
+            elif index == 1:
+                accepted = (
+                    unit.jobs.save_checkpoint(
+                        fence, {"late": True}, progress_current=1, progress_total=2
+                    )
+                    is not None
+                )
+            else:
+                accepted = unit.jobs.complete(fence) is not LeaseTransition.LOST_LEASE
+            unit.commit()
+            return accepted
+
+    db = database_connection
+    db.execute("SELECT job_id FROM jobs.job WHERE state='RUNNING' FOR UPDATE")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = [pool.submit(change, index) for index in range(3)]
+        try:
+            end = time.monotonic() + 10
+            while True:
+                db.execute("SELECT pg_stat_clear_snapshot()")
+                waiting = db.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+                    "AND pg_backend_pid()=ANY(pg_blocking_pids(pid))"
+                ).fetchone()
+                if waiting == (3,):
+                    break
+                assert time.monotonic() < end, waiting
+                time.sleep(0.02)
+            # Expire only after all three statements started, before releasing the locks.
+            db.execute("UPDATE jobs.job SET lease_deadline=clock_timestamp() WHERE state='RUNNING'")
+        finally:
+            db.commit()
+        assert [future.result(timeout=10) for future in pending] == [False, False, False]
+
+    with job_uow_factory() as unit:
+        recovered = unit.jobs.recover_expired(supported=(TEST_KEY,), limit=3, policy=RetryPolicy())
+        unit.commit()
+    assert len(recovered) == 3
+    assert db.execute("SELECT count(*) FROM jobs.job WHERE checkpoint ? 'late'").fetchone() == (0,)
+
+
+def test_claim_starts_at_delivery_even_in_an_older_transaction(
+    database_connection: Connection[Any],
+    job_uow_factory: SqlAlchemyJobUnitOfWorkFactory,
+) -> None:
+    _enqueue(job_uow_factory)
+    with job_uow_factory() as unit:
+        # Open the transaction before taking an independent lower bound on delivery time.
+        unit.jobs.enqueue(EnqueueJob(key=JobKey("p03.other", 1), user_id=None, payload={}))
+        row = database_connection.execute("SELECT clock_timestamp()").fetchone()
+        assert row is not None
+        (lease,) = unit.jobs.claim(
+            worker_id="delayed", supported=(TEST_KEY,), lease_interval=LEASE, limit=1
+        )
+        unit.commit()
+    assert lease.lease_deadline >= row[0] + LEASE
+    assert database_connection.execute(
+        "SELECT heartbeat_at = a.started_at AND j.started_at = a.started_at "
+        "FROM jobs.job j JOIN jobs.job_attempt a USING(job_id) WHERE j.job_id=%s",
+        (lease.fence.job_id,),
+    ).fetchone() == (True,)
 
 
 def test_stale_attempt_cannot_heartbeat_checkpoint_or_complete_after_recovery(

@@ -59,6 +59,12 @@ def test_catalogue_spool_is_owner_scoped_and_submission_is_replayable(tmp_path: 
             }
         )
     )
+    assert not control.catalogue_available(owner)
+    agent.write_text(
+        json.dumps({**json.loads(agent.read_text()), "catalogue_execution_version": 1})
+    )
+    assert not control.catalogue_available(owner)
+    agent.write_text(json.dumps({**json.loads(agent.read_text()), "catalogue_cancel_version": 1}))
     recording, queue = uuid4(), uuid4()
     track = CatalogueAcquisitionTrack(recording, "Artist", "Song", None, 100000)
     with pytest.raises(WebAdminError, match="forbidden"):
@@ -80,6 +86,28 @@ def test_catalogue_spool_is_owner_scoped_and_submission_is_replayable(tmp_path: 
     value.update(state="paused")
     status.write_text(json.dumps(value))
     assert control.catalogue_progress(owner, queue) is None
+
+    # A legacy agent may have taken over after submission.
+    agent.write_text(json.dumps({**json.loads(agent.read_text()), "catalogue_cancel_version": 0}))
+    cancel = uuid4()
+    with pytest.raises(WebAdminError, match="acquisition_cancel_unsupported"):
+        control.control_catalogue(owner, cancel, queue, "cancel")
+    assert not (tmp_path / "requests" / f"{cancel}.json").exists()
+    agent.write_text(json.dumps({**json.loads(agent.read_text()), "catalogue_cancel_version": 1}))
+    with pytest.raises(WebAdminError, match="forbidden"):
+        control.control_catalogue(stranger, cancel, queue, "cancel")
+    for _ in range(2):
+        control.control_catalogue(owner, cancel, queue, "cancel")
+    command = tmp_path / "requests" / f"{cancel}.json"
+    assert json.loads(command.read_text())["action"] == "cancel"
+    assert not control.catalogue_cancelled(owner, queue)
+    value.update(state="cancelled", cancel_version=1)
+    status.write_text(json.dumps(value))
+    assert control.catalogue_cancelled(owner, queue)
+    with pytest.raises(WebAdminError, match="acquisition_action_invalid"):
+        control.control_catalogue(owner, uuid4(), queue, "resume")
+    with pytest.raises(WebAdminError, match="acquisition_action_invalid"):
+        control.action(_actor(), uuid4(), queue, "retry")
 
 
 def test_submit_is_bounded_owner_only_and_never_carries_operator_paths(tmp_path: Path) -> None:
@@ -187,6 +215,10 @@ def test_artist_group_renders_bounded_status_without_playlist_contents(tmp_path:
         }
     }
     status_path.write_text(json.dumps(status))
+    cancelled_id = uuid4()
+    (status_path.parent / f"{cancelled_id}.json").write_text(
+        json.dumps({**status, "state": "cancelled"})
+    )
     queues = control.queues(owner)
     html = AdminTemplateRenderer().render(
         "acquisition_control.html",
@@ -227,6 +259,8 @@ def test_artist_group_renders_bounded_status_without_playlist_contents(tmp_path:
     assert "First" not in html and "Second" not in html
     assert f"/admin/acquisition/{operation_id}/pause" in html
     assert "yt_dlp" in html and "Охлаждение" in html
+    assert "Отменено" in html
+    assert f"/admin/acquisition/{cancelled_id}/" not in html
 
 
 def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:

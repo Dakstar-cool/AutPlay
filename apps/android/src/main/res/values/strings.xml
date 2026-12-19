@@ -657,9 +657,6 @@
     <string name="variation_skips_count">%1$d / %2$d</string>
     <string name="detail_collection_listen">Listen</string>
     <string name="detail_artist_popular">Tracks you’ve heard by this artist</string>
-    <string name="artist_track_heard">Previously played</string>
-    <string name="artist_public_plays">ListenBrainz plays · %1$,d</string>
-    <string name="artist_personal_plays">Your plays · %1$,d</string>
     <string name="detail_finish_edit">Done</string>
     <string name="detail_open_artist">Open artist</string>
     <string name="personal_library_search">Search my music</string>

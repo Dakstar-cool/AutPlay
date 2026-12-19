@@ -5,7 +5,7 @@ import json
 import logging
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import urlencode
@@ -47,7 +47,7 @@ from autplay.domain.music_discovery import (
 )
 from autplay.domain.web_artwork import yandex_search_url
 from autplay.domain.yandex_artists import artist_query, artist_suggestions
-from autplay.ports.music_discovery import MusicDiscoveryProvider
+from autplay.ports.music_discovery import DatedArtistReleases, MusicDiscoveryProvider
 from autplay.ports.track_metadata import MetadataProviderError
 
 type MusicDiscoveryProviderFactory = Callable[
@@ -883,6 +883,31 @@ class MusicDiscoveryService:
                 "music_discovery_unavailable", "Invalid catalogue tracklist.", 503
             ) from exc
 
+    def discography_page(
+        self,
+        principal: Principal,
+        step: str,
+        target: UUID,
+        offset: int,
+        window: tuple[date, date] | None = None,
+    ) -> dict[str, object]:
+        # A stale fallback is fine for browsing, but cannot certify a completed scan.
+        def fetch(provider: MusicDiscoveryProvider) -> MusicDiscoveryPage:
+            if step == "changes":
+                assert window is not None
+                if isinstance(provider, DatedArtistReleases):
+                    return provider.recent_artist_releases(target, *window, limit=50, offset=offset)
+                # The full release index is always reconciled next.
+                return MusicDiscoveryPage((), 50, 0, 0, 0)
+            if step == "tracks":
+                return provider.artist_tracks(target, limit=50, offset=offset)
+            if step == "releases":
+                return provider.artist_releases(target, limit=50, offset=offset)
+            assert step == "edition"
+            return provider.release_tracks(target, limit=50, offset=offset)
+
+        return self._read(principal, 50, offset, fetch, whole_edition=step == "edition")
+
     def _read(
         self,
         principal: Principal,
@@ -892,6 +917,7 @@ class MusicDiscoveryService:
         key: str | None = None,
         maximum_offset: int = MAX_BROWSE_OFFSET,
         schedule: Callable[[Callable[[], None]], None] | None = None,
+        whole_edition: bool = False,
     ) -> dict[str, object]:
         try:
             discovery_page_bounds(limit, offset, maximum_offset)
@@ -900,7 +926,15 @@ class MusicDiscoveryService:
 
         def refresh() -> dict[str, object]:
             with self.provider_factory(principal) as provider:
-                return action(provider).view()
+                page = action(provider)
+                if whole_edition and page.edition_items is not None:
+                    return {
+                        **page.view(),
+                        "items": [card.view() for card in page.edition_items],
+                        "next_offset": None,
+                        "truncated": len(page.edition_items) != page.total_count,
+                    }
+                return page.view()
 
         try:
             cache = self.page_cache

@@ -146,11 +146,16 @@ class ControlledDiscoveryAcquisitionHandler:
                 context.defer_for_resource(claim.request.operation_id)
             if active is None:
                 raise RetryableJobError("resource_service_unavailable")
-            result = self._executor.execute(claim, active, target)
-            context.raise_if_cancelled()
-            self._repository.handoff(
-                claim, target, result.execution_id, result.verified, result.evidence
-            )
+            try:
+                result = self._executor.execute(claim, active, target)
+                context.raise_if_cancelled()
+                self._repository.handoff(
+                    claim, target, result.execution_id, result.verified, result.evidence
+                )
+            except Exception:
+                with suppress(ResourceAdmissionError, SQLAlchemyError):
+                    self._admissions.expire_worker_attempt(claim, active)
+                raise
             with suppress(ResourceAdmissionError):
                 self._admissions.release(claim, active)
         except (BulkDiscoveryError, DiscoveryError) as error:

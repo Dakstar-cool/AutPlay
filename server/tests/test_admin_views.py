@@ -25,7 +25,9 @@ class _Views:
         del actor, action
         return AdminConfirmationTarget(target_id, "ANDROID_DEVICE", "Phone")
 
-    def _page(self, actor: WebActor, *, limit: int, after: str | None = None) -> AdminPage:
+    def _page(
+        self, actor: WebActor, *, limit: int, after: str | None = None, hide_completed: bool = False
+    ) -> AdminPage:
         del actor, limit, after
         return AdminPage((), None)
 

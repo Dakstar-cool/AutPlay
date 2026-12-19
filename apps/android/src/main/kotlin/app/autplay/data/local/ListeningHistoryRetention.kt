@@ -55,10 +55,18 @@ private const val RECENT_TASTE_FIELDS = """
                AS variation_surface, variation_kind
 """
 private const val ELIGIBLE_LISTENS = " FROM listening_event WHERE excluded_from_taste = 0"
-private const val RECENT_TASTE = RECENT_TASTE_FIELDS + ELIGIBLE_LISTENS
 
-// Immediate skips are outcomes, but must not trigger repeat protection or count as listening time.
-internal const val RECOMMENDATION_OUTCOMES = "($RECENT_TASTE UNION ALL SELECT $TASTE_COLUMNS FROM recommendation_listen)"
+// Match ActivityListening.penalty for named waves. Keep these events in the journal and
+// activity history, but never turn their local penalty into a global skip or repeat veto.
+private const val GLOBAL_OUTCOME = """
+    (wave_activity_id IS NULL OR wave_end_reason IS NOT 'MANUAL_NEXT' OR
+        CASE WHEN track_duration_ms > 0 THEN played_ms * 10 >= track_duration_ms * 7
+             ELSE played_ms >= 10000 END)
+"""
+internal const val RECOMMENDATION_OUTCOMES = """
+    ($RECENT_TASTE_FIELDS, wave_end_reason $ELIGIBLE_LISTENS AND $GLOBAL_OUTCOME
+     UNION ALL SELECT $TASTE_COLUMNS, wave_end_reason FROM recommendation_listen WHERE $GLOBAL_OUTCOME)
+"""
 internal const val RECOMMENDATION_LISTENS = "(SELECT * FROM $RECOMMENDATION_OUTCOMES WHERE played_ms > 0)"
 
 // A private listen interrupts a consecutive pair. Once evicted, only its predecessor carries a break.

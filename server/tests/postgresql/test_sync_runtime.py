@@ -657,9 +657,20 @@ def _local_recording(session: Session, owner: Principal, ref: UUID, title: str) 
     return recording
 
 
-@pytest.mark.parametrize("origin", ["WAVE", "ORGANIC"])
+@pytest.mark.parametrize(
+    ("origin", "reason", "played", "counts"),
+    [
+        ("WAVE", None, 1500, True),
+        ("ORGANIC", None, 1500, True),
+        ("WAVE", "MANUAL_NEXT", 0, False),
+        ("WAVE", "MANUAL_NEXT", 4000, False),
+        ("WAVE", "MANUAL_NEXT", 10500, True),
+        ("WAVE", "SLEEP_TIMER", 4000, True),
+        ("WAVE", "AUTO", 15000, True),
+    ],
+)
 def test_wheel_and_library_listens_reach_recommendation_history(
-    database_url: str, origin: str
+    database_url: str, origin: str, reason: str | None, played: int, counts: bool
 ) -> None:
     engine = create_engine(database_url)
     try:
@@ -700,9 +711,9 @@ def test_wheel_and_library_listens_reach_recommendation_history(
                     "local_user_track_ref_id": str(ref),
                     "server_user_track_ref_id": str(ref),
                     "recording_id": str(recording),
-                    "played_ms": 1500,
+                    "played_ms": played,
                     "track_duration_ms": 15000,
-                    "completion_ratio": 0.1,
+                    "completion_ratio": played / 15000,
                     "event_origin": origin,
                     "context": "GENERAL",
                     "explicit_feedback": "NONE",
@@ -710,12 +721,20 @@ def test_wheel_and_library_listens_reach_recommendation_history(
                     "excluded_from_taste": sequence == 3,
                 },
             )
+            if reason and sequence < 3:
+                cast(dict[str, object], event["payload"])["wave_activity"] = {
+                    "id": "sleep",
+                    "session_id": str(uuid4()),
+                    "metadata_revision": 1,
+                    "end_reason": reason,
+                }
             event["server_profile_id"] = binding["server_profile_id"]
             _rehash(event)
             events.append(event)
-        pushed = sync.push(owner, {**binding, "events": events}, uuid4())
-        assert [ack["outcome"] for ack in pushed["acks"]] == ["APPLIED"] * 3
-        assert from_history() == set(list(tracks.values())[:2])
+        for outcome in ("APPLIED", "DUPLICATE"):
+            pushed = sync.push(owner, {**binding, "events": events}, uuid4())
+            assert [ack["outcome"] for ack in pushed["acks"]] == [outcome] * 3
+            assert from_history() == (set(list(tracks.values())[:2]) if counts else set())
     finally:
         engine.dispose()
 

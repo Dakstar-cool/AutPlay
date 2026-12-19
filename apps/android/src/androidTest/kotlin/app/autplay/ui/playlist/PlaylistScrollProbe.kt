@@ -18,6 +18,10 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.AutPlayRuntime
 import app.autplay.MainActivity
 import app.autplay.R
+import app.autplay.application.importing.ContentUriInspector
+import app.autplay.application.importing.ContentUriStatus
+import app.autplay.application.library.LibraryVerticalSliceRepository
+import app.autplay.domain.LocalId
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.PlaylistEntity
 import app.autplay.data.local.entity.PlaylistEntryEntity
@@ -29,7 +33,12 @@ import app.autplay.localizedAppContext
 import app.autplay.ui.AppLanguage
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assume.assumeTrue
@@ -72,7 +81,9 @@ class PlaylistScrollProbe {
                     click(strings.getString(R.string.nav_library))
                     click(strings.getString(R.string.library_section_playlists), findTab = true)
                     for (count in counts) {
-                        repeat(if (openingOnly) 1 else 3) { visit ->
+                        val withImport = count >= 5_000 && arguments.getString("playlistImport") == "true"
+                        val visits = if (openingOnly) 1 else if (withImport) 4 else 3
+                        repeat(visits) { visit ->
                             val playlist = name(count)
                             val openButton = awaitNode(playlist, clickable = true)
                             val start = SystemClock.elapsedRealtimeNanos()
@@ -80,10 +91,13 @@ class PlaylistScrollProbe {
                             awaitNode(title(count, 0), clickable = true).recycle()
                             val elapsedMs = (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000.0
                             Log.i(TAG, "open rows=$count visit=$visit interactiveMs=$elapsedMs")
-                            if (visit > 0) {
+                            if (visit == 3) {
+                                scrollDuringImport(probe, window, count)
+                            } else if (visit > 0) {
                                 scroll(probe, window, count, "browse")
                                 back()
                                 click(playlist)
+                                click(strings.getString(R.string.playlist_actions))
                                 click(strings.getString(R.string.action_edit))
                                 awaitNode(strings.getString(R.string.detail_finish_edit)).recycle()
                                 scroll(probe, window, count, "edit")
@@ -103,11 +117,35 @@ class PlaylistScrollProbe {
         }
     }
 
-    private fun scroll(probe: FrameProbe, bounds: Rect, count: Int, mode: String) {
+    private fun scrollDuringImport(probe: FrameProbe, bounds: Rect, count: Int) = runBlocking {
+        val library = LibraryVerticalSliceRepository(AutPlayRuntime.database(context))
+        val inspector = ContentUriInspector(context.contentResolver)
+        val authority = instrumentation.context.packageName + ".readable"
+        val committed = AtomicInteger()
+        val importer = launch(Dispatchers.IO) {
+            while (true) {
+                val index = committed.get()
+                val audio = inspector.inspect("content://$authority/audio/$index/tone")
+                check(audio.status == ContentUriStatus.AVAILABLE)
+                library.importUri(null, LocalId.random(), LocalId.random(), LocalId.random(), LocalId.random(),
+                    "Background import $index", "Synthetic artist", audio, true, System.currentTimeMillis())
+                committed.incrementAndGet()
+                delay(100)
+            }
+        }
+        try {
+            scroll(probe, bounds, count, "browse-import", committed)
+        } finally {
+            importer.cancelAndJoin()
+        }
+    }
+
+    private fun scroll(probe: FrameProbe, bounds: Rect, count: Int, mode: String, imports: AtomicInteger? = null) {
         val x = bounds.centerX()
         val from = (bounds.top + bounds.height() * 0.83f).toInt()
         val to = (bounds.top + bounds.height() * 0.45f).toInt()
         val firstVisible = visibleTrack(count)
+        val startCount = imports?.get() ?: 0
         probe.reset()
         var peakPssKb = 0
         repeat(5) {
@@ -117,6 +155,11 @@ class PlaylistScrollProbe {
             peakPssKb = maxOf(peakPssKb, memory.totalPss)
         }
         val metrics = probe.result()
+        if (imports != null) {
+            val completed = imports.get() - startCount
+            Log.i(TAG, "rows=$count mode=$mode importedDuringSwipes=$completed")
+            check(completed > 0) { "No imports committed during the measured swipes" }
+        }
         val lastVisible = visibleTrack(count)
         Log.i(TAG, "scroll rows=$count mode=$mode $metrics samplePeakPssKb=$peakPssKb " +
             "visibleSampleBefore=$firstVisible visibleSampleAfter=$lastVisible")

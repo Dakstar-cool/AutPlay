@@ -21,6 +21,7 @@ from autplay.application.music_library import MusicError, MusicLibraryService
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.track_metadata import TrackMetadataService
 from autplay.domain.discovery import DiscoveryError
+from autplay.domain.dispatch import ingest_priority
 from autplay.domain.jobs import JobKey, RetryableJobError, TerminalJobError
 from autplay.domain.music_search import ACQUISITION_POLICIES, RELEASED_PERFORMANCE_POLICY
 from autplay.domain.resource_admission import AcquisitionClaim, ResourceAdmissionError
@@ -28,7 +29,11 @@ from autplay.domain.track_metadata import sanitize_source_metadata, source_metad
 from autplay.domain.vault import Sha256Digest, VaultLimits, VerifiedStagedFile
 from autplay.ports.jobs import EnqueueJob
 
-from .acquisition_authority import acquisition_generation, require_acquisition_session
+from .acquisition_authority import (
+    acquisition_generation,
+    permits_consumer,
+    require_acquisition_session,
+)
 from .internet_ingest_authority import require_internet_ingest_authority
 from .jobs_runtime import PostgresJobRepository
 from .models import (
@@ -110,6 +115,8 @@ class PostgresInternetAcquisitionRepository:
 
     def _authorize(self, session: Session, source: InternetAcquisitionRow) -> None:
         try:
+            if not permits_consumer(session.get_one(JobRow, source.job_id), self._now(session)):
+                raise ResourceAdmissionError("source_authorization_unavailable")
             if acquisition_generation(session, source.user_id) != source.authority_generation:
                 raise ResourceAdmissionError("source_authorization_unavailable")
             require_acquisition_session(
@@ -415,6 +422,7 @@ class PostgresInternetAcquisitionRepository:
                 EnqueueJob(
                     key=JobKey("vault.ingest", 1),
                     user_id=source.user_id,
+                    priority=ingest_priority(session.get_one(JobRow, source.job_id).priority),
                     payload={"upload_session_id": str(upload_id)},
                     idempotency_scope=f"internet-ingest:{source.acquisition_id}",
                     idempotency_key=str(upload_id),

@@ -174,6 +174,9 @@ def test_release_overlay_is_last_in_installer_compose_order() -> None:
     ):
         script = (INSTALLER_ROOT / script_name).read_text(encoding="utf-8")
         assert script.index("compose.admin-local.yaml") < script.index("compose.release.yaml")
+        assert "AUTPLAY_INSTALLER_DISPATCH_PROFILE" in script
+        assert "sona-static-v1" in script
+        assert script.index("compose.dispatch-b.yaml") < script.index("compose.release.yaml")
         if script_name.startswith("server-control"):
             assert "AUTPLAY_RELEASE_TAG" in script
             assert "AUTPLAY_SOURCE_COMMIT" in script
@@ -224,7 +227,8 @@ def test_release_packager_emits_both_apks_and_the_server_installer() -> None:
     assert "compose.public-edge.yaml" in packager
     assert "compose.discogs.yaml" in packager
     installer_copy_loop = packager.split("foreach ($composeInput in @(", 1)[1]
-    assert "$composeDiscogs," in installer_copy_loop.split("))", 1)[0]
+    for overlay in ("$composeDiscogs,", "$composeDispatchB,", "$composeDispatchMetadataB,"):
+        assert overlay in installer_copy_loop.split("))", 1)[0]
     assert "Caddyfile.public-edge" in packager
     assert "RELEASE_NOTES_$releaseVersion.md" in packager
     assert "version_code = $androidVersionCode" in packager
@@ -289,6 +293,25 @@ def test_installer_profile_preserves_runtime_settings_and_mounts_secrets(tmp_pat
     base = ["compose.yaml", "compose.runtime.yaml", "compose.admin-local.yaml"]
     legacy = render([*base, "compose.release.yaml"])
     installed = render([*base, "compose.installer-database.yaml", "compose.release.yaml"])
+    static = render(
+        [
+            *base,
+            "compose.installer-database.yaml",
+            "compose.dispatch-b.yaml",
+            "compose.release.yaml",
+        ]
+    )
+    assert set(static) == set(installed)
+    for name in ("api", "mobile-api", "stream", "worker-cpu"):
+        assert static[name]["labels"]["app.autplay.dispatch"] == "sona-static-v1"
+        assert static[name]["image"] == installed[name]["image"]
+        assert static[name]["environment"] == installed[name]["environment"]
+        assert static[name]["secrets"] == installed[name]["secrets"]
+        assert "build" not in static[name]
+    assert static["stream"]["cpu_period"] == static["stream"]["cpu_quota"] == 100000
+    assert "cpus" not in static["stream"]
+    assert int(static["stream"]["mem_limit"]) == 512 * 1024**2
+    assert float(static["worker-cpu"]["cpus"]) == float(static["mobile-api"]["cpus"]) == 1.5
     assert "ports" not in installed["postgres"]
     for service, previous in legacy.items():
         before = dict(previous.get("environment", {}))

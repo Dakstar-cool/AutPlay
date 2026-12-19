@@ -165,7 +165,8 @@ def queue_status(root: Path) -> dict[str, Any]:
         "duplicates": document["duplicates"],
         "malformed": document["malformed"],
         **counts,
-        "next_retry_unix": next_retry,
+        "next_retry_unix": None if (root / "cancelled").exists() else next_retry,
+        "cancel_requested": (root / "cancelled").exists(),
         "paused": (root / "pause").exists(),
         "imported_to_autplay": False,
     }
@@ -470,6 +471,8 @@ def run_queue(
         exclusive_lock(output / ".acquisition.lock"),
         closing(DownloadIndex(output, recheck_seconds=index_recheck_seconds)) as index,
     ):
+        if (root / "cancelled").exists():
+            return queue_status(root)
         ready: list[PlaylistItem] = []
         for key, item in document["jobs"].items():
             state = _reconcile(root, output, key, index)
@@ -485,7 +488,12 @@ def run_queue(
             exhausted = False
             while active or not exhausted:
                 while len(active) < max_workers and not exhausted:
-                    if stop.is_set() or (root / "pause").exists() or not session.available:
+                    if (
+                        stop.is_set()
+                        or (root / "pause").exists()
+                        or (root / "cancelled").exists()
+                        or not session.available
+                    ):
                         exhausted = True
                         break
                     item = next(items, None)
@@ -529,6 +537,8 @@ def run_queue(
 def retry_unsuccessful(root: Path, *, include_not_found: bool = False) -> dict[str, Any]:
     document = _load(root)
     with exclusive_lock(root / "queue.lock"):
+        if (root / "cancelled").exists():
+            raise PlaylistDownloadError("queue_cancelled")
         for key in document["jobs"]:
             state = _state(root, key)
             if state["state"] in {"failed", "retry"} or (

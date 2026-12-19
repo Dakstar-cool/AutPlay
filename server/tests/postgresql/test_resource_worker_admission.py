@@ -70,8 +70,10 @@ def successor(harness: AdmissionHarness, claim: AcquisitionClaim) -> Acquisition
     return replace(claim, fence=new_fence)
 
 
+@pytest.mark.parametrize("yield_failed", [False, True])
 def test_worker_rebind_retains_original_charge_until_exact_old_execution_closes(
     admission: AdmissionHarness,
+    yield_failed: bool,
 ) -> None:
     admission.budget()
     actor, claim = internet(admission)
@@ -88,6 +90,9 @@ def test_worker_rebind_retains_original_charge_until_exact_old_execution_closes(
     child = ProcessIdentity(23456, b"p" * 32)
     admission.service.prepare_execution(claim, ticket)
     admission.service.start_execution(claim, ticket, child)
+    if yield_failed:
+        admission.service.expire_worker_attempt(claim, original)
+        assert admission.service.poll(claim, original.operation_id).usage.server == 1
     new_claim = successor(admission, claim)
     waiting = admission.service.acquire_worker(new_claim)
     assert waiting.operation.state == AdmissionState.WAITING
@@ -112,7 +117,33 @@ def test_worker_rebind_retains_original_charge_until_exact_old_execution_closes(
     assert new_status.usage.server == 1
     with pytest.raises(ResourceAdmissionError):
         admission.service.release(new_claim, original)
+    with pytest.raises(ResourceAdmissionError):
+        admission.service.expire_worker_attempt(new_claim, original)
+    with pytest.raises(ResourceAdmissionError):
+        admission.service.expire_worker_attempt(claim, original)
+    assert admission.service.poll(new_claim, original.operation_id).operation.fence == next_fence
     admission.service.release(new_claim, next_fence)
+
+
+def test_failed_attempt_hands_capacity_to_another_owner_before_retry(
+    admission: AdmissionHarness,
+) -> None:
+    admission.budget(transfers=1)
+    _, first = internet(admission)
+    _, second = internet(admission, worker="worker-two")
+    active = fence(admission.service.acquire_worker(first))
+    queued = admission.service.acquire_worker(second)
+    assert queued.operation.state == AdmissionState.WAITING
+    admission.service.expire_worker_attempt(first, active)
+    granted = admission.service.poll(second, second.request.operation_id)
+    assert granted.operation.state == AdmissionState.ACTIVE
+    assert granted.usage.server == 1
+    admission.service.release(second, fence(granted))
+    retry = successor(admission, first)
+    rebound = fence(admission.service.acquire_worker(retry))
+    assert rebound.operation_id == active.operation_id
+    assert rebound.generation == active.generation + 1
+    admission.service.release(retry, rebound)
 
 
 @pytest.mark.parametrize("intervening_scheduler", [False, True])

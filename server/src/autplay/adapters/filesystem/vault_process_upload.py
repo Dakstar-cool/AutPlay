@@ -18,6 +18,7 @@ from autplay.domain.vault import (
     VaultCapacityError,
     VaultLimits,
 )
+from autplay.runtime.resource_io_deadline import IoStopped
 
 from .vault_child import ChildProtocolError, decode_document
 from .vault_process import RetainedVaultProcess
@@ -104,9 +105,16 @@ class ProcessVaultChunkWriter:
                     or result["next_offset"] != offset + len(payload)
                 ):
                     raise ChildProtocolError()
-            except BaseException:
+            except BaseException as error:
+                # A stop can close the pipe while read_result is blocked. Only a
+                # failure under a still-live permit is a transient storage error.
+                stopped = child.deadline.stopped()
                 child.deadline.freeze_error()
                 child.request_stop()
+                if isinstance(error, (ChildProtocolError, OSError)):
+                    if stopped:
+                        raise IoStopped() from error
+                    raise StorageOperationError() from error
                 raise
             finally:
                 # This is intentionally not a bounded join. HTTP has its separate

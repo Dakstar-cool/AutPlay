@@ -4,6 +4,9 @@ import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.recommendation.isWeeklyArtistRelease
 import app.autplay.application.sync.ClientEventBinding
@@ -110,13 +113,19 @@ internal fun homeCatalogueReleaseCards(
     document: JsonObject,
     artists: Set<String>,
     today: LocalDate,
+    followedArtist: String? = null,
 ): List<CoreReleaseSummary> {
-    val mbid = document.getValue("artist_mbid").jsonPrimitive.content
+    val mbid = followedArtist ?: document.getValue("artist_mbid").jsonPrimitive.content
     return decodeArtistOverview(mbid, document).latest.items.mapNotNull { item ->
         val target = item.browseTarget ?: return@mapNotNull null
-        if (!isWeeklyArtistRelease(item.artist, item.releaseDate, artists, today)) return@mapNotNull null
+        if (followedArtist != null) {
+            // Validate the requested MBID in decodeArtistOverview. Never match a follow by display name.
+            val day = item.releaseDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            if (day == null || day !in today.minusDays(6)..today) return@mapNotNull null
+        } else if (!isWeeklyArtistRelease(item.artist, item.releaseDate, artists, today)) return@mapNotNull null
         CoreReleaseSummary(
             target.entityId, item.title, item.artist, item.releaseDate, mbid = target.entityId, catalogueOnly = true,
+            fromSubscription = followedArtist != null,
         )
     }
 }
@@ -124,6 +133,86 @@ internal fun homeCatalogueReleaseCards(
 internal fun mergeHomeWeeklyReleases(
     local: List<CoreReleaseSummary>,
     catalogue: List<CoreReleaseSummary>,
-): List<CoreReleaseSummary> = (local + catalogue)
-    .distinctBy { it.mbid ?: it.stableId }
-    .sortedByDescending { it.releaseDateText }
+    followed: List<CoreReleaseSummary> = emptyList(),
+    library: List<CoreReleaseSummary> = emptyList(),
+): List<CoreReleaseSummary> {
+    val subscriptions = followed.distinctBy { it.mbid ?: it.stableId }
+    val owned = if (subscriptions.isEmpty()) emptyMap() else (library + local)
+        .filter { it.mbid != null && !it.catalogueOnly }.associateBy { it.mbid }
+    val preferred = subscriptions.map { card ->
+        owned[card.mbid]?.copy(fromSubscription = true, releaseDateText = card.releaseDateText) ?: card
+    }
+    return (preferred + local + catalogue).distinctBy { it.mbid ?: it.stableId }
+        .sortedByDescending { it.releaseDateText }
+}
+
+/** Re-read membership on return from the artist or another device. Cache public pages only. */
+@Composable
+internal fun rememberFollowedReleases(
+    context: Context, binding: ClientEventBinding?, visible: Boolean, retry: Boolean,
+): List<CoreReleaseSummary> {
+    if (!subscriptionsAvailable || !visible || binding == null) return emptyList()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    return key(binding, retry) {
+        produceState(emptyList<CoreReleaseSummary>(), lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                val server = try {
+                    AutPlayRuntime.serverFeatures(context, binding)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    value = emptyList()
+                    return@repeatOnLifecycle
+                }
+                val artists = try {
+                    PlaybackNetworkPriority.current.afterAudio { server.subscribedArtists() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    value = emptyList()
+                    return@repeatOnLifecycle
+                }
+                val today = LocalDate.now()
+                val profile = binding.serverProfileId.value
+                val dao = AutPlayRuntime.database(context).catalogProjectionDao()
+                val results = linkedMapOf<String, List<CoreReleaseSummary>>()
+                fun snapshot() = results.values.flatten().distinctBy { it.mbid }
+                val due = mutableListOf<String>()
+                fun pageKey(id: String) = "${binding.userId.value}:home-follow-v1:$id"
+                fun cards(doc: JsonObject, id: String) = homeCatalogueReleaseCards(doc, emptySet(), today, id)
+                for (id in artists) {
+                    val page = tryCatalogCache { dao.catalogPage(profile, pageKey(id)) }
+                    val fresh = page != null && runCatching {
+                        val doc = Json.parseToJsonElement(page.document).jsonObject
+                        results[id] = cards(doc, id)
+                        val pending = doc["refreshing"]?.jsonPrimitive?.contentOrNull == "true"
+                        val ttl = if (pending) HOME_PENDING_RELEASE_REFRESH_MS else HOME_RELEASE_REFRESH_MS
+                        System.currentTimeMillis() - page.observedAtMs in 0 until ttl
+                    }.getOrDefault(false)
+                    if (!fresh) due += id
+                }
+                value = snapshot()
+                // One in flight, behind audio. Do not start a coroutine per subscription.
+                for (id in due) {
+                    try {
+                        val doc = PlaybackNetworkPriority.current.afterAudio {
+                            withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { server.artistOverview(id, null) }
+                        } ?: continue
+                        results[id] = cards(doc, id)
+                        value = snapshot()
+                        tryCatalogCache {
+                            dao.putCatalogPage(CatalogPage(profile, pageKey(id), doc.toString(), System.currentTimeMillis()))
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: app.autplay.application.server.ServerFeatureHttpException) {
+                        if (failure.status in listOf(401, 403, 429)) break
+                    } catch (_: Exception) {
+                        // A missing catalogue page cannot suppress another artist.
+                    }
+                }
+                if (due.isNotEmpty()) tryCatalogCache { dao.trimCatalogPages(profile) }
+            }
+        }.value
+    }
+}

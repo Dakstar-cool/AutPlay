@@ -424,8 +424,12 @@ identity is immutable, and locked reads refresh any earlier ORM snapshot. A
 prepared or otherwise unclosed upload execution prevents maintenance even after
 the terminal intent commits. Job state and lease expiry never prove writer exit.
 
-`vault-upload-cleanup` drains pending claims and backfills eligible historical
-terminal uploads. It uses the shared durable maintenance singleton, a retained
+`vault-upload-cleanup` also finds overdue OPEN device uploads without a client
+request, including after device revocation. After locking the upload it rechecks
+the deadline against PostgreSQL time and defers any unclosed writer. Expiration,
+audit and the cleanup claim commit together. Revocation does not shorten the TTL.
+The command drains pending claims and backfills eligible historical terminal
+uploads. It uses the shared durable maintenance singleton, a retained
 child and an exact successful PROCESS_EXIT acknowledgement before completion.
 The global admission lock precedes upload/claim locks in maintenance; the HTTP
 terminal transaction takes upload then claim and never nests the global lock.

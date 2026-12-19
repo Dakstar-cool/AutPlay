@@ -10,6 +10,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.resource_commit_guard import require_device_upload_commit
+from autplay.adapters.postgresql.resource_limits import require_unmeasured_vault
 from autplay.adapters.postgresql.vault_runtime import PostgresVaultRuntime
 from autplay.application.vault_ingest import IngestRepository, IngestSession
 from autplay.domain.auth import Principal
@@ -82,6 +83,12 @@ class SqlAlchemyVaultUnitOfWork:
             raise RuntimeError("unit of work is already finished")
         self._require_session().rollback()
         self._finished = True
+
+    def require_direct_read(self) -> None:
+        require_unmeasured_vault(self._require_session())
+
+    def require_direct_writer(self) -> None:
+        require_unmeasured_vault(self._require_session())
 
     def commit_admitted_upload(
         self,

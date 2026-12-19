@@ -12,11 +12,13 @@ import app.autplay.application.search.VaultSearchResult
 import app.autplay.application.server.ServerRecommendationResult
 import app.autplay.application.recommendation.selectSongRefs
 import app.autplay.application.recommendation.PersonalWaveSession
+import app.autplay.application.recommendation.WheelSelection
 import app.autplay.application.recommendation.WaveActivities
 import app.autplay.application.recommendation.rankActivityTracks
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.P07PayloadCodec
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.dao.WaveRecordingRow
 import app.autplay.data.local.entity.QueueEntryEntity
 import app.autplay.data.local.entity.QueueSnapshotEntity
 import app.autplay.domain.LocalId
@@ -244,6 +246,7 @@ class PlaybackPersistenceRepository(
         snapshotId: String, lastEntry: String, size: Int, binding: ClientEventBinding?, online: Boolean,
         remote: ServerRecommendationResult? = null,
         appendCheck: app.autplay.data.local.WaveAppendCheck? = null,
+        playingEntryId: String? = null, allowRecycling: Boolean = true,
     ): List<QueueEntryEntity> =
         database.withWriteTransaction {
             val dao = database.queueDao()
@@ -284,17 +287,41 @@ class PlaybackPersistenceRepository(
                 )
                 val genre = wave.genre
                 val matching = if (genre == null || candidates.isEmpty()) candidates else {
-                    val eligible = database.trackMetadataDao().forTracks(profile, candidates)
-                        .filter { genre in app.autplay.application.recommendation.HomeWheelRanking.mixTags(it.payloadJson) }
-                        .mapTo(hashSetOf()) { it.localUserTrackRefId }
-                    candidates.filter(eligible::contains)
+                    val eligible = WheelSelection(genre, database.trackMetadataDao().forTracks(profile, candidates))
+                    eligible.order(candidates.filter(eligible::contains))
                 }
                 val ranked = database.rankActivityTracks(profile, genre, matching, now)
                 library.selectSongRefs(profile, ranked, now, wave = true,
                     queued = queued, queueSize = size, balanceArtists = true, generalWave = wave.isGeneral)
                     .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
             }
-            val additions = next.take(minOf(20, MAX_QUEUE_ENTRIES - size)).mapIndexed { index, entry ->
+            val refill = next.ifEmpty {
+                // Exhaust new songs first. The live Media3 position can be ahead of
+                // the persisted checkpoint during a transition or an HTTP request.
+                if (!wave.isGeneral || !allowRecycling || snapshot.shuffleMode != "OFF") return@ifEmpty emptyList()
+                val current = entries.indexOfFirst { it.queueEntryId == (playingEntryId ?: snapshot.currentEntryId) }
+                if (current < 0) return@ifEmpty emptyList()
+                val pending = entries.drop(current).mapNotNull { byRef[it.localUserTrackRefId] }
+                val vault = owner != null && online
+                // Rank by last occurrence, oldest first, even before a listen has been synced.
+                val played = entries.take(current).asReversed().map { it.localUserTrackRefId }
+                    .distinct().asReversed().take(200)
+                suspend fun replay(ids: List<String>, exclude: List<WaveRecordingRow>): List<String> {
+                    if (ids.isEmpty()) return emptyList()
+                    val allowed = library.playbackCandidates(
+                        profile, vault, ids.size, randomOrder = false, includeSyncedCatalog = vault && remote != null,
+                        requireWaveAudio = true, onlyTrackIds = ids,
+                    ).toHashSet()
+                    return library.selectSongRefs(profile, ids.filter(allowed::contains), now, wave = true,
+                        queued = exclude, queueSize = size, generalWave = true)
+                }
+                replay(played, pending).ifEmpty {
+                    // With just one playable song, append one new occurrence at the end.
+                    if (current == entries.lastIndex) replay(listOf(entries[current].localUserTrackRefId), emptyList())
+                    else emptyList()
+                }.map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
+            }
+            val additions = refill.take(minOf(20, MAX_QUEUE_ENTRIES - size)).mapIndexed { index, entry ->
                 queueEntry(snapshotId, entry, size + index, now)
             }
             if (additions.isNotEmpty()) {

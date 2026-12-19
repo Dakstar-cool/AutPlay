@@ -29,7 +29,7 @@ internal class WaveExitReplies(
         val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
         val excluded = body["exclude_recording_ids"]?.jsonArray?.map { it.jsonPrimitive.content }?.toSet()
         return when {
-            "wave_session" in body -> ranking(personal)
+            excluded == null -> ranking(personal)
             excluded == named.toSet() -> {
                 started.countDown()
                 if (!release.await(4, TimeUnit.SECONDS)) return MockResponse().setResponseCode(503)

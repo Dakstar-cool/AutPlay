@@ -9,6 +9,7 @@ from urllib.parse import parse_qs
 
 from autplay.adapters.filesystem import metadata_child
 from autplay.adapters.public_track_metadata import PublicMetadataHttp
+from autplay.domain.web_artwork import BANDCAMP_SEARCH
 
 
 class FixtureHttp(PublicMetadataHttp):
@@ -27,6 +28,18 @@ class FixtureHttp(PublicMetadataHttp):
                 assert fields["client"] == ["fixture-key"] and fields["fingerprint"][0]
                 assert fields["duration"] == ["12"]
                 return json.dumps({"status": "ok", "results": []}).encode()
+            # A recording miss can still trigger cover and portrait searches.
+            # Keep each known empty reply local and reject unexpected requests.
+            endpoint = url.partition("?")[0]
+            if post is None and endpoint == "https://api.deezer.com/search/track":
+                return b'{"data":[]}'
+            if post is None and endpoint == "https://api.music.yandex.net/search":
+                return b'{"result":{"tracks":{"results":[]}}}'
+            if url == BANDCAMP_SEARCH:
+                assert post is not None and json.loads(post)["search_filter"] == "t"
+                return b'{"results":[]}'
+            if post is None and endpoint == "https://archive.org/advancedsearch.php":
+                return b'{"response":{"docs":[]}}'
             raise AssertionError("unexpected fixture request")
 
 

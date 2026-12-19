@@ -22,7 +22,7 @@ from autplay.entrypoints.resource_admission_http import resource_admission_error
 from autplay.entrypoints.resource_io_http import require_resource_io_headers
 from autplay.runtime.http import ApiError
 from autplay.runtime.resource_io_scope import resource_io_scope
-from autplay.runtime.vault_io import VaultIoCoordinator, VaultIoSession
+from autplay.runtime.vault_io import VaultIoCoordinator, VaultIoSession, retry_upload_conflict
 
 _MAX_OBJECT_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_CHUNK_BYTES = 1024 * 1024
@@ -204,10 +204,16 @@ def create_vault_router(
                 _raise_upload_error(error)
             raise
 
+    def after_chunk[T](action: Callable[[], T]) -> T:
+        # Both endpoints run in the sync thread pool. Direct uploads have no retained writer.
+        if coordinator is None:
+            return action()
+        return retry_upload_conflict(action, busy_code="resource_execution_busy")
+
     @router.post("/uploads/{upload_id}/complete", status_code=202, response_model=None)
     def complete_upload(upload_id: UUID, request: Request) -> JSONResponse:
         try:
-            view = service.complete(_principal(request), upload_id)
+            view = after_chunk(lambda: service.complete(_principal(request), upload_id))
         except Exception as error:
             _raise_upload_error(error)
         return JSONResponse(_view_document(view), status_code=202, headers=_no_store())
@@ -223,7 +229,7 @@ def create_vault_router(
     @router.delete("/uploads/{upload_id}", status_code=204, response_model=None)
     def cancel_upload(upload_id: UUID, request: Request) -> Response:
         try:
-            service.cancel(_principal(request), upload_id)
+            after_chunk(lambda: service.cancel(_principal(request), upload_id))
         except Exception as error:
             _raise_upload_error(error)
         return Response(status_code=204, headers=_no_store())

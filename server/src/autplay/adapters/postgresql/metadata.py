@@ -66,6 +66,11 @@ EXPECTED_TABLE_KEYS: tuple[str, ...] = (
     "account.self_device_pairing",
     "account.self_pairing_command",
     "account.self_pairing_rate",
+    "account.dispatch_control",
+    "account.dispatch_pending",
+    "discovery.artist_subscription",
+    "discovery.follow_policy",
+    "discovery.follow_addition",
     "discovery.internet_search",
     "catalog.browse_page",
     "discovery.catalog_download",
@@ -260,6 +265,11 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "account.resource_io_permit": 8,
     "account.resource_io_execution": 20,
     "account.quota_operation_receipt": 9,
+    "account.dispatch_control": 4,
+    "account.dispatch_pending": 6,
+    "discovery.artist_subscription": 4,
+    "discovery.follow_policy": 6,
+    "discovery.follow_addition": 4,
     "discovery.internet_search": 7,
     "discovery.internet_catalogue_context": 6,
     "discovery.internet_search_context": 4,
@@ -463,6 +473,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "internet_search_owner_time",
         "internet_catalogue_context_owner_time",
         "catalog_download_owner_idx",
+        "follow_addition_owner_time",
         "ix_device_user_active",
         "ix_user_session_user_active",
         "ix_enrollment_invitation_user_active",
@@ -603,7 +614,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2169
+EXPECTED_COLUMN_COUNT = 2193
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",

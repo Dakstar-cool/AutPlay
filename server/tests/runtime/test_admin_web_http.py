@@ -203,6 +203,7 @@ class _Views:
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        hide_completed: bool = False,
     ) -> AdminPage:
         del actor, limit, after
         if surface == "sessions":
@@ -233,6 +234,7 @@ class _Commands:
         return {}
 
     cancel_waiting_job = cancel_enrollment_invitation
+    job_selection = cancel_enrollment_invitation
 
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]:
         self.calls.append(command)

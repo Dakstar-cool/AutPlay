@@ -360,6 +360,46 @@ class PortableAccountDataSyncTest {
         assertTrue(ranking.first().isEmpty())
     }
 
+    @Test fun weeklyAndMonthlyLeadersMatchAfterHistoryTransfer() = runBlocking {
+        val account = id(1)
+        val profile = id(2)
+        val destination = id(3)
+        val now = java.time.Instant.parse("2026-03-20T12:00:00Z").toEpochMilli()
+        val week = 7 * 86_400_000L
+        val history = mutableListOf<PortableDataRecord>()
+        suspend fun play(artist: String, ageMs: Long, ms: Long) {
+            val event = id(10 + history.size)
+            val track = id(50 + history.size)
+            val started = now - ageMs
+            db.libraryDao().upsertTrackRef(UserTrackRefEntity(track, null, null, null, "UNRESOLVED",
+                "Track", artist, null, 60_000, null, "CLEAN", 1, 0, 1, 1, null, profile))
+            db.historyDao().insert(ListeningEventEntity(event, track, null, started, ms, 60_000,
+                null, "ORGANIC", "GENERAL", null, "NONE", false, "CLEAN", now, serverProfileId = profile))
+            history += PortableAccountDataCodec.listening(PortableLocalListeningRow(event, null, track,
+                "Track", artist, null, started, ms, 60_000, false, "ORGANIC", "GENERAL", now))
+        }
+        play("Lewis Del Mar", week, 55_000)
+        play("Two", 1, 22_000)
+        play("Two", 2, 23_000)
+        play("Three", 3, 35_000)
+        play("Four", 4, 25_000)
+        play("Five", 5, 15_000)
+        play("Six", 6, 5_000)
+        play("Six", week + 1, 58_000)
+        play("Previous month", 30 * 86_400_000L, 60_000)
+        PortableAccountDataRepository(db).mergeRecords(account, history)
+        val library = CoreProductRepository(db)
+        val weekly = listOf("Lewis Del Mar" to 55_000L, "Two" to 45_000L, "Three" to 35_000L,
+            "Four" to 25_000L, "Five" to 15_000L)
+        val monthly = listOf("Six" to 63_000L) + weekly.take(4)
+        for ((source, owner) in listOf(profile to null, destination to account)) {
+            suspend fun ranking(month: Boolean) = library.mostListenedArtists(source, owner, now, monthly = month)
+                .first().map { it.artistName to it.listenedMs }
+            assertEquals(weekly, ranking(false))
+            assertEquals(monthly, ranking(true))
+        }
+    }
+
     @Test fun libraryRankingUsesOnlyAccountHistoryAndComparesTwoWeeks() = runBlocking {
         val account = id(1)
         val day = 86_400_000L

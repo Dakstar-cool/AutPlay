@@ -106,7 +106,15 @@ class AcquisitionControlService:
                 value = self._read(path)
                 counts = {key: self._number(value.get(key), 0, 10_000) for key in _COUNTS}
                 state = value.get("state")
-                if state not in {"queued", "running", "paused", "finished", "failed"}:
+                if state not in {
+                    "queued",
+                    "running",
+                    "paused",
+                    "finished",
+                    "failed",
+                    "cancelling",
+                    "cancelled",
+                }:
                     raise ValueError("invalid state")
                 raw_error = value.get("last_error")
                 last_error = (
@@ -195,7 +203,18 @@ class AcquisitionControlService:
         if actor.user_id != self._catalogue_owner or actor.role is not AccountRole.OWNER:
             return False
         agent = self._online_agent()
-        return bool(agent and agent.get("catalogue_version") == 1 and self._agent_sources(agent))
+        return bool(
+            agent
+            and all(
+                type(agent.get(key)) is int and agent[key] == 1
+                for key in (
+                    "catalogue_version",
+                    "catalogue_execution_version",
+                    "catalogue_cancel_version",
+                )
+            )
+            and self._agent_sources(agent)
+        )
 
     def submit_catalogue(
         self,
@@ -273,14 +292,29 @@ class AcquisitionControlService:
         if actor.user_id != self._catalogue_owner or actor.role is not AccountRole.OWNER:
             raise WebAdminError("forbidden")
 
+    def catalogue_cancelled(self, actor: Principal, queue: UUID) -> bool:
+        self._require_catalogue_owner(actor)
+        status = self._read(self._root / "status" / f"{queue}.json")
+        if status.get("catalogue") is not True:
+            raise WebAdminError("acquisition_queue_missing")
+        return status.get("state") == "cancelled" and status.get("cancel_version") == 1
+
     def control_catalogue(self, actor: Principal, request: UUID, queue: UUID, action: str) -> None:
         self._require_catalogue_owner(actor)
-        if action not in {"pause", "resume"}:
+        if action not in {"pause", "resume", "cancel"}:
             raise WebAdminError("acquisition_action_invalid")
         status = self._root / "status" / f"{queue}.json"
         if self._read(status).get("catalogue") is not True:
             raise WebAdminError("acquisition_queue_missing")
+        if action != "cancel":
+            self._require_open_queue(queue)
         command = self._root / "requests" / f"{request}.json"
+        if action == "cancel":
+            if self.catalogue_cancelled(actor, queue):
+                return
+            agent = self._online_agent()
+            if not agent or agent.get("catalogue_cancel_version") != 1:
+                raise WebAdminError("acquisition_cancel_unsupported")
         if not (command.exists() or (self._root / "handled" / command.name).exists()):
             self._write_new(
                 command,
@@ -399,12 +433,20 @@ class AcquisitionControlService:
             soundcloud_concurrency=soundcloud_concurrency,
         )
 
+    def _require_open_queue(self, queue_id: UUID) -> None:
+        path = self._root / "status" / f"{queue_id}.json"
+        try:
+            state = self._read(path).get("state")
+        except (OSError, ValueError) as error:
+            raise WebAdminError("acquisition_queue_missing") from error
+        if state in {"cancelling", "cancelled"}:
+            raise WebAdminError("acquisition_action_invalid")
+
     def action(self, actor: WebActor, operation_id: UUID, queue_id: UUID, action: str) -> None:
         self._owner(actor)
         if action not in _ACTIONS:
             raise WebAdminError("acquisition_action_invalid")
-        if not (self._root / "status" / f"{queue_id}.json").is_file():
-            raise WebAdminError("acquisition_queue_missing")
+        self._require_open_queue(queue_id)
         self._write_new(
             self._root / "requests" / f"{operation_id}.json",
             json.dumps(
@@ -424,8 +466,7 @@ class AcquisitionControlService:
         soundcloud_concurrency: int,
     ) -> None:
         self._owner(actor)
-        if not (self._root / "status" / f"{queue_id}.json").is_file():
-            raise WebAdminError("acquisition_queue_missing")
+        self._require_open_queue(queue_id)
         self._number(workers, 1, 4)
         self._number(yt_dlp_concurrency, 1, 2)
         self._number(soundcloud_concurrency, 1, 2)

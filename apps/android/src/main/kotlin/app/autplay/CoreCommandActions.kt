@@ -67,8 +67,9 @@ internal data class CoreCommandActions(
     val startVaultSearchTrack: (String, Set<String>) -> Unit,
     val startArtistTracks: (ArtistPlayback, List<String>) -> Unit,
     val startReleaseEntry: (CoreReleaseDetail, String) -> Unit,
-    val startAlbum: (app.autplay.application.recommendation.AlbumWave, List<String>, suspend () -> List<String>) -> Unit,
-    val startEditionEntry: (Int, suspend () -> List<Pair<String, String>>) -> Unit,
+    val startAlbum: (app.autplay.application.recommendation.AlbumWave, List<Pair<String, String>>,
+        suspend () -> List<Pair<String, String>>) -> Unit,
+    val startEditionEntry: (String, suspend () -> List<Pair<String, String>>) -> Unit,
     val startPlaylistEntry: (String) -> Unit,
     val startShuffledPlaylist: (String) -> Unit,
     val updateLibraryMembership: (String, Boolean) -> Unit,
@@ -177,7 +178,8 @@ internal fun buildCoreCommandActions(
         playbackOwner.dispatch(PlaybackCommand.StartQueue(snapshot))
     }
 
-    fun playCollection(queueType: String, collectionId: String, entryId: String?, loadRows: suspend () -> List<Pair<String, String>>) {
+    fun playCollection(queueType: String, collectionId: String, entryId: String?, album: Boolean = false,
+        loadRows: suspend () -> List<Pair<String, String>>) {
         val actionKey = "play:$queueType:$collectionId:${entryId.orEmpty()}"
         if (!actionGate.begin(actionKey)) return
         val owner = binding()
@@ -188,13 +190,15 @@ internal fun buildCoreCommandActions(
                     val rows = loadRows()
                     val selected = if (entryId == null) 0 else rows.indexOfFirst { it.first == entryId }
                     check(selected in rows.indices)
+                    val snapshot = LocalId.random()
                     val entries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                        rows.map { (_, trackId) ->
-                            NewPlaybackQueueEntry(queueEntryId = LocalId.random(), trackRefId = LocalId(trackId),
+                        rows.map { (slot, trackId) ->
+                            val id = if (album) albumEntryId(snapshot.value, slot) else LocalId.random()
+                            NewPlaybackQueueEntry(queueEntryId = id, trackRefId = LocalId(trackId),
                                 sourceOrigin = queueType, sourceAudioPolicy = "LOCAL_THEN_VAULT")
                         }
                     }
-                    startSelectedQueue(entries, entries[selected], queueType, collectionId, owner, request)
+                    startSelectedQueue(entries, entries[selected], queueType, collectionId, owner, request, snapshot = snapshot)
                 }.onFailure {
                     if (it is CancellationException) throw it
                     if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
@@ -452,11 +456,11 @@ internal fun buildCoreCommandActions(
             }
         },
         startReleaseEntry = { detail, entryId ->
-            val rows = detail.tracks.mapNotNull { row -> row.localUserTrackRefId?.let { row.localReleaseTrackId to it } }
-            if (rows.any { it.first == entryId }) playCollection("LIBRARY", detail.localReleaseId, entryId) { rows }
+            val rows = localAlbumRows(detail.tracks)
+            if (rows.any { it.first == entryId }) playCollection("LIBRARY", detail.localReleaseId, entryId, album = true) { rows }
         },
-        startEditionEntry = { index, rows ->
-            selectedDetail()?.let { target -> playCollection("LIBRARY", target.stableId, index.toString(), rows) }
+        startEditionEntry = { slot, rows ->
+            selectedDetail()?.let { target -> playCollection("LIBRARY", target.stableId, slot, album = true, loadRows = rows) }
         },
         startAlbum = startAlbum@{ album, localTracks, loadEdition ->
             if (!myWaveAllowed() || !actionGate.begin("album-wave")) return@startAlbum
@@ -467,20 +471,22 @@ internal fun buildCoreCommandActions(
                     val edition = try { loadEdition() }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { emptyList() }
-                    val tracks = (edition.ifEmpty { localTracks }).distinct()
-                    val firstPlayable = tracks.indexOfFirst { unavailablePlaybackSource(LocalId(it)) == null }
+                    val rows = edition.ifEmpty { localTracks }
+                    val firstPlayable = rows.indexOfFirst { unavailablePlaybackSource(LocalId(it.second)) == null }
                     if (firstPlayable < 0) {
                         if (playbackSelection.get() == request && binding() == owner) reportError("PLAYBACK_UNAVAILABLE")
                         return@launch
                     }
                     val database = AutPlayRuntime.database(context)
                     val genre = database.trackMetadataDao()
-                        .forTracks(owner?.serverProfileId?.value ?: "legacy-unscoped", tracks.take(100))
+                        .forTracks(owner?.serverProfileId?.value ?: "legacy-unscoped", rows.take(100).map { it.second })
                         .flatMap { app.autplay.application.recommendation.HomeWheelRanking.cardGenres(it.payloadJson) }
                         .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
                     val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL", genre = genre, album = album)
-                    val entries = tracks.drop(firstPlayable).take(1000).map {
-                        NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "LIBRARY", "LOCAL_THEN_VAULT")
+                    val entries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        rows.drop(firstPlayable).take(1000).map { (slot, ref) ->
+                            NewPlaybackQueueEntry(albumEntryId(wave.id.value, slot), LocalId(ref), "LIBRARY", "LOCAL_THEN_VAULT")
+                        }
                     }
                     if (myWaveAllowed()) {
                         startSelectedQueue(entries, entries.first(), "USER", wave.queueContext(owner), owner, request, snapshot = wave.id)

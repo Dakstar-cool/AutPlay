@@ -9,13 +9,17 @@ from math import isfinite
 from uuid import UUID
 
 from autplay.domain.adaptive_recommendations import TemporalEvidence
-from autplay.domain.recommendations import RankedRecommendation
+from autplay.domain.recommendations import (
+    MAX_RECOMMENDATION_SEED,
+    RankedRecommendation,
+    valid_recommendation_seed,
+)
 
 SONA_SID_DEPTH = 3
 SONA_CODEBOOK_SIZE = 32_000
 SONA_MAX_HISTORY_EVENTS = 512
 SONA_MAX_CANDIDATES = 1_024
-SONA_MAX_SEED = (1 << 53) - 1
+SONA_MAX_SEED = MAX_RECOMMENDATION_SEED
 SONA_MAX_GENERATED_CANDIDATES = 128
 SONA_RANKING_HEADS = ("completion", "like", "skip", "pairwise")
 
@@ -131,7 +135,7 @@ class SonaInferenceRequest:
         if (
             self.cutoff_at_ms < 0
             or self.interaction_watermark < 0
-            or not 0 <= self.seed <= SONA_MAX_SEED
+            or not valid_recommendation_seed(self.seed)
         ):
             raise ValueError("Sona request watermark or seed is invalid")
         if len(self.history) > SONA_MAX_HISTORY_EVENTS:

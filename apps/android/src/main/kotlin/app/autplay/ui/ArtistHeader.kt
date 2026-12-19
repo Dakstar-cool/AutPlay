@@ -114,6 +114,13 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
     }
 }
 
+public data class ArtistSubscriptionUi(
+    val subscribed: Boolean,
+    val busy: Boolean,
+    val failed: Boolean,
+    val onClick: () -> Unit,
+)
+
 @Composable
 internal fun ArtistPlaybackControls(
     state: CoreProductDetailUiState,
@@ -122,6 +129,20 @@ internal fun ArtistPlaybackControls(
     artist: app.autplay.application.artist.ArtistSummary? = null,
     artistMbid: String? = null,
 ) {
+    state.artistSubscription?.let { subscription ->
+        androidx.compose.material3.FilledTonalButton(
+            onClick = subscription.onClick,
+            enabled = !subscription.busy,
+            modifier = Modifier.testTag("artist-subscription").semantics { selected = subscription.subscribed },
+        ) {
+            val label = when {
+                subscription.failed -> R.string.artist_subscription_retry
+                subscription.subscribed -> R.string.artist_unsubscribe
+                else -> R.string.artist_subscribe
+            }
+            Text(stringResource(label))
+        }
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         state.collectionLiked?.let { liked ->
             IconButton(onClick = { state.setCollectionLiked(!liked) },

@@ -151,6 +151,8 @@ MEDIA_ERROR_EXIT_CODES = {
     "provider_runtime_unsupported": 25,
     "provider_download_failed": 26,
     "provider_track_policy_rejected": 27,
+    "provider_rate_limited": 28,
+    "provider_network_error": 29,
 }
 
 
@@ -188,19 +190,23 @@ def po_token_url(*, required: bool = False) -> str | None:
 
 def classify_download_error(error: BaseException) -> str:
     message = str(error).lower().replace("\u2019", "'")
+    if getattr(error, "status", None) == 429 or re.search(r"\bhttp(?: error)? 429\b", message):
+        return "provider_rate_limited"
+    token_request = "po token" in message or "pot provider" in message
     if any(
         marker in message
         for marker in (
             "connection refused",
             "connection reset",
+            "incomplete read",
+            "incompleteread",
             "network is unreachable",
             "timed out",
             "temporary failure in name resolution",
             "failed to resolve",
-            "unable to fetch",
         )
-    ):
-        return "provider_token_unavailable"
+    ) or (token_request and "unable to fetch" in message):
+        return "provider_token_unavailable" if token_request else "provider_network_error"
     if any(
         marker in message
         for marker in (
