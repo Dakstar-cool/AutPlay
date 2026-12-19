@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import androidx.compose.ui.graphics.Color
+import androidx.core.graphics.createBitmap
 import app.autplay.ui.player.ArtworkPalette
 import kotlin.math.*
 
@@ -38,7 +39,7 @@ internal class CoverRingMesh(width: Float, height: Float, dark: Boolean, private
     }
     // Compose clips the lazy column just below the app bar. Feather inside that boundary.
     private val topFade = if (expanded) height / target.height() * (if (start) 1f else 1.24f) else 1f
-    private val bitmap = Bitmap.createBitmap(Width, Height, Bitmap.Config.ARGB_8888)
+    private val bitmap = createBitmap(Width, Height, Bitmap.Config.ARGB_8888)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val pixels = IntArray(Width * Height)
     private val warp = FloatArray(Steps)

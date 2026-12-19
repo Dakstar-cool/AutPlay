@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.luminance
+import androidx.core.graphics.createBitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
@@ -61,7 +62,7 @@ private fun readableTint(tint: Color, base: Color, strength: Float, foregrounds:
 internal fun artworkPalette(bitmap: Bitmap): ArtworkPalette? {
     val size = minOf(bitmap.width, bitmap.height)
     val edge = minOf(size, 42)
-    val sample = Bitmap.createBitmap(edge, edge, Bitmap.Config.ARGB_8888)
+    val sample = createBitmap(edge, edge, Bitmap.Config.ARGB_8888)
     val x = (bitmap.width - size) / 2
     val y = (bitmap.height - size) / 2
     Canvas(sample).drawBitmap(bitmap, Rect(x, y, x + size, y + size), Rect(0, 0, edge, edge), Paint(Paint.FILTER_BITMAP_FLAG))
