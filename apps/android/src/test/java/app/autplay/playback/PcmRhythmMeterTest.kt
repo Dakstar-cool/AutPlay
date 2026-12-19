@@ -21,6 +21,21 @@ class PcmRhythmMeterTest {
         return pcm
     }
 
+    @Test fun sevenBandsTrackTheAudibleWindowAndRespectNyquist() {
+        for (rate in listOf(8000, 44100, 48000)) {
+            val meter = PcmRhythmMeter(rate, 2)
+            val tones = listOf(55, 120, 280, 720, 1750, 3300, 11000).filter { it < rate / 2 }
+            meter.record(stereo(*tones.toIntArray(), rate = rate), 0, true)
+            tones.indices.forEach { index ->
+                val bands = requireNotNull(meter.atPosition(index * 100_000L)).bands
+                assertEquals(7, bands.size)
+                assertEquals(index, bands.indices.maxBy { bands[it] })
+                assertTrue(bands[index] > .6f)
+                if (rate == 8000) assertEquals(0f, bands.last())
+            }
+        }
+    }
+
     @Test fun tonesFollowThePlayedHeadAcrossPartialWritesAndSeeks() {
         for (rate in listOf(8_000, 44_100, 48_000, 96_000)) {
             val meter = PcmRhythmMeter(rate, 2)

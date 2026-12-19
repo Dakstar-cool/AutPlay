@@ -3,6 +3,7 @@ package app.autplay.download
 import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -131,7 +132,10 @@ class Media3DownloadRuntimeTest {
     @Test fun serviceStartupRestoresRequestedRoomIntentWithoutAddCommand() =
         verifyServiceRecovery(missingAdd = true)
 
-    private fun verifyServiceRecovery(missingAdd: Boolean) = runBlocking<Unit> {
+    @Test fun serviceStartupRestoresPausedRoomIntentWithoutStartingTheTransfer() =
+        verifyServiceRecovery(missingAdd = true, paused = true)
+
+    private fun verifyServiceRecovery(missingAdd: Boolean, paused: Boolean = false) = runBlocking<Unit> {
         stopDownloadServiceAndClearHelper()
         val directory = File(context.cacheDir, "p08-service-download-${System.nanoTime()}").apply { mkdirs() }
         val databaseProvider = StandaloneDatabaseProvider(context)
@@ -168,7 +172,7 @@ class Media3DownloadRuntimeTest {
                 desiredStorageClass = "PROACTIVE_CACHE",
                 qualityPolicy = "DIRECT_ORIGINAL",
                 sourcePolicy = "VAULT_ONLY",
-                state = "REQUESTED",
+                state = if (paused) "PAUSED" else "REQUESTED",
                 failureCode = null,
                 createdAtMs = 1,
                 updatedAtMs = 1,
@@ -192,7 +196,7 @@ class Media3DownloadRuntimeTest {
                 // Simulate process death after the Room write but before dispatching ADD.
                 await("empty Media3 index initialization") { onMain { manager.isInitialized } }
                 recoveryIndex.getDownloads().use { assertTrue("expected an empty index", !it.moveToNext()) }
-                assertEquals("REQUESTED", database.localAudioDao().downloadIntent(intentId)?.state)
+                assertEquals(if (paused) "PAUSED" else "REQUESTED", database.localAudioDao().downloadIntent(intentId)?.state)
             } else {
                 val request = DownloadRequest.Builder(intentId, Uri.parse("test://audio/service"))
                     .setMimeType(MimeTypes.AUDIO_MPEG)
@@ -205,6 +209,16 @@ class Media3DownloadRuntimeTest {
             // This is the public Media3 service command path used after a service/process restart.
             // The test never resumes the DownloadManager directly or completes the download itself.
             DownloadService.sendResumeDownloads(context, AutPlayDownloadService::class.java, false)
+            if (paused) {
+                val index = requireNotNull(recoveryIndex)
+                await("restored paused download") { index.getDownload(intentId)?.state == Download.STATE_STOPPED }
+                val restored = requireNotNull(index.getDownload(intentId))
+                assertTrue(restored.stopReason != Download.STOP_REASON_NONE)
+                assertEquals(0L, restored.bytesDownloaded)
+                assertEquals(1L, sourceFactory.interrupted.count)
+                assertEquals("PAUSED", database.localAudioDao().downloadIntent(intentId)?.state)
+                return@runBlocking
+            }
             assertTrue("download did not resume through DownloadService", terminal.await(30, TimeUnit.SECONDS))
             await("Room completion reconciliation") {
                 runBlocking { database.localAudioDao().downloadIntent(intentId)?.state == "COMPLETED" }
@@ -223,12 +237,45 @@ class Media3DownloadRuntimeTest {
             MediaDownloadComponents.replaceForTests(previous)
             onMain { manager.release() }
             recoveryIndex?.removeDownload(intentId)
+            if (paused) {
+                val row = requireNotNull(database.localAudioDao().downloadIntent(intentId))
+                database.localAudioDao().upsertDownloadIntent(row.copy(state = "CANCELLED", failureCode = "CANCELED"))
+            }
             executor.shutdownNow()
             streamCache.release()
             cache.release()
             databaseProvider.close()
             streamDirectory.deleteRecursively()
             directory.deleteRecursively()
+        }
+    }
+
+    @Test fun repeatedRequestBeforeFirstCallbackDoesNotRestartMedia3() = runBlocking<Unit> {
+        val actions = mutableListOf<String?>()
+        val recorder = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun startService(service: Intent): ComponentName? {
+                actions.add(service.action)
+                return service.component
+            }
+        }
+        val db = AutPlayRuntime.database(context)
+        val repository = app.autplay.application.download.DownloadIntentRepository(recorder, db)
+        val trackRef = app.autplay.domain.LocalId.random()
+        val profile = app.autplay.domain.ServerProfileId(UUID.randomUUID().toString())
+        val variant = UUID.randomUUID().toString()
+        db.libraryDao().upsertTrackRef(track(trackRef.value))
+        onMain { MediaDownloadComponents.get(context) }
+        suspend fun request() = repository.requestVaultDownload(
+            trackRef, profile, variant, DownloadStorageClass.USER_DOWNLOAD, 1, 64 * 1024L,
+        )
+        val first = request()
+        try {
+            assertEquals("REQUESTED", first.state)
+            assertEquals(first.downloadIntentId, request().downloadIntentId)
+            assertEquals(listOf(DownloadService.ACTION_ADD_DOWNLOAD, DownloadService.ACTION_INIT), actions)
+        } finally {
+            repository.cancel(first.downloadIntentId, profile.value, 2)
         }
     }
 

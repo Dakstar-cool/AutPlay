@@ -111,6 +111,15 @@ class PlaylistBrowseRoomTest {
                     visible?.entries?.first()?.localPlaylistEntryId)
                 screen.updatePlaylistViewport(ids[210].value, 210, 218)
                 assertNotNull("Scrolling must load the requested page during sync", awaitPage(ids[210]))
+                sync.cancelAndJoin()
+                db.libraryDao().upsertTrackRef(row.copy(rawTitle = "Final title"))
+                val title = withContext(Dispatchers.Main) {
+                    withTimeoutOrNull(9_000) {
+                        while (screen.playlist?.rowsById?.get(ids[210].value)?.title != "Final title") delay(20)
+                        screen.playlist?.rowsById?.get(ids[210].value)?.title
+                    }
+                }
+                assertEquals("Final title", title)
             } finally {
                 sync.cancelAndJoin()
                 collection.cancelAndJoin()

@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse, Response
 
 from autplay.application.auth import AuthService
 from autplay.domain.auth import (
+    AccessAuthenticationUnavailableError,
     AccountReauthenticationRequiredError,
     InvalidAccessTokenError,
     InvalidRefreshTokenError,
@@ -118,7 +119,10 @@ def create_auth_router(service: AuthService) -> APIRouter:
 
 
 def bearer_authentication(
-    service: AuthService, *, allow_music_reset: bool = False
+    service: AuthService,
+    *,
+    allow_music_reset: bool = False,
+    unavailable_error: Callable[[], ApiError] | None = None,
 ) -> Callable[[Request], None]:
     """Return the shared fail-closed Bearer dependency for protected routers."""
 
@@ -153,6 +157,10 @@ def bearer_authentication(
             if callable(decode_access):
                 claims = decode_access(credential)
                 request.state.access_token_id = claims.token_id
+        except AccessAuthenticationUnavailableError:
+            if unavailable_error is not None:
+                raise unavailable_error() from None
+            raise _access_error() from None
         except InvalidAccessTokenError as error:
             raise _access_error() from error
 

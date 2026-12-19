@@ -1,34 +1,33 @@
 package app.autplay.ui
 
 import androidx.annotation.StringRes
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import app.autplay.application.recommendation.HomeWheelTags
+import app.autplay.application.recommendation.NamedWaveMix
 import app.autplay.R
 import app.autplay.application.recommendation.HomeWheelMix
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -56,9 +55,26 @@ private val cards = listOf(
     WaveChoice("classical", R.string.home_wheel_classical, Color(0xFF635380)),
 ).associateBy(WaveChoice::id)
 
+private val namedCards = listOf(
+    WaveChoice(NamedWaveMix.Groove.key, R.string.home_wheel_groove, Color(0xFF923852)),
+    WaveChoice(NamedWaveMix.Reading.key, R.string.home_wheel_reading, Color(0xFF335D61)),
+).filter { it.id in NamedWaveMix.available }.associateBy(WaveChoice::id)
+
 @Composable
 internal fun homeWaveGenreLabel(genre: String): String? =
-    cards[genre]?.label?.let { stringResource(it) } ?: HomeWheelTags.customLabel(genre)
+    (cards[genre] ?: namedCards[genre])?.label?.let { stringResource(it) } ?: HomeWheelTags.customLabel(genre)
+
+internal fun namedWaveSearchIndex(context: android.content.Context): Map<String, List<String>> {
+    if (NamedWaveMix.available.isEmpty()) return emptyMap()
+    val languages = AppLanguage.entries.map { app.autplay.localizedAppContext(context, it) }
+    return NamedWaveMix.available.mapValues { (key, mix) ->
+        val aliases = when (mix) {
+            NamedWaveMix.Groove -> R.array.home_wheel_groove_aliases
+            NamedWaveMix.Reading -> R.array.home_wheel_reading_aliases
+        }
+        languages.flatMap { listOf(it.getString(namedCards.getValue(key).label)) + it.resources.getStringArray(aliases) }
+    }
+}
 
 private val genreTints = cards.values.map(WaveChoice::tint)
 private const val WheelStart = Int.MAX_VALUE / 2
@@ -89,39 +105,61 @@ internal fun HomeWaveWheel(
     LaunchedEffect(wheel.isScrollInProgress) {
         if (frozen == null && wheel.isScrollInProgress) frozen = order.toList()
     }
+    val signs = rememberPulseSigns()
+    val dark = MaterialTheme.colorScheme.background.luminance() < .5f
+    val symbols = remember(choices, signs, mixes) {
+        signs.wheelSymbols(choices, mixes)
+    }
+    // Distinct mixes can share the same intersection. Keep their original names in that case.
+    val uniqueTitles = remember(symbols) {
+        symbols.values.filterNotNull().groupingBy { it.title }.eachCount().filterValues { it == 1 }.keys
+    }
+    val colors = remember(choices, symbols, dark) {
+        choices.map { id ->
+            val base = symbols[id]?.tint ?: (cards[id] ?: namedCards[id])?.tint
+                ?: genreTints[Math.floorMod(id.hashCode(), genreTints.size)]
+            base.wheelTone(dark)
+        }
+    }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val width = maxWidth.coerceAtMost(480.dp) * .38f
+        BoxWithConstraints(Modifier.widthIn(max = 510.dp).fillMaxWidth()) {
+            val width = maxWidth / 3
+            val unit = width / 135
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            PulseRibbon(colors, playing, Modifier.fillMaxWidth().height(unit * 100)
+                .graphicsLayer { scaleX = if (rtl) -1f else 1f }) {
+                val stride = wheel.layoutInfo.visibleItemsInfo.firstOrNull()?.size ?: 1
+                Math.floorMod(wheel.firstVisibleItemIndex - WheelStart, choices.size) +
+                    wheel.firstVisibleItemScrollOffset.toFloat() / stride.coerceAtLeast(1)
+            }
             LazyRow(
                 state = wheel, flingBehavior = rememberSnapFlingBehavior(wheel),
                 modifier = Modifier.fillMaxWidth().testTag("home-wave-wheel"),
-                contentPadding = PaddingValues(horizontal = (maxWidth - width) / 2, vertical = 22.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = (maxWidth - width) / 2),
             ) {
                 items(Int.MAX_VALUE) { index ->
                     val id = idAt(index)
-                    val tint = cards[id]?.tint ?: genreTints[Math.floorMod(id.hashCode(), genreTints.size)]
                     val selected = index == centerIndex
                     val mix = mixes[id]
                     val playSelected = selected && mix != null
-                    val playbackLift by animateFloatAsState(
-                        targetValue = if (selected && playing && id == playingGenre) 1f else 0f,
-                        animationSpec = tween(if (animateScroll) 280 else 0),
-                        label = "wave-wheel-playing",
-                    )
-                    Box(
+                    val tint = colors[Math.floorMod(index - WheelStart, colors.size)]
+                    val symbol = symbols[id]
+                    val name = homeWaveGenreLabel(id).orEmpty()
+                    val title = symbol?.takeIf { '+' in it.key && it.title in uniqueTitles }?.title ?: name
+                    Column(
                         Modifier.width(width).graphicsLayer {
                             val layout = wheel.layoutInfo
                             val cell = layout.visibleItemsInfo.firstOrNull { it.index == index }
                             val middle = (layout.viewportStartOffset + layout.viewportEndOffset) * .5f
-                            val distance = if (cell == null) 0f else ((cell.offset + cell.size * .5f - middle) / size.width).coerceIn(-1.5f, 1.5f)
-                            rotationZ = distance * 8f
-                            translationY = (abs(distance) * 14f - playbackLift * 4f).dp.toPx()
-                            scaleX = 1f - abs(distance) * .09f + playbackLift * .035f
+                            val d = if (cell == null) 0f else (cell.offset + cell.size * .5f - middle) / size.width
+                            val side = abs(d).coerceAtMost(1f)
+                            rotationZ = d * (if (rtl) -3f else 3f)
+                            translationY = side * (unit * 16).toPx()
+                            scaleX = 1f - side * .17f
                             scaleY = scaleX
-                        }.clip(CircleShape)
-                            .background(Brush.linearGradient(listOf(tint, Color(0xFF242230)), start = Offset.Zero))
-                            .then(if (selected) Modifier.border(2.dp, lerp(tint, Color.White, .5f), CircleShape) else Modifier)
+                            alpha = 1f - side * .32f
+                        }
+                            .semantics { if (title != name) stateDescription = name }
                             .selectable(
                                 selected = selected,
                                 enabled = !playSelected || playbackAllowed,
@@ -137,16 +175,21 @@ internal fun HomeWaveWheel(
                                     }
                                 },
                             )
-                            .heightIn(min = 84.dp).padding(horizontal = 6.dp, vertical = 14.dp),
-                        contentAlignment = Alignment.Center,
+                            .heightIn(min = 96.dp).padding(top = unit * 30, bottom = 22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text(homeWaveGenreLabel(id).orEmpty(), style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, color = Color.White)
+                        PulseSymbol(symbol, tint, Modifier.size(unit * 28))
+                        Spacer(Modifier.height(8.dp))
+                        Text(title, style = MaterialTheme.typography.titleSmall,
+                            fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (playing && id == playingGenre) FontWeight.Bold else FontWeight.SemiBold,
+                            textAlign = TextAlign.Center, color = if (selected) tint else MaterialTheme.colorScheme.onSurface)
                     }
                 }
             }
         }
         val center = idAt(centerIndex ?: WheelStart)
+        val sign = symbols[center]
         if (mixes[center] == null) {
             Text(
                 stringResource(R.string.home_wheel_unavailable),
@@ -154,6 +197,23 @@ internal fun HomeWaveWheel(
                 style = MaterialTheme.typography.bodySmall,
                 textAlign = TextAlign.Center,
             )
+        } else if (sign != null && '+' in sign.key) {
+            val labels = sign.key.split('+').map { key ->
+                signs[key]?.title ?: otherGenreName(key)
+            }
+            val prefix = if (sign.title in uniqueTitles) "" else sign.title + " · "
+            Text(prefix + labels.joinToString(" + "), Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
+        } else {
+            Text(stringResource(R.string.home_pulse_hint), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
         }
     }
+}
+
+@Composable
+private fun otherGenreName(key: String): String {
+    val index = listOf("ambient", "blues", "country", "folk", "latin", "metal", "reggae", "rnb")
+        .indexOf(key.substringAfter(':'))
+    return androidx.compose.ui.res.stringArrayResource(R.array.pulse_genres).getOrNull(index) ?: key.substringAfter(':')
 }

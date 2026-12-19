@@ -2,24 +2,18 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
-from typing import ClassVar
 
-_OPAQUE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
-
-
-class VaultError(RuntimeError):
-    """Base class for expected Vault failures safe to map to API errors."""
-
-    code: ClassVar[str] = "vault_error"
-
-    def __init__(self) -> None:
-        super().__init__(self.code)
-
-
-class InvalidStorageKeyError(VaultError):
-    code = "invalid_storage_key"
+from .vault_rules import (
+    InvalidStorageKeyError,
+    StagedFileNotFoundError,
+    StorageOperationError,
+    StorageSafetyError,
+    VaultError,
+    check_limits,
+    check_range,
+    check_storage_key,
+)
 
 
 class UploadOffsetError(VaultError):
@@ -34,22 +28,10 @@ class UploadLimitError(VaultError):
     code = "upload_limit_exceeded"
 
 
-class StorageSafetyError(VaultError):
-    code = "vault_storage_unsafe"
-
-
-class StorageOperationError(VaultError):
-    code = "vault_storage_unavailable"
-
-
 class VaultCapacityError(VaultError):
     """The configured free-space reserve would be violated by an upload."""
 
     code = "vault_capacity_low"
-
-
-class StagedFileNotFoundError(VaultError):
-    code = "staged_file_not_found"
 
 
 class ImmutableObjectConflictError(VaultError):
@@ -79,8 +61,7 @@ class OpaqueStorageKey:
     value: str
 
     def __post_init__(self) -> None:
-        if _OPAQUE_KEY.fullmatch(self.value) is None:
-            raise InvalidStorageKeyError()
+        check_storage_key(self.value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,18 +91,9 @@ class VaultLimits:
     io_block_bytes: int = 128 * 1024
 
     def __post_init__(self) -> None:
-        if (
-            min(
-                self.max_object_bytes,
-                self.max_chunk_bytes,
-                self.max_chunks,
-                self.io_block_bytes,
-            )
-            < 1
-        ):
-            raise ValueError("Vault limits must be positive")
-        if self.max_chunk_bytes > self.max_object_bytes:
-            raise ValueError("chunk limit cannot exceed object limit")
+        check_limits(
+            self.max_object_bytes, self.max_chunk_bytes, self.max_chunks, self.io_block_bytes
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,8 +128,7 @@ class ByteRange:
     end: int
 
     def __post_init__(self) -> None:
-        if self.start < 0 or self.end < self.start:
-            raise ValueError("invalid inclusive byte range")
+        check_range(self.start, self.end)
 
     @property
     def length(self) -> int:

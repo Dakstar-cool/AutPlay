@@ -851,6 +851,7 @@ class _DirectVaultHttpService:
         if self._storage.available_bytes() - expected_size < self._minimum_free_bytes:
             raise VaultCapacityError()
         with self._uows() as unit:
+            unit.require_direct_writer()
             service = VaultUploadService(
                 repository=unit.vault,
                 limits=self._limits,
@@ -900,6 +901,7 @@ class _DirectVaultHttpService:
         payload_sha256: str,
     ) -> int:
         with self._uows() as unit:
+            unit.require_direct_writer()
             service = VaultUploadService(
                 repository=unit.vault,
                 limits=self._limits,
@@ -928,6 +930,7 @@ class _DirectVaultHttpService:
         if self._storage.available_bytes() < self._minimum_free_bytes:
             raise VaultCapacityError()
         with self._uows() as unit:
+            unit.require_direct_writer()
             service = VaultUploadService(
                 repository=unit.vault,
                 limits=self._limits,
@@ -1067,9 +1070,13 @@ class _StreamLookup:
             sessionmaker(engine, class_=Session, expire_on_commit=False)
         )
 
-    def resolve(self, principal: Principal, audio_variant_id: UUID) -> AuthorizedStream:
+    def resolve(
+        self, principal: Principal, audio_variant_id: UUID, *, direct_read: bool = False
+    ) -> AuthorizedStream:
         with self._uows() as unit:
             resolved = unit.vault.resolve_stream(_vault_principal(principal), audio_variant_id)
+            if direct_read:
+                unit.require_direct_read()
             unit.commit()
         return AuthorizedStream(
             storage_key=resolved.storage_key,

@@ -62,6 +62,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         raise ResourceAdmissionError("metadata_budget_unconfigured")
                 sys.stdout.write('{"status":"ready","service":"autplay-worker-metadata"}\n')
             return result
+        with sessions.begin() as session:
+            if internal_io_policy(session).workload_version < 2:
+                raise ResourceAdmissionError("metadata_budget_unconfigured")
         runtime = MetadataWorkerRuntime(
             settings,
             sessions,
@@ -90,14 +93,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if namespace.once:
             if not process_stop.is_set():
-                service.enqueue_missing(limit=100)
+                service.enqueue_missing(limit=10)
             if not process_stop.is_set():
                 worker.run_once()
         else:
             run_cpu_worker(
                 worker,
                 process_stop,
-                discovery_dispatch=lambda: service.enqueue_missing(limit=100),
+                discovery_dispatch=lambda: service.enqueue_missing(limit=10),
                 cleanup_interval=timedelta(minutes=5),
             )
     except (DeletionEvidenceError, TrainingConsentEvidenceError) as privacy_error:

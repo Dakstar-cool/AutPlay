@@ -12,7 +12,9 @@ from uuid import UUID, uuid5
 from sqlalchemy import DateTime, and_, cast, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
+from autplay.adapters.postgresql.dispatch_limits import background_allowed
 from autplay.adapters.postgresql.models import (
     AudioVariantRow,
     CatalogDownloadRow,
@@ -31,11 +33,13 @@ from autplay.application.acquisition_control import (
     AcquisitionControlService,
     CatalogueAcquisitionTrack,
 )
+from autplay.application.acquisition_progress import cancel_consumers, cancellation_pending
 from autplay.application.catalogue_context import (
     CatalogueContextService,
     catalogue_track_ref,
     check_catalogue_selection_rate,
 )
+from autplay.application.discography import advance_discography
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.music_library import MusicError
@@ -49,6 +53,7 @@ from autplay.domain.catalogue_context import (
 )
 from autplay.domain.music_discovery import song_version, source_title
 from autplay.domain.track_metadata import version_markers
+from autplay.domain.vault import VaultError
 from autplay.domain.web_admin import WebAdminError
 
 _ACTIVE_PHASES = frozenset({"discovery", "inspect", "downloading"})
@@ -112,9 +117,20 @@ class CatalogDownloads:
         self.catalogue_acquisition = catalogue_acquisition
 
     def preview(
-        self, actor: Principal, operation: UUID, kind: str, target: UUID, alternatives: bool
+        self,
+        actor: Principal,
+        operation: UUID,
+        kind: str,
+        target: UUID,
+        alternatives: bool,
+        *,
+        deep_check: bool = False,
     ) -> dict[str, Any]:
         scope = {"kind": kind, "id": str(target), "alternatives": alternatives}
+        if deep_check:
+            if kind != "artist":
+                raise MusicError("catalog_download_target_invalid", "Expected an artist.", 422)
+            scope["deep_check"] = True
         if kind not in {"artist", "release", "recording"}:
             raise MusicError("catalog_download_target_invalid", "Unknown catalogue target.", 422)
         with self.sessions.begin() as session:
@@ -132,6 +148,10 @@ class CatalogDownloads:
                     "step": "all_recordings" if kind == "artist" else kind,
                     "poll": 0,
                 }
+                if kind == "artist" and isinstance(
+                    getattr(self.discovery, "page_cache", None), CatalogPageCache
+                ):
+                    state["step"] = "discography"
                 row = CatalogDownloadRow(
                     operation_id=operation, user_id=actor.user_id, document=state
                 )
@@ -165,10 +185,30 @@ class CatalogDownloads:
             row = session.scalar(query if action == "status" else query.with_for_update())
             if row is None:
                 raise MusicError("catalog_download_missing", "The download is unavailable.", 404)
-            if action == "status":
-                return self._view(row)
             state = deepcopy(row.document)
             phase = state["phase"]
+            if phase == "cancelling":
+                if action == "status":
+                    row = session.execute(
+                        query.with_for_update().execution_options(populate_existing=True)
+                    ).scalar_one()
+                    state = deepcopy(row.document)
+                self._confirm_cancel(session, actor, operation, state)
+                if state != row.document:
+                    row.document, row.updated_at = state, datetime.now(UTC)
+                return self._view(row, state)
+            if action == "status":
+                for item in state["recordings"].values():
+                    if item["state"] == "queued" and item.get("acquisition"):
+                        acquisition = session.get(InternetAcquisitionRow, UUID(item["acquisition"]))
+                        if acquisition and acquisition.user_id == actor.user_id:
+                            status = self.sources._status_view(session, acquisition)
+                            if status["state"] in {"READY", "FAILED"}:
+                                item.update(
+                                    state="vault" if status["state"] == "READY" else "failed",
+                                    reason=status.get("error_code"),
+                                )
+                return self._view(row, state)
             if action in {"pause", "resume", "cancel"}:
                 if action == "pause" and phase in _ACTIVE_PHASES | {"preview"}:
                     state.update(phase="paused", resume_phase=phase)
@@ -180,13 +220,25 @@ class CatalogDownloads:
                     state["phase"] = resumed
                 elif action == "cancel" and phase not in {"cancelled", "complete"}:
                     state.pop("resume_phase", None)
-                    state["phase"] = "cancelled"
-                if state["phase"] in {"paused", "cancelled"}:
+                    state["phase"] = "cancelling"
+                    state["cancel_jobs"] = cancel_consumers(
+                        session,
+                        actor.user_id,
+                        operation,
+                        {
+                            UUID(item["acquisition"])
+                            for item in state["recordings"].values()
+                            if item.get("acquisition") and item["state"] == "queued"
+                        },
+                    )
+                if state["phase"] in {"paused", "cancelling", "cancelled"}:
                     state.pop("queued_at", None)
                     state.pop("retry_at", None)
                     state.pop("wait_reason", None)
                 if phase != state["phase"] and state.get("operator_submitted"):
                     self._control_operator(actor, operation, state, action)
+                if state["phase"] == "cancelling":
+                    self._confirm_cancel(session, actor, operation, state)
             elif action == "start":
                 if phase == "preview":
                     _acquire_sync_owner_publish_lock(session, actor.user_id)
@@ -231,7 +283,9 @@ class CatalogDownloads:
             )
         phase = state["phase"]
         try:
-            if phase == "discovery":
+            if phase == "discovery" and state["step"] == "discography":
+                advance_discography(session, self.discovery, actor, state, now, self._add)
+            elif phase == "discovery":
                 self._discover(actor, state)
             elif phase == "inspect":
                 self._inspect(actor, row.operation_id, state)
@@ -240,6 +294,10 @@ class CatalogDownloads:
                 if wait is not None:
                     reason, seconds = wait
                     return self._wait(state, seconds, datetime.now(UTC), reason)
+        except VaultError as error:
+            raise MusicError(
+                "vault_unavailable", "Vault is unavailable.", 503, retryable=True
+            ) from error
         except MusicError as error:
             fallback = _QUEUE_WAIT_ERRORS.get(error.code)
             if not bulk or not error.retryable or fallback is None:
@@ -279,6 +337,8 @@ class CatalogDownloads:
             )
             is not None
         ):
+            return False
+        if not background_allowed(session, 2):
             return False
         # A waiter that yields must not briefly lock out the operation it is yielding to.
         owner_lock = func.hashtextextended(f"catalog-download-turn:{row.user_id}", 0)
@@ -630,7 +690,11 @@ class CatalogDownloads:
         if cache is not None and offset < len(recordings):
             keys = sorted(recordings)[offset : offset + _VAULT_BATCH_SIZE]
             batch = [key for key in keys if recordings[key]["state"] == "pending"]
-            for key in cache.available_recordings(actor.user_id, batch):
+            if state.get("step") == "discography":
+                visible, _ = cache.download_availability(actor.user_id, batch)
+            else:
+                visible = set(cache.available_recordings(actor.user_id, batch))
+            for key in visible:
                 recordings[key]["state"] = "vault"
             state["vault_scan_offset"] = offset + len(keys)
             return
@@ -744,7 +808,14 @@ class CatalogDownloads:
                 .limit(1)
             ).first()
             if prior:
-                status = self.sources.status(actor, prior.acquisition_id)
+                status = self.sources.status(
+                    actor, prior.acquisition_id, catalog_operation=operation
+                )
+                if status["state"] == "READY" and state.get("step") == "discography":
+                    # An old receipt alone cannot establish current owner access or file presence.
+                    assert cache is not None
+                    if mbid not in cache.download_availability(actor.user_id, [mbid])[0]:
+                        return
                 if status["state"] != "FAILED":
                     item.update(
                         state="vault" if status["state"] == "READY" else "queued",
@@ -764,6 +835,24 @@ class CatalogDownloads:
             card.duration_ms or 0,
         )
 
+    def _confirm_cancel(
+        self, session: Session, actor: Principal, operation: UUID, state: dict[str, Any]
+    ) -> None:
+        if cancellation_pending(session, actor.user_id, state.get("cancel_jobs", [])):
+            return
+        if state.get("operator_cancel_pending"):
+            control = self.catalogue_acquisition
+            try:
+                if not control or not control.catalogue_cancelled(
+                    actor, uuid5(operation, "catalogue-acquisition-v1")
+                ):
+                    return
+            except OSError, ValueError, WebAdminError:
+                return
+        state.pop("operator_cancel_pending", None)
+        state.pop("cancel_jobs", None)
+        state["phase"] = "cancelled"
+
     def _control_operator(
         self,
         actor: Principal,
@@ -772,18 +861,23 @@ class CatalogDownloads:
         action: str,
     ) -> None:
         control = self.catalogue_acquisition
-        if control is None or not any(
-            item.get("operator_card") for item in state["recordings"].values()
-        ):
+        if not any(item.get("operator_card") for item in state["recordings"].values()):
             return
+        if control is None:
+            raise MusicError(
+                "catalog_download_control_unavailable",
+                "The source queue is unavailable.",
+                503,
+                retryable=True,
+            )
         sequence = int(state.get("operator_control_sequence", 0)) + 1
         queue = uuid5(operation, "catalogue-acquisition-v1")
         try:
             control.control_catalogue(
                 actor,
-                uuid5(queue, f"control:{sequence}"),
+                uuid5(queue, "cancel:v1" if action == "cancel" else f"control:{sequence}"),
                 queue,
-                "resume" if action == "resume" else "pause",
+                action,
             )
         except (OSError, ValueError, WebAdminError) as error:
             raise MusicError(
@@ -792,6 +886,8 @@ class CatalogDownloads:
                 503,
                 retryable=True,
             ) from error
+        if action == "cancel":
+            state["operator_cancel_pending"] = True
         state["operator_control_sequence"] = sequence
 
     def _operator_pass(self, actor: Principal, operation: UUID, state: dict[str, Any]) -> bool:
@@ -1000,6 +1096,7 @@ class CatalogDownloads:
                     item["candidate"],
                     recording_mbid=UUID(source_mbid),
                     bulk=bulk,
+                    catalog_operation=operation,
                 )
             except MusicError as exc:
                 if exc.code == "music_search_expired":
@@ -1051,8 +1148,8 @@ class CatalogDownloads:
         )
 
     @staticmethod
-    def _view(row: CatalogDownloadRow) -> dict[str, Any]:
-        state = row.document
+    def _view(row: CatalogDownloadRow, state: dict[str, Any] | None = None) -> dict[str, Any]:
+        state = row.document if state is None else state
         items = state["recordings"]
         counts = dict.fromkeys(("pending", "vault", "queued", "available", "missing", "failed"), 0)
         for item in items.values():
@@ -1063,6 +1160,8 @@ class CatalogDownloads:
             if retry_at
             else 0
         )
+        if state["phase"] == "cancelling":
+            retry_after = 10
         wait_reason = state.get("wait_reason") if retry_after > 0 else None
         source_progress = state.get("source_progress") if state["phase"] == "downloading" else None
         if (
@@ -1078,6 +1177,7 @@ class CatalogDownloads:
             **({"wait_reason": wait_reason} if wait_reason else {}),
             **({"source_progress": source_progress} if source_progress else {}),
             "phase": state["phase"],
+            **({"discography": state["comparison"]} if "comparison" in state else {}),
             "counts": counts,
             "total": len(items),
             "scope": state["scope"],

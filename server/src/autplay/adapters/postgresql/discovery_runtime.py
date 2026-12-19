@@ -27,6 +27,7 @@ from autplay.domain.discovery import (
     DiscoveryEvidence,
     ProviderArtistTracks,
 )
+from autplay.domain.dispatch import ingest_priority
 from autplay.domain.import_identity import (
     CANDIDATE_GENERATION_VERSION,
     FEATURE_EXTRACTOR_VERSIONS,
@@ -461,6 +462,7 @@ class PostgresBulkDiscoveryRepository:
                 authorization,
                 operation_id=operation_id,
                 now=datetime.now(UTC),
+                bulk=True,
             )
             queued += 1
         operation.queued_count = queued
@@ -992,11 +994,15 @@ class PostgresBulkDiscoveryRepository:
             NAMESPACE_URL,
             f"autplay:a1c-provider-upload-v1:{attempt.acquisition_attempt_id}",
         )
+        # Automatic and old, unclassified attempts never inherit an interactive slot.
+        weight = None
+        if attempt.origin == "MANUAL" and attempt.job_id is not None:
+            weight = self._session.get_one(JobRow, attempt.job_id).priority
         ingest_job = PostgresJobRepository(self._session).enqueue(
             EnqueueJob(
                 key=JobKey("vault.ingest", 1),
                 user_id=owner_user_id,
-                priority=3,
+                priority=ingest_priority(weight),
                 payload={"upload_session_id": str(upload_id)},
                 idempotency_scope="vault.ingest",
                 idempotency_key=str(upload_id),
@@ -1426,6 +1432,7 @@ class PostgresBulkDiscoveryRepository:
         *,
         operation_id: UUID,
         now: datetime,
+        bulk: bool = False,
     ) -> AcquisitionAttemptRow:
         """Create a fresh manual lineage without reviving a terminal automatic attempt."""
 
@@ -1476,7 +1483,7 @@ class PostgresBulkDiscoveryRepository:
             EnqueueJob(
                 key=DISCOVERY_ACQUIRE_JOB,
                 user_id=candidate.user_id,
-                priority=4,
+                priority=3 if bulk else 2,
                 payload={"candidate_id": str(candidate.candidate_id)},
                 idempotency_scope=f"discovery.acquire:{candidate.user_id}",
                 idempotency_key=str(attempt.acquisition_attempt_id),

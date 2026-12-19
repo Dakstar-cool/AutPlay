@@ -57,7 +57,7 @@ class HomePlaybackHeroTest {
     @get:Rule
     val composeRule = createComposeRule()
 
-    @Test fun ringsOrbitBetweenBeatsAndStopOnPauseOrReducedMotion() {
+    @Test fun auraMovesBetweenBeatsAndStopsOnPauseOrReducedMotion() {
         org.junit.Assume.assumeTrue(android.animation.ValueAnimator.areAnimatorsEnabled())
         val source = Any()
         val rhythm = app.autplay.playback.HomePlaybackRhythm
@@ -102,47 +102,68 @@ class HomePlaybackHeroTest {
         }
     }
 
-    @Test fun louderPassagesRevealAdditionalContoursAndQuietPassagesReturnToMinimum() {
-        org.junit.Assume.assumeTrue(android.animation.ValueAnimator.areAnimatorsEnabled())
-        val source = Any()
-        val rhythm = app.autplay.playback.HomePlaybackRhythm
-        rhythm.start(source)
-        try {
-            composeRule.setContent {
-                Box(Modifier.size(220.dp).background(Color.Black).testTag("level-rings")
-                    .waveArtworkContour(Color.Magenta, Color.Cyan, playing = true))
-            }
-            composeRule.waitUntil(5_000) { rhythm.isObserved }
-            fun litPixels(level: Float, expected: Int): Int {
-                assertEquals(expected, (0 until MaxCoverRings).count { coverRingOpacity(it, level) > 0f })
-                composeRule.runOnIdle { rhythm.publish(source, app.autplay.playback.PlaybackPulse(level = level)) }
-                composeRule.mainClock.advanceTimeBy(800)
-                val bitmap = composeRule.onNodeWithTag("level-rings").captureToImage().asAndroidBitmap()
-                var lit = 0
-                val hues = mutableSetOf<Int>()
-                val hsv = FloatArray(3)
-                for (y in 0 until bitmap.height step 2) for (x in 0 until bitmap.width step 2) {
-                    android.graphics.Color.colorToHSV(bitmap.getPixel(x, y), hsv)
-                    if (hsv[2] > .08f) lit++
-                    if (expected == MinCoverRings && hsv[1] > .45f && hsv[2] > .22f) {
-                        hues.add(hsv[0].toInt() / 30)
-                    }
-                }
-                if (expected == MinCoverRings) assertTrue("Several hues should be visible even at minimum level", hues.size >= 5)
-                return lit
-            }
-            val quiet = litPixels(0f, MinCoverRings)
-            var previous = quiet
-            for (count in MinCoverRings + 1..MaxCoverRings) {
-                val level = .12f + .55f * (count - MinCoverRings - .25f) / (MaxCoverRings - MinCoverRings)
-                val pixels = litPixels(level, count)
-                assertTrue("The next contour should illuminate more of the cover surround", pixels > previous)
-                previous = pixels
-            }
-            assertEquals(quiet, litPixels(0f, MinCoverRings))
-        } finally {
-            rhythm.stop(source)
+    @Test fun louderPassagesExpandTheSoftFieldAndDifferentBandsChangeItsShape() {
+        val mesh = CoverRingMesh(220f, 220f, true, false, false)
+        val palette = app.autplay.ui.player.ArtworkPalette(Color.Magenta, Color.Cyan)
+        fun render(bands: FloatArray): android.graphics.Bitmap {
+            val bitmap = android.graphics.Bitmap.createBitmap(220, 220, android.graphics.Bitmap.Config.ARGB_8888)
+            mesh.draw(android.graphics.Canvas(bitmap), PulseFrame(bands = bands), palette)
+            return bitmap
         }
+        fun lit(bitmap: android.graphics.Bitmap): Int {
+            var count = 0
+            for (y in 0 until 220) for (x in 0 until 220) {
+                if (android.graphics.Color.alpha(bitmap.getPixel(x, y)) > 60) count++
+            }
+            return count
+        }
+        val quiet = render(FloatArray(7))
+        assertTrue(lit(render(FloatArray(7) { .9f })) > lit(quiet))
+        val shapes = List(7) { band -> render(FloatArray(7) { if (it == band) .85f else 0f }) }
+        for (i in shapes.indices) {
+            assertFalse(quiet.sameAs(shapes[i]))
+            for (j in 0 until i) assertFalse(shapes[i].sameAs(shapes[j]))
+        }
+        assertTrue(quiet.sameAs(render(FloatArray(7))))
+    }
+
+    @Test fun paletteIgnoresTransparentBordersAndUsesBothCoverColors() {
+        val image = android.graphics.Bitmap.createBitmap(96, 48, android.graphics.Bitmap.Config.ARGB_8888)
+        assertEquals(null, app.autplay.ui.player.artworkPalette(image))
+        val canvas = android.graphics.Canvas(image)
+        canvas.drawColor(android.graphics.Color.GREEN)
+        val paint = android.graphics.Paint().apply { color = android.graphics.Color.BLUE }
+        canvas.drawRect(24f, 0f, 58f, 48f, paint)
+        paint.color = android.graphics.Color.RED
+        canvas.drawRect(58f, 0f, 72f, 48f, paint)
+        val palette = checkNotNull(app.autplay.ui.player.artworkPalette(image))
+        assertTrue(palette.dominant.blue > palette.dominant.green)
+        val accent = checkNotNull(palette.accent)
+        assertTrue(accent.red > accent.green)
+        assertFalse(image.isRecycled)
+    }
+
+    @Test fun pulseMatrixParsesAndUsesOnlyConfirmedCombinations() {
+        var signs = emptyMap<String, PulseSign>()
+        composeRule.setContent { signs = rememberPulseSigns() }
+        composeRule.waitUntil(5000) { signs.isNotEmpty() }
+        assertEquals(77, signs.keys.count { '+' !in it })
+        assertEquals(161, signs.keys.count { it.count { c -> c == '+' } == 2 })
+        assertEquals(97, signs.keys.count { it.count { c -> c == '+' } == 1 })
+        assertEquals(128, signs.values.count { it.accent != null && it.detail != null })
+        for (sign in signs.values) for (path in listOfNotNull(sign.path, sign.detail)) {
+            assertFalse(androidx.compose.ui.graphics.vector.PathParser().parsePathString(path).toPath().isEmpty)
+        }
+        val mix = app.autplay.application.recommendation.HomeWheelMix("hip_hop", null, setOf("a", "b"))
+        assertEquals("genre:hip_hop", signs.signFor("hip_hop", mix)?.key)
+        val cards = listOf("energy", "running", "rock")
+        val evidence = setOf("energy+running+genre:rock")
+        val symbols = signs.wheelSymbols(cards, cards.associateWith { mix.copy(genre = it, pulseKeys = evidence) })
+        assertEquals(3, symbols.values.toSet().size)
+        assertEquals("energy+running+genre:rock", symbols["rock"]?.key)
+        val triple = setOf("dreamy+meditation+genre:hip_hop")
+        assertEquals("dreamy+meditation+genre:hip_hop", signs.signFor("hip_hop", mix.copy(pulseKeys = triple))?.key)
+        assertEquals("calm+sleep", signs.signFor("sleep", mix.copy(genre = "sleep", pulseKeys = setOf("calm+sleep")))?.key)
     }
 
     private val context = InstrumentationRegistry.getInstrumentation().targetContext

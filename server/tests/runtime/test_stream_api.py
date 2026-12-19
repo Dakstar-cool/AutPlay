@@ -10,7 +10,9 @@ from datetime import UTC, datetime
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+import pytest
 from autplay.domain.auth import (
+    AccessAuthenticationUnavailableError,
     AccountRole,
     InvalidAccessTokenError,
     OwnedObjectNotFoundError,
@@ -21,6 +23,7 @@ from autplay.entrypoints.stream import create_stream_app
 from autplay.entrypoints.stream_http import AuthorizedStream, _stream
 from autplay.runtime.settings import StreamSettings
 from pydantic import SecretStr
+from sqlalchemy.exc import OperationalError
 from starlette.requests import Request
 from starlette.testclient import TestClient
 from starlette.types import Scope
@@ -42,7 +45,9 @@ class Auth:
 class Lookup:
     denied: bool = False
 
-    def resolve(self, principal: Principal, audio_variant_id: UUID) -> AuthorizedStream:
+    def resolve(
+        self, principal: Principal, audio_variant_id: UUID, *, direct_read: bool = False
+    ) -> AuthorizedStream:
         del audio_variant_id
         if self.denied or principal != OWNER:
             raise OwnedObjectNotFoundError()
@@ -150,6 +155,45 @@ def test_stream_if_range_and_owner_auth_are_fail_closed() -> None:
             headers={"Authorization": "Bearer good", "Range": "broken"},
         )
     assert missing.status_code == 404
+
+
+@pytest.mark.parametrize("stage", ["auth", "lookup"])
+def test_stream_storage_outage_is_retryable_before_opening_audio(
+    stage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads: list[bool] = []
+
+    def unavailable(*_args: object, direct_read: bool = False) -> None:
+        if stage == "auth":
+            raise AccessAuthenticationUnavailableError()
+        reads.append(direct_read)
+        raise OperationalError("private query", None, OSError("private details"))
+
+    storage = Storage()
+    lookup = Lookup()
+    if stage == "auth":
+        monkeypatch.setattr(Auth, "authenticate_access", unavailable)
+    else:
+        monkeypatch.setattr(lookup, "resolve", unavailable)
+    with _client(lookup, storage) as client:
+        path = f"/api/v1/stream/audio-variants/{uuid4()}"
+        for method in ("GET", "HEAD"):
+            result = client.request(
+                method, path, headers={"Authorization": "Bearer good", "Range": "bytes=1-2"}
+            )
+            assert result.status_code == 503
+            assert result.headers["retry-after"] == "5"
+            assert result.headers["cache-control"] == "no-store"
+            assert "www-authenticate" not in result.headers
+            assert "etag" not in result.headers and "content-range" not in result.headers
+            assert storage.reader is None
+            if method == "GET":
+                error = result.json()["error"]
+                assert error["code"] == "resource_service_unavailable" and error["retryable"]
+                assert b"private" not in result.content
+            else:
+                assert not result.content
+    assert reads == ([True, False] if stage == "lookup" else [])
 
 
 def test_stream_disconnect_stops_iteration_and_closes_reader() -> None:

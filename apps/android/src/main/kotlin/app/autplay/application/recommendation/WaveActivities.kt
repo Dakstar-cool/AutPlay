@@ -21,11 +21,14 @@ internal object WaveActivities {
         .lowercase(Locale.ROOT).replace(separators, " ").trim()
     private val tags = activities.flatMap { activity -> activity.tags.map { it to activity.id } }.toMap()
     fun fromTag(raw: String): String? = tags[normalize(raw)]
-    fun categoryOf(context: String?): String? = PersonalWaveSession.genreOf(context)?.takeIf { fromTag(it) == it }
+    // A mix is a versioned listening context. It is never a metadata tag or an alias.
+    fun isHistoryId(id: String): Boolean = fromTag(id) == id || NamedWaveMix.entries.any { it.key == id }
+    fun categoryOf(context: String?): String? = PersonalWaveSession.genreOf(context)?.takeIf(::isHistoryId)
 
-    fun search(raw: String): List<String> {
+    fun search(raw: String, mixes: Map<String, List<String>> = emptyMap()): List<String> {
         val query = normalize(raw)
-        return activities.filter { activity ->
+        val named = mixes.filterValues { names -> names.any { query in normalize(it) } }.keys
+        return named.toList() + activities.filter { activity ->
             activity.tags.any { query in it } || activity.queries.any { query in it }
         }.sortedByDescending { query in it.tags }.map { it.id }
     }

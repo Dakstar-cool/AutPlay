@@ -1,0 +1,13 @@
+<resources>
+    <string name="home_pulse_hint">Листай подборки и нажми на выбранную</string>
+    <string-array name="pulse_genres">
+        <item>Эмбиент</item>
+        <item>Блюз</item>
+        <item>Кантри</item>
+        <item>Фолк</item>
+        <item>Латино</item>
+        <item>Метал</item>
+        <item>Регги</item>
+        <item>R&amp;B</item>
+    </string-array>
+</resources>

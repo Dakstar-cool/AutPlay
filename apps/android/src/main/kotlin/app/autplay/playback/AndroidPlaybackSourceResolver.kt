@@ -142,6 +142,9 @@ class AndroidPlaybackSourceResolver(
         if (active.serverBaseUrl == null || active.streamBaseUrl == null) {
             return AndroidSourceResolution.Unavailable(PlaybackUnavailableReason.VAULT_AUTHORIZATION_UNAVAILABLE)
         }
+        if (track?.serverProfileId == profileId && track.deletedAtMs == null) {
+            VaultPlaybackAdmission.remember(profileId, variantId, track.serverRecordingId)
+        }
         val stableUri = Uri.Builder()
             .scheme(VAULT_SCHEME)
             .authority(profileId)

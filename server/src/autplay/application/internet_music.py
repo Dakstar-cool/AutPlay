@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import tempfile
-import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.internet_music import InternetMusicProvider, InternetMusicProviderError
+from autplay.adapters.postgresql.acquisition_authority import permits_consumer
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.library_runtime import LibraryRepository
@@ -46,9 +47,15 @@ from autplay.adapters.postgresql.vault_track_match import (
     owned_match,
     same_track,
 )
+from autplay.application.acquisition_progress import (
+    AcquisitionProgress,
+    reconcile,
+    register_consumer,
+)
 from autplay.application.job_worker import JobExecutionContext, JobLeaseLost, JobResourceWait
 from autplay.application.music_library import MusicError, MusicLibraryService
 from autplay.application.source_selection import ReleaseLookup, ranked_sources
+from autplay.application.subscription_release import ApprovedReleaseTrack
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.vault_uploads import VaultNotFoundError, VaultPrincipal
 from autplay.domain.acquisition_policy import (
@@ -62,6 +69,7 @@ from autplay.domain.jobs import (
     JobCancellationRequested,
     JobKey,
     JobLease,
+    ResourceWaitTransition,
     RetryableJobError,
     TerminalJobError,
 )
@@ -257,6 +265,17 @@ class InternetMusicService:
                 return result
             return None
 
+    def select_followed(self, principal: Principal, track: ApprovedReleaseTrack) -> dict[str, Any]:
+        """Only for a server-side provider with explicit per-recording authority."""
+        return self.select(
+            principal,
+            track.search,
+            track.candidate,
+            recording_mbid=track.recording,
+            bulk=True,
+            approved_release=track,
+        )
+
     def select(
         self,
         principal: Principal,
@@ -265,6 +284,8 @@ class InternetMusicService:
         *,
         recording_mbid: UUID | None = None,
         bulk: bool = False,
+        catalog_operation: UUID | None = None,
+        approved_release: ApprovedReleaseTrack | None = None,
     ) -> dict[str, Any]:
         with self.sessions.begin() as session:
             lock_resource_admission(session)
@@ -283,6 +304,17 @@ class InternetMusicService:
             search = session.get(InternetSearchRow, search_id)
             if search is None or search.user_id != principal.user_id:
                 raise MusicError("music_search_not_found", "The search is unavailable.", 404)
+            consumer: UUID | str | None = catalog_operation
+            approved_until = approved_release.expires_at if approved_release else None
+            if approved_release is not None:
+                if (
+                    catalog_operation is not None
+                    or not bulk
+                    or approved_release.candidate != candidate_id
+                    or approved_release.recording != recording_mbid
+                ):
+                    raise MusicError("release_not_authorized", "Release unavailable.", 403)
+                consumer = approved_release.validate(session, principal, search, now)
             existing = session.scalar(
                 select(InternetAcquisitionRow).where(
                     InternetAcquisitionRow.user_id == principal.user_id,
@@ -299,7 +331,11 @@ class InternetMusicService:
                     existing.selected_snapshot.get("title")
                 ):
                     raise MusicError("music_search_expired", "Search again for a music track.", 409)
-                self._restore_ready(session, principal, existing)
+                register_consumer(
+                    session, existing, consumer, manual=not bulk, approved_until=approved_until
+                )
+                if approved_release is None:
+                    self._restore_ready(session, principal, existing)
                 return self._status_view(session, existing)
             if search.expires_at <= datetime.now(UTC):
                 raise MusicError(
@@ -361,12 +397,18 @@ class InternetMusicService:
                     original = PostgresCatalogueContextRepository(session).for_acquisition(
                         principal.user_id, previous.acquisition_id
                     )
+                    if original is None or original.card.recording_mbid != recording_mbid:
+                        continue
                     if (
-                        original is None
-                        or original.card.recording_mbid != recording_mbid
-                        or previous.candidate_id != candidate_id
+                        previous.candidate_id != candidate_id
                         or previous.selected_snapshot.get("provider") != candidate["provider"]
                     ):
+                        if approved_release is not None:
+                            # An updated grant may name a different source for the same recording.
+                            # Never duplicate the transfer or assign rights to the old source.
+                            raise MusicError(
+                                "release_already_pending", "The recording is pending.", 409
+                            )
                         continue
                 if (previous.candidate_id, previous.selected_snapshot.get("provider")) != (
                     candidate_id,
@@ -387,7 +429,11 @@ class InternetMusicService:
                     continue
                 status = self._status_view(session, previous)
                 if status["state"] != "FAILED":
-                    self._restore_ready(session, principal, previous)
+                    register_consumer(
+                        session, previous, consumer, manual=not bulk, approved_until=approved_until
+                    )
+                    if approved_release is None:
+                        self._restore_ready(session, principal, previous)
                     return status
             saved = None
             if recording_mbid is None:
@@ -419,7 +465,7 @@ class InternetMusicService:
                     key=INTERNET_ACQUIRE_JOB,
                     user_id=principal.user_id,
                     payload={"acquisition_id": str(identity)},
-                    priority=3 if bulk else 2,
+                    priority=4 if approved_release is not None else (3 if bulk else 2),
                     idempotency_scope=f"music-acquire:{principal.user_id}",
                     idempotency_key=f"{search_id}:{candidate_id}",
                 )
@@ -446,7 +492,8 @@ class InternetMusicService:
             )
             session.add(row)
             session.flush()
-            return self._view(row)
+            register_consumer(session, row, consumer, new=True, approved_until=approved_until)
+            return self._status_view(session, row)
 
     @staticmethod
     def _imported_source(
@@ -502,12 +549,19 @@ class InternetMusicService:
             and abs(duration - expected_ms) <= max(3000, expected_ms * 0.02)
         )
 
-    def status(self, principal: Principal, identity: UUID) -> dict[str, Any]:
-        with self.sessions() as session:
+    def status(
+        self, principal: Principal, identity: UUID, *, catalog_operation: UUID | None = None
+    ) -> dict[str, Any]:
+        with self.sessions.begin() as session:
+            if catalog_operation is not None:
+                lock_resource_admission(session)
             row = session.get(InternetAcquisitionRow, identity)
             if row is None or row.user_id != principal.user_id:
                 raise MusicError("music_acquisition_not_found", "The download is unavailable.", 404)
-            return self._status_view(session, row)
+            result = self._status_view(session, row, progress=True)
+            if catalog_operation is not None and result["state"] != "FAILED":
+                register_consumer(session, row, catalog_operation)
+            return result
 
     @staticmethod
     def _restore_ready(session: Session, principal: Principal, row: InternetAcquisitionRow) -> None:
@@ -577,10 +631,12 @@ class InternetMusicService:
             .on_conflict_do_nothing(index_elements=[SyncEventRow.event_id])
         )
 
-    def _status_view(self, session: Session, row: InternetAcquisitionRow) -> dict[str, Any]:
+    def _status_view(
+        self, session: Session, row: InternetAcquisitionRow, *, progress: bool = False
+    ) -> dict[str, Any]:
         result = self._view(row)
         if row.state == "READY":
-            if row.upload_id is None and row.user_track_ref_id is not None:
+            if row.user_track_ref_id is not None:
                 try:
                     playable = PostgresVaultRuntime(session).resolve_playback_variant(
                         VaultPrincipal(row.user_id, row.device_id), row.user_track_ref_id
@@ -592,21 +648,9 @@ class InternetMusicService:
                         state="FAILED", error_code="music_track_removed", audio_variant_id=None
                     )
             return result
-        job = session.get(JobRow, row.job_id)
-        failed = job is not None and job.state in {"FAILED", "CANCELLED"}
-        if row.state == "PROCESSING" and row.upload_id is not None:
-            upload = session.get(UploadSessionRow, row.upload_id)
-            if (
-                upload
-                and upload.source_internet_acquisition_id == row.acquisition_id
-                and upload.job_id
-            ):
-                ingest_job = session.get(JobRow, upload.job_id)
-                failed = failed or (
-                    ingest_job is not None and ingest_job.state in {"FAILED", "CANCELLED"}
-                )
-        if failed:
-            result.update(state="FAILED", error_code=row.error_code or "music_acquisition_failed")
+        reconcile(session, row, result)
+        if not progress:
+            result.pop("progress", None)
         return result
 
     @staticmethod
@@ -686,6 +730,9 @@ class InternetMusicHandler:
             )
             row.state = "DOWNLOADING" if upload_id is None else "PROCESSING"
             row.error_code = None
+        progress = AcquisitionProgress(context, lease)
+        if upload_id is None:
+            progress.save("DOWNLOADING")
         recording_id = self._guarded(
             identity, context, lambda: self.service.library.prepare(principal, ref_id)
         )
@@ -718,6 +765,7 @@ class InternetMusicHandler:
                         with self.service.sessions.begin() as session:
                             row = self._locked(session, identity, context)
                             row.upload_id, row.state = upload_id, "UPLOADING"
+                    progress.save("UPLOADING")
                     if remote.expected_size != path.stat().st_size:
                         raise ValueError("music_source_changed")
                     with path.open("rb") as audio:
@@ -739,6 +787,7 @@ class InternetMusicHandler:
                                 ),
                             )
                             offset = next_offset
+                            progress.save("UPLOADING", offset=offset, total=remote.expected_size)
                         self._guarded(
                             identity,
                             context,
@@ -748,22 +797,24 @@ class InternetMusicHandler:
                 self._locked(session, identity, context).state = "PROCESSING"
             if upload_id is None:
                 raise ValueError("music_upload_missing")
-            final_upload_id = upload_id
-            for _ in range(60):
-                context.raise_if_cancelled()
-                remote = self.service.vault.status(principal, upload_id)
-                if remote.state in {"COMMITTED", "REUSED"}:
-                    self._guarded(
-                        identity,
-                        context,
-                        lambda: self.service.library.publish(principal, ref_id, final_upload_id),
-                        published=True,
-                    )
-                    return
-                if remote.state not in {"SEALED", "PROCESSING", "COMMIT_PREPARED"}:
-                    raise ValueError("music_upload_failed")
-                time.sleep(2)
-            raise RetryableJobError("music_ingest_pending")
+            progress.save("PROCESSING")
+            context.raise_if_cancelled()
+            remote = self.service.vault.status(principal, upload_id)
+            if remote.state in {"COMMITTED", "REUSED"}:
+                self._publish(identity, context, ref_id, upload_id)
+                return
+            if remote.state not in {"SEALED", "PROCESSING", "COMMIT_PREPARED"}:
+                raise ValueError("music_upload_failed")
+            with self.service.sessions.begin() as session:
+                transition = PostgresJobRepository(session).defer_for_ingest(
+                    context.fence, upload_id
+                )
+            if transition is ResourceWaitTransition.LOST_LEASE:
+                raise JobLeaseLost
+            raise JobResourceWait(cancelled=transition is ResourceWaitTransition.CANCELLED)
+        except TerminalJobError as error:
+            self._record_failure(identity, context, error.error.code, terminal=True)
+            raise
         except JobLeaseLost, JobCancellationRequested, JobResourceWait:
             raise
         except InternetMusicProviderError as error:
@@ -803,9 +854,34 @@ class InternetMusicHandler:
         identity: UUID,
         context: JobExecutionContext,
         operation: Callable[[], R],
-        *,
-        published: bool = False,
     ) -> R:
+        with self._authorized(identity, context):
+            return operation()
+
+    def _publish(
+        self, identity: UUID, context: JobExecutionContext, ref_id: UUID, upload_id: UUID
+    ) -> None:
+        with self._authorized(identity, context) as (session, row):
+            if row.upload_id != upload_id or row.user_track_ref_id != ref_id:
+                raise JobLeaseLost
+            if row.state == "READY":
+                return
+            vault = PostgresVaultRuntime(session)
+            variant = MusicLibraryService.publish_in_transaction(
+                session,
+                row.user_id,
+                ref_id,
+                upload_id,
+                device_id=row.device_id,
+                resolve_variant=vault.resolve_owner_playback_variant,
+            )
+            self._locked(session, identity, context)
+            row.state, row.audio_variant_id, row.error_code = "READY", variant, None
+
+    @contextmanager
+    def _authorized(
+        self, identity: UUID, context: JobExecutionContext
+    ) -> Iterator[tuple[Session, InternetAcquisitionRow]]:
         # Keep the lease row and live authority locked across the short Vault commit.
         # Cancellation, lease recovery and device revocation serialize after this boundary.
         with self.service.sessions.begin() as session:
@@ -819,10 +895,7 @@ class InternetMusicHandler:
             )
             if active != 1:
                 raise MusicError("music_owner_unavailable", "The owner is unavailable.", 403)
-            result = operation()
-            if published:
-                row.state, row.audio_variant_id, row.error_code = "READY", UUID(str(result)), None
-            return result
+            yield session, row
 
     @staticmethod
     def _locked(
@@ -836,13 +909,15 @@ class InternetMusicHandler:
                 JobRow.state == "RUNNING",
                 JobRow.lease_owner == fence.worker_id,
                 JobRow.attempt_count == fence.attempt_no,
-                JobRow.lease_deadline > func.now(),
+                JobRow.lease_deadline > func.clock_timestamp(),
                 JobRow.cancel_requested_at.is_(None),
             )
             .with_for_update()
         )
         if job is None:
             raise JobLeaseLost
+        if not permits_consumer(job, None):
+            raise TerminalJobError("source_authorization_unavailable")
         row = session.scalar(
             select(InternetAcquisitionRow)
             .where(

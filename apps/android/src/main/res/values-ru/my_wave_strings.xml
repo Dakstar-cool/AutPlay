@@ -3,6 +3,16 @@
     <string name="home_my_wave_locked">Дождитесь готовности плеера или выйдите из совместного прослушивания.</string>
     <string name="home_my_wave_empty">Сейчас нет доступной музыки. Добавьте локальный трек, скачайте музыку или подключитесь к серверу.</string>
     <string name="home_my_wave_syncing">Библиотека синхронизируется. Попробуйте запустить воспроизведение, когда появятся первые треки.</string>
+    <string name="home_wheel_groove">Круто покачаться</string>
+    <string name="home_wheel_reading">Спокойно почитать</string>
+    <string-array name="home_wheel_groove_aliases">
+        <item>потанцевать</item>
+        <item>танцевальный микс</item>
+    </string-array>
+    <string-array name="home_wheel_reading_aliases">
+        <item>для чтения</item>
+        <item>читать книгу</item>
+    </string-array>
     <string name="home_wheel_sleep">Перед сном</string>
     <string name="home_wheel_unavailable">Для этой подборки пока недостаточно подходящих треков.</string>
     <string name="home_wheel_calm">Спокойствие</string>

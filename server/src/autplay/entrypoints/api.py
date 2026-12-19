@@ -33,6 +33,7 @@ from autplay.adapters.postgresql.runtime_database import create_runtime_engine
 from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
 from autplay.application.acquisition_control import AcquisitionControlService
+from autplay.application.artist_subscriptions import ArtistSubscriptions
 from autplay.application.auth import AuthService
 from autplay.application.backup_control import (
     BackupControlService,
@@ -42,6 +43,7 @@ from autplay.application.catalog_downloads import CatalogDownloads
 from autplay.application.catalogue_context import CatalogueContextService
 from autplay.application.discovery_automation import DiscoveryAutomationService
 from autplay.application.external_collections import ExternalCollections
+from autplay.application.follow_admin import FollowAdmin
 from autplay.application.guest_room import GuestRoomService
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_account_reset import MusicAccountReset
@@ -181,6 +183,7 @@ from autplay.runtime.api_metrics_peers import (
     ApiMetricsPeers,
     valid_metrics_window_proof,
 )
+from autplay.runtime.dispatch_monitor import DispatchMonitor
 from autplay.runtime.http import (
     RequestRuntimeMiddleware,
     error_response,
@@ -301,10 +304,14 @@ def create_app(
         except ResourceAdmissionError as error:
             catalog_unavailable = ReadinessResult(False, "music_catalog", error.code)
         if catalog is not None:
+            from autplay.adapters.filesystem.vault import FilesystemVaultStorage
             from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
 
             catalog_sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
-            page_cache = CatalogPageCache(catalog_sessions)
+            page_cache = CatalogPageCache(
+                catalog_sessions,
+                storage=lambda: FilesystemVaultStorage.open_existing(resolved_settings.vault_root),
+            )
 
             def catalogue_http_factory(principal: Principal) -> nullcontext[MusicDiscoveryHttp]:
                 assert catalog is not None
@@ -325,6 +332,17 @@ def create_app(
                 catalog_sessions, catalogue_http_factory, page_cache
             )
 
+    dispatch = (
+        DispatchMonitor(
+            engine,
+            runtime_metrics.registry,
+            shadow=resolved_settings.dispatch_shadow,
+            audio_sample=resolved_settings.dispatch_audio_sample,
+            host_sample=resolved_settings.dispatch_host_sample,
+        )
+        if resolved_settings.dispatch_metrics
+        else None
+    )
     managed_admin_views = (
         build_admin_view_service(engine, vault_root=resolved_settings.vault_root)
         if resolved_settings.admin_web_enabled and admin_view_service is None
@@ -335,6 +353,7 @@ def create_app(
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         deletion_evidence.reset()
         disk_sample_task = None
+        dispatch_task = None
         try:
             deletion_evidence.restore_guard()
             binding_database.start()
@@ -344,10 +363,16 @@ def create_app(
                 resource_runtime.start()
             elif resource_io is not None:
                 resource_io.start()
+            if dispatch is not None:
+                dispatch_task = asyncio.create_task(dispatch.run())
             if managed_admin_views is not None:
                 disk_sample_task = asyncio.create_task(managed_admin_views.keep_disk_sample_fresh())
             yield
         finally:
+            if dispatch_task is not None:
+                dispatch_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await dispatch_task
             if disk_sample_task is not None:
                 disk_sample_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -460,6 +485,16 @@ def create_app(
         uploads,
         release_lookup=music_discovery.recording_sources if music_discovery else None,
     )
+    follow_refresh = None
+    if music_discovery and resolved_settings.artist_release_approvals_path is not None:
+        from autplay.application.follow_refresh import FollowReleaseRefresh
+
+        follow_refresh = FollowReleaseRefresh(
+            music_discovery,
+            internet_sources,
+            resolved_settings.artist_release_approvals_path,
+            bulk_slots=catalog_bulk_slots(),
+        )
     catalogue_acquisition = (
         AcquisitionControlService(
             resolved_settings.catalogue_acquisition_control_root,
@@ -482,6 +517,10 @@ def create_app(
             music_discovery,
             yandex_artist_lookup=yandex_artist_lookup,
             portraits=ArtistPortraitOverrides(sessionmaker(engine)),
+            follow_refresh=follow_refresh,
+            subscriptions=ArtistSubscriptions(sessionmaker(engine))
+            if resolved_settings.artist_subscriptions_enabled
+            else None,
             downloads=CatalogDownloads(
                 sessionmaker(engine, class_=Session, expire_on_commit=False),
                 music_discovery,
@@ -853,6 +892,10 @@ def create_app(
                 discovery_automation_enabled=(
                     discovery is not None and resolved_settings.discovery_automation_enabled
                 ),
+                follow_admin=FollowAdmin(admin_sessions, configured=follow_refresh is not None)
+                if resolved_settings.artist_subscriptions_enabled
+                and resolved_settings.internet_music_enabled
+                else None,
                 sona_collection=SonaCollectionService(sessionmaker(engine, expire_on_commit=False)),
                 name_jobs=VaultNameJobs(sessionmaker(engine, expire_on_commit=False)),
                 device_admission=(

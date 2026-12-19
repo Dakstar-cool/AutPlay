@@ -21,7 +21,8 @@ from autplay.domain.training_execution import (
 )
 from autplay.domain.vault import Sha256Digest
 
-from .internal_io import internal_io_policy, require_internal_io_capacity
+from .dispatch_pending import closing, preparing, require_confirmed
+from .internal_io import internal_io_policy, prepare_internal_io, require_internal_io_capacity
 from .models.training_work import TrainingExecutionRow, TrainingRunRow
 from .resource_limits import lock_resource_admission
 
@@ -108,13 +109,14 @@ class PostgresTrainingExecutionRepository:
         return row
 
     def prepare(self, ticket: TrainingExecutionTicket) -> TrainingExecutionStatus:
-        with self._sessions.begin() as session:
+        with preparing(self._sessions, "training_execution", ticket.execution_id) as session:
             existing = session.get(TrainingExecutionRow, ticket.execution_id)
             if existing is not None:
                 if _status(existing).ticket != ticket:
                     raise ResourceAdmissionError("training_execution_stale")
                 return _status(existing)
             authority = self._current_authority()
+            check = prepare_internal_io(session)
             authority.lock_execution_identity(session)
             lock_resource_admission(session)
             # A concurrent prepare may have committed while this transaction waited
@@ -137,7 +139,7 @@ class PostgresTrainingExecutionRepository:
             ):
                 raise ResourceAdmissionError("training_budget_unconfigured")
             authority.lock_execution_authority(session, ticket.run_id, running=False)
-            require_internal_io_capacity(session)
+            require_internal_io_capacity(session, check=check, tier=4)
             row = TrainingExecutionRow(
                 execution_id=ticket.execution_id,
                 run_id=ticket.run_id,
@@ -176,6 +178,7 @@ class PostgresTrainingExecutionRepository:
                 session, ticket.run_id, running=False
             )
             row = self._locked(session, ticket)
+            require_confirmed(session, "training_execution", ticket.execution_id)
             if row.state == "PREPARED":
                 row.state, row.started_at = "RUNNING", _now(session)
                 row.child_pid, row.child_identity_sha256 = child.pid, child.identity_sha256
@@ -425,7 +428,7 @@ class PostgresTrainingExecutionRepository:
         if re.fullmatch(r"[0-9a-f]{64}", input_cleanup_sha256) is None:
             raise ValueError("invalid training input cleanup evidence")
         cleanup = bytes.fromhex(input_cleanup_sha256)
-        with self._sessions.begin() as session:
+        with closing(self._sessions, "training_execution", ticket.execution_id) as session:
             lock_resource_admission(session)
             session.get(
                 TrainingRunRow,

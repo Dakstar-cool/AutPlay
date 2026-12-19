@@ -1533,6 +1533,11 @@ def test_candidate_actions_are_replayable_and_preserve_manual_after_auto_lineage
             )
             assert [attempt.origin for attempt in attempts].count("AUTOMATIC") == 1
             assert [attempt.origin for attempt in attempts].count("MANUAL") == 2
+            for item in attempts:
+                assert item.job_id is not None
+                assert session.get_one(JobRow, item.job_id).priority == (
+                    4 if item.origin == "AUTOMATIC" else 2
+                )
 
             # A delayed worker from the cancelled automatic lineage cannot quarantine or fail
             # the new manual attempt. Its stale fence must leave both projections untouched.

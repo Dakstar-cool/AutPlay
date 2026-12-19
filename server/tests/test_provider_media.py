@@ -362,6 +362,8 @@ def test_po_token_provider_refuses_non_private_or_credentialed_urls(
     [
         ("Sign in to confirm you're not a bot", "provider_challenge_unresolved"),
         ("Unable to fetch PO token: connection refused", "provider_token_unavailable"),
+        ("HTTP Error 429: Too Many Requests", "provider_rate_limited"),
+        ("Connection reset by peer", "provider_network_error"),
         ("Video unavailable", "provider_source_unavailable"),
         ("No video formats found", "provider_format_unsupported"),
         ("Unexpected extractor failure", "provider_download_failed"),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
+from autplay.adapters.filesystem.vault_process import RetainedVaultProcess
 from autplay.adapters.postgresql.models import AudioVariantRow, VaultObjectRow, VaultReplicaRow
 from autplay.adapters.postgresql.models.resource_admission import ResourceIoPermitRow
 from autplay.application.auth import AuthService
@@ -130,7 +132,9 @@ def test_gated_http_preserves_ranges_and_heads_without_unadmitted_file_reads(
     activation = fence(admission.service.acquire(actor, request))
     if resource_type == "PLAY_INSTANCE":
         admission.service.attach(actor, activation, 0, recording_id, None)
-    coordinator = VaultIoCoordinator(admission.service, maximum=2)
+    # Saturate the worker pool for playback and the per-operation permit for downloads.
+    maximum = 1 if resource_type == "PLAY_INSTANCE" else 2
+    coordinator = VaultIoCoordinator(admission.service, maximum=maximum)
     gateway = ProcessStreamGateway(
         coordinator, root=tmp_path, limits=VaultLimits(io_block_bytes=32768)
     )
@@ -178,6 +182,78 @@ def test_gated_http_preserves_ranges_and_heads_without_unadmitted_file_reads(
             (ExitKind.PROCESS_EXIT, 0),
             (ExitKind.PROCESS_EXIT, 0),
         ]
+
+        held = asyncio.run(
+            coordinator.open(actor, activation, resource_type=resource_type, target_id=variant_id)
+        )
+        retry_headers = {**headers, "Range": "bytes=17-42"}
+        try:
+            busy = client.get(address, headers=retry_headers)
+            assert busy.status_code == 503
+            assert busy.headers["retry-after"] == "5"
+            assert busy.headers["cache-control"] == "no-store"
+            assert "etag" not in busy.headers and "content-range" not in busy.headers
+            error = busy.json()["error"]
+            assert error["code"] == "resource_service_unavailable" and error["retryable"]
+        finally:
+            asyncio.run(held.close())
+        idle(coordinator)
+
+        def broken_pipe(child: RetainedVaultProcess[ExecutionTicket]) -> tuple[bytes, bytes]:
+            raise BrokenPipeError()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RetainedVaultProcess, "read_result", broken_pipe)
+            lost = client.get(address, headers=retry_headers)
+        idle(coordinator)
+        assert lost.status_code == 503 and "content-range" not in lost.headers
+        error = lost.json()["error"]
+        assert error["code"] == "vault_stream_unavailable" and error["retryable"]
+        resumed = client.get(address, headers=retry_headers)
+        assert resumed.status_code == 206 and resumed.content == PAYLOAD[17:43]
+        idle(coordinator)
+        admission.service.release(actor, activation)
+        stale = client.get(address, headers=retry_headers)
+        assert stale.status_code == 409 and "retry-after" not in stale.headers
+        assert not stale.json()["error"]["retryable"]
+        idle(coordinator)
     assert not coordinator.pending() and not coordinator.supervisor.snapshot()
     with admission.sessions() as session:
         assert session.scalar(select(func.count()).select_from(ResourceIoPermitRow)) == 0
+
+
+def test_direct_stream_stops_before_file_io_when_admission_is_configured(
+    admission: AdmissionHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    actor = admission.actor()
+    variant_id, _ = seed_variant(admission, actor, tmp_path)
+    app = create_stream_app(
+        StreamSettings(
+            database_url=SecretStr("postgresql+psycopg://test:test@127.0.0.1:1/test"),
+            auth_signing_secret=SecretStr("synthetic-stream-signing-secret-at-least-32"),
+        ),
+        lookup=build_stream_lookup(admission.engine),
+        auth_service=cast(AuthService, Authentication(actor)),
+        storage=FilesystemVaultStorage.open_existing(tmp_path),
+    )
+    address = f"/api/v1/stream/audio-variants/{variant_id}"
+    auth = {"Authorization": "Bearer synthetic-access"}
+    with TestClient(app) as client:
+        before = client.get(address, headers={**auth, "Range": "bytes=4-9"})
+        assert before.status_code == 206 and before.content == PAYLOAD[4:10]
+        admission.budget()
+        assert client.head(address, headers=auth).status_code == 200
+        assert client.get(address).status_code == 401
+        assert (
+            client.get(f"/api/v1/stream/audio-variants/{uuid4()}", headers=auth).status_code == 404
+        )
+        denied = client.get(address, headers=auth)
+        assert denied.status_code == 503
+        assert denied.json()["error"]["code"] == "capability_missing"
+        assert denied.headers["retry-after"] == "5"
+
+        def forbidden(*args: object, **kwargs: object) -> None:
+            pytest.fail("direct reads must not reach the filesystem")
+
+        monkeypatch.setattr(FilesystemVaultStorage, "open_range", forbidden)
+        assert client.get(address, headers={**auth, "Range": "bytes=4-9"}).status_code == 503

@@ -62,35 +62,35 @@ internal fun HomeArtworkCarousel(
         val widthPixels = with(LocalDensity.current) { maxWidth.toPx() }
         val stageSize = if (artworkRing == null) artworkSize else (artworkSize * 1.86f).coerceAtMost(maxWidth)
         SideEffect { motion.width = widthPixels }
-        Box(
-            Modifier.fillMaxWidth().height(stageSize).clipToBounds()
-                .homeCarouselGestures(motion, enabled, targets, animations, onPrevious, onNext)
-                .testTag("home-track-carousel"),
-        ) {
-            for (side in -1..1) {
-                val neighbor = if (side < 0) visibleTargets.previous else visibleTargets.next
-                if (side != 0 && neighbor == null) continue
-                Box(
-                    Modifier.fillMaxWidth().height(stageSize).graphicsLayer {
-                        translationX = if (animations) motion.offset + side * motion.width else side * motion.width
-                    }.testTag("home-cover-$side")
-                        .then(if (side == 0) Modifier else Modifier.semantics { hideFromAccessibility() }),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (side == 0 && artworkRing != null) {
-                        artworkRing(Modifier.size(stageSize).testTag("home-artwork-ring"))
+        Box(contentAlignment = Alignment.Center) {
+            artworkRing?.invoke(Modifier.size(stageSize).testTag("home-artwork-ring"))
+            Box(
+                Modifier.fillMaxWidth().height(stageSize).clipToBounds()
+                    .homeCarouselGestures(motion, enabled, targets, animations, onPrevious, onNext)
+                    .testTag("home-track-carousel"),
+            ) {
+                for (side in -1..1) {
+                    val neighbor = if (side < 0) visibleTargets.previous else visibleTargets.next
+                    if (side != 0 && neighbor == null) continue
+                    Box(
+                        Modifier.fillMaxWidth().height(stageSize).graphicsLayer {
+                            translationX = if (animations) motion.offset + side * motion.width else side * motion.width
+                        }.testTag("home-cover-$side")
+                            .then(if (side == 0) Modifier else Modifier.semantics { hideFromAccessibility() }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AutPlayArtwork(
+                            title = if (side == 0) title else neighbor?.title ?: unknownTitle,
+                            size = artworkSize,
+                            painter = if (side == 0) artworkPainter else null,
+                            trackId = if (side == 0) trackId else neighbor?.trackRefId,
+                            modifier = if (side == 0) Modifier.testTag("home-current-artwork").clickable(
+                                enabled = canOpen && !motion.busy,
+                                role = Role.Button,
+                                onClick = onOpen,
+                            ).semantics { contentDescription = openLabel } else Modifier,
+                        )
                     }
-                    AutPlayArtwork(
-                        title = if (side == 0) title else neighbor?.title ?: unknownTitle,
-                        size = artworkSize,
-                        painter = if (side == 0) artworkPainter else null,
-                        trackId = if (side == 0) trackId else neighbor?.trackRefId,
-                        modifier = if (side == 0) Modifier.testTag("home-current-artwork").clickable(
-                            enabled = canOpen && !motion.busy,
-                            role = Role.Button,
-                            onClick = onOpen,
-                        ).semantics { contentDescription = openLabel } else Modifier,
-                    )
                 }
             }
         }

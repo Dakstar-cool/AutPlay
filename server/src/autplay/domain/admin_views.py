@@ -130,6 +130,17 @@ class AdminJobItem:
     created_at: datetime
     progress_current: int | None
     progress_total: int | None
+    group: str = "maintenance"
+    tier: int = 3
+    source: str = "unknown"
+    stage: str = "work"
+    status: str | None = None
+    idle_seconds: int | None = None
+    attempts: int = 0
+    check_at: datetime | None = None
+    reason: str | None = None
+    eta_seconds: int | None = None
+    command: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

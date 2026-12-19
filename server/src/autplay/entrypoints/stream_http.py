@@ -29,7 +29,9 @@ from autplay.runtime.resource_io_scope import resource_io_scope
 class StreamLookup(Protocol):
     """Application boundary that authorizes an audio variant before I/O."""
 
-    def resolve(self, principal: Principal, audio_variant_id: UUID) -> AuthorizedStream:
+    def resolve(
+        self, principal: Principal, audio_variant_id: UUID, *, direct_read: bool = False
+    ) -> AuthorizedStream:
         """Return an authorized immutable representation or a masked miss."""
 
 
@@ -48,7 +50,16 @@ def create_stream_router(
     async def stream_audio_variant(audio_variant_id: UUID, request: Request) -> Response:
         principal = _principal(request)
         try:
-            authorized = await run_in_threadpool(lookup.resolve, principal, audio_variant_id)
+            authorized = await run_in_threadpool(
+                lookup.resolve,
+                principal,
+                audio_variant_id,
+                direct_read=process_gateway is None and request.method == "GET",
+            )
+        except ResourceAdmissionError as error:
+            raise resource_admission_error(error.code) from None
+        except SQLAlchemyError:
+            raise resource_admission_error("resource_service_unavailable") from None
         except OwnedObjectNotFoundError as error:
             raise _not_found() from error
         except Exception as error:
@@ -120,6 +131,10 @@ def create_stream_router(
                 verified_at=authorized.verified_at,
             )
         except ResourceAdmissionError as error:
+            # A previous range can still occupy a worker or permit during cleanup.
+            # Retrying the same GET is safe. Stale activations must still fail closed.
+            if error.code in {"resource_execution_busy", "resource_io_busy"}:
+                raise resource_admission_error("resource_service_unavailable") from None
             raise resource_admission_error(error.code) from None
         except SQLAlchemyError:
             raise resource_admission_error("resource_service_unavailable") from None

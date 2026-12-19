@@ -3,6 +3,7 @@ package app.autplay.ui
 import app.autplay.application.artist.ArtistAppearance
 import app.autplay.application.artist.ArtistLocalTarget
 import app.autplay.data.local.dao.ArtistPlaybackRef
+import app.autplay.data.local.dao.ArtistPlaybackSource
 import app.autplay.domain.ServerId
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -71,6 +72,20 @@ class ArtistRecordingsTest {
         assertEquals(listOf(19L, null, 0L, null), rows.map { it.publicCount })
         assertEquals(listOf(12L, 7L, 99L, null), rows.map { it.personalCount })
         assertEquals(rows, artistRecordings(state.copy(artistAppearances = state.artistAppearances.reversed())))
+    }
+
+    @Test fun onlyCompletedMedia3CopiesReceiveDownloadPriority() {
+        val sources = listOf(
+            ArtistPlaybackSource("stale", null, "removed", false),
+            ArtistPlaybackSource("stream", null, "evicted", true),
+            ArtistPlaybackSource("valid", null, "old", false),
+            ArtistPlaybackSource("valid", null, "saved", false),
+        )
+        val available = availableArtistRefs(sources, setOf("saved"))
+        assertEquals(listOf(ArtistPlaybackRef("stream", null), ArtistPlaybackRef("valid", null, true)), available)
+        val rows = listOf("stale", "stream", "valid").mapIndexed { i, name -> recording(name, name, 30 - i) }
+        val state = CoreProductDetailUiState(target = null, artistAppearances = rows)
+        assertEquals(listOf("valid", "stream"), artistPlaybackTrackIds(artistRecordings(state), available, emptyMap()))
     }
 
     @Test

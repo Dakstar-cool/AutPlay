@@ -18,7 +18,8 @@ from autplay.domain.resource_execution import (
 )
 from autplay.domain.vault import OpaqueStorageKey, Sha256Digest, VerifiedStagedFile
 
-from .internal_io import require_internal_io_capacity
+from .dispatch_pending import closing, preparing, require_confirmed
+from .internal_io import lock_for_internal_io, require_internal_io_capacity
 from .models.ingest_cleanup import IngestCleanupClaimRow, IngestCleanupExecutionRow
 from .models.ingest_execution import IngestExecutionRow
 from .models.vault import UploadSessionRow, VaultObjectRow, VaultReplicaRow
@@ -124,7 +125,10 @@ class PostgresIngestCleanupRepository:
         if (
             work is None
             or work.state != "CLOSED"
-            or work.closure_kind != "PROCESS_EXIT"
+            # A verified offline exit also releases WORK. CLEANUP still needs
+            # its own successful process exit before complete() can accept it.
+            or work.upload_session_id != claim.claim_id
+            or work.closure_kind not in {"PROCESS_EXIT", "SUPERVISOR_EXIT"}
             or work.child_pid is None
             or work.closed_at is None
             or upload_has_unclosed_writer(
@@ -165,8 +169,8 @@ class PostgresIngestCleanupRepository:
         return row
 
     def prepare(self, ticket: IngestCleanupTicket) -> IngestExecutionStatus[IngestCleanupTicket]:
-        with self._sessions.begin() as session:
-            lock_resource_admission(session)
+        with preparing(self._sessions, "ingest_cleanup_execution", ticket.execution_id) as session:
+            check = lock_for_internal_io(session)
             row = session.get(IngestCleanupExecutionRow, ticket.execution_id)
             if row is not None:
                 current = self._status(session, row)
@@ -174,7 +178,7 @@ class PostgresIngestCleanupRepository:
                     raise ResourceAdmissionError("ingest_cleanup_stale")
                 return current
             self._target(session, ticket)
-            require_internal_io_capacity(session)
+            require_internal_io_capacity(session, check=check)
             row = IngestCleanupExecutionRow(
                 execution_id=ticket.execution_id,
                 owner_run_id=ticket.owner_run_id,
@@ -209,6 +213,7 @@ class PostgresIngestCleanupRepository:
             lock_resource_admission(session)
             self._target(session, ticket)
             row = self._locked(session, ticket)
+            require_confirmed(session, "ingest_cleanup_execution", ticket.execution_id)
             if row.state == "PREPARED":
                 row.child_pid, row.child_identity_sha256 = child.pid, child.identity_sha256
                 row.state, row.started_at = "RUNNING", self._now(session)
@@ -254,7 +259,7 @@ class PostgresIngestCleanupRepository:
     def confirm(
         self, ticket: IngestCleanupTicket, proof: ProcessExitEvidence
     ) -> IngestExecutionStatus[IngestCleanupTicket]:
-        with self._sessions.begin() as session:
+        with closing(self._sessions, "ingest_cleanup_execution", ticket.execution_id) as session:
             lock_resource_admission(session)
             row = self._locked(session, ticket)
             current = self._status(session, row)

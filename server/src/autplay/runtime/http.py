@@ -22,6 +22,8 @@ from .request_context import (
     normalize_or_create_request_id,
     reset_request_id,
 )
+from .resource_io_deadline import IoStopped
+from .resource_io_scope import resource_io_disconnected
 
 REQUEST_ID_HEADER: Final = "X-Request-ID"
 # P09 sync push is a separately validated protocol body with an 8 MiB contract cap.
@@ -165,6 +167,10 @@ class RequestRuntimeMiddleware:
                 )
                 await response(scope, receive, send_with_request_id)
             except Exception as error:
+                if isinstance(error, IoStopped) and resource_io_disconnected(scope):
+                    # The outer I/O boundary owns teardown. Never attempt a fallback response.
+                    _LOGGER.info("resource_io_disconnected", extra={"request_id": request_id})
+                    raise
                 _LOGGER.error(
                     "unhandled_request_error",
                     exc_info=(type(error), error, error.__traceback__),

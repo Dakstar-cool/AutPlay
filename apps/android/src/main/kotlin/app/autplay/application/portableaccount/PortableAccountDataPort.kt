@@ -120,7 +120,7 @@ class OkHttpPortableAccountDataTransport(
         validateCursor(after)
         val url = endpoint.newBuilder().addQueryParameter("source", source).addQueryParameter("after_time", after.time).addQueryParameter("after_id", after.id).build()
         val result = request(Request.Builder().url(url).header("X-AutPlay-Liked-At-Ms", "1")
-            .header("X-AutPlay-Wave-Activity", "1"), null)
+            .header("X-AutPlay-Wave-Activity", "1").header("X-AutPlay-Wave-Mixes", "1"), null)
         return decodePage(accountId, result, after)
     }
 

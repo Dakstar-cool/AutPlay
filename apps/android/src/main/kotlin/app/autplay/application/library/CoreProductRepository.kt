@@ -599,7 +599,7 @@ class CoreProductRepository(
 data class CoreReleaseSummary(val stableId: String, val title: String, val artistName: String?,
     val releaseDateText: String? = null, val ownedTrackCount: Int? = null,
     val artworkTrackId: String? = null, val mbid: String? = null, val releaseGroup: String? = null,
-    val catalogueOnly: Boolean = false)
+    val catalogueOnly: Boolean = false, val fromSubscription: Boolean = false)
 internal fun withoutPortablePreferenceReplays(
     entries: List<CoreLibraryEntrySummary>, ownerUserId: String?,
 ): List<CoreLibraryEntrySummary> {
@@ -682,6 +682,8 @@ data class CoreAlbumTrackIdentity(
     val trackRefId: String,
     val localRecordingId: String? = null,
     val serverRecordingId: String? = null,
+    val snapshotId: String? = null,
+    val queueEntryId: String? = null,
 ) {
     internal fun findIn(tracks: List<CoreReleaseDetailTrack>): CoreReleaseDetailTrack? =
         tracks.firstOrNull { it.localUserTrackRefId == trackRefId }

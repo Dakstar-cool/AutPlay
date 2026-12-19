@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="auth-card" aria-labelledby="job-selection-title">
+  {% if problem|default("") %}
+  <h1 id="job-selection-title">{{ t("jobs_title") }}</h1>
+  <p role="alert">{{ t(problem) }}</p>
+  {% else %}
+  <h1 id="job-selection-title">{{ t("job_review_" ~ selection.mode) }}</h1>
+  <dl class="health-metrics">
+    <div><dt>{{ t("job_selected") }}</dt><dd>{{ selection.ids|length }}</dd></div>
+    <div><dt>{{ t("job_eligible") }}</dt><dd>{{ counts.eligible }}</dd></div>
+    <div><dt>{{ t("job_protected") }}</dt><dd>{{ counts.dependencies }}</dd></div>
+    <div><dt>{{ t("job_skipped") }}</dt><dd>{{ counts.skipped }}</dd></div>
+  </dl>
+  {% if counts.dependencies %}<p>{{ t("job_skip_reason") }}</p>{% endif %}
+  {% if counts.skipped %}<p>{{ t("job_skip_state") }}</p>{% endif %}
+  {% if counts.eligible %}
+  <p>{{ t("job_effect_" ~ selection.mode) }}</p>
+  <form method="post" action="/admin/jobs/selection?lang={{ locale }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="operation_id" value="{{ operation_id }}">
+    <input type="hidden" name="mode" value="{{ selection.mode }}">
+    <input type="hidden" name="digest" value="{{ counts.digest }}">
+    <input type="hidden" name="proof" value="{{ proof }}">
+    {% for id in selection.ids %}<input type="hidden" name="pick_{{ id }}" value="1">{% endfor %}
+    <button class="danger" type="submit">{{ t("job_confirm_" ~ selection.mode) }}</button>
+  </form>
+  {% endif %}
+  {% endif %}
+  <a class="button secondary" href="/admin/jobs?lang={{ locale }}">{{ t("jobs_title") }}</a>
+</section>
+{% endblock %}

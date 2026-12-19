@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import make_url, text
 from sqlalchemy.exc import SQLAlchemyError
 
+from autplay.adapters.postgresql.readiness import EXPECTED_MIGRATION_HEAD
 from autplay.adapters.postgresql.runtime_database import RuntimeSettings, create_runtime_engine
 from autplay.runtime.settings import ApiSettings, WorkerSettings
 
@@ -58,6 +59,7 @@ def require_benchmark_topology(
                       CROSS JOIN account.resource_quota_policy q
                       WHERE current_database()=:database AND s.server_instance_id=:identifier
                         AND s.identity_epoch=:epoch AND i.singleton_id=1 AND q.singleton_id=1
+                        AND (SELECT count(*)=1 AND min(version_num)=:head FROM alembic_version)
                         AND i.workload_version=3 AND i.active_limit BETWEEN 1 AND i.measured_ceiling
                         AND i.environment_sha256=:environment_sha
                         AND i.workload_sha256=:workload_sha
@@ -71,6 +73,7 @@ def require_benchmark_topology(
                 ),
                 {
                     "database": database,
+                    "head": EXPECTED_MIGRATION_HEAD,
                     "identifier": identifier,
                     "epoch": int(epoch),
                     "environment_sha": environment_sha,

@@ -108,7 +108,7 @@ object DownloadFailureClassifier {
 }
 
 sealed interface Media3Command {
-    data class Enqueue(val downloadId: String, val intentId: String) : Media3Command
+    data class Enqueue(val downloadId: String, val intentId: String, val paused: Boolean = false) : Media3Command
     data class Remove(val downloadId: String) : Media3Command
     data object None : Media3Command
 }
@@ -139,11 +139,14 @@ object DownloadIntentReconciler {
         }
 
         val observed = index.downloadsById[downloadId]
-        if (observed == null) return DownloadReconciliation(
-            DownloadIntentState.REQUESTED,
-            null,
-            Media3Command.Enqueue(downloadId, intent.intentId),
-        )
+        if (observed == null) {
+            val paused = intent.state == DownloadIntentState.PAUSED
+            return DownloadReconciliation(
+                if (paused) DownloadIntentState.PAUSED else DownloadIntentState.REQUESTED,
+                null,
+                Media3Command.Enqueue(downloadId, intent.intentId, paused),
+            )
+        }
         return when (observed.state) {
             Media3DownloadState.QUEUED -> DownloadReconciliation(DownloadIntentState.QUEUED, null, Media3Command.None)
             Media3DownloadState.DOWNLOADING -> DownloadReconciliation(DownloadIntentState.DOWNLOADING, null, Media3Command.None)

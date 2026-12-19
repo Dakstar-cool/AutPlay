@@ -27,6 +27,8 @@ from .vault_io import VaultIoCoordinator, VaultIoSession
 _RETRYABLE_PROVIDER_ERRORS = {
     "provider_challenge_unresolved",
     "provider_download_failed",
+    "provider_network_error",
+    "provider_rate_limited",
     "provider_token_unavailable",
 }
 _TERMINAL_PROVIDER_ERRORS = {

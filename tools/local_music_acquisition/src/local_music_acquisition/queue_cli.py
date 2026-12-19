@@ -43,6 +43,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
             summary = verify_downloads(options.queue_dir)
         else:
             summary = queue_status(options.queue_dir)
+            if options.action in {"resume", "retry", "pause"} and summary.get("cancel_requested"):
+                raise PlaylistDownloadError("queue_cancelled")
             if options.action == "pause":
                 write_json(options.queue_dir / "pause", {"paused": True})
             elif options.action == "resume":

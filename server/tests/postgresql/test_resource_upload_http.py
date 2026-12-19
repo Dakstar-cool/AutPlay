@@ -4,15 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
+from autplay.adapters.filesystem.vault_child import (
+    ChildProtocolError,
+    decode_document,
+    encode_document,
+)
+from autplay.adapters.filesystem.vault_process import RetainedVaultProcess
+from autplay.adapters.postgresql import vault_runtime
 from autplay.adapters.postgresql.models import DeviceRow, UploadChunkRow, UploadSessionRow
+from autplay.adapters.postgresql.models.jobs import JobRow
+from autplay.adapters.postgresql.resource_upload_guard import require_upload_writer
 from autplay.application.auth import AuthService
 from autplay.domain.auth import Principal
+from autplay.domain.resource_admission import ResourceAdmissionError
+from autplay.domain.resource_execution import ExecutionStatus, ExecutionTicket, ProcessExitEvidence
 from autplay.domain.vault import OpaqueStorageKey
 from autplay.entrypoints.api import create_app
 from autplay.entrypoints.composition import build_vault_http_service
@@ -110,12 +123,87 @@ def test_real_api_chunk_and_exact_retry_commit_one_receipt_with_separate_control
                 )
                 assert response.status_code == 204
                 assert response.headers["upload-offset"] == "100"
-                idle(coordinator)
+            idle(coordinator)
             with admission.sessions() as session:
                 row = present(session.get(UploadSessionRow, upload_id))
                 assert row.received_size == 100 and row.chunk_count == 1
                 assert session.scalar(select(func.count()).select_from(UploadChunkRow)) == 1
             assert storage.staging_path_for_media(key).read_bytes() == PAYLOAD
+        assert not app.state.unconfirmed_resource_io
+    finally:
+        control.dispose()
+
+
+@pytest.mark.parametrize("method", ["PATCH", "POST", "DELETE"])
+@pytest.mark.parametrize("held", [False, True])
+def test_request_immediately_after_chunk_preserves_writer_exclusion(
+    admission: AdmissionHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    held: bool,
+) -> None:
+    admission.budget()
+    actor = admission.actor()
+    upload_id = admission.upload(actor)
+    path = f"/api/v1/vault/uploads/{upload_id}"
+    app, coordinator, control = application(admission, actor, tmp_path)
+    confirm = coordinator.service.confirm_execution_exit
+    release, busy = Event(), Event()
+
+    def delayed_exit(ticket: ExecutionTicket, proof: ProcessExitEvidence) -> ExecutionStatus:
+        if not release.wait(5):
+            raise AssertionError("test did not release the writer")
+        return confirm(ticket, proof)
+
+    def signal_busy[**P, T](action: Callable[P, T]) -> Callable[P, T]:
+        def invoke(*args: P.args, **kwargs: P.kwargs) -> T:
+            try:
+                return action(*args, **kwargs)
+            except ResourceAdmissionError as error:
+                if error.code == expected:
+                    busy.set()
+                    if not held:
+                        release.set()
+                raise
+
+        return invoke
+
+    expected = "resource_io_busy" if method == "PATCH" else "resource_execution_busy"
+    monkeypatch.setattr(coordinator.service, "confirm_execution_exit", delayed_exit)
+    monkeypatch.setattr(coordinator.service, "open_io", signal_busy(coordinator.service.open_io))
+    monkeypatch.setattr(vault_runtime, "require_upload_writer", signal_busy(require_upload_writer))
+    try:
+        with TestClient(app) as client:
+            headers = {**chunk_headers(), **acquire(client, upload_id)}
+            try:
+                assert client.patch(path, headers=headers, content=PAYLOAD).status_code == 204
+                if method == "PATCH":
+                    response = client.patch(path, headers=headers, content=PAYLOAD)
+                else:
+                    response = client.request(
+                        method,
+                        path + ("/complete" if method == "POST" else ""),
+                        headers={"Authorization": headers["Authorization"]},
+                    )
+                assert busy.is_set()
+                if held:
+                    assert response.status_code == 409
+                    assert response.json()["error"]["code"] == expected
+                else:
+                    assert response.status_code == (202 if method == "POST" else 204)
+            finally:
+                release.set()
+            idle(coordinator)
+            with admission.sessions() as session:
+                row = present(session.get(UploadSessionRow, upload_id))
+                states = {"POST": "SEALED", "DELETE": "CANCELLED", "PATCH": "OPEN"}
+                assert row.state == ("OPEN" if held else states[method])
+                assert (row.job_id is not None) == (not held and method == "POST")
+                if row.job_id is not None:
+                    assert session.get_one(JobRow, row.job_id).priority == 2
+                assert row.received_size == len(PAYLOAD) and row.chunk_count == 1
+                assert session.scalar(select(func.count()).select_from(UploadChunkRow)) == 1
         assert not app.state.unconfirmed_resource_io
     finally:
         control.dispose()
@@ -210,5 +298,104 @@ def test_admitted_upload_error_retains_only_bounded_diagnostic_time(
             idle(coordinator)
         with admission.sessions() as session:
             assert session.scalar(select(func.count()).select_from(UploadChunkRow)) == 0
+    finally:
+        control.dispose()
+
+
+@pytest.mark.parametrize("fault", ["eof", "pipe", "nonce"])
+def test_failed_writer_hello_allows_exact_retry_without_a_receipt(
+    admission: AdmissionHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    admission.budget()
+    actor = admission.actor()
+    upload_id = admission.upload(actor)
+    app, coordinator, control = application(admission, actor, tmp_path)
+    read = RetainedVaultProcess._read
+
+    def interrupt(child: RetainedVaultProcess[ExecutionTicket]) -> tuple[bytes, bytes]:
+        tag, payload = read(child)
+        assert tag == b"H"
+        if fault == "eof":
+            raise ChildProtocolError()
+        if fault == "pipe":
+            raise BrokenPipeError()
+        hello = decode_document(payload)
+        hello["nonce"] = "z" * 32
+        return tag, encode_document(hello)
+
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            path = f"/api/v1/vault/uploads/{upload_id}"
+            headers = {**chunk_headers(), **acquire(client, upload_id)}
+            with monkeypatch.context() as patch:
+                patch.setattr(RetainedVaultProcess, "_read", interrupt)
+                response = client.patch(path, headers=headers, content=PAYLOAD)
+            idle(coordinator)
+            assert response.status_code == 503
+            error = response.json()["error"]
+            assert error["code"] == "vault_storage_unavailable" and error["retryable"]
+            with admission.sessions() as session:
+                row = present(session.get(UploadSessionRow, upload_id))
+                assert row.received_size == row.chunk_count == 0
+                assert session.scalar(select(func.count()).select_from(UploadChunkRow)) == 0
+            assert client.patch(path, headers=headers, content=PAYLOAD).status_code == 204
+            idle(coordinator)
+            with admission.sessions() as session:
+                assert session.scalar(select(func.count()).select_from(UploadChunkRow)) == 1
+        assert not app.state.unconfirmed_resource_io
+    finally:
+        control.dispose()
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("broken_pipe", [False, True])
+def test_interrupted_upload_does_not_acknowledge_unconfirmed_bytes(
+    admission: AdmissionHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stopped: bool,
+    broken_pipe: bool,
+) -> None:
+    admission.budget()
+    actor = admission.actor()
+    upload_id = admission.upload(actor)
+    app, coordinator, control = application(admission, actor, tmp_path)
+    read = RetainedVaultProcess.read_result
+
+    def interrupt(child: RetainedVaultProcess[ExecutionTicket]) -> tuple[bytes, bytes]:
+        # Lose the reply after the real write, before the receipt transaction.
+        assert read(child)[0] == b"R"
+        if stopped:
+            child.deadline.freeze_error()
+        if broken_pipe:
+            raise BrokenPipeError()
+        raise ChildProtocolError()
+
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            path = f"/api/v1/vault/uploads/{upload_id}"
+            headers = {**chunk_headers(), **acquire(client, upload_id)}
+            with monkeypatch.context() as patch:
+                patch.setattr(RetainedVaultProcess, "read_result", interrupt)
+                response = client.patch(path, headers=headers, content=PAYLOAD)
+            idle(coordinator)
+            assert response.status_code == (409 if stopped else 503)
+            error = response.json()["error"]
+            expected = "resource_io_stale" if stopped else "vault_storage_unavailable"
+            assert error["code"] == expected
+            assert error["retryable"] is (not stopped)
+            with admission.sessions() as session:
+                row = present(session.get(UploadSessionRow, upload_id))
+                assert row.received_size == row.chunk_count == 0
+            if not stopped:
+                assert client.patch(path, headers=headers, content=PAYLOAD).status_code == 204
+                idle(coordinator)
+                with admission.sessions() as session:
+                    row = present(session.get(UploadSessionRow, upload_id))
+                    assert row.received_size == len(PAYLOAD) and row.chunk_count == 1
+        assert not app.state.unconfirmed_resource_io
     finally:
         control.dispose()

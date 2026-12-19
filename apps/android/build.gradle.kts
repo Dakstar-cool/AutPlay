@@ -74,8 +74,8 @@ android {
         manifestPlaceholders["musicShareHost"] = qaAppLinksHost ?: "api.autplay.win"
         minSdk = 26
         targetSdk = 36
-        versionCode = 56
-        versionName = "1.1.7"
+        versionCode = 57
+        versionName = "1.1.8"
         releaseVersionCodeOverride?.let { versionCode = it }
         releaseVersionNameOverride?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -178,6 +178,7 @@ dependencies {
     implementation(libs.androidx.media3.common)
     implementation(libs.androidx.media3.database)
     implementation(libs.androidx.media3.datasource)
+    implementation(libs.androidx.media3.okhttp)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.session)
     implementation(libs.squareup.okhttp)

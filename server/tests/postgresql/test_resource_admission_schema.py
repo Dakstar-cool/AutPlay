@@ -79,6 +79,48 @@ def test_permit_cannot_reference_another_activation_and_device_owner_is_enforced
         )
 
 
+def test_dispatch_confirmation_requires_static_mode_and_preserves_pending(
+    database_harness: DatabaseHarness,
+    database_name: str,
+) -> None:
+    previous = "0093_dispatch_commit"
+    current = "0094_dispatch_pending"
+    database_harness.downgrade(database_name, previous)
+    with database_harness.connect(database_name) as connection:
+        connection.execute(
+            """INSERT INTO account.dispatch_control (singleton_id, selected, serial, snapshot)
+            VALUES (1, 'C', 1, '{"applied":"B"}')"""
+        )
+        connection.commit()
+        with pytest.raises(DBAPIError, match="Restore and verify static B"):
+            database_harness.upgrade(database_name, current)
+        connection.execute("UPDATE account.dispatch_control SET selected='B'")
+        connection.commit()
+        database_harness.upgrade(database_name, current)
+        connection.execute(
+            """UPDATE account.dispatch_control SET snapshot='{"applied":"partial"}'"""
+        )
+        connection.commit()
+        with pytest.raises(DBAPIError, match="Restore and verify static B"):
+            database_harness.downgrade(database_name, previous)
+        connection.execute("""UPDATE account.dispatch_control SET snapshot='{"applied":"B"}'""")
+        operation = uuid4()
+        connection.execute(
+            "INSERT INTO account.dispatch_pending (scope,operation_id,activation_id,generation) "
+            "VALUES ('TRANSFER',%s,%s,1)",
+            (operation, uuid4()),
+        )
+        connection.commit()
+        with pytest.raises(DBAPIError, match="Cannot remove unconfirmed dispatch grants"):
+            database_harness.downgrade(database_name, previous)
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            current,
+        )
+        assert connection.execute(
+            "SELECT operation_id FROM account.dispatch_pending"
+        ).fetchone() == (operation,)
+
+
 def test_edited_policy_blocks_downgrade_even_with_no_admissions(
     database_harness: DatabaseHarness,
     empty_database_name: str,
@@ -87,7 +129,7 @@ def test_edited_policy_blocks_downgrade_even_with_no_admissions(
     with database_harness.connect(empty_database_name) as connection:
         connection.execute("UPDATE account.resource_quota_policy SET revision=2,default_devices=3")
         head_before = connection.execute("SELECT version_num FROM alembic_version").fetchone()
-        assert head_before == ("0090_track_liked_at",)
+        assert head_before == ("0095_artist_subscription",)
         purge_before = connection.execute(
             "SELECT pg_get_functiondef('account.purge_account(uuid,uuid)'::regprocedure)"
         ).fetchone()

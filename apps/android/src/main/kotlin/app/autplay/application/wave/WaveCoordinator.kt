@@ -495,8 +495,6 @@ class WaveCoordinator(
         }
         if (preparation?.ready != true) return false
         val target = scheduledElapsedRealtime(payload) ?: return false
-        // A late join resumes at the room's elapsed position rather than restarting the track.
-        executor.seekPreparedTo((SystemClock.elapsedRealtime() - target).coerceAtLeast(0))
         refreshPlaybackAnchor(roomId, command, target, startPlayback = true)
         return true
     }

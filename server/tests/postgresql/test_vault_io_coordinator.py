@@ -191,6 +191,7 @@ def test_coordinator_owns_real_upload_transaction_and_confirmed_cleanup(
 
 def test_cancelled_http_waiter_cannot_release_a_still_running_upload_transaction(
     admission: AdmissionHarness,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     coordinator, actor, active, upload_id = setup(admission)
     entered, allow_exit = threading.Event(), threading.Event()
@@ -220,11 +221,18 @@ def test_cancelled_http_waiter_cannot_release_a_still_running_upload_transaction
             with pytest.raises(DBAPIError), admission.sessions.begin() as contender:
                 contender.get(UploadSessionRow, upload_id, with_for_update={"nowait": True})
             assert coordinator.pending()
+            # Let the first cleanup attempt observe the transaction still in flight.
+            await eventually(lambda: io.reconciliation_code == "resource_execution_unconfirmed")
+            assert admission.service.poll(actor, active.operation_id).usage.server == 1
+            allow_exit.set()
+            # Worker completion must wake cleanup before the one-second polling retry.
+            assert not await coordinator.shutdown(timeout=0.75)
         finally:
             allow_exit.set()
             assert not await coordinator.shutdown()
 
     asyncio.run(scenario())
+    assert "exception in shielded future" not in caplog.text
     assert_closed(admission, coordinator)
     with admission.sessions() as session:
         assert present(session.get(UploadSessionRow, upload_id)).received_size == 0

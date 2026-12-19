@@ -16,10 +16,15 @@ class SqlAlchemyJobUnitOfWork:
     """Own one SQLAlchemy session and require an explicit application commit."""
 
     def __init__(
-        self, session_factory: sessionmaker[Session], *, claim_owner: UUID | None = None
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        claim_owner: UUID | None = None,
+        direct_vault: bool = False,
     ) -> None:
         self._session_factory = session_factory
         self._claim_owner = claim_owner
+        self._direct_vault = direct_vault
         self._session: Session | None = None
         self._jobs: PostgresJobRepository | None = None
         self._finished = False
@@ -38,7 +43,9 @@ class SqlAlchemyJobUnitOfWork:
         if self._session is not None:
             raise RuntimeError("unit of work cannot be entered twice")
         self._session = self._session_factory()
-        self._jobs = PostgresJobRepository(self._session, claim_owner=self._claim_owner)
+        self._jobs = PostgresJobRepository(
+            self._session, claim_owner=self._claim_owner, direct_vault=self._direct_vault
+        )
         return self
 
     def __exit__(
@@ -85,15 +92,22 @@ class SqlAlchemyJobUnitOfWorkFactory:
     """Create independent job units of work from one configured session factory."""
 
     def __init__(
-        self, session_factory: sessionmaker[Session], *, claim_owner: UUID | None = None
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        claim_owner: UUID | None = None,
+        direct_vault: bool = False,
     ) -> None:
         self._session_factory = session_factory
         self._claim_owner = claim_owner
+        self._direct_vault = direct_vault
 
     def __call__(self) -> SqlAlchemyJobUnitOfWork:
         """Return a new unopened unit of work."""
 
-        return SqlAlchemyJobUnitOfWork(self._session_factory, claim_owner=self._claim_owner)
+        return SqlAlchemyJobUnitOfWork(
+            self._session_factory, claim_owner=self._claim_owner, direct_vault=self._direct_vault
+        )
 
 
 __all__ = ("SqlAlchemyJobUnitOfWork", "SqlAlchemyJobUnitOfWorkFactory")

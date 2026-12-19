@@ -1,5 +1,6 @@
 package app.autplay.application.server
 
+import androidx.room3.withWriteTransaction
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.RecommendationResponseSnapshotEntity
 import app.autplay.data.local.entity.RemoteImportJobProjectionEntity
@@ -92,11 +93,9 @@ class ServerFeatureStateRepository(private val database: AutPlayDatabase) {
         knownSize: Long?,
         nowMs: Long,
         operationId: String? = null,
-    ): VaultUploadIntentEntity {
-        val intentId = UUID.nameUUIDFromBytes(
-            ("vault-upload:${profileId.value}:$localAudioStateId:$serverRecordingId" + (operationId?.let { ":$it" } ?: "")).toByteArray(StandardCharsets.UTF_8),
-        ).toString()
-        dao.vaultUploadIntent(intentId)?.let { return it }
+    ): VaultUploadIntentEntity = database.withWriteTransaction {
+        val intentId = vaultUploadIntentId(profileId.value, localAudioStateId, serverRecordingId, operationId)
+        dao.vaultUploadIntent(intentId)?.let { return@withWriteTransaction it }
         val row = VaultUploadIntentEntity(
             uploadIntentId = intentId,
             serverProfileId = profileId.value,
@@ -113,15 +112,26 @@ class ServerFeatureStateRepository(private val database: AutPlayDatabase) {
             updatedAtMs = nowMs,
         )
         dao.upsertVaultUploadIntent(row)
-        return row
+        row
     }
 
-    suspend fun cancelVaultUpload(intentId: String, nowMs: Long): VaultUploadIntentEntity? {
-        val current = dao.vaultUploadIntent(intentId) ?: return null
-        val updated = current.copy(state = "CANCEL_REQUESTED", updatedAtMs = nowMs)
-        dao.upsertVaultUploadIntent(updated)
-        return updated
-    }
+    suspend fun cancelVaultUpload(intentId: String, nowMs: Long): VaultUploadIntentEntity? =
+        database.withWriteTransaction {
+            val current = dao.vaultUploadIntent(intentId) ?: return@withWriteTransaction null
+            if (current.isSettled() || current.state == "CANCEL_REQUESTED") return@withWriteTransaction current
+            val updated = current.copy(state = "CANCEL_REQUESTED", updatedAtMs = nowMs)
+            dao.upsertVaultUploadIntent(updated)
+            updated
+        }
+
+    /** A reply to an in-flight request may carry a new upload ID even after the user cancelled. */
+    internal suspend fun saveUploadProgress(update: VaultUploadIntentEntity): VaultUploadIntentEntity =
+        database.withWriteTransaction {
+            val current = checkNotNull(dao.vaultUploadIntent(update.uploadIntentId))
+            val saved = current.mergeUploadProgress(update)
+            if (saved != current) dao.upsertVaultUploadIntent(saved)
+            saved
+        }
 
     suspend fun recordRecommendation(
         profileId: ServerProfileId,
@@ -152,4 +162,32 @@ class ServerFeatureStateRepository(private val database: AutPlayDatabase) {
     private companion object {
         const val ZERO_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
     }
+}
+
+internal fun vaultUploadIntentId(
+    profile: String,
+    audio: String,
+    recording: String,
+    operation: String? = null,
+): String {
+    val key = "vault-upload:$profile:$audio:$recording" + (operation?.let { ":$it" } ?: "")
+    return UUID.nameUUIDFromBytes(key.toByteArray(StandardCharsets.UTF_8)).toString()
+}
+
+private val finishedUploads = setOf(
+    "COMMITTED", "REUSED", "QUARANTINED", "FAILED", "CANCELLED", "EXPIRED", "INGEST_POLLING_PAUSED",
+)
+
+internal fun VaultUploadIntentEntity.isSettled(): Boolean = state in finishedUploads
+
+internal fun VaultUploadIntentEntity.mergeUploadProgress(update: VaultUploadIntentEntity): VaultUploadIntentEntity {
+    require(uploadIntentId == update.uploadIntentId)
+    if (isSettled()) return this
+    if (state != "CANCEL_REQUESTED" || update.isSettled()) return update
+    return copy(
+        serverUploadId = update.serverUploadId ?: serverUploadId,
+        remoteOffset = maxOf(remoteOffset, update.remoteOffset),
+        lastErrorCode = update.lastErrorCode,
+        updatedAtMs = maxOf(updatedAtMs, update.updatedAtMs),
+    )
 }

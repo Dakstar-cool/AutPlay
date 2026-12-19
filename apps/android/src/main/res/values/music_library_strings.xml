@@ -63,6 +63,11 @@
     <string name="catalog_download_artist">Load discography into Vault</string>
     <string name="catalog_download_artist_vault_label">Vault</string>
     <string name="catalog_download_destination">Where should this be saved?</string>
+    <string name="discography_deep_check">Recheck every edition</string>
+    <plurals name="discography_comparison">
+        <item quantity="one">%1$d already in Vault · %2$d new</item>
+        <item quantity="other">%1$d already in Vault · %2$d new</item>
+    </plurals>
     <string name="catalog_download_artist_vault_only">Vault only</string>
     <string name="catalog_download_artist_vault_and_phone">Vault and phone</string>
     <string name="catalog_download_artist_phone">Save to phone</string>
@@ -93,6 +98,7 @@
     <string name="download_catalog_found">Searching the catalog · Tracks found: %1$d</string>
     <string name="download_catalog_checked">Tracks checked: %1$d of %2$d</string>
     <string name="download_catalog_processed">Tracks processed: %1$d of %2$d</string>
+    <string name="download_catalog_cancelling">Waiting for the server to confirm cancellation…</string>
     <string name="download_catalog_wait_turn">Waiting for another discography to finish its turn</string>
     <string name="download_catalog_wait_catalogue">Waiting for catalogue search to become available</string>
     <string name="download_catalog_wait_queue">Waiting for space in the download queue</string>

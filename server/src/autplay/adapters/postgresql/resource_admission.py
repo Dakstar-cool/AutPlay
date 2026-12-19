@@ -38,8 +38,11 @@ from autplay.ports.resource_admission import (
 )
 from autplay.ports.resource_execution import ResourceExecutionRepository
 
+from .dispatch_limits import ExtraCheck, allow_extra, prepare_extra, read_control
+from .dispatch_pending import lock_after_commit
 from .models.jobs import JobRow
 from .models.resource_admission import (
+    DispatchPendingRow,
     QuotaOperationReceiptRow,
     ResourceAdmissionRow,
     ResourceGrantCursorRow,
@@ -74,6 +77,16 @@ LEFT JOIN account.resource_grant_cursor g ON g.user_id=a.user_id AND g.kind=a.ki
 LEFT JOIN account_usage au ON au.user_id=a.user_id
 LEFT JOIN device_usage du ON du.device_id=a.device_id
 WHERE a.kind=:kind AND a.state='WAITING'
+  AND (:unmanaged OR CASE
+    WHEN a.resource_type='DOWNLOAD_INTENT' THEN true
+    WHEN a.resource_type='UPLOAD_INTENT' AND a.authority_kind='DEVICE_SESSION' THEN :bulk
+    WHEN a.resource_type IN ('INTERNET_ACQUISITION','DISCOVERY_ACQUISITION') THEN
+      coalesce((SELECT CASE j.priority WHEN 2 THEN true WHEN 3 THEN :bulk ELSE :background END
+        FROM jobs.job j WHERE j.job_id=a.job_id AND j.user_id=a.user_id
+         AND (a.resource_type='INTERNET_ACQUISITION' OR
+              (a.policy_id IS NULL AND j.job_type='discovery.acquire' AND j.schema_version=1))
+      ),:background)
+    ELSE :background END)
   AND (a.waiting_until>:now OR (a.job_id IS NOT NULL AND a.waiting_until IS NULL))
   AND (a.job_id IS NULL OR EXISTS (
       SELECT 1 FROM jobs.job j WHERE j.job_id=a.job_id AND j.cancel_requested_at IS NULL
@@ -99,6 +112,20 @@ class SqlAlchemyResourceAdmissionRepository:
             session,
             automatic_acquisition_enabled=automatic_acquisition_enabled,
         )
+        self._extra: ExtraCheck | None = None
+        self._pending: tuple[ExtraCheck, ActivationFence] | None = None
+
+    def prepare_transfer(self, *, queued: bool = False, operation_id: UUID | None = None) -> None:
+        row = ResourceAdmissionRow
+        busy: ColumnElement[bool] = (
+            select(1).where(row.kind == "TRANSFER", self.charged(func.clock_timestamp())).exists()
+        )
+        if queued:
+            waiting = select(1).where(row.kind == "TRANSFER", row.state == "WAITING")
+            if operation_id is not None:
+                waiting = waiting.where(row.operation_id == operation_id)
+            busy = and_(busy, waiting.exists())
+        self._extra = prepare_extra(self._s, internal=False, demand=busy)
 
     def lock(self) -> datetime:
         lock_resource_admission(self._s)
@@ -153,12 +180,22 @@ class SqlAlchemyResourceAdmissionRepository:
         )
         if limit is None:
             raise ResourceAdmissionError("resource_budget_unconfigured")
+        if kind == ResourceKind.TRANSFER and (view := read_control(self._s)) is not None:
+            return min(limit, view.limits.transfer)
         return limit
 
     def find(self, operation_id: UUID) -> ResourceAdmission | None:
         row = self._s.get(ResourceAdmissionRow, operation_id, populate_existing=True)
         if row is None:
             return None
+        if row.kind == "TRANSFER" and not self._own_reservation(row):
+            pending = self._s.get(
+                DispatchPendingRow, ("TRANSFER", operation_id), populate_existing=True
+            )
+            if pending is not None:
+                # A concurrent reader or a retry after a lost COMMIT response
+                # may only recover the old queue entry, never the new fence.
+                self._restore(row, pending)
         authority = ResourceAuthority(
             row.user_id,
             row.authority_generation,
@@ -188,6 +225,80 @@ class SqlAlchemyResourceAdmissionRepository:
             if field.name not in {"authority", "request", "state"}
         }
         return ResourceAdmission(authority, request, state=AdmissionState(row.state), **rest)
+
+    def _own_reservation(self, row: ResourceAdmissionRow) -> bool:
+        if self._pending is None:
+            return False
+        check, fence = self._pending
+        return check.transaction is self._s.get_transaction() and (
+            row.operation_id,
+            row.activation_id,
+            row.generation,
+        ) == (fence.operation_id, fence.activation_id, fence.generation)
+
+    def _restore(self, row: ResourceAdmissionRow, pending: DispatchPendingRow) -> None:
+        if (row.operation_id, row.activation_id, row.generation) != (
+            pending.operation_id,
+            pending.activation_id,
+            pending.generation,
+        ) or row.claimed_at is not None:
+            raise ResourceAdmissionError("resource_activation_stale")
+        if row.state == "ACTIVE":
+            row.state = "WAITING"
+            row.waiting_until = pending.waiting_until
+        row.activation_id = pending.previous_activation_id
+        row.generation = pending.generation - 1
+        row.claim_until = row.lease_until = None
+        self._s.delete(pending)
+        self._s.flush()
+
+    def commit(self, result: AdmissionStatus | None = None) -> AdmissionStatus | None:
+        self._s.commit()
+        if self._pending is None:
+            return result
+        check, fence = self._pending
+        self._pending = None
+        confirmed = lock_after_commit(self._s, check, internal=False)
+        row = self._s.get(ResourceAdmissionRow, fence.operation_id, populate_existing=True)
+        pending = self._s.get(
+            DispatchPendingRow, ("TRANSFER", fence.operation_id), populate_existing=True
+        )
+        if (
+            row is None
+            or pending is None
+            or (pending.activation_id, pending.generation)
+            != (fence.activation_id, fence.generation)
+            or (row.activation_id, row.generation) != (fence.activation_id, fence.generation)
+        ):
+            # An independent retry may already have cancelled or replaced it.
+            raise ResourceAdmissionError("resource_activation_stale")
+        now = self.current_time()
+        if (
+            confirmed
+            and row.state == "ACTIVE"
+            and row.lease_until is not None
+            and row.lease_until > now
+            and row.claimed_at is None
+            and row.claim_until is not None
+            and row.claim_until > now
+        ):
+            self._s.delete(pending)
+            self._s.flush()
+        else:
+            self._restore(row, pending)
+        current = self.find(fence.operation_id)
+        if current is None:
+            raise ResourceAdmissionError("resource_activation_stale")
+        if current.state == AdmissionState.ACTIVE:
+            self.require_authority(current.authority, now)
+            self.require_target(current.authority, current.request, now)
+            if self.server_limit(ResourceKind.TRANSFER) < 2:
+                raise ResourceAdmissionError("resource_activation_stale")
+            self._record_grant(self._policy(), current)
+        if result is not None and result.operation.request.operation_id == fence.operation_id:
+            result = self.status(current, now)
+        self._s.commit()
+        return result
 
     def save(self, operation: ResourceAdmission) -> None:
         values = {
@@ -232,7 +343,7 @@ class SqlAlchemyResourceAdmissionRepository:
         )
 
     @staticmethod
-    def charged(now: datetime) -> ColumnElement[bool]:
+    def charged(now: datetime | ColumnElement[datetime]) -> ColumnElement[bool]:
         """Shared occupied-capacity predicate for admission and the Admin usage view."""
         row = ResourceAdmissionRow
         return or_(
@@ -241,11 +352,11 @@ class SqlAlchemyResourceAdmissionRepository:
                 row.lease_until > now,
                 or_(row.claimed_at.is_not(None), row.claim_until > now),
             ),
-            exists().where(
+            exists(ResourceIoPermitRow.operation_id).where(
                 ResourceIoPermitRow.operation_id == row.operation_id,
                 ResourceIoPermitRow.expires_at > now,
             ),
-            exists().where(
+            exists(ResourceIoExecutionRow.operation_id).where(
                 ResourceIoExecutionRow.operation_id == row.operation_id,
                 ResourceIoExecutionRow.closed_at.is_(None),
             ),
@@ -296,13 +407,18 @@ class SqlAlchemyResourceAdmissionRepository:
                 or 0
             )
             for _ in range(maximum):
-                if used >= global_limit:
+                view = read_control(self._s) if kind == ResourceKind.TRANSFER else None
+                caps = view.limits if view else None
+                if used >= min(global_limit, caps.transfer if caps else global_limit):
                     break
                 identifier = self._s.scalar(
                     _ELIGIBLE,
                     {
                         "kind": kind.value,
                         "now": now,
+                        "unmanaged": caps is None,
+                        "bulk": caps is None or caps.jobs[1] > 0,
+                        "background": caps is None or caps.jobs[2] > 0,
                         "device_limit": 1 if kind == ResourceKind.PLAYBACK else 2,
                         "account_limit": policy.default_playbacks
                         if kind == ResourceKind.PLAYBACK
@@ -345,6 +461,8 @@ class SqlAlchemyResourceAdmissionRepository:
                     self.save(operation)
                     changed += 1
                     continue
+                if used and view is not None and not allow_extra(self._s, view, self._extra):
+                    break
                 # The scheduler excludes unclosed executions before replacing this fence.
                 self._s.execute(
                     delete(ResourceIoExecutionRow).where(
@@ -358,7 +476,25 @@ class SqlAlchemyResourceAdmissionRepository:
                         ResourceIoPermitRow.expires_at <= now,
                     )
                 )
-                operation.state, operation.activation_id = AdmissionState.ACTIVE, uuid4()
+                activation = uuid4()
+                if used and view is not None:
+                    if self._extra is None or self._pending is not None:
+                        raise ResourceAdmissionError("resource_activation_stale")
+                    self._pending = (
+                        self._extra,
+                        ActivationFence(identifier, activation, operation.generation + 1),
+                    )
+                    self._s.add(
+                        DispatchPendingRow(
+                            scope="TRANSFER",
+                            operation_id=identifier,
+                            activation_id=activation,
+                            generation=operation.generation + 1,
+                            previous_activation_id=operation.activation_id,
+                            waiting_until=operation.waiting_until,
+                        )
+                    )
+                operation.state, operation.activation_id = AdmissionState.ACTIVE, activation
                 operation.generation += 1
                 operation.lease_until, operation.claim_until = (
                     now + LEASE_TTL,
@@ -367,23 +503,23 @@ class SqlAlchemyResourceAdmissionRepository:
                 operation.waiting_until = operation.terminal_at = operation.claimed_at = None
                 operation.updated_at = now
                 self.save(operation)
-                policy.grant_sequence += 1
-                cursor = self._s.get(
-                    ResourceGrantCursorRow, (operation.authority.user_id, kind.value)
-                )
-                if cursor is None:
-                    self._s.add(
-                        ResourceGrantCursorRow(
-                            user_id=operation.authority.user_id,
-                            kind=kind.value,
-                            last_grant=policy.grant_sequence,
-                        )
-                    )
-                else:
-                    cursor.last_grant = policy.grant_sequence
-                self._s.flush()
+                if self._pending is None:
+                    self._record_grant(policy, operation)
                 changed, used = changed + 1, used + 1
         return changed
+
+    def _record_grant(self, policy: ResourceQuotaPolicyRow, operation: ResourceAdmission) -> None:
+        # A failed reservation must not cost its owner a turn in the fair queue.
+        policy.grant_sequence += 1
+        owner, kind = operation.authority.user_id, operation.request.kind.value
+        cursor = self._s.get(ResourceGrantCursorRow, (owner, kind))
+        if cursor is None:
+            self._s.add(
+                ResourceGrantCursorRow(user_id=owner, kind=kind, last_grant=policy.grant_sequence)
+            )
+        else:
+            cursor.last_grant = policy.grant_sequence
+        self._s.flush()
 
     def status(self, operation: ResourceAdmission, now: datetime) -> AdmissionStatus:
         limits = self.limits(operation.authority.user_id)
@@ -571,6 +707,12 @@ class SqlAlchemyResourceAdmissionRepository:
             .limit(maximum)
         ).all()
         if removable:
+            self._s.execute(
+                delete(DispatchPendingRow).where(
+                    DispatchPendingRow.scope == "TRANSFER",
+                    DispatchPendingRow.operation_id.in_(removable),
+                )
+            )
             self._s.execute(delete(row).where(row.operation_id.in_(removable)))
         receipts = self._s.scalars(
             select(QuotaOperationReceiptRow.operation_id)
@@ -599,16 +741,24 @@ class SqlAlchemyResourceAdmissionUnitOfWork:
     def __enter__(self) -> SqlAlchemyResourceAdmissionUnitOfWork:
         self._session = self._sessions()
         self.executions = SqlAlchemyResourceExecutionRepository(self._session)
-        self.admissions = SqlAlchemyResourceAdmissionRepository(
+        self._repository = SqlAlchemyResourceAdmissionRepository(
             self._session,
             automatic_acquisition_enabled=self._automatic,
         )
+        self.admissions = self._repository
         return self
+
+    def commit_status(self, result: AdmissionStatus) -> AdmissionStatus:
+        if self._session is None:
+            raise RuntimeError("resource unit of work inactive")
+        committed = self._repository.commit(result)
+        assert committed is not None
+        return committed
 
     def commit(self) -> None:
         if self._session is None:
             raise RuntimeError("resource unit of work inactive")
-        self._session.commit()
+        self._repository.commit()
 
     def __exit__(
         self,
@@ -627,6 +777,9 @@ class SqlAlchemyResourceAdmissionUnitOfWorkFactory:
     def __init__(
         self, sessions: sessionmaker[Session], *, automatic_acquisition_enabled: bool = False
     ) -> None:
+        # Configure our mappings at service assembly, before the first admission
+        # transaction. This needs no connection and skips already configured mappers.
+        ResourceAdmissionRow.registry.configure()
         self._sessions, self._automatic = sessions, automatic_acquisition_enabled
 
     def __call__(self) -> ResourceAdmissionUnitOfWork:

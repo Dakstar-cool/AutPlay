@@ -301,6 +301,18 @@ def test_pause_resume_and_read_only_status(tmp_path: Path, audio: bytes, capsys)
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["downloaded"] == 1
 
 
+def test_cancel_is_terminal_even_if_pause_marker_was_removed(tmp_path: Path, audio: bytes) -> None:
+    root, _ = setup_queue(tmp_path)
+    provider = Provider(audio)
+    write_json(root / "cancelled", {"version": 1})
+    assert queue_main(["resume", "--queue-dir", str(root)]) == 2
+    with pytest.raises(PlaylistDownloadError, match="queue_cancelled"):
+        queue.retry_unsuccessful(root)
+    summary = queue.run_queue(root, providers=(provider,))
+    assert summary["cancel_requested"] and summary["next_retry_unix"] is None
+    assert provider.calls == 0
+
+
 def test_queue_over_500_tracks_is_durable_without_batch_scripts(tmp_path: Path) -> None:
     root, _output = setup_queue(tmp_path, "".join(f"Artist - Track {i}\n" for i in range(1001)))
     assert queue.queue_status(root)["unique_tracks"] == 1001

@@ -1,6 +1,9 @@
 package app.autplay.application.server
 
 import app.autplay.decodeArtistOverview
+import app.autplay.application.recommendation.HomeRecommendationItem
+import app.autplay.application.recommendation.recommendedReleaseArtists
+import app.autplay.data.local.dao.ReleaseArtistActivity
 import app.autplay.homeCatalogueReleaseCards
 import app.autplay.mergeHomeWeeklyReleases
 import java.time.LocalDate
@@ -106,6 +109,57 @@ class InternetMetadataTransportTest {
             assertTrue(merged.tracks === saved.tracks && merged.releases === saved.releases)
             assertEquals(OTHER_RELEASE, merged.latest.items.single().releaseId)
             assertTrue(runCatching { decodeArtistOverview(ARTIST, patch, saved.copy(baselineId = OTHER_OPERATION)) }.isFailure)
+        }
+    }
+
+    @Test
+    fun followedReleaseUsesTheEleventhArtistIdWithoutHistoryAndKeepsLocalNavigation() = runBlocking {
+        withRepository { server, repository ->
+            val rows = (1..11).map { i ->
+                HomeRecommendationItem("pack", "request", "$i", "$i", "Track", "Artist $i",
+                    i, i, i, "FOR_YOU", "HOME", "offline_pack", "TEST")
+            }
+            val activity = (1..11).flatMap { i -> (1..3).map { ReleaseArtistActivity("Artist $i", "$i-$it", -1) } }
+            val ranked = recommendedReleaseArtists(rows, activity)
+            assertEquals(10, ranked.size)
+            assertTrue("artist 11" !in ranked)
+            val today = LocalDate.parse("2026-12-09")
+            fun overview(id: String, date: String) = buildJsonObject {
+                put("contract_version", "artist-overview-v1")
+                put("artist_mbid", id)
+                put("baseline_id", OPERATION)
+                put("tracks", Json.parseToJsonElement(RECORDINGS_PAGE))
+                put("releases", Json.parseToJsonElement(ALBUM_PAGE))
+                put("latest", Json.parseToJsonElement(ALBUM_PAGE.replace("2001", date)
+                    .replace("Example Artist", "Artist 11")))
+                put("latest_complete", true)
+                put("refreshing", false)
+            }
+            server.enqueue(success("""{"artists":["$ARTIST"],"next":null}"""))
+            val follow = repository.subscribedArtists().single()
+            assertGet(take(server), "/api/v1/music/discovery/artist-subscriptions")
+            server.enqueue(success(overview(follow, "2026-12-03").toString()))
+            val saved = repository.artistOverview(follow, null)
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertTrue(homeCatalogueReleaseCards(saved, ranked, today).isEmpty())
+            val noHistory = recommendedReleaseArtists(rows, emptyList())
+            assertTrue(noHistory.isEmpty())
+            val card = homeCatalogueReleaseCards(saved, noHistory, today, follow).single()
+            assertTrue(card.fromSubscription && card.catalogueOnly)
+            assertEquals(card, homeCatalogueReleaseCards(saved, ranked, today, follow).single())
+            assertTrue(runCatching { homeCatalogueReleaseCards(saved, ranked, today, OTHER_OPERATION) }.isFailure)
+            for (day in listOf("2026-12-02", "2026-12-10", "2026-12", "2026")) {
+                assertTrue(homeCatalogueReleaseCards(overview(follow, day), emptySet(), today, follow).isEmpty())
+            }
+            val shared = homeCatalogueReleaseCards(overview(OTHER_OPERATION, "2026-12-03"), noHistory, today, OTHER_OPERATION)
+            val local = card.copy(stableId = OTHER_RELEASE, ownedTrackCount = 1, catalogueOnly = false, fromSubscription = false)
+            val ordinary = card.copy(fromSubscription = false)
+            assertEquals(card, mergeHomeWeeklyReleases(emptyList(), listOf(ordinary), shared + card).single())
+            assertEquals(local.copy(fromSubscription = true),
+                mergeHomeWeeklyReleases(emptyList(), listOf(ordinary), shared + card, listOf(local)).single())
+            server.enqueue(success("""{"artists":[],"next":null}"""))
+            assertTrue(repository.subscribedArtists().isEmpty())
+            assertEquals(local, mergeHomeWeeklyReleases(listOf(local), emptyList()).single())
         }
     }
 

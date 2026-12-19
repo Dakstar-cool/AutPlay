@@ -56,8 +56,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Brush
+import app.autplay.ui.mistBackground
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -301,7 +303,14 @@ public fun NowPlayingScreen(
     }
     val artwork = rememberTrackOrArtistArtworkBitmap(state.localTrackRefId, state.artist, artists.firstOrNull())
     val artworkPainter = rememberArtworkPainter(artwork)
-    val backdrop = rememberPlayerArtworkBackdrop(artwork)
+    val backdrop = rememberArtworkPalette(artwork)
+    val scheme = MaterialTheme.colorScheme
+    val dark = scheme.background.luminance() < .5f
+    val accent by androidx.compose.animation.animateColorAsState(
+        backdrop?.let { lerp(it.dominant, scheme.onSurface, if (dark) .62f else .52f) } ?: scheme.primary,
+        androidx.compose.animation.core.tween(if (rememberInterfaceAnimationsEnabled()) 870 else 0),
+        label = "player-accent",
+    )
     val collapseMotion = rememberPlayerCollapseMotion()
     val animations = rememberInterfaceAnimationsEnabled()
     val contentScroll = rememberScrollState()
@@ -337,7 +346,7 @@ public fun NowPlayingScreen(
             tonalElevation = 0.dp,
         ) {
             if (queueOpen) {
-                Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Column(Modifier.fillMaxWidth().mistBackground(backdrop).padding(20.dp)) {
                     if (onOpenHistory != null) androidx.compose.material3.TextButton(onClick = { sheet = null; onOpenHistory() }) {
                         Text(stringResource(R.string.nav_history))
                     }
@@ -378,11 +387,12 @@ public fun NowPlayingScreen(
         BoxWithConstraints(
             Modifier.fillMaxSize()
                 .graphicsLayer { translationY = collapseMotion.offset }
-                .background(backdrop.surface)
+                .mistBackground(backdrop, prominent = true)
                 .testTag("now-playing-panel"),
         ) {
             val density = LocalDensity.current
             val coverWidth = minOf(maxWidth * 0.77f, 440.dp)
+            val rowGap = ((maxHeight - 660.dp) * .10f).coerceIn(0.dp, 24.dp)
             val collapseTravel = with(density) {
                 (collapseTargetTop ?: (maxHeight - 88.dp)).coerceIn(0.dp, maxHeight).toPx()
             }
@@ -391,25 +401,24 @@ public fun NowPlayingScreen(
                 PlayerTopBar(
                     onCollapse = collapse?.let { action -> { collapseMotion.collapse(animations, action) } },
                     onOpenSettings = onOpenSettings,
-                    modifier = Modifier.background(backdrop.header)
+                    modifier = Modifier
                         .onGloballyPositioned { collapseHeaderBounds = it.boundsInRoot() },
                 ) {
                     IconButton(onClick = { sheet = PlayerSheet.Queue }, modifier = Modifier.testTag("player-open-queue")) {
                         AutPlayPlatformIcon(AutPlayIcon.Playlist, stringResource(R.string.queue_editor_title))
                     }
                 }
-                val wash = remember(backdrop) { Brush.verticalGradient(listOf(backdrop.header, backdrop.surface)) }
                 // The artwork, metadata and buttons share track gestures. The seek bar owns its drags.
                 val trackGestures = Modifier.homeCarouselGestures(
                     motion = trackSwipe, enabled = trackSwipeEnabled, targets = swipeTargets,
                     animations = animations, onPrevious = { previousAction() }, onNext = { nextAction() },
                 )
                 Column(
-                    modifier = Modifier.weight(1f).fillMaxWidth().background(wash),
-                    verticalArrangement = Arrangement.SpaceEvenly,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(rowGap, Alignment.CenterVertically),
                 ) {
                     PlayerBody(
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f),
                         scroll = contentScroll,
                         artworkModifier = trackGestures,
                         artwork = {
@@ -459,7 +468,7 @@ public fun NowPlayingScreen(
                                     }
                                 }),
                             )
-                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate) { onSeekCommit() }
+                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate, accent) { onSeekCommit() }
                             DirectControlMessage(state)
                             if (state.audioMissing && onRecoverAudio != null) {
                                 val pending = downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
@@ -482,7 +491,7 @@ public fun NowPlayingScreen(
                     }
                     PlayerTransportControls(state, swipeTargets, onPrevious, onNext, onTogglePlayPause,
                         preference, feedbackEnabled, onLike, onDislike, onClearPreference, onToggleRoomPlayback,
-                        modifier = trackGestures)
+                        accent = accent, modifier = trackGestures)
                     PlayerSecondaryControls(state, serverConnection, downloadState, transferId, onDownload, onToggleShuffle, onCycleRepeat,
                         sleepTimerRemainingMinutes, stopAfterCurrentTrackActive, onTimer = { sheet = PlayerSheet.Timer },
                         modifier = trackGestures)
@@ -559,9 +568,10 @@ private fun PlayerBody(
             val controls = info.measure(bounds.copy(minHeight = 0))
             val maxCoverHeight = (viewportHeight - controls.height).coerceAtLeast(48.dp.roundToPx())
             val cover = art.measure(bounds.copy(minHeight = 0, maxHeight = maxCoverHeight))
-            layout(bounds.maxWidth, cover.height + controls.height) {
-                cover.placeRelative(0, 0)
-                controls.placeRelative(0, cover.height)
+            val slack = (viewportHeight - cover.height - controls.height).coerceAtLeast(0)
+            layout(bounds.maxWidth, cover.height + controls.height + slack) {
+                cover.placeRelative(0, slack / 2)
+                controls.placeRelative(0, slack / 2 + cover.height)
             }
         }
     }
@@ -601,10 +611,11 @@ private fun PlayerTransportControls(
     onDislike: () -> Unit,
     onClearPreference: () -> Unit,
     onToggleRoomPlayback: (() -> Unit)?,
+    accent: Color,
     modifier: Modifier,
 ) {
     Row(
-        modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("player-transport-controls"),
+        modifier.fillMaxWidth().padding(horizontal = 28.dp).testTag("player-transport-controls"),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -616,6 +627,7 @@ private fun PlayerTransportControls(
             enabled = (swipeTargets.previous != null || state.previousMediaId != null) && state.canNavigateQueue)
         val pause = if (onToggleRoomPlayback != null) state.isPlaying else state.hasPlayIntent
         PrimaryTransportButton(
+            accent = accent,
             icon = if (pause) AutPlayIcon.Pause else AutPlayIcon.Play,
             labelRes = if (pause) R.string.action_pause else R.string.action_play,
             onClick = onToggleRoomPlayback ?: onTogglePlayPause,
@@ -643,7 +655,7 @@ private fun PlayerSecondaryControls(
     onTimer: () -> Unit,
     modifier: Modifier,
 ) {
-    Row(modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+    Row(modifier.fillMaxWidth().padding(start = 28.dp, end = 28.dp, bottom = 28.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         PlayerModeButton(
             icon = AutPlayIcon.Repeat,
@@ -722,7 +734,7 @@ private fun PlayerModeButton(
             },
         ) {
             Box(contentAlignment = Alignment.Center) {
-                if (iconContent != null) iconContent() else AutPlayPlatformIcon(icon, null, Modifier.size(24.dp), tint = tint)
+                if (iconContent != null) iconContent() else AutPlayPlatformIcon(icon, null, Modifier.size(22.dp), tint = tint)
                 if (one) Text("1", Modifier.background(MaterialTheme.colorScheme.primaryContainer),
                     style = MaterialTheme.typography.labelSmall, color = tint)
             }
@@ -818,24 +830,22 @@ private fun SleepTimerSheet(
 
 @Composable
 private fun PrimaryTransportButton(
+    accent: Color,
     icon: AutPlayIcon,
     @androidx.annotation.StringRes labelRes: Int,
     onClick: () -> Unit,
     enabled: Boolean,
 ) {
     val label = stringResource(labelRes)
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryFixedDim,
-        contentColor = MaterialTheme.colorScheme.onPrimaryFixed,
-        shadowElevation = 8.dp,
+    IconButton(
+        onClick = onClick, enabled = enabled,
+        modifier = Modifier.size(64.dp).semantics { contentDescription = label },
     ) {
-        IconButton(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = Modifier.size(64.dp).semantics { contentDescription = label },
-        ) {
-            AutPlayPlatformIcon(icon = icon, contentDescription = null, modifier = Modifier.size(30.dp))
+        Surface(shape = CircleShape, color = accent,
+            contentColor = MaterialTheme.colorScheme.background, shadowElevation = 6.dp) {
+            Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
+                AutPlayPlatformIcon(icon = icon, contentDescription = null, modifier = Modifier.size(26.dp))
+            }
         }
     }
 }

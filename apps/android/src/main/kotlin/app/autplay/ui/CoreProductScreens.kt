@@ -142,6 +142,7 @@ public data class HomeReleaseUiItem(
     public val inLibrary: Boolean = false,
     public val releaseMbid: String? = null,
     public val catalogueOnly: Boolean = false,
+    public val fromSubscription: Boolean = false,
 )
 
 public data class HomeRecommendationUiItem(
@@ -404,10 +405,14 @@ public fun HomeProductScreen(
                 }
             }
             item(key = "home:contexts:${state.wheelOwner}") {
-                HomeWaveWheel(
-                    state.wheelOrder, state.wheelMixes, myWaveAllowed, playerState.isPlaying,
-                    playingGenre = heroState.waveGenre, onPlay = onPlayWheelMix,
-                )
+                BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Box(Modifier.requiredWidth(maxWidth + 40.dp)) {
+                        HomeWaveWheel(
+                            state.wheelOrder, state.wheelMixes, myWaveAllowed, playerState.isPlaying,
+                            playingGenre = heroState.waveGenre, onPlay = onPlayWheelMix,
+                        )
+                    }
+                }
             }
             item(key = "home:new-releases") {
                 HomeReleaseSection(releases = state.releases, onOpenRelease = onOpenRelease)

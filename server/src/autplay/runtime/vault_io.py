@@ -6,10 +6,10 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from queue import Empty, Queue
-from time import monotonic
+from time import monotonic, sleep
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -17,6 +17,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from autplay.adapters.child_process import provider_child_launch
+from autplay.adapters.filesystem.vault_child import ChildProtocolError
 from autplay.adapters.filesystem.vault_process import (
     ChildLaunch,
     ProcessTreeFactory,
@@ -39,9 +40,35 @@ from autplay.domain.resource_execution import (
     ExecutionTicket,
     ProcessIdentity,
 )
+from autplay.domain.vault import StorageOperationError
 from autplay.runtime.resource_io_deadline import IoStopped, ResourceIoDeadline
 
 _LOG = logging.getLogger(__name__)
+
+# One typical interpreter startup on a single Stream CPU. Never queue a
+# download behind a succession of playbacks or the lifetime of a stream.
+_DOWNLOAD_START_GRACE = 0.2
+
+
+def retry_upload_conflict[T](
+    action: Callable[[], T],
+    *,
+    busy_code: str,
+    pause: Callable[[float], object] = sleep,
+) -> T:
+    """Bridge the short gap between a chunk's 204 and confirmed writer exit.
+
+    Call only for a pre-mutation guard in a fresh transaction. Never hold a
+    transaction during backoff or replay a body, a write or an unknown outcome.
+    """
+    for delay in (0.025, 0.05, 0.1, 0.2):
+        try:
+            return action()
+        except ResourceAdmissionError as error:
+            if error.code != busy_code:
+                raise
+        pause(delay)
+    return action()
 
 
 def _launch(target: Callable[[], None], name: str) -> None:
@@ -70,8 +97,15 @@ async def _wait_retained[T](future: Future[T], deadline: ResourceIoDeadline) -> 
     # Cancellation of an HTTP waiter must never cancel the owned worker Future.
     wrapped = asyncio.wrap_future(future)
     wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+
+    async def observe() -> T:
+        # Cancelling wait() leaves the worker running. A cancelled shield would
+        # report the worker's expected late IoStopped to the loop on Python 3.14.
+        await asyncio.wait((wrapped,))
+        return wrapped.result()
+
     try:
-        return await deadline.run(lambda: asyncio.shield(wrapped))
+        return await deadline.run(observe)
     except IoStopped:
         if future.done() and not future.cancelled() and (error := future.exception()) is not None:
             raise error from None
@@ -227,12 +261,20 @@ class VaultIoSession:
 
     def _prepare(self) -> None:
         service = self._coordinator.service
-        self._permit = self._startup_transaction(
-            "open_io",
-            lambda: service.open_io(
+
+        def open_permit() -> IoPermit:
+            return service.open_io(
                 self._actor, self._fence, self._target_id, resource_type=self._resource_type
-            ),
-        )
+            )
+
+        if self._resource_type == "UPLOAD_INTENT" and isinstance(self._actor, Principal):
+            self._permit = retry_upload_conflict(
+                lambda: self._startup_transaction("open_io", open_permit),
+                busy_code="resource_io_busy",
+                pause=self._stop.wait,
+            )
+        else:
+            self._permit = self._startup_transaction("open_io", open_permit)
         self.deadline.check()
         ticket = ExecutionTicket(
             uuid4(),
@@ -253,6 +295,8 @@ class VaultIoSession:
         self._startup_transaction(
             "prepare_execution", lambda: service.prepare_execution(self._actor, ticket)
         )
+        if self._resource_type == "DOWNLOAD_INTENT":
+            self._yield_to_playback()
         self.deadline.check()
         self._worker_started = True
         try:
@@ -264,12 +308,47 @@ class VaultIoSession:
             self.child.seal_without_spawn()
             raise
 
+    def _yield_to_playback(self) -> None:
+        """Avoid competing for the same CPU quota during playback startup.
+
+        Both admissions are retained. The transaction has closed and pending()
+        releases the coordinator lock before we wait on the control thread.
+        """
+        starting = {
+            entry._ready
+            for entry in self._coordinator.pending()
+            if entry._resource_type == "PLAY_INSTANCE"
+            and entry._permit is not None
+            and not entry._ready.done()
+            and not entry.deadline.stopped()
+        }
+        if not starting:
+            return
+        until = monotonic() + min(_DOWNLOAD_START_GRACE, self.deadline.remaining())
+        while starting:
+            self.deadline.check()
+            remaining = until - monotonic()
+            if remaining <= 0:
+                return
+            # A failed playback releases its place too. Its error belongs to
+            # that request, never to the independent download.
+            _, starting = wait(starting, timeout=min(remaining, 0.025))
+
     def _work(self) -> None:
         try:
-            self._identity.set_result(self.child.spawn())
+            try:
+                identity = self.child.spawn()
+            except (ChildProtocolError, OSError) as error:
+                # The Vault child failed before GO. Keep control and exit proof intact.
+                if not isinstance(self._actor, Principal):
+                    raise
+                raise StorageOperationError() from error
+            self._identity.set_result(identity)
+            # Wake on registration. The timeout bounds cancellation checks
+            # when the peer is stalled in its database transaction.
             while not self._registered.done():
                 self.deadline.check()
-                self._stop.wait(0.05)
+                wait((self._registered,), timeout=0.05)
             self._registered.result()
             while not self.deadline.stopped():
                 try:
@@ -306,7 +385,10 @@ class VaultIoSession:
             renew_at = monotonic() + 2
             operation_renew_at = monotonic() + 10
             while not self.deadline.stopped():
-                if self._identity.done() and not self._registered.done():
+                if not self._identity.done():
+                    wait((self._identity,), timeout=0.05)
+                    continue
+                if not self._registered.done():
                     registered = self._startup_transaction(
                         "start_execution",
                         lambda: self._coordinator.service.start_execution(
@@ -343,10 +425,16 @@ class VaultIoSession:
             self._fail_ready(self._worker_error or IoStopped())
         while True:
             try:
+                # Snapshot before cleanup so a concurrent rollback cannot lose its wakeup.
+                worker_pending = not self._worker_done.done()
                 if self._cleanup():
                     self._coordinator._forget(self)
                     return
                 self._reconciliation_code = "resource_execution_unconfirmed"
+                if worker_pending:
+                    # Completion only wakes reconciliation. Child exit still needs proof.
+                    wait((self._worker_done,), timeout=1)
+                    continue
             except ResourceAdmissionError as error:
                 self._reconciliation_code = error.code
             except Exception:

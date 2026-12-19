@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% macro option(name, key, selected) -%}
+  <label>{{ t(key) }}
+    <select name="{{ name }}">
+      <option value="off"{% if not selected %} selected{% endif %}>{{ t("follow_off") }}</option>
+      <option value="on"{% if selected %} selected{% endif %}>{{ t("follow_on") }}</option>
+    </select>
+  </label>
+{%- endmacro %}
+{% block content %}
+<header class="page-heading">
+  <div><h1>{{ t("nav_artist_releases") }}</h1><p class="page-summary">{{ t("follow_intro") }}</p></div>
+  <a class="button secondary compact-button" href="?lang={{ locale }}#history">{{ t("follow_history") }}</a>
+</header>
+{% if notice %}<p role="status" class="notice">{{ t(notice) }}</p>{% endif %}
+<section class="panel">
+  {% set policy = page.policy %}
+  <h2>{{ t("follow_status_on" if policy.enabled else "follow_status_off") }}</h2>
+  {% if not page.configured %}<p class="notice" role="status">{{ t("follow_unconfigured") }}</p>{% endif %}
+  <p class="page-summary">{{ t("follow_configure") }}</p>
+  <form method="post" action="/admin/artist-releases?lang={{ locale }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="operation_id" value="{{ operation_id }}">
+    <input type="hidden" name="revision" value="{{ policy.revision }}">
+    <div class="acquisition-settings-grid">
+      {{ option("enabled", "follow_enabled", policy.enabled) }}
+      <label>{{ t("acquisition_source") }}
+        <select name="provider">
+          {% for name in page.providers %}<option{% if name == policy.provider %} selected{% endif %}>{{ name }}</option>{% endfor %}
+        </select>
+      </label>
+      {{ option("include_guests", "follow_guests", policy.include_guests) }}
+      {{ option("include_reissues", "follow_reissues", policy.include_reissues) }}
+    </div>
+    <p class="page-summary">{{ t("follow_stop") }}</p>
+    <button type="submit">{{ t("follow_save") }}</button>
+  </form>
+</section>
+<section id="history" aria-labelledby="history-title">
+  <div class="section-heading">
+    <h2 id="history-title">{{ t("follow_history") }}</h2>
+    <a class="button secondary compact-button" href="?lang={{ locale }}#history">{{ t("follow_latest" if older else "refresh_now") }}</a>
+  </div>
+  <p class="page-summary">{{ t("follow_period") }}</p>
+  {% if page.additions %}
+  <div class="table-scroll" tabindex="0" role="region" aria-labelledby="history-title">
+    <table>
+      <thead><tr>{% for key in ("time", "acquisition_history_track", "artist", "acquisition_source", "status") %}<th scope="col">{{ t(key) }}</th>{% endfor %}</tr></thead>
+      <tbody>
+        {% for track in page.additions %}
+        <tr>
+          <td data-label="{{ t('time') }}">{{ local_time(track.added_at) }}</td>
+          <td data-label="{{ t('acquisition_history_track') }}">{{ track.title }}</td>
+          <td data-label="{{ t('artist') }}">{{ track.artist }}</td>
+          <td data-label="{{ t('acquisition_source') }}">{{ track.provider }}</td>
+          <td data-label="{{ t('status') }}"><span class="pill pill-good">{{ t("follow_ready") }}</span></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if page.before %}<a class="button secondary" href="?lang={{ locale }}&amp;before={{ page.before }}#history">{{ t("acquisition_history_older") }}</a>{% endif %}
+  {% else %}<p class="empty">{{ t("follow_empty") }}</p>{% endif %}
+</section>
+{% endblock %}

@@ -37,8 +37,10 @@ internal fun serverLoudness(payload: JsonObject?, source: ResolvedPlaybackSource
 
 /** Bind the measurement to the decoder format so preloading and gapless transitions keep the right gain. */
 @UnstableApi
-internal class MeasuredAudioExtractors(private val loudness: ServerLoudness) :
-    ForwardingExtractorsFactory(playbackExtractorsFactory()) {
+internal class MeasuredAudioExtractors(
+    private val loudness: ServerLoudness,
+    cache: androidx.media3.datasource.cache.Cache? = null,
+) : ForwardingExtractorsFactory(playbackExtractorsFactory(cache)) {
     override fun createExtractors(): Array<Extractor> = wrap(super.createExtractors())
 
     override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>): Array<Extractor> =

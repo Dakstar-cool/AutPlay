@@ -43,6 +43,11 @@ def _latest(
     return list(groups.values())
 
 
+def release_window(checked: date, latest: date | None = None) -> date:
+    start = checked - RELEASE_OVERLAP
+    return min(start, latest) if latest else start
+
+
 def build_artist_overview(
     provider: MusicDiscoveryProvider, artist: UUID, saved: dict[str, object] | None, today: date
 ) -> dict[str, object]:
@@ -72,12 +77,12 @@ def build_artist_overview(
         return data
 
     if not pending:
-        start = date.fromisoformat(str(data["checked_day"])) - RELEASE_OVERLAP
         latest = data["latest"]
         assert isinstance(latest, list)
-        if latest and (day := _release_day(latest[0])):
-            # A newly indexed edition can predate our last successful provider query.
-            start = min(start, day)
+        start = release_window(
+            date.fromisoformat(str(data["checked_day"])),
+            _release_day(latest[0]) if latest else None,
+        )
         data["delta_start"] = start.isoformat()
         data["delta_end"] = today.isoformat()
         data["delta_offset"] = 0

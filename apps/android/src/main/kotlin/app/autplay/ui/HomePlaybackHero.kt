@@ -20,6 +20,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import app.autplay.ui.player.ArtworkPalette
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,16 +35,14 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
 import app.autplay.playback.presentation.canSeek
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 
@@ -161,9 +161,9 @@ public fun HomePlaybackHero(
     val palette = app.autplay.ui.player.rememberArtworkPalette(bitmap)
     val coverTint = palette?.dominant ?: AutPlayAccent.Violet.darkPrimary
     val secondaryTint = palette?.accent ?: colors.primary
+    val transportColors = rememberMistColors(coverTint, secondaryTint)
     Column(
         modifier = modifier.fillMaxWidth().testTag("home-playback-hero")
-            .waveGlow(coverTint, secondaryTint, colors.background, strength = .58f)
             .padding(start = 24.dp, end = 24.dp, top = topChromePadding + 12.dp, bottom = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -182,12 +182,12 @@ public fun HomePlaybackHero(
             onOpen = openTarget, onPrevious = onPrevious, onNext = onNext,
             compactCover = true, artworkPainter = rememberArtworkPainter(bitmap),
             artworkRing = { ringModifier ->
-                Box(ringModifier.waveArtworkContour(coverTint, secondaryTint, playerState.isPlaying))
+                Box(ringModifier.waveArtworkContour(coverTint, secondaryTint, playerState.isPlaying, expanded = true))
             },
         )
         Text(artist, Modifier.testTag("hero-open-artist").then(artistAction),
             style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
-            color = if (onOpenArtist == null) colors.onSurface else colors.primary,
+            color = colors.onSurface,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
         val duration = playerState.durationMs?.takeIf { it > 0 && !playerState.isLive && playerState.mediaId != null }
         val canSeek = duration != null && playerState.canSeek
@@ -197,9 +197,9 @@ public fun HomePlaybackHero(
         val fraction = duration?.let { position.toFloat() / it } ?: 0f
         val controls = Modifier.fillMaxWidth()
         val groupedControls = if (state.isPlaying) controls else controls.clip(CircleShape)
-            .background(colors.surfaceContainerHigh.copy(alpha = .82f))
+            .background(colors.surfaceContainerHigh.copy(alpha = .66f))
             .border(1.dp, colors.outline.copy(alpha = .32f), CircleShape)
-            .trackProgressFill(fraction, progressFillColor())
+            .trackProgressFill(fraction, progressFillColor(), transportColors)
             .testTag("home-paused-transport")
         Row(
             groupedControls, horizontalArrangement = Arrangement.spacedBy(if (state.isPlaying) 8.dp else 0.dp),
@@ -214,7 +214,7 @@ public fun HomePlaybackHero(
             HomeTrackTitle(
                 title, duration, position, canSeek, preview, playerState.mediaId, onSeek,
                 Modifier.weight(1f), openTarget.takeIf { hasPlaybackTarget },
-                fraction = if (state.isPlaying) fraction else 0f, showBackground = state.isPlaying,
+                fraction = if (state.isPlaying) fraction else 0f, showBackground = state.isPlaying, palette = transportColors,
             )
             HeroIconButton(
                 icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
@@ -246,31 +246,38 @@ internal fun HomeWaveStartHero(
     val play = if ((state.hasActivePlayback && state.playPauseEnabled) || (!state.hasActivePlayback && state.trackId != null)) {
         stringResource(R.string.action_play)
     } else waveTitle
-    val accent = Color(0xFFD26539)
-    val secondary = Color(0xFFB85083)
     Column(
-        modifier.fillMaxWidth().waveGlow(accent, secondary, colors.background)
+        modifier.fillMaxWidth()
             .padding(horizontal = 24.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(22.dp),
     ) {
-        Spacer(Modifier.height(32.dp))
-        if (onReturnToMyWave == null) WaveHeadline(waveTitle)
-        else WaveSourceHeader(waveTitle, onReturnToMyWave, waveAllowed, headline = true)
-        Surface(
-            onClick = onPlay, enabled = enabled, shape = CircleShape,
-            color = if (enabled) colors.primary else colors.surfaceContainerHigh,
-            contentColor = if (enabled) colors.onPrimary else colors.onSurfaceVariant,
-            modifier = Modifier.size(84.dp).testTag("home-my-wave")
-                .semantics { contentDescription = play; role = Role.Button },
-        ) {
-            Box(contentAlignment = Alignment.Center) { AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(36.dp)) }
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Box(Modifier.matchParentSize().waveArtworkContour(
+                colors.primary, colors.tertiary, playing = false, start = true, expanded = true,
+            ))
+            Column(Modifier.padding(vertical = 70.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                if (onReturnToMyWave == null) WaveHeadline(waveTitle)
+                else WaveSourceHeader(waveTitle, onReturnToMyWave, waveAllowed, headline = true)
+                Surface(
+                    onClick = onPlay, enabled = enabled, shape = CircleShape,
+                    color = colors.onSurface.copy(alpha = if (enabled) .20f else .09f),
+                    contentColor = if (enabled) colors.onSurface else colors.onSurfaceVariant,
+                    border = BorderStroke(1.dp, colors.onSurface.copy(alpha = .24f)),
+                    modifier = Modifier.size(84.dp).testTag("home-my-wave")
+                        .semantics { contentDescription = play; role = Role.Button },
+                ) {
+                    Box(contentAlignment = Alignment.Center) { AutPlayPlatformIcon(AutPlayIcon.Play, null, Modifier.size(36.dp)) }
+                }
+            }
         }
         val trackTitle = state.title?.takeIf { it.isNotBlank() }
         if (trackTitle != null) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Row(Modifier.fillMaxWidth().clip(CircleShape)
+                .background(colors.surfaceContainer.copy(alpha = .64f)).padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f).padding(start = 12.dp)) {
                     TrackProgressTitle(
                         trackTitle, 0f,
                         Modifier.testTag("home-track-title").clickable(
@@ -278,12 +285,13 @@ internal fun HomeWaveStartHero(
                             onClickLabel = if (state.hasActivePlayback) null else stringResource(R.string.action_continue),
                             onClick = onOpenTrack,
                         ),
+                        showBackground = false,
                     )
                     val artist = state.artist
                     if (!artist.isNullOrBlank() && onOpenArtist != null) {
                         Text(
                             artist,
-                            Modifier.testTag("hero-open-artist").clickable(
+                            Modifier.padding(start = 12.dp, bottom = 8.dp).testTag("hero-open-artist").clickable(
                                 onClickLabel = stringResource(R.string.detail_open_artist), onClick = onOpenArtist,
                             ),
                             color = colors.primary,
@@ -296,7 +304,7 @@ internal fun HomeWaveStartHero(
                 if (state.trackId != null) HeroIconButton(
                     icon = if (state.liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                     label = stringResource(if (state.liked) R.string.action_liked else R.string.action_like),
-                    enabled = true, selected = state.liked, onClick = { onLike(state.trackId) },
+                    enabled = true, selected = state.liked, framed = false, onClick = { onLike(state.trackId) },
                 )
             }
         }
@@ -315,12 +323,14 @@ private fun WaveSourceHeader(
     headline: Boolean = false,
 ) {
     Row(
+        modifier = Modifier.zIndex(1f),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val titleModifier = Modifier.weight(1f, fill = false)
         if (headline) WaveHeadline(title, titleModifier)
-        else Text(title, modifier = titleModifier, style = MaterialTheme.typography.titleMedium,
+        else Text(title, modifier = titleModifier, color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.titleMedium,
             textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
         if (onReturn != null) {
             val label = stringResource(R.string.home_return_my_wave)
@@ -346,6 +356,7 @@ private fun HomeTrackTitle(
     onClick: (() -> Unit)?,
     fraction: Float,
     showBackground: Boolean,
+    palette: State<ArtworkPalette>,
 ) {
     val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     val seek by rememberUpdatedState(onSeek)
@@ -374,15 +385,18 @@ private fun HomeTrackTitle(
     TrackProgressTitle(title, fraction,
         modifier.testTag("home-track-title").then(progress)
             .then(if (canSeek || onClick == null) Modifier else Modifier.clickable(onClick = onClick)),
-        showBackground = showBackground)
+        showBackground = showBackground, palette = palette)
 }
 
 @Composable
-internal fun TrackProgressTitle(title: String, fraction: Float, modifier: Modifier = Modifier, showBackground: Boolean = true) {
+internal fun TrackProgressTitle(
+    title: String, fraction: Float, modifier: Modifier = Modifier, showBackground: Boolean = true,
+    palette: State<ArtworkPalette>? = null,
+) {
     val base = MaterialTheme.colorScheme.surfaceContainerHigh
-    val track = if (showBackground) modifier.clip(CircleShape).background(base) else modifier
+    val track = if (showBackground) modifier.clip(CircleShape).background(base.copy(alpha = .74f)) else modifier
     Box(track.heightIn(min = 52.dp)
-        .trackProgressFill(fraction, progressFillColor())
+        .trackProgressFill(fraction, progressFillColor(), palette)
         .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
         Text(title, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -395,42 +409,28 @@ private fun progressFillColor(): Color {
     return colors.primary.copy(alpha = if (colors.surfaceContainerHigh.luminance() > .5f) .21f else .23f)
 }
 
-private fun Modifier.trackProgressFill(fraction: Float, fill: Color): Modifier = drawBehind {
+private fun Modifier.trackProgressFill(
+    fraction: Float, fill: Color, palette: State<ArtworkPalette>?,
+): Modifier = drawBehind {
     val width = size.width * fraction.coerceIn(0f, 1f)
     if (width > 0f) {
         val left = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - width else 0f
-        drawRect(fill, Offset(left, 0f), Size(width, size.height))
+        val tones = palette?.value
+        val from = androidx.compose.ui.graphics.lerp(fill.copy(alpha = 1f), tones?.dominant ?: fill, .60f)
+        val to = tones?.accent ?: fill
+        drawRect(Brush.linearGradient(listOf(from.copy(alpha = .46f), to.copy(alpha = .32f)),
+            end = Offset(size.width, size.height)), Offset(left, 0f), Size(width, size.height))
     }
 }
 
 @Composable
 private fun WaveHeadline(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier.widthIn(max = 540.dp), textAlign = TextAlign.Center,
+        color = MaterialTheme.colorScheme.onSurface,
         style = MaterialTheme.typography.displaySmall.copy(fontSize = 46.sp, lineHeight = 48.sp,
             fontWeight = FontWeight.Bold, letterSpacing = (-1).sp),
         maxLines = 3, overflow = TextOverflow.Ellipsis)
 }
-
-private fun Modifier.waveGlow(accent: Color, secondary: Color, base: Color, strength: Float = 1f): Modifier = drawWithCache {
-    val intensity = strength * (if (base.luminance() < .5f) .64f else .33f)
-    val warm = Brush.radialGradient(
-        0f to accent.copy(alpha = intensity), .40f to accent.copy(alpha = intensity * .86f), .72f to accent.copy(alpha = intensity * .38f), 1f to accent.copy(alpha = 0f),
-        center = Offset(size.width * .38f, size.height * .53f), radius = size.minDimension * .68f,
-    )
-    val halo = Brush.radialGradient(
-        0f to secondary.copy(alpha = intensity * .88f), .46f to secondary.copy(alpha = intensity * .7f), 1f to secondary.copy(alpha = 0f),
-        center = Offset(size.width * .72f, size.height * .54f), radius = size.minDimension * .65f,
-    )
-    val edge = Brush.verticalGradient(0f to base, .16f to base.copy(alpha = 0f),
-        .82f to base.copy(alpha = 0f), 1f to base)
-    onDrawBehind {
-        drawRect(base)
-        drawRect(halo)
-        drawRect(warm)
-        drawRect(edge)
-    }
-}
-
 
 @Composable
 private fun HeroIconButton(

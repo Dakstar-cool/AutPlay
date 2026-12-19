@@ -19,6 +19,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -53,8 +56,8 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
     val portrait = current ?: lastPortrait?.takeUnless { it.serverOverride }
     val image = rememberArtworkPainter(portrait?.bitmap)
     val colors = MaterialTheme.colorScheme
-    val foreground = Color(0xFFFFF3E9)
-    val floor = if (colors.background == Color(0xFF19191D)) colors.background else Color(0xFF261B25)
+    val foreground = colors.onSurface
+    val palette = app.autplay.ui.player.rememberArtworkPalette(portrait?.bitmap)
     BoxWithConstraints(Modifier.fillMaxWidth().testTag("artist-header")) {
         Box(
             Modifier.fillMaxWidth().heightIn(min = (maxWidth * 1.19f).coerceIn(300.dp, 460.dp)),
@@ -62,7 +65,14 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
         ) {
             Box(
                 Modifier.matchParentSize().testTag("artist-banner")
-                    .background(Brush.verticalGradient(listOf(Color(0xFF5C4053), floor))),
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithContent {
+                        drawContent()
+                        drawRect(Brush.verticalGradient(
+                            0f to Color.White, .38f to Color.White, .67f to Color.White.copy(alpha = .18f),
+                            .94f to Color.Transparent,
+                        ), blendMode = BlendMode.DstIn)
+                    }.mistBackground(palette),
                 contentAlignment = Alignment.TopCenter,
             ) {
                 if (image != null) Image(image, null, Modifier.matchParentSize().testTag("artist-banner-art")
@@ -72,7 +82,7 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
                     .graphicsLayer { alpha = artworkAlpha() })
                 Box(Modifier.matchParentSize().background(Brush.verticalGradient(
                     0f to Color.Black.copy(alpha = .14f), .38f to Color.Transparent,
-                    .69f to floor.copy(alpha = .88f), .92f to floor,
+                    .68f to colors.background.copy(alpha = .78f), 1f to colors.background,
                 )))
             }
             val count = trackCount?.let { pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, it, it) }
@@ -114,6 +124,13 @@ internal fun ArtistHeader(name: String, subtitle: String? = null, trackCount: In
     }
 }
 
+public data class ArtistSubscriptionUi(
+    val subscribed: Boolean,
+    val busy: Boolean,
+    val failed: Boolean,
+    val onClick: () -> Unit,
+)
+
 @Composable
 internal fun ArtistPlaybackControls(
     state: CoreProductDetailUiState,
@@ -122,6 +139,20 @@ internal fun ArtistPlaybackControls(
     artist: app.autplay.application.artist.ArtistSummary? = null,
     artistMbid: String? = null,
 ) {
+    state.artistSubscription?.let { subscription ->
+        androidx.compose.material3.FilledTonalButton(
+            onClick = subscription.onClick,
+            enabled = !subscription.busy,
+            modifier = Modifier.testTag("artist-subscription").semantics { selected = subscription.subscribed },
+        ) {
+            val label = when {
+                subscription.failed -> R.string.artist_subscription_retry
+                subscription.subscribed -> R.string.artist_unsubscribe
+                else -> R.string.artist_subscribe
+            }
+            Text(stringResource(label))
+        }
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         state.collectionLiked?.let { liked ->
             IconButton(onClick = { state.setCollectionLiked(!liked) },

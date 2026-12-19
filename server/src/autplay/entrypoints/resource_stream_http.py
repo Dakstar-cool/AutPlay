@@ -129,7 +129,7 @@ class ProcessStreamGateway:
         try:
             await io.perform(body.open_in_worker)
             return body
-        except ChildProtocolError:
+        except ChildProtocolError, OSError:
             io.finish()
             raise StorageOperationError() from None
         except BaseException:

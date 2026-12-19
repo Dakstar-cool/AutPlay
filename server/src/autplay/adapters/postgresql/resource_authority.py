@@ -20,7 +20,7 @@ from autplay.domain.resource_admission import (
     ResourceRequest,
 )
 
-from .acquisition_authority import require_acquisition_session
+from .acquisition_authority import permits_consumer, require_acquisition_session
 from .discovery_runtime import BulkDiscoveryError, PostgresBulkDiscoveryRepository
 from .models import DeviceRow, UserAccountRow, UserSessionRow
 from .models.audit import AuditEventRow
@@ -192,6 +192,7 @@ class ResourceAuthorityGate:
             if (
                 job is None
                 or job.user_id != authority.user_id
+                or (job.job_type == "music.internet.acquire" and not permits_consumer(job, now))
                 or job.state not in {"QUEUED", "RETRY_WAIT", "RUNNING", "PAUSED"}
                 or job.cancel_requested_at is not None
                 or (

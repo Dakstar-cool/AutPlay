@@ -20,7 +20,7 @@ internal class CollectionDownloadStore(context: Context) {
         val previous = this.operation(key)
         prefs.edit(commit = true) {
             if (previous != null && previous != operation) {
-                for (field in listOf("requested", "requestedOrder", "missing", "device", "saved", "unavailable", "vault_stage", "phone_requested", "uploads_requested", "artistTitle", "artistFromCatalog", "artistPhase")) remove("$previous:$field")
+                for (field in listOf("requested", "requestedOrder", "missing", "device", "saved", "unavailable", "vault_stage", "phone_requested", "uploads_requested", "artistTitle", "artistFromCatalog", "artistPhase", "progress")) remove("$previous:$field")
             }
             putString(key, operation)
             putStringSet("$operation:requested", refs)
@@ -44,9 +44,18 @@ internal class CollectionDownloadStore(context: Context) {
         putStringSet("$operation:uploads_requested", uploadsRequested(operation) + audioId)
     }
 
+    // WorkManager drops intermediate progress on retry, cancellation and process death.
+    fun rememberProgress(operation: String, snapshot: String) = prefs.edit(commit = true) {
+        if (artistPhase(operation) == "cancelled") return@edit
+        putString("$operation:progress", snapshot)
+    }
+
+    fun progress(operation: String): String? = prefs.getString("$operation:progress", null)
+
     fun artistPhase(operation: String): String? = prefs.getString("$operation:artistPhase", null)
 
     fun setArtistPhase(operation: String, phase: String?) = prefs.edit(commit = true) {
+        if (phase == "cancelled") remove("$operation:progress")
         if (phase == null) remove("$operation:artistPhase") else putString("$operation:artistPhase", phase)
     }
 
@@ -72,6 +81,7 @@ internal class CollectionDownloadStore(context: Context) {
     }.conflate()
 
     fun finish(operation: String, refs: Set<String>, saved: Int, unavailable: Int, vaultStage: Boolean = false) = prefs.edit(commit = true) {
+        remove("$operation:progress")
         putStringSet("$operation:device", refs)
         putInt("$operation:saved", saved)
         putInt("$operation:unavailable", unavailable)
@@ -96,7 +106,7 @@ internal class CollectionDownloadStore(context: Context) {
                 if ("$operation:saved" in values || phase == "cancelled") return@mapNotNull null
                 ArtistDownloadTarget(operation, key.removePrefix(prefix).removeSuffix(":false"),
                     values["$operation:artistTitle"] as? String, values["$operation:artistFromCatalog"] as? Boolean,
-                    paused = phase == "paused")
+                    paused = phase == "paused", cancelling = phase == "cancelling")
             }.sortedBy { it.operationId })
         }
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> publish() }
@@ -122,6 +132,7 @@ internal data class ArtistDownloadTarget(
     val title: String?,
     val fromCatalog: Boolean?,
     val paused: Boolean,
+    val cancelling: Boolean = false,
 )
 
 internal data class DownloadBatchResult(val refs: Set<String>, val saved: Int, val unavailable: Int, val vaultStage: Boolean = false)

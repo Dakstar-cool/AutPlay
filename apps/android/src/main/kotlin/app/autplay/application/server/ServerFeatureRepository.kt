@@ -22,6 +22,7 @@ import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.network.readCancellable
 import app.autplay.domain.ServerProfileId
 import app.autplay.playback.PlaybackNetworkPriority
+import app.autplay.playback.VaultPlaybackAdmission
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -47,6 +48,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -210,6 +212,12 @@ class ServerFeatureRepository(
     private val beforeRequest: suspend () -> Unit = {},
 ) : InternetMetadataDiscoveryPort {
     private val client = client.withAutPlayRedirectPolicy()
+    // Let the worker check cancellation and the server offset before resending audio.
+    private val uploadChunkClient by lazy { this.client.newBuilder().retryOnConnectionFailure(false).build() }
+    // A status read may have borrowed another connection that the peer just closed.
+    private val freshChunkClient by lazy {
+        uploadChunkClient.newBuilder().connectionPool(ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS)).build()
+    }
     // Resolving an album can require several sequential catalogue lookups before the first byte.
     private val albumTracklistClient by lazy {
         this.client.newBuilder().readTimeout(REQUEST_TIMEOUT).callTimeout(REQUEST_TIMEOUT).build()
@@ -626,11 +634,13 @@ class ServerFeatureRepository(
         }
     }
 
-    suspend fun catalogDownloadPreview(operation: String, kind: String, id: String, alternatives: Boolean): JsonObject {
+    suspend fun catalogDownloadPreview(operation: String, kind: String, id: String, alternatives: Boolean,
+        deepCheck: Boolean = false): JsonObject {
         catalogueUuid(operation)
         catalogueUuid(id)
         return musicPost("/music/discovery/downloads/preview", buildJsonObject {
             put("operation_id", operation); put("target_kind", kind); put("entity_id", id); put("alternatives", alternatives)
+            if (deepCheck) put("deep_check", true)
         })
     }
 
@@ -642,6 +652,47 @@ class ServerFeatureRepository(
             "start", "advance", "pause", "resume", "cancel" -> musicPost("$path/$action", buildJsonObject {})
             else -> error("Unknown catalogue operation")
         }
+    }
+
+    internal suspend fun artistSubscription(
+        artist: String, subscribe: Boolean? = null, expected: String? = null,
+    ): String? {
+        val id = catalogueUuid(artist)
+        val request = Request.Builder().url("$apiBaseUrl/music/discovery/artist-subscriptions/$id")
+        if (subscribe != null) {
+            val command = buildJsonObject {
+                put("subscribed", subscribe)
+                if (!subscribe) put("expected", catalogueUuid(requireNotNull(expected)))
+            }
+            request.put(command.toString().toRequestBody(JSON_MEDIA_TYPE))
+        }
+        val response = authorized(request.build()).jsonObject
+        require(response.getValue("artist_mbid") == JsonPrimitive(id))
+        val current = response.getValue("subscription_id")
+        val version = if (current == JsonNull) null else catalogueUuid(current.jsonPrimitive.content)
+        require(subscribe == null || subscribe == (version != null))
+        return version
+    }
+
+    internal suspend fun subscribedArtists(): List<String> {
+        val result = mutableListOf<String>()
+        var after: String? = null
+        do {
+            val url = "$apiBaseUrl/music/discovery/artist-subscriptions".toHttpUrl().newBuilder()
+            after?.let { url.addQueryParameter("after", it) }
+            val response = authorized(Request.Builder().url(url.build()).build()).jsonObject
+            val page = response.getValue("artists").jsonArray
+            require(page.size <= 100)
+            for (entry in page) {
+                val id = catalogueUuid(entry.jsonPrimitive.content)
+                require(id > result.lastOrNull().orEmpty())
+                result.add(id)
+            }
+            val cursor = response.getValue("next")
+            after = if (cursor == JsonNull) null else catalogueUuid(cursor.jsonPrimitive.content)
+            require(after == null || (page.size == 100 && after == result.last()))
+        } while (after != null)
+        return result
     }
 
     suspend fun artistOverview(artistId: String, baseline: String?): JsonObject {
@@ -902,15 +953,43 @@ class ServerFeatureRepository(
         )
     }
 
-    suspend fun appendVaultUpload(
+    internal suspend fun openUploadAdmission(
+        context: android.content.Context,
+        binding: String,
+        intentId: String,
+        uploadId: String,
+        onWait: () -> Unit,
+    ): VaultPlaybackAdmission.Lease? {
+        var rejected: Long? = null
+        while (true) {
+            beforeResourceRequest()
+            val access = if (rejected == null) sessionCredentials.access(profileId)
+                else sessionCredentials.refreshAfterRejection(profileId, rejected)
+            try {
+                return VaultPlaybackAdmission.openTransfer(
+                    context, profileId.value, serverRoot, binding, access.token.toString(StandardCharsets.UTF_8),
+                    VaultPlaybackAdmission.Purpose.UPLOAD_INTENT, intentId, uploadId, onWait,
+                )
+            } catch (error: VaultPlaybackAdmission.Rejected) {
+                if (error.status != 401 || rejected != null) throw ServerFeatureHttpException.from(error.status, null)
+                rejected = access.generation
+            } finally {
+                access.close()
+            }
+        }
+    }
+
+    internal suspend fun appendVaultUpload(
         uploadId: String,
         offset: Long,
         chunkIndex: Long,
         chunk: ByteArray,
+        admission: VaultPlaybackAdmission.Lease? = null,
+        freshConnection: Boolean = false,
     ): Long {
         requireUuidLike(uploadId)
         require(offset >= 0 && chunkIndex >= 0 && chunk.isNotEmpty() && chunk.size <= MAX_UPLOAD_CHUNK_BYTES)
-        return appendUpload(uploadId, offset, chunkIndex, chunk)
+        return appendUpload(uploadId, offset, chunkIndex, chunk, admission, freshConnection)
     }
 
     suspend fun completeVaultUpload(uploadId: String): VaultUploadResult {
@@ -1083,22 +1162,12 @@ class ServerFeatureRepository(
         excludedRecordingIds: List<String>? = null,
     ): ServerRecommendationResult {
         require(limit in 1..100)
-        suspend fun post(includeCalendar: Boolean): JsonObject = authorized(
+        // P11 has no wave_session capability. Keep the calendar on the device.
+        val root = authorized(
             Request.Builder().url("$apiBaseUrl/recommendations")
-                .post(recommendationBody(limit, wave, includeCalendar, excludedRecordingIds).toRequestBody(JSON_MEDIA_TYPE))
+                .post(recommendationBody(limit, wave, excludedRecordingIds).toRequestBody(JSON_MEDIA_TYPE))
                 .build(),
         ).jsonObject
-        val root = if (excludedRecordingIds != null) {
-            post(includeCalendar = false)
-        } else {
-            try {
-                post(includeCalendar = true)
-            } catch (error: ServerFeatureHttpException) {
-                if (wave == null || error.status != 422) throw error
-                // Pre-pilot P11 accepts the same context, seed and limit in its original request shape.
-                post(includeCalendar = false)
-            }
-        }
         if (wave != null) {
             val requestId = root.requiredString("recommendation_request_id", UUID_TEXT_LENGTH)
             require(root.requiredArray("items", limit).all {
@@ -1109,14 +1178,13 @@ class ServerFeatureRepository(
     }
 
     private fun recommendationBody(
-        limit: Int, wave: PersonalWaveSession? = null, includeCalendar: Boolean = true,
+        limit: Int, wave: PersonalWaveSession? = null,
         excludedRecordingIds: List<String>? = null,
     ): String = buildJsonObject {
         put("context", wave?.mode ?: "GENERAL")
-        if (wave != null && includeCalendar) put("wave_session", wave.requestContext())
         put("limit", limit)
         put("exploration", 0.2)
-        put("seed", wave?.id?.value?.hashCode() ?: 0)
+        put("seed", wave?.seed ?: 0)
         put("pipeline_key", "cpu-baseline")
         put("pipeline_version", JsonNull)
         put("shadow", false)
@@ -1241,6 +1309,8 @@ class ServerFeatureRepository(
         offset: Long,
         chunkIndex: Long,
         chunk: ByteArray,
+        admission: VaultPlaybackAdmission.Lease?,
+        freshConnection: Boolean,
     ): Long {
         val result = authorizedRaw(
             Request.Builder()
@@ -1248,9 +1318,11 @@ class ServerFeatureRepository(
                 .header("Upload-Offset", offset.toString())
                 .header("Upload-Chunk-Index", chunkIndex.toString())
                 .header("X-Chunk-SHA256", sha256(chunk))
+                .apply { admission?.headers?.forEach { (key, value) -> header(key, value) } }
                 .patch(chunk.toRequestBody(OFFSET_MEDIA_TYPE))
                 .build(),
             expectBody = false,
+            requestClient = if (freshConnection) freshChunkClient else uploadChunkClient,
         )
         return result.headers.entries
             .firstOrNull { (name, _) -> name.equals("Upload-Offset", ignoreCase = true) }

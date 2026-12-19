@@ -1,0 +1,335 @@
+acoustic	Акустическое звучание	Acoustic	#f5bb83	M15 11q3 3 0 6-1 1-3 1-2 6-7 2-5-4 1-8 0-5 5-4l8-6 3 3zM8 14l2 2m1-4 8-8
+action	Экшен	Action	#ff9566	M8 3l9 9-9 9M3 7l5 5-5 5M16 6l6 6-6 6
+adventure	Приключения	Adventure	#f7bc84	M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M8 16l2-6 6-2-2 6z
+advertising	Реклама	Advertising	#ff9e86	M3 9h5l12-5v15L8 14H3zM8 9v5M5 14l2 7h3l-1-6
+aggressive	Агрессивное	Aggressive	#ff8265	M3 3l8 6-4 3 6 9-11-8 5-4zM14 4l8 6-5 3 4 7-9-8 5-3z
+aggressive+dance+genre:electronic	Жёсткий синт	Hard Synth	#f9d05d	M3 12V9a9 7 0 0 1 18 0v3M2 11h3v7H2zM19 11h3v7h-3zM7 19l5 3 5-3	#44f3dd	M7.5 13h2L11 8l2.5 8 1.5-5h1.5
+aggressive+dance+genre:hip_hop	Злой бит	Angry Beat	#f9885d	M3 12V9a9 7 0 0 1 18 0v3M2 11h3v7H2zM19 11h3v7h-3zM7 19l5 3 5-3	#ffc661	M8 11v3m4-7v10m4-8v5
+aggressive+dance+genre:pop	Взрывной поп	Explosive Pop	#f95d7b	M3 12V9a9 7 0 0 1 18 0v3M2 11h3v7H2zM19 11h3v7h-3zM7 19l5 3 5-3	#ff85cb	M12 7q0 5 4.5 5Q12 12 12 17q0-5-4.5-5Q12 12 12 7z
+aggressive+genre:rock	Тяжёлый рок	Heavy Rock	#ff6658	M3 20 9 9l2 4 5-11h5l-7 10h6L9 22l2-6z
+aggressive+other:metal	Ярость	Fury	#ff5853	M3 3l7 7 2-8 2 8 7-7-3 13-6 6-6-6zM8 13l2 2m6-2-2 2
+aggressive+party+genre:rock	В первом ряду	Front Row	#f96b5d	M2 4l4 3m16-3-4 3M2 12l3 1 2 7 5 2 5-2 2-7 3-1M10 2l2 2 2-2	#ff795f	M13.5 7l-6 6h5l-2 4 6-6h-5z
+aggressive+party+other:metal	Слэм	Slam	#f95d5f	M2 4l4 3m16-3-4 3M2 12l3 1 2 7 5 2 5-2 2-7 3-1M10 2l2 2 2-2	#fe5467	M8 16l1-8 3 5 3-5 1 8
+aggressive+running	Спринт	Sprint	#ff6f58	M2 9h6M1 13h4M3 17h3M16 2 7 12h6l-3 10 12-14h-7z
+aggressive+running+genre:rock	Рок на бегу	Rock on the Run	#ff6a58	M2 11h5m-6 4h4M16 2 8 12h5l-2 6 10-10h-6zM4 21h5l5-3v4l4-2h4
+aggressive+running+other:metal	На разрыв	Breaking Point	#ff6355	M2 6h6m-7 5h4m-3 5h3M7 13 15 2l-1 7 8-5-7 10h6L9 22l2-8-4 3z
+aggressive+sport	Удар	Impact	#ff6b59	M7 17q-5-4-5-9 0-6 7-6h5q5 0 5 5v2m-5 4 3-4q4-3 5 1l-5 7zM7 17v5h10v-5M8 3v4m5-4v4
+aggressive+sport+genre:rock	Ударный рок	Punchy Rock	#ff6858	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M14 2 8 13h4l-2 9 7-12h-4z
+aggressive+sport+other:metal	Железо	Iron	#ff6156	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h6m8 0h6M12 2l4 10-4 10-4-10z
+aggressive+wake_up+genre:rock	Громкое утро	Loud Morning	#f96b5d	M2 17h20M6 21h12M4 17l-2-8 7 5 2-11 3 11 7-4-2 7	#ff795f	M19 1.5l-5 5h4l-1 3 5-6h-4z
+aggressive+workout+other:metal	Тяжёлый напор	Heavy Drive	#f95d5f	M2 10v4m3-8v12m14-12v12m3-8v4M2 12h3m14 0h3M8 2l4 3 4-3M8 18l4 4 4-4	#fe5467	M8 16l1-8 3 5 3-5 1 8
+ambiental	Атмосферное	Ambiental	#98dbce	M3 7q4-5 9 0t9 0M2 13h12q7 0 7-3M4 18q4-4 8 0t8 0
+background	Фоном	Background	#9abcca	M2 8l10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5
+ballad	Баллада	Ballad	#fda4b2	M16 17V4l5 2M10 18a3 3 0 1 0 6 0 3 3 0 0 0-6 0M7 13C-4 4 6 2 7 7c1-5 11-3 0 6z
+calm	Спокойствие	Calm	#61f6df	M2 7q3-4 6 0t6 0t7 0M2 12q3-4 6 0t6 0t7 0M2 17q3-4 6 0t6 0t7 0
+calm+focus+genre:hip_hop	Без суеты	No Rush	#6de882	M2 8V3h5m10 0h5v5M2 16v5h5m10 0h5v-5M7 18h10	#ffc661	M7 11v1m3-4v6m4-8v9m3-5v2
+calm+genre:hip_hop	Мягкий бит	Soft Beat	#7ce3c2	M3 13a9 9 0 1 1 18 0M5 18q3-3 7 0t7 0M8 22q4-3 8 0M10 11a2 2 0 1 0 4 0 2 2 0 1 0-4 0M6 11q0-4 4-5
+calm+meditation	Равновесие	Balance	#65ead4	M3 19q0-3 9-3t9 3-9 3-9-3zM6 12q-1-3 5-4t7 2-5 4-7-2zM10 4q0-2 3-2t3 2-3 2-3-2z
+calm+meditation+genre:hip_hop	Бит в тишине	Beat in Silence	#71e6ca	M12 2Q5 7 12 13 19 7 12 2zM8 8 2 5q0 10 10 10 10 0 10-10l-6 3M5 20h2m3-1v2m4-2v2m3-1h2
+calm+meditation+other:ambient	Штиль	Still Waters	#6de8e6	M12 2Q4 7 12 13 20 7 12 2zM2 4q0 7 6 9m14-9q0 7-6 9	#86eaff	M4 17q4-2 8 0t8 0M4 21q4-2 8 0t8 0
+calm+other:ambient	Гладь	Stillness	#64dfde	M6 12a6 6 0 1 1 12 0M2 12h20m-17 4h14m-11 4h8
+calm+sleep	Тихая ночь	Quiet Night	#67dbde	M10 2a7 7 0 1 0 8 8q-9 2-8-8zM2 18q2.5-2 5 0t5 0 5 0 5 0M6 22h12
+calm+sleep+genre:electronic	Тихий синт	Quiet Synth	#6de8d7	M9 2a8 8 0 1 0 10 12Q7 17 9 2zM3 21q2-2 5 0t5 0 5 0 4 0	#44f3dd	M12.5 7h2l2-5 2 8 2-5H22
+calm+sleep+genre:hip_hop	Тихий бит	Quiet Beat	#72e0cf	M10 2a9.5 9.5 0 1 0 12 12Q8 18 10 2zM15 4h6l-6 6h6M7 12v2m3 0v3m3-1v1
+calm+sleep+genre:pop	Ночная нота	Night Note	#6da5e8	M9 2a8 8 0 1 0 10 12Q7 17 9 2zM3 21q2-2 5 0t5 0 5 0 4 0	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+calm+sleep+other:ambient	Тихий прилив	Soft Tide	#6de8e6	M9 2a8 8 0 1 0 10 12Q7 17 9 2zM3 21q2-2 5 0t5 0 5 0 4 0	#86eaff	M13 5q2-3 5-1t4-1M13 10q2-3 5-1t4-1
+calm+sport+genre:hip_hop	Ровный темп	Steady Pace	#6de882	M12 4a9 9 0 1 0 .1 0M9 1h6M12 1v3m8 1 2 2	#ffc661	M8 11v3m4-7v10m4-8v5
+calm+workout+genre:hip_hop	Лёгкий подход	Easy Set	#6de882	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M8 20h8M8 4h8	#ffc661	M8 11v3m4-7v10m4-8v5
+children	Детское	Children	#ffc464	M3 13q-2-5 3-5 0-5 6-5t6 5q5-1 3 5M4 13q0 9 8 9t8-9M9 13v1m6-1v1M10 17q2 2 4 0M12 3q-4 5 1 5
+christmas	Рождество	Christmas	#82e6b5	M12 2 6 10h3l-6 8h18l-6-8h3zM12 18v4
+cinema	Кино	Cinema	#dea3fb	M3 10h18v11H3zM3 10 2 6l18-4 1 4zM6 5l4 3m3-4 4 3M10 13l5 2.5-5 2.5z
+commercial	Коммерческая тематика	Commercial	#f1be89	M3 7h18l-1 14H4zM8 10V6a4 4 0 0 1 8 0v4
+cool	Cool	Cool	#87e1fa	M2 9h8v3a4 4 0 0 1-8 0zM14 9h8v3a4 4 0 0 1-8 0zM10 11q2-2 4 0
+corporate	Корпоративная тематика	Corporate	#8dbffc	M3 7h18v14H3zM8 7V3h8v4M3 12q9 4 18 0M12 13v3
+dance	Для танцев	Dance	#f798f8	M12 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0M3 4l4 4 6 1 5-1 3-5M13 9l-3 6 5 2 2 5M10 15l-5 6
+dance+genre:electronic	Электронный бит	Electronic Beat	#ed96fa	M3 16v-5a9 9 0 0 1 18 0v5M2 12h3v7H2zM19 12h3v7h-3zM9 12v5m3-9v13m3-11v9
+dance+genre:hip_hop	Уличный бит	Street Beat	#f9a5dd	M2 15V8q0-2 2-2h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2zM6 6V3h12v3M5 14a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0m9 0a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M10 9h4
+dance+genre:pop	Поп-танцы	Pop Dance	#f99bef	M12 2v3M4 13a8 8 0 1 0 16 0 8 8 0 1 0-16 0M4 13h16M12 5q-6 8 0 16 6-8 0-16M3 2v4m-2-2h4M20 2v4m-2-2h4
+dark	Мрачное	Dark	#a394df	M15 3a9 9 0 1 0 6 13 10 10 0 0 1-6-13M5 5l-2-2m-1 9h1m1 6-1 1
+dark+dance	После заката	After Sunset	#b087f6	M3 14v-3a9 9 0 0 1 18 0v3M5 12H2v6q0 2 3 2zM19 12h3v6q0 2-3 2zM12 8a5 5 0 1 0 4 8q-6-1-4-8z
+dark+dance+genre:electronic	Тёмный клуб	Dark Club	#aa86f7	M3 13v-2a9 9 0 0 1 18 0v2M2 12h3v7H2zM19 12h3v7h-3zM12 6l4 7-4 8-4-8zM8 13h8
+dark+dance+genre:hip_hop	Бит после двух	After Two	#e686f2	M4 13v-2a8 8 0 0 1 16 0v2M2 12h3v7H2zM19 12h3v7h-3zM9 21q3 2 6 0	#ffc661	M8 11v3m4-7v10m4-8v5
+dark+dance+genre:pop	Затмение	Eclipse	#b189f2	M4 12a8 8 0 0 0 16 0M12 1v3m0 0a8 8 0 0 0-8 8h16q-9 0-8-8zM8 13q0 4 4 7 4-3 4-7M19 3v4m-2-2h4
+dark+focus+other:metal	Стальной фокус	Steel Focus	#e386f2	M2 8V3h5m10 0h5v5M2 16v5h5m10 0h5v-5M10 4h4M10 20h4	#fe5467	M8 16l1-8 3 5 3-5 1 8
+dark+genre:electronic	Ночной синт	Night Synth	#a686f8	M2 16v2m4-5v8m4-5v6m4-6v5m4-9v7m4-10v7M12 2a6 6 0 1 0 5 8q-7 0-5-8z
+dark+genre:hip_hop	Ночной хип-хоп	Night Hip-Hop	#b194db	M3 15v-3a8 8 0 0 1 16 0v3zM14 15l4 4h4l-3-4M12 7a3 3 0 1 0 2 5q-4 0-2-5zM10 2h2
+dark+genre:pop	Полутон	Semitone	#b18aee	M11 2a10 10 0 1 0 10 14Q8 18 11 2zM16 10V4l5 2M16 10a2 2 0 1 1-4 0 2 2 0 0 1 4 0
+dark+genre:rock	Ночной рок	Night Rock	#b187d8	M11 2a7 7 0 1 0 6 11Q9 12 11 2zM20 3l-5 6h4l-2 3 5-6h-4zM3 18h4m3 0 2 4 3-6 2 2h5
+dark+meditation	Полночь	Midnight	#9b9bee	M12 2a7 7 0 1 0 7 7q-9 1-7-7zM4 16q8 6 16 0M7 22h10M19 2v4m-2-2h4
+dark+meditation+genre:hip_hop	Глубина	Deep Dive	#a797e4	M2 12Q12-2 22 12 12 26 2 12zM12 7a5 5 0 1 0 5 6q-7 0-5-6zM9 2h6M9 22h6
+dark+meditation+genre:pop	В полумраке	Half Light	#cf86f2	M10 3Q4 6 4 12q0 7 9 7 5 0 8-5-7 3-10-2T10 3zM2 18q3 4 9 4m5 0 5-2	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+dark+meditation+genre:rock	Тёмное эхо	Dark Echo	#e686f2	M10 3Q4 6 4 12q0 7 9 7 5 0 8-5-7 3-10-2T10 3zM2 18q3 4 9 4m5 0 5-2	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+dark+other:metal	Чёрный метал	Black Metal	#b17ad3	M4 11a8 8 0 0 1 16 0l-1 5-3 1v4H8v-4l-3-1zM7 11l3 2H7zm10 0-3 2h3zM12 16v.2M12 19v2
+dark+running	Ночной бег	Night Run	#b190d7	M2 8h6m-7 4h5m-3 4h4M16 3a9 9 0 1 0 6 14q-10-2-6-14zM17 10l2 2 3-4
+dark+running+genre:rock	Ночной рывок	Night Sprint	#e686f2	M1 10h5m-4 4h4m-3 4h4M11 2q-4 8 1 12 4 4 10 1-2 7-10 7a7 7 0 0 1-6-5	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+dark+running+other:metal	Стальной бег	Steel Run	#e386f2	M1 10h5m-4 4h4m-3 4h4M11 2q-4 8 1 12 4 4 10 1-2 7-10 7a7 7 0 0 1-6-5	#fe5467	M13 10l2-8 3 6 4-6-1 8
+dark+sport	Ночной зал	Night Gym	#b18cd8	M4 13v7m3-9v11m10-11v11m3-9v7M2 16.5h5m0 0h10m0 0h5M13 2a5 5 0 1 0 4 7q-7 0-4-7z
+dark+sport+genre:electronic	Ночной пульс	Night Pulse	#86a8f2	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M9 3h6M9 21h6	#44f3dd	M7.5 13h2L11 8l2.5 8 1.5-5h1.5
+dark+sport+genre:hip_hop	Ночной ритм	Night Rhythm	#b190da	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h5m10 0h5M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0M12 10v4M9 3h6M9 21h6
+dark+sport+genre:pop	Звёздный зал	Star Gym	#cf86f2	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M9 3h6M9 21h6	#ff85cb	M12 7q0 5 4.5 5Q12 12 12 17q0-5-4.5-5Q12 12 12 7z
+dark+sport+genre:rock	Ночной рифф	Night Riff	#e686f2	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M9 3h6M9 21h6	#ff795f	M13.5 7l-6 6h5l-2 4 6-6h-5z
+dark+sport+other:metal	Тёмная сталь	Dark Steel	#e386f2	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M9 3h6M9 21h6	#fe5467	M8 16l1-8 3 5 3-5 1 8
+dark+wake_up	До рассвета	Till Sunrise	#b196de	M2 16h20M6 20h12M5 16a7 7 0 0 1 9-8q-3 6 5 6v2M5 5v4m-2-2h4M18 2v5m-2.5-2.5h5
+dark+wake_up+genre:hip_hop	Бит на заре	Dawn Beat	#b195dc	M3 15h18M6 15a6 6 0 0 1 12 0M12 2v3M3 6l3 2m12 0 3-2M4 19h4m8 0h4M9 19a3 3 0 1 0 6 0 3 3 0 1 0-6 0
+dark+wake_up+genre:pop	До первых нот	First Notes	#cf86f2	M2 17h20M6 21h12M5 17a7 7 0 0 1 8-7q-4 4 6 6M5 3v5M2.5 5.5h5	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+dark+wake_up+genre:rock	До зари	Until Dawn	#b18eda	M2 18h20M5 22h14M5 15A7 7 0 0 1 12 7Q9 14 18 14M20 1l-5 6h4l-2 4 5-6h-4zM3 5l2 2M9 2v2
+dark+workout+genre:rock	Ночной подход	Night Set	#e686f2	M2 9v5m3-9v13m14-13v13m3-9v5M2 12h3m14 0h3M10 3q-5 5 1 3m-2 14h6	#ff795f	M13.5 7l-6 6h5l-2 4 6-6h-5z
+deep	Глубокое	Deep	#83b9fc	M12 2v14m-6-6 6 6 6-6M3 18q9 6 18 0
+documentary	Документальное	Documentary	#7cdcdc	M3 6h12v13H3zM15 11l6-4v11l-6-4M6 9h3
+drama	Драма	Drama	#da9bac	M4 3q8 4 16 0v9q0 7-8 10-8-3-8-10zM7 9l3 2m4 0 3-2M9 17q3-4 6 0
+dramatic	Драматичное	Dramatic	#f98b8e	M12 2 2 21h20zM12 9v5m0 3v.2
+dreamy	Мечтательное	Dreamy	#c6a9ff	M6 20a4 4 0 0 1 0-8 5 5 0 0 1 9-1 4.5 4.5 0 1 1 2 9zM17 2v5m-2.5-2.5h5M5 4v2m-1-1h2
+dreamy+dance+genre:electronic	Неоновые сны	Neon Nights	#89a0fb	M10 2v5M2 14a8 8 0 1 0 16 0M2 14h16M9 7q-6 8 1 15 5-5 3-9M4 10l3-2M3 3v3m-2-1.5h4	#44f3dd	M12.5 7h2l2-5 2 8 2-5H22
+dreamy+dance+genre:pop	Под звёздами	Under the Stars	#e389fb	M10 2v5M2 14a8 8 0 1 0 16 0M2 14h16M9 7q-6 8 1 15 5-5 3-9M4 10l3-2M3 3v3m-2-1.5h4	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+dreamy+focus+genre:classical	Грёзы за роялем	Piano Dreams	#b989fb	M2 8V3h5m10 0h5v5M2 16v5h5m10 0h5v-5M4 10v4m16-4v4M12 2v2m0 16v2	#dfc2ff	M8 8v8h8V8zM10.7 8v4m2.7-4v4
+dreamy+focus+other:ambient	В тишине	In Silence	#8993fb	M2 8V3h5m10 0h5v5M2 16v5h5m10 0h5v-5M4 10v4m16-4v4M12 2v2m0 16v2	#86eaff	M8 11q2-3 4-1t4-1m-8 6q2-3 4-1t4-1
+dreamy+genre:electronic	Эфир	Ether	#c090ff	M2 14q5-14 10 0t10 0M2 14q5 14 10 0t10 0M13 2v5m-2.5-2.5h5M20 5v.1
+dreamy+genre:pop	Звёздный поп	Star Pop	#cb95f5	M10 2l2.5 6H19l-5 4 1 6-5-3-6 4 2-7-5-4h6zM20 11v8a2.5 2 0 1 1-2-2M19 2v3m-1.5-1.5h3
+dreamy+meditation	В облаках	In the Clouds	#b5a6f5	M6 17a4 4 0 1 1 0-8A6 6 0 0 1 17 10a3.5 3.5 0 0 1 1 7zM20 2v5m-2.5-2.5h5M7 21h10M9 12h.2
+dreamy+meditation+genre:classical	Ноктюрн	Nocturne	#b989fb	M10 2a9.5 9.5 0 1 0 12 12Q8 17 10 2zM6 14l2 2m4 2h.1	#dfc2ff	M13 2v8h9V2zM16 2v4m3-4v4
+dreamy+meditation+genre:electronic	Лунный синт	Lunar Synth	#89a0fb	M10 2a9.5 9.5 0 1 0 12 12Q8 17 10 2zM6 14l2 2m4 2h.1	#44f3dd	M12.5 7h2l2-5 2 8 2-5H22
+dreamy+meditation+genre:hip_hop	Лунный бит	Lunar Beat	#fb89f2	M10 2a9.5 9.5 0 1 0 12 12Q8 17 10 2zM6 14l2 2m4 2h.1	#ffc661	M13 5v3m3-5v7m3-8v7m3-4v2
+dreamy+meditation+genre:pop	Лунная нота	Moonlit Note	#e389fb	M10 2a9.5 9.5 0 1 0 12 12Q8 17 10 2zM6 14l2 2m4 2h.1	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+dreamy+meditation+other:ambient	Невесомость	Weightless	#b4a0fa	M4 13a8 8 0 0 1 15-5M7 18a8 8 0 0 0 13-6M5 10c-12 11 12 4 16-2q2-3-3-2M9 9h.1M17 1v4m-2-2h4
+dreamy+other:ambient	Космос	Space	#b49bff	M5 12a7 7 0 1 1 14 0A7 7 0 0 1 5 12zM5 11c-8 8-1 10 11 2q9-6 3-6M3 2v5m-2-2.5h4M20 17v4m-2-2h4
+dreamy+sleep	Сновидения	Dreams	#b797ff	M5 21a4 4 0 0 1 1-8q3-7 9-2l1 2a4 4 0 1 1 2 8zM7 9a7 7 0 0 1 7-7q-1 7 7 7l-1 2M9 16q3 3 6 0
+dreamy+sleep+genre:electronic	Сны в неоне	Neon Dreams	#89a0fb	M6 21a4 4 0 0 1 0-8q2-6 7-2l2 3a4 4 0 1 1 3 7zM8 16q3 3 6 0M3 3v5M1 5.5h4	#44f3dd	M12.5 7h2l2-5 2 8 2-5H22
+dreamy+sleep+genre:hip_hop	Сонный бит	Sleepy Beat	#fb89f2	M6 21a4 4 0 0 1 0-8q2-6 7-2l2 3a4 4 0 1 1 3 7zM8 16q3 3 6 0M3 3v5M1 5.5h4	#ffc661	M13 5v3m3-5v7m3-8v7m3-4v2
+dreamy+sleep+genre:pop	Поп во сне	Pop Dreams	#e389fb	M6 21a4 4 0 0 1 0-8q2-6 7-2l2 3a4 4 0 1 1 3 7zM8 16q3 3 6 0M3 3v5M1 5.5h4	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+dreamy+workout	Лёгкий старт	Easy Start	#ca91d8	M2 9v8m3-11v14m14-14v14m3-11v8M2 13h6m8 0h6M12 5q0 8 5 8-5 0-5 8 0-8-5-8 5 0 5-8z
+dreamy+workout+other:ambient	В невесомости	Zero Gravity	#8993fb	M2 10v4m3-7v10m14-10v10m3-7v4M2 12h3m14 0h3M10 2v4M8 4h4M9 21h6	#86eaff	M8 11q2-3 4-1t4-1m-8 6q2-3 4-1t4-1
+electronic	Электронное звучание	Electronic	#92c9fc	M8 7h8v10H8zM11 3v4m3-4v4m-3 10v4m3-4v4M4 10h4m-4 4h4m8-4h4m-4 4h4
+emotional	Эмоциональное	Emotional	#fa91cd	M3 11C0 3 8 1 12 7c5-6 12-4 9 4M5 16l7 5 6-5M2 13h6l2-4 3 8 3-4h6
+emotional+focus+genre:classical	Рояль и сердце	Piano Heart	#f68ef0	M12 13C-5 3 7-1 12 5c5-6 17-2 0 8z	#dfc2ff	M5 16v6h14v-6zM9 16v3m5-3v3
+emotional+genre:pop	Сердцебиение	Heartbeat	#fb96cf	M4 13C-2 4 6 1 12 7c7-8 14 2 6 8l-6 6-5-5M3 12h5l2-3 3 6 2-3h6
+emotional+meditation+genre:pop	Рядом	Close By	#f68ec9	M2 9q6 1 10 12Q2 21 2 9zm20 0q-6 1-10 12 10 0 10-12z	#ff85cb	M12 13C0 4 8 0 12 5c4-5 12-1 0 8z
+emotional+sleep+genre:pop	Сон о любви	Love Dream	#f68ec9	M10 2a9 9 0 1 0 11 12Q8 17 10 2zM6 12q2 3 5 3	#ff85cb	M17 11C8 5 14 1 17 5c3-4 9 0 0 6z
+emotional+wake_up+genre:pop	Первый луч	First Ray	#f68ec9	M2 20h20M12 20C-2 12 7 8 12 14c5-5 14-1 0 6zM3 6l3 2m2-6 1 4	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+emotional+wake_up+genre:rock	Искра утра	Morning Spark	#f68eab	M2 20h20M12 20C-2 12 7 8 12 14c5-5 14-1 0 6zM3 6l3 2m2-6 1 4	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+emotional+wake_up+other:country	Ранний свет	Early Light	#f68e9b	M2 20h20M12 20C-2 12 7 8 12 14c5-5 14-1 0 6zM3 6l3 2m2-6 1 4	#ffba61	M13 7l2-5 3 2 2-2 2 5M13 8q5 3 9 0
+energy	Энергичное	Energy	#ff957c	M1 12h5l4-9 4 18 4-9h5
+energy+dance+genre:electronic	Импульс	Impulse	#f8af6e	M3 14v-3a9 9 0 0 1 18 0v3M2 12h3v7H2zM19 12h3v7h-3zM14 7l-6 8h4l-2 7 6-9h-4z
+energy+genre:electronic	Ток	Current	#f3ae6f	M2 12h5l7-10-2 8h5l-8 12 2-8H7M19 12h3M2 8h3m14 8h3
+energy+genre:rock	Мощный рифф	Power Riff	#ffb04e	M3 21l4-9 4 2 7-10h4l-8 11 2 3-8 4 2-5zM4 2l4 5M2 8l3 1M9 2l1 2
+energy+other:metal	Высокий ток	High Voltage	#ffa249	M3 4l5 8-3 2 5 7M21 4l-5 8 3 2-5 7M14 2l-5 9h4l-2 6 5-9h-4z
+energy+running	Ускорение	Acceleration	#ffb84e	M2 6h7M1 10h5m-4 4h3M10 3l7 8-7 9M6 9l2 2-2 3M15 3l7 8-7 9
+energy+running+genre:electronic	Бег под током	Electric Run	#c8f95d	M2 8h6m-7 4h4m-3 4h3M7 21l5-7-3-3 3-6m0 9 4 3-2 5m1-8h6M9 3h.1	#44f3dd	M12.5 7h2l2-5 2 8 2-5H22
+energy+running+genre:pop	Быстрый поп	Fast Pop	#f9755d	M2 8h6m-7 4h4m-3 4h3M7 21l5-7-3-3 3-6m0 9 4 3-2 5m1-8h6M9 3h.1	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+energy+running+genre:rock	В темпе рока	Rock Tempo	#ffb44e	M2 7h7m-8 5h5m-4 5h2M11 12l8-10 3 2-8 9q4 3-2 5-4 7-7 2t3-6q1-5 3-2zM9 17l1 1
+energy+running+other:metal	Турбо	Turbo	#ffac4b	M2 7h6m-6 4h4m-4 4h2M6 20l7-9-5-8h5l5 8-7 9zM17 4l5 7-6 8
+energy+sport+genre:electronic	Второе дыхание	Second Wind	#c8f95d	M3 10a9 9 0 1 1 1 8M9 2h6m-3 0v3M3 5l2 2	#44f3dd	M2 14h6l3-5 3 8 2-5h2
+energy+workout	Под нагрузкой	Under Load	#feae48	M8 9Q3 2 12 2t4 7M7 21C0 16 5 7 12 7s12 9 5 14zM13 10l-4 5h5l-3 3
+energy+workout+genre:rock	Заряд рока	Rock Charge	#f9a25d	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M8 5l4-3 4 3m-8 14 4 3 4-3	#ff795f	M13.5 7l-6 6h5l-2 4 6-6h-5z
+energy+workout+other:metal	Заряд метала	Metal Charge	#f9915d	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M8 5l4-3 4 3m-8 14 4 3 4-3	#fe5467	M8 16l1-8 3 5 3-5 1 8
+epic	Эпическое	Epic	#ffd680	M3 7l5 5 4-9 4 9 5-5-2 11H5zM6 21h12
+evening	Вечер	Evening	#ffaadd	M2 15h20M6 15a6 6 0 0 1 12 0M5 19h14M12 2v4m-3-3 3 3 3-3M3 8l2 2m14 0 2-2
+fast	Быстрое	Fast	#6bd9f7	M3 5l7 7-7 7M9 5l7 7-7 7M15 5l7 7-7 7
+focus	Сосредоточиться	Focus	#80dfff	M3 9V6q0-3 3-3h3m6 0h3q3 0 3 3v3m0 6v3q0 3-3 3h-3m-6 0H6q-3 0-3-3v-3M5.5 12a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0M9.5 12a2.5 2.5 0 1 0 5 0 2.5 2.5 0 0 0-5 0
+focus+genre:classical	Фокус на рояле	Piano Focus	#95d8ff	M2 8V3h5m10 0h5v5M2 16v5h5m10 0h5v-5M6 7v10h12V7zM10 7v6m4-6v6
+fun	Весёлое	Fun	#ffb06e	M3 21l4-13 9 9zM6 13l5 5M12 8q-1-4 3-5m1 9q6-5 6 1M19 3v4m-2-2h4M4 5l-1-1
+fun+genre:rock	Рок с искрой	Rock Spark	#ff9a5c	M3 16l8-6 2 2 7-8 2 2-8 8 1 3-9 5 2-6zM6 2v6M3 5h6M19 16v5m-2.5-2.5h5
+fun+party	Конфетти	Confetti	#ff9971	M3 21 7 7l10 10zM6 12l6 6M11 7q4-2 2-5m3 8q5-1 5-5m-3 9 4 1M5 2v2m13-1v1M2 8h1
+fun+party+genre:rock	Рок-вечеринка	Rock Party	#ff9a66	M13 11l7-9 2 2-8 8q5 4-2 5c-1 5-6 6-9 2s0-7 4-7q1-6 6-1zM8 16l2 2m1-4 .2.2M5 2v5M2.5 4.5h5M19 18l2 2m-2-6h3
+fun+running+genre:rock	Весёлый забег	Fun Run	#f98e5d	M2 9h7m-8 4h5m-3 4h4M8 13a7 7 0 0 0 14 1M12 15q3 4 6 0M5 4h2	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+fun+wake_up+genre:rock	Рок с утра	Morning Rock	#ffa15f	M2 18h20m-16 4h12M4 15a8 8 0 0 1 10-6M9 12v1m4-1v1M9 15q2 2 4 0M20 2l-5 7h4l-2 6 6-8h-4zM4 5l2 2M10 2v3
+fun+workout+genre:rock	С улыбкой в зал	Gym Smiles	#f98e5d	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M7 17q5 7 10 0M8 4h.1m8 0h.1	#ff795f	M13.5 7l-6 6h5l-2 4 6-6h-5z
+game	Игровая тематика	Game	#9de1fd	M7 6h10c5 0 7 14 3 14-2 0-4-5-5-5H9c-1 0-3 5-5 5C0 20 2 6 7 6zM6 11h4m-2-2v4m7-1v-.1m3-2v.1
+genre:classical	Классика	Classical	#d7c3ff	M3 4h18v16H3zM9 13v7m6-7v7M8 4v9h2V4m4 0v9h2V4
+genre:electronic	Электроника	Electronic	#cf91ff	M2 10v4M5 7v10M8 4v16M11 8v8M14 6v12M17 9v6M20 3v18M23 10v4
+genre:hip_hop	Хип-хоп	Hip-hop	#ffce87	M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M10 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0M6 11q1-4 5-5m2 12q4-1 5-5
+genre:jazz	Джаз	Jazz	#75e5c4	M8 17V6l12-3v12M8 10l12-3M2 18a3 2.5 0 1 0 6 0 3 2.5 0 0 0-6 0m12-2a3 2.5 0 1 0 6 0 3 2.5 0 0 0-6 0
+genre:pop	Поп	Pop	#ffa4d4	M11 3q1 8 9 9-8 1-9 9-1-8-9-9 8-1 9-9zM19 2v5m-2-2.5h4
+genre:rock	Рок	Rock	#ff9877	M14 2 3 14h8l-1 8 11-12h-8z
+groovy	С грувом	Groovy	#f5a1dd	M2 15q5-18 10-6t10-1M2 20q5-18 10-6t10-1
+happy	Радость	Happy	#ffe68a	M5 11a7 7 0 1 0 14 0 7 7 0 0 0-14 0M9 10v.6m6-.6v.6M9 13q3 4 6 0M12 1v1M3 4l1 1m16 0 1-1
+happy+dance+genre:pop	Диско	Disco	#f99067	M3 14v-3a9 9 0 0 1 18 0v3M2 12h3v7H2zM19 12h3v7h-3zM8 17q4 6 8 0	#ff85cb	M9 9v4m-2-2h4m4-4v6m-2-3h4
+happy+genre:pop	Радостный поп	Happy Pop	#ffd57d	M3 11a9 9 0 1 0 11-8M7 11v1m7-1v1m-7 3q4 5 8 0M7 6V1l4 2M2 6a2.5 2 0 1 0 5 0 2.5 2 0 1 0-5 0
+happy+other:country	По дорогам	On the Road	#ffde6b	M3 12q-3 5 9 6t9-6M5 15l3-11 4 2 4-2 3 11M6 12h12M9 21q3 2 6 0
+happy+other:reggae	Солнце и море	Sun and Sea	#eae669	M2 17q2-3 5 0t5 0 5 0 5 0M5 21q3-2 6 0t6 0M6 12a6 6 0 1 1 12 0M9 10q3 5 6 0M2 7l2 1m16 0 2-1M12 1v2
+happy+party	На празднике	Celebration	#ffd07b	M5 12a7 7 0 1 0 14 0 7 7 0 0 0-14 0M9 10v1m6-1v1m-6 3q3 4 6 0M12 1v1m0 20v1M1 12h1m20 0h1M3 3l2 2m14 14 2 2M3 21l2-2M19 5l2-2
+happy+party+genre:hip_hop	Бит и конфетти	Beat & Confetti	#f9d567	M2 22l4-14 10 10zM5 14l5 5m-7-16 2 2m4 0 1-3m7 12 4-1m-2 5 2 2	#ffc661	M13 5v3m3-5v7m3-8v7m3-4v2
+happy+party+genre:pop	Поп-фиеста	Pop Fiesta	#f99067	M2 22l4-14 10 10zM5 14l5 5m-7-16 2 2m4 0 1-3m7 12 4-1m-2 5 2 2	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+happy+party+genre:rock	Рок-фест	Rock Fest	#f9ba67	M2 22l4-14 10 10zM5 14l5 5m-7-16 2 2m4 0 1-3m7 12 4-1m-2 5 2 2	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+happy+party+other:country	Кантри-бал	Country Ball	#f9d167	M2 22l4-14 10 10zM5 14l5 5m-7-16 2 2m4 0 1-3m7 12 4-1m-2 5 2 2	#ffba61	M13 7l2-5 3 2 2-2 2 5M13 8q5 3 9 0
+happy+party+other:latin	Карнавал	Carnival	#f9c567	M2 22l4-14 10 10zM5 14l5 5m-7-16 2 2m4 0 1-3m7 12 4-1m-2 5 2 2	#ff9961	M14 10l4-4M16 4q2-4 5-1t-2 5zM13 2l.5 1M21 10h1
+happy+party+other:reggae	Тропики	Tropics	#f3dc71	M3 19q8-3 17 0m-14 3h12M9 18q4-6 2-12M3 10q1-6 8-4 5-6 11-2-6 0-8 3 6 0 7 6-5-5-10-7Q6 1 3 4m13 8v.1
+happy+running+genre:pop	Бег с улыбкой	Happy Run	#f99067	M2 6h5m-6 5h4m-3 5h4M8 9a7 7 0 1 0 13 5M10 13l1 1m3 0h.1m-3 3q4 3 7-1	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+happy+running+other:latin	Бег под самбу	Samba Run	#f9c567	M2 6h5m-6 5h4m-3 5h4M8 9a7 7 0 1 0 13 5M10 13l1 1m3 0h.1m-3 3q4 3 7-1	#ff9961	M14 10l4-4M16 4q2-4 5-1t-2 5zM13 2l.5 1M21 10h1
+happy+wake_up	Доброе утро	Good Morning	#ffe16d	M2 17h20m-16 4h12M4 17a8 8 0 0 1 16 0M8 13v.5m8-.5v.5m-6 1q2 2 4 0M12 2v3M3 6l2 2m16-2-2 2
+happy+wake_up+genre:hip_hop	Утро в ритме	Morning Rhythm	#f9d567	M2 20h20M4 20a8 7 0 0 1 16 0M9 17q3 3 6 0M3 10l2 2M8 6l1 3M2 15h1	#ffc661	M13 5v3m3-5v7m3-8v7m3-4v2
+happy+wake_up+genre:pop	Утро с песней	Morning Song	#f99067	M2 20h20M4 20a8 7 0 0 1 16 0M9 17q3 3 6 0M3 10l2 2M8 6l1 3M2 15h1	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+happy+wake_up+genre:rock	Бодрый рок	Upbeat Rock	#f9ba67	M2 20h20M4 20a8 7 0 0 1 16 0M9 17q3 3 6 0M3 10l2 2M8 6l1 3M2 15h1	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+happy+wake_up+other:country	За городом	Out of Town	#f9d167	M2 20h20M4 20a8 7 0 0 1 16 0M9 17q3 3 6 0M3 10l2 2M8 6l1 3M2 15h1	#ffba61	M13 7l2-5 3 2 2-2 2 5M13 8q5 3 9 0
+heavy	Тяжёлое	Heavy	#e8a375	M9 7a3 3 0 1 1 6 0H9zM6 8h12l4 13H2z
+holiday	Праздничное	Holiday	#ffabd6	M3 8h18v4H3zM5 12v9h14v-9M12 8v13M12 8C1 7 6-4 12 8c6-12 11-1 0 0z
+hope	Надежда	Hope	#a3edb1	M12 22c0-7 1-13 9-13 0 6-4 9-9 9M12 16C3 16 3 8 3 8q9 0 9 8M12 2v5M7 3l1 2m9-2-1 2
+hope+dance+genre:electronic	На свету	In the Light	#95eebe	M3 14v-3a9 9 0 0 1 18 0v3M2 12h3v7H2zM19 12h3v7h-3zM8 22l4-3 4 3	#44f3dd	M7.5 13h2L11 8l2.5 8 1.5-5h1.5
+hope+sleep+genre:electronic	Маяк в ночи	Night Beacon	#95eebe	M10 2a9 9 0 1 0 11 11Q9 17 10 2zM4 22h15M6 13l2 2	#44f3dd	M12.5 7h2l2-5 2 8 2-5H22
+hope+sleep+genre:hip_hop	Бит мечты	Dream Beat	#baee95	M10 2a9 9 0 1 0 11 11Q9 17 10 2zM4 22h15M6 13l2 2	#ffc661	M13 5v3m3-5v7m3-8v7m3-4v2
+hope+wake_up+genre:hip_hop	Новый день	New Day	#baee95	M2 13h20M5 13a7 7 0 0 1 14 0M10 4l2-3 2 3M3 5l2 2m16-2-2 2	#ffc661	M4 19v1m4-3v4m4-5v6m4-5v4m4-2v1
+hope+workout+genre:electronic	Ещё подход	One More Set	#95eebe	M2 8v7m3-10v14m14-14v14m3-11v7M2 12h3m14 0h3M8 6l4-4 4 4M9 21h6	#44f3dd	M7.5 13h2L11 8l2.5 8 1.5-5h1.5
+horror	Ужасы	Horror	#c4abf1	M4 21V10a8 8 0 0 1 16 0v11l-4-3-4 3-4-3zM9 10v2m6-2v2
+humor	Шутливое	Humor	#ffc082	M3 5q9 4 18 0v7q0 7-9 10-9-3-9-10zM6 11q2-3 4 0m4 0 4-1M8 14q4 6 8 0
+humor+dance+genre:hip_hop	Танец в очках	Dance in Shades	#faca6c	M2 9h8v3q-4 7-8 0zM14 9h8v3q-4 7-8 0zM10 11h4m-8 6q5 7 12 0	#ffc661	M5 4v1m4-2v3m4-5v5m4-3v2m4-1v1
+humor+genre:hip_hop	С улыбкой	Smiles	#ffce6f	M2 7h8v3q-4 6-8 0zM14 7h8v3q-4 6-8 0zM10 9h4M6 16q5 6 12-1M16 15h3v3
+humor+party	Смешинки	Giggles	#ffbf7f	M3 11q9-6 18 0v5q-9 12-18 0zM6 13l2-1 1 1m6 0 1-1 2 1m-9 3q3 4 6 0M3 3l2 3m7-5v4m9-2-2 3
+humor+party+genre:hip_hop	Микрофон	Microphone	#ffc776	M10 13a6.5 6.5 0 1 1 1 1L4 22l-2-2 6-10M13 9q2 3 5 0m-6-3h.1m5-.5h.1M17 17v5m-2.5-2.5h5
+humor+party+genre:pop	Поп с улыбкой	Pop Smiles	#fa876c	M2 8l2 1M6 5 5 2m4 4 1-3M3 12a9 9 0 0 0 18 1M6 13l2 1-2 1m7-1h2M8 17q4 5 8-1	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+humor+party+genre:rock	Рок с шуткой	Playful Rock	#fab06c	M2 8l2 1M6 5 5 2m4 4 1-3M3 12a9 9 0 0 0 18 1M6 13l2 1-2 1m7-1h2M8 17q4 5 8-1	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+humor+party+other:reggae	Смешинки регги	Reggae Laughs	#faf36c	M2 8l2 1M6 5 5 2m4 4 1-3M3 12a9 9 0 0 0 18 1M6 13l2 1-2 1m7-1h2M8 17q4 5 8-1	#bcf265	M13 4q3-4 5 1 3-4 4-1M14 7l4-2 3 2m-3-2-2 5
+humor+sport	С мячом	Ball Game	#ffc66c	M2 12a10 10 0 1 1 20 0 10 10 0 1 1-20 0M5 5q7 6 14 0M6 11l2 1-2 1m9-1h2M8 16q4 5 8-1
+humor+sport+genre:hip_hop	В ритме игры	Game Rhythm	#ffca6d	M3 11a9 9 0 0 1 18 0v2M2 11h3v6H2zM19 11h3v6h-3zM8 11l2 1-2 1m6-1h2M8 16q4 8 8 0z
+humor+wake_up+genre:hip_hop	Подмигни	Wink	#faca6c	M3 9a9 9 0 1 0 18 2M8 11v1m5 1 2-1 1 1M9 16q4 4 7 0M3 4l2 2M9 2v3	#ffc661	M13 5v2m3-4v6m3-7v6m3-3v2
+inspiration	Вдохновение	Inspiration	#ffd279	M9 16c0-3-4-4-4-8a7 7 0 1 1 14 0c0 4-4 5-4 8zM9 19h6m-5 3h4M10 8l2 2 2-2m-2 2v6
+inspiration+dance	В потоке	In the Flow	#7dcff5	M3 9q3-5 7 0t7 0M2 15q4-6 9 0t10 0M6 21q3-3 6 0M19 1v6m-3-3h6
+inspiration+dance+genre:electronic	Неон	Neon	#77cff6	M2 14h4l3-9 4 16 3-10 2 3h4M18 1q0 4 4 4-4 0-4 4 0-4-4-4 4 0 4-4z
+inspiration+focus+genre:classical	Партитура	Score	#6696f0	M2 8V3h5m10 0h5v5M2 16v5h5m10 0h5v-5M12 2v4M10 4h4	#dfc2ff	M6 10v7h12v-7zM10 10v4m4-4v4
+inspiration+genre:electronic	Искра	Spark	#73cef7	M2 14v2m4-6v10m4-15v17m4-9v7m4-6v3m4-5v2M18 1q0 5 5 5-5 0-5 5 0-5-5-5 5 0 5-5z
+inspiration+meditation	Просвет	Clearing	#68e3ed	M2 12q9-1 10 8Q3 21 2 12zM22 12q-9-1-10 8 9 1 10-8zM12 1q0 6 5 6-5 0-5 6 0-6-5-6 5 0 5-6z
+inspiration+meditation+genre:classical	Муза	Muse	#6696f0	M12 1q-7 6 0 12 7-6 0-12zM7 7 2 4q0 9 10 9T22 4l-5 3	#dfc2ff	M5 16v6h14v-6zM9 16v3m5-3v3
+inspiration+meditation+genre:electronic	Искра дзен	Zen Spark	#66ecf0	M12 1q-7 6 0 12 7-6 0-12zM7 7 2 4q0 9 10 9T22 4l-5 3	#44f3dd	M3 19h5l2-3 3 6 3-5 1 2h4
+inspiration+meditation+other:ambient	Воздух	Air	#66dcf0	M12 1q-7 6 0 12 7-6 0-12zM7 7 2 4q0 9 10 9T22 4l-5 3	#86eaff	M4 17q4-2 8 0t8 0M4 21q4-2 8 0t8 0
+inspiration+running	Попутный ветер	Tailwind	#7fd8d6	M2 8h7q6-10 13-5l-5 10q-2 4-7 4H4m3-4h5q2 0 3-2l3-6M1 12h2M4 21h7
+inspiration+running+genre:classical	На старте	On the Line	#6696f0	M2 7h6m-7 4h4m-3 4h5M8 18q5-9 14-5-2 8-14 9m2-4 7-2	#dfc2ff	M13 2v8h9V2zM16 2v4m3-4v4
+inspiration+running+genre:electronic	Разгон	Takeoff	#78d3e8	M2 9h6m-7 4h4M6 19a8 8 0 0 1 12-10M22 11l-9 5M13 14a2 2 0 1 0 1 1M21 15v4H6M13 2v2
+inspiration+running+other:metal	На крыльях	On Wings	#6680f0	M2 7h6m-7 4h4m-3 4h5M8 18q5-9 14-5-2 8-14 9m2-4 7-2	#fe5467	M13 10l2-8 3 6 4-6-1 8
+inspiration+sport+genre:electronic	К победе	To Victory	#66ecf0	M6 6h12v6a6 6 0 1 1-12 0zM6 7H2q0 7 4 7m12-7h4q0 7-4 7M12 18v4M8 22h8	#44f3dd	M8 12h2l1-3 2 6 1-3h2M12 2v1
+meditation	Медитация	Meditation	#a2ebd6	M12 20Q2 12 12 3q10 9 0 17zM7 10 2 8q0 12 10 12 10 0 10-12l-5 2
+meditation+genre:classical	Созерцание	Reflection	#afe1e0	M12 2q-6 5 0 11 6-6 0-11zM8 8L2 6q0 8 10 8 10 0 10-8l-6 2M5 17v5h14v-5M10 17v3m4-3v3
+meditation+genre:electronic	Частота дзен	Zen Frequency	#add5e0	M2 9v5m4-9v11m4-7v9m4-9v9m4-13v11m4-7v5M3 18q9 8 18 0M12 2v3
+meditation+genre:hip_hop	Дзен-бит	Zen Beat	#b8e4c3	M12 3Q4 10 12 20 20 10 12 3zM8 11 2 8q0 12 10 12 10 0 10-12l-6 3M12 11v2
+meditation+genre:pop	Гармония	Harmony	#b8dad6	M3 13q9 0 9 9-9 0-9-9zM21 13q-9 0-9 9 9 0 9-9zM14 9V2l6 2M9 10a2.5 2 0 1 0 5 0 2.5 2 0 1 0-5 0
+meditation+other:ambient	Дыхание	Breathe	#a1e0e0	M12 2c-10 5-10 15 0 20 10-5 10-15 0-20zM12 7q-6 5 0 10 6-5 0-10zM2 8q-2 4 0 8m20-8q2 4 0 8
+melancholy	Меланхолия	Melancholy	#aebaf9	M5 14a4 4 0 1 1 1-8 6 6 0 0 1 11 1 3.8 3.8 0 1 1 1 7H5M8 17l-2 3m7-3-2 4m7-4-1 2
+melancholy+focus+genre:classical	Осенний этюд	Autumn Etude	#9991f3	M3 3h7v4M3 3v7M21 21h-7v-4m7 4v-7M3 20Q2 11 10 11q0 9-7 9zM3 20l3-4	#dfc2ff	M13 2v8h9V2zM16 2v4m3-4v4
+melancholy+genre:pop	Ностальгия	Nostalgia	#c1b5f0	M2 7q0-3 3-3h14q3 0 3 3v10q0 3-3 3H5q-3 0-3-3zM7 9a2 2 0 1 0 4 0 2 2 0 1 0-4 0m6 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0M5 20l2-5h10l2 5
+melancholy+meditation+genre:pop	Воспоминания	Memories	#be91f3	M3 17q9 7 18 0M2 12l5 2m15-2-5 2M12 21v-4	#ff85cb	M12 16Q3 11 12 2q9 9 0 14zM12 11V8
+melancholy+sleep+genre:pop	Старые песни	Old Songs	#be91f3	M9 2a9 9 0 1 0 12 12Q8 19 9 2zM5 14q2 2 4 0M11 18l3-1	#ff85cb	M15 4h6l-6 6h6M18 1.5h.1
+melancholy+wake_up+genre:pop	Вчерашний сон	Yesterday’s Dream	#be91f3	M2 17h20M7 21h10M4 16q1-5 7-5-3-3-1-8-7 3-6 13zM10 13l4 1	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+melancholy+wake_up+genre:rock	Эхо рассвета	Dawn Echo	#c591f3	M2 17h20M7 21h10M4 16q1-5 7-5-3-3-1-8-7 3-6 13zM10 13l4 1	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+melancholy+workout+genre:pop	Тихий повтор	Quiet Repeat	#be91f3	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M8 20q4-4 8 0M8 5l2-2m4 0 2 2	#ff85cb	M12 7q0 5 4.5 5Q12 12 12 17q0-5-4.5-5Q12 12 12 7z
+melancholy+workout+genre:rock	Медленный рок	Slow Rock	#c591f3	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M8 20q4-4 8 0M8 5l2-2m4 0 2 2	#ff795f	M13.5 7l-6 6h5l-2 4 6-6h-5z
+mellow	Мягкое и безмятежное	Mellow	#9edbc8	M3 18C2 4 13 3 21 3c0 12-7 19-16 15M2 22l14-14m-7 7v-4m3 1h4
+mellow+genre:hip_hop	Плавный бит	Smooth Beat	#aed3e2	M3 11q4-6 9 0t9 0M2 16q5-6 10 0t10 0M6 20q3-2 6 0t6 0M8 6V4m4 3V2m4 6V4
+mellow+genre:pop	Мягкий поп	Soft Pop	#aec8f5	M16 12a4 4 0 1 1 4 7H6a4 4 0 0 1-1-8q2-6 8-4M16 12V2l6 2M11 13a2.5 2 0 1 0 5 0 2.5 2 0 1 0-5 0
+mellow+meditation+genre:hip_hop	Бережный ритм	Gentle Rhythm	#89fbda	M3 11q0-2 9-2t9 2-9 2-9-2zM8 5q0-3 5-3t5 3-5 2-5-2z	#ffc661	M4 19v1m4-3v4m4-5v6m4-5v4m4-2v1
+mellow+sleep	Лёгкий сон	Light Sleep	#9acbff	M10 3A9.5 9.5 0 1 0 21 15 9 9 0 0 1 10 3zM17 2q0 5 5 5-5 0-5 5 0-5-5-5 5 0 5-5z
+mellow+sleep+genre:hip_hop	Бит под луной	Moonlit Beat	#a4cfef	M9 2a7 7 0 1 0 9 9Q8 13 9 2zM17 2v5m-2.5-2.5h5M3 19v1m4-2v3m4-3v4m4-5v4m4-6v5
+mellow+sleep+genre:pop	Сонный поп	Sleepy Pop	#a4c9f9	M7 18Q1 18 2 13q0-4 4-4a6 6 0 0 1 11 1q5-1 5 4 0 4-5 4zM8 13q1 2 3 0m2 0q1 2 3 0M20 2v5m-2.5-2.5h5M10 21h4
+mellow+wake_up+genre:hip_hop	Мягкое утро	Soft Morning	#89fbda	M2 13h20M5 13a7 7 0 0 1 14 0M3 4l2 2m16-2-2 2M12 1v2	#ffc661	M4 19v1m4-3v4m4-5v6m4-5v4m4-2v1
+mellow+wake_up+genre:pop	Мягкий рассвет	Soft Dawn	#9389fb	M2 13h20M5 13a7 7 0 0 1 14 0M3 4l2 2m16-2-2 2M12 1v2	#ff85cb	M5 19h3m8 0h3m-7-4q0 4 4 4-4 0-4 4 0-4-4-4 4 0 4-4z
+mellow+workout	Разминка	Warmup	#acc4d8	M9 5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M3 8q9 8 18 0M12 12v5M3 19q4-6 9-2 5-4 9 2l-9 3z
+mellow+workout+genre:hip_hop	Мягкий кач	Soft Groove	#89fbda	M9 4.5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 7q10 10 20 0M12 12v1	#ffc661	M4 19v1m4-3v4m4-5v6m4-5v4m4-2v1
+mellow+workout+genre:pop	Лёгкий поп	Light Pop	#9389fb	M9 4.5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 7q10 10 20 0M12 12v1	#ff85cb	M5 19h3m8 0h3m-7-4q0 4 4 4-4 0-4 4 0-4-4-4 4 0 4-4z
+mellow+workout+genre:rock	Мягкий рок	Soft Rock	#9389fb	M9 4.5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 7q10 10 20 0M12 12v1	#ff795f	M3 19h5l5-4-1 3h4l-6 5 1-3H8m10-1h3
+mellow+workout+other:blues	Блюз в зале	Gym Blues	#89befb	M9 4.5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 7q10 10 20 0M12 12v1	#7d9fff	M3 18q3-4 6 0t6 0 6 0M7 22h10
+mellow+workout+other:latin	Латинский шаг	Latin Step	#9389fb	M9 4.5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 7q10 10 20 0M12 12v1	#ff9961	M4 21l3-4m2 5 4-6m1 6 3-5m2 4 2-3
+mellow+workout+other:rnb	Соул в зале	Gym Soul	#8999fb	M9 4.5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 7q10 10 20 0M12 12v1	#d498ff	M3 19q5-6 9 0t9 0M7 21q3-3 5 0
+melodic	Мелодичное	Melodic	#adb0ff	M2 12q5-11 10 0t10 0M5 17v3m5-4v5m5-15V3m4 5V5
+mirex1	Страстное, воодушевляющее, уверенное	Mirex1	#f49d81	M2 5l5 14h10l5-14-6 6-4-9-4 9zM12 14v2
+mirex2	Задорное, радостное, добродушное	Mirex2	#ffcf77	M2 13q5 14 10 0t10 0M4 7l3-3 3 3m4 0 3-3 3 3
+mirex3	Задумчивое, щемящее, горько-сладкое	Mirex3	#b39fd3	M2 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M6 10h3m4 0h3M8 16q4-2 6 0M20 3l2 1-2 1
+mirex4	Игривое, причудливое, ироничное	Mirex4	#e9a1d9	M3 8l6 3-6 2m11-2q3-4 6 0M5 16q6 8 14-1M12 2v4m-2-2h4
+mirex5	Агрессивное, тревожное, напряжённое	Mirex5	#f28598	M2 13h4l2-8 3 15 3-17 3 15 2-5h3
+motivation	Мотивация	Motivation	#f9ac64	M2 21l8-12 4 6 3-4 5 10zM10 9V2l7 2-7 2
+motivation+dance+genre:electronic	Выше ритма	Above the Beat	#f9f965	M4 13V9a8 7 0 0 1 16 0v4M2 9h3v5H2zm17 0h3v5h-3zM8 11l4-4 4 4	#44f3dd	M3 19h5l2-3 3 6 3-5 1 2h4
+motivation+focus	Точно в цель	Bullseye	#e1a385	M21 11a9 9 0 1 1-8-8M17 12a5 5 0 1 1-5-5M12 12l9-10m-4 1v4h5
+motivation+focus+genre:classical	Крещендо	Crescendo	#ec9f85	M2 20h20M4 17v-4h5v4m0-4v-3h5v7m0-7V7h5v10M3 9l8-6M7 3h4v4
+motivation+genre:classical	Вверх	Upward	#f59c85	M3 21V11h6v10m0-14h6v14m0-18h6v18H3M6 11v5m6-9v5m6-9v5
+motivation+running	К финишу	Final Stretch	#ff9b65	M2 12h5m-6 4h4m-2 4h5M8 22l6-20M14 3q4 4 8 2l-2 7q-4 1-8-2
+motivation+running+genre:classical	Финишный марш	Finish March	#f9659e	M2 10h4m-5 5h4m-3 4h2M7 22l4-20M9 12q5 5 12 1	#dfc2ff	M13 2v8h9V2zM16 2v4m3-4v4
+motivation+running+genre:electronic	Ритм дистанции	Distance Rhythm	#f9f965	M2 10h4m-5 5h4m-3 4h2M7 22l4-20M9 12q5 5 12 1	#44f3dd	M12.5 7h2l2-5 2 8 2-5H22
+motivation+running+genre:pop	На рекорд	New Record	#f9656a	M2 10h4m-5 5h4m-3 4h2M7 22l4-20M9 12q5 5 12 1	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+motivation+running+genre:rock	Рок до финиша	Rock to the Finish	#f98a65	M2 10h4m-5 5h4m-3 4h2M7 22l4-20M9 12q5 5 12 1	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+nature	Природа	Nature	#7ae4b3	M2 18 8 7l6 11zM10 11l5-8 7 15h-6M3 21h18
+party	Вечеринка	Party	#ff91cd	M12 2v3M4 13a8 8 0 1 0 16 0 8 8 0 1 0-16 0M4 13h16M6 9h12M6 17h12M12 5q-7 8 0 16 7-8 0-16M3 2v4M1 4h4
+party+genre:hip_hop	Диджей	DJ	#ffa0bc	M2 7h20v13H2zM5 13.5a4 4 0 1 0 8 0 4 4 0 1 0-8 0M9 13.5h.1M19 10v4l-3 2M7 2l1 2m4-3v3m5-2-1 2
+party+genre:pop	Поп-вечеринка	Pop Party	#ff96cf	M3 21l4-13 9 9zM6 13l5 5M17 10V2l5 2M12 10a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M5 2v3M2 7h1m15 7 3-1
+party+genre:rock	Рок-концерт	Rock Concert	#ff93b8	M6 22l-2-9V4a2 2 0 0 1 4 0v7m0-1q2-3 4 0 2-3 4 0V4a2 2 0 0 1 4 0v10l-3 8M8 14l5-1q3 0 1 3l-3 2M12 10v3
+party+other:reggae	Пляжная ночь	Beach Night	#eaa7bb	M6 16L4 9q0-6 5-6t5 6l-2 6-2 6H8zM5 11h8m-7 4h6M16 4l4 4m-4 1 5 5m-7 2 4 4
+positive	Позитивное	Positive	#b5ee85	M12 3v18M3 12h18M4 5l1 1m14 0 1-1M4 19l1-1m14 0 1 1
+positive+dance	Танцуй легко	Easy Dance	#b8d996	M3 13v-2a9 9 0 0 1 17-4M2 12h4v8H4q-2 0-2-2zM22 12h-4v8h2q2 0 2-2zM9 10v1m6-1v1M9 15q3 4 6 0M20 2v5m-2.5-2.5h5
+positive+dance+genre:electronic	Светлый бит	Bright Beat	#b3d897	M3 12V9a9 8 0 0 1 18 0v3M2 10h3v6H2zM19 10h3v6h-3zM9 8v1m6-1v1M9 12q3 4 6 0M5 20v1m3-3v4m4-5v6m4-5v4m3-2v1
+positive+dance+genre:hip_hop	Бит с улыбкой	Smiling Beat	#d0ea7a	M3 13q0 8 9 8t9-8M6 9l2 1m10-1-2 1M8 14q4 6 8 0	#ffc661	M3 5v1m4-3v3m5-5v7m5-5v3m4-1v1
+positive+dance+genre:pop	Солнечный поп	Sunny Pop	#b9da91	M19 11a8 8 0 1 1-7-7M8 10v1m6-1v1M8 14q3 4 6 0M19 1q0 4 4 4-4 0-4 4 0-4-4-4 4 0 4-4zM1 8v3M20 17v4M23 15v2
+positive+genre:electronic	Яркий синт	Bright Synth	#aed798	M2 12v4m4-8v12m4-5v7m4-7v7m4-14v12m4-8v4M9 9q3 4 6 0M9 5V4m6 1V4
+positive+genre:pop	На позитиве	Good Vibes	#badb8d	M10 17V5l11-3v13M10 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0m11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0M4 3v6M1 6h6
+positive+running+genre:pop	Лёгкий бег	Easy Run	#eae27a	M2 9h5m-6 4h4m-2 4h3M6 21l4-10 4 2q1 4 7 5l1 3zM11 17l3-1M4 3l2 2	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+positive+running+genre:rock	Бег с искрой	Spark Run	#e5ea7a	M2 9h5m-6 4h4m-2 4h3M6 21l4-10 4 2q1 4 7 5l1 3zM11 17l3-1M4 3l2 2	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+positive+wake_up+genre:pop	Плюс к утру	Morning Boost	#eae27a	M3 18h18M6 22h12M6 18a6 6 0 0 1 12 0M6 3v6M3 6h6M2 11l2 2	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+positive+wake_up+genre:rock	Бодрый старт	Bright Start	#e5ea7a	M3 18h18M6 22h12M6 18a6 6 0 0 1 12 0M6 3v6M3 6h6M2 11l2 2	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+powerful	Мощное	Powerful	#ff946e	M12 2v11M7 5a9 9 0 1 0 10 0
+retro	Ретро	Retro	#ffc281	M2 5h20v14H2zM5 10a2 2 0 1 0 4 0 2 2 0 0 0-4 0m10 0a2 2 0 1 0 4 0 2 2 0 0 0-4 0M6 19l2-4h8l2 4
+romance	Романтика	Romance	#ff92b9	M12 21 3.5 12C-2 4 7 0 12 7c5-7 14-3 8.5 5z
+running	Для бега	Running	#ffbd76	M13 4a2 2 0 1 0 4 0 2 2 0 0 0-4 0M4 12l4-4 5 1 4 4h4M13 9l-3 6 5 2 1 5M10 15l-4 4H2
+running+genre:classical	Бег под рояль	Piano Run	#f5be97	M2 5h9M1 10h7m-6 5h3M11 8h11l-4 12H7zM14 8l-2 7m6-7-2 7
+running+genre:electronic	Бег под синт	Synth Run	#f3b297	M2 7h6m-7 5h4m-3 5h6M10 4l7 8-7 8M16 4v2m3 1v10m3-7v4m-6 4v2
+running+genre:pop	Поп на бегу	Pop Run	#ffb78d	M2 6h9m-10 5h7m-6 5h4M15 16V4l7 3M8 17a3.5 3 0 1 0 7 0 3.5 3 0 1 0-7 0
+running+genre:rock	Бег под рок	Rock Run	#ffb476	M2 6h6m-7 5h4m-3 5h4M10 10l3-6 2 2-2 5 8 4 1 5H8l1-4m2 1h10M15 11l-2 2
+running+other:metal	Метал на бегу	Metal Run	#ffa771	M2 6h7M1 10h5m-4 4h3M5 20l8-16 2 9 7-9-5 16M8 15h3
+sad	Грусть	Sad	#91c3e9	M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0M8 10v.5m8-.5v.5M9 16q3-4 6 0M6.7 13v1
+sad+focus	Наедине	Alone	#78b8ff	M2 8V5q0-2 2-2h4m8 0h4q2 0 2 2v3M2 16v3q0 2 2 2h4m8 0h4q2 0 2-2v-3M12 6q-8 11 0 11t0-11z
+sad+focus+genre:classical	Минор	Minor Key	#83b5ff	M3 8V5q0-2 2-2h6m10 9v7q0 2-2 2H5q-2 0-2-2v-7h18M8 12v5m5-5v5m4-5v5M18 2q-6 7 0 7t0-7z
+sad+focus+genre:pop	Тихие ноты	Quiet Notes	#9f7afa	M2 8V3h6M2 16v5h6m8 0h6v-5M9 8q-6 9 0 9t0-9z	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+sad+genre:classical	Печаль	Sorrow	#8db2ff	M3 10v10h18V10M8 10v6m4-6v6m4-6v6M3 10h18M12 1q-6 7 0 7t0-7z
+sad+genre:hip_hop	Грустный бит	Sad Beat	#96b4e2	M2 15v2m4-7v10m4-6v8m4-10v8m4-5v3m4-8v5M15 1q-8 9 0 9t0-9z
+sad+genre:pop	До слёз	In Tears	#96aaf5	M4 11V5l14-3v11M4 9l14-3M18 13q-7 10 0 9t0-9zM4 11q-6 9 0 8t0-8z
+sad+genre:rock	Тихий рок	Quiet Rock	#96a7de	M14 10l7-8 1 3-7 8q2 4-3 4-5 9-10 1-1-6 5-6 1-5 5-3zM6 2q-6 8 0 8t0-8zM8 15l2 2
+sad+meditation	Круги на воде	Ripples	#80bbf5	M12 2C11 5 7 9 7 12a5 5 0 0 0 10 0c0-3-4-7-5-10zM10 12q0 2 2 2M5 15c-10 8 24 8 14 0
+sad+meditation+genre:classical	Тихая пьеса	Quiet Piece	#7a81fa	M7 3C6 6 2 10 2 13a5 5 0 0 0 10 0c0-2-3-7-5-10zM5 13l1 1M3 20q8 4 17-1m-4-4h5	#dfc2ff	M13 2v8h9V2zM16 2v4m3-4v4
+sad+meditation+genre:hip_hop	Капли бита	Beat Drops	#7afaef	M7 3C6 6 2 10 2 13a5 5 0 0 0 10 0c0-2-3-7-5-10zM5 13l1 1M3 20q8 4 17-1m-4-4h5	#ffc661	M13 5v3m3-5v7m3-8v7m3-4v2
+sad+meditation+genre:pop	Тихая грусть	Quiet Sorrow	#8cb2f5	M14 11V2l7 3M14 11q-5 0-5 3a3 3 0 0 0 5-2zM5 18q-3-3-3-7l4 2m12 0 4-2q0 10-10 10H8
+sad+meditation+genre:rock	Эхо рока	Rock Echo	#9f7afa	M7 3C6 6 2 10 2 13a5 5 0 0 0 10 0c0-2-3-7-5-10zM5 13l1 1M3 20q8 4 17-1m-4-4h5	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+sad+sleep	Не спится	Wide Awake	#82acff	M10 2a10 10 0 1 0 12 12Q8 17 10 2zM14 4h6l-6 6h6M6 14l2 1m2 3q2-3 5-1
+sad+sleep+genre:hip_hop	Дождь за окном	Rain Outside	#7afaef	M10 2C0 5-1 18 10 21M10 2q-3 8 4 11M17 13q-7 9 0 9t0-9zM5 13q2 2 4 1	#ffc661	M13 5v3m3-5v7m3-8v7m3-4v2
+sad+sleep+genre:pop	Сон в миноре	Minor Dream	#8dabf9	M10 2a10 10 0 0 0 3 20M10 2q-3 8 6 10M6 13q2 2 4 0M18 13q-6 8 0 8t0-8zM16 4h5l-5 5h5
+sad+wake_up+genre:hip_hop	Бит под дождём	Rainy Beat	#7afaef	M2 21h20M5 21a7 7 0 0 1 14 0M3 10l2 2M8 2q-6 9 0 9t0-9zM10 19q2-2 4 0	#ffc661	M13 5v3m3-5v7m3-8v7m3-4v2
+sad+wake_up+genre:pop	Дождь с утра	Morning Rain	#9f7afa	M2 21h20M5 21a7 7 0 0 1 14 0M3 10l2 2M8 2q-6 9 0 9t0-9zM10 19q2-2 4 0	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+sad+wake_up+genre:rock	Рок под дождём	Rainy Rock	#9f7afa	M2 21h20M5 21a7 7 0 0 1 14 0M3 10l2 2M8 2q-6 9 0 9t0-9zM10 19q2-2 4 0	#ff795f	M19 1.5l-6 5H18L16 11l6-6h-5z
+sad+workout	Через силу	Push Through	#95a6d8	M2 11v6m3-9v12m14-12v12m3-9v6M2 14h6m8 0h6M12 3C11 7 8 9 8 12a4 4 0 0 0 8 0c0-3-3-5-4-9zM9 20h6
+sad+workout+genre:classical	Этюд в зале	Gym Etude	#7a81fa	M2 7v4m3-7v10m14-10v10m3-7v4M2 9h4m12 0h4M12 2c-1 3-4 5-4 8a4 4 0 0 0 8 0c0-3-3-5-4-8z	#dfc2ff	M5 16v6h14v-6zM9 16v3m5-3v3
+sad+workout+genre:pop	Слёзы и поп	Pop Tears	#9f7afa	M2 7v4m3-7v10m14-10v10m3-7v4M2 9h4m12 0h4M12 2c-1 3-4 5-4 8a4 4 0 0 0 8 0c0-3-3-5-4-8z	#ff85cb	M5 19h3m8 0h3m-7-4q0 4 4 4-4 0-4 4 0-4-4-4 4 0 4-4z
+sad+workout+genre:rock	Грустный рифф	Sad Riff	#9f7afa	M2 7v4m3-7v10m14-10v10m3-7v4M2 9h4m12 0h4M12 2c-1 3-4 5-4 8a4 4 0 0 0 8 0c0-3-3-5-4-8z	#ff795f	M3 19h5l5-4-1 3h4l-6 5 1-3H8m10-1h3
+sad+workout+other:folk	Тихий фолк	Quiet Folk	#7afaef	M2 7v4m3-7v10m14-10v10m3-7v4M2 9h4m12 0h4M12 2c-1 3-4 5-4 8a4 4 0 0 0 8 0c0-3-3-5-4-8z	#aeeb8a	M3 19h18M11 19q-4-5-7-2m9 2q4-5 7-2M9 22l3-3 3 3
+sad+workout+other:latin	Латино-минор	Latin Minor	#9f7afa	M2 7v4m3-7v10m14-10v10m3-7v4M2 9h4m12 0h4M12 2c-1 3-4 5-4 8a4 4 0 0 0 8 0c0-3-3-5-4-8z	#ff9961	M4 21l3-4m2 5 4-6m1 6 3-5m2 4 2-3
+sleep	Перед сном	Sleep	#abadff	M10 3a9 9 0 1 0 11 12A10 10 0 0 1 10 3zM15 3h5l-5 6h5
+sleep+genre:hip_hop	Бит перед сном	Bedtime Beat	#bfb5e2	M11 2a9 9 0 1 0 10 14Q9 18 11 2zM15 10V7m3 5V3m3 7V5
+sleep+genre:pop	Поп перед сном	Bedtime Pop	#bfabf5	M9 3a9 9 0 1 0 12 13Q7 19 9 3zM17 11V3l5 2M13 11a2 2 0 1 0 4 0 2 2 0 1 0-4 0
+slow	Медленное	Slow	#a7bced	M2 13q0-7 8-7t8 7H2zM18 12l3-2q3 6-3 6l-3-3M5 13l-2 5m10-5 2 5M10 6v7
+soft	Мягкое звучание	Soft	#9ce4d0	M3 21 17 7m-9 9C-1 10 13-1 20 4q3 16-12 12zM12 12h7
+soundscape	Звуковой пейзаж	Soundscape	#91cfee	M2 17l5-6 4 4 4-7 7 9M2 21h20M6 4v3M10 2v7M14 3v2
+space	Космос	Space	#adbbff	M5 12a7 7 0 1 0 14 0 7 7 0 0 0-14 0M5 12C-9 24 31 9 19 9M19 2v4m-2-2h4
+sport	Спорт	Sport	#ffac7b	M6 3h12v6a6 6 0 0 1-12 0zM6 5H2q0 7 5 7m11-7h4q0 7-5 7M12 15v5M7 21h10
+sport+genre:electronic	Пульс зала	Gym Pulse	#f3a69b	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h6l2-6 4 12 2-6h6
+sport+genre:hip_hop	Бит для зала	Gym Beat	#ffb47e	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h3m14 0h3M9 8v8m3-12v16m3-12v8
+sport+genre:rock	Рок на старте	Rock Start	#ffa77a	M6 6h12v5q0 6-6 6t-6-6zM6 8H2q0 6 5 6m11-6h4q0 6-5 6M12 17v4M8 21h8M14 2l-4 8h4l-3 4
+sport+other:metal	Стальной хват	Steel Grip	#ff9a75	M2 10v4m3-8v12m14-12v12m3-8v4M2 12h6m8 0h6M8 17V7l4 6 4-6v10M9 3h6M9 21h6
+sultry	Чувственное	Sultry	#ff8297	M13 2c2 6-6 7-3 12 2-1 5-3 6-7 9 10 0 16-6 14C0 18 6 8 13 2z
+sultry+dance	Пластика	Flowing Moves	#fd7db6	M2 11v4m3-8v10m14-10v10m3-6v4M12 3c7 5-7 9 0 15M15 7c5 6-7 9-2 14
+sultry+dance+genre:electronic	Пульс сердца	Heart Pulse	#f97afa	M12 13C-6 4 5-2 12 5c7-7 18-1 0 8zM9 8q3 2 6 0	#44f3dd	M3 19h5l2-3 3 6 3-5 1 2h4
+sultry+dance+genre:hip_hop	Бархатный бит	Velvet Beat	#fa817a	M12 13C-6 4 5-2 12 5c7-7 18-1 0 8zM9 8q3 2 6 0	#ffc661	M4 19v1m4-3v4m4-5v6m4-5v4m4-2v1
+sultry+dance+genre:pop	Бархатный поп	Velvet Pop	#fe7fb1	M16 7Q14 7 12 9C5 1-3 11 12 21q7-5 8-10M7 13q3-2 5 0t5 0M19 1v6m-3-3h6
+sultry+genre:pop	Поп о любви	Love Pop	#ff80ad	M15 6l-3 3C4-1-6 11 12 21q8-5 9-10M19 1q0 4 4 4-4 0-4 4 0-4-4-4 4 0 4-4z
+sultry+party+genre:pop	Флирт	Flirt	#fa7ab0	M3 21 7 7l10 10zM6 13l5 5m6-5 4-1m-2 5 2 2M3 2l2 2	#ff85cb	M17 10c-9-5-4-11 0-6 4-5 9 1 0 6z
+sultry+sleep+genre:pop	Перед встречей	Before We Meet	#fa7ab0	M10 2a9 9 0 0 0 0 18M10 2q-3 8 5 10M15 21c-8-6-3-10 0-6 4-4 9 0 0 6z	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+sultry+wake_up+genre:hip_hop	Утро вдвоём	Morning for Two	#fa817a	M2 13h20M12 13C-3 5 7-1 12 6c5-7 15-1 0 7zM2 3l2 2m18-2-2 2	#ffc661	M4 19v1m4-3v4m4-5v6m4-5v4m4-2v1
+sultry+wake_up+genre:pop	Нежное утро	Gentle Morning	#ff86a6	M2 18h20m-15 4h10M12 18C-2 10 7 4 12 10 17 4 26 10 12 18zM12 2v3M3 5l2 2m16-2-2 2
+summer	Лето	Summer	#ffdb73	M2 17q3-3 6 0t6 0t7 0M2 21q3-3 6 0t6 0t7 0M7 13a5 5 0 1 1 10 0M12 2v2M3 6l2 2m14 0 2-2
+trailer	Трейлер	Trailer	#fba87c	M3 4h18v16H3zM3 8h18M3 16h18M7 4v4m5 0V4m5 0v4M7 16v4m5 0v-4m5 0v4M10 10l4 2-4 2z
+travel	Путешествие	Travel	#76d5fb	M2 11l8-2 1-6 1-1 1 1 1 6 8 2v2l-8-1-1 6 3 2v1l-4-1-4 1v-1l3-2-1-6-8 1z
+upbeat	Бодрое	Upbeat	#ffb76a	M4 18V9m5 9V5m6 13v-8m5 8V7M3 5l6-3 6 4 6-3
+uplift	Воодушевление	Uplift	#f1d78c	M3 17l9-8 9 8M3 11l9-8 9 8M12 10v12
+uplift+dance+genre:pop	Танцы до утра	Dance Till Dawn	#eea58f	M3 15v-4a9 9 0 0 1 18 0v4M2 12h3v7H2zM19 12h3v7h-3zM8 21l4-3 4 3	#ff85cb	M12 6q0 5 4 5-4 0-4 5 0-5-4-5 4 0 4-5z
+uplift+meditation+genre:pop	Свет внутри	Inner Light	#eea58f	M2 10Q12 11 12 21 2 21 2 10zM22 10Q12 11 12 21q10 0 10-11zM4 4l2 2m14-2-2 2	#ff85cb	M12 1q0 5 4 5-4 0-4 6 0-6-4-6 4 0 4-5z
+uplift+running+genre:pop	На взлёте	Taking Off	#eea58f	M2 9h5m-6 4h4m-2 4h3M6 22l6-9 10 1-5 5-5 1m-2-10L8 4	#ff85cb	M17 8V2l5 1.5M13 8.5a2 1.8 0 1 0 4 0 2 1.8 0 1 0-4 0
+uplift+sleep+genre:pop	Сон в облаках	Cloud Dream	#eea58f	M3 16a4 4 0 0 1 4-4 6 6 0 0 1 11 1q5 0 4 5t-5 4H7q-4 0-4-6zM9 18l3-3 3 3	#ff85cb	M5 2v5M2.5 4.5h5m11-2v4m-2-2h4
+wake_up	Пробуждение	Wake up	#ffd791	M2 17h20M6 17a6 6 0 0 1 12 0M12 7V2m-3 3 3-3 3 3M6 21h12
+wake_up+genre:hip_hop	Утренний бит	Morning Beat	#ffd58f	M2 14a10 10 0 0 1 20 0M2 14h20M6 18v1m4-1v4m4-4v3m4-3v1M12 1v2m-9 1 1 1m16 0 1-1
+wake_up+genre:pop	Утренний поп	Morning Pop	#ffcba1	M2 18h20M6 22h12M5 18a7 7 0 0 1 14 0M12 7V2m-9 6 3 2m12 0 3-2M10 15h4
+wake_up+genre:rock	Подъём	Rise	#ffc88b	M4 13a8 8 0 1 0 16 0 8 8 0 1 0-16 0M2 6l4-4m12 0 4 4M5 22l2-2m10 0 2 2M13 8l-4 6h5l-3 4
+workout	Тренировка	Workout	#fa935d	M2 9v6m3-9v12m14-12v12m3-9v6M5 12h14
+workout+genre:hip_hop	Кач	Groove	#fba167	M5 20l-3-7 3-9h5l1 4H7l1 5q8-7 13 0 3 6-5 7zM14 6V4m4 3V2m4 6V5
+workout+genre:pop	Поп для зала	Gym Pop	#fb977a	M2 10v5m3-8v11m14-11v11m3-8v5M2 13h5m9 0h6M13 15V4l3 2M8 15a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0
+workout+genre:rock	Рок в зале	Gym Rock	#fb9463	M2 10v4m3-8v12m14-12v12m3-8v4M2 12h5m10 0h5M9 7l7 10M15 7l-6 10M7 3l2 1m8-1-2 1M9 20l-2 1m8-1 2 1
+workout+other:ambient	Растяжка	Stretch	#e39d84	M2 8q10 8 20 0M12 12v4M3 21l9-5 9 5M9 5a3 3 0 1 0 6 0 3 3 0 1 0-6 0M2 13l3 2m17-2-3 2
+workout+other:metal	Тяжёлый сет	Heavy Set	#fb875e	M2 9v6m3-9v12m14-12v12m3-9v6M2 12h6m8 0h6M8 5l4 4 4-4v10l-4 5-4-5z

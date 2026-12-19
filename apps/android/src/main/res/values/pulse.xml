@@ -1,0 +1,13 @@
+<resources>
+    <string name="home_pulse_hint">Swipe to browse and tap the selected mix to play</string>
+    <string-array name="pulse_genres">
+        <item>Ambient</item>
+        <item>Blues</item>
+        <item>Country</item>
+        <item>Folk</item>
+        <item>Latin</item>
+        <item>Metal</item>
+        <item>Reggae</item>
+        <item>R&amp;B</item>
+    </string-array>
+</resources>

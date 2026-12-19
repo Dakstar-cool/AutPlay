@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import Protocol
+
+from autplay.domain.dispatch import STATIC_PROFILE
 
 _LOGGER = logging.getLogger("autplay.worker_health")
 
@@ -103,11 +104,8 @@ class CgroupWorkerSampler:
 
 
 def catalog_bulk_slots() -> int:
-    """Size a small background budget using CPU affinity and the container quota."""
-    available = os.process_cpu_count() or 1
-    quota = CgroupWorkerSampler().cpu_limit()
-    effective = min(available, quota) if quota is not None else available
-    return max(1, min(4, int(effective // 2)))
+    """Both API replicas share this single database slot, independent of CPU quota."""
+    return STATIC_PROFILE.catalog_steps
 
 
 class WorkerHealthReporter:

@@ -8,6 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from multiprocessing import get_context
+from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -198,6 +199,18 @@ def fence(status: AdmissionStatus) -> ActivationFence:
     result = status.operation.fence
     assert status.operation.state == AdmissionState.ACTIVE and result is not None
     return result
+
+
+def test_factory_configures_admission_before_first_session() -> None:
+    sessions = Mock(spec=sessionmaker, side_effect=AssertionError("unexpected session"))
+    registry = ResourceAdmissionRow.registry
+    # Other tests may already have used the ORM in this process.
+    with patch.object(registry, "configure", wraps=registry.configure) as configure:
+        SqlAlchemyResourceAdmissionUnitOfWorkFactory(sessions)
+        configure.assert_called_once_with()
+    assert ResourceAdmissionRow.__mapper__.configured
+    SqlAlchemyResourceAdmissionUnitOfWorkFactory(sessions)
+    sessions.assert_not_called()
 
 
 def test_budget_required_then_exact_acquire_never_renews_and_binds_authority(

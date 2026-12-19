@@ -33,6 +33,7 @@ from .catalog import (
 )
 from .catalog_execution import CatalogExecutionRow
 from .catalogue_context import (
+    ArtistSubscriptionRow,
     CatalogBrowsePageRow,
     CatalogDownloadRow,
     InternetCatalogueContextRow,
@@ -55,6 +56,7 @@ from .discovery import (
     PreservationRunRow,
     SourceAuthorizationRow,
 )
+from .follow_policy import FollowAdditionRow, FollowPolicyRow
 from .identity import (
     CalibratorReleaseRow,
     ExternalReferenceRow,
@@ -150,6 +152,8 @@ from .public_access import (
 from .public_id import PublicIdRegistrationRow
 from .resource_admission import (
     AccountQuotaOverrideRow,
+    DispatchControlRow,
+    DispatchPendingRow,
     QuotaOperationReceiptRow,
     ResourceAdmissionRow,
     ResourceGrantCursorRow,
@@ -268,6 +272,8 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     OrphanObjectClaimRow,
     UploadCleanupClaimRow,
     ProviderMaintenanceRow,
+    DispatchControlRow,
+    DispatchPendingRow,
     ResourceQuotaPolicyRow,
     AccountQuotaOverrideRow,
     ResourceGrantCursorRow,
@@ -285,6 +291,9 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     TrackMetadataRevisionRow,
     TrackMetadataRow,
     InternetSearchRow,
+    FollowAdditionRow,
+    FollowPolicyRow,
+    ArtistSubscriptionRow,
     CatalogBrowsePageRow,
     CatalogDownloadRow,
     InternetCatalogueContextRow,
@@ -454,6 +463,7 @@ __all__ = (
     "ArtistPolicyRevisionRow",
     "ArtistPolicyRow",
     "ArtistRow",
+    "ArtistSubscriptionRow",
     "AudioFingerprintRow",
     "AudioVariantRow",
     "AuditEventRow",
@@ -482,6 +492,8 @@ __all__ = (
     "DiscoveryRunCandidateRow",
     "DiscoveryRunPageRow",
     "DiscoveryRunRow",
+    "DispatchControlRow",
+    "DispatchPendingRow",
     "EmbeddingBenchmarkReportRow",
     "EmbeddingModelActivationRow",
     "EmbeddingModelRow",
@@ -489,6 +501,8 @@ __all__ = (
     "EnrollmentExchangeReceiptRow",
     "EnrollmentInvitationRow",
     "ExternalReferenceRow",
+    "FollowAdditionRow",
+    "FollowPolicyRow",
     "FriendRequestPushDeliveryRow",
     "FriendRequestRow",
     "FriendRoomInvitationRow",

@@ -10,6 +10,13 @@ class PortableAccountDataConvergenceTest {
         val row = PortableLocalListeningRow(id(10), id(20), id(30), null, null, null, 1, 1000, null,
             false, "WAVE", "GENERAL", 1001, "sleep", id(31), 7, "MANUAL_NEXT")
         val codec = PortableAccountDataCodec
+        for (category in listOf("mix_groove_one", "mix_reading_one")) {
+            val mix = codec.listening(row.copy(waveActivityId = category))
+            val relay = codec.listening(row.copy(waveActivityId = null, eventId = id(20)))
+            assertEquals(category, mix.document.getValue("wave_activity").jsonObject.getValue("id").jsonPrimitive.content)
+            assertEquals(mix, codec.merge(relay, mix))
+            assertEquals(mix, codec.merge(mix, relay))
+        }
         val wave = codec.listening(row)
         val old = codec.listening(row.copy(waveActivityId = null, eventId = id(20)))
         assertTrue("wave_activity" in wave.document)

@@ -15,6 +15,10 @@ import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.extractor.DefaultExtractorInput
 import androidx.media3.extractor.DiscardingTrackOutput
 import androidx.media3.extractor.Extractor
@@ -62,6 +66,134 @@ import org.junit.runner.RunWith
 @UnstableApi
 @RunWith(AndroidJUnit4::class)
 class PlaybackLoadingRegressionTest {
+    @Test fun onlyInitialPausedVaultPreparationLimitsReadAhead() {
+        val control = PlaybackTransitions.loadControl()
+        val id = PlayerId.UNSET
+        fun loading(scheme: String, bufferUs: Long, play: Boolean = false): Boolean {
+            val item = MediaItem.fromUri("$scheme://test/track")
+            val timeline = SinglePeriodTimeline(40_000_000L, true, false, false, null, item)
+            val period = MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0))
+            return control.shouldContinueLoading(LoadControl.Parameters(
+                id, timeline, period, 30_000_000L, bufferUs, 1f, play, false, C.TIME_UNSET, C.TIME_UNSET,
+            ))
+        }
+
+        val vault = AndroidPlaybackSourceResolver.VAULT_SCHEME
+        control.onPrepared(id)
+        try {
+            assertTrue(loading("content", 3_000_000L))
+            assertTrue(loading(vault, 1_999_999L))
+            assertFalse(loading(vault, 2_000_000L))
+            assertTrue(loading(vault, 3_000_000L, play = true))
+            assertTrue(loading(vault, 3_000_000L))
+            assertFalse(loading(vault, 51_000_000L, play = true))
+        } finally {
+            control.onReleased(id)
+        }
+    }
+
+    private class SeekProbe : java.io.Closeable {
+        var clockMs = 10_000L
+        val seek = VaultSeekBuffer { clockMs }
+        val item = MediaItem.Builder().setMediaId("entry")
+            .setUri("${AndroidPlaybackSourceResolver.VAULT_SCHEME}://profile/audio-variants/variant").build()
+        private val control = PlaybackTransitions.loadControl(seek)
+        private val id = PlayerId.UNSET
+
+        init { control.onPrepared(id) }
+
+        fun starts(
+            bufferUs: Long,
+            media: MediaItem = item,
+            positionUs: Long = 30_000_000L,
+            speed: Float = 1f,
+            play: Boolean = true,
+            rebuffer: Boolean = false,
+            live: Boolean = false,
+            lastRebufferMs: Long = C.TIME_UNSET,
+        ): Boolean {
+            val timeline = SinglePeriodTimeline(40_000_000L, true, live, live, null, media)
+            val period = MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0))
+            return control.shouldStartPlayback(LoadControl.Parameters(
+                id, timeline, period, positionUs, bufferUs, speed, play, rebuffer,
+                if (live) 6_000_000L else C.TIME_UNSET, lastRebufferMs,
+            ))
+        }
+
+        fun prime(bufferUs: Long = 200_000L) {
+            seek.arm(item, 30_000L)
+            assertFalse(starts(bufferUs))
+        }
+
+        override fun close() { control.onReleased(id) }
+    }
+
+    @Test fun explicitVaultSeekStartsAtThreeHundredMsOnlyOnce() = SeekProbe().use { probe ->
+        with(probe) {
+            assertFalse(starts(999_999L))
+            assertTrue(starts(1_000_000L))
+            prime()
+            clockMs += 40
+            assertFalse(starts(299_999L))
+            clockMs += 10
+            assertTrue(starts(300_000L))
+            assertFalse(starts(500_000L))
+            prime()
+            clockMs += 25
+            seek.clear()
+            assertFalse(starts(350_000L))
+        }
+    }
+
+    @Test fun vaultSeekRequiresFreshFastBufferGrowth() = SeekProbe().use { probe ->
+        with(probe) {
+            prime(250_000L)
+            clockMs += 25
+            assertFalse(starts(349_999L))
+            prime()
+            clockMs += 51
+            assertFalse(starts(300_000L))
+            assertTrue(starts(1_000_000L))
+            seek.arm(item, 30_000L)
+            clockMs += 1_960
+            assertFalse(starts(200_000L))
+            clockMs += 41
+            assertFalse(starts(300_000L))
+            seek.arm(item, 30_000L)
+            clockMs += 1_960
+            assertFalse(starts(200_000L))
+            clockMs += 40
+            assertTrue(starts(300_000L))
+        }
+    }
+
+    @Test fun vaultSeekKeepsNormalThresholdOutsideItsTarget() = SeekProbe().use { probe ->
+        with(probe) {
+            fun rejected(second: () -> Boolean) {
+                prime()
+                clockMs += 30
+                assertFalse(second())
+            }
+            rejected { starts(350_000L, media = item.buildUpon().setMediaId("next").build()) }
+            rejected { starts(350_000L, media = item.buildUpon().setUri("content://local/audio").build()) }
+            rejected { starts(350_000L, media = item.buildUpon()
+                .setUri("${AndroidPlaybackSourceResolver.VAULT_SCHEME}://profile/audio-variants/other").build()) }
+            rejected { starts(350_000L, positionUs = 30_051_000L) }
+            rejected { starts(350_000L, positionUs = 29_949_000L) }
+            rejected { starts(350_000L, speed = 1.5f) }
+            rejected { starts(350_000L, play = false) }
+            rejected { starts(350_000L, live = true) }
+            rejected { starts(350_000L, rebuffer = true) }
+            rejected { starts(350_000L, lastRebufferMs = clockMs - 100) }
+            assertFalse(starts(1_999_999L, rebuffer = true))
+            assertTrue(starts(2_000_000L, rebuffer = true))
+            seek.arm(item, 0L)
+            assertFalse(starts(200_000L, positionUs = 0L))
+            clockMs += 30
+            assertFalse(starts(350_000L, positionUs = 0L))
+        }
+    }
+
     private data class CompletedRead(val reset: Int, val count: Int, val descriptor: Int)
 
     @Test fun xingWithoutTocDurationCorrectionDoesNotReprepareSmoothQueueForever() = runBlocking {

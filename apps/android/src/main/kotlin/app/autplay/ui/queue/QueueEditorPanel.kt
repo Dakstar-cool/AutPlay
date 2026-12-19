@@ -162,7 +162,9 @@ private fun QueueEntryRow(entry: QueueEditorUiEntry, modifier: Modifier, control
     Surface(
         modifier = modifier.fillMaxWidth().heightIn(min = 60.dp).testTag("queue-entry-" + entry.queueEntryId),
         shape = MaterialTheme.shapes.medium,
-        color = if (entry.isCurrent) MaterialTheme.colorScheme.primaryContainer else AutPlayTokens.colors.raisedSurface,
+        color = if (entry.isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = .7f)
+            else androidx.compose.ui.graphics.Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
         tonalElevation = if (entry.isCurrent) 2.dp else 0.dp,
     ) {
         Row(

@@ -994,7 +994,16 @@ class PortableAccountDataService:
                     'legacy_listen',true) AS document
                 FROM library.listening_event e WHERE e.user_id=:owner AND
                     (e.explicit_feedback<>'NONE' OR e.excluded_from_taste
-                    OR e.completion_ratio>=0.9 OR e.played_ms BETWEEN 1 AND 29999)
+                    OR e.completion_ratio>=0.9 OR (e.played_ms BETWEEN 1 AND 29999
+                    -- The history page carries the actual activity outcome.
+                    -- Do not also export a synthetic, account-wide SKIP.
+                    AND NOT EXISTS (
+                        SELECT 1 FROM sync.sync_event event
+                        WHERE e.event_origin IN ('WAVE','RECOMMENDED')
+                          AND event.user_id=e.user_id AND event.event_id=e.listening_event_id
+                          AND event.event_type='LISTENING_EVENT_RECORDED'
+                          AND event.payload->'wave_activity'->>'id' IS NOT NULL
+                    )))
                 UNION ALL SELECT i.interaction_id AS id,i.created_at AS time,
                 NULL::uuid AS track_id,'TASTE' AS kind,
                 jsonb_build_object('track_key',i.recording_id::text,

@@ -83,6 +83,7 @@ public fun AutPlayAdaptiveShell(
     snackbarHost: @Composable () -> Unit = {},
     activeArtistDownloadCount: Int = 0,
     backdropTint: Color? = null,
+    transparentBackdrop: Boolean = false,
     artistDetailTitle: String? = null,
     artistDetailCollapsed: Boolean = false,
     librarySectionTitle: String? = null,
@@ -112,7 +113,8 @@ public fun AutPlayAdaptiveShell(
         modifier = modifier.fillMaxSize().then(if (backdropTint == null) Modifier else Modifier.background(
             Brush.verticalGradient(listOf(backdropTint, background)),
         )),
-        containerColor = if (backdropTint == null) background else Color.Transparent,
+        containerColor = if (backdropTint == null && !transparentBackdrop) background else Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onBackground,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             if (selectedDestination != UiDestination.NowPlaying) {
@@ -128,7 +130,7 @@ public fun AutPlayAdaptiveShell(
                         selectedDestination == UiDestination.Library -> librarySectionTitle
                         else -> null
                     },
-                    containerColor = backdropTint ?: background,
+                    containerColor = if (transparentBackdrop) Color.Transparent else backdropTint ?: background,
                 )
             }
         },

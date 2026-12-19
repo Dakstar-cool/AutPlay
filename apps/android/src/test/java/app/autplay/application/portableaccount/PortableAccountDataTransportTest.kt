@@ -38,6 +38,7 @@ class PortableAccountDataTransportTest {
             assertEquals("no-store", get.getHeader("Cache-Control"))
             assertEquals("1", get.getHeader("X-AutPlay-Liked-At-Ms"))
             assertEquals("1", get.getHeader("X-AutPlay-Wave-Activity"))
+            assertEquals("1", get.getHeader("X-AutPlay-Wave-Mixes"))
             assertEquals("Bearer synthetic-test-access", get.getHeader("Authorization"))
             assertFalse(get.path!!.contains("synthetic-test-access"))
             transport.upload(account, records)

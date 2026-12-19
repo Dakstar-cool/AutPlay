@@ -1,0 +1,2 @@
+{"version":1,"owner_sha256":"5f161c9149882e0e10124bc5dd5c11f0fbe8ec452edd52bcec76b01e9252cb33","model":"synthetic-paired-v1","issued_ms":20,"expires_ms":40,"granted":true,"count":1}
+{"track":"t","revision":7,"updated_ms":42,"peak":["happy","dance","genre:rock"],"mean":["calm","sleep","genre:hip_hop"],"agreed":true,"windows":4,"hits":[3,3,3,3,3,3,3],"mean_hits":[1,1,1,1,1,1,1]}

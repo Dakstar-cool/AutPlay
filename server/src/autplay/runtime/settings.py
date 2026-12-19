@@ -52,8 +52,14 @@ _COMMON_ENV_FIELDS: Final = {
 _API_ENV_FIELDS: Final = {
     "discogs_token": "DISCOGS_TOKEN",
     "catalog_cgroup_root": "CATALOG_CGROUP_ROOT",
+    "dispatch_metrics": "DISPATCH_METRICS",
+    "dispatch_shadow": "DISPATCH_SHADOW",
+    "dispatch_audio_sample": "DISPATCH_AUDIO_SAMPLE",
+    "dispatch_host_sample": "DISPATCH_HOST_SAMPLE",
     "acoustid_client_key": "ACOUSTID_CLIENT_KEY",
     "metadata_proxy": "METADATA_PROXY",
+    "artist_subscriptions_enabled": "ARTIST_SUBSCRIPTIONS_ENABLED",
+    "artist_release_approvals_path": "ARTIST_RELEASE_APPROVALS_PATH",
     "internet_music_enabled": "INTERNET_MUSIC_ENABLED",
     "yandex_artist_lookup": "YANDEX_ARTIST_LOOKUP",
     "host": "API_HOST",
@@ -317,9 +323,15 @@ class ApiSettings(_ExplicitSettings):
     """Validated settings available only to the HTTP API process."""
 
     discogs_token: SecretStr = Field(default=SecretStr(""), repr=False)
+    artist_subscriptions_enabled: bool = False
+    artist_release_approvals_path: Path | None = Field(default=None, repr=False)
     internet_music_enabled: bool = False
     yandex_artist_lookup: bool = True
     catalog_cgroup_root: Path | None = None
+    dispatch_metrics: bool = False
+    dispatch_shadow: bool = False
+    dispatch_audio_sample: Path | None = None
+    dispatch_host_sample: Path | None = None
     acoustid_client_key: SecretStr = Field(default=SecretStr(""), repr=False)
     metadata_proxy: SecretStr | None = Field(default=None, repr=False)
 
@@ -422,6 +434,15 @@ class ApiSettings(_ExplicitSettings):
 
     @model_validator(mode="after")
     def _validate_auth_contract(self) -> Self:
+        approvals = self.artist_release_approvals_path
+        if approvals is not None and (
+            not self.artist_subscriptions_enabled
+            or not self.internet_music_enabled
+            or not approvals.is_absolute()
+            or ".." in approvals.parts
+            or approvals.resolve().is_relative_to(self.vault_root.resolve())
+        ):
+            raise ValueError("release approvals require subscriptions and a path outside Vault")
         if self.portable_accounts_enabled and self.profile_identity_private_key_pem is None:
             raise ValueError("portable accounts require a persistent profile identity")
         if self.native_recommendation_capture_enabled and not self.shared_training_consent_enabled:

@@ -51,9 +51,12 @@ def _devices(account: PortableAccountService) -> tuple[Principal, Principal]:
     return bind("REGISTER", document=passport(root, owner)), bind("LOGIN", login="portable_test")
 
 
-@pytest.mark.parametrize("origin", ["WAVE", "RECOMMENDED"])
+@pytest.mark.parametrize(
+    ("origin", "category"),
+    [("WAVE", "happy"), ("RECOMMENDED", "happy"), ("WAVE", "mix_reading_one")],
+)
 def test_portable_wave_outcome_is_opt_in_replay_safe_and_excludable(
-    database_url: str, tmp_path: Path, origin: str
+    database_url: str, tmp_path: Path, origin: str, category: str
 ) -> None:
     engine, account, _ = services(database_url, tmp_path)
     try:
@@ -61,7 +64,7 @@ def test_portable_wave_outcome_is_opt_in_replay_safe_and_excludable(
         assert sender.device_id != receiver.device_id
         data = PortableAccountDataService(account.sessions)
         activity = {
-            "id": "happy",
+            "id": category,
             "session_id": str(uuid4()),
             "metadata_revision": None,
             "end_reason": "AUTO",
@@ -78,6 +81,7 @@ def test_portable_wave_outcome_is_opt_in_replay_safe_and_excludable(
         app.include_router(create_portable_account_router(account, authenticated=authenticated))
         path = "/portable-accounts/records"
         capability = "X-AutPlay-Wave-Activity"
+        modern = {capability: "1", "X-AutPlay-Wave-Mixes": "1"}
         with TestClient(app) as client:
             empty = client.get(path, headers={capability: "1"})
             assert empty.headers[capability] == "1" and empty.json()["records"] == []
@@ -86,7 +90,11 @@ def test_portable_wave_outcome_is_opt_in_replay_safe_and_excludable(
                 old = client.get(
                     path, params={"source": source}, headers={"X-AutPlay-Liked-At-Ms": "1"}
                 )
-                new = client.get(path, params={"source": source}, headers={capability: "1"})
+                previous = client.get(path, params={"source": source}, headers={capability: "1"})
+                new = client.get(path, params={"source": source}, headers=modern)
+                assert previous.json() == (
+                    old.json() if category.startswith("mix_") else new.json()
+                )
                 assert old.status_code == new.status_code == 200
                 assert capability not in old.headers and new.headers[capability] == "1"
                 assert old.json()["cursor"] == new.json()["cursor"]
@@ -97,8 +105,7 @@ def test_portable_wave_outcome_is_opt_in_replay_safe_and_excludable(
                 data.put(receiver, {"account_id": owner, "records": [legacy]})
                 assert client.post(path, json=batch).status_code == 200
                 assert (
-                    client.get(path, params={"source": source}, headers={capability: "1"}).json()
-                    == new.json()
+                    client.get(path, params={"source": source}, headers=modern).json() == new.json()
                 )
 
             changed = dict(original["document"], wave_activity=dict(activity, id="sad"))
@@ -116,8 +123,17 @@ def test_portable_wave_outcome_is_opt_in_replay_safe_and_excludable(
 
 
 @pytest.mark.parametrize("portable_first", [False, True])
+@pytest.mark.parametrize(
+    ("reason", "category"),
+    [
+        ("MANUAL_NEXT", "sleep"),
+        ("SLEEP_TIMER", "sleep"),
+        ("AUTO", "sleep"),
+        ("MANUAL_NEXT", "mix_groove_one"),
+    ],
+)
 def test_journal_and_portable_copies_share_the_same_skip(
-    database_url: str, tmp_path: Path, portable_first: bool
+    database_url: str, tmp_path: Path, portable_first: bool, reason: str, category: str
 ) -> None:
     engine, account, _ = services(database_url, tmp_path)
     try:
@@ -132,10 +148,10 @@ def test_journal_and_portable_copies_share_the_same_skip(
                 UserTrackRefRow(user_track_ref_id=track, user_id=sender.user_id, raw_title="Wave")
             )
         activity = {
-            "id": "sleep",
+            "id": category,
             "session_id": str(uuid4()),
             "metadata_revision": 23,
-            "end_reason": "MANUAL_NEXT",
+            "end_reason": reason,
         }
         original = _listening(event_id, track, datetime.now(UTC) - timedelta(minutes=1))
         original["document"].update(event_origin="WAVE", wave_activity=activity, played_ms=2000)
@@ -198,6 +214,7 @@ def test_journal_and_portable_copies_share_the_same_skip(
             assert isinstance(item, dict)
             return item
 
+        assert data.get(receiver, "tastes", EPOCH, UUID(int=0))["records"] == []
         record = one_record("history")
         assert record["document"]["wave_activity"] == activity
         if not portable_first:
@@ -257,7 +274,7 @@ def test_downgrade_protects_portable_wave(
         database_harness.downgrade(database_name, previous)
     with database_harness.connect(database_name) as connection:
         head = connection.execute("SELECT version_num FROM public.alembic_version").fetchone()
-        assert head == (("0090_track_liked_at" if with_activity else previous),)
+        assert head == (("0095_artist_subscription" if with_activity else previous),)
         saved = connection.execute(
             "SELECT document,content_hash FROM account.portable_record "
             "WHERE user_id=%s AND record_id=%s",

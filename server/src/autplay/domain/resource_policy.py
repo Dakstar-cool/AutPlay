@@ -125,3 +125,4 @@ class QuotaEditorSnapshot:
     policy: QuotaPolicySnapshot
     usage: QuotaUsageSummary
     target: QuotaAccountItem | None
+    dispatch: dict[str, object] | None = None

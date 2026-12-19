@@ -61,6 +61,7 @@ _NAVIGATION: Final = (
     ("/admin/audit", "nav_audit", "audit"),
     ("/admin/discovery", "nav_discovery", "discovery"),
     ("/admin/acquisition", "nav_acquisition", "acquisition"),
+    ("/admin/artist-releases", "nav_artist_releases", "artist-releases"),
     (
         "/admin/discovery/automation",
         "nav_discovery_automation",
@@ -86,7 +87,15 @@ _SECTIONS: Final = (
     (
         "music",
         "nav_music",
-        ("jobs", "imports", "review", "discovery", "discovery-automation", "acquisition"),
+        (
+            "jobs",
+            "imports",
+            "review",
+            "discovery",
+            "discovery-automation",
+            "acquisition",
+            "artist-releases",
+        ),
     ),
     ("server", "nav_server", ("quotas", "vault", "sona-collection", "recovery", "audit")),
 )
@@ -97,6 +106,7 @@ def navigation(
     *,
     discovery_enabled: bool = False,
     acquisition_enabled: bool = False,
+    artist_releases_enabled: bool = False,
     discovery_automation_enabled: bool = False,
     passkeys_enabled: bool = False,
     quotas_enabled: bool = False,
@@ -108,6 +118,7 @@ def navigation(
         for href, label, candidate in _NAVIGATION
         if (discovery_enabled or candidate != "discovery")
         and (acquisition_enabled or candidate != "acquisition")
+        and (artist_releases_enabled or candidate != "artist-releases")
         and (discovery_automation_enabled or candidate != "discovery-automation")
         and (passkeys_enabled or candidate != "passkeys")
         and (quotas_enabled or candidate != "quotas")
@@ -322,6 +333,10 @@ def job_title_key(kind: str) -> str:
         "library.import": "queue_kind_library_import",
         "audio.standard_analysis": "queue_kind_audio_analysis",
         "discovery.acquire": "queue_kind_music_download",
+        "music.internet.acquire": "queue_kind_music_download",
+        "music.popular-release.track": "acquisition_history_source_release_watcher",
+        "music.preservation.original": "acquisition_history_source_preservation",
+        "playback": "job_group_playback",
     }.get(kind, "queue_kind_background")
 
 
@@ -480,7 +495,9 @@ def _session_filter_controls(filters: AdminSessionFilters) -> tuple[dict[str, ob
     )
 
 
-def jobs_context(page: AdminPage, *, locale: str, live: bool = False) -> dict[str, object]:
+def jobs_context(
+    page: AdminPage, *, locale: str, live: bool = False, hide_completed: bool = False
+) -> dict[str, object]:
     """Build a bounded, owner-scoped job dashboard from the current page."""
 
     items: list[AdminJobItem] = []
@@ -498,7 +515,10 @@ def jobs_context(page: AdminPage, *, locale: str, live: bool = False) -> dict[st
         },
         {
             "label": "music_downloads",
-            "value": format_count(sum(item.kind == "discovery.acquire" for item in items), locale),
+            "value": format_count(
+                sum(item.kind in ("discovery.acquire", "music.internet.acquire") for item in items),
+                locale,
+            ),
             "tone": "download",
         },
         {
@@ -509,22 +529,37 @@ def jobs_context(page: AdminPage, *, locale: str, live: bool = False) -> dict[st
         {
             "label": "jobs_attention",
             "value": format_count(
-                sum(state in {"FAILED", "RETRY_WAIT", "PAUSED"} for state in states), locale
+                sum(
+                    item.group == "attention"
+                    or (item.status is None and item.state in {"FAILED", "RETRY_WAIT", "PAUSED"})
+                    for item in items
+                ),
+                locale,
             ),
             "tone": "warn",
         },
     )
+    suffix = "&hide=1" if hide_completed else ""
+    groups = ("playback", "manual", "automatic", "maintenance", "attention")
+    statuses = ("active", "ready", "deferred", "paused", "failed", "completed", "cancelled")
     return {
         "page_title_key": "jobs_title",
         "page_intro_key": "jobs_intro",
         "rows": rows,
         "summary": summary,
+        "groups": [(key, [r for r in rows if r["group"] == key]) for key in groups],
+        "counts": [(key, sum(r["status"] == key for r in rows)) for key in statuses],
+        "can_select": any(item.command for item in items) and not live,
+        "hide_completed": hide_completed,
+        "hide_url": f"/admin/jobs?lang={locale}"
+        + ("" if hide_completed else "&hide=1")
+        + ("&live=1" if live else ""),
         "live": live,
         "live_refresh_seconds": 10 if live else None,
-        "refresh_url": f"/admin/jobs?lang={locale}" + ("&live=1" if live else ""),
-        "live_toggle_url": f"/admin/jobs?lang={locale}&live={'0' if live else '1'}",
+        "refresh_url": f"/admin/jobs?lang={locale}" + ("&live=1" if live else "") + suffix,
+        "live_toggle_url": f"/admin/jobs?lang={locale}&live={'0' if live else '1'}" + suffix,
         "next_url": (
-            f"/admin/jobs?after={page.next_after}&lang={locale}"
+            f"/admin/jobs?after={page.next_after}&lang={locale}" + suffix
             if page.next_after is not None
             else None
         ),
@@ -679,6 +714,14 @@ def _job_state_key(state: str) -> str:
     }.get(state, "status_unknown")
 
 
+def _duration(seconds: int | None) -> str:
+    if seconds is None:
+        return "\u2014"
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
 def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
     state = item.state.upper()
     tone = {
@@ -705,7 +748,23 @@ def _job_row(item: AdminJobItem, *, locale: str) -> dict[str, object]:
                 )
                 progress_text = f"{progress_text} · {progress_percent}%"
     return {
-        "kind": item.kind,
+        "title": job_title_key(item.kind),
+        "group": item.group,
+        "status": item.status
+        or {"RUNNING": "active", "QUEUED": "ready", "RETRY_WAIT": "deferred"}.get(
+            state,
+            state.lower() if state in ("FAILED", "PAUSED", "COMPLETED", "CANCELLED") else "unknown",
+        ),
+        "tier": item.tier,
+        "source": item.source,
+        "stage": item.stage,
+        "idle": _duration(item.idle_seconds),
+        "eta": _duration(item.eta_seconds) if item.eta_seconds is not None else None,
+        "check_at": format_datetime(item.check_at, locale),
+        "attempts": item.attempts,
+        "reason": item.reason,
+        "command": item.command,
+        "id": str(item.job_id) if item.command else None,
         "state_key": _job_state_key(state),
         "tone": tone,
         "created": format_datetime(item.created_at, locale),

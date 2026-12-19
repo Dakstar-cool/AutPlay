@@ -10,6 +10,8 @@ import app.autplay.application.server.AlbumPosition
 import app.autplay.application.server.AlbumTracklist
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.ui.localEditionRows
+import app.autplay.domain.LocalId
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 
 class AlbumPlaybackActions(
@@ -19,13 +21,36 @@ class AlbumPlaybackActions(
 )
 
 /** Edition positions are ordered by the provider. Printed numbers can repeat or contain letters. */
+internal fun AlbumTracklist.slot(index: Int): String {
+    val row = tracks[index]
+    return "edition:${edition?.source}:${edition?.id}:$index:${row.disc ?: 1}:${row.position}"
+}
+
+// Reconstruct the selected occurrence after restoring Media3, even for two identical refs.
+// The snapshot salt keeps IDs from an earlier activation invalid.
+internal fun albumEntryId(snapshot: String, slot: String): LocalId =
+    LocalId(UUID.nameUUIDFromBytes("$snapshot:$slot".encodeToByteArray()).toString())
+
+internal fun localAlbumRows(local: List<CoreReleaseDetailTrack>): List<Pair<String, String>> =
+    local.sortedWith(compareBy<CoreReleaseDetailTrack> { it.mediumPosition ?: 1 }
+        .thenBy { it.sequenceNo ?: Int.MAX_VALUE }).mapNotNull { track ->
+        track.localUserTrackRefId?.let { track.localReleaseTrackId to it }
+    }
+
 internal fun editionQueueRows(
-    edition: List<AlbumPosition>,
+    edition: AlbumTracklist,
     linked: Map<Int, CoreReleaseDetailTrack>,
     byRecording: Map<String, String>,
-): List<Pair<String, String>> = edition.mapIndexedNotNull { index, row ->
-    val ref = linked[index]?.localUserTrackRefId ?: byRecording[row.recording] ?: return@mapIndexedNotNull null
-    index.toString() to ref
+    local: List<Pair<String, String>> = emptyList(),
+): List<Pair<String, String>> {
+    val represented = mutableSetOf<String>()
+    val rows = edition.tracks.mapIndexedNotNull { index, row ->
+        val track = linked[index]
+        val ref = track?.localUserTrackRefId ?: byRecording[row.recording] ?: return@mapIndexedNotNull null
+        track?.let { represented.add(it.localReleaseTrackId) }
+        edition.slot(index) to ref
+    }
+    return rows + local.filterNot { it.first in represented }
 }
 
 internal fun buildAlbumPlaybackActions(
@@ -61,7 +86,9 @@ internal fun buildAlbumPlaybackActions(
         return resolve(row.title, LibrarySearchKind.Track, setOf(id))[id]
     }
 
+    val local by lazy { localAlbumRows(localTracks) }
     suspend fun rows(selected: Int?): List<Pair<String, String>> {
+        if (tracklist == null || edition.isEmpty()) return local
         val linked = localEditionRows(tracklist, localTracks)
         val missing = edition.mapIndexedNotNull { index, row ->
             row.recording?.takeIf { row.inVault == true && linked[index]?.localUserTrackRefId == null }
@@ -81,16 +108,16 @@ internal fun buildAlbumPlaybackActions(
         } catch (_: Exception) {
             emptyMap()
         }
-        return editionQueueRows(edition, linked, known + resolved)
+        return editionQueueRows(tracklist, linked, known + resolved, local)
     }
 
     return AlbumPlaybackActions(
-        listen = {
-            val local = localTracks.sortedWith(compareBy<CoreReleaseDetailTrack> { it.mediumPosition ?: 1 }
-                .thenBy { it.sequenceNo ?: Int.MAX_VALUE }).mapNotNull { it.localUserTrackRefId }
-            commands.startAlbum(album, local) { rows(null).map { it.second } + local }
+        listen = { commands.startAlbum(album, local) { rows(null) } },
+        playFrom = { index ->
+            if (tracklist != null && index in edition.indices) {
+                commands.startEditionEntry(tracklist.slot(index)) { rows(index) }
+            }
         },
-        playFrom = { index -> commands.startEditionEntry(index) { rows(index) } },
         resolve = ::resolveOne,
     )
 }

@@ -619,7 +619,7 @@ class OfflineLibraryScreenTest {
         val rankings = java.util.concurrent.atomic.AtomicInteger()
         withCollectionServer(binding, recommendations = { request ->
             // Ignore speculative Home preparation and queue refills. Only intercept a fresh personal ranking.
-            val isRanking = "wave_session" in Json.parseToJsonElement(request.body.clone().readUtf8()).jsonObject
+            val isRanking = "exclude_recording_ids" !in Json.parseToJsonElement(request.body.clone().readUtf8()).jsonObject
             if (isRanking) rankings.incrementAndGet()
             if (!armed.get() || !isRanking) {
                 okhttp3.mockwebserver.MockResponse().setResponseCode(503)
@@ -663,11 +663,32 @@ class OfflineLibraryScreenTest {
             val chosen = if (disconnect) entries.first() else entries[2]
             target.set(chosen.queueEntryId)
             check(myWaveNetworkAvailable(context)) { "The phone must have an active connection" }
+            // Time the network race independently of first composition and sheet layout.
+            // Device acceptance also exercises the full navigation after the physical close tap.
+            val navigateAfterClose = disconnect || InstrumentationRegistry.getArguments().getString("privateSamples") == "true"
+            if (navigateAfterClose && !disconnect) {
+                // Warm the player and verify the opening geometry before the timed end-to-end pass.
+                prepareUpcomingRow(entries.first().queueEntryId, chosen.queueEntryId)
+                InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+                composeRule.onNodeWithContentDescription(strings.getString(R.string.player_collapse)).performClick()
+                composeRule.waitUntil("Wave controls restored", 10_000) {
+                    composeRule.onAllNodes(close).fetchSemanticsNodes().isNotEmpty()
+                }
+            }
+            val closeAction = if (navigateAfterClose) null else {
+                val click = requireNotNull(composeRule.onNode(close).assertIsDisplayed()
+                    .fetchSemanticsNode().config[SemanticsActions.OnClick].action)
+                prepareUpcomingRow(entries.first().queueEntryId, chosen.queueEntryId)
+                click
+            }
+            org.junit.Assert.assertEquals(before.queueEntryId, PlaybackRuntimeState.state.value.queueEntryId)
             val initialSelection = PlaybackRuntimeState.selection.get()
             val sent = android.os.SystemClock.elapsedRealtime()
+            var tappedAt = 0L
             try {
                 armed.set(true)
-                composeRule.onNode(close).performClick()
+                if (closeAction == null) composeRule.onNode(close).performClick()
+                else composeRule.runOnUiThread { check(closeAction()) }
                 // The click launches the request in rememberCoroutineScope. Keep advancing Compose frames.
                 composeRule.waitUntil("Fresh ranking after closing Rock", 5_000) {
                     entered.get() || PlaybackRuntimeState.state.value.queueSnapshotId != old
@@ -679,15 +700,30 @@ class OfflineLibraryScreenTest {
                 org.junit.Assert.assertTrue(PlaybackRuntimeState.state.value.isPlaying)
                 if (!disconnect) {
                     val request = PlaybackRuntimeState.selection.get()
-                    selectUpcomingRow(entries.first().queueEntryId, chosen.queueEntryId)
+                    if (navigateAfterClose) {
+                        composeRule.mainClock.autoAdvance = false
+                        prepareUpcomingRow(entries.first().queueEntryId, chosen.queueEntryId)
+                    }
+                    val targetRow = composeRule.onNodeWithTag("queue-entry-${chosen.queueEntryId}")
+                    targetRow.assertIsDisplayed().assert(hasClickAction())
+                    tappedAt = android.os.SystemClock.elapsedRealtime() - sent
+                    targetRow.performTouchInput { click() }
+                    composeRule.mainClock.autoAdvance = true
+                    composeRule.waitUntil("Selected row playing, tapped at ${tappedAt}ms", 3_000) {
+                        val state = PlaybackRuntimeState.state.value
+                        state.isPlaying && state.queueEntryId == chosen.queueEntryId
+                    }
                     org.junit.Assert.assertTrue("Row selection must supersede ranking", PlaybackRuntimeState.selection.get() > request)
                 }
             } finally {
                 release.countDown()
+                composeRule.mainClock.autoAdvance = true
             }
             composeRule.waitUntil("Server released the pending response", 2_000) { answeredAt.get() != 0L }
             val elapsed = answeredAt.get() - sent
-            check(elapsed in 0L..3_500L) { "Selection missed ranking deadline, elapsed=${android.os.SystemClock.elapsedRealtime() - sent} ms" }
+            val timing = "tap=${tappedAt}ms, reply=" + if (answeredAt.get() < 0) "timeout" else "${elapsed}ms"
+            android.util.Log.i("WaveExitTest", timing)
+            check(elapsed in 0L..3_500L) { "Selection missed ranking deadline, $timing" }
             if (disconnect) {
                 val empty = strings.getString(R.string.home_my_wave_empty)
                 composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(empty).fetchSemanticsNodes().isNotEmpty() }
@@ -735,41 +771,44 @@ class OfflineLibraryScreenTest {
         }
     }
 
-    private fun selectUpcomingRow(currentId: String, entryId: String) {
+    private fun prepareUpcomingRow(currentId: String, entryId: String) {
         val strings = localizedAppContext(context, AppLanguage.Russian)
-        composeRule.mainClock.autoAdvance = false
+        fun advanceIfManual() {
+            if (!composeRule.mainClock.autoAdvance) composeRule.mainClock.advanceTimeBy(64)
+        }
+        composeRule.onNodeWithContentDescription(strings.getString(R.string.home_hero_open_player)).performClick()
+        composeRule.waitUntil("Player opened", 10_000) {
+            advanceIfManual()
+            composeRule.onAllNodesWithTag("player-open-queue").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("player-open-queue").performClick()
+        val list = composeRule.onNodeWithTag("queue-list")
+        val currentTag = "queue-entry-$currentId"
+        // Read both bounds from one tree snapshot. The sheet may resize between queries.
+        val geometry = composeRule.onAllNodes(hasTestTag("queue-list") or hasTestTag(currentTag))
+        var offset: Float? = null
         try {
-            composeRule.onNodeWithContentDescription(strings.getString(R.string.home_hero_open_player)).performClick()
-            composeRule.waitUntil(3_000) {
-                composeRule.mainClock.advanceTimeBy(64)
-                composeRule.onAllNodesWithTag("player-open-queue").fetchSemanticsNodes().isNotEmpty()
+            composeRule.waitUntil("Current row centered", 10_000) {
+                advanceIfManual()
+                val nodes = geometry.fetchSemanticsNodes().associateBy { it.config.getOrNull(SemanticsProperties.TestTag) }
+                val bounds = nodes["queue-list"]?.boundsInRoot ?: return@waitUntil false
+                val row = nodes[currentTag]?.boundsInRoot ?: return@waitUntil false
+                if (bounds.isEmpty || row.isEmpty) return@waitUntil false
+                val delta = (bounds.center.y - row.center.y) / context.resources.displayMetrics.density
+                offset = delta
+                kotlin.math.abs(delta) <= 2f
             }
-            composeRule.onNodeWithTag("player-open-queue").performClick()
-            composeRule.mainClock.advanceTimeBy(400)
-            val list = composeRule.onNodeWithTag("queue-list")
-            val current = composeRule.onNodeWithTag("queue-entry-$currentId")
-            // Wait for the opening sheet and the initial scroll to settle before selecting a different row.
-            composeRule.waitUntil("Current row centered", 2_000) {
-                composeRule.mainClock.advanceTimeBy(64)
-                if (!current.isDisplayed()) return@waitUntil false
-                val bounds = list.getUnclippedBoundsInRoot()
-                val row = current.getUnclippedBoundsInRoot()
-                kotlin.math.abs((bounds.top + bounds.bottom - row.top - row.bottom).value / 2) <= 2f
-            }
-            val target = composeRule.onNodeWithTag("queue-entry-$entryId")
-            if (!target.isDisplayed()) list.performScrollToKey(entryId)
-            composeRule.waitUntil("Selected row visible", 1_500) {
-                composeRule.mainClock.advanceTimeBy(64)
-                target.isDisplayed()
-            }
-            target.assertIsDisplayed().assert(hasClickAction()).performTouchInput { click() }
-            composeRule.waitUntil(3_000) {
-                composeRule.mainClock.advanceTimeBy(64)
-                val state = PlaybackRuntimeState.state.value
-                state.isPlaying && state.queueEntryId == entryId
-            }
-        } finally {
-            composeRule.mainClock.autoAdvance = true
+        } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
+            throw AssertionError("Current queue row offset: $offset dp", failure)
+        }
+        val target = composeRule.onNodeWithTag("queue-entry-$entryId")
+        if (!target.isDisplayed()) {
+            list.performScrollToKey(entryId)
+            advanceIfManual()
+        }
+        if (composeRule.mainClock.autoAdvance) {
+            composeRule.waitForIdle()
+            target.assertIsDisplayed().assert(hasClickAction())
         }
     }
 
@@ -793,7 +832,7 @@ class OfflineLibraryScreenTest {
         }
         for (track in tracks.take(4)) rock(track)
         val replies = WaveExitReplies(recordings.take(4), recordings[4], recordings.slice(5..6), recordings.drop(7))
-        withCollectionServer(binding, replies::respond) {
+        withCollectionServer(binding, recommendations = replies::respond) {
             scenario = ActivityScenario.launch(MainActivity::class.java)
             awaitWaveHome()
             startRockDisc(localizedAppContext(context, AppLanguage.Russian).getString(R.string.home_wheel_rock))
@@ -2158,6 +2197,15 @@ class OfflineLibraryScreenTest {
             list.performScrollToKey("library-track:$tail")
             composeRule.onNodeWithTag("library-track-$tail").assertIsDisplayed()
         }
+        composeRule.onNodeWithTag("library-sort").performClick()
+        composeRule.onNodeWithTag("library-sort-Title").performClick()
+        composeRule.waitUntil("Title order across all 7,000 likes", 45_000) {
+            val position = list.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]
+            val july = position("library-track:${second.value}")
+            val snow = position("library-track:${first.value}")
+            val morning = position("library-track:${third.value}")
+            july >= 0 && snow == july + 1 && morning == july + 6_999
+        }
         group("Month")
         // The sort button is visible while the repository is still mapping the collection.
         composeRule.waitUntil(45_000) {
@@ -2643,6 +2691,13 @@ class OfflineLibraryScreenTest {
 
     @Test
     @SdkSuppress(minSdkVersion = 29)
+    fun fourLegacyPerformersOpenSeparatePagesFromThePlayer() = runBlocking {
+        val names = listOf("Dimitri Vegas", "Like Mike", "Vini Vici", "Liquid Soul")
+        verifyJointArtistPicker("Untz Untz", names, legacyCredit = names.joinToString(", "))
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
     fun embeddedDuetReplacesSoloTagOnAnExistingTrack() = runBlocking {
         verifyJointArtistPicker("Спокойная ночь", listOf("Виктор Цой", "Кино"),
             legacyCredit = "Виктор Цой/группа Кино", embedded = true)
@@ -2665,9 +2720,15 @@ class OfflineLibraryScreenTest {
         val artistIds = if (legacyCredit == null) {
             seedCollectionPages(context, db, PROFILE, tracks, titles, artists).artistIds
         } else {
-            // The old tag has no catalog links. Resolve both pages independently through library search.
+            // Resolve every page independently through library search.
             val catalog = RoomArtistCatalogPort(db)
-            artists.map { name -> catalog.search(binding.serverProfileId, name).first().single().key.artistId.value }
+            artists.map { name ->
+                val key = catalog.search(binding.serverProfileId, name).first().single().key
+                org.junit.Assert.assertEquals(1, catalog.allAppearances(key).count {
+                    it.localTarget == app.autplay.application.artist.ArtistLocalTarget.Track(tracks.first())
+                })
+                key.artistId.value
+            }
         }
         val credentials = app.autplay.data.security.AndroidKeystoreCredentialStore(context)
         okhttp3.mockwebserver.MockWebServer().use { server ->
@@ -2694,7 +2755,7 @@ class OfflineLibraryScreenTest {
                     composeRule.waitUntil(10_000) { composeRule.onAllNodes(row).fetchSemanticsNodes().isNotEmpty() }
                     composeRule.onNode(row).assertIsDisplayed()
                     composeRule.onNodeWithTag("player-artist-${artistIds[0]}").assertIsDisplayed()
-                    if (embedded) artists.forEachIndexed { index, name ->
+                    artists.forEachIndexed { index, name ->
                         composeRule.onNodeWithTag("player-artist-${artistIds[index]}").assertTextContains(name)
                     }
                 }
@@ -2730,10 +2791,13 @@ class OfflineLibraryScreenTest {
                     org.junit.Assert.assertEquals(queue.currentEntryId, after.currentEntryId)
                     org.junit.Assert.assertTrue(PlaybackRuntimeState.state.value.let { it.isPlaying && it.localUserTrackRefId == tracks[0] })
                 }
-                openArtist(1)
-                tap("mini-player-open-artists")
-                assertPicker()
-                openArtist(0)
+                for (index in artists.indices.reversed()) {
+                    if (index != artists.lastIndex) {
+                        tap("mini-player-open-artists")
+                        assertPicker()
+                    }
+                    openArtist(index)
+                }
             } finally {
                 credentials.clear(binding.serverProfileId)
             }
@@ -3146,6 +3210,59 @@ class OfflineLibraryScreenTest {
 
     @Test
     @SdkSuppress(minSdkVersion = 29)
+    fun albumListenAndFirstRowKeepRepeatedOpeningOnTheSecondDisc(): Unit = runBlocking {
+        val binding = ClientEventBinding(UserId(LocalId.random().value), DeviceId(LocalId.random().value),
+            ServerProfileId(LocalId.random().value))
+        val names = listOf("Opening", "Reprise")
+        val tracks = names.map { importPlayableSample(it, binding, sample = "tone").value }
+        val db = AutPlayRuntime.database(context)
+        val pages = seedCollectionPages(context, db, binding.serverProfileId.value, tracks, names, seedPlaylist = false)
+        val document = """{"source":"discogs","id":"123","tracks":[
+            {"position":"1","disc":1,"title":"Opening","recording":"${pages.recordings[0]}","in_vault":true},
+            {"position":"2","disc":1,"title":"Reprise","recording":"${pages.recordings[1]}","in_vault":true},
+            {"position":"1","disc":2,"title":"Opening","recording":"${pages.recordings[0]}","in_vault":true}]}"""
+        likeAlbum(pages.album)
+        withCollectionServer(binding, albumDocument = document) {
+            openSavedEdition(pages.album, "Ночной берег")
+            val strings = localizedAppContext(context, AppLanguage.Russian)
+            val active = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,
+                strings.getString(R.string.album_current_track))
+            val list = composeRule.onNodeWithTag("collection-details")
+            fun row(index: Int) = hasTestTag("edition-position-$index")
+            composeRule.waitUntil("Edition arrived", 15_000) {
+                try { list.performScrollToNode(row(2)); composeRule.onNode(row(2)).isDisplayed() }
+                catch (_: AssertionError) { false }
+            }
+            list.performScrollToIndex(0)
+            suspend fun verify(index: Int, click: () -> Unit) {
+                val previous = PlaybackRuntimeState.state.value.queueSnapshotId
+                click()
+                composeRule.waitUntil("New album occurrence $index", 15_000) {
+                    PlaybackRuntimeState.state.value.let { it.isPlaying && it.queueSnapshotId != previous &&
+                        it.localUserTrackRefId == tracks.first() }
+                }
+                val snapshot = requireNotNull(db.queueDao().activeSnapshotOnce())
+                val entries = db.queueDao().entries(snapshot.queueSnapshotId, 20)
+                org.junit.Assert.assertEquals(tracks + tracks.first(), entries.map { it.localUserTrackRefId })
+                org.junit.Assert.assertEquals(3, entries.map { it.queueEntryId }.distinct().size)
+                org.junit.Assert.assertEquals(entries[index].queueEntryId, snapshot.currentEntryId)
+                org.junit.Assert.assertEquals(snapshot.currentEntryId, PlaybackRuntimeState.state.value.queueEntryId)
+                list.assertIsDisplayed()
+                list.performScrollToNode(row(index))
+                composeRule.waitUntil("Active disc position $index", 10_000) {
+                    composeRule.onAllNodes(row(index) and active).fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNode(row(2 - index) and active).assertDoesNotExist()
+            }
+            verify(0) { composeRule.onNodeWithTag("collection-listen").performClick() }
+            verify(0) { composeRule.onNode(row(0)).performClick() }
+            list.performScrollToNode(row(2))
+            verify(2) { composeRule.onNode(row(2)).performClick() }
+        }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
     fun albumArtistAndPlaylistUseExactTracksAndCollectionQueues() = runBlocking {
         val binding = app.autplay.application.sync.ClientEventBinding(UserId(LocalId.random().value),
             DeviceId(LocalId.random().value), ServerProfileId(LocalId.random().value))
@@ -3159,6 +3276,7 @@ class OfflineLibraryScreenTest {
 
     private suspend fun withCollectionServer(
         binding: ClientEventBinding,
+        albumDocument: String? = null,
         recommendations: (okhttp3.mockwebserver.RecordedRequest) -> okhttp3.mockwebserver.MockResponse = {
             okhttp3.mockwebserver.MockResponse().setResponseCode(503)
         },
@@ -3169,8 +3287,13 @@ class OfflineLibraryScreenTest {
             // Legacy lease support is absent. A transient ranking outage should still allow local playback.
             server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
                 override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest) =
-                    if (request.requestUrl?.encodedPath == "/api/v1/recommendations") recommendations(request)
-                    else okhttp3.mockwebserver.MockResponse().setResponseCode(404)
+                    when (request.requestUrl?.encodedPath) {
+                        "/api/v1/recommendations" -> recommendations(request)
+                        "/api/v1/music/discovery/album-tracklist" -> albumDocument?.let {
+                            okhttp3.mockwebserver.MockResponse().setBody(it)
+                        } ?: okhttp3.mockwebserver.MockResponse().setResponseCode(404)
+                        else -> okhttp3.mockwebserver.MockResponse().setResponseCode(404)
+                    }
             }
             server.start()
             credentials.write(binding.serverProfileId, app.autplay.data.security.SessionCredentialEnvelopeCodec.encode(

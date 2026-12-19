@@ -79,9 +79,9 @@ class TrackMetadataHandler:
         generation = int(str(lease.payload["generation"]))
         self._acquisition_sha256: str | None = None
         try:
-            self._run(context, ref_id, generation)
+            self._run(context, ref_id, generation, lease.retry_attempt_no)
         except MetadataProviderError as error:
-            retry = error.retryable and context.fence.attempt_no < 6
+            retry = error.retryable and lease.retry_attempt_no < 6
             self.freeze_renewals()
             self.service.apply_worker(
                 ref_id,
@@ -111,7 +111,9 @@ class TrackMetadataHandler:
             self.freeze_renewals()
             raise
 
-    def _run(self, context: JobExecutionContext, ref_id: UUID, generation: int) -> None:
+    def _run(
+        self, context: JobExecutionContext, ref_id: UUID, generation: int, retry_attempt: int
+    ) -> None:
         with self.service.sessions.begin() as session:
             ref, row = self.service.locked_job(session, ref_id, generation, context)
             doc = document_from(row)
@@ -516,11 +518,7 @@ class TrackMetadataHandler:
                     result = (match, cover, face)
                     need_cover = need_cover and cover is None
                     need_portrait = need_portrait and face is None
-            if (
-                need_cover
-                and not original_exists
-                and (not pending_error or context.fence.attempt_no >= 3)
-            ):
+            if need_cover and not original_exists and (not pending_error or retry_attempt >= 3):
                 context.raise_if_cancelled()
                 try:
                     match = self.provider.find_original_artwork(
@@ -533,7 +531,7 @@ class TrackMetadataHandler:
                 except MetadataProviderError as error:
                     if error.retryable:
                         pending_error = error
-            if pending_error and (need_cover or need_portrait) and context.fence.attempt_no < 3:
+            if pending_error and (need_cover or need_portrait) and retry_attempt < 3:
                 save_result()
                 raise pending_error
             return result
@@ -714,7 +712,7 @@ class TrackMetadataHandler:
             expected_acquisition_sha256=self._acquisition_sha256,
             clear_album_group=True,
         )
-        if artwork_error is not None and artwork_error.retryable and context.fence.attempt_no < 3:
+        if artwork_error is not None and artwork_error.retryable and retry_attempt < 3:
             # Confirmed description is already visible while optional art retries.
             raise RetryableJobError(
                 artwork_error.code, {"retry_after_seconds": artwork_error.retry_after_seconds}

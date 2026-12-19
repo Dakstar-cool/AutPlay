@@ -279,7 +279,7 @@ def test_sql_guard_cannot_bypass_python_count(
     PostgresProviderMaintenanceRepository(ingest.sessions).prepare(inventory_ticket())
     monkeypatch.setattr(
         "autplay.adapters.postgresql.ingest_execution.require_internal_io_capacity",
-        lambda session: None,
+        lambda session, *, job_id, check: None,
     )
     with pytest.raises(DBAPIError, match="internal_io_busy"):
         PostgresIngestExecutionRepository(ingest.sessions).prepare(ticket_for(ingest))

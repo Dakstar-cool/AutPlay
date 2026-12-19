@@ -1,20 +1,30 @@
-"""Isolated CPU acquisition worker sharing the normal PostgreSQL/Vault boundaries."""
+"""CPU acquisition with an explicit compatibility path for unmeasured installations."""
+
+import asyncio
+from threading import Event
 
 from sqlalchemy.orm import Session, sessionmaker
 
+from autplay.adapters.postgresql.internet_acquisition import PostgresInternetAcquisitionRepository
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
+from autplay.adapters.postgresql.readiness import PostgreSQLReadinessProbe
+from autplay.adapters.postgresql.resource_limits import require_unmeasured_vault
 from autplay.adapters.postgresql.runtime_database import create_runtime_engine
 from autplay.adapters.system import Uuid7Generator
+from autplay.application.internet_acquisition import ControlledInternetAcquisitionHandler
 from autplay.application.internet_music import (
     INTERNET_ACQUIRE_JOB,
     InternetMusicHandler,
     InternetMusicService,
 )
-from autplay.application.job_worker import JobWorkerSettings
+from autplay.application.job_worker import JobHandler, JobWorkerSettings
 from autplay.domain.jobs import RetryPolicy
-from autplay.entrypoints.composition import build_vault_http_service
+from autplay.entrypoints.catalog_composition import catalog_process_tree
+from autplay.entrypoints.composition import _vault_limits, build_vault_http_service
 from autplay.entrypoints.privacy_deletion import enforce_privacy_restore_guard
-from autplay.entrypoints.worker_cpu import build_cpu_worker, run_cpu_worker
+from autplay.entrypoints.resource_composition import ResourceIoRuntime
+from autplay.entrypoints.worker_cpu import build_cpu_worker, run_cpu_worker, worker_stop_scope
+from autplay.runtime.provider_io import ProviderIoExecutor
 from autplay.runtime.settings import load_api_settings
 
 
@@ -23,19 +33,54 @@ def main() -> None:
     if not settings.internet_music_enabled:
         raise RuntimeError("music_search_disabled")
     engine = create_runtime_engine(settings)
+    runtime = None
     try:
         enforce_privacy_restore_guard(settings, engine)
+        if not PostgreSQLReadinessProbe(engine).check().ready:
+            raise RuntimeError("music_worker_not_ready")
         sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
-        service = InternetMusicService(sessions, build_vault_http_service(settings, engine))
+        handler: JobHandler
+        direct = settings.direct_vault_upload_enabled
+        if direct:
+            with sessions() as preflight:
+                require_unmeasured_vault(preflight)
+            handler = InternetMusicHandler(
+                InternetMusicService(sessions, build_vault_http_service(settings, engine))
+            )
+        else:
+            tree = catalog_process_tree(settings)
+            limits = _vault_limits(settings)
+            runtime = ResourceIoRuntime(settings, maximum=1)
+            runtime.start()
+            handler = ControlledInternetAcquisitionHandler(
+                PostgresInternetAcquisitionRepository(sessions, limits=limits),
+                runtime.service,
+                ProviderIoExecutor(
+                    runtime.coordinator, root=settings.vault_root, limits=limits, tree_factory=tree
+                ),
+            )
         worker = build_cpu_worker(
-            uow_factory=SqlAlchemyJobUnitOfWorkFactory(sessions),
+            uow_factory=SqlAlchemyJobUnitOfWorkFactory(sessions, direct_vault=direct),
             ids=Uuid7Generator(),
-            handlers={INTERNET_ACQUIRE_JOB: InternetMusicHandler(service)},
+            handlers={INTERNET_ACQUIRE_JOB: handler},
             settings=JobWorkerSettings(retry_policy=RetryPolicy(max_attempts=12)),
         )
-        run_cpu_worker(worker)
+        if runtime is None:
+            run_cpu_worker(worker)
+        else:
+            stop = Event()
+            with worker_stop_scope(stop, runtime.coordinator.request_stop):
+                run_cpu_worker(worker, stop)
     finally:
-        engine.dispose()
+        try:
+            if (
+                runtime is not None
+                and not runtime.disposed
+                and asyncio.run(runtime.shutdown(timeout=5))
+            ):
+                raise RuntimeError("music_provider_exit_unconfirmed")
+        finally:
+            engine.dispose()
 
 
 if __name__ == "__main__":

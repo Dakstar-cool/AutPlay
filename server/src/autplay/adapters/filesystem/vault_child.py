@@ -7,28 +7,18 @@ identity, deadlines, exit verification and the upload database transaction.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import struct
 import sys
 from contextlib import suppress
-from datetime import datetime
-from pathlib import Path
-from typing import BinaryIO, cast
-from uuid import uuid4
 
-from autplay.domain.vault import (
-    ByteRange,
-    ChunkIntegrityError,
-    OpaqueStorageKey,
-    Sha256Digest,
-    VaultCapacityError,
-    VaultError,
-    VaultLimits,
-)
+from autplay.domain.vault_rules import VaultError, check_limits, check_range, check_storage_key
 
-from .vault import FilesystemVaultStorage
+from . import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import BinaryIO
 
 MAX_COMMAND_BYTES = 8192
 MAX_PAYLOAD_BYTES = 1024 * 1024
@@ -95,12 +85,12 @@ def decode_document(payload: bytes, *, maximum: int = MAX_COMMAND_BYTES) -> dict
     if not 1 <= maximum <= MAX_FRAME_BYTES or len(payload) > maximum:
         raise ChildProtocolError()
     try:
-        value = json.loads(payload, object_pairs_hook=_unique)
+        value: object = json.loads(payload, object_pairs_hook=_unique)
     except (ValueError, UnicodeError, RecursionError) as error:
         raise ChildProtocolError() from error
     if not isinstance(value, dict):
         raise ChildProtocolError()
-    return cast(dict[str, object], value)
+    return value
 
 
 def _integer(document: dict[str, object], key: str, *, maximum: int) -> int:
@@ -117,8 +107,23 @@ def _string(document: dict[str, object], key: str) -> str:
     return value
 
 
-def execute_command(command: dict[str, object], source: BinaryIO, destination: BinaryIO) -> None:
+def execute_command(
+    command: dict[str, object] | None, source: BinaryIO, destination: BinaryIO
+) -> None:
     """Initialize storage only after a complete, bounded GO command was received."""
+    # Load trusted definitions after HELLO, while the parent registers this child.
+    # The Vault path and command remain unavailable until the parent sends GO.
+    from datetime import datetime
+    from pathlib import Path
+
+    from .vault_files import VaultFiles
+
+    if command is None:
+        tag, payload = read_frame(source, maximum=MAX_COMMAND_BYTES)
+        if tag != b"G":
+            raise ChildProtocolError()
+        command = decode_document(payload)
+
     common = {
         "version",
         "kind",
@@ -144,16 +149,31 @@ def execute_command(command: dict[str, object], source: BinaryIO, destination: B
     root = Path(_string(command, "root"))
     if not root.is_absolute():
         raise ChildProtocolError()
-    key = OpaqueStorageKey(_string(command, "key"))
+    raw_key = _string(command, "key")
     max_object = _integer(command, "max_object_bytes", maximum=4 * 1024**3)
     block_bytes = _integer(command, "io_block_bytes", maximum=MAX_PAYLOAD_BYTES)
-    limits = VaultLimits(
-        max_object_bytes=max_object,
-        max_chunk_bytes=_integer(command, "max_chunk_bytes", maximum=MAX_PAYLOAD_BYTES),
-        max_chunks=_integer(command, "max_chunks", maximum=2**53 - 1),
-        io_block_bytes=block_bytes,
-    )
+    max_chunk = _integer(command, "max_chunk_bytes", maximum=MAX_PAYLOAD_BYTES)
+    max_chunks = _integer(command, "max_chunks", maximum=2**53 - 1)
     if kind == "UPLOAD":
+        import hashlib
+
+        from autplay.domain.vault import (
+            ChunkIntegrityError,
+            OpaqueStorageKey,
+            Sha256Digest,
+            VaultCapacityError,
+            VaultLimits,
+        )
+
+        from .vault import FilesystemVaultStorage
+
+        key = OpaqueStorageKey(raw_key)
+        limits = VaultLimits(
+            max_object_bytes=max_object,
+            max_chunk_bytes=max_chunk,
+            max_chunks=max_chunks,
+            io_block_bytes=block_bytes,
+        )
         offset = _integer(command, "offset", maximum=max_object)
         committed_size = _integer(command, "committed_size", maximum=max_object)
         expected_size = _integer(command, "expected_size", maximum=max_object)
@@ -174,16 +194,25 @@ def execute_command(command: dict[str, object], source: BinaryIO, destination: B
         result = storage.write_chunk(key, offset=offset, payload=payload, payload_sha256=declared)
         write_frame(destination, b"R", encode_document({"next_offset": result.next_offset}))
     elif kind == "STREAM":
-        selected = ByteRange(
-            _integer(command, "start", maximum=max_object),
-            _integer(command, "end", maximum=max_object),
-        )
+        # Reuse the public value objects' checks without loading upload and media models.
+        check_storage_key(raw_key)
+        check_limits(max_object, max_chunk, max_chunks, block_bytes)
+        start = _integer(command, "start", maximum=max_object)
+        end = _integer(command, "end", maximum=max_object)
+        check_range(start, end)
         expected = _integer(command, "expected_size", maximum=max_object)
         verified_at = datetime.fromisoformat(_string(command, "verified_at"))
         if verified_at.tzinfo is None:
             raise ChildProtocolError()
-        storage = FilesystemVaultStorage(root, limits=limits)
-        reader = storage.open_range(key, selected, expected_size=expected, verified_at=verified_at)
+        # Streaming must not provision directories or sync their ancestors.
+        reader = VaultFiles(root)._open_verified_range(
+            raw_key,
+            start,
+            end,
+            block_bytes=block_bytes,
+            expected_size=expected,
+            verified_at=verified_at,
+        )
         try:
             write_frame(destination, b"O", b"")
             iterator = iter(reader)
@@ -205,11 +234,9 @@ def execute_command(command: dict[str, object], source: BinaryIO, destination: B
 def main() -> int:
     source, destination = sys.stdin.buffer, sys.stdout.buffer
     try:
-        write_frame(destination, b"H", encode_document({"pid": os.getpid(), "nonce": uuid4().hex}))
-        tag, payload = read_frame(source, maximum=MAX_COMMAND_BYTES)
-        if tag != b"G":
-            raise ChildProtocolError()
-        execute_command(decode_document(payload), source, destination)
+        hello = {"pid": os.getpid(), "nonce": os.urandom(16).hex()}
+        write_frame(destination, b"H", encode_document(hello))
+        execute_command(None, source, destination)
         return 0
     except (VaultError, ValueError, TypeError, KeyError, OverflowError, OSError) as error:
         code = error.code if isinstance(error, VaultError) else "vault_storage_unavailable"

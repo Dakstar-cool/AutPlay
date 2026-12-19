@@ -25,6 +25,46 @@ from sqlalchemy.orm import Mapped, mapped_column
 from ..base import Base
 
 
+class DispatchControlRow(Base):
+    """Absent until explicit enrollment. All replicas consult the same generation."""
+
+    __tablename__ = "dispatch_control"
+    singleton_id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    selected: Mapped[str] = mapped_column(Text)
+    serial: Mapped[int] = mapped_column(BigInteger)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    __table_args__ = (
+        CheckConstraint(
+            "singleton_id=1 AND selected IN ('B','C') AND serial>0",
+            name="dispatch_control_singleton_check",
+        ),
+        {"schema": "account"},
+    )
+
+
+class DispatchPendingRow(Base):
+    """The durable grant is charged, but has no authority until confirmation."""
+
+    __tablename__ = "dispatch_pending"
+    scope: Mapped[str] = mapped_column(Text, primary_key=True)
+    operation_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True)
+    activation_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True))
+    generation: Mapped[int] = mapped_column(BigInteger)
+    previous_activation_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    waiting_until: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    __table_args__ = (
+        CheckConstraint(
+            "(scope='TRANSFER' AND generation>0 AND "
+            "(previous_activation_id IS NULL)=(generation=1)) OR "
+            "(scope IN ('ingest_execution','ingest_cleanup_execution',"
+            "'provider_maintenance','metadata_execution','training_execution') "
+            "AND generation=0 AND previous_activation_id IS NULL AND waiting_until IS NULL)",
+            name="dispatch_pending_shape",
+        ),
+        {"schema": "account"},
+    )
+
+
 class ResourceQuotaPolicyRow(Base):
     __tablename__ = "resource_quota_policy"
     singleton_id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
