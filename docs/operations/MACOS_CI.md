@@ -4,8 +4,8 @@
 hosted compute is free while this repository is public. No larger runner, signing
 secret, deployment credential or production service is used.
 
-Pushes to `codex/macos-port-*` with desktop/shared/build changes trigger the gate.
-The workflow also supports manual dispatch once registered by GitHub. Its job has
+This workflow runs only on manual dispatch. In GitHub Actions, select
+**CI / macOS desktop**, then **Run workflow** and choose the branch. Its job has
 a 90-minute timeout, read-only repository permission, and cancels superseded runs
 on the same branch. Gradle runs sequentially with one worker, the committed 2 GiB
 heap, pinned JDK/wrapper/dependencies and strict checksum verification.

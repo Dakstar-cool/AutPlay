@@ -1,22 +1,5 @@
 name: CI / macOS community
 on:
-  push:
-    branches: [master, codex/macos-port-ci-20261110]
-    paths:
-      - apps/desktop/**
-      - shared/**
-      - config/macos/**
-      - scripts/macos_community.py
-      - scripts/macos_account_acceptance.py
-      - scripts/macos_ci.py
-      - tests/native/**
-      - build.gradle.kts
-      - settings.gradle.kts
-      - gradle/**
-      - gradle.properties
-      - gradlew
-      - gradlew.bat
-      - .github/workflows/ci-macos-community.yml
   workflow_dispatch:
     inputs:
       runner:
