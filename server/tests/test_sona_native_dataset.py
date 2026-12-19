@@ -425,6 +425,108 @@ def test_noncausal_or_operator_outcomes_never_become_labels(mutation: str, reaso
         assert rejections["EXCLUDED_TEST_EVENT_IN_HISTORY"] == 1
 
 
+@pytest.mark.parametrize(("delta_ms", "legacy"), [(0, False), (60_000, False), (60_000, True)])
+def test_explicit_start_preserves_the_close_time_and_impression_order(
+    delta_ms: int, legacy: bool
+) -> None:
+    first = capture([])
+    facts = facts_for(first)
+    close = START + timedelta(seconds=120)
+    start = close - timedelta(milliseconds=delta_ms)
+    facts[1]["listening_projection"]["started_at"] = (close if legacy else start).isoformat()
+    facts[1]["payload"]["started_at_ms"] = int(start.timestamp() * 1000)
+    later = capture(facts, number=10, days=1)
+    cases, _ = build_native_training_cases(
+        [decode(first), decode(later)], train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+    )
+    assert len(cases) == 1
+    assert cases[0].outcome_event.occurred_at_ms == int(close.timestamp() * 1000)
+    assert cases[0].evidence == ()
+
+
+@pytest.mark.parametrize(
+    ("bad_start", "expected"),
+    [
+        (True, "LISTENING_PROJECTION_MISMATCH"),
+        ("123", "LISTENING_PROJECTION_MISMATCH"),
+        (-1, "LISTENING_PROJECTION_MISMATCH"),
+        ("late", "LISTENING_PROJECTION_MISMATCH"),
+        ("mismatch", "LISTENING_PROJECTION_MISMATCH"),
+        ("before_impression", "IMPRESSION_CAUSALITY_MISMATCH"),
+        ("legacy_before_impression", "IMPRESSION_CAUSALITY_MISMATCH"),
+    ],
+)
+def test_invalid_or_noncausal_start_is_rejected(bad_start: object, expected: str) -> None:
+    first = capture([])
+    facts = facts_for(first)
+    listen = facts[1]
+    if isinstance(bad_start, str) and bad_start != "123":
+        seconds = 121 if bad_start == "late" else 90 if bad_start == "mismatch" else 59
+        start = START + timedelta(seconds=seconds)
+        if bad_start != "legacy_before_impression":
+            projection = start if bad_start != "mismatch" else start - timedelta(seconds=1)
+            listen["listening_projection"]["started_at"] = projection.isoformat()
+        bad_start = int(start.timestamp() * 1000)
+    listen["payload"]["started_at_ms"] = bad_start
+    cases, report = build_native_training_cases(
+        [decode(first), decode(capture(facts, number=10, days=1))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    assert not cases
+    reasons = report["rejection_counts"]
+    assert isinstance(reasons, dict) and reasons[expected]
+
+
+@pytest.mark.parametrize(
+    ("variant", "reason"),
+    [
+        ("server", "NO_ATTRIBUTED_OUTCOME"),
+        ("legacy", "NO_ATTRIBUTED_OUTCOME"),
+        ("local_collision", "PREFERENCE_BINDING_MISMATCH"),
+        ("deleted", "PREFERENCE_BINDING_MISMATCH"),
+        ("other_recording", "PREFERENCE_BINDING_MISMATCH"),
+        ("absent", "PREFERENCE_BINDING_MISMATCH"),
+        ("unresolved", "PREFERENCE_BINDING_MISMATCH"),
+        ("unproven", "SOURCE_PROVENANCE_GAP"),
+    ],
+)
+def test_preference_uses_frozen_server_reference(variant: str, reason: str) -> None:
+    fact = facts_for(capture([]))[0]
+    local, server = str(UUID(int=81)), str(UUID(int=82))
+    payload = {
+        "local_user_track_ref_id": local,
+        "preference": "LIKED",
+        "excluded_from_taste": False,
+    }
+    if variant != "legacy":
+        payload["server_user_track_ref_id"] = server
+    binding = {
+        "user_track_ref_id": local if variant in ("legacy", "local_collision") else server,
+        "recording_id": local if variant == "other_recording" else str(RECORDING),
+        "deleted_at": START.isoformat() if variant == "deleted" else None,
+    }
+    if variant == "unresolved":
+        fact["recording_context"]["recording_id"] = None
+        binding["recording_id"] = None
+    fact.update(
+        event_type="USER_TRACK_PREFERENCE_SET",
+        aggregate_type="USER_TRACK_PREFERENCE",
+        aggregate_id=local,
+        payload=payload,
+        interaction_projection=None,
+        preference_binding=None if variant == "absent" else binding,
+        provenance_matches=variant != "unproven",
+    )
+    cases, report = build_native_training_cases(
+        [decode(capture([fact], number=10, days=1))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    assert not cases
+    assert report["rejection_counts"] == {reason: 1}
+
+
 def test_provenance_gaps_count_once_and_quarantine_entire_history() -> None:
     first = capture([])
     facts = facts_for(first)

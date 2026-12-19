@@ -63,7 +63,8 @@ LEFT JOIN library.user_interaction_event interaction
  ON interaction.interaction_id=s.event_id AND interaction.user_id=s.user_id
 LEFT JOIN library.user_track_ref preference_ref
  ON s.event_type='USER_TRACK_PREFERENCE_SET' AND preference_ref.user_id=s.user_id
- AND preference_ref.user_track_ref_id::text=s.payload->>'local_user_track_ref_id'
+ AND preference_ref.user_track_ref_id::text=COALESCE(
+   s.payload->>'server_user_track_ref_id',s.payload->>'local_user_track_ref_id')
 LEFT JOIN catalog.recording recording ON recording.recording_id=COALESCE(
  listen.recording_id,interaction.recording_id,preference_ref.recording_id)
 LEFT JOIN LATERAL (

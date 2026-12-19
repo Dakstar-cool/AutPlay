@@ -13,6 +13,7 @@ from uuid import UUID, uuid4, uuid7
 import pytest
 import rfc8785
 from autplay.adapters.postgresql import sona_native_capture
+from autplay.adapters.postgresql.models.library import UserTrackRefRow
 from autplay.adapters.postgresql.models.sync import DeviceEventInboxRow, SyncEventRow
 from autplay.adapters.postgresql.recommendations import (
     SqlAlchemyOfflinePackRepository,
@@ -37,6 +38,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from .conftest import DatabaseHarness
 from .test_adaptive_recommendation_runtime import _recording
 from .test_recommendation_runtime import _seed_many_candidates, _vault_recording
+from .test_social_s1c import _principal
 from .test_training_consent import PairingHarness, command, service
 from .test_training_consent import base_pair as base_pair
 from .test_training_consent import pair as pair
@@ -109,6 +111,46 @@ def _fact(
                 )
             )
     return identifier
+
+
+def test_preference_capture_uses_owner_scoped_server_reference(pair: PairingHarness) -> None:
+    owner = pair.actor.user_id
+    local, server, foreign = uuid4(), uuid4(), uuid4()
+    with Session(pair.engine) as session, session.begin():
+        other = _principal(session, "Another owner", datetime.now(UTC))
+        for ref, user in ((local, owner), (server, owner), (foreign, other.user_id)):
+            session.add(UserTrackRefRow(user_track_ref_id=ref, user_id=user))
+        session.flush()
+        for explicit in (server, None, foreign, uuid4()):
+            payload = {"local_user_track_ref_id": str(local), "preference": "LIKED"}
+            if explicit is not None:
+                payload["server_user_track_ref_id"] = str(explicit)
+            session.add(
+                SyncEventRow(
+                    event_id=uuid4(),
+                    user_id=owner,
+                    origin_device_id=pair.actor.device_id,
+                    event_type="USER_TRACK_PREFERENCE_SET",
+                    schema_version=1,
+                    aggregate_type="USER_TRACK_PREFERENCE",
+                    aggregate_id=local,
+                    payload=payload,
+                )
+            )
+        session.flush()
+        documents = session.scalars(
+            text(sona_native_capture._SOURCES), {"owner": owner, "watermark": 2**63 - 1}
+        ).all()
+        assert len(documents) == 4
+        for document in documents:
+            # Binding alone cannot replace a missing inbox event.
+            assert document["provenance_matches"] is False
+            explicit_id = document["payload"].get("server_user_track_ref_id")
+            binding = document["preference_binding"]
+            if explicit_id in (str(server), None):
+                assert binding["user_track_ref_id"] == (explicit_id or str(local))
+            else:
+                assert binding is None
 
 
 def _documents(pair: PairingHarness) -> list[dict[str, Any]]:

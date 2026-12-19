@@ -425,11 +425,23 @@ def _validate_fact(capture: NativeCapture, fact: dict[str, Any]) -> None:
         )
 
 
+def _playback_start_ms(fact: dict[str, Any]) -> int:
+    closed_ms = _ms(fact["occurred_at"])
+    started_ms = fact["payload"].get("started_at_ms")
+    if started_ms is None:
+        return closed_ms
+    if type(started_ms) is not int or not 0 <= started_ms <= closed_ms:
+        raise NativeDatasetRejected("LISTENING_PROJECTION_MISMATCH")
+    return started_ms
+
+
 def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyncEvent:
     _validate_fact(capture, fact)
     payload = fact["payload"]
     kind = fact["event_type"]
     context = fact["recording_context"]
+    if kind == "USER_TRACK_PREFERENCE_SET":
+        _require(context.get("recording_id") is not None, "PREFERENCE_BINDING_MISMATCH")
     recording = UUID(context["recording_id"])
     dimensions: list[TemporalDimension] = []
     for key, dimension in (
@@ -456,10 +468,16 @@ def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyn
         )
     if kind == "USER_TRACK_PREFERENCE_SET":
         binding = fact["preference_binding"]
+        # Match the frozen owner-scoped join. Never retry a failed server ID as a local one.
+        reference = payload.get("server_user_track_ref_id")
+        if reference is None:
+            reference = payload["local_user_track_ref_id"]
         _require(
-            binding["recording_id"] == str(recording)
+            isinstance(binding, dict)
+            and binding["recording_id"] == str(recording)
             and binding["deleted_at"] is None
-            and binding["user_track_ref_id"] == payload["local_user_track_ref_id"],
+            and isinstance(reference, str)
+            and binding["user_track_ref_id"] == reference == str(UUID(reference)),
             "PREFERENCE_BINDING_MISMATCH",
         )
         fields.update(
@@ -478,9 +496,11 @@ def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyn
             "PROJECTION_OWNER_OR_RECORDING_MISMATCH",
         )
         if kind == "LISTENING_EVENT_RECORDED":
+            # Legacy projections kept the close time even with an explicit start.
+            started_ms = _playback_start_ms(fact)
             _require(
                 projection["listening_event_id"] == fact["event_id"]
-                and _ms(projection["started_at"]) == _ms(fact["occurred_at"])
+                and _ms(projection["started_at"]) in (started_ms, _ms(fact["occurred_at"]))
                 and projection["recommendation_request_id"]
                 == (None if causal is None else causal["recommendation_request_id"]),
                 "LISTENING_PROJECTION_MISMATCH",
@@ -529,7 +549,7 @@ def _history(capture: NativeCapture) -> tuple[TemporalEvidence, ...]:
             continue
         event = _accepted_event(capture, fact)
         if event.recommendation_request_id is not None:
-            _verify_impression(capture, event, cutoff=0, watermark=0)
+            _verify_impression(capture, event, fact, cutoff=0, watermark=0)
         # Keep the original fact for audit, but never encode a private listen as a
         # recording-specific EXCLUDE token in a later training example.
         if event.source_event_type == "LISTENING_EVENT_RECORDED" and event.excluded_from_taste:
@@ -584,6 +604,7 @@ def _causal_outcome(
     _verify_impression(
         event_capture,
         event,
+        fact,
         cutoff=cutoff,
         watermark=capture.baseline.reference.interaction_watermark,
     )
@@ -593,6 +614,7 @@ def _causal_outcome(
 def _verify_impression(
     event_capture: NativeCapture,
     event: AcceptedSyncEvent,
+    fact: dict[str, Any],
     *,
     cutoff: int,
     watermark: int,
@@ -605,6 +627,12 @@ def _verify_impression(
     _validate_fact(event_capture, impression)
     projection = impression["interaction_projection"]
     attribution = impression["payload"]["recommendation"]
+    # A later playback close cannot turn an earlier start into a response to this impression.
+    response_ms = (
+        _playback_start_ms(fact)
+        if event.source_event_type == "LISTENING_EVENT_RECORDED"
+        else event.occurred_at_ms
+    )
     _require(
         impression["event_type"] == "RECOMMENDATION_IMPRESSION_RECORDED"
         and projection["interaction_id"] == impression["event_id"]
@@ -621,7 +649,7 @@ def _verify_impression(
         == event.recommendation_source_rank
         and projection["presentation_id"] is not None
         and projection["presentation_id"] == attribution["presentation_id"]
-        and cutoff <= _ms(impression["occurred_at"]) <= event.occurred_at_ms
+        and cutoff <= _ms(impression["occurred_at"]) <= response_ms
         and _ms(impression["received_at"]) <= event.received_at_ms
         and watermark < impression["server_sequence"] < event.server_sequence
         and impression["device_sequence"] < event.device_sequence,
