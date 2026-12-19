@@ -27,7 +27,12 @@ interface WavePlaybackExecutor {
     suspend fun prepareWaveQueue(queueSnapshotId: String, queueEntryId: String): WavePreparation
     suspend fun schedulePreparedPlayAtElapsedRealtime(targetElapsedRealtimeMs: Long)
     suspend fun synchronizePreparedPlayback(anchor: WavePlaybackAnchor, startPlayback: Boolean) {
-        if (startPlayback) schedulePreparedPlayAtElapsedRealtime(anchor.startElapsedRealtimeMs)
+        if (!startPlayback) return
+        // Only the fallback scheduler needs a separate seek. The Media3 service seeks
+        // under its queue guard at start. An earlier seek can leave it buffering there.
+        val elapsed = android.os.SystemClock.elapsedRealtime() - anchor.startElapsedRealtimeMs
+        seekPreparedTo(elapsed.coerceAtLeast(0))
+        schedulePreparedPlayAtElapsedRealtime(anchor.startElapsedRealtimeMs)
     }
     fun isWaveSynchronizationDegraded(): Boolean = false
     suspend fun seekPreparedTo(positionMs: Long) = Unit

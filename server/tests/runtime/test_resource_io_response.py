@@ -287,6 +287,8 @@ def test_interrupted_send_only_classifies_confirmed_disconnect_as_expected(
         async def interrupted_send(message: Message) -> None:
             await wire.send(message)
             if message["type"] == "http.response.body":
+                # Measure shutdown from the injected interruption, after ASGI startup.
+                watchdog.reschedule(asyncio.get_running_loop().time() + 2)
                 if disconnect:
                     (transport_lost if cause == "transport" else wire.disconnected).set()
                     while not wire.aborted:
@@ -304,7 +306,8 @@ def test_interrupted_send_only_classifies_confirmed_disconnect_as_expected(
             pytest.fail("stopped response resumed")
 
         with caplog.at_level(logging.INFO, logger="autplay.http"):
-            async with asyncio.timeout(2):
+            # A separate guard catches a stuck setup on a loaded runner.
+            async with asyncio.timeout(10) as watchdog:
                 await boundary.run(RequestRuntimeMiddleware(app, metrics=RuntimeMetrics()))
         assert wire.aborted and io.finishes > 0
         assert [msg["type"] for msg in wire.sent] == ["http.response.start", "http.response.body"]
