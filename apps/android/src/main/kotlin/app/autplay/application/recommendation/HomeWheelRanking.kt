@@ -65,7 +65,7 @@ internal object HomeWheelRanking {
         operator fun get(id: String) = common[id].orEmpty()
 
         fun include(id: String, row: TrackMetadataEntity, card: TrackMetadata) {
-            if (!PulsePalette.enabled || common[id]?.isEmpty() == true) return
+            if (common[id]?.isEmpty() == true) return
             val keys = PulsePalette.labels(card, palette[row.localUserTrackRefId]?.takeIf { it.matches(row) })
             common[id] = common[id]?.intersect(keys) ?: keys.filterTo(mutableSetOf()) {
                 PulsePalette.key(id) in it.split('+')
@@ -88,7 +88,8 @@ internal object HomeWheelRanking {
             val ranks = ownerFeed?.recommendationSections.orEmpty()
                 .values.flatten().associate { it.localUserTrackRefId to it.sourceRank }
             val refs = (liked + ranks.keys) - excluded
-            val symbols = Symbols(palette)
+            val preview = if (PulsePalette.qaSnapshotsEnabled) palette else emptyMap()
+            val symbols = Symbols(preview)
             val genreTracks = mutableMapOf<String, MutableSet<String>>()
             val scores = mutableMapOf<String, Double>()
             for (row in database.trackMetadataDao().forTracks(owner, refs.toList())) {
@@ -102,12 +103,14 @@ internal object HomeWheelRanking {
                     }
                 }
             }
-            val fromLibrary = libraryMixes(database, owner, vaultAvailable, Symbols(palette))
+            val fromLibrary = libraryMixes(database, owner, vaultAvailable, Symbols(preview))
             val packId = ownerFeed?.takeUnless { it.isStaleFallback }?.packId
             val fromPack = if (packId == null) emptyMap() else genreTracks.filterValues { it.size >= MIN_MIX_TRACKS }
                 .mapValues { (genre, refs) ->
-                    HomeWheelMix(genre, packId, refs, libraryFallbackIds = fromLibrary[genre]?.trackIds.orEmpty(),
-                        pulseKeys = symbols[genre])
+                    val fallback = fromLibrary[genre]
+                    val keys = symbols[genre]
+                    HomeWheelMix(genre, packId, refs, libraryFallbackIds = fallback?.trackIds.orEmpty(),
+                        pulseKeys = fallback?.let { keys intersect it.pulseKeys } ?: keys)
                 }
             val listens = database.historyDao().activityListens(owner, now - ActivityListening.WINDOW_MS, now, null)
             val taste = HomeWheelTaste.load(database.trackMetadataDao(), owner, seeds, now)
@@ -131,7 +134,7 @@ internal object HomeWheelRanking {
                     val genres = mixTags(card)
                     if (genres.any { (byGenre[it]?.size ?: 0) < MAX_TRACKS_PER_MIX }) {
                         put(row.localUserTrackRefId, genres)
-                        if (PulsePalette.enabled) cards[row.localUserTrackRefId] = row to card
+                        cards[row.localUserTrackRefId] = row to card
                     }
                 }
             }

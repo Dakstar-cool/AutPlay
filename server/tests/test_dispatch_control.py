@@ -84,6 +84,23 @@ def test_controlled_profile_fails_closed_on_missing_or_duplicate_descriptor(tmp_
         DelegatedGroups(dict.fromkeys(PROFILE, file.fileno()))
 
 
+@pytest.mark.parametrize("events", ["", "populated 0", "populated 10", "populated 1\npopulated 0"])
+def test_empty_or_unverified_service_cannot_expand(events: str) -> None:
+    from autplay.runtime import dispatch_host as host
+
+    directories = {name: index for index, name in enumerate(host.PROFILE, 3)}
+    with (
+        patch.object(host, "os") as system,
+        patch.object(host.DelegatedGroups, "_read", return_value=events) as read,
+    ):
+        system.fstat.side_effect = lambda fd: SimpleNamespace(st_dev=1, st_ino=fd)
+        groups = host.DelegatedGroups(directories)
+        assert set(groups.apply("C").values()) == {"unavailable"}
+        assert read.call_args_list == [call(fd, "cgroup.events") for fd in directories.values()]
+        system.open.assert_not_called()
+        system.pwrite.assert_not_called()
+
+
 @pytest.mark.parametrize("requested", ["B", "C"])
 def test_lost_cpu_delegation_restores_only_b_and_stays_partial(requested: str) -> None:
     from autplay.runtime import dispatch_host as host
@@ -101,7 +118,7 @@ def test_lost_cpu_delegation_restores_only_b_and_stays_partial(requested: str) -
             "cpu.max": cpu.decode() if fd == stream else f"{group.quota} 100000",
             "memory.max": str(group.memory_mib * 1024 * 1024),
             "pids.max": str(group.pids),
-            "cgroup.procs": "42",
+            "cgroup.events": "populated 1\nfrozen 0",
         }[name]
 
     def write(fd: int, data: bytes, offset: int) -> int:
@@ -152,7 +169,7 @@ def test_no_expansion_without_proven_static_write(fault: str) -> None:
         system.path.samestat.return_value = fault != "replaced"
         system.open.side_effect = [PermissionError()] if fault == "open" else [20, 21]
         system.pwrite.return_value = 1 if fault == "short" else len(b"100000 100000")
-        read.side_effect = ["42", "100000 100000", "max 100000"] + [""] * len(host.PROFILE)
+        read.side_effect = ["populated 1", "100000 100000", "max 100000"] + [""] * len(host.PROFILE)
         groups = host.DelegatedGroups({key: i for i, key in enumerate(host.PROFILE)})
         assert groups.apply("C")["stream"] == "unavailable"
         assert system.pwrite.call_args_list == (

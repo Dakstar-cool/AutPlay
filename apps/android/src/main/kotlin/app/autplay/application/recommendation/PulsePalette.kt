@@ -16,9 +16,9 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.serialization.json.*
 
-/** QA display evidence only. A symbol never creates a card, a tag or a playback candidate. */
+/** Artwork uses shared explicit tags. Only the QA preview can supply extra window evidence. */
 internal object PulsePalette {
-    val enabled = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in
+    val qaSnapshotsEnabled = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in
         setOf("app.autplay.qa", "app.autplay.qa.musicshare")
     private val moods = setOf("fun", "sad", "happy", "calm", "energy", "aggressive", "melancholy", "romance",
         "sultry", "dreamy", "dark", "hope", "inspiration", "uplift", "positive", "humor", "emotional", "motivation", "mellow")
@@ -78,7 +78,7 @@ internal object PulsePalette {
     class Snapshot(val issued: Long, val expires: Long, val tracks: Map<String, PulseEvidence>)
 
     fun snapshots(context: Context, owner: String): Flow<Map<String, PulseEvidence>> {
-        if (!enabled) return flowOf(emptyMap())
+        if (!qaSnapshotsEnabled) return flowOf(emptyMap())
         return flow {
             val file = File(context.noBackupFilesDir, "pulse-palette-v1.jsonl")
             val stamp = file.lastModified() to file.length()

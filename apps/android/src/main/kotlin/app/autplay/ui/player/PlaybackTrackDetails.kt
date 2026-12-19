@@ -165,6 +165,7 @@ internal fun PlaybackTimeline(
     state: PlaybackPresentationState,
     onSeekBegin: (Long) -> Unit = {},
     onSeekUpdate: (Long) -> Unit = {},
+    accent: Color = MaterialTheme.colorScheme.primary,
     onSeekCommit: (Long) -> Unit,
 ) {
     if (state.audioMissing) return
@@ -191,7 +192,7 @@ internal fun PlaybackTimeline(
     )
     val accessibilityLabel = stringResource(R.string.player_seek_description)
     val colors = MaterialTheme.colorScheme
-    val played = if (canSeek) colors.primary else colors.onSurface.copy(alpha = .38f)
+    val played = if (canSeek) accent else colors.onSurface.copy(alpha = .38f)
     val remaining = colors.outline.copy(alpha = .55f)
     val thumbDiameter = 12.dp
     Column(Modifier.fillMaxWidth()) {
@@ -225,7 +226,7 @@ internal fun PlaybackTimeline(
                         val end = size.width - start
                         val current = start + (end - start) * fraction
                         val origin = Offset(start, center.y)
-                        val stroke = 2.dp.toPx()
+                        val stroke = 3.dp.toPx()
                         drawLine(remaining, origin, Offset(end, center.y), stroke, StrokeCap.Round)
                         if (current != start) drawLine(played, origin, Offset(current, center.y), stroke, StrokeCap.Round)
                     },

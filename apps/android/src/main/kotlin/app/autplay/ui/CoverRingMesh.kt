@@ -2,199 +2,155 @@ package app.autplay.ui
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.ComposeShader
-import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.PorterDuff
-import android.graphics.Shader
+import android.graphics.RectF
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
-import androidx.core.graphics.createBitmap
-import app.autplay.playback.PlaybackPulse
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.pow
-import kotlin.math.roundToInt
-import kotlin.math.sin
+import app.autplay.ui.player.ArtworkPalette
+import kotlin.math.*
 
-private const val Segments = 160
-private const val InkWidth = 640
-private const val InkHeight = 96
-private const val Inner = -.095f
-private const val Outer = .135f
+private const val Width = 120
+private const val Height = 130
+private const val Steps = 240
+private const val Turn = (2 * PI).toFloat()
+private const val Bend = .95f
 
-/** Paint the glow and filaments in angle/radius coordinates once. Only the mesh bends with the music. */
-internal class CoverRingMesh(
-    width: Float, height: Float, density: Float, accent: Color, secondary: Color,
-) {
-    private val cx = width / 2f
-    private val cy = height / 2f
-    private val size = minOf(width, height)
-    private val angle = FloatArray(Segments) { (it * 2 * PI / Segments).toFloat() }
-    private val x = FloatArray(Segments) { cos(angle[it]) }
-    private val y = FloatArray(Segments) { sin(angle[it]) }
-    private val corner = FloatArray(Segments) { .388f * (abs(x[it]).pow(2.35f) + abs(y[it]).pow(2.35f)).pow(-1f / 2.35f) }
-    private val swellSin = FloatArray(Segments) { sin(2 * angle[it] + .6f) }
-    private val swellCos = FloatArray(Segments) { cos(2 * angle[it] + .6f) }
-    private val foldSin = FloatArray(Segments) { sin(3 * angle[it] - .9f) }
-    private val foldCos = FloatArray(Segments) { cos(3 * angle[it] - .9f) }
-    private val vertices = FloatArray(4 * (Segments + 1))
+private fun unit(x: Float) = x.coerceIn(0f, 1f)
+private fun smooth(x: Float): Float = unit(x).let { it * it * (3 - 2 * it) }
+private fun mix(a: Float, b: Float, f: Float) = a + (b - a) * f
+
+/** Immutable polar coordinates shared by all artwork sizes. */
+private object Polar {
+    val x = FloatArray(Width * Height) { (it % Width + .5f) * 2 / Width - 1 }
+    val y = FloatArray(x.size) { (it / Width + .5f) * 2 / Height - 1 }
+    val radius = FloatArray(x.size) { hypot(x[it], y[it]) }
+    val angle = IntArray(x.size) { (Steps * (atan2(y[it], x[it]) / Turn + .5f)).roundToInt() % Steps }
+    val offsets = FloatArray(MaxCoverRings) { (it * 2.39996323f + .48f) % Turn }
+}
+
+/** The 42 components modulate two continuous fields. No stroked outlines or full-screen blur. */
+internal class CoverRingMesh(width: Float, height: Float, dark: Boolean, private val start: Boolean, expanded: Boolean) {
+    private val strength = if (dark) .93f else .68f
+    private val target = RectF(0f, 0f, width, height).apply {
+        if (expanded) {
+            val radius = if (start) min(width * .62f, height * .77f) else width * .85f
+            inset(width / 2 - radius, height / 2 - radius * 1.06f)
+        }
+    }
+    // Compose clips the lazy column just below the app bar. Feather inside that boundary.
+    private val topFade = if (expanded) height / target.height() * (if (start) 1f else 1.24f) else 1f
+    private val bitmap = Bitmap.createBitmap(Width, Height, Bitmap.Config.ARGB_8888)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val primaryHue = hue(accent, 281f)
-    private val secondaryHue = hue(secondary, 322f)
-    // Keep distinct arcs even on neutral covers or when the two extracted colors are nearly identical.
-    private val companion = if (abs(hueDistance(primaryHue, secondaryHue)) < 30f) primaryHue + 52f else secondaryHue
-    private val hues = floatArrayOf(companion, primaryHue - 34f, primaryHue, primaryHue + 34f,
-        companion + 20f, companion + 58f, companion - 30f, primaryHue - 60f)
-    private val light = gradient(floatArrayOf(.44f, .32f, 1f, .74f, .19f, .36f, .70f, .32f), 0f)
-    private val back = gradient(floatArrayOf(.69f, .38f, .26f, .43f, .73f, .34f, .88f, .60f), .045f)
-    private val stroke = (density / size.coerceAtLeast(1f) * InkHeight / (Outer - Inner)).coerceAtLeast(.58f)
-    private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val lines = Array(MaxCoverRings - 2) { layer ->
-        val u = (layer * .618034f + .21f) % 1f
-        Path().apply {
-            for (i in 0..Segments) {
-                val a = angle[i % Segments]
-                val offset = .048f * (u - .5f) + .036f * sin(2 * a + 5.2f * u) + .023f * cos(3 * a - 3.6f * u)
-                val px = i.toFloat() * InkWidth / Segments
-                if (i == 0) moveTo(px, radial(offset)) else lineTo(px, radial(offset))
-            }
+    private val pixels = IntArray(Width * Height)
+    private val warp = FloatArray(Steps)
+    private val drift = FloatArray(Steps)
+    private val gains = FloatArray(MaxCoverRings)
+    private var lastPalette: ArtworkPalette? = null
+    private var lastFrame: PulseFrame? = null
+    private var colors = emptyArray<FloatArray>()
+
+    fun draw(canvas: Canvas, frame: PulseFrame, palette: ArtworkPalette) {
+        if (palette != lastPalette || frame !== lastFrame) {
+            if (palette != lastPalette) colors = pigments(palette)
+            lastPalette = palette
+            lastFrame = frame
+            deform(frame)
+            render(frame)
+            bitmap.setPixels(pixels, 0, Width, 0, 0, Width, Height)
         }
+        canvas.drawBitmap(bitmap, null, target, paint)
     }
 
-    // Only visited levels allocate textures. They belong to the visible cover and go away with it.
-    private val levels = arrayOfNulls<Bitmap>(MaxCoverRings - MinCoverRings + 1)
-    private val singles = arrayOfNulls<Bitmap>(MaxCoverRings - MinCoverRings)
-    private val glow by lazy {
-        texture().also {
-            val canvas = Canvas(it)
-            ribbon(canvas, back, secondary = true)
-            ribbon(canvas, light, secondary = false)
-        }
-    }
-
-    private var meshPulse: PlaybackPulse? = null
-
-    private fun updateMesh(pulse: PlaybackPulse) {
-        val spread = .82f + .60f * pulse.bass
-        val cp = cos(pulse.phase)
-        val sp = sin(pulse.phase)
-        for (i in 0..Segments) {
-            val n = i % Segments
-            val radius = corner[n] + (.012f + .012f * pulse.mid) * (swellSin[n] * cp + swellCos[n] * sp) +
-                (.008f + .007f * pulse.mid) * (foldSin[n] * cp - foldCos[n] * sp)
-            for (row in 0..1) {
-                val radiusPx = size * (radius + (if (row == 0) Inner else Outer) * spread)
-                val j = (row * (Segments + 1) + i) * 2
-                vertices[j] = cx + x[n] * radiusPx
-                vertices[j + 1] = cy + y[n] * radiusPx
-            }
-        }
-    }
-
-    fun draw(canvas: Canvas, pulse: PlaybackPulse) {
-        // Rotation changes the canvas transform. Reuse the polar mesh between beat updates.
-        if (meshPulse != pulse) {
-            updateMesh(pulse)
-            meshPulse = pulse
-        }
-        var count = MinCoverRings
-        while (count < MaxCoverRings && coverRingOpacity(count, pulse.level) >= 1f) count++
-        val index = count - MinCoverRings
-        val level = levels[index] ?: texture().also { bitmap ->
-            val baked = Canvas(bitmap)
-            for (i in 0 until count - 2) filament(baked, i)
-            baked.drawBitmap(glow, 0f, 0f, null)
-            levels[index] = bitmap
-        }
-        paint.alpha = 255
-        canvas.drawBitmapMesh(level, Segments, 1, vertices, 0, null, 0, paint)
-        if (count < MaxCoverRings) {
-            val alpha = (255 * coverRingOpacity(count, pulse.level)).roundToInt()
-            if (alpha > 0) {
-                val line = singles[index] ?: texture().also {
-                    filament(Canvas(it), count - 2)
-                    singles[index] = it
+    private fun deform(frame: PulseFrame) {
+        val t = frame.time
+        val twist = t * Turn / 16
+        val energy = frame.bands
+        val spread = (if (start) 1.01f else .965f) + .057f * energy[0] + .038f * energy[1]
+        for (n in gains.indices) gains[n] = coverRingOpacity(n, energy[n % 7])
+        for (k in 0 until Steps) {
+            val a = Turn * (k.toFloat() / Steps - .5f) - frame.angle
+            var delta = 0f
+            var detail = 0f
+            for (j in 0..6) {
+                val offset = Polar.offsets[j]
+                val c = max(0f, cos(a - offset - twist * .25f))
+                val window = c * c * c * c * c * c
+                if (window < .001f) continue
+                delta += window * (.065f * cos(a * 4 + offset * 1.6f + t * .47f) + .14f * energy[j])
+                for (n in 1 until MaxCoverRings / MinCoverRings) {
+                    val layer = n * 7 + j
+                    if (gains[layer] == 0f) break
+                    detail += window * gains[layer] * (.018f + .026f * sin(a * (n + 4) + Polar.offsets[layer] + twist))
                 }
-                paint.alpha = alpha
-                canvas.drawBitmapMesh(line, Segments, 1, vertices, 0, null, 0, paint)
+            }
+            val flux = .075f * sin(3 * a + twist) + .055f * cos(5 * a - twist * .72f) +
+                .033f * sin(a * 8 - t * .42f + 1.7f) + .023f * cos(a * 13 + t * .59f)
+            warp[k] = spread + Bend * flux + delta
+            drift[k] = Bend * (.083f * cos(a * 4 - t * .66f) + .038f * sin(7 * a + twist * 1.2f) +
+                .037f * sin(10 * a - t * .41f)) + detail
+        }
+    }
+
+    private fun render(frame: PulseFrame) {
+        val outer = frame.angle
+        val inner = -.72f * outer
+        val u = cos(outer)
+        val v = sin(outer)
+        val ci = cos(inner)
+        val si = sin(inner)
+        val cx = .058f * sin(frame.time * .57f)
+        val cy = .042f * cos(frame.time * .69f)
+        for (i in pixels.indices) {
+            val distance = Polar.radius[i]
+            if (distance >= 1) continue
+            val k = Polar.angle[i]
+            val x = Polar.x[i]
+            val y = Polar.y[i]
+            val ix = x * ci + y * si
+            val iy = y * ci - x * si
+            val r = distance / warp[k]
+            val h = drift[k]
+            val edge = r - h * .85f
+            val bottom = unit(.43f + (y * u - x * v) * 1.29f + (x * u + y * v) * .24f + cy)
+            val warm = unit(.43f + iy * 1.29f + ix * .24f + cy) * .71f
+            val heat = unit(.025f + .76f * ix + .85f * iy + cx)
+            val w1 = smooth((r - .21f + .22f * ix + .12f * iy + h * .3f) * 2.65f)
+            val w2 = smooth((edge - .47f) * 3.94f)
+            val w3 = smooth((edge - .697f) * 3.78f)
+            val fade = smooth((y + topFade) * 2.85f) * (1f - .54f * smooth((y - .39f) * 3.4f))
+            val alpha = fade * strength * (.9f + .08f * bottom) * smooth((1.06f - edge) * 2.5f) *
+                smooth((1 - distance) * 6) * (1 - .26f * w2 * (1 - bottom))
+            var argb = (alpha * 255).toInt()
+            for (n in 0..2) {
+                val a = mix(colors[0][n], colors[1][n], heat)
+                val b = mix(colors[2][n], colors[3][n], warm)
+                val c = mix(colors[2][n], colors[4][n], bottom)
+                argb = (argb shl 8) or mix(mix(a, b, w1), mix(c, colors[5][n], w3), w2).toInt()
+            }
+            pixels[i] = argb
+        }
+    }
+
+    private fun pigments(palette: ArtworkPalette): Array<FloatArray> {
+        if (start) return arrayOf(floatArrayOf(222f, 0f, 205f), floatArrayOf(255f, 41f, 134f),
+            floatArrayOf(213f, 0f, 28f), floatArrayOf(255f, 95f, 5f), floatArrayOf(106f, 220f, 4f),
+            floatArrayOf(0f, 166f, 123f))
+        fun tint(color: Color): FloatArray {
+            val channels = floatArrayOf(color.red, color.green, color.blue)
+            val lo = channels.min()
+            val range = channels.max() - lo
+            if (range < .025f) return floatArrayOf(79f, 122f, 210f)
+            return FloatArray(3) { 18f + 219f * (channels[it] - lo) / range }
+        }
+        fun shift(rgb: FloatArray, angle: Float): FloatArray {
+            val u = cos(angle)
+            val v = sin(angle) / sqrt(3f)
+            val w = (1 - u) * rgb.sum() / 3
+            return FloatArray(3) { i ->
+                (u * rgb[i] + w + v * (rgb[(i + 2) % 3] - rgb[(i + 1) % 3])).coerceIn(0f, 255f)
             }
         }
-    }
-
-    private fun filament(canvas: Canvas, layer: Int) {
-        ink.shader = if (layer % 2 == 0) back else light
-        trace(canvas, lines[layer])
-    }
-
-    private fun trace(canvas: Canvas, line: Path) {
-        ink.style = Paint.Style.STROKE
-        for (band in 4 downTo 1) {
-            ink.strokeWidth = band * .93f * stroke
-            ink.alpha = 184 / (band * band * band)
-            canvas.drawPath(line, ink)
-        }
-    }
-
-    private fun ribbon(canvas: Canvas, shader: Shader, secondary: Boolean) {
-        // Bake one continuous, transparent-edged falloff and bend it along the centerline.
-        val opacity = IntArray(InkHeight) { row ->
-            val t = row.toFloat() / (InkHeight - 1)
-            val distance = if (t < .25f) 1f - 4f * t else (t - .25f) / .75f
-            val strength = (1f - distance).pow(3f) * if (secondary) .65f else .85f
-            (255f * strength).roundToInt() shl 24
-        }
-        val falloff = LinearGradient(0f, 0f, 0f, InkHeight.toFloat(), opacity, null, Shader.TileMode.CLAMP)
-        ink.shader = ComposeShader(shader, falloff, PorterDuff.Mode.DST_IN)
-        ink.style = Paint.Style.FILL
-        ink.alpha = 255
-        val strip = texture()
-        Canvas(strip).drawPaint(ink)
-
-        val points = FloatArray(vertices.size)
-        val line = Path()
-        for (i in 0..Segments) {
-            val n = i % Segments
-            val center = if (secondary) .017f - .031f * cos(2 * angle[n] + .45f) + .008f * sin(3 * angle[n] + .8f) else 0f
-            val depth = (.028f + .070f * (.5f + .5f * y[n])) * (if (secondary) .58f else 1f)
-            val px = i.toFloat() * InkWidth / Segments
-            if (i == 0) line.moveTo(px, radial(center)) else line.lineTo(px, radial(center))
-            val outer = (Segments + 1 + i) * 2
-            points[i * 2] = px
-            points[i * 2 + 1] = radial(center - depth / 3f)
-            points[outer] = px
-            points[outer + 1] = radial(center + depth)
-        }
-        canvas.drawBitmapMesh(strip, Segments, 1, points, 0, null, 0, paint)
-        ink.shader = shader
-        trace(canvas, line)
-    }
-
-    private fun texture() = createBitmap(InkWidth, InkHeight)
-    private fun radial(offset: Float) = (offset - Inner) / (Outer - Inner) * InkHeight
-    private fun gradient(opacity: FloatArray, shift: Float): Shader {
-        // Sample a smooth periodic hue curve in advance, including the seam between the last and first arc.
-        val colors = IntArray(Segments + 1) { i ->
-            val t = ((i.toFloat() / Segments + shift) % 1f) * hues.size
-            val left = t.toInt()
-            val right = (left + 1) % hues.size
-            val u = t - left
-            val blend = u * u * (3f - 2f * u)
-            val h = hues[left] + hueDistance(hues[left], hues[right]) * blend
-            val alpha = opacity[left] + (opacity[right] - opacity[left]) * blend
-            Color.hsv((h % 360f + 360f) % 360f, .86f - .16f * alpha, .98f, alpha).toArgb()
-        }
-        colors[Segments] = colors[0]
-        return LinearGradient(0f, 0f, InkWidth.toFloat(), 0f, colors, null, Shader.TileMode.CLAMP)
-    }
-
-    private fun hueDistance(a: Float, b: Float) = ((b - a + 900f) % 360f) - 180f
-
-    private fun hue(color: Color, fallback: Float): Float {
-        val hsv = FloatArray(3)
-        android.graphics.Color.colorToHSV(color.toArgb(), hsv)
-        return if (hsv[1] < .16f) fallback else hsv[0]
+        val a = tint(palette.dominant)
+        val b = tint(palette.accent ?: palette.dominant)
+        return arrayOf(a, shift(a, -.44f), shift(a, .75f), b, shift(b, .53f), shift(a, -.54f))
     }
 }

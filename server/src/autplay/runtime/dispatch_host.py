@@ -108,8 +108,11 @@ class DelegatedGroups:
             try:
                 cpu = group.quota if name != "stream" or mode != "C" else "max"
                 target = f"{cpu} 100000"
-                if not self._read(fd, "cgroup.procs"):
-                    raise ValueError("empty")
+                # The trusted launcher pins the service root. A worker can move
+                # into its delegation, leaving no direct PID at that root.
+                events = self._read(fd, "cgroup.events").splitlines()
+                if [line for line in events if line.startswith("populated ")] != ["populated 1"]:
+                    raise ValueError("empty or unverified group")
                 current = self._read(fd, "cpu.max")
                 if name == "stream" and current not in ("max 100000", "100000 100000"):
                     raise ValueError("unexpected baseline")

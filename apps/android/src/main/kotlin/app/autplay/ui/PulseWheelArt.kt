@@ -1,6 +1,7 @@
 package app.autplay.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -9,12 +10,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import app.autplay.application.recommendation.HomeWheelMix
 import app.autplay.application.recommendation.PulsePalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.*
 
 internal data class PulseSign(
     val key: String, val title: String, val tint: Color, val path: String,
@@ -34,25 +34,26 @@ internal fun loadPulseSigns(russian: Boolean): Map<String, PulseSign> {
 
 @Composable
 internal fun rememberPulseSigns(): Map<String, PulseSign> {
-    if (!PulsePalette.enabled) return emptyMap()
     val russian = LocalConfiguration.current.locales[0].language == "ru"
     return produceState<Map<String, PulseSign>>(emptyMap(), russian) {
         value = withContext(Dispatchers.IO) { loadPulseSigns(russian) }
     }.value
 }
 
-/** Use the most specific unambiguous shared sign. A composite belongs to one wheel card. */
+internal fun Map<String, PulseSign>.signFor(id: String, mix: HomeWheelMix?): PulseSign? {
+    val key = PulsePalette.key(id)
+    val matches = mix?.pulseKeys.orEmpty().filter { it in this && key in it.split('+') }
+    val triples = matches.filter { it.count { c -> c == '+' } == 2 }
+    val winner = triples.ifEmpty { matches }.singleOrNull()
+    return get(winner ?: key)
+}
+
+/** A sign shared across multiple cards goes to its most specific axis. */
 internal fun Map<String, PulseSign>.wheelSymbols(
     choices: List<String>, mixes: Map<String, HomeWheelMix>,
 ): Map<String, PulseSign?> {
     if (isEmpty()) return emptyMap()
-    val selected = choices.associateWith { id ->
-        val key = PulsePalette.key(id)
-        val matches = mixes[id]?.pulseKeys.orEmpty().filter { it in this && key in it.split('+') }
-        val triples = matches.filter { it.count { c -> c == '+' } == 2 }
-        val winner = triples.ifEmpty { matches }.singleOrNull()
-        get(winner ?: key) ?: get(key)
-    }
+    val selected = choices.associateWith { signFor(it, mixes[it]) }
     val aligned = choices.associateBy { PulsePalette.key(it) }
     return selected.mapValues { (id, sign) ->
         if (sign == null || '+' !in sign.key) return@mapValues sign
@@ -63,16 +64,84 @@ internal fun Map<String, PulseSign>.wheelSymbols(
     }
 }
 
+internal fun Color.wheelTone(dark: Boolean): Color = when {
+    !dark -> lerp(this, Color(0xFF17162A), .57f)
+    luminance() < .31f -> lerp(this, Color.White, .46f)
+    else -> this
+}
+
 @Composable
-internal fun PulseSymbol(sign: PulseSign, modifier: Modifier) {
-    val body = remember(sign.path) { PathParser().parsePathString(sign.path).toPath() }
-    val detail = remember(sign.detail) { sign.detail?.let { PathParser().parsePathString(it).toPath() } }
+internal fun PulseSymbol(sign: PulseSign?, color: Color, modifier: Modifier) {
+    val dark = MaterialTheme.colorScheme.background.luminance() < .5f
+    val body = remember(sign) {
+        PathParser().parsePathString(sign?.path ?: "M3 10v4M7 6v12M12 3v18M17 7v10M21 10v4").toPath()
+    }
+    val detail = remember(sign) { sign?.detail?.let { PathParser().parsePathString(it).toPath() } }
     val stroke = remember { Stroke(1.7f, cap = StrokeCap.Round, join = StrokeJoin.Round) }
-    val description = if ('+' in sign.key) modifier.semantics { contentDescription = sign.title } else modifier
-    Canvas(description) {
+    Canvas(modifier) {
         scale(size.width / 24f, pivot = Offset.Zero) {
-            drawPath(body, sign.tint, style = stroke)
-            if (detail != null) drawPath(detail, sign.accent ?: sign.tint, style = stroke)
+            drawPath(body, color, style = stroke)
+            if (detail != null) drawPath(detail, sign?.accent?.wheelTone(dark) ?: color, style = stroke)
+        }
+    }
+}
+
+private const val Bars = 41
+private val peaks = intArrayOf(13, 27, 17, 29, 21, 12, 25, 16, 28, 18, 12, 28, 19, 29, 14, 22)
+private class Bar(gap: Int, private val i: Int) {
+    private val peak = peaks[gap]
+    private val echo = if (peak < 20) 28 + gap % 3 else 11 + gap % 4
+    private fun bump(c: Int, w: Float): Float = exp(-.5f * ((i - c) / w).pow(2))
+    val main = bump(peak, 2.4f + .55f * (gap % 4))
+    val minor = bump(echo, 2.2f + .49f * (gap % 3))
+    val phase = (gap * Bars + i) * .47f
+    val u = i.toFloat() / Bars
+    private val wave = sin(PI.toFloat() * u).pow(2)
+    val gate = (wave * 1.7f).coerceAtMost(1f)
+    val alpha = ((wave - .16f) * 1.65f).coerceIn(0f, 1f).pow(1.5f)
+    val height = (3.4f + 16.5f * main + 7.5f * minor) *
+        (.84f + .1f * cos((i - peak) * 2.21f) + .06f * sin((gap * Bars + i) * .87f))
+}
+private val profiles = Array(peaks.size) { gap -> Array(Bars) { Bar(gap, it) } }
+
+@Composable
+internal fun PulseRibbon(
+    colors: List<Color>, playing: Boolean, modifier: Modifier, turn: () -> Float,
+) {
+    val motion = rememberPulseMotion(playing)
+    val dark = MaterialTheme.colorScheme.background.luminance() < .5f
+    Canvas(modifier.then(motion.visibility)) {
+        val position = turn()
+        val stride = size.width / 3f
+        val unit = stride / 135f
+        val frame = motion.frame.value
+        fun tint(index: Int) = colors[Math.floorMod(index, colors.size)]
+        val start = floor(position).toInt()
+        fun blend(i: Int, u: Float) = lerp(tint(i), tint(i + 1), u * u * (3 - 2 * u))
+        val glow = blend(start, position - start)
+        val middle = Offset(center.x, 44f * unit)
+        scale(1f, .43f, middle) {
+            drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = if (dark) .24f else .12f),
+                glow.copy(alpha = 0f)), middle, 102 * unit), 102 * unit, middle)
+        }
+        for (gap in start - 2..start + 2) {
+            val profile = profiles[Math.floorMod(gap, colors.size) % profiles.size]
+            for (bar in profile) {
+                val d = gap - position + bar.u
+                if (abs(d) > 1.51f || bar.alpha <= 0f) continue
+                val x = center.x + d * stride
+                val signal = (x / size.width * 6).coerceIn(0f, 6f)
+                val lo = signal.toInt()
+                val e = frame.bands[lo] + (frame.bands[min(6, lo + 1)] - frame.bands[lo]) * (signal - lo)
+                val swell = sin(frame.time * 1.6f - bar.phase * .093f)
+                val y = 44 + 8 * (1 - cos(min(abs(d), 1f) * PI.toFloat())) + bar.gate * (2.5f * swell - 3 - 7 * bar.main + 3 * bar.minor)
+                val h = 1.25f + bar.gate * bar.height * (1 + .1f * sin(bar.phase - frame.time * 2.35f)) * (1 + .43f * e)
+                val top = Offset(x, (y - h) * unit)
+                val bottom = Offset(x, (y + h) * unit)
+                val color = blend(gap, bar.u)
+                drawLine(color, top, bottom, 3.8f * unit, StrokeCap.Round, alpha = .12f * bar.alpha)
+                drawLine(color, top, bottom, 1.65f * unit, StrokeCap.Round, alpha = .88f * bar.alpha)
+            }
         }
     }
 }
