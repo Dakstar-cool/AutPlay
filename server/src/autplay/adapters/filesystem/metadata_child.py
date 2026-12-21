@@ -112,6 +112,11 @@ def execute(command: dict[str, object], source: BinaryIO, destination: BinaryIO)
                             }
                         if embedded.duration_ms is not None:
                             document["duration_ms"] = embedded.duration_ms
+                        if embedded.playback_window is not None:
+                            document["playback_window"] = {
+                                "start_ms": embedded.playback_window.start_ms,
+                                "end_ms": embedded.playback_window.end_ms,
+                            }
                     else:
                         fingerprint = ChromaprintTool(
                             "fpcalc",

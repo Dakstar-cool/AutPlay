@@ -67,6 +67,73 @@ def test_catalog_is_applied_before_queue_identity_and_has_audit(tmp_path: Path) 
     assert source.read_text() == "Artist - Brok...\nArtist - Full Title\n"
 
 
+def test_duration_aliases_preserve_credits_and_require_reviewed_version(tmp_path: Path) -> None:
+    catalog = tmp_path / "references.json"
+    ref = dict(
+        artist="Band",
+        title="Song",
+        duration_seconds=200.25,
+        evidence="release 1",
+        aliases=[dict(artist="The Band", title="Song")],
+    )
+    catalog.write_text(json.dumps({"schema_version": 1, "duration_references": [ref]}))
+    source = tmp_path / "tracks.txt"
+    source.write_text("The Band - Song\nBand - Song (Live)\nOther - Song\nBand - Song\n")
+    root = tmp_path / "queue"
+    enqueue(source, root, tmp_path / "music", normalization_catalog=catalog)
+    jobs = read_json(root / "queue.json")["jobs"]
+    expected = {
+        j["artist"] + " " + j["title"]: j.get("expected_duration_seconds") for j in jobs.values()
+    }
+    assert expected == {
+        "The Band Song": 200.25,
+        "Band Song (Live)": None,
+        "Other Song": None,
+        "Band Song": 200.25,
+    }
+    audit = read_json(root / "normalization.json")["changes"]
+    assert [a["duration_evidence"] for a in audit] == ["release 1", "release 1"]
+    row = PlaylistItem(1, "Band", "Song", expected_duration_seconds=190)
+    assert normalize_items((row,), catalog_path=catalog) == ((row,), [])
+
+
+def test_resolve_reviewed_duration_after_spelling_correction(tmp_path: Path) -> None:
+    catalog = tmp_path / "catalog.json"
+    fix = dict(source_artist="A", source_title="S...", artist="A", title="Song", evidence="fix")
+    ref = dict(artist="A", title="Song", duration_seconds=200, evidence="recording")
+    doc = dict(schema_version=1, corrections=[fix], duration_references=[ref])
+    catalog.write_text(json.dumps(doc))
+    rows, changes = normalize_items((PlaylistItem(1, "A", "S..."),), catalog_path=catalog)
+    assert rows[0].expected_duration_seconds == 200 and rows[0].title == "Song"
+    assert changes[0]["evidence"] == "fix" and changes[0]["duration_evidence"] == "recording"
+    fix.update(duration_seconds=120)
+    catalog.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="normalization_catalog_invalid"):
+        load_catalog(catalog)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"duration_seconds": True},
+        {"duration_seconds": float("nan")},
+        {"duration_seconds": 7201},
+        {"evidence": " "},
+        {"aliases": ["A"]},
+        {"aliases": [{}]},
+        {"aliases": [{}] * 33},
+        {"aliases": [{"artist": "B", "title": "SONG"}]},
+    ],
+)
+def test_duration_reference_conflicts_and_bounds(tmp_path: Path, extra: dict) -> None:
+    catalog = tmp_path / "catalog.json"
+    ref = dict(artist="A", title="Song", duration_seconds=120, evidence="release")
+    entries = [ref | extra, ref | {"artist": "B", "duration_seconds": 240}]
+    catalog.write_text(json.dumps(dict(schema_version=1, duration_references=entries)))
+    with pytest.raises(ValueError, match="normalization_catalog_invalid"):
+        load_catalog(catalog)
+
+
 def test_conflicting_catalog_entries_are_rejected(tmp_path: Path) -> None:
     entry = {
         "source_artist": "Artist",

@@ -9,6 +9,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NamedWaveHistoryTest {
+    @Test fun ordinaryListensStayGeneralAndThemedQueuesSendOnlyKnownIds() {
+        fun id(genre: String? = null, mode: String = "GENERAL") =
+            WaveActivities.categoryOf(PersonalWaveSession.start(mode, genre = genre).queueContext(null))
+        assertNull(id())
+        assertNull(WaveActivities.categoryOf("LIBRARY"))
+        for (genre in listOf("energy", "rock", "pop", "electronic", "hip_hop", "jazz", "classical")) {
+            assertEquals(genre, id(genre))
+        }
+        assertEquals("genre_other", id("tag:metalcore"))
+        assertEquals("genre_other", id("aggressive"))
+        assertEquals("work_mode", id(mode = "WORK"))
+        assertEquals("sleep_mode", id(mode = "SLEEP"))
+        assertFalse(WaveActivities.isHistoryId("tag:metalcore"))
+        assertNull(WaveActivities.fromTag("genre_other"))
+    }
+
     @Test fun skippedMixIsNeverAMoodOrAGlobalOutcome() {
         for (mix in NamedWaveMix.entries) {
             val wave = PersonalWaveSession.start("GENERAL", genre = mix.key)

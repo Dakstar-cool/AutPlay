@@ -24,10 +24,12 @@ class ControlledMetadataHandler:
         coordinator: MetadataProcessCoordinator,
         *,
         acoustid_key: str = "",
+        acoustid_user_key: str = "",
         stop_requested: Callable[[], bool] = lambda: False,
     ) -> None:
         self._sessions, self._repository, self._coordinator = sessions, repository, coordinator
         self._key, self._stop, self._owner = acoustid_key, stop_requested, uuid4()
+        self._user_key = acoustid_user_key
 
     def __call__(self, context: JobExecutionContext, lease: JobLease) -> None:
         def check_cancelled() -> None:
@@ -53,6 +55,7 @@ class ControlledMetadataHandler:
                 audio=ticket.audio,
                 freeze_renewals=work.freeze_renewals,
                 acoustid_key=self._key,
+                acoustid_user_key=self._user_key,
             )(context, lease)
 
         try:

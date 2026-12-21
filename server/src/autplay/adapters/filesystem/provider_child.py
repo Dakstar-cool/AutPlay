@@ -22,7 +22,6 @@ from typing import BinaryIO, Literal, cast
 from uuid import UUID, uuid4
 
 from autplay.adapters.child_process import provider_child_launch
-from autplay.adapters.media.edge_silence import trim_download_edges
 from autplay.adapters.media.tools import FfprobeInspector
 from autplay.domain.acquisition_policy import MAX_TRACK_SECONDS
 from autplay.domain.track_metadata import (
@@ -182,10 +181,17 @@ def youtube_arguments(candidate: str) -> list[str]:
 
 
 def download_youtube(
-    candidate: str, workspace: Path, maximum: int, *, released_performance: bool = False
+    candidate: str,
+    workspace: Path,
+    maximum: int,
+    *,
+    released_performance: bool = False,
+    exclude_covers: bool = False,
 ) -> Path:
     """Only this bounded writer creates media files; the helper streams to stdout."""
     arguments = youtube_arguments(candidate)
+    if exclude_covers:
+        arguments.append("--exclude-covers")
     if released_performance:
         arguments.append("--released-performance")
     deadline = monotonic() + PROVIDER_COMMAND_SECONDS
@@ -262,10 +268,7 @@ def _download_youtube_audio(
             raise ProviderChildError("provider_format_unsupported") from error
         if audio.duration_ms > MAX_TRACK_SECONDS * 1000:
             raise ProviderChildError("provider_track_policy_rejected")
-        try:
-            trim_download_edges(source, maximum)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            raise ProviderChildError("provider_format_unsupported") from error
+        # Identity, receipt and Vault must see the exact bytes that passed validation.
         return source
     finally:
         watchdog.cancel()

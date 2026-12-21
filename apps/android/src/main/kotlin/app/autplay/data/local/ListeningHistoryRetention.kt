@@ -58,21 +58,30 @@ private const val ELIGIBLE_LISTENS = " FROM listening_event WHERE excluded_from_
 
 // Match ActivityListening.penalty for named waves. Keep these events in the journal and
 // activity history, but never turn their local penalty into a global skip or repeat veto.
-private const val GLOBAL_OUTCOME = """
+private const val REPEAT_OUTCOME = """
     (wave_activity_id IS NULL OR wave_end_reason IS NOT 'MANUAL_NEXT' OR
         CASE WHEN track_duration_ms > 0 THEN played_ms * 10 >= track_duration_ms * 7
              ELSE played_ms >= 10000 END)
 """
+// Recent tracks still cool down after a themed session. The wheel may also rank its own cards.
+internal const val RECENT_WAVE_LISTENS = """
+    ($RECENT_TASTE_FIELDS $ELIGIBLE_LISTENS AND played_ms > 0 AND $REPEAT_OUTCOME
+     UNION ALL SELECT $TASTE_COLUMNS FROM recommendation_listen WHERE played_ms > 0 AND $REPEAT_OUTCOME)
+"""
+
+// Explicit preferences live separately. Never infer a lasting preference from a named queue.
 internal const val RECOMMENDATION_OUTCOMES = """
-    ($RECENT_TASTE_FIELDS, wave_end_reason $ELIGIBLE_LISTENS AND $GLOBAL_OUTCOME
-     UNION ALL SELECT $TASTE_COLUMNS, wave_end_reason FROM recommendation_listen WHERE $GLOBAL_OUTCOME)
+    ($RECENT_TASTE_FIELDS, wave_end_reason $ELIGIBLE_LISTENS AND wave_activity_id IS NULL
+     UNION ALL SELECT $TASTE_COLUMNS, wave_end_reason FROM recommendation_listen WHERE wave_activity_id IS NULL)
 """
 internal const val RECOMMENDATION_LISTENS = "(SELECT * FROM $RECOMMENDATION_OUTCOMES WHERE played_ms > 0)"
 
-// A private listen interrupts a consecutive pair. Once evicted, only its predecessor carries a break.
+// Private and themed listens interrupt a consecutive pair, even after compaction.
 internal const val RECOMMENDATION_SEQUENCE = """
-    (SELECT $TASTE_COLUMNS, excluded_from_taste, excluded_from_taste AS break_after FROM listening_event
-     UNION ALL SELECT $TASTE_COLUMNS, 0 AS excluded_from_taste, break_after FROM recommendation_listen)
+    (SELECT $TASTE_COLUMNS, (excluded_from_taste OR wave_activity_id IS NOT NULL) AS excluded_from_taste,
+            excluded_from_taste AS break_after FROM listening_event
+     UNION ALL SELECT $TASTE_COLUMNS, (wave_activity_id IS NOT NULL) AS excluded_from_taste,
+            break_after FROM recommendation_listen)
 """
 
 /** Counts and duration of evicted listens, grouped by the track identity used for ranking. */

@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ..acoustic_gate import EXCHANGE
 from ..matching import candidate_matches as candidate_matches
 from ..models import (
     PROVIDER_MISS_CODES,
@@ -175,6 +176,8 @@ class YtDlpProvider:
             artifact_ref,
             identity_version=f"reviewed-source-v1:{source.fingerprint}"
             if source
+            else "soundcloud-recording-match-v5"
+            if self.name == "soundcloud"
             else "recording-match-v2",
             expected_duration_seconds=expected_duration or expected,
             source_metadata=bounded_source_metadata(
@@ -220,14 +223,14 @@ class YtDlpProvider:
         except (ValueError, TypeError, AttributeError) as error:
             raise ProviderFailure(self.name, "discovery_response_invalid") from error
 
-    def _call_worker(
-        self, request: dict[str, object], module: str | None = None
-    ) -> dict[str, object]:
+    def _start_worker(self, module: str | None) -> subprocess.Popen[str]:
         environment = {
             key: value
             for key, value in os.environ.items()
             if key.upper() in {"PATH", "PATHEXT", "SYSTEMROOT", "TEMP", "TMP", "WINDIR"}
         }
+        if self.name == "soundcloud" and os.environ.get(EXCHANGE):
+            environment[EXCHANGE] = os.environ[EXCHANGE]
         environment.update(
             {
                 "PYTHONIOENCODING": "utf-8",
@@ -236,7 +239,7 @@ class YtDlpProvider:
             }
         )
         try:
-            process = subprocess.Popen(
+            return subprocess.Popen(
                 [sys.executable, "-m", module or self.worker_module],
                 text=True,
                 stdin=subprocess.PIPE,
@@ -248,6 +251,11 @@ class YtDlpProvider:
             )
         except OSError as error:
             raise ProviderFailure(self.name, "worker_unavailable") from error
+
+    def _call_worker(
+        self, request: dict[str, object], module: str | None = None
+    ) -> dict[str, object]:
+        process = self._start_worker(module)
         try:
             stdout, _stderr = process.communicate(
                 json.dumps(request), timeout=self._timeout_seconds

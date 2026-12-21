@@ -34,6 +34,9 @@ class InternetMusicProvider:
     def search(self, query: str) -> list[dict[str, Any]]:
         return self._search(query, released_performance=False)
 
+    def search_favorites(self, query: str) -> list[dict[str, Any]]:
+        return self._search(query, released_performance=False, favorites=True)
+
     def search_released_performance(self, query: str) -> list[dict[str, Any]]:
         return self._search(query, released_performance=True)
 
@@ -41,7 +44,12 @@ class InternetMusicProvider:
         return self._search(query, released_performance=False, include_explicit=True)
 
     def _search(
-        self, query: str, *, released_performance: bool, include_explicit: bool = False
+        self,
+        query: str,
+        *,
+        released_performance: bool,
+        include_explicit: bool = False,
+        favorites: bool = False,
     ) -> list[dict[str, Any]]:
         launcher, environment = provider_child_launch()
         result = subprocess.run(
@@ -54,6 +62,7 @@ class InternetMusicProvider:
                 *(["--released-performance"] if released_performance else []),
                 *(["--include-explicit"] if include_explicit else []),
                 *(["--release-details"] if self.release_details else []),
+                *(["--favorites-expansion"] if favorites else []),
             ],
             capture_output=True,
             timeout=35,
@@ -68,15 +77,29 @@ class InternetMusicProvider:
     def download(self, candidate_id: str, directory: Path) -> Path:
         return self._download(candidate_id, directory, released_performance=False)
 
+    def download_favorite(self, candidate_id: str, directory: Path) -> Path:
+        return self._download(
+            candidate_id, directory, released_performance=False, exclude_covers=True
+        )
+
     def download_released_performance(self, candidate_id: str, directory: Path) -> Path:
         return self._download(candidate_id, directory, released_performance=True)
 
-    def _download(self, candidate_id: str, directory: Path, *, released_performance: bool) -> Path:
+    def _download(
+        self,
+        candidate_id: str,
+        directory: Path,
+        *,
+        released_performance: bool,
+        exclude_covers: bool = False,
+    ) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate_id):
             raise ValueError("music_candidate_invalid")
         try:
             po_token_url(required=True)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if exclude_covers:
+                return download_youtube(candidate_id, directory, 2 * 1024**3, exclude_covers=True)
             if released_performance:
                 return download_youtube(
                     candidate_id, directory, 2 * 1024**3, released_performance=True

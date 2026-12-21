@@ -272,6 +272,39 @@ def test_acoustid_keeps_ambiguity_and_bounds_candidates() -> None:
     )
 
 
+def test_acoustid_credentials_are_post_only_and_matches_stay_separate() -> None:
+    http = Mock(spec=PublicMetadataHttp)
+    http.json.return_value = {
+        "status": "ok",
+        "results": [
+            {"score": 0.94, "recordings": [{"id": str(UUID(int=1))}]},
+            {
+                "score": 0.99,
+                "recordings": [
+                    {
+                        "id": str(UUID(int=2)),
+                        "title": "Another",
+                        "artists": [{"name": "Two"}],
+                        "isrcs": ["GBABC2000001", "invalid"],
+                    }
+                ],
+            },
+            {"score": 0.96},
+        ],
+    }
+    provider = MusicBrainzMetadataProvider(http)
+    result = provider.acoustid_matches("fp", 220, "test-app", user_key="test-user")
+    assert http.json.call_args.args == ("https://api.acoustid.org/v2/lookup",)
+    params = parse_qs(http.json.call_args.kwargs["post"].decode())
+    assert params["client"] == ["test-app"] and params["user"] == ["test-user"]
+    assert params["duration"] == ["220"] and params["fingerprint"] == ["fp"]
+    assert "test-user" not in repr(result) and "test-app" not in repr(result)
+    assert result[0]["recordings"][0]["isrcs"] == ["GBABC2000001"]
+    assert result[1]["recordings"] == []
+    assert provider.acoustid("fp", 220, "test-app") == (str(UUID(int=2)),)
+    assert "user" not in parse_qs(http.json.call_args.kwargs["post"].decode())
+
+
 def test_acoustid_malformed_response_is_classified() -> None:
     with pytest.raises(MetadataProviderError, match="metadata_response_invalid"):
         MusicBrainzMetadataProvider(Http({"status": "ok", "results": None})).acoustid(

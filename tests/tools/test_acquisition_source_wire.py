@@ -6,6 +6,7 @@ is pure Python; no server runtime, network, credentials or persistent DB is used
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -15,11 +16,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from local_music_acquisition import queue
+from local_music_acquisition import cli, queue
 from local_music_acquisition.models import AcquiredArtifact
-from local_music_acquisition.providers import _music_sites_worker, jamendo, yandex_provider
+from local_music_acquisition.playlist import CATALOGUE_HEADER
+from local_music_acquisition.providers import _music_sites_worker, hitmo, jamendo, yandex_provider
 from local_music_acquisition.providers.jamendo_provider import JamendoProvider
-from local_music_acquisition.source_metadata import yt_dlp_metadata
+from local_music_acquisition.providers.music_sites import SoundCloudProvider
+from local_music_acquisition.providers.yt_dlp import YtDlpProvider
+from local_music_acquisition.source_metadata import native_metadata, yt_dlp_metadata
 from yandex_music import Album, Artist, Track, TrackPosition
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -135,8 +139,6 @@ def provider(kind, payload, tmp_path, monkeypatch):
         requires_rights_confirmation = False
 
         def acquire(self, item, output):
-            import hashlib
-
             (output / "audio.wav").write_bytes(payload)
             return AcquiredArtifact(
                 self.name,
@@ -145,6 +147,83 @@ def provider(kind, payload, tmp_path, monkeypatch):
             )
 
     return BandcampFixture()
+
+
+@pytest.mark.parametrize("winner", ["hitmo", "soundcloud"])
+def test_server_queue_http_pair_through_catalogue_and_bridge(tmp_path, monkeypatch, winner):
+    root, output = tmp_path / "queue", tmp_path / "music"
+    playlist = tmp_path / "catalogue.txt"
+    mbid = "f8cd7d82-b033-4eef-aea1-29d52f554d4c"
+    playlist.write_text(
+        f"{CATALOGUE_HEADER}\n{mbid}\tArtist\tSong\tAlbum\t12000\n", encoding="utf-8"
+    )
+    payload = audio()
+    digest = hashlib.sha256(payload).hexdigest()
+    calls = []
+
+    def primary(**kwargs):
+        calls.append("hitmo")
+        assert kwargs["browser"] == "http" and kwargs["expected_seconds"] == 12
+        if winner == "soundcloud":
+            return {"results": [{"status": "recording_tags_conflict"}]}
+        (kwargs["download_dir"] / "audio.wav").write_bytes(payload)
+        return {
+            "results": [
+                {
+                    "status": "downloaded",
+                    "file_ref": "sha256:" + digest[:12],
+                    "content_sha256": digest,
+                    "matched_artist": "Artist",
+                    "matched_title": "Song",
+                    "expected_duration_seconds": 12,
+                }
+            ]
+        }
+
+    def reserve(self, request):
+        calls.append("soundcloud")
+        assert request["expected_duration_seconds"] == 12
+        (Path(request["output_directory"]) / "audio.wav").write_bytes(payload)
+        return {
+            "status": "downloaded",
+            "artifact_ref": "sha256:" + digest[:12],
+            "source_metadata": native_metadata(
+                "soundcloud", "123", {"artist": "Artist", "title": "Song"}
+            ),
+        }
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("another provider was used before the HTTP pair")
+
+    monkeypatch.setattr(hitmo, "download_hitmo_tracks", primary)
+    monkeypatch.setattr(SoundCloudProvider, "_call_worker", reserve)
+    monkeypatch.setattr(YtDlpProvider, "_call_worker", unexpected)
+    monkeypatch.setattr(JamendoProvider, "acquire", unexpected)
+    client = tmp_path / "jamendo"
+    client.write_text("test-only")
+    args = [
+        str(playlist),
+        "--queue-dir",
+        str(root),
+        "--output-dir",
+        str(output),
+        "--jamendo-client-id-file",
+        str(client),
+        "--enable-soundcloud",
+        "--yt-dlp-rights-confirmed",
+        "--hitmo-rights-confirmed",
+    ]
+    assert cli.main(args) == 2 and not calls
+    args.append("--soundcloud-rights-confirmed")
+    assert cli.main(args) == 0
+    receipt = bridge.read_receipt(next(output.glob("tracks/*/receipt.json")), output)
+    bridge.verify_audio(receipt)
+    assert receipt.source_metadata["provider"] == winner.upper()
+    result = queue.catalogue_pass_receipts(root)[mbid]
+    assert result["provider"] == winner and result["sha256"] == digest
+    assert result["duration_ms"] == 12000
+    assert cli.main(args) == 0
+    assert calls == (["hitmo"] if winner == "hitmo" else ["hitmo", "soundcloud"])
 
 
 @pytest.mark.parametrize("kind", ["jamendo", "yandex", "bandcamp"])

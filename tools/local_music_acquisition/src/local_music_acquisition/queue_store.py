@@ -107,7 +107,11 @@ def file_digest(path: Path) -> str:
 
 
 def audio_receipt(
-    directory: Path, *, max_bytes: int, expected_seconds: float | None = None
+    directory: Path,
+    *,
+    max_bytes: int,
+    expected_seconds: float | None = None,
+    decoded_digest: str | None = None,
 ) -> dict[str, object]:
     files = [path for path in directory.iterdir() if path.suffix.lower() in AUDIO_SUFFIXES]
     if len(files) != 1:
@@ -120,38 +124,42 @@ def audio_receipt(
         duration = audio_duration(path, expected_seconds=expected_seconds)
     except ValueError as error:
         raise PlaylistDownloadError("queue_" + str(error)) from error
-    try:
-        probe = subprocess.run(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-v",
-                "error",
-                "-xerror",
-                "-i",
-                str(path),
-                "-map",
-                "0:a:0",
-                "-f",
-                "null",
-                "-",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=120,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise PlaylistDownloadError("queue_audio_probe_failed") from error
-    if probe.returncode:
-        raise PlaylistDownloadError("queue_audio_invalid")
+    digest = file_digest(path)
+    # Only the current acquisition can supply a prior full decode. A different
+    # file, a restarted worker or a provider without that proof must decode here.
+    if decoded_digest != digest:
+        try:
+            probe = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-i",
+                    str(path),
+                    "-map",
+                    "0:a:0",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise PlaylistDownloadError("queue_audio_probe_failed") from error
+        if probe.returncode:
+            raise PlaylistDownloadError("queue_audio_invalid")
     with path.open("r+b") as handle:
         os.fsync(handle.fileno())
     sync_directory(directory)
     return {
         "filename": path.name,
         "bytes": details.st_size,
-        "sha256": file_digest(path),
+        "sha256": digest,
         "duration_seconds": duration,
         "expected_duration_seconds": expected_seconds,
     }

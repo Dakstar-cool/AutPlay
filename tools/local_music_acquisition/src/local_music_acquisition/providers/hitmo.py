@@ -7,39 +7,61 @@ import asyncio as _asyncio
 import contextlib as _contextlib
 import errno as _errno
 import hashlib as _hashlib
+import itertools as _itertools
 import json as _json
+import math as _math
 import os as _os
 import re as _re
 import shutil as _shutil
+import stat as _stat
+import subprocess as _subprocess
 import tempfile as _tempfile
+import threading as _threading
 import time as _time
 import unicodedata as _unicodedata
 import uuid as _uuid
-from dataclasses import dataclass as _dataclass
+from collections.abc import AsyncIterator as _AsyncIterator
+from collections.abc import Awaitable as _Awaitable
+from collections.abc import Callable as _Callable
 from pathlib import Path as _Path
 from typing import Any as _Any
 from typing import cast as _cast
-from urllib.parse import quote as _quote
-from urllib.parse import urlencode as _urlencode
 from urllib.parse import urlsplit as _urlsplit
 
 from playwright.async_api import Error as _PlaywrightError
 from playwright.async_api import TimeoutError as _PlaywrightTimeoutError
 from playwright.async_api import async_playwright as _async_playwright
 
+from ..acoustic_gate import EXCHANGE as _EXCHANGE
+from ..acoustic_gate import check_candidate as _check_candidate
+from ..acoustic_gate import current_check as _current_check
+from ..audio_validation import audio_duration as _audio_duration
 from ..matching import SEARCH_LIMIT as _SEARCH_LIMIT
-from ..matching import candidate_matches as _candidate_matches
+from ..orchestrator import PlaylistDownloadError as _PlaylistDownloadError
+from ..queue_store import audio_receipt as _audio_receipt
+from ..queue_store import sync_directory as _sync_directory
+from ..recording import RecordingMismatch as _RecordingMismatch
+from ..recording import check_recording as _check_recording
+from ..recording import check_tags as _check_tags
+from ..recording import confirm_full_title as _confirm_full_title
+from . import _hitmo_search as _http
+from . import _hitmo_transfer as _transfer
+from ._hitmo_search import SearchSite as _SearchSite
 
 globals().pop("annotations", None)
 
 _START_URL = "https://ru.hitmoz.org/"
 _SITE_RECOVERY_SECONDS = 600
+_TIMEOUT_RECOVERY_SECONDS = 15
 _SITE_SEARCH_TIMEOUT_MS = 8_000
 _DOWNLOAD_EVENT_TIMEOUT_MS = 10_000
 _retry_site_at: dict[str, float] = {}
+_site_delay: dict[str, int] = {}
+_site_lock = _threading.Lock()
 _UNAVAILABLE_SEARCH = frozenset({"results_timeout", "result_structure_unsupported"})
 _UNAVAILABLE_TRANSFER = frozenset({"download_event_timeout", "download_timeout", "download_failed"})
 _MAX_TRACKS = 500
+_MAX_CANDIDATE_ATTEMPTS = 5
 _MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 _INVALID_FILENAME = _re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED_FILENAMES = {
@@ -72,24 +94,6 @@ class _HitmoError(RuntimeError):
     """Stable, credential-free failure raised by the standalone tool."""
 
 
-@_dataclass(frozen=True)
-class _SearchSite:
-    origin: str
-    rows: str
-    title: str
-    artist: str
-    duration: str
-    download: str
-    empty_page: str
-    query_in_path: bool = False
-    download_popup_domain: str | None = None
-
-    def search_url(self, query: str) -> str:
-        if self.query_in_path:
-            return f"{self.origin}/search/{_quote(query.lower(), safe='')}"
-        return f"{self.origin}/search?{_urlencode({'q': query})}"
-
-
 _MODERN_SITES = (
     _SearchSite(
         "https://rus.hitmos.fm",
@@ -114,6 +118,72 @@ _MODERN_SITES = (
 )
 
 
+class _CorruptAudio(_transfer.TransferError):
+    """An attachment passed the HTTP checks but contains unusable audio."""
+
+
+def _distinct_sizes(rows: list[_http.Row], downloads: dict[int, _http.Download]) -> list[_http.Row]:
+    """Prefer variety within a tier. Equal size is not proof of duplicate bytes."""
+    result: list[_http.Row] = []
+    for _, group in _itertools.groupby(
+        rows,
+        lambda row: (
+            row.get("bitrate_kbps"),
+            bool(row.get("verify_duration")),
+            bool(row.get("verify_title")),
+            bool(row.get("verify_artist")),
+        ),
+    ):
+        seen: set[int] = set()
+        later: list[_http.Row] = []
+        for row in group:
+            size = downloads[_cast(int, row["position"])].size
+            if size is not None and size in seen:
+                later.append(row)
+            else:
+                result.append(row)
+                if size is not None:
+                    seen.add(size)
+        result.extend(later)
+    return result
+
+
+class _CandidateRetries:
+    """One budget per requested recording, across search variants and sites."""
+
+    def __init__(self) -> None:
+        self.nearby: list[tuple[_SearchSite, _http.Row, _http.Download]] = []
+        self.conflicts = 0
+        self.corrupt = 0
+        self.attempts = 0
+        self.seen: set[tuple[object, ...]] = set()
+
+    def tried(
+        self, site: _SearchSite | None, row: _http.Row, target: _http.Download | None
+    ) -> bool:
+        origin = site.origin if site else _START_URL
+        keys: set[tuple[object, ...]]
+        if target is not None:
+            # The same attachment can move between an origin's two download hosts.
+            keys = {(origin, "path", _urlsplit(target.url).path)}
+            if target.track_id is not None:
+                keys.add((origin, "id", target.track_id))
+        else:
+            keys = {
+                (
+                    origin,
+                    "row",
+                    row["position"],
+                    row["artist"],
+                    row["title"],
+                    row.get("duration_seconds"),
+                )
+            }
+        duplicate = not self.seen.isdisjoint(keys)
+        self.seen.update(keys)
+        return duplicate
+
+
 class _RunState:
     def __init__(self, run_dir: _Path, *, capture_screenshots: bool) -> None:
         self.run_dir = run_dir
@@ -122,6 +192,10 @@ class _RunState:
         self.candidate_sink: list[dict[str, object]] | None = None
         if capture_screenshots:
             self.screenshots.mkdir(parents=True, exist_ok=True)
+        self.client: _http.SearchClient | None = None
+        self.expected_seconds: float | None = None
+        self.candidates = _CandidateRetries()
+        self.open_page: _Callable[[], _Awaitable[_Any]] | None = None
         self.log_path = run_dir / "final_script_log.txt"
         self.log_path.write_text("", encoding="utf-8")
         self.step = 0
@@ -155,10 +229,12 @@ def download_hitmo_tracks(
     download: bool = False,
     rights_confirmed: bool = False,
     headless: bool = True,
-    browser: str = "firefox",
+    browser: str = "http",
     cdp_endpoint: str = "http://127.0.0.1:9222",
     evidence_screenshots: bool = False,
     candidate_sink: list[dict[str, object]] | None = None,
+    expected_seconds: float | None = None,
+    search_client: _http.SearchClient | None = None,
 ) -> dict[str, object]:
     """Find exact Hitmo matches and gate sequential authorized downloads.
 
@@ -171,8 +247,10 @@ def download_hitmo_tracks(
             Default: ``None``.
         download_dir: Local destination directory for completed downloads.
             Default: ``Path("downloads")``.
-        result_limit: Number of leading Hitmo track rows to inspect, from 1 to 20.
+        result_limit: Leading rows for discovery and CDP (1 to 20). HTTP downloads scan the page.
             Default: ``5``.
+        expected_seconds: Known duration for one recording, with a two-second tolerance.
+        search_client: Optional reusable HTTP client owned by the sequential provider.
         timeout_seconds: Positive navigation/download timeout, at most 600 seconds.
             Default: ``120.0``.
         max_bytes: Maximum bytes accepted while publishing one download.
@@ -182,8 +260,8 @@ def download_hitmo_tracks(
             Default: ``False``; required when ``download`` is true.
         headless: Whether to run without a visible browser window.
             Default: ``True``.
-        browser: Browser mode: ``"firefox"``, installed ``"edge"``, or ``"cdp"``.
-            Default: ``"firefox"``.
+        browser: Use ``"http"`` for browser-free search and downloads (default).
+            Explicit ``"firefox"``, ``"edge"`` or ``"cdp"`` keeps the legacy transfer.
         cdp_endpoint: Loopback HTTP endpoint for an already running Chromium browser;
             used only with ``browser="cdp"``. Default: ``"http://127.0.0.1:9222"``.
         evidence_screenshots: Store query-bearing screenshots for local diagnostics.
@@ -195,6 +273,15 @@ def download_hitmo_tracks(
     """
 
     requests = _load_requests(title, artist, tracks_file)
+    if expected_seconds is not None and (
+        len(requests) != 1
+        or type(expected_seconds) not in (int, float)
+        or not _math.isfinite(expected_seconds)
+        or expected_seconds <= 0
+    ):
+        raise _HitmoError("expected_duration_invalid")
+    if browser == "http" and evidence_screenshots:
+        raise _HitmoError("screenshots_require_browser")
     _validate_arguments(
         requests=requests,
         result_limit=result_limit,
@@ -219,6 +306,8 @@ def download_hitmo_tracks(
             cdp_endpoint=cdp_endpoint,
             evidence_screenshots=evidence_screenshots,
             candidate_sink=candidate_sink,
+            expected_seconds=expected_seconds,
+            search_client=search_client,
         )
     )
 
@@ -273,7 +362,7 @@ def _validate_arguments(
         raise _HitmoError("max_bytes_invalid")
     if download and not rights_confirmed:
         raise _HitmoError("rights_confirmation_required")
-    if browser not in {"firefox", "edge", "cdp"}:
+    if browser not in {"http", "firefox", "edge", "cdp"}:
         raise _HitmoError("browser_invalid")
     _validate_cdp_endpoint(cdp_endpoint)
 
@@ -312,10 +401,14 @@ async def _run(
     cdp_endpoint: str,
     evidence_screenshots: bool,
     candidate_sink: list[dict[str, object]] | None = None,
+    expected_seconds: float | None = None,
+    search_client: _http.SearchClient | None = None,
 ) -> dict[str, object]:
     run_dir = _prepare_run_dir()
     state = _RunState(run_dir, capture_screenshots=evidence_screenshots)
     state.candidate_sink = candidate_sink
+    state.expected_seconds = expected_seconds
+    state.client = search_client
     state.params(
         {
             "title": _private_value(requests[0][1]),
@@ -391,6 +484,41 @@ async def _drive_browser(
     browser: str,
     cdp_endpoint: str,
 ) -> list[dict[str, object]]:
+    async with _contextlib.AsyncExitStack() as stack:
+        page = None
+        reused = False
+        if state.client is None:
+            state.client = stack.enter_context(_contextlib.closing(_http.SearchClient()))
+
+        async def open_page() -> _Any:
+            nonlocal page, reused
+            if page is None:
+                page, reused = await stack.enter_async_context(
+                    _browser_page(state, browser, cdp_endpoint, timeout_ms, headless)
+                )
+            return page
+
+        if browser != "http":
+            state.open_page = open_page
+        if not _MODERN_SITES and state.open_page is not None:
+            await open_page()
+        return await _process_queue(
+            page=page,
+            requests=requests,
+            state=state,
+            download_dir=download_dir,
+            result_limit=result_limit,
+            timeout_ms=timeout_ms,
+            max_bytes=max_bytes,
+            should_download=should_download,
+            reuse_current_page=reused,
+        )
+
+
+@_contextlib.asynccontextmanager
+async def _browser_page(
+    state: _RunState, browser: str, cdp_endpoint: str, timeout_ms: float, headless: bool
+) -> _AsyncIterator[tuple[_Any, bool]]:
     async with _async_playwright() as playwright:
         if browser == "cdp":
             try:
@@ -413,20 +541,11 @@ async def _drive_browser(
                 page, reused_hitmo_page, owned_page = await _select_cdp_page(context, timeout_ms)
             await page.set_viewport_size({"width": 1280, "height": 1800})
             try:
-                return await _process_queue(
-                    page=page,
-                    requests=requests,
-                    state=state,
-                    download_dir=download_dir,
-                    result_limit=result_limit,
-                    timeout_ms=timeout_ms,
-                    max_bytes=max_bytes,
-                    should_download=should_download,
-                    reuse_current_page=reused_hitmo_page,
-                )
+                yield page, reused_hitmo_page
             finally:
                 if owned_page:
                     await page.close()
+            return
 
         if browser == "firefox":
             browser_instance = await playwright.firefox.launch(headless=headless)
@@ -437,18 +556,7 @@ async def _drive_browser(
             viewport={"width": 1280, "height": 1800},
         )
         try:
-            page = await context.new_page()
-            return await _process_queue(
-                page=page,
-                requests=requests,
-                state=state,
-                download_dir=download_dir,
-                result_limit=result_limit,
-                timeout_ms=timeout_ms,
-                max_bytes=max_bytes,
-                should_download=should_download,
-                reuse_current_page=False,
-            )
+            yield await context.new_page(), False
         finally:
             await context.close()
             await browser_instance.close()
@@ -496,6 +604,7 @@ async def _process_queue(
 ) -> list[dict[str, object]]:
     results: list[dict[str, object]] = []
     for queue_position, (request_artist, request_title) in enumerate(requests, 1):
+        state.candidates = _CandidateRetries()
         query_ref = _query_ref(request_artist, request_title)
         process_track = _process_with_failover if _MODERN_SITES else _process_one
         result = await process_track(
@@ -512,9 +621,56 @@ async def _process_queue(
             should_download=should_download,
             reuse_current_page=reuse_current_page,
         )
+        if state.candidates.conflicts:
+            result["tag_conflicts"] = state.candidates.conflicts
+        if state.candidates.corrupt:
+            result["corrupt_files"] = state.candidates.corrupt
         results.append(result)
         reuse_current_page = True
     return results
+
+
+def _reserve_site(origin: str) -> bool | None:
+    """Return False for a normal request, True for the sole probe, None to skip."""
+    with _site_lock:
+        deadline = _retry_site_at.get(origin)
+        if deadline is None:
+            return False
+        if deadline > _time.monotonic():
+            return None
+        _retry_site_at[origin] = _math.inf
+        return True
+
+
+def _finish_site(origin: str, probe: bool, status: str) -> None:
+    with _site_lock:
+        # A concurrent request already opened the circuit. Its recovery probe
+        # owns the next transition, even if an earlier download finishes late.
+        if not probe and origin in _retry_site_at:
+            return
+        # A failed transfer can be transient even after a successful search.
+        # Keep structural failures on the long cooldown and never probe a denial.
+        if status == "results_timeout" or status in _UNAVAILABLE_TRANSFER:
+            delay = _TIMEOUT_RECOVERY_SECONDS
+            if probe:
+                delay = min(_SITE_RECOVERY_SECONDS, 2 * _site_delay.get(origin, delay))
+        elif (
+            status in _UNAVAILABLE_SEARCH
+            or status in _UNAVAILABLE_TRANSFER
+            or status.startswith("site_")
+            or (
+                status.startswith("search_")
+                and status not in {"search_access_restricted", "search_result_changed"}
+            )
+        ):
+            delay = _SITE_RECOVERY_SECONDS
+        else:
+            if probe:
+                _retry_site_at.pop(origin, None)
+                _site_delay.pop(origin, None)
+            return
+        _site_delay[origin] = delay
+        _retry_site_at[origin] = _time.monotonic() + delay
 
 
 async def _process_with_failover(
@@ -537,14 +693,16 @@ async def _process_with_failover(
     for site in (*_MODERN_SITES, None):
         # The retired site is only useful as a recovery path when the modern
         # search pages could not answer. A valid miss does not bring it back.
-        if site is None and miss is not None:
+        if site is None and (miss is not None or not should_download or state.open_page is None):
             break
         origin = site.origin if site is not None else _START_URL
-        if _retry_site_at.get(origin, 0) > _time.monotonic():
+        probe = _reserve_site(origin)
+        if probe is None:
             continue
-        state.action(f"queue={queue_position} query_ref={query_ref} origin={origin}")
         attempt_timeout = timeout_ms if site else min(timeout_ms, _SITE_SEARCH_TIMEOUT_MS)
+        result: dict[str, object] = {}
         try:
+            state.action(f"queue={queue_position} query_ref={query_ref} origin={origin}")
             result = await _process_one(
                 page=page,
                 state=state,
@@ -562,21 +720,92 @@ async def _process_with_failover(
             )
         except _HitmoError as error:
             code = str(error)
+            if not should_download and code in {"cdp_connection_failed", "cdp_context_missing"}:
+                # Missing optional DOM fallback must not stop other HTTP searches.
+                code = "search_browser_unavailable"
             if code not in _UNAVAILABLE_TRANSFER and not code.startswith(("site_", "search_")):
                 raise
-            _retry_site_at[origin] = _time.monotonic() + _SITE_RECOVERY_SECONDS
             result = {"query_ref": query_ref, "status": code}
+        finally:
+            _finish_site(origin, probe, str(result.get("status", "")))
 
         status = result["status"]
         state.action(f"queue={queue_position} query_ref={query_ref} origin_status={status}")
         if status in {"matched", "downloaded"}:
             return result
-        if status == "exact_match_not_found":
+        if state.candidates.attempts >= _MAX_CANDIDATE_ATTEMPTS:
+            return result
+        if status in ("recording_tags_conflict", "acoustic_conflict"):
             miss = result
             continue
-        if status in _UNAVAILABLE_SEARCH or status in _UNAVAILABLE_TRANSFER:
-            _retry_site_at[origin] = _time.monotonic() + _SITE_RECOVERY_SECONDS
+        if status in ("exact_match_not_found", "reference_duration_mismatch"):
+            if miss is None or (
+                status == "reference_duration_mismatch" and not state.candidates.conflicts
+            ):
+                miss = result
+            continue
+        if status == "repeated_recording":
+            return result
+        if status in {
+            "search_access_restricted",
+            "search_result_changed",
+            "download_access_restricted",
+        }:
+            return result
         failed = failed or result
+    if not failed and miss and state.candidates.nearby:
+        # Never prefer a looser card to an exact hit on the other origin.
+        assert state.client and state.expected_seconds
+        expected = state.expected_seconds
+        retries = state.candidates
+        attempts = 0
+        for site, row, attachment in sorted(
+            retries.nearby,
+            key=lambda t: (
+                abs(_cast(int, t[1]["duration_seconds"]) - expected),
+                -_cast(int, t[1].get("bitrate_kbps", 0)),
+            ),
+        ):
+            if attempts >= 2 or retries.attempts >= _MAX_CANDIDATE_ATTEMPTS:
+                break
+            if retries.tried(site, row, attachment):
+                continue
+            probe = _reserve_site(site.origin)
+            if probe is None:
+                continue
+            attempts += 1
+            retries.attempts += 1
+            status = "downloaded"
+            state.action(
+                f"queue={queue_position} query_ref={query_ref} duration_probe={row['position']}"
+            )
+            try:
+                saved = await _asyncio.to_thread(
+                    _save_http,
+                    state.client,
+                    site,
+                    attachment,
+                    dict(row, requested_artist=artist, requested_title=title, verify_duration=True),
+                    download_dir,
+                    max_bytes,
+                    timeout_ms / 1000,
+                    state.expected_seconds,
+                )
+            except _CorruptAudio:
+                continue
+            except _transfer.TransferError as failure:
+                status = str(failure)
+                if status in {
+                    "reference_duration_mismatch",
+                    "acoustic_conflict",
+                    "recording_tags_conflict",
+                }:
+                    continue
+                return {"query_ref": query_ref, "status": status}
+            else:
+                return _download_receipt(saved, state, query_ref, queue_position, row)
+            finally:
+                _finish_site(site.origin, probe, status)
     return failed or miss or {"query_ref": query_ref, "status": "origins_unavailable"}
 
 
@@ -596,33 +825,212 @@ async def _process_one(
     reuse_current_page: bool,
     site: _SearchSite | None = None,
 ) -> dict[str, object]:
-    if site is not None:
-        search_status = await _open_search(page, site, f"{title} {artist}", timeout_ms)
-    else:
-        search_status = await _search_legacy(
-            page, state, query_ref, queue_position, artist, title, timeout_ms, reuse_current_page
-        )
-    if search_status is not None:
-        return {"query_ref": query_ref, "status": search_status}
+    variants = _http.queries(artist, title) if site else (f"{title} {artist}",)
+    http_transfer = should_download and state.open_page is None and site is not None
+    if http_transfer and state.expected_seconds is not None:
+        variants = _http.reference_queries(artist, title)
+    retries = state.candidates
+    miss_code = "exact_match_not_found"
+    for attempt, query in enumerate(variants, 1):
+        candidates: list[dict[str, object]] = []
+        status = "result_structure_unsupported"
+        if site is not None:
+            assert state.client is not None
+            status, candidates = await _asyncio.to_thread(
+                state.client.search,
+                site,
+                query,
+                None if http_transfer else result_limit,
+                min(timeout_ms, _SITE_SEARCH_TIMEOUT_MS) / 1000,
+            )
+            state.action(
+                f"queue={queue_position} query_ref={query_ref} "
+                f"http_search={attempt} status={status}"
+            )
+            if status == "exact_match_not_found":
+                continue
+            if status not in {"ok", "result_structure_unsupported"}:
+                return {"query_ref": query_ref, "status": status}
 
-    state.action(f"queue={queue_position} query_ref={query_ref} submitted search")
-    await _screenshot(page, state, "search_results")
-    candidates = await _extract_candidates(page, result_limit, site=site)
-    return await _complete_match(
-        page=page,
-        state=state,
-        query_ref=query_ref,
-        queue_position=queue_position,
-        artist=artist,
-        title=title,
-        candidates=candidates,
-        download_dir=download_dir,
-        result_limit=result_limit,
-        timeout_ms=timeout_ms,
-        max_bytes=max_bytes,
-        should_download=should_download,
-        site=site,
-    )
+        if status != "ok":
+            if page is None:
+                if state.open_page is None:
+                    return {"query_ref": query_ref, "status": status}
+                page = await state.open_page()
+            if site is None:
+                error = await _search_legacy(
+                    page,
+                    state,
+                    query_ref,
+                    queue_position,
+                    artist,
+                    title,
+                    timeout_ms,
+                    reuse_current_page,
+                )
+            else:
+                error = await _open_search(page, site, query, timeout_ms)
+            if error == "exact_match_not_found":
+                continue
+            if error is not None:
+                return {"query_ref": query_ref, "status": error}
+            await _screenshot(page, state, "search_results")
+            candidates = await _extract_candidates(page, result_limit, site=site)
+            if not candidates:
+                return {"query_ref": query_ref, "status": "result_structure_unsupported"}
+
+        if state.candidate_sink is not None:
+            state.candidate_sink.extend(candidates)
+        matches = _http.ranked(candidates, artist, title, state.expected_seconds)
+        if http_transfer and state.expected_seconds is not None:
+            matches.extend(
+                _http.reference_candidates(candidates, artist, title, state.expected_seconds)
+            )
+        check = _current_check.get()
+        if (
+            http_transfer
+            and site is not None
+            and state.client
+            and state.expected_seconds
+            and check
+            and check.allow_alternate
+            and _os.environ.get(_EXCHANGE)
+        ):
+            for row in _http.nearby(candidates, artist, title, state.expected_seconds):
+                position = row["position"]
+                if type(position) is int and (attachment := state.client.downloads.get(position)):
+                    retries.nearby.append((site, row, attachment))
+        if not matches:
+            if (
+                not retries.attempts
+                and state.expected_seconds is not None
+                and _http.select(candidates, artist, title, None)
+            ):
+                miss_code = "reference_duration_mismatch"
+            continue
+        if not http_transfer and status == "ok" and (should_download or state.capture_screenshots):
+            assert state.open_page is not None and site is not None
+            page = await state.open_page()
+            error = await _open_search(page, site, query, timeout_ms)
+            if error is not None:
+                return {
+                    "query_ref": query_ref,
+                    "status": (
+                        "search_result_changed" if error == "exact_match_not_found" else error
+                    ),
+                }
+        if http_transfer and state.client is not None:
+            # A row without a verified attachment cannot mask a later valid one.
+            usable = [
+                candidate
+                for candidate in matches
+                if type(position := candidate["position"]) is int
+                and position in state.client.downloads
+            ]
+            if usable:
+                matches = _distinct_sizes(usable, state.client.downloads)
+        for chosen in matches:
+            result: dict[str, object]
+            pos = chosen["position"]
+            target = (
+                state.client.downloads.get(pos)
+                if status == "ok" and state.client and type(pos) is int
+                else None
+            )
+            if http_transfer and target is None:
+                if retries.attempts:
+                    continue
+                return {"query_ref": query_ref, "status": "download_control_missing"}
+            if should_download and retries.tried(site, chosen, target):
+                continue
+            if http_transfer:
+                assert state.client is not None and site is not None and target is not None
+                retries.attempts += 1
+                try:
+                    saved = await _asyncio.to_thread(
+                        _save_http,
+                        state.client,
+                        site,
+                        target,
+                        dict(chosen, requested_artist=artist, requested_title=title),
+                        download_dir,
+                        max_bytes,
+                        timeout_ms / 1000,
+                        state.expected_seconds,
+                    )
+                except _CorruptAudio as failure:
+                    retries.corrupt += 1
+                    state.action(
+                        f"queue={queue_position} query_ref={query_ref} "
+                        f"corrupt_rejected={pos} count={retries.corrupt}"
+                    )
+                    miss_code = str(failure)
+                    if retries.attempts >= _MAX_CANDIDATE_ATTEMPTS:
+                        return {"query_ref": query_ref, "status": miss_code}
+                    continue
+                except _transfer.TransferError as failure:
+                    result = {"query_ref": query_ref, "status": str(failure)}
+                else:
+                    return _download_receipt(saved, state, query_ref, queue_position, chosen)
+            else:
+                if (
+                    status == "ok" and (should_download or state.capture_screenshots)
+                ) or retries.conflicts:
+                    # Check the live row again after each rejected download.
+                    visible = await _extract_candidates(page, result_limit, site=site)
+                    verified = _confirmed_row(chosen, visible)
+                    if verified is None:
+                        return {"query_ref": query_ref, "status": "search_result_changed"}
+                    chosen = verified
+                    if retries.conflicts and not chosen.get("download_available"):
+                        continue
+                if should_download:
+                    retries.attempts += 1
+                result = await _complete_match(
+                    page=page,
+                    state=state,
+                    query_ref=query_ref,
+                    queue_position=queue_position,
+                    match=chosen,
+                    download_dir=download_dir,
+                    timeout_ms=timeout_ms,
+                    max_bytes=max_bytes,
+                    should_download=should_download,
+                    site=site,
+                )
+            if http_transfer and result["status"] == "reference_duration_mismatch":
+                # The rounded card was in range, but the verified file was not.
+                state.action(
+                    f"queue={queue_position} query_ref={query_ref} duration_rejected={pos}"
+                )
+                if not retries.corrupt and not retries.conflicts:
+                    miss_code = "reference_duration_mismatch"
+                if retries.attempts >= _MAX_CANDIDATE_ATTEMPTS:
+                    return {"query_ref": query_ref, "status": miss_code}
+                continue
+            if result["status"] not in ("recording_tags_conflict", "acoustic_conflict"):
+                return result
+            retries.conflicts += 1
+            reason = "acoustic" if result["status"] == "acoustic_conflict" else "tag"
+            state.action(
+                f"queue={queue_position} query_ref={query_ref} "
+                f"{reason}_rejected={pos} count={retries.conflicts}"
+            )
+            if not retries.corrupt:
+                miss_code = str(result["status"])
+            if retries.attempts >= _MAX_CANDIDATE_ATTEMPTS:
+                return {"query_ref": query_ref, "status": miss_code}
+    return {"query_ref": query_ref, "status": miss_code}
+
+
+def _confirmed_row(chosen: _http.Row, visible: list[_http.Row]) -> _http.Row | None:
+    for row in visible:
+        if all(
+            row.get(key) == chosen.get(key)
+            for key in ("position", "artist", "title", "duration_seconds")
+        ):
+            return row
+    return None
 
 
 async def _open_search(page: _Any, site: _SearchSite, query: str, timeout_ms: float) -> str | None:
@@ -633,6 +1041,8 @@ async def _open_search(page: _Any, site: _SearchSite, query: str, timeout_ms: fl
         )
         if response is None or page.url != url:
             return "result_structure_unsupported"
+        if response.status in {401, 403, 429}:
+            return "search_access_restricted"
         if site.query_in_path and response.status == 404:
             return "exact_match_not_found"
         if response.status >= 400:
@@ -773,46 +1183,20 @@ async def _complete_match(
     state: _RunState,
     query_ref: str,
     queue_position: int,
-    artist: str,
-    title: str,
-    candidates: list[dict[str, object]],
+    match: _http.Row,
     download_dir: _Path,
-    result_limit: int,
     timeout_ms: float,
     max_bytes: int,
     should_download: bool,
     site: _SearchSite | None,
 ) -> dict[str, object]:
-    if state.candidate_sink is not None:
-        state.candidate_sink.extend(candidates)
-    state.action(
-        f"queue={queue_position} query_ref={query_ref} scanned={len(candidates)} "
-        f"limit={result_limit}"
-    )
-    if not candidates:
-        return {"query_ref": query_ref, "status": "result_structure_unsupported"}
-
-    matches = []
-    for candidate in candidates:
-        if _candidate_matches(
-            {"artist": candidate["artist"], "track": candidate["title"]},
-            artist=artist,
-            title=title,
-        ):
-            matches.append(candidate)
-    if not matches:
-        return {"query_ref": query_ref, "status": "exact_match_not_found"}
-
-    # The provider can return duplicate rows with the same exact title and
-    # artist. Its ranked order is deterministic, so select the earliest exact
-    # match within the user-requested result window.
-    match = matches[0]
     raw_position = match["position"]
     if not isinstance(raw_position, int):
         return {"query_ref": query_ref, "status": "result_structure_unsupported"}
     position = raw_position
     state.action(f"queue={queue_position} query_ref={query_ref} exact_match_position={position}")
-    await _screenshot(page, state, "exact_match")
+    if page is not None:
+        await _screenshot(page, state, "exact_match")
     if not should_download:
         state.action(f"queue={queue_position} query_ref={query_ref} dry_run_no_download")
         return {"query_ref": query_ref, "status": "matched", "position": position}
@@ -844,7 +1228,15 @@ async def _complete_match(
             if failure is not None:
                 state.final({"error": "download_failed", "query_ref": query_ref})
                 raise _HitmoError("download_failed")
-            saved_path = await _save_download(transfer, download_dir, max_bytes=max_bytes)
+            saved_path = await _save_download(
+                transfer,
+                download_dir,
+                max_bytes=max_bytes,
+                reference=state.expected_seconds,
+                match=match,
+            )
+    except _RecordingMismatch as error:
+        return {"query_ref": query_ref, "status": str(error)}
     except _PlaywrightTimeoutError as error:
         await _cancel_transfer(transfer)
         state.final({"error": "download_event_timeout", "query_ref": query_ref})
@@ -861,6 +1253,101 @@ async def _complete_match(
         for popup in popups:
             with _contextlib.suppress(_PlaywrightError):
                 await popup.close()
+    return _download_receipt(saved_path, state, query_ref, queue_position, match)
+
+
+def _save_http(
+    client: _http.SearchClient,
+    site: _SearchSite,
+    target: _http.Download,
+    match: _http.Row,
+    directory: _Path,
+    max_bytes: int,
+    timeout: float,
+    expected: float | None,
+) -> _Path:
+    duration = match.get("duration_seconds")
+    if type(duration) is not int or duration <= 0:
+        raise _transfer.TransferError("download_duration_invalid")
+    try:
+        with _tempfile.TemporaryDirectory(prefix=".hitmo-", dir=directory) as tmp:
+            staged = _Path(tmp) / "track.mp3"
+            full_title = match.get("verify_title")
+            credits = None
+            if match.get("artist") and match.get("title"):
+                credits = (
+                    str(match.get("verify_artist", match["artist"])),
+                    str(full_title or match["title"]),
+                )
+            digest = _transfer.fetch(
+                client.session, site.origin, target, staged, max_bytes, timeout, credits
+            )
+            details = staged.lstat()
+            if not _stat.S_ISREG(details.st_mode) or not 1 <= details.st_size <= max_bytes:
+                raise _transfer.TransferError("downloaded_content_invalid")
+            with staged.open("rb") as source:
+                header = source.read(10)
+            if not (header.startswith(b"ID3") or _looks_like_mpeg_audio_frame(header)):
+                raise _CorruptAudio("downloaded_content_invalid")
+            if _transfer.remove_incomplete_lyrics_header(staged, details.st_size, header):
+                digest = _content_sha256(staged)
+            # The verifier checks the streaming digest against its private copy.
+            # Keep the independent published-file and queue receipt checks.
+            actual = _audio_duration(staged, expected_seconds=duration)
+            alternate = (
+                expected
+                if match.get("verify_duration") and expected and abs(actual - expected) > 2
+                else None
+            )
+            if alternate is not None and abs(actual - alternate) > 4:
+                raise _RecordingMismatch("reference_duration_mismatch")
+            _check_recording(staged, actual, None if alternate else expected, full_decode=True)
+            if credits is None:
+                raise _RecordingMismatch("recording_tags_conflict")
+            if isinstance(full_title, str):
+                _confirm_full_title(staged, str(match["artist"]), full_title)
+            _check_tags(staged, *credits)
+            proof = _check_candidate(
+                staged,
+                str(match.get("requested_artist", match["artist"])),
+                str(match.get("requested_title", match["title"])),
+                actual,
+                "hitmo",
+                digest=digest,
+                duration_reference=alternate,
+            )
+            check = _current_check.get()
+            if alternate and (not proof or not check or not check.allow_alternate):
+                raise _RecordingMismatch("reference_duration_mismatch")
+            if check and _os.environ.get(_EXCHANGE):
+                # Full decode passed and the independent verifier confirmed the
+                # streaming SHA-256. The queue hashes published bytes again.
+                check.decoded = digest
+                check.evidence = proof
+            with staged.open("r+b") as handle:
+                _os.fsync(handle.fileno())
+            _sync_directory(staged.parent)
+            name = _safe_filename(f"{match['artist']} - {match['title']}")[:220]
+            return _publish_exclusive(staged, directory, f"{name}.mp3")
+    except _RecordingMismatch as error:
+        raise _transfer.TransferError(str(error)) from None
+    except ValueError as error:
+        # A decoder rejecting bytes is candidate-specific. Broken tools, timeouts,
+        # HTTP errors and access restrictions must not trigger more transfers.
+        if (
+            isinstance(error.__cause__, _subprocess.CalledProcessError)
+            or str(error) == "recording_probe_invalid"
+            or (str(error) == "audio_duration_invalid" and isinstance(error.__cause__, ValueError))
+        ):
+            raise _CorruptAudio("downloaded_content_invalid") from None
+        raise _transfer.TransferError("downloaded_content_invalid") from None
+    except OSError:
+        raise _HitmoError("download_publish_failed") from None
+
+
+def _download_receipt(
+    saved_path: _Path, state: _RunState, query_ref: str, queue_position: int, match: _http.Row
+) -> dict[str, object]:
     try:
         digest = _content_sha256(saved_path)
     except OSError as error:
@@ -873,11 +1360,11 @@ async def _complete_match(
     return {
         "query_ref": query_ref,
         "status": "downloaded",
-        "position": position,
+        "position": match["position"],
         "file_ref": file_ref,
         "expected_duration_seconds": match.get("duration_seconds"),
         "content_sha256": digest,
-        "matched_title": match.get("title"),
+        "matched_title": match.get("verify_title", match.get("title")),
         "matched_artist": match.get("artist"),
     }
 
@@ -1064,6 +1551,8 @@ async def _save_download(
     download_dir: _Path,
     *,
     max_bytes: int,
+    reference: float | None = None,
+    match: _http.Row | None = None,
 ) -> _Path:
     suggested = _safe_filename(transfer.suggested_filename)
     temporary = download_dir / f".{_uuid.uuid4().hex}.part"
@@ -1081,7 +1570,31 @@ async def _save_download(
         size = temporary.stat().st_size
         if size <= 0 or size > max_bytes or not _looks_like_audio(temporary):
             raise _HitmoError("downloaded_content_invalid")
-        destination = _publish_exclusive(temporary, download_dir, suggested)
+        with _tempfile.TemporaryDirectory(prefix=".hitmo-", dir=download_dir) as tmp:
+            staged = _Path(tmp) / "track.mp3"
+            temporary.rename(staged)
+            try:
+                receipt = await _asyncio.to_thread(_audio_receipt, _Path(tmp), max_bytes=max_bytes)
+                await _asyncio.to_thread(
+                    _check_recording, staged, _cast(float, receipt["duration_seconds"]), reference
+                )
+                if match is not None:
+                    await _asyncio.to_thread(
+                        _check_tags, staged, str(match["artist"]), str(match["title"])
+                    )
+                    await _asyncio.to_thread(
+                        _check_candidate,
+                        staged,
+                        str(match["artist"]),
+                        str(match["title"]),
+                        _cast(float, receipt["duration_seconds"]),
+                        "hitmo",
+                    )
+            except _RecordingMismatch:
+                raise
+            except (_PlaylistDownloadError, ValueError) as error:
+                raise _HitmoError("downloaded_content_invalid") from error
+            destination = _publish_exclusive(staged, download_dir, suggested)
     except (OSError, _PlaywrightError) as error:
         raise _HitmoError("download_publish_failed") from error
     finally:
@@ -1268,9 +1781,9 @@ def _build_parser() -> _argparse.ArgumentParser:
     parser.add_argument(
         "--result-limit",
         type=int,
-        choices=range(1, 6),
+        choices=range(1, _SEARCH_LIMIT + 1),
         default=5,
-        help="Inspect only this many leading track rows (1-5).",
+        help="Limit search previews and CDP to 1-20 rows. HTTP downloads scan the full page.",
     )
     parser.add_argument(
         "--timeout-seconds",
@@ -1304,9 +1817,9 @@ def _build_parser() -> _argparse.ArgumentParser:
     )
     parser.add_argument(
         "--browser",
-        choices=("firefox", "edge", "cdp"),
-        default="firefox",
-        help="Browser mode; cdp attaches to an existing loopback Chromium endpoint.",
+        choices=("http", "firefox", "edge", "cdp"),
+        default="http",
+        help="Default http requires no browser. Other modes opt into a browser transfer.",
     )
     parser.add_argument(
         "--cdp-endpoint",

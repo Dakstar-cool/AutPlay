@@ -43,7 +43,8 @@ def test_external_network_and_native_hls_fallback_fail_before_ffmpeg_starts(
 def test_both_workers_apply_and_restore_socks_guard_even_on_failure(monkeypatch, worker):
     original = ExternalFD.real_download
 
-    def acquire(request):
+    def acquire(request, session=None):
+        assert request["proxy_url"] == PROXY
         assert ExternalFD.real_download is not original
         raise OSError("fixture failure")
 

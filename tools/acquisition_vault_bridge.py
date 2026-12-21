@@ -22,6 +22,7 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -148,7 +149,9 @@ def read_receipt(path: Path, root: Path) -> Receipt:
     labels = [title, fields["album"]]
     if isinstance(native_fields, dict):
         labels.extend([native_fields.get("title"), native_fields.get("album")])
-    reasons = track_review_reasons(seconds, *labels)
+    reasons = track_review_reasons(
+        seconds, *labels, reference=item.get("expected_duration_seconds")
+    )
     if doc["provider"] == "yt_dlp" and (
         not isinstance(native_fields, dict)
         or not all(native_fields.get(key) for key in ("title", "artist", "album"))
@@ -286,11 +289,31 @@ class Backend:
         from autplay.adapters.postgresql.models import ImportEntryRow, LibraryEntryRow, UserTrackRefRow
         from autplay.application.sync import _acquire_sync_owner_publish_lock
         from autplay.application.vault_names import project_owner_names
+        from autplay.adapters.postgresql.recording_upgrade import UpgradeReview, route
         from sqlalchemy import select
 
         state = dict(checkpoint)
-        if "import_id" not in state:
+        directory = os.environ.get("AUTPLAY_ACOUSTIC_STATE")
+        acoustic = Path(directory) if directory and not preservation else None
+        if "import_id" not in state and "recording_id" not in state:
             verify_audio(receipt)
+            if not preservation and not receipt.policy_reasons:
+                # The verifier finishes asynchronously. Never create an import
+                # or a library entry while evidence for this file is pending.
+                if acoustic and review_pending(acoustic, receipt.sha256):
+                    return {**state, "state": "VERIFYING"}
+                try:
+                    with self.sessions() as session:
+                        target = route(
+                            session, self.owner, self.device, json.loads(receipt.payload)[0],
+                            receipt.sha256, receipt.byte_size, acoustic,
+                        )
+                except UpgradeReview as error:
+                    raise ReceiptError(str(error)) from error
+                if target:
+                    if target["state"] == "PUBLISHED":
+                        target["published_at"] = time.time()
+                    return {**state, **target}
             result = self.imports.start(
                 self.principal,
                 payload=receipt.payload,
@@ -299,8 +322,8 @@ class Backend:
                 mode="LIBRARY_ONLY",
             )
             return {**state, "import_id": str(result.import_job_id), "state": "IMPORTING"}
-        import_id = UUID(state["import_id"])
         if "recording_id" not in state:
+            import_id = UUID(state["import_id"])
             report = self.imports.report(self.principal, import_id)
             if report.state in {"FAILED", "CANCELLED", "DEAD_LETTER"}:
                 raise ReceiptError("import_failed")
@@ -412,18 +435,39 @@ class Backend:
                 or committed.audio_variant_id is None
             ):
                 raise ReceiptError("committed_upload_mismatch")
-            # Only the verified result of this owned upload can supply a new selection.
-            # Existing canonical choices are preserved; DB enforces recording identity.
-            session.execute(
-                insert(RecordingCanonicalVariantRow)
-                .values(
-                    recording_id=committed.target_recording_id,
-                    audio_variant_id=committed.audio_variant_id,
-                    policy_version="preservation-verified-upload-v1" if preservation else "acquisition-verified-upload-v1",
-                    reason={"upload_session_id": str(upload_id)},
+            if acoustic:
+                from autplay.adapters.postgresql.recording_reference import promote
+
+                item = json.loads(receipt.payload)[0]
+                if review_pending(acoustic, receipt.sha256):
+                    return {**state, "state": "INGESTING"}
+                if not receipt.policy_reasons:
+                    promote(session, committed.audio_variant_id, acoustic, receipt.sha256,
+                            item["artist"], item["title"])
+            if "previous_variant_id" in state and not preservation:
+                from autplay.adapters.postgresql.recording_upgrade import upgrade
+
+                try:
+                    state["quality_decision"] = upgrade(
+                        session, owner=self.owner, device=self.device,
+                        recording=committed.target_recording_id, ref=UUID(state["ref_id"]),
+                        library=UUID(state["library_id"]), variant=committed.audio_variant_id,
+                        upload=upload_id, digest=receipt.sha256, size=receipt.byte_size,
+                        fields=json.loads(receipt.payload)[0], acoustic=acoustic,
+                    )
+                except UpgradeReview as error:
+                    raise ReceiptError(str(error)) from error
+            else:
+                session.execute(
+                    insert(RecordingCanonicalVariantRow)
+                    .values(
+                        recording_id=committed.target_recording_id,
+                        audio_variant_id=committed.audio_variant_id,
+                        policy_version="preservation-verified-upload-v1" if preservation else "acquisition-verified-upload-v1",
+                        reason={"upload_session_id": str(upload_id)},
+                    )
+                    .on_conflict_do_nothing(index_elements=[RecordingCanonicalVariantRow.recording_id])
                 )
-                .on_conflict_do_nothing(index_elements=[RecordingCanonicalVariantRow.recording_id])
-            )
             session.commit()
         variant = self.vault.resolve_playback_variant(self.principal, UUID(state["ref_id"]))
         with self.sessions() as session:
@@ -445,16 +489,21 @@ class Backend:
             if ref is None or ref.user_id != self.owner or ref.recording_id != UUID(state["recording_id"]):
                 raise ReceiptError("import_ref_missing")
             project_owner_names(session, ref, ref.recording_id)
-            if row.availability_status != "VAULT":
+            event_id = uuid5(NAMESPACE_URL, f"acquisition-library:{self.owner}:{receipt.identity}")
+            changed = (
+                state.get("quality_decision") in {"upgraded", "replayed"}
+                and session.scalar(
+                    select(SyncEventRow.event_id).where(SyncEventRow.event_id == event_id)
+                ) is None
+            )
+            if row.availability_status != "VAULT" or changed:
                 row.availability_status = "VAULT"
                 row.row_version += 1
                 row.updated_at = datetime.now(UTC)
             session.execute(
                 insert(SyncEventRow)
                 .values(
-                    event_id=uuid5(
-                        NAMESPACE_URL, f"acquisition-library:{self.owner}:{receipt.identity}"
-                    ),
+                    event_id=event_id,
                     user_id=self.owner,
                     origin_device_id=None,
                     event_type="LIBRARY_ENTRY_UPSERTED",
@@ -555,19 +604,48 @@ def select_work(receipts: dict[str, Receipt], checkpoints: dict[str, Any], limit
             )
         )
     )
-    return [
-        r.identity
-        for r in sorted(
-            pending,
-            key=lambda r: (
-                checkpoints.get(r.identity, {}).get("state") == "PUBLISHED",
-                -(r.completed_at_ns or r.path.stat().st_mtime_ns),
-            ),
-        )[:limit]
-    ]
+    from autplay.domain.import_identity import normalize_text
+
+    # The first import must have a playable canonical variant before a second
+    # encode can attempt reuse. Keep unrelated tracks running concurrently.
+    ordered = sorted(
+        pending,
+        key=lambda r: (
+            checkpoints.get(r.identity, {}).get("state") == "PUBLISHED",
+            -(r.completed_at_ns or r.path.stat().st_mtime_ns),
+        ),
+    )
+    slots: dict[tuple[str, ...], Receipt] = {}
+    for receipt in ordered:
+        if not receipt.payload:
+            identity: tuple[str, ...] = (receipt.identity,)
+        else:
+            labels = json.loads(receipt.payload)[0]
+            identity = (normalize_text(labels["artist"]), normalize_text(labels["title"]))
+        current = slots.get(identity)
+        if current is None or (
+            current.identity not in checkpoints and receipt.identity in checkpoints
+            and checkpoints[receipt.identity].get("state") != "PUBLISHED"
+        ):
+            slots[identity] = receipt
+    return [r.identity for r in list(slots.values())[:limit]]
+
+
+def review_pending(acoustic: Path, digest: str) -> bool:
+    if (acoustic / "reviews" / (digest + ".json")).is_file():
+        return False
+    for pending in (acoustic / "pending").glob("candidate-*/job.json"):
+        try:
+            if json.loads(pending.read_bytes())["sha256"] == digest:
+                return True
+        except FileNotFoundError:
+            continue
+    return False
 
 
 def metadata_pending(receipt: Receipt, checkpoint: dict[str, Any]) -> bool:
+    if checkpoint.get("quality_decision") in {"identical", "kept"}:
+        return False
     if checkpoint.get("metadata_sha256") != receipt.metadata_sha256:
         return True
     return checkpoint.get("metadata_state") not in {"SCHEDULED", "FAILED"}
@@ -667,21 +745,28 @@ class PlaylistCatalogPublisher:
         self.backend.authorize()
         return self.provider.search(query)
 
+    def search_favorites(self, query):
+        self.backend.authorize()
+        return self.provider.search_favorites(query)
+
     def acquire(
         self, candidate, context, *, supplemental, original_guard=None,
-        release_recording_mbid: str | None = None,
+        release_recording_mbid: str | None = None, exclude_covers: bool = False,
     ):
         from autplay.adapters.internet_music import InternetMusicProviderError
         from autplay.application.playlist_vault import catalog_match, in_vault
         from autplay.adapters.postgresql.shared_catalog import publish_bridge_catalog, PUBLISHED_AUDIO
         from autplay.domain.import_identity import normalize_text
         from autplay.domain.jobs import RetryableJobError, TerminalJobError
+        from autplay.domain.music_variations import cover_evidence
         from autplay.domain.resource_admission import ResourceAdmissionError
         from autplay.domain.vault import VaultError
         from sqlalchemy import text
         from sqlalchemy.exc import OperationalError
 
         artist, title = candidate["artist"], candidate["title"]
+        if exclude_covers and cover_evidence(candidate):
+            return None
         identity = json.dumps([normalize_text(artist), normalize_text(title)], ensure_ascii=False)
         lock_key = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], signed=True)
         # A session lock also serializes publishers using different staging directories.
@@ -714,7 +799,10 @@ class PlaylistCatalogPublisher:
                     with tempfile.TemporaryDirectory(dir=self.root) as scratch:
                         staged = Path(scratch) / key
                         try:
-                            self._download(staged, candidate, original=bool(original_guard))
+                            self._download(
+                                staged, candidate, original=bool(original_guard),
+                                exclude_covers=exclude_covers,
+                            )
                         except InternetMusicProviderError as error:
                             if error.retryable:
                                 raise RetryableJobError(error.code) from error
@@ -732,6 +820,10 @@ class PlaylistCatalogPublisher:
                         raise RetryableJobError("playlist_publisher_stopping")
                     if receipt is None:
                         receipt = read_receipt(work / "receipt.json", self.root)
+                        if exclude_covers:
+                            fields = (receipt.source_metadata or {}).get("fields") or {}
+                            if cover_evidence(fields):
+                                return None
                         if receipt.policy_reasons:
                             if supplemental:
                                 return None
@@ -790,12 +882,13 @@ class PlaylistCatalogPublisher:
             finally:
                 lock.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
 
-    def _download(self, work, candidate, *, original=False):
+    def _download(self, work, candidate, *, original=False, exclude_covers=False):
         from autplay.adapters.filesystem.provider_child import read_source_metadata
         from autplay.adapters.media.tools import FfprobeInspector
 
         directory = work / "yt_dlp"
-        path = self.provider.download(candidate["candidate_id"], directory)
+        download = self.provider.download_favorite if exclude_covers else self.provider.download
+        path = download(candidate["candidate_id"], directory)
         with path.open("rb") as audio:
             digest = hashlib.file_digest(audio, "sha256").hexdigest()
         detail = FfprobeInspector("ffprobe").inspect(path, single_audio=True)
@@ -836,10 +929,13 @@ def playlist_worker(backend, root, stop, watcher, release_config=None):
     handler = PlaylistVaultHandler(backend.sessions, publisher.search, publisher.acquire)
     handlers = {
         key: handler for key in (
-            COLLECTION_TRACK, FAVORITES_PLAN, FAVORITES_ARTIST, PLAYLIST_TRACK, PLAYLIST_ARTIST,
+            COLLECTION_TRACK, FAVORITES_PLAN, PLAYLIST_TRACK, PLAYLIST_ARTIST,
             PLAYLIST_PLAN,
         )
     }
+    handlers[FAVORITES_ARTIST] = PlaylistVaultHandler(
+        backend.sessions, publisher.search_favorites, partial(publisher.acquire, exclude_covers=True)
+    )
     release_worker = None
     if release_config is not None:
         from autplay.adapters.postgresql.popular_releases import PostgresPopularReleaseQueue

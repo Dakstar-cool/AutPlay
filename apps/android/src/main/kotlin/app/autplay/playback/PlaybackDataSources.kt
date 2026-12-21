@@ -123,7 +123,8 @@ object PlaybackMediaSourceFactory {
         val measured = object : androidx.media3.exoplayer.source.MediaSource.Factory by delegate {
             override fun createMediaSource(mediaItem: androidx.media3.common.MediaItem): androidx.media3.exoplayer.source.MediaSource {
                 val config = mediaItem.localConfiguration
-                val loudness = config?.tag as? ServerLoudness
+                val measurements = config?.tag as? PlaybackMeasurements
+                val loudness = measurements?.gain ?: config?.tag as? ServerLoudness
                 if (config?.uri?.scheme == AndroidPlaybackSourceResolver.VAULT_SCHEME) {
                     // Recheck the paused buffer before a large progressive read crosses a cache gap.
                     val extractors = loudness?.let { MeasuredAudioExtractors(it, streamCache) }
@@ -132,10 +133,12 @@ object PlaybackMediaSourceFactory {
                         .setContinueLoadingCheckIntervalBytes(16 * 1024)
                         .setLoadErrorHandlingPolicy(PlaybackLoadErrorPolicy())
                         .createMediaSource(mediaItem)
+                        .withPlaybackWindow(measurements?.window)
                 }
-                if (loudness == null) return delegate.createMediaSource(mediaItem)
+                if (loudness == null) return delegate.createMediaSource(mediaItem).withPlaybackWindow(measurements?.window)
                 return DefaultMediaSourceFactory(routing, MeasuredAudioExtractors(loudness))
                     .setLoadErrorHandlingPolicy(PlaybackLoadErrorPolicy()).createMediaSource(mediaItem)
+                    .withPlaybackWindow(measurements?.window)
             }
         }
         val reporting = onTimeline?.let { PlaybackSourceTimelineFactory(measured, it) } ?: measured

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import shutil
 import threading
 import time
+import wave
 from pathlib import Path
 from uuid import uuid4
 
@@ -49,6 +51,25 @@ def setup_queue(tmp_path: Path, text: str = "Artist - Track\n") -> tuple[Path, P
     root, output = tmp_path / "queue", tmp_path / "music"
     queue.enqueue(playlist, root, output)
     return root, output
+
+
+def test_receipt_and_resume_keep_original_silent_edges(tmp_path: Path) -> None:
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        quiet = bytes(3 * 16000 * 2)
+        wav.writeframes(quiet + b"\x00\x10\x00\xf0" * (3 * 16000) + quiet)
+    source = stream.getvalue()
+    root, output = setup_queue(tmp_path)
+    provider = Provider(source)
+    first = queue.run_queue(root, providers=(provider,))
+    assert first["downloaded"] == 1
+    assert queue.run_queue(root, providers=(provider,)) == first
+    assert provider.calls == 1
+    receipt = read_json(next(output.glob("tracks/*/receipt.json")))
+    assert receipt["duration_seconds"] == 12
+    assert receipt["sha256"] == hashlib.sha256(source).hexdigest()
+    assert next(output.glob("tracks/*/*/*.wav")).read_bytes() == source
 
 
 def test_resume_deduplicates_rows_and_verifies_real_audio(tmp_path: Path, audio: bytes) -> None:

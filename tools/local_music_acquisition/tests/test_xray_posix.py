@@ -152,3 +152,32 @@ def test_docker_launcher_mounts_existing_xray_without_host_network(tmp_path, cpu
     assert any("dst=/run/secrets/xray-config.json,readonly" in arg for arg in args)
     assert all(f"--{site}-requires-proxy" in args for site in ("yt-dlp", "soundcloud", "bandcamp"))
     assert "--network" not in args and "--privileged" not in args
+    assert "--cap-add" not in args and "--cap-drop" in args
+    assert f"seccomp={tmp_path / 'seccomp.json'}" in args
+
+
+def test_http_queue_without_browser_profile(tmp_path):
+    script = Path(__file__).parents[1] / "docker" / "run-queue.sh"
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    docker.chmod(0o700)
+    playlist = tmp_path / "tracks.txt"
+    playlist.write_text("Artist - Song")
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "ACQUISITION_IMAGE": "test-image",
+        "ACQUISITION_ENABLE_HITMO": "1",
+        "ACQUISITION_ENABLE_SOUNDCLOUD": "1",
+        "ACQUISITION_ENABLE_BANDCAMP": "0",
+    }
+    args = subprocess.check_output(
+        ["bash", script, playlist, tmp_path / "queue", tmp_path / "music"],
+        text=True,
+        env=env,
+        timeout=5,
+    ).splitlines()
+    assert "--hitmo-rights-confirmed" in args and "--soundcloud-rights-confirmed" in args
+    assert "--enable-soundcloud" in args and "--disable-yt-dlp" in args
+    assert "--enable-bandcamp" not in args
+    assert "--cap-add" not in args and "--hitmo-cdp-endpoint" not in args
+    assert not any(arg.startswith("seccomp=") for arg in args)

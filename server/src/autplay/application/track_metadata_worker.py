@@ -70,9 +70,11 @@ class TrackMetadataHandler:
         audio: MetadataAudioTarget | None,
         freeze_renewals: Callable[[], None],
         acoustid_key: str = "",
+        acoustid_user_key: str = "",
     ) -> None:
         self.service, self.work, self.provider = service, work, provider
         self.audio, self.freeze_renewals, self.acoustid_key = audio, freeze_renewals, acoustid_key
+        self.acoustid_user_key = acoustid_user_key
 
     def __call__(self, context: JobExecutionContext, lease: JobLease) -> None:
         ref_id = UUID(str(lease.payload["user_track_ref_id"]))
@@ -236,6 +238,7 @@ class TrackMetadataHandler:
                 context,
                 audio_variant_id=self.audio.audio_variant_id,
                 loudness=embedded.loudness,
+                playback_window=embedded.playback_window,
                 inferred_moods=embedded.inferred_moods if analyze_audio else None,
                 catalogue_moods=(
                     "mtg_jamendo_audio",
@@ -556,6 +559,7 @@ class TrackMetadataHandler:
                     fingerprint.payload.decode("ascii"),
                     fingerprint.duration_ms // 1000,
                     self.acoustid_key,
+                    user_key=self.acoustid_user_key,
                 )
                 found: dict[str, MetadataCandidate] = {}
                 for recording in recordings:

@@ -1,14 +1,11 @@
-"""Trim long boundary silence from private download staging, keeping encoded audio packets."""
+"""Measure playback boundaries on accepted audio without rewriting it."""
 
-import json
-import math
-import os
-import subprocess
-import tempfile
 from pathlib import Path
 from statistics import median
 
-from mutagen import File as open_audio_tags
+from autplay.domain.vault import MediaValidationError
+from autplay.ports.track_metadata import PlaybackWindow
+from autplay.ports.vault import ExecutableRunner
 
 MIN_QUIET_SECONDS = 2.0
 QUIET_DB = -54
@@ -39,18 +36,23 @@ def _cut_length(quiet: float, peaks: list[tuple[float, float]]) -> float:
     return quiet - EDGE_PAD if quiet >= MIN_QUIET_SECONDS else 0.0
 
 
-def trim_download_edges(path: Path, max_bytes: int) -> bool:
-    base = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1"]
-    probe = ["ffprobe", "-v", "error", "-of", "default=nk=1:nw=1", "-show_entries"]
-    sample_rate = int(
-        subprocess.check_output(
-            [*probe, "stream=sample_rate", "-select_streams", "a:0", str(path)],
-            text=True,
-            timeout=20,
-        )
-    )
+def _edges(
+    runner: ExecutableRunner, path: Path, sample_rate: int, offset_ms: int, span_ms: int
+) -> tuple[float, float]:
+    # Use short decoded windows even on hour-long files. A fully silent window
+    # supplies no safe transition point. Only a window touching EOF can set the tail.
     frame_samples = max(1, round(sample_rate * 0.02))
     args = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-threads",
+        "1",
+        *(["-ss", str(offset_ms / 1000)] if offset_ms else []),
         "-i",
         str(path),
         "-map",
@@ -58,7 +60,7 @@ def trim_download_edges(path: Path, max_bytes: int) -> bool:
         "-filter_threads",
         "1",
         "-af",
-        f"asetpts=N/SR/TB,asetnsamples=n={frame_samples}:p=0,"
+        f"atrim=duration={span_ms / 1000},asetpts=N/SR/TB,asetnsamples=n={frame_samples}:p=0,"
         f"silencedetect=n={QUIET_DB}dB:d={MIN_QUIET_SECONDS},"
         "astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,"
         "ametadata=mode=print:file=-",
@@ -68,11 +70,13 @@ def trim_download_edges(path: Path, max_bytes: int) -> bool:
         "null",
         "-",
     ]
-    scan = subprocess.run(base + args, capture_output=True, text=True, timeout=120, check=True)
+    scan = runner.run(args, timeout_seconds=15, max_output_bytes=768 * 1024)
+    if scan.returncode:
+        return 0.0, 0.0
     start, head = None, 0.0
     peaks: list[tuple[float, float]] = []
     frame_time = 0.0
-    for line in scan.stdout.splitlines():
+    for line in scan.stdout.decode("ascii").splitlines():
         if line.startswith("frame:"):
             frame_time = float(line.split("pts_time:", 1)[1])
             continue
@@ -89,14 +93,16 @@ def trim_download_edges(path: Path, max_bytes: int) -> bool:
     # The EOF notification goes to the filter log, never to an audio frame's metadata.
     times = [
         int(line[12:])
-        for line in scan.stderr.splitlines()
+        for line in scan.stderr.decode("ascii", "replace").splitlines()
         if line.startswith("out_time_us=") and line[12:].isdigit()
     ]
     if not times:
-        return False
+        return 0.0, 0.0
     duration = times[-1] / 1_000_000
+    if abs(duration * 1000 - span_ms) > 150:
+        return 0.0, 0.0
     if start is not None and start <= 0:
-        return False  # An entirely quiet file has no boundary with audible content.
+        return 0.0, 0.0  # An entirely quiet file has no boundary with audible content.
     head = _cut_length(head, peaks)
     tail_cut = 0.0
     if start is not None and duration - start >= MIN_QUIET_SECONDS:
@@ -108,90 +114,26 @@ def trim_download_edges(path: Path, max_bytes: int) -> bool:
             reverse_peaks.append((duration - end, db))
             end = t
         tail_cut = _cut_length(duration - start, reverse_peaks)
-    keep = duration - head - tail_cut
-    if (not head and not tail_cut) or keep <= 0:
-        return False
-    info = json.loads(
-        subprocess.check_output(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-of",
-                "json",
-                "-show_entries",
-                "format=format_name:stream=index:stream_disposition=attached_pic",
-                str(path),
-            ],
-            timeout=20,
-        )
-    )
-    container = info["format"]["format_name"].split(",")[0]
-    stream_map = ["-map", "0"]
-    pictures: dict[str, list[str]] = {}
-    if container == "ogg":
-        attached = [s["index"] for s in info["streams"] if s["disposition"]["attached_pic"]]
-        if attached:
-            # FFmpeg exposes Vorbis picture comments as video packets its Ogg muxer rejects.
-            original = open_audio_tags(path)
-            if original is None or original.tags is None:
-                return False
-            pictures = {
-                k: original.tags[k]
-                for k in ("metadata_block_picture", "coverart", "coverartmime")
-                if k in original.tags
-            }
-            if not (pictures.get("metadata_block_picture") or pictures.get("coverart")):
-                return False
-            for index in attached:
-                stream_map.extend(["-map", f"-0:{index}"])
-    muxer = {"mov": "mp4", "matroska": "matroska"}.get(container, container)
-    if muxer not in {"mp3", "mp4", "ogg", "wav", "flac", "aac", "matroska", "webm"}:
-        raise ValueError("download_trim_format_unsupported")
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, suffix=".trim")
-    os.close(descriptor)
-    output = Path(temporary)
+    return head, tail_cut
+
+
+def playback_window(
+    runner: ExecutableRunner, path: Path, duration_ms: int, sample_rate: object
+) -> PlaybackWindow | None:
+    """Fail open to full playback if either boundary cannot be verified."""
+    if not 2000 < duration_ms <= 3_600_000 or not isinstance(sample_rate, str | int):
+        return None
     try:
-        # Copy compressed packets and artwork. FLAC needs a new STREAMINFO sample count.
-        # Input seeking can copy the preceding Ogg page or Matroska cluster in full.
-        # Discard packets on the output timeline for these containers.
-        seek = ["-ss", str(head)]
-        source = ["-i", str(path)]
-        args = [
-            *(source + seek if muxer in {"ogg", "matroska", "webm"} else seek + source),
-            "-t",
-            str(keep),
-            *stream_map,
-            "-c",
-            "copy",
-            *(["-c:a", "flac", "-threads:a", "1"] if muxer == "flac" else []),
-            "-map_metadata",
-            "0",
-            "-f",
-            "adts" if muxer == "aac" else muxer,
-            "-fs",
-            str(max_bytes + 1),
-            "-y",
-            str(output),
-        ]
-        subprocess.run(base + args, capture_output=True, timeout=120, check=True)
-        if pictures:
-            result = open_audio_tags(output)
-            if result is None or result.tags is None:
-                return False
-            for key, values in pictures.items():
-                result.tags[key] = values
-            result.save()
-        measured = float(
-            subprocess.check_output([*probe, "format=duration", str(output)], text=True, timeout=20)
-        )
-        if (
-            not math.isfinite(measured)
-            or abs(measured - keep) > 0.15
-            or not 0 < output.stat().st_size <= max_bytes
-        ):
-            raise ValueError("download_trim_output_invalid")
-        os.replace(output, path)
-        return True
-    finally:
-        output.unlink(missing_ok=True)
+        rate = int(sample_rate)
+        if not 8000 <= rate <= 384000:
+            return None
+        if duration_ms <= 60_000:
+            head, tail = _edges(runner, path, rate, 0, duration_ms)
+        else:
+            head, _ = _edges(runner, path, rate, 0, 30_000)
+            _, tail = _edges(runner, path, rate, duration_ms - 30_000, 30_000)
+        if not head and not tail:
+            return None
+        return PlaybackWindow(round(head * 1000), duration_ms - round(tail * 1000), duration_ms)
+    except MediaValidationError, OSError, ValueError, IndexError, OverflowError:
+        return None

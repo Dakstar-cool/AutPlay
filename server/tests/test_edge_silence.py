@@ -5,10 +5,15 @@ import struct
 import subprocess
 import wave
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
-from autplay.adapters.media import edge_silence
 from mutagen import File as open_audio_tags
+
+from autplay.adapters.media import edge_silence
+from autplay.adapters.media.tools import SubprocessExecutableRunner
+from autplay.adapters.media.track_metadata import FfmpegMetadataReader
+from autplay.domain.vault import MediaToolTimeoutError
 
 RATE = 16000
 TOOLS = pytest.mark.skipif(
@@ -16,12 +21,33 @@ TOOLS = pytest.mark.skipif(
 )
 
 
-def test_operator_downloads_use_the_same_trim() -> None:
-    operator = (
-        Path(__file__).resolve().parents[2]
-        / "tools/local_music_acquisition/src/local_music_acquisition/edge_silence.py"
-    )
-    assert operator.read_text() == Path(edge_silence.__file__).read_text()
+def test_optional_scan_timeout_preserves_full_audio_and_original_duration(tmp_path: Path) -> None:
+    path = tmp_path / "accepted.wav"
+    path.write_bytes(b"accepted content")
+    runner = Mock()
+    runner.run.side_effect = MediaToolTimeoutError()
+    assert edge_silence.playback_window(runner, path, 180000, "44100") is None
+    runner.run.assert_called_once()
+    assert path.read_bytes() == b"accepted content"
+
+
+@TOOLS
+@pytest.mark.parametrize("silent", [True, False])
+def test_long_original_with_bounded_edge_scans(tmp_path: Path, silent: bool) -> None:
+    path = tmp_path / "long.wav"
+    quiet = bytes(2 * RATE * 3)
+    middle = bytes(2 * RATE * 65) if silent else b"\x00\x10" * (65 * RATE)
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+        wav.writeframes(quiet + middle + quiet)
+    before = path.read_bytes()
+    window = edge_silence.playback_window(SubprocessExecutableRunner(), path, 71000, RATE)
+    assert path.read_bytes() == before
+    if silent:
+        assert window is None
+    else:
+        assert window is not None
+        assert (window.start_ms, window.end_ms) == (2880, 68120)
 
 
 @TOOLS
@@ -56,12 +82,16 @@ def test_boundaries_keep_fades_and_interior_pause(
         wav.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
         wav.writeframes(b"".join(source))
     before = path.read_bytes()
-    assert edge_silence.trim_download_edges(path, path.stat().st_size + 65536) is trim
-    if not trim:
-        assert path.read_bytes() == before
+    window = edge_silence.playback_window(
+        SubprocessExecutableRunner(), path, round(1000 * len(source) / RATE), RATE
+    )
+    assert (window is not None) is trim
+    assert path.read_bytes() == before
+    if window is None:
         return
     with wave.open(str(path), "rb") as reader:
-        audio = reader.readframes(reader.getnframes())
+        reader.setpos(round(window.start_ms * RATE / 1000))
+        audio = reader.readframes(round((window.end_ms - window.start_ms) * RATE / 1000))
     assert b"".join(center) in audio
     retained_flank = (len(audio) / (2 * RATE) - len(center) / RATE) / 2
     assert fade - 0.08 <= retained_flank <= fade + 0.24
@@ -82,13 +112,13 @@ def test_quiet_fade_and_sound_on_either_channel(tmp_path: Path) -> None:
         wav.setparams((2, 3, RATE, 0, "NONE", "not compressed"))
         wav.writeframes(b"".join(blocks + blocks[::-1]))
     before = path.read_bytes()
-    assert not edge_silence.trim_download_edges(path, len(before) + 65536)
+    assert edge_silence.playback_window(SubprocessExecutableRunner(), path, 8000, RATE) is None
     assert before == path.read_bytes()
 
 
 @TOOLS
 @pytest.mark.parametrize(("extension", "codec"), [("ogg", "libvorbis"), ("webm", "libopus")])
-def test_packet_copy_trims_actual_audio_and_keeps_vorbis_art(
+def test_measurement_preserves_original_audio_and_keeps_vorbis_art(
     tmp_path: Path, extension: str, codec: str
 ) -> None:
     path = tmp_path / ("music." + extension)
@@ -126,7 +156,11 @@ def test_packet_copy_trims_actual_audio_and_keeps_vorbis_art(
         assert original is not None and original.tags is not None
         original.tags["metadata_block_picture"] = [encoded]
         original.save()
-    assert edge_silence.trim_download_edges(path, 1000000)
+    before = path.read_bytes()
+    window = FfmpegMetadataReader(SubprocessExecutableRunner()).read(path).playback_window
+    assert window is not None
+    assert window.duration_ms == pytest.approx(5900, abs=20)
+    assert path.read_bytes() == before
     pcm = subprocess.check_output(
         [
             "ffmpeg",
@@ -145,6 +179,7 @@ def test_packet_copy_trims_actual_audio_and_keeps_vorbis_art(
             "-",
         ]
     )
+    pcm = pcm[2 * round(window.start_ms * RATE / 1000) : 2 * round(window.end_ms * RATE / 1000)]
     samples = struct.iter_unpack("<h", pcm)
     audible = [i for i, (value,) in enumerate(samples) if abs(value) > 300]
     assert 0.05 < audible[0] / RATE < 0.20

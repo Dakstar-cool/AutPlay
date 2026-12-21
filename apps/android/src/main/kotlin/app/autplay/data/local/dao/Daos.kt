@@ -9,6 +9,7 @@ import androidx.room3.Query
 import androidx.room3.Transaction
 import androidx.room3.Upsert
 import androidx.room3.Update
+import app.autplay.data.local.RECENT_WAVE_LISTENS
 import app.autplay.data.local.RECOMMENDATION_LISTENS
 import app.autplay.data.local.RECOMMENDATION_OUTCOMES
 import app.autplay.data.local.RECOMMENDATION_SEQUENCE
@@ -381,7 +382,7 @@ interface LibraryDao {
     @Query("""
         SELECT refId, started_at_ms AS startedAtMs, playedMs, origin FROM (
             SELECT local_user_track_ref_id AS refId, started_at_ms, played_ms AS playedMs, event_origin AS origin, listening_event_id
-            FROM """ + RECOMMENDATION_LISTENS + """
+            FROM """ + RECENT_WAVE_LISTENS + """
             WHERE server_profile_id = :profile AND started_at_ms > :since AND started_at_ms <= :now
             UNION ALL
             SELECT e.local_user_track_ref_id, s.active_session_started_at_ms, s.active_session_observed_played_ms,
@@ -650,7 +651,7 @@ interface LibraryDao {
         ) track
         JOIN (
             SELECT refId, max(startedAt) AS lastPlayedAtMs FROM (
-                SELECT local_user_track_ref_id AS refId, started_at_ms AS startedAt FROM """ + RECOMMENDATION_LISTENS + """
+                SELECT local_user_track_ref_id AS refId, started_at_ms AS startedAt FROM """ + RECENT_WAVE_LISTENS + """
                 WHERE server_profile_id = :profileId
                   AND local_user_track_ref_id > :after AND started_at_ms > :since AND started_at_ms <= :now
                 UNION ALL

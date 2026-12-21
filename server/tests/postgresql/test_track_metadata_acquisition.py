@@ -11,6 +11,9 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session, sessionmaker
+
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.adapters.filesystem.vault_child import ChildProtocolError
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
@@ -72,9 +75,12 @@ from autplay.domain.vault import (
     Sha256Digest,
     VerifiedStagedFile,
 )
-from autplay.ports.track_metadata import EmbeddedMetadata, MetadataProviderError, TrackLoudness
-from sqlalchemy import select, text
-from sqlalchemy.orm import Session, sessionmaker
+from autplay.ports.track_metadata import (
+    EmbeddedMetadata,
+    MetadataProviderError,
+    PlaybackWindow,
+    TrackLoudness,
+)
 
 from .test_acquisition_authority import Provider as SearchProvider
 from .test_internet_handoff import ready
@@ -1081,6 +1087,7 @@ def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
                 180000,
                 TrackLoudness(4.25, 0.12),
                 inferred_moods=("energy",),
+                playback_window=PlaybackWindow(2000, 177000, 180000),
             )
 
     provider = Provider()
@@ -1100,6 +1107,13 @@ def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
     assert view["fields"]["album"] == "Embedded" and view["album_group_v1"] is None
     assert view["provenance"]["album"]["source"] == "EMBEDDED"
     assert view["fields"]["moods"] == ["calm", "energy"]
+    assert view["playback_window_v1"] == {
+        "start_ms": 2000,
+        "end_ms": 177000,
+        "duration_ms": 180000,
+        "audio_variant_id": str(variant),
+        "sha256": (b"x" * 32).hex(),
+    }
     assert view["loudness_v1"] == {
         "gain_db": 4.25,
         "true_peak": 0.12,
@@ -1111,6 +1125,7 @@ def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
     service.apply_worker(ref_id, generation, context, audio_variant_id=uuid4())
     assert service.get(principal, ref_id)["fields"]["moods"] == ["calm"]
     assert "loudness_v1" not in service.get(principal, ref_id)
+    assert "playback_window_v1" not in service.get(principal, ref_id)
     engine.dispose()
 
 

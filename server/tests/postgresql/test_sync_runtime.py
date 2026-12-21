@@ -12,6 +12,10 @@ from uuid import UUID, uuid4
 
 import pytest
 import rfc8785
+from cryptography.hazmat.primitives.asymmetric import ec
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.orm import Session, sessionmaker
+
 from autplay.adapters.postgresql.models import (
     BootstrapSessionRow,
     BootstrapSnapshotItemRow,
@@ -34,9 +38,6 @@ from autplay.domain.recommendations import (
     RecommendationSurface,
 )
 from autplay.entrypoints.composition import build_recommendation_service
-from cryptography.hazmat.primitives.asymmetric import ec
-from sqlalchemy import create_engine, select, text
-from sqlalchemy.orm import Session, sessionmaker
 
 
 def _principal(session: Session, name: str) -> Principal:
@@ -238,8 +239,9 @@ def test_v1_bind_and_push_complete_when_bind_waits_for_the_push_cursor(
     """
     from time import monotonic
 
-    from autplay.adapters.postgresql.models import DeviceEventInboxRow, IdempotencyRecordRow
     from sqlalchemy import event as sql_events
+
+    from autplay.adapters.postgresql.models import DeviceEventInboxRow, IdempotencyRecordRow
 
     engine = create_engine(
         database_url,
@@ -664,9 +666,9 @@ def _local_recording(session: Session, owner: Principal, ref: UUID, title: str) 
         ("ORGANIC", None, 1500, True),
         ("WAVE", "MANUAL_NEXT", 0, False),
         ("WAVE", "MANUAL_NEXT", 4000, False),
-        ("WAVE", "MANUAL_NEXT", 10500, True),
-        ("WAVE", "SLEEP_TIMER", 4000, True),
-        ("WAVE", "AUTO", 15000, True),
+        ("WAVE", "MANUAL_NEXT", 10500, False),
+        ("WAVE", "SLEEP_TIMER", 4000, False),
+        ("WAVE", "AUTO", 15000, False),
     ],
 )
 def test_wheel_and_library_listens_reach_recommendation_history(

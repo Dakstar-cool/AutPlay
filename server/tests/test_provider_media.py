@@ -202,6 +202,26 @@ def test_native_sidecar_uses_same_full_extraction_as_selected_audio(
     assert provider_media.main() == 0
     monkeypatch.setattr(sys, "argv", ["provider_media", "abcdefghijk"])
     monkeypatch.setattr(provider_media, "stream_format", lambda *_: pytest.fail("blocked bytes"))
+    monkeypatch.setattr(sys, "argv", ["provider_media", "abcdefghijk", "--exclude-covers"])
+    info["album"] = "Acoustic Covers"
+    assert (
+        provider_media.main()
+        == provider_media.MEDIA_ERROR_EXIT_CODES["provider_track_policy_rejected"]
+    )
+    info["album"] = "Studio"
+    info["track"] = "Studio Song (кавер на группу)"
+    assert (
+        provider_media.main()
+        == provider_media.MEDIA_ERROR_EXIT_CODES["provider_track_policy_rejected"]
+    )
+    info["track"] = "Studio Song"
+    info["description"] = "This is my cover of another song."
+    assert (
+        provider_media.main()
+        == provider_media.MEDIA_ERROR_EXIT_CODES["provider_track_policy_rejected"]
+    )
+    del info["description"]
+    monkeypatch.setattr(sys, "argv", ["provider_media", "abcdefghijk"])
     info["album"] = "Live at Wembley"
     assert (
         provider_media.main()

@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from autplay.adapters.media.audio_mood import infer_moods
+from autplay.adapters.media.edge_silence import playback_window
 from autplay.adapters.media.tools import SubprocessExecutableRunner
 from autplay.domain.track_metadata import (
     MUZMO_PLACEHOLDER_ARTWORK_SHA256,
@@ -94,7 +95,8 @@ class FfmpegMetadataReader:
                 "-protocol_whitelist",
                 "file,pipe",
                 "-show_entries",
-                "format=duration:format_tags:stream_tags:stream=index,codec_type,width,height:stream_disposition=attached_pic",
+                "format=duration:format_tags:stream_tags:stream=index,codec_type,width,height,"
+                "sample_rate:stream_disposition=attached_pic",
                 "-of",
                 "json",
                 str(path),
@@ -144,7 +146,11 @@ class FfmpegMetadataReader:
                 if analyze_moods and duration_ms and audio_count == 1 and not fields.get("moods")
                 else ()
             )
-            return EmbeddedMetadata(fields, art, duration_ms, loudness, inferred)
+            window = None
+            if audio_count == 1 and duration_ms is not None:
+                audio = next(s for s in streams if s.get("codec_type") == "audio")
+                window = playback_window(self.runner, path, duration_ms, audio.get("sample_rate"))
+            return EmbeddedMetadata(fields, art, duration_ms, loudness, inferred, window)
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise MetadataProviderError("metadata_tags_invalid", retryable=False) from error
 

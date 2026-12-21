@@ -11,6 +11,44 @@ from autplay.adapters.internet_music import InternetMusicProvider, InternetMusic
 from autplay.domain.acquisition_policy import track_review_reasons
 
 
+def test_favorites_filter_before_limit_and_before_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
+    song = dict(
+        videoId="123456789ab",
+        title="Single",
+        resultType="song",
+        videoType="MUSIC_VIDEO_TYPE_ATV",
+        artists=[{"name": "Main"}, {"name": "Guest"}],
+        album={"name": "Album"},
+        duration_seconds=180,
+    )
+    rows = [song | {"album": {"name": "Piano Covers"}, "videoId": f"{n:011d}"} for n in range(30)]
+    rows.append(song)
+    details = dict(
+        videoId="123456789ab",
+        title="Song (cover)",
+        musicVideoType="MUSIC_VIDEO_TYPE_ATV",
+        isLiveContent=False,
+        lengthSeconds="180",
+    )
+    provider = SimpleNamespace(
+        search=lambda *a, **kw: rows,
+        get_song=lambda *_: {"videoDetails": details, "playabilityStatus": {"status": "OK"}},
+    )
+    monkeypatch.setattr(catalog, "_catalog", lambda: provider)
+    found = catalog.song_candidates("Main", favorites=True)
+    assert len(found) == 1 and found[0]["artist"] == "Main, Guest"
+    assert found[0]["_primary_artist"] == "Main" and found[0]["_album"] == "Album"
+    assert len(catalog.song_candidates("Main")) == 25
+    assert catalog.current_song_duration("123456789ab") == 180
+    assert catalog.current_song_duration("123456789ab", exclude_covers=True) is None
+    details.update(title="Single", shortDescription="Новинка! Кавер на хит группы.")
+    assert catalog.current_song_duration("123456789ab", exclude_covers=True) is None
+    assert catalog.current_song_duration("123456789ab") == 180
+    rows[:] = [song | {"description": "Originally performed by One."}]
+    assert not catalog.song_candidates("Main", favorites=True)
+    assert catalog.song_candidates("Main")
+
+
 def test_search_requires_an_available_catalog_audio_track(monkeypatch: pytest.MonkeyPatch) -> None:
     song = dict(
         videoId="123456789ab",

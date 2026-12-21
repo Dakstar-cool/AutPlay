@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 
+from autplay.adapters.postgresql.listening_context import GENERAL_LISTEN
 from autplay.application.recommendations import (
     RECOMMENDATION_MAX_SNAPSHOT_TRACKS,
     pipeline_manifest_document,
@@ -802,7 +803,7 @@ def _canonical_bytes(value: dict[str, JsonValue]) -> bytes:
         raise ValueError("recommendation persistence document is invalid") from error
 
 
-_SNAPSHOT_CATALOG_SQL = """
+_SNAPSHOT_CATALOG_SQL = f"""
 WITH portable_preferences AS (
     SELECT DISTINCT ON (ref.recording_id)
            ref.recording_id, signal.updated_at,
@@ -828,23 +829,9 @@ WITH portable_preferences AS (
                WHERE NOT excluded_from_taste AND event_origin = 'RECOMMENDED'
            ) AS recommended_play_count,
            max(started_at) FILTER (WHERE NOT excluded_from_taste) AS last_played_at
-    FROM library.listening_event listen
+    FROM library.listening_event e
     WHERE user_id = :user_id AND recording_id IS NOT NULL
-      -- A named activity owns its early manual skips. Keep ordinary history
-      -- and fully heard short tracks, even when the last action was Next.
-      AND NOT EXISTS (
-          SELECT 1 FROM sync.sync_event event
-          WHERE listen.event_origin IN ('WAVE', 'RECOMMENDED')
-            AND event.event_id = listen.listening_event_id AND event.user_id = listen.user_id
-            AND event.event_type = 'LISTENING_EVENT_RECORDED'
-            AND event.payload->'wave_activity'->>'id' IS NOT NULL
-            AND (listen.played_ms = 0 OR (
-                event.payload->'wave_activity'->>'end_reason' = 'MANUAL_NEXT'
-                AND CASE WHEN listen.track_duration_ms > 0
-                    THEN listen.played_ms * 10 < listen.track_duration_ms * 7
-                    ELSE listen.played_ms < 10000 END
-            ))
-      )
+      AND {GENERAL_LISTEN}
     GROUP BY recording_id
 ), release_metadata AS (
     SELECT DISTINCT ON (rt.recording_id)

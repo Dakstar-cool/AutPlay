@@ -117,6 +117,7 @@ _WORKER_ENV_FIELDS: Final = {
     "account_purge_enabled": "ACCOUNT_PURGE_ENABLED",
     "direct_vault_ingest_enabled": "DIRECT_VAULT_INGEST_ENABLED",
     "acoustid_client_key": "ACOUSTID_CLIENT_KEY",
+    "acoustid_user_key": "ACOUSTID_USER_KEY",
     "metadata_proxy": "METADATA_PROXY",
     "worker_cgroup_root": "WORKER_CGROUP_ROOT",
     "worker_id": "WORKER_ID",
@@ -150,11 +151,12 @@ _SECRET_FIELDS: Final = frozenset(
         "jamendo_client_id",
         "jamendo_download_proxy",
         "acoustid_client_key",
+        "acoustid_user_key",
         "metadata_proxy",
     }
 )
 _FILE_ONLY_SECRET_FIELDS: Final = frozenset(
-    {"jamendo_client_id", "acoustid_client_key", "discogs_token"}
+    {"jamendo_client_id", "acoustid_client_key", "acoustid_user_key", "discogs_token"}
 )
 
 
@@ -558,6 +560,7 @@ class WorkerSettings(_ExplicitSettings):
 
     acoustid_client_key: SecretStr = Field(default=SecretStr(""), repr=False)
     metadata_proxy: SecretStr | None = Field(default=None, repr=False)
+    acoustid_user_key: SecretStr = Field(default=SecretStr(""), repr=False)
     worker_id: str | None = Field(default=None, min_length=1, max_length=300)
     worker_cgroup_root: Path | None = None
     vault_tool_timeout_seconds: float = Field(default=60.0, ge=1.0, le=300.0)
@@ -833,6 +836,26 @@ def _merge_secret_files(
         else:
             continue
         merged[field_name] = _read_secret(secret_path)
+
+
+def audit_acoustid_keys() -> tuple[SecretStr, SecretStr]:
+    """Load only explicitly selected AcoustID files, without requiring a database."""
+    data: dict[str, object] = {}
+    try:
+        _merge_secret_files(
+            data,
+            environment=os.environ,
+            env_fields={k: v for k, v in _WORKER_ENV_FIELDS.items() if k.startswith("acoustid_")},
+            config_directory=None,
+            explicit={},
+        )
+        client = str(data.get("acoustid_client_key", ""))
+        user = str(data.get("acoustid_user_key", ""))
+        if not client or not user or client == user:
+            raise ValueError("two different keys required")
+        return SecretStr(client), SecretStr(user)
+    except ValueError, OSError:
+        raise SettingsLoadError() from None
 
 
 def _read_secret(path: Path) -> str:

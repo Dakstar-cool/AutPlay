@@ -827,13 +827,44 @@ class OfflineRecommendationRepositoryTest {
             val penalized = ActivityListening.penalty(outcome) > 0
             val recent = library.recentlyPlayedWaveRecordings(PROFILE, at - 1, at, "", 10)
             assertEquals("$reason $played/$duration", played > 0 && !penalized, recent.isNotEmpty())
-            if (reason != "MANUAL_NEXT") {
-                assertFalse(penalized)
-                val variations = library.variationOutcomes(PROFILE, at - 1, at, listOf(TRACK))
-                assertEquals(0, variations.single().skips.toInt())
-            }
+            if (reason != "MANUAL_NEXT") assertFalse(penalized)
+            assertTrue(library.variationOutcomes(PROFILE, at - 1, at, listOf(TRACK)).isEmpty())
         }
         assertEquals(null, library.preference(TRACK))
+    }
+
+    @Test fun ninetyMinutesInOneThemeDoNotBecomeGlobalFavoritesEvenAfterCompaction() = runBlocking {
+        val now = System.currentTimeMillis()
+        val history = database.historyDao()
+        val library = database.libraryDao()
+        val start = now - 90 * 60_000L
+        val sample = app.autplay.data.local.entity.ListeningEventEntity(
+            LocalId.random().value, TRACK, RECORDING, start, 180_000L, 180_000L, 1.0,
+            "WAVE", "GENERAL", null, "NONE", false, "SYNCED", now, serverProfileId = PROFILE,
+            variationSurface = "personal_wave", waveActivityId = "energy",
+            waveSessionId = LocalId.random().value, waveEndReason = "AUTO",
+        )
+        repeat(30) {
+            history.insert(sample.copy(listeningEventId = LocalId.random().value, startedAtMs = start + it * 180_000L))
+        }
+        suspend fun checkSession() {
+            assertEquals(30, history.activityListens(PROFILE, start - 1, now, "energy").size)
+            assertEquals(30, library.recentWaveListens(PROFILE, start - 1, now).size)
+            assertTrue(library.variationOutcomes(PROFILE, start - 1, now, listOf(TRACK)).isEmpty())
+            assertTrue(library.favoriteWaveRefs(PROFILE, start - 1, now, listOf(TRACK), true).isEmpty())
+            assertTrue(database.recommendationPackDao().releaseArtistActivity(PROFILE, start - 1, now).isEmpty())
+        }
+        checkSession()
+        repeat(100) {
+            history.insert(sample.copy(listeningEventId = LocalId.random().value, startedAtMs = now - it,
+                excludedFromTaste = true, waveActivityId = null, waveSessionId = null, waveEndReason = null))
+        }
+        checkSession()
+        LibraryVerticalSliceRepository(database).setPreference(
+            BINDING, LocalId(TRACK), LocalId(PREFERENCE_EVENT), "LIKED", false, null, now + 1,
+        )
+        assertEquals(RECORDING, database.recommendationPackDao().releaseArtistActivity(PROFILE, start - 1, now)
+            .single().likedTrack)
     }
 
     @Test fun namedMixRechecksExplicitEvidenceInPackLibraryAndRefill() = runBlocking {

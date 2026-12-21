@@ -12,6 +12,7 @@ from autplay.domain.acquisition_policy import track_review_reasons
 from autplay.domain.featured_artists import featured_names
 from autplay.domain.music_discovery import source_preference
 from autplay.domain.music_search import MAX_INTERNET_TRACKS
+from autplay.domain.music_variations import cover_evidence
 from autplay.domain.track_names import strip_source_site
 
 _PROVIDER_SCAN_LIMIT = 2 * MAX_INTERNET_TRACKS
@@ -29,6 +30,7 @@ def song_candidates(
     released_performance: bool = False,
     include_explicit: bool = False,
     release_details: bool = False,
+    favorites: bool = False,
 ) -> list[dict[str, Any]]:
     query = strip_source_site(query)
     if not query.strip() or track_review_reasons(
@@ -67,11 +69,15 @@ def song_candidates(
             for a in artists
             if isinstance(a, dict) and isinstance(a.get("name"), str)
         ]
-        if len(names) != len(artists) or not all(names):
+        if not names or len(names) != len(artists) or not all(names):
             # A missing guest must not turn a collaboration into a solo recording.
             continue
         artist = ", ".join(names)
         if not 1 <= len(artist) <= 500:
+            continue
+        if favorites and cover_evidence(
+            {**row, "title": title, "artist": artist, "_primary_artist": names[0]}
+        ):
             continue
         title, artist = featured_names(title, artist)
         seen.add(identity)
@@ -97,6 +103,9 @@ def song_candidates(
             )
         )
         candidates[-1]["_linked"] = linked
+        if favorites:
+            candidates[-1]["_primary_artist"] = names[0]
+            candidates[-1]["_album"] = album["name"].strip()
         if release_details:
             candidates[-1]["_album"] = album["name"].strip()
         if include_explicit and type(row.get("isExplicit")) is bool:
@@ -115,7 +124,9 @@ def song_candidates(
     return [dict(candidate, rank=rank) for rank, candidate in enumerate(candidates, 1)]
 
 
-def current_song_duration(candidate_id: str, *, released_performance: bool = False) -> int | None:
+def current_song_duration(
+    candidate_id: str, *, released_performance: bool = False, exclude_covers: bool = False
+) -> int | None:
     """A player response for this exact ID must still classify it as an audio track."""
     song = _catalog().get_song(candidate_id)
     status = song.get("playabilityStatus", {}).get("status")
@@ -131,6 +142,7 @@ def current_song_duration(candidate_id: str, *, released_performance: bool = Fal
         or not re.fullmatch(r"[0-9]{1,6}", raw)
         or not isinstance(details.get("title"), str)
         or not details["title"].strip()
+        or (exclude_covers and cover_evidence(details))
         or track_review_reasons(
             int(raw), details["title"], released_performance=released_performance
         )
@@ -147,6 +159,7 @@ if __name__ == "__main__":
                 released_performance="--released-performance" in sys.argv[2:],
                 include_explicit="--include-explicit" in sys.argv[2:],
                 release_details="--release-details" in sys.argv[2:],
+                favorites="--favorites-expansion" in sys.argv[2:],
             ),
             ensure_ascii=True,
             allow_nan=False,

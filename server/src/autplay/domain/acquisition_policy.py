@@ -5,6 +5,27 @@ import re
 import unicodedata
 
 MAX_TRACK_SECONDS = 20 * 60
+MAX_REFERENCE_SECONDS = 2 * 60 * 60
+REFERENCE_TOLERANCE = 2.0
+_LONG_COMPILATION = re.compile(
+    r"\b(?:compilation|greatest\s+hits|best\s+of|songs?\s+collection|non[\s-]*stop\s+mix"
+    r"|dj\s+set|playlist|сборник\w*|лучшие\s+(?:песни|хиты)|плейлист|микс\s+песен"
+    r"|on\s+repeat|loop(?:ed)?|зациклен\w*|на\s+повторе)\b"
+)
+
+
+def track_duration_allowed(seconds: float, reference: object = None) -> bool:
+    """Only an independently supplied duration can extend the usual limit."""
+    if 0 < seconds <= MAX_TRACK_SECONDS:
+        return True
+    return (
+        seconds > MAX_TRACK_SECONDS
+        and isinstance(reference, (int, float))
+        and not isinstance(reference, bool)
+        and 0 < reference <= MAX_REFERENCE_SECONDS
+        and abs(seconds - reference) <= REFERENCE_TOLERANCE
+    )
+
 
 _LIVE = re.compile(
     r"\b(?:live\s+(?:at|from|in|on|version|session|recording|concert|performance)\b"
@@ -87,14 +108,16 @@ def has_non_track_label(*labels: object) -> bool:
 
 
 def track_review_reasons(
-    seconds: float, *labels: object, released_performance: bool = False
+    seconds: float, *labels: object, released_performance: bool = False, reference: object = None
 ) -> tuple[str, ...]:
     reasons = []
-    if not 0 < seconds <= MAX_TRACK_SECONDS:
+    if not track_duration_allowed(seconds, reference):
         reasons.append("duration_outside_track_limit")
     texts = _normalized_labels(labels)
     if not released_performance and any(_LIVE.search(s) for s in texts):
         reasons.append("live_performance_label")
-    if any(map(_is_non_track, texts)):
+    if any(map(_is_non_track, texts)) or (
+        seconds > MAX_TRACK_SECONDS and any(_LONG_COMPILATION.search(s) for s in texts)
+    ):
         reasons.append("non_track_label")
     return tuple(reasons)

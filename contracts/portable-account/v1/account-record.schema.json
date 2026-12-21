@@ -244,7 +244,9 @@
           "additionalProperties": false,
           "required": ["id", "session_id", "metadata_revision", "end_reason"],
           "properties": {
-            "id": {"enum": ["energy", "running", "workout", "focus", "calm", "evening", "sleep", "wake_up", "happy", "sad"]},
+            "id": {"enum": ["energy", "running", "workout", "focus", "calm", "evening", "sleep", "wake_up", "happy", "sad",
+              "mix_groove_one", "mix_reading_one", "pop", "rock", "hip_hop", "electronic", "jazz", "classical",
+              "genre_other", "album_wave", "work_mode", "sleep_mode"]},
             "session_id": {
               "type": "string",
               "format": "uuid",

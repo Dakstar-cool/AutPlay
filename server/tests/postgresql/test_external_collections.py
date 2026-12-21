@@ -972,6 +972,8 @@ def test_confirmed_favorites_plan_allocates_by_unique_artist_tracks(database_url
     search = Mock(
         return_value=[
             {"title": "Favorite 0", "artist": "Leader"},
+            {"title": "Extra (кавер)", "artist": "Leader"},
+            {"title": "Extra 0", "artist": "Leader", "_album": "Piano Covers"},
             *({"title": f"Extra {index}", "artist": "Leader"} for index in range(12)),
         ]
     )
@@ -1007,6 +1009,7 @@ def test_confirmed_favorites_plan_allocates_by_unique_artist_tracks(database_url
         f"Extra {index}" for index in range(10)
     ]
     assert all(call.kwargs == {"supplemental": True} for call in acquire.call_args_list)
+    assert all("_album" not in call.args[0] for call in acquire.call_args_list)
     with sessions() as session:
         assert session.scalar(select(func.count()).select_from(UserTrackPreferenceRow)) == 19
     engine.dispose()

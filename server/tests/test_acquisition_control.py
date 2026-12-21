@@ -398,3 +398,11 @@ def test_web_track_form_requires_origin_and_csrf(tmp_path: Path) -> None:
         follow_redirects=False,
     )
     assert selected.status_code == 303 and len(control.queues(actor)) == 3
+
+
+def test_catalogue_handoff_preserves_long_track_reference() -> None:
+    recording = uuid4()
+    track = CatalogueAcquisitionTrack(recording, "Artist", "Song", None, 3_876_270)
+    assert track.line().split("\t") == [str(recording), "Artist", "Song", "", "3876270"]
+    with pytest.raises(ValueError, match="catalogue_acquisition_track_invalid"):
+        CatalogueAcquisitionTrack(recording, "Artist", "Song", None, 7_200_001).line()

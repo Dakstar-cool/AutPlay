@@ -7,9 +7,14 @@ from dataclasses import dataclass
 PROVIDER_MISS_CODES = frozenset(
     {
         "exact_match_not_found",
+        "reference_duration_mismatch",
+        "repeated_recording",
+        "recording_tags_conflict",
+        "acoustic_conflict",
         "ambiguous_match",
         "drm_protected",
         "preview_only",
+        "source_format_unsupported",
         "source_unavailable",
         "original_download_unavailable",
     }

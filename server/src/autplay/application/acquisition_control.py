@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from autplay.domain.acquisition_policy import MAX_REFERENCE_SECONDS
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.web_admin import WebActor, WebAdminError
 
@@ -67,7 +68,7 @@ class CatalogueAcquisitionTrack:
                 len(text) <= 1000 and (not text or text.isprintable())
                 for text in (self.artist, self.title, self.album or "")
             )
-            and 1 <= self.duration_ms <= 20 * 60 * 1000
+            and 1 <= self.duration_ms <= MAX_REFERENCE_SECONDS * 1000
         ):
             raise ValueError("catalogue_acquisition_track_invalid")
         return "\t".join(

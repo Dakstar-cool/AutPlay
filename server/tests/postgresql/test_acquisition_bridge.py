@@ -287,3 +287,251 @@ def test_malformed_receipt_is_isolated(tmp_path: Path, document: object) -> None
     path.write_text(json.dumps(document))
     with pytest.raises(bridge.ReceiptError):
         bridge.read_receipt(path, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("expected", "title", "reasons"),
+    [
+        (3876.27, "Internal Flight (Remastered)", ()),
+        (None, "Song", ("duration_outside_track_limit",)),
+        (3866.0, "Song", ("duration_outside_track_limit",)),
+        (3876.27, "Full Album", ("non_track_label",)),
+        (3876.27, "Song (1 hour loop)", ("non_track_label",)),
+    ],
+)
+def test_bridge_rechecks_long_track_reference_and_labels(
+    tmp_path: Path, expected: float | None, title: str, reasons: tuple[str, ...]
+) -> None:
+    folder = tmp_path / "tracks" / "test" / "soundcloud"
+    folder.mkdir(parents=True)
+    (folder / "audio.m4a").write_bytes(b"x")
+    receipt = folder.parent / "receipt.json"
+    document = {
+        "schema_version": 1,
+        "key": "test",
+        "provider": "soundcloud",
+        "filename": "audio.m4a",
+        "bytes": 1,
+        "sha256": hashlib.sha256(b"x").hexdigest(),
+        "duration_seconds": 3876.323,
+        "item": {"artist": "Artist", "title": title, "expected_duration_seconds": expected},
+    }
+    receipt.write_text(json.dumps(document), encoding="utf-8")
+    assert bridge.read_receipt(receipt, tmp_path).policy_reasons == reasons
+
+
+def test_bridge_serializes_two_encodes_but_not_unrelated_tracks(tmp_path: Path) -> None:
+    receipts = {}
+    for i, title in enumerate(("No Surprises", "Other", "No Surprises")):
+        path = tmp_path / str(i)
+        data = json.dumps([{"artist": "Radiohead", "title": title}]).encode()
+        receipts[str(i)] = bridge.Receipt(path, path, str(i), "", 1, data, (1, 0), i + 1)
+    assert bridge.select_work(receipts, {}, 8) == ["2", "1"]
+    active = {"0": {"state": "INGESTING"}}
+    assert bridge.select_work(receipts, active, 8) == ["0", "1"]
+
+
+@pytest.mark.usefixtures("internal_io_budget")
+@pytest.mark.parametrize("strict", [False, True])
+def test_owner_bridge_quality_upgrade_retains_playback_and_catalog_identity(
+    database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    strict: bool,
+) -> None:
+    import base64
+
+    from autplay.adapters.postgresql.recording_upgrade import UpgradeReview, route
+    from autplay.adapters.postgresql.shared_catalog import PUBLISHED_AUDIO, enable_bridge_catalog
+    from sqlalchemy import text
+
+    monkeypatch.setenv("AUTPLAY_DATABASE_URL", database_url)
+    monkeypatch.setenv("AUTPLAY_AUTH_SIGNING_SECRET", "test-only-auth-" * 4)
+    monkeypatch.setenv("AUTPLAY_PUBLIC_ACCESS_SOURCE_HMAC_SECRET", "test-only-source-" * 4)
+    monkeypatch.setenv("AUTPLAY_VAULT_ROOT", str(tmp_path / "vault"))
+    monkeypatch.setenv("AUTPLAY_VAULT_LOW_DISK_BYTES", "0")
+    monkeypatch.setenv("AUTPLAY_ACOUSTIC_STATE", str(tmp_path))
+    (tmp_path / "reviews").mkdir()
+    owner = uuid4()
+    engine = create_engine(database_url)
+    with Session(engine) as session:
+        session.add(UserAccountRow(user_id=owner, display_name="owner", role="OWNER"))
+        session.commit()
+    # Synthetic algorithm-1 print. Incrementing words flip consecutive low bits.
+    deltas = []
+    for word in range(1, 465):
+        deltas.extend([1] * (word ^ (word - 1)).bit_length() + [0])
+    bits = sum(value << (i * 3) for i, value in enumerate(deltas))
+    encoded = (
+        b"\x01" + (464).to_bytes(3, "big") + bits.to_bytes((3 * len(deltas) + 7) // 8, "little")
+    )
+    fp = base64.urlsafe_b64encode(encoded).rstrip(b"=")
+    fields = {"artist": "Artist", "title": "Song"}
+    mbid = str(uuid4())
+
+    def sample(name: str) -> Any:
+        directory = tmp_path / "music" / "tracks" / name / "hitmo"
+        directory.mkdir(parents=True)
+        payload = name.encode()
+        (directory / "track.mp3").write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        path = directory.parent / "receipt.json"
+        path.write_text(
+            json.dumps(
+                dict(
+                    schema_version=1,
+                    key=name,
+                    provider="hitmo",
+                    filename="track.mp3",
+                    bytes=len(payload),
+                    sha256=digest,
+                    duration_seconds=60,
+                    item=fields,
+                )
+            )
+        )
+        if name != "old" or strict:
+            codes = ["GBAYE9700386"] if strict else ["GBAYE9700386", "GBBKS1700116"]
+            (tmp_path / "reviews" / (digest + ".json")).write_text(
+                json.dumps(
+                    dict(
+                        **fields,
+                        sha256=digest,
+                        audio_bytes=len(payload),
+                        seconds=60,
+                        bitrate_bps=258081 if name == "old" else 320000,
+                        signal={"reasons": []},
+                        decision="matched",
+                        version_check="checked",
+                        status="strong",
+                        official=True,
+                        artist_title=True,
+                        conflicting=False,
+                        cover=None,
+                        score=0.994,
+                        tags=fields,
+                        mbid=mbid,
+                        work=str(uuid4()),
+                        release=str(uuid4()),
+                        acoustid=str(uuid4()),
+                        isrcs=["GBBKS1700116"] if name == "conflict" else codes,
+                        fingerprint=fp.decode(),
+                        unique=strict,
+                        reference=strict,
+                    )
+                )
+            )
+        return bridge.read_receipt(path, tmp_path / "music")
+
+    class Media:
+        def inspect(self, path: Path) -> AudioTechnicalMetadata:
+            bps = 258081 if path.read_bytes() == b"old" else 320000
+            return AudioTechnicalMetadata("mp3", "mp3", 44100, 2, 60000, bps, None)
+
+    class Fingerprints:
+        def fingerprint(self, path: Path) -> ChromaprintEvidence:
+            payload = b"invalid" if path.read_bytes() == b"wrong" else fp
+            return ChromaprintEvidence("chromaprint", "1.6.1", 60000, payload)
+
+    backend = bridge.Backend(owner, provision=True)
+    ingest = VaultIngestHandler(
+        repository=TransactionalIngestRepository(
+            SqlAlchemyVaultUnitOfWorkFactory(backend.sessions)
+        ),
+        storage=FilesystemVaultStorage(tmp_path / "vault"),
+        media=Media(),
+        fingerprints=Fingerprints(),
+    )
+    worker = JobWorker(
+        uow_factory=SqlAlchemyJobUnitOfWorkFactory(backend.sessions),
+        worker_id="upgrade-test",
+        registry=JobHandlerRegistry(
+            {
+                JobKey("library.import", 1): ImportJobHandler(backend.sessions),
+                JobKey("vault.ingest", 1): ingest,
+            }
+        ),
+    )
+
+    def run(receipt: Any) -> dict[str, Any]:
+        state: dict[str, Any] = {"state": "DISCOVERED", "signature": list(receipt.signature)}
+        for _ in range(15):
+            previous = state
+            state = bridge.advance_checkpoint(backend, receipt, state)
+            if state["state"] in ("PUBLISHED", "NEEDS_REVIEW"):
+                if state.get("quality_decision") == "upgraded":
+                    replay = bridge.advance_checkpoint(backend, receipt, previous)
+                    assert replay["quality_decision"] == "replayed"
+                    assert replay["variant_id"] == state["variant_id"]
+                return state
+            worker.run_once()
+        pytest.fail("bridge did not finish")
+
+    try:
+        old, new = sample("old"), sample("new")
+        first = run(old)
+        published = text(f"SELECT external_reference_id FROM ({PUBLISHED_AUDIO}) p")
+        with backend.sessions.begin() as s:
+            assert enable_bridge_catalog(s) == 1
+            initial_version = s.scalar(select(LibraryEntryRow.row_version))
+            assert initial_version is not None
+            handle = s.scalar(published)
+            assert handle is not None
+            args = (
+                owner,
+                backend.device,
+                json.loads(new.payload)[0],
+                new.sha256,
+                new.byte_size,
+                tmp_path,
+            )
+            assert route(s, uuid4(), *args[1:]) is None
+            s.execute(text("UPDATE vault.recording_canonical_variant SET policy_version='manual'"))
+            with pytest.raises(UpgradeReview, match="protected"):
+                route(s, *args)
+            s.execute(
+                text(
+                    "UPDATE vault.recording_canonical_variant "
+                    "SET policy_version='acquisition-verified-upload-v1'"
+                )
+            )
+        if strict:
+            conflict = run(sample("conflict"))
+            assert conflict["state"] == "NEEDS_REVIEW"
+            assert conflict["error"] == "upgrade_reference_conflict"
+        wrong = run(sample("wrong"))
+        assert wrong["state"] == "NEEDS_REVIEW"
+        assert wrong["error"] == "upgrade_full_fingerprint_mismatch"
+        assert (
+            str(backend.vault.resolve_playback_variant(backend.principal, UUID(first["ref_id"])))
+            == first["variant_id"]
+        )
+        upgraded = run(new)
+        assert upgraded["quality_decision"] == "upgraded"
+        assert upgraded["variant_id"] != first["variant_id"]
+        for key in ("recording_id", "ref_id", "library_id"):
+            assert upgraded[key] == first[key]
+        assert run(new)["quality_decision"] == "identical"
+        assert run(sample("same-rate"))["quality_decision"] == "kept"
+        assert (
+            str(backend.vault.resolve_playback_variant(backend.principal, UUID(first["ref_id"])))
+            == upgraded["variant_id"]
+        )
+        with backend.sessions() as s:
+            assert s.scalar(published) == handle
+            assert s.scalar(select(LibraryEntryRow.row_version)) == initial_version + 1
+            assert s.scalar(text("SELECT count(*) FROM catalog.recording")) == 1
+            assert s.scalar(text("SELECT count(*) FROM library.library_entry")) == 1
+            assert s.scalar(text("SELECT count(*) FROM importing.import_job")) == 1
+            assert s.scalar(text("SELECT count(*) FROM vault.audio_variant")) == 3
+            ref_digest = s.scalar(
+                text("""
+                SELECT quality_flags->'recording_reference'->>'sha256'
+                FROM vault.audio_fingerprint JOIN vault.recording_canonical_variant
+                USING(audio_variant_id) WHERE algorithm_version='acoustid-120s-v1'
+            """)
+            )
+            assert ref_digest == (new.sha256 if strict else None)
+    finally:
+        backend.close()
+        engine.dispose()

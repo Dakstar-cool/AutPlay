@@ -1,8 +1,25 @@
 # Playback transitions
 
-AutPlay uses Media3's single-player gapless playlist playback. Tracks retain their
-complete source boundaries; only encoder delay/padding declared by the codec is
-trimmed. There is no inter-track crossfade, second player, or fixed head/tail cut.
+AutPlay uses Media3's single-player gapless playlist playback. Sona and the
+standalone acquisition queue keep the downloaded file intact. Identity checks,
+hashing, duration matching, receipts and Vault storage all use the original.
+
+## Playback window
+
+The metadata worker measures the accepted audio after admission. For a single
+audio stream it checks up to 30 seconds at each edge, using a −54 dB threshold,
+at least two seconds of silence, a fade check and a 120 ms margin. A quiet
+region without a verified transition to audible material supplies no cut.
+Interior pauses are retained. The worker never rewrites audio.
+
+Optional `playback_window_v1` metadata carries `audio_variant_id`, `sha256`,
+`duration_ms` of the original and the half-open interval `[start_ms, end_ms)`.
+Changing the variant invalidates the interval. Android matches the profile
+and Vault variant, or the digest for a local URI, before wrapping this one
+Media3 source in `ClippingMediaSource`. The playback clock follows that
+interval. Missing, mismatched or invalid measurements leave the entire
+source playable. Existing files shortened by old downloaders cannot be
+reconstructed from an interval.
 
 ## Tempus reference
 
@@ -62,8 +79,9 @@ synthetic early transition or additional persisted playback session is introduce
 
 ## Verification and limits
 
-`PlaybackGaplessTest` compares actual AudioOutput writes with the expected full
-PCM stream and requires one reused AudioTrack and no rebuffer at compatible WAV
+`PlaybackGaplessTest` compares actual AudioOutput writes with the expected
+PCM stream, including a clipped item followed by a full item. It requires
+one reused AudioTrack and no rebuffer at compatible WAV
 and tagged-to-untagged FLAC boundaries. Expectations include Media3's initial
 startup ramp. The FLAC test also exercises ReplayGain metadata through the real
 extractor/decoder and verifies continuous EQ state.
@@ -76,5 +94,5 @@ selection, persistence, settings and process-death tests cover surrounding behav
 
 Gapless requires compatible output formats and timely media availability. A
 different output format may require a new AudioTrack, and an unready network
-source may buffer. Silence recorded in the music is preserved. These tests do
+source may buffer. These tests do
 not establish seamless output on every codec, Android release or Bluetooth route.

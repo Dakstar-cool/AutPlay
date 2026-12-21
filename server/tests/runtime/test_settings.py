@@ -10,6 +10,7 @@ from autplay.runtime.settings import (
     RuntimeProfile,
     SettingsLoadError,
     WorkerSettings,
+    audit_acoustid_keys,
     load_api_settings,
     load_worker_settings,
 )
@@ -617,6 +618,31 @@ def test_worker_jamendo_is_explicit_and_uses_secret_file(tmp_path: Path) -> None
     assert settings.jamendo_download_proxy is not None
     assert settings.jamendo_download_proxy.get_secret_value() == proxy
     assert "j-test-credential" not in repr(settings)
+
+
+def test_acoustid_keys_are_distinct_file_only_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = {"AUTPLAY_DATABASE_URL": DATABASE_URL}
+    for kind in ("CLIENT", "USER"):
+        name = f"AUTPLAY_ACOUSTID_{kind}_KEY"
+        key_file = tmp_path / kind
+        key_file.write_text(f"fixture-{kind}\n", encoding="utf-8")
+        config[name + "_FILE"] = str(key_file)
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name + "_FILE", str(key_file))
+    settings = load_worker_settings(environ=config, overrides={"vault_root": tmp_path})
+    assert audit_acoustid_keys() == (settings.acoustid_client_key, settings.acoustid_user_key)
+    assert settings.acoustid_user_key.get_secret_value() == "fixture-USER"
+    assert "fixture-" not in repr(settings)
+    with pytest.raises(SettingsLoadError):
+        load_worker_settings(
+            environ=config | {"AUTPLAY_ACOUSTID_USER_KEY": "inline"},
+            overrides={"vault_root": tmp_path},
+        )
+    monkeypatch.setenv("AUTPLAY_ACOUSTID_USER_KEY_FILE", config["AUTPLAY_ACOUSTID_CLIENT_KEY_FILE"])
+    with pytest.raises(SettingsLoadError):
+        audit_acoustid_keys()
 
 
 def test_worker_automation_gate_is_explicit_and_requires_provider(tmp_path: Path) -> None:

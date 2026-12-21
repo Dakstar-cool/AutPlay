@@ -3,7 +3,7 @@ package app.autplay.data.local.dao
 import androidx.room3.Dao
 import androidx.room3.Query
 import androidx.room3.Upsert
-import app.autplay.data.local.RECOMMENDATION_LISTENS
+import app.autplay.data.local.RECENT_WAVE_LISTENS
 import app.autplay.data.local.entity.TrackMetadataEntity
 import app.autplay.data.local.entity.MetadataArtworkEntity
 import kotlinx.coroutines.flow.Flow
@@ -30,7 +30,7 @@ interface TrackMetadataDao {
             SELECT CASE WHEN json_valid(m.payload_json) THEN
                 CASE WHEN json_type(m.payload_json,'$.fields.genres')='array'
                      THEN json_extract(m.payload_json,'$.fields.genres') END END AS genres, e.played_ms
-            FROM """ + RECOMMENDATION_LISTENS + """ e JOIN track_metadata_projection m
+            FROM """ + RECENT_WAVE_LISTENS + """ e JOIN track_metadata_projection m
               ON m.server_profile_id=e.server_profile_id AND m.local_user_track_ref_id=e.local_user_track_ref_id
             LEFT JOIN user_track_preference pref ON pref.server_profile_id=e.server_profile_id
               AND pref.local_user_track_ref_id=e.local_user_track_ref_id

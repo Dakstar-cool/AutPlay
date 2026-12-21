@@ -10,6 +10,21 @@ WAVE_SOURCES = {
 }
 # Queue identifiers, never inferred mood labels or search aliases.
 WAVE_MIX_IDS = frozenset({"mix_groove_one", "mix_reading_one"})
+WAVE_CONTEXT_IDS = frozenset(
+    {
+        "pop",
+        "rock",
+        "hip_hop",
+        "electronic",
+        "jazz",
+        "classical",
+        "genre_other",
+        "album_wave",
+        "work_mode",
+        "sleep_mode",
+    }
+)
+WAVE_HISTORY_IDS = frozenset(WAVE_SOURCES) | WAVE_MIX_IDS | WAVE_CONTEXT_IDS
 
 # Keep the six previously supported child protocol values for compatibility.
 # Only the analysis subset is produced by the current local signal classifier.
@@ -26,7 +41,7 @@ def validate_wave_activity(activity: object, origin: object, excluded: object) -
         or not isinstance(activity, dict)
         or set(activity) != {"id", "session_id", "metadata_revision", "end_reason"}
         or not isinstance(activity["id"], str)
-        or (activity["id"] not in WAVE_SOURCES and activity["id"] not in WAVE_MIX_IDS)
+        or activity["id"] not in WAVE_HISTORY_IDS
         or activity["end_reason"] not in ("MANUAL_NEXT", "AUTO", "EXIT", "SLEEP_TIMER", "ERROR")
     ):
         raise ValueError("wave activity")

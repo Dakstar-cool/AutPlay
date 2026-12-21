@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
+from autplay.adapters.postgresql.listening_context import GENERAL_LISTEN
 from autplay.adapters.postgresql.models import (
     ListeningEventRow,
     PlaylistEntryRow,
@@ -976,7 +977,7 @@ class PortableAccountDataService:
                 JOIN playlist.playlist p ON p.playlist_id=e.playlist_id
                 JOIN library.user_track_ref u ON u.user_track_ref_id=e.user_track_ref_id
                 WHERE p.owner_user_id=:owner AND u.user_id=:owner""",
-            "tastes": """SELECT t.record_id AS id,t.updated_at AS time,
+            "tastes": f"""SELECT t.record_id AS id,t.updated_at AS time,
                 t.user_track_ref_id AS track_id,'TASTE' AS kind,
                 jsonb_build_object('interaction',t.interaction,'weight',t.weight) AS document
                 FROM library.portable_taste_signal t WHERE t.user_id=:owner
@@ -994,16 +995,8 @@ class PortableAccountDataService:
                     'legacy_listen',true) AS document
                 FROM library.listening_event e WHERE e.user_id=:owner AND
                     (e.explicit_feedback<>'NONE' OR e.excluded_from_taste
-                    OR e.completion_ratio>=0.9 OR (e.played_ms BETWEEN 1 AND 29999
-                    -- The history page carries the actual activity outcome.
-                    -- Do not also export a synthetic, account-wide SKIP.
-                    AND NOT EXISTS (
-                        SELECT 1 FROM sync.sync_event event
-                        WHERE e.event_origin IN ('WAVE','RECOMMENDED')
-                          AND event.user_id=e.user_id AND event.event_id=e.listening_event_id
-                          AND event.event_type='LISTENING_EVENT_RECORDED'
-                          AND event.payload->'wave_activity'->>'id' IS NOT NULL
-                    )))
+                    OR ((e.completion_ratio>=0.9 OR e.played_ms BETWEEN 1 AND 29999)
+                    AND {GENERAL_LISTEN}))
                 UNION ALL SELECT i.interaction_id AS id,i.created_at AS time,
                 NULL::uuid AS track_id,'TASTE' AS kind,
                 jsonb_build_object('track_key',i.recording_id::text,

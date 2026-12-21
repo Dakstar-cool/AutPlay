@@ -1,8 +1,9 @@
-"""Hitmo CDP contour using the existing exact-match browser workflow."""
+"""Public HTTP search and verified attachment transfer."""
 
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 
 from ..matching import SEARCH_LIMIT
@@ -10,12 +11,20 @@ from ..models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMi
 from ..related import RelatedCandidate
 from ..source_metadata import native_metadata
 from . import hitmo
+from ._hitmo_search import SearchClient
 
 _SAFE_CODE = re.compile(r"[a-z0-9_.-]{1,100}")
 
 
+class _WorkerClients(threading.local):
+    """Keep the persistent connection pool and result-to-attachment map per worker."""
+
+    def __init__(self) -> None:
+        self.client = SearchClient()
+
+
 class HitmoProvider:
-    """Acquire one exact Hitmo result through an already running local CDP browser."""
+    """Use HTTP unless an operator explicitly selects an existing CDP endpoint."""
 
     name = "hitmo"
     requires_rights_confirmation = True
@@ -24,13 +33,20 @@ class HitmoProvider:
     def __init__(
         self,
         *,
-        cdp_endpoint: str,
+        cdp_endpoint: str | None = None,
         timeout_seconds: float = 120.0,
         max_bytes: int = 200 * 1024 * 1024,
     ) -> None:
-        self._cdp_endpoint = cdp_endpoint
+        self._mode = "http" if cdp_endpoint is None else "cdp"
+        self._cdp_endpoint = "http://127.0.0.1:9222" if cdp_endpoint is None else cdp_endpoint
         self._timeout_seconds = timeout_seconds
         self._max_bytes = max_bytes
+        self.max_parallelism = 2 if self._mode == "http" else 1
+        self._clients = _WorkerClients()
+
+    @property
+    def _search_client(self) -> SearchClient:
+        return self._clients.client
 
     def discover(self, item: PlaylistItem) -> list[RelatedCandidate]:
         candidates: list[dict[str, object]] = []
@@ -41,9 +57,11 @@ class HitmoProvider:
                 result_limit=SEARCH_LIMIT,
                 timeout_seconds=self._timeout_seconds,
                 download=False,
-                browser="cdp",
+                browser=self._mode,
                 cdp_endpoint=self._cdp_endpoint,
                 candidate_sink=candidates,
+                expected_seconds=item.expected_duration_seconds,
+                search_client=self._search_client,
             )
             results = summary.get("results")
             if (
@@ -53,7 +71,7 @@ class HitmoProvider:
             ):
                 raise ProviderFailure(self.name, "result_invalid")
             status = results[0].get("status")
-            if status not in {"matched", "exact_match_not_found"}:
+            if status not in {"matched", "exact_match_not_found", "reference_duration_mismatch"}:
                 code = (
                     status
                     if isinstance(status, str) and _SAFE_CODE.fullmatch(status)
@@ -80,7 +98,9 @@ class HitmoProvider:
                 max_bytes=self._max_bytes,
                 download=True,
                 rights_confirmed=True,
-                browser="cdp",
+                expected_seconds=item.expected_duration_seconds,
+                search_client=self._search_client,
+                browser=self._mode,
                 cdp_endpoint=self._cdp_endpoint,
             )
         except RuntimeError as error:
@@ -95,8 +115,14 @@ class HitmoProvider:
             raise ProviderFailure(self.name, "result_invalid")
         result = results[0]
         status = result.get("status")
-        if status == "exact_match_not_found":
-            raise ProviderMiss(self.name, "exact_match_not_found")
+        if status in (
+            "exact_match_not_found",
+            "reference_duration_mismatch",
+            "repeated_recording",
+            "recording_tags_conflict",
+            "acoustic_conflict",
+        ):
+            raise ProviderMiss(self.name, status)
         if status != "downloaded":
             code = (
                 status
@@ -124,7 +150,7 @@ class HitmoProvider:
         return AcquiredArtifact(
             self.name,
             artifact_ref,
-            identity_version="recording-match-v2",
+            identity_version="hitmo-recording-match-v9",
             expected_duration_seconds=float(expected)
             if isinstance(expected, (int, float))
             else None,

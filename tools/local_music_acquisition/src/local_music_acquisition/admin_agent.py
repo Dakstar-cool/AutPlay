@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import UUID
 
 from .orchestrator import PlaylistDownloadError
+from .providers.base import queue_source_order
 from .queue import catalogue_pass_receipts, queue_status, retry_unsuccessful, verify_downloads
 from .queue_store import exclusive_lock, make_directory, read_json, sync_directory, write_json
 
@@ -50,12 +51,12 @@ class AcquisitionAgent:
             if value == "1":
                 enabled_sources.append("yt_dlp" if provider == "YOUTUBE" else provider.casefold())
         if self.launcher_environment.get("ACQUISITION_JAMENDO_ID"):
-            enabled_sources.append("jamendo")
+            enabled_sources.insert(0, "jamendo")
         if self.launcher_environment.get("ACQUISITION_YANDEX_TOKEN"):
             enabled_sources.append("yandex")
         if not enabled_sources:
             raise ValueError("acquisition_agent_source_policy_missing")
-        self.enabled_sources = tuple(sorted(enabled_sources))
+        self.enabled_sources = queue_source_order(enabled_sources)
         self.active_id: UUID | None = None
         self.process: subprocess.Popen[bytes] | None = None
         self._stopping = False

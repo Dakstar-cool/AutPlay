@@ -95,6 +95,25 @@ def test_fpcalc_evidence_is_bounded_and_non_identity() -> None:
     assert runner.arguments[:2] == ("fpcalc", "-json")
 
 
+def test_fpcalc_accepts_hour_long_catalogue_recording_with_bounded_output() -> None:
+    data = b'{"duration":3876.32,"fingerprint":"encoded"}'
+    runner = FakeRunner(ProcessResult(0, data, b""))
+    tool = ChromaprintTool("fpcalc", algorithm_version="1.6.1", runner=runner)
+    evidence = tool.fingerprint(Path("input"))
+    assert evidence.duration_ms == 3_876_000
+    assert runner.arguments is not None
+    assert runner.arguments[2:4] == ("-length", "7202")
+    bounded = ChromaprintTool(
+        "fpcalc", algorithm_version="1.6.1", runner=runner, max_duration_seconds=3600
+    )
+    with pytest.raises(MediaToolOutputError):
+        bounded.fingerprint(Path("input"))
+    invalid = FakeRunner(ProcessResult(0, data.replace(b"3876.32", b"7203"), b""))
+    with pytest.raises(MediaToolOutputError):
+        too_long = ChromaprintTool("fpcalc", algorithm_version="1.6.1", runner=invalid)
+        too_long.fingerprint(Path("input"))
+
+
 def test_nonzero_tool_exit_is_sanitized() -> None:
     runner = FakeRunner(ProcessResult(1, b"private path and token", b"secret"))
     with pytest.raises(MediaValidationError) as failure:

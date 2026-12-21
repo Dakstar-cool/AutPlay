@@ -64,7 +64,7 @@ from autplay.domain.track_metadata import (
     validate_fields,
 )
 from autplay.ports.jobs import EnqueueJob
-from autplay.ports.track_metadata import TrackLoudness
+from autplay.ports.track_metadata import PlaybackWindow, TrackLoudness
 
 METADATA_JOB = JobKey("music.metadata.enrich", 1)
 # Independent of AUDIO_MOOD_VERSION. Updating mood analysis must not trigger a library sweep.
@@ -925,6 +925,7 @@ class TrackMetadataService:
         explicit_selection: bool = False,
         audio_variant_id: UUID | None = None,
         loudness: TrackLoudness | None = None,
+        playback_window: PlaybackWindow | None = None,
         inferred_moods: tuple[str, ...] | None = None,
         catalogue_moods: tuple[str, str, tuple[str, ...]] | None = None,
         album_group: dict[str, object] | None = None,
@@ -949,6 +950,7 @@ class TrackMetadataService:
                 document = dict(row.document)
                 if document.get("audio_variant_id") != str(audio_variant_id):
                     document.pop("loudness_v1", None)
+                    document.pop("playback_window_v1", None)
                     document.pop("audio_moods_v1", None)
                     document.pop("audio_mood_version", None)
                     document.pop("audio_mood_generation", None)
@@ -963,6 +965,16 @@ class TrackMetadataService:
                     document["audio_mood_version"] = AUDIO_MOOD_VERSION
                     document["audio_mood_generation"] = generation
                 document["audio_variant_id"] = str(audio_variant_id)
+                if evidence is not None and evidence.source == "EMBEDDED":
+                    document.pop("playback_window_v1", None)
+                    if playback_window is not None:
+                        document["playback_window_v1"] = {
+                            "audio_variant_id": str(audio_variant_id),
+                            "sha256": evidence.source_id.removeprefix("sha256:"),
+                            "start_ms": playback_window.start_ms,
+                            "end_ms": playback_window.end_ms,
+                            "duration_ms": playback_window.duration_ms,
+                        }
                 if loudness is not None and evidence is not None:
                     document["loudness_v1"] = {
                         "audio_variant_id": str(audio_variant_id),

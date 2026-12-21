@@ -16,8 +16,10 @@ from autplay.adapters.postgresql.models import UserTrackRefRow
 from autplay.adapters.postgresql.shared_catalog import OWNER_AUDIO, PUBLISHED_AUDIO
 from autplay.adapters.postgresql.stage_credits import CATALOG_MEMBERS
 from autplay.application.job_worker import JobExecutionContext
+from autplay.domain.featured_artists import primary_credit
 from autplay.domain.import_identity import normalize_text
 from autplay.domain.jobs import JobKey, JobLease, JsonValue, RetryableJobError, TerminalJobError
+from autplay.domain.music_variations import cover_evidence
 from autplay.ports.jobs import EnqueueJob
 
 PLAYLIST_TRACK = JobKey("music.playlist.track", 1)
@@ -171,12 +173,20 @@ def choose_candidates(
     excluded: Collection[str] = (),
     present: Callable[[str, str], bool],
     limit: int = ARTIST_LIMIT,
+    favorites: bool = False,
 ) -> list[dict[str, Any]]:
     chosen = []
     seen = set(excluded)
     for row in rows:
+        if favorites and cover_evidence(row):
+            continue
         key = normalize_text(row["title"])
-        if normalize_text(row["artist"]) != normalize_text(artist) or not key or key in seen:
+        credited = normalize_text(row["artist"]) == normalize_text(artist)
+        if favorites and not credited:
+            # Keep the complete credit in the candidate and in the receipt.
+            lead = row.get("_primary_artist") or primary_credit(row["artist"])
+            credited = isinstance(lead, str) and normalize_text(lead) == normalize_text(artist)
+        if not credited or not key or key in seen:
             continue
         if title is not None:
             if key != normalize_text(title) or (
@@ -525,6 +535,7 @@ class PlaylistVaultHandler:
                         excluded=excluded,
                         present=lambda a, t: in_vault(session, a, t),
                         limit=limit,
+                        favorites=lease.key == FAVORITES_ARTIST,
                     )
                 if not plan:
                     context.checkpoint(
@@ -537,6 +548,9 @@ class PlaylistVaultHandler:
                 context.checkpoint({"candidates": [*plan]})
             for candidate in plan:
                 context.raise_if_cancelled()
+                # Resume may encounter plans written before the cover filter.
+                if lease.key == FAVORITES_ARTIST and cover_evidence(candidate):
+                    continue
                 recording = self.acquire(candidate, context, supplemental=ref is None)
         if ref and recording:
             from autplay.application.sync import _acquire_sync_owner_publish_lock

@@ -22,8 +22,25 @@ internal object WaveActivities {
     private val tags = activities.flatMap { activity -> activity.tags.map { it to activity.id } }.toMap()
     fun fromTag(raw: String): String? = tags[normalize(raw)]
     // A mix is a versioned listening context. It is never a metadata tag or an alias.
-    fun isHistoryId(id: String): Boolean = fromTag(id) == id || NamedWaveMix.entries.any { it.key == id }
-    fun categoryOf(context: String?): String? = PersonalWaveSession.genreOf(context)?.takeIf(::isHistoryId)
+    private val contextIds = setOf("genre_other", "album_wave", "work_mode", "sleep_mode")
+    fun isHistoryId(id: String): Boolean = fromTag(id) == id || NamedWaveMix.entries.any { it.key == id } ||
+        WaveWheel.genre(id) == id || id in contextIds
+
+    fun categoryOf(context: String?): String? {
+        if (!PersonalWaveSession.isPersonalQueue(context)) return null
+        val genre = PersonalWaveSession.genreOf(context)
+        // Never send a custom label, album name or artist as a listening context.
+        return when {
+            genre != null && isHistoryId(genre) -> genre
+            genre != null -> "genre_other"
+            PersonalWaveSession.albumOf(context) != null -> "album_wave"
+            else -> when (context?.split('|', limit = 7)?.getOrNull(5)) {
+                "WORK" -> "work_mode"
+                "SLEEP" -> "sleep_mode"
+                else -> null
+            }
+        }
+    }
 
     fun search(raw: String, mixes: Map<String, List<String>> = emptyMap()): List<String> {
         val query = normalize(raw)

@@ -262,6 +262,7 @@ def _download_item(
         item.expected_duration_seconds if item.expected_duration_seconds is not None else 1,
         item.title,
         item.album,
+        reference=item.expected_duration_seconds,
     )
     if reasons:
         return TrackOutcome(item.row_number, "invalid_input", None, False, reasons[0])

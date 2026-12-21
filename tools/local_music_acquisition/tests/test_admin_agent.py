@@ -13,6 +13,24 @@ from local_music_acquisition.queue import enqueue
 from local_music_acquisition.queue_store import exclusive_lock, write_json
 
 
+def test_agent_reports_actual_queue_order_without_enabling_other_sources(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("ACQUISITION_"):
+            monkeypatch.delenv(key)
+    for key in ("HITMO", "YOUTUBE", "SOUNDCLOUD"):
+        monkeypatch.setenv(f"ACQUISITION_ENABLE_{key}", "1")
+    monkeypatch.setenv("ACQUISITION_JAMENDO_ID", "operator-file")
+    launcher = tmp_path / "launcher"
+    launcher.touch()
+    args = (tmp_path / "control", tmp_path / "queues", tmp_path / "music", launcher)
+    agent = AcquisitionAgent(*args)
+    assert agent.enabled_sources == ("hitmo", "soundcloud", "jamendo", "yt_dlp")
+    monkeypatch.delenv("ACQUISITION_ENABLE_SOUNDCLOUD")
+    agent = AcquisitionAgent(*args)
+    assert agent.enabled_sources == ("jamendo", "hitmo", "yt_dlp")
+    assert agent.launcher_environment["ACQUISITION_ENABLE_SOUNDCLOUD"] == "0"
+
+
 def test_catalogue_result_is_published_only_after_persisted_retry_finishes(tmp_path, monkeypatch):
     monkeypatch.setenv("ACQUISITION_ENABLE_HITMO", "1")
     control, queues, output = (tmp_path / name for name in ("control", "queues", "music"))

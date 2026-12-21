@@ -1294,7 +1294,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                     item = MediaItem.Builder()
                         .setMediaId(entry.queueEntryId)
                         .setUri(resolved.value.runtimeUri)
-                        .setTag(gainForSource(resolved.value, originalTrack, description))
+                        .setTag(measurementsForSource(resolved.value, originalTrack, description))
                         .setMediaMetadata(
                             MediaMetadata.Builder()
                                 .setTitle(track?.rawTitle ?: "Unavailable title")
@@ -1316,13 +1316,12 @@ class AutPlayPlaybackService : MediaSessionService() {
             }
         }
 
-    private suspend fun gainForSource(source: ResolvedPlaybackSource, track: UserTrackRefEntity?,
-        description: TrackMetadata?): ServerLoudness? {
+    private suspend fun measurementsForSource(source: ResolvedPlaybackSource, track: UserTrackRefEntity?,
+        description: TrackMetadata?): PlaybackMeasurements? {
+        playbackMeasurements(description?.payload, source, track?.serverProfileId)?.let { return it }
         val reference = track?.serverUserTrackRefId ?: return null
-        serverLoudness(description?.payload, source, track.serverProfileId)?.let { return it }
         // A catalogue track may start streaming before its first metadata sync.
-        if (source.source != SelectedAudioSource.VAULT_STREAM || (description?.revision ?: 0) > 0 ||
-            audioPreferences.value.replayGainMode == "OFF") return null
+        if (source.source != SelectedAudioSource.VAULT_STREAM || (description?.revision ?: 0) > 0) return null
         val active = applicationNonSecretSettingsStore(applicationContext).settings.first()
         val profile = active.activeServerProfileId ?: return null
         if (active.accountSignedOut || profile.value != source.runtimeUri.authority || profile.value != track.serverProfileId) return null
@@ -1331,7 +1330,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             withDatabaseTimeoutOrNull(1_200) {
                 val payload = AutPlayRuntime.serverFeatures(applicationContext, binding).playbackGainMetadata(reference)
                 TrackMetadataRepository(applicationContext).project(profile.value, track.localUserTrackRefId, payload)
-                serverLoudness(payload, source, profile.value)
+                playbackMeasurements(payload, source, profile.value)
             }
         } catch (error: CancellationException) {
             throw error

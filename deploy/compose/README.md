@@ -214,6 +214,13 @@ Set at least one approved source explicitly before starting the agent:
 file where your download rights permit it.
 Unset source switches default to disabled in this agent.
 
+With both Hitmo and SoundCloud enabled, the 1.1.8 queue tries Hitmo over HTTP first,
+then SoundCloud, then the remaining enabled sources. The agent reports that order to
+Admin. Update the agent, launcher and downloader image together. The queue runs without
+a browser or a custom Chromium seccomp profile. For reference durations on TXT imports,
+set `ACQUISITION_NORMALIZATION_CATALOG` on the agent. See the
+[queue guide](../../tools/local_music_acquisition/SERVER_QUEUE.md).
+
 ```sh
 cd tools/local_music_acquisition
 uv run --frozen local-music-acquire-admin-agent \

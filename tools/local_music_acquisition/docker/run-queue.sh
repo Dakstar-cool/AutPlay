@@ -11,7 +11,6 @@ queue=$(realpath -m -- "$2")
 music=$(realpath -m -- "$3")
 shift 3
 : "${ACQUISITION_IMAGE:?Set the tested image ID or tag}"
-: "${ACQUISITION_SECCOMP:?Set the Chromium seccomp profile path}"
 cpus=${ACQUISITION_CPUS:-6}
 workers=${ACQUISITION_WORKERS:-2}
 index_recheck=${ACQUISITION_INDEX_RECHECK_SECONDS:-86400}
@@ -20,14 +19,13 @@ if [[ ! "$cpus" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ || ! "$workers" =~ ^[1-4]$ ||
     printf 'Invalid acquisition CPU, worker or index setting\n' >&2
     exit 2
 fi
-for path in "$playlist" "$queue" "$music" "$ACQUISITION_SECCOMP"; do
+for path in "$playlist" "$queue" "$music"; do
     if [[ "$path" == *','* || "$path" == *$'\n'* ]]; then
         printf 'Unsupported mount path\n' >&2
         exit 2
     fi
 done
 test -f "$playlist"
-test -f "$ACQUISITION_SECCOMP"
 mkdir -p -- "$queue" "$music"
 queue_target=/queue
 if [[ -n "${ACQUISITION_CATALOGUE_QUEUE_ID:-}" ]]; then
@@ -40,6 +38,9 @@ mounts=(--mount "type=bind,src=$playlist,dst=/input/playlist.txt,readonly"
         --mount "type=bind,src=$music,dst=/music")
 options=(--output-dir /music --queue-dir "$queue_target" --normalize-numbered --workers "$workers"
          --index-recheck-seconds "$index_recheck")
+if [[ "${ACQUISITION_AUTO_DURATIONS:-0}" == 1 && -z "${ACQUISITION_EXPAND_SOURCE:-}" ]]; then
+    options+=(--auto-durations)
+fi
 if [[ -n "${ACQUISITION_EXPAND_SOURCE:-}" ]]; then
     source_queue=$(realpath -e -- "$ACQUISITION_EXPAND_SOURCE")
     [[ "$source_queue" != *','* && "$source_queue" != *$'\n'* ]]
@@ -49,6 +50,12 @@ if [[ -n "${ACQUISITION_EXPAND_SOURCE:-}" ]]; then
     options+=(--expand-missing-from /source-queue --candidate-limit "${ACQUISITION_CANDIDATE_LIMIT:-3}")
 fi
 container_options=()
+# Use Docker's default profile unless an operator supplies a local profile.
+if [[ -n "${ACQUISITION_SECCOMP:-}" ]]; then
+    seccomp=$(realpath -e -- "$ACQUISITION_SECCOMP")
+    test -f "$seccomp"
+    container_options+=(--security-opt "seccomp=$seccomp")
+fi
 if [[ -n "${ACQUISITION_CONTAINER_NAME:-}" ]]; then
     container_options+=(--name "$ACQUISITION_CONTAINER_NAME")
 fi
@@ -142,8 +149,8 @@ if [[ -n "${ACQUISITION_PROXY_PROVIDERS:-}" ]]; then
 fi
 exec docker run --rm --init \
     --user "${ACQUISITION_UID:-$(id -u)}:${ACQUISITION_GID:-$(id -g)}" \
-    --read-only --tmpfs /tmp:size=1g,mode=1777 --cap-drop ALL --cap-add SYS_CHROOT \
-    --security-opt no-new-privileges:true --security-opt "seccomp=$ACQUISITION_SECCOMP" \
+    --read-only --tmpfs /tmp:size=1g,mode=1777 --cap-drop ALL \
+    --security-opt no-new-privileges:true \
     --pids-limit 256 --memory 2g --cpus "$cpus" --env HOME=/tmp \
     "${container_options[@]}" "${mounts[@]}" \
     "$ACQUISITION_IMAGE" /input/playlist.txt "${options[@]}" "$@"

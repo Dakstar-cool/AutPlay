@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import UUID
 
+from .acquisition_policy import MAX_REFERENCE_SECONDS
 from .models import PlaylistItem
 
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
@@ -121,7 +122,7 @@ def _parse_catalogue(lines: list[str], encoding: str) -> ParsedPlaylist:
                 str(UUID(recording)) != recording
                 or recording in seen
                 or not re.fullmatch(r"[1-9][0-9]{0,6}", duration)
-                or int(duration) > 20 * 60 * 1000
+                or int(duration) > MAX_REFERENCE_SECONDS * 1000
                 or not artist.strip()
                 or not title.strip()
                 or any(len(field) > 1000 or not field.isprintable() for field in (artist, title))

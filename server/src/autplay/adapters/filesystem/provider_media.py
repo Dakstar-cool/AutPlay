@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from autplay.adapters.media.tools import SubprocessExecutableRunner
 from autplay.adapters.youtube_music_catalog import current_song_duration
 from autplay.domain.acquisition_policy import track_review_reasons
+from autplay.domain.music_variations import cover_evidence
 from autplay.domain.track_metadata import (
     MAX_SOURCE_METADATA_BYTES,
     publication_lyric_title,
@@ -440,10 +441,11 @@ def main() -> int:
     flags = sys.argv[2:]
     released_performance = "--released-performance" in flags
     default_clients = "--default-clients" in flags
+    exclude_covers = "--exclude-covers" in flags
     if (
         len(sys.argv) < 2
         or len(flags) != len(set(flags))
-        or set(flags) - {"--released-performance", "--default-clients"}
+        or set(flags) - {"--released-performance", "--default-clients", "--exclude-covers"}
         or re.fullmatch(r"[A-Za-z0-9_-]{11}", sys.argv[1]) is None
     ):
         return 2
@@ -453,11 +455,12 @@ def main() -> int:
             options(require_token_provider=True, default_clients=default_clients)
         ) as ydl:
             try:
-                catalog_seconds = (
-                    current_song_duration(sys.argv[1], released_performance=True)
-                    if released_performance
-                    else current_song_duration(sys.argv[1])
-                )
+                options_for_song = {}
+                if released_performance:
+                    options_for_song["released_performance"] = True
+                if exclude_covers:
+                    options_for_song["exclude_covers"] = True
+                catalog_seconds = current_song_duration(sys.argv[1], **options_for_song)
             except Exception as error:
                 raise ProviderMediaError("provider_download_failed") from error
             if catalog_seconds is None:
@@ -468,6 +471,8 @@ def main() -> int:
             if not isinstance(info, dict) or info.get("id") != sys.argv[1]:
                 raise ProviderMediaError("provider_track_policy_rejected")
             seconds = info.get("duration")
+            if exclude_covers and cover_evidence(info):
+                raise ProviderMediaError("provider_track_policy_rejected")
             if (
                 info.get("_type", "video") != "video"
                 or info.get("live_status") not in {None, "not_live"}
