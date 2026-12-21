@@ -23,9 +23,9 @@ STATIC_ASSET_DIGESTS: Final = {
     "pending-devices-v1.js": "90452832f3611ee128c4c1d2cb27ba78813cf9cd0e318d3a308e5aa576eab405",
     "server-connection-v1.js": "49c106551e5f5cbafbbf070e21a28953d60606203b0bf0240e273b852cffd7f7",
     "qrcodegen-v1.js": "2511bc17f40a3c41d4a0578995db956b38997334d3d20113a5d4dc5c49c69480",
-    "admin-forms-v1.js": "43c97f9bb34d4a2b0a4205e25c5a97b333b964c7e84d63aafc729688b4305196",
+    "admin-forms-v1.js": "c3c645473afda5d51320ed3108279e513d17cd5c43b3d43436a4926ed6d5674e",
     "admin-v1.css": "b3c13018b1db8ec4c083b6f708ce473b1bf18aec620f73df81f7cbfc27d6b9ec",
-    "admin-v2.css": "fa8479358989e96d32a30373f1a116c4ca86c7cb434550df7c12ba4466d59dfb",
+    "admin-v2.css": "e8b506f757b2ee12ba52e15a4f9cab37a721be5ada9a0e6ce056109116f6c7f2",
     "passkeys-v1.js": "0e680bd5de574d07a0f728104ec11a962fdef5c0fc81e0849cf1ba5ed4acc2e5",
 }
 _MONTHS: Final = {

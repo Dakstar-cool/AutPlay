@@ -4,6 +4,10 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
@@ -27,6 +31,36 @@ import org.junit.Test
 
 class DownloadsScreenTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun inlineStatusMatchesTheTransferAndUnknownSizeCanStayStatic() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val state = mutableStateOf("REQUESTED")
+        compose.setContent {
+            AutPlayTheme(interfaceAnimationsEnabled = false) {
+                CompositionLocalProvider(LocalTrackDownloads provides mapOf(
+                    "song" to DownloadIntentPresentation("transfer", "song", state.value)
+                )) {
+                    InlineTrackDownload("song", savedLocally = false) { error("Already pending") }
+                }
+            }
+        }
+        for ((phase, label) in listOf(
+            "REQUESTED" to R.string.download_state_requested,
+            "QUEUED" to R.string.download_state_queued,
+            "DOWNLOADING" to R.string.download_state_downloading,
+            "PAUSED" to R.string.download_state_paused,
+            "COMPLETED" to R.string.music_saved_offline,
+        )) {
+            compose.runOnIdle { state.value = phase }
+            val button = compose.onNodeWithContentDescription(context.getString(label))
+            button.assertIsNotEnabled()
+            val first = button.captureToImage().asAndroidBitmap()
+            compose.mainClock.advanceTimeBy(300)
+            org.junit.Assert.assertTrue(first.sameAs(button.captureToImage().asAndroidBitmap()))
+        }
+        compose.runOnIdle { state.value = "FAILED" }
+        compose.onNodeWithContentDescription(context.getString(R.string.download_retry_inline)).assertExists()
+    }
 
     @Test fun downloadArcRespectsSystemMotionBetweenMeasuredUpdates() {
         val measured = mutableDoubleStateOf(.25)

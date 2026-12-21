@@ -2,6 +2,7 @@ package app.autplay.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.background
@@ -148,9 +149,9 @@ public fun HomePlaybackHero(
         artists.joinToString(", ") { it.name }
     } else stringResource(R.string.player_unknown_artist)
     val hasPlaybackTarget = state.hasActivePlayback || state.trackId != null
-    val motion = rememberHomeCarouselMotion(state.playbackKey)
+    val motion = rememberHomeCarouselMotion(state.playbackKey, state.trackId)
     val playbackAllowed = hasPlaybackTarget && (!state.hasActivePlayback || state.playPauseEnabled)
-    val canTogglePlayback = playbackAllowed && !motion.busy
+    val canTogglePlayback = playbackAllowed && (!motion.busy || state.hasActivePlayback && state.isPlaying)
     val playLabel = stringResource(if (state.isPlaying) R.string.action_pause else R.string.action_play)
     val openTarget = {
         if (state.hasActivePlayback) onOpenPlayer() else state.trackId?.let(onPlayTrack)
@@ -442,6 +443,7 @@ private fun HeroIconButton(
     framed: Boolean = true,
 ) {
     val lightSurface = MaterialTheme.colorScheme.background.luminance() > 0.5f
+    val press = remember { MutableInteractionSource() }
     Surface(
         shape = CircleShape,
         color = when {
@@ -462,6 +464,7 @@ private fun HeroIconButton(
         IconButton(
             onClick = onClick,
             enabled = enabled,
+            interactionSource = press,
             modifier = Modifier
                 .size(AutPlayTokens.dimensions.minimumTouchTarget)
                 .semantics {
@@ -472,7 +475,7 @@ private fun HeroIconButton(
             AutPlayPlatformIcon(
                 icon = icon,
                 contentDescription = null,
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(24.dp).playbackPress(press),
                 tint = if (selected == true) trackPreferenceTint(MaterialTheme.colorScheme.background)
                     else MaterialTheme.colorScheme.onSurface,
             )

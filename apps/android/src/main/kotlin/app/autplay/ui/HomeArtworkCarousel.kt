@@ -27,11 +27,15 @@ import androidx.compose.ui.unit.dp
 import app.autplay.R
 
 @Composable
-internal fun rememberHomeCarouselMotion(key: String?): HomeCarouselMotion {
+internal fun rememberHomeCarouselMotion(key: String?, trackRefId: String? = null): HomeCarouselMotion {
     val scope = rememberCoroutineScope()
     val minimum = with(LocalDensity.current) { 112.dp.toPx() }
     val motion = remember(key, minimum) { HomeCarouselMotion(scope, minimum) }
-    DisposableEffect(motion) { onDispose { motion.dispose() } }
+    val arrival = remember { SwipeArrival() }
+    DisposableEffect(motion) {
+        motion.arrive(arrival.take(key, trackRefId))
+        onDispose { motion.dispose(arrival) }
+    }
     return motion
 }
 

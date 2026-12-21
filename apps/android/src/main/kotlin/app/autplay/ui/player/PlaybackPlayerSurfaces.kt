@@ -1,6 +1,7 @@
 package app.autplay.ui.player
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
@@ -103,6 +104,8 @@ import app.autplay.ui.rememberArtworkPainter
 import app.autplay.ui.rememberTrackOrArtistArtworkBitmap
 import app.autplay.ui.rememberTrackArtwork
 import app.autplay.ui.rememberInterfaceAnimationsEnabled
+import app.autplay.ui.PlaybackMotion
+import app.autplay.ui.playbackPress
 import app.autplay.ui.HomeSwipeTargets
 import app.autplay.ui.homeCarouselGestures
 import app.autplay.ui.rememberHomeCarouselMotion
@@ -119,6 +122,7 @@ import app.autplay.ui.TrackDisplayInfo
 import app.autplay.ui.downloads.DownloadProgressRing
 import app.autplay.ui.downloads.liveTransferProgress
 import app.autplay.ui.downloads.progressPercent
+import app.autplay.ui.downloads.pendingDownloadLabel
 import app.autplay.ui.downloads.transferredSize
 
 public enum class PlaybackPreferenceUiState {
@@ -207,7 +211,7 @@ public fun PlaybackMiniPlayer(
                 PreferenceIconButton(
                     if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                     if (liked) R.string.action_liked else R.string.action_like,
-                    liked, likeEnabled, onLike,
+                    liked, likeEnabled && !trackMotion.awaitingPlayback, onLike,
                     modifier = Modifier.testTag("mini-player-like"),
                     background = miniColors.secondaryContainer,
                     unselectedTint = miniColors.onSecondaryContainer,
@@ -308,7 +312,7 @@ public fun NowPlayingScreen(
     val dark = scheme.background.luminance() < .5f
     val accent by androidx.compose.animation.animateColorAsState(
         backdrop?.let { lerp(it.dominant, scheme.onSurface, if (dark) .62f else .52f) } ?: scheme.primary,
-        androidx.compose.animation.core.tween(if (rememberInterfaceAnimationsEnabled()) 870 else 0),
+        androidx.compose.animation.core.tween(if (rememberInterfaceAnimationsEnabled()) PlaybackMotion.MistMs else 0),
         label = "player-accent",
     )
     val collapseMotion = rememberPlayerCollapseMotion()
@@ -319,7 +323,7 @@ public fun NowPlayingScreen(
     var collapseCoverBounds by remember { mutableStateOf(Rect.Zero) }
     var coverOnScreen by remember { mutableStateOf(Rect.Zero) }
     var viewingArtwork by rememberSaveable { mutableStateOf(false) }
-    val trackSwipe = rememberHomeCarouselMotion(mediaId)
+    val trackSwipe = rememberHomeCarouselMotion(mediaId, state.localTrackRefId)
     val previousAction by rememberUpdatedState(onPrevious)
     val nextAction by rememberUpdatedState(onNext)
     var localArtistPicker by rememberSaveable(mediaId) { mutableStateOf(false) }
@@ -471,15 +475,16 @@ public fun NowPlayingScreen(
                             PlaybackTimeline(state, onSeekBegin, onSeekUpdate, accent) { onSeekCommit() }
                             DirectControlMessage(state)
                             if (state.audioMissing && onRecoverAudio != null) {
-                                val pending = downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
+                                val pending = pendingDownloadLabel(downloadState)
                                 OutlinedButton(
                                     onClick = onRecoverAudio,
-                                    enabled = !pending && downloadState != "COMPLETED",
+                                    enabled = pending == null && downloadState != "COMPLETED",
                                     modifier = Modifier.testTag("player-recover-audio"),
                                 ) {
                                     Text(stringResource(when {
-                                        pending -> R.string.download_state_queued
+                                        pending != null -> pending
                                         downloadState == "COMPLETED" -> R.string.music_saved_offline
+                                        downloadState == "FAILED" -> R.string.download_retry_inline
                                         else -> R.string.music_download_track
                                     }))
                                 }
@@ -490,7 +495,7 @@ public fun NowPlayingScreen(
                         }
                     }
                     PlayerTransportControls(state, swipeTargets, onPrevious, onNext, onTogglePlayPause,
-                        preference, feedbackEnabled, onLike, onDislike, onClearPreference, onToggleRoomPlayback,
+                        preference, feedbackEnabled && !trackSwipe.busy, onLike, onDislike, onClearPreference, onToggleRoomPlayback,
                         accent = accent, modifier = trackGestures)
                     PlayerSecondaryControls(state, serverConnection, downloadState, transferId, onDownload, onToggleShuffle, onCycleRepeat,
                         sleepTimerRemainingMinutes, stopAfterCurrentTrackActive, onTimer = { sheet = PlayerSheet.Timer },
@@ -669,13 +674,13 @@ private fun PlayerSecondaryControls(
         )
         if (!state.audioMissing && serverConnection != PlayerServerConnection.Offline) {
             val saved = downloadState == "COMPLETED" || state.source == PlaybackSourcePresentation.Download
-            val pending = downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
+            val pendingLabel = pendingDownloadLabel(downloadState)
+            val pending = pendingLabel != null
             val transfer = if (pending && !saved) liveTransferProgress(transferId) else null
             val description = stringResource(when {
                 saved -> R.string.music_saved_offline
-                downloadState == "PAUSED" -> R.string.download_state_paused
-                downloadState == "QUEUED" || downloadState == "REQUESTED" -> R.string.download_state_queued
-                pending -> R.string.music_downloading
+                pendingLabel != null -> pendingLabel
+                downloadState == "FAILED" -> R.string.download_retry_inline
                 else -> R.string.music_download_track
             })
             val progressLabel = transfer?.let { it.fraction?.let { fraction -> progressPercent(fraction) } ?: transferredSize(it) }
@@ -684,7 +689,8 @@ private fun PlayerSecondaryControls(
                 active = saved || pending, enabled = serverConnection == PlayerServerConnection.Connected &&
                     !saved && !pending && state.source == PlaybackSourcePresentation.Vault,
                 onClick = onDownload, tag = "player-download-track", iconContent = if (pending && !saved) ({
-                    DownloadProgressRing(transfer?.fraction, Modifier.size(42.dp), running = downloadState == "DOWNLOADING")
+                    DownloadProgressRing(transfer?.fraction, Modifier.size(42.dp),
+                        running = downloadState == "DOWNLOADING", paused = downloadState == "PAUSED")
                 }) else null)
         } else if (!state.audioMissing) {
             PlayerModeButton(AutPlayIcon.Shuffle, stringResource(R.string.player_shuffle),
@@ -837,14 +843,16 @@ private fun PrimaryTransportButton(
     enabled: Boolean,
 ) {
     val label = stringResource(labelRes)
+    val press = remember { MutableInteractionSource() }
     IconButton(
+        interactionSource = press,
         onClick = onClick, enabled = enabled,
         modifier = Modifier.size(64.dp).semantics { contentDescription = label },
     ) {
         Surface(shape = CircleShape, color = accent,
             contentColor = MaterialTheme.colorScheme.background, shadowElevation = 6.dp) {
             Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
-                AutPlayPlatformIcon(icon = icon, contentDescription = null, modifier = Modifier.size(26.dp))
+                AutPlayPlatformIcon(icon = icon, contentDescription = null, modifier = Modifier.size(26.dp).playbackPress(press))
             }
         }
     }

@@ -36,6 +36,8 @@ import app.autplay.playback.presentation.canNavigateQueue
 import app.autplay.playback.presentation.PlaybackPresentationState
 import app.autplay.ui.HomeSwipeTarget
 import app.autplay.ui.HomeSwipeTargets
+import app.autplay.ui.PlaybackMotion
+import app.autplay.ui.SwipeArrival
 import app.autplay.ui.TrackChangeAnimation
 import app.autplay.ui.TrackDisplayInfo
 import kotlin.math.abs
@@ -76,11 +78,11 @@ internal class MiniPlayerTrackMotion(private val scope: CoroutineScope) {
             return
         }
         finishing = true
+        awaitingPlayback = true
+        command()
         settling = scope.launch {
-            animate(offset, sign(offset) * width, animationSpec = tween(140)) { value, _ -> offset = value }
+            animate(offset, sign(offset) * width, animationSpec = tween(PlaybackMotion.MiniSlideMs)) { value, _ -> offset = value }
             finishing = false
-            awaitingPlayback = true
-            command()
             // The new media id replaces this motion. Roll back if playback rejected the skip.
             delay(900)
             returnToCenter()
@@ -93,7 +95,16 @@ internal class MiniPlayerTrackMotion(private val scope: CoroutineScope) {
         preview = null
     }
 
-    fun dispose() { settling?.cancel() }
+    fun arrive(remaining: Float) {
+        if (remaining == 0f) return
+        offset = remaining
+        settling = scope.launch { returnToCenter() }
+    }
+
+    fun dispose(arrival: SwipeArrival) {
+        arrival.save(preview.takeIf { awaitingPlayback }, offset, width)
+        settling?.cancel()
+    }
 }
 
 @Composable
@@ -102,7 +113,12 @@ internal fun rememberMiniPlayerTrackMotion(state: PlaybackPresentationState, ani
     val motion = remember(state.mediaId, state.previousMediaId, state.nextMediaId, state.canNavigateQueue, animations) {
         MiniPlayerTrackMotion(scope)
     }
-    DisposableEffect(motion) { onDispose { motion.dispose() } }
+    val arrival = remember { SwipeArrival() }
+    DisposableEffect(motion) {
+        val remaining = arrival.take(state.mediaId, state.localTrackRefId)
+        if (animations) motion.arrive(remaining)
+        onDispose { motion.dispose(arrival) }
+    }
     return motion
 }
 

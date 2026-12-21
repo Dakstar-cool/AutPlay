@@ -14,7 +14,7 @@ import kotlin.math.*
 
 @Composable
 internal fun rememberMistColors(first: Color, second: Color): State<ArtworkPalette> {
-    val duration = if (rememberInterfaceAnimationsEnabled()) 870 else 0
+    val duration = if (rememberInterfaceAnimationsEnabled()) PlaybackMotion.MistMs else 0
     val left = animateColorAsState(first, tween(duration), label = "mist-primary")
     val right = animateColorAsState(second, tween(duration), label = "mist-secondary")
     return remember(left, right) { derivedStateOf { ArtworkPalette(left.value, right.value) } }

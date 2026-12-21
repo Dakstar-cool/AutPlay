@@ -22,6 +22,25 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sign
 
+/** Transfer the unfinished part of a swipe only to the track that was previewed. */
+internal class SwipeArrival {
+    private var target: HomeSwipeTarget? = null
+    private var remaining = 0f
+
+    fun save(preview: HomeSwipeTarget?, offset: Float, width: Float) {
+        target = preview
+        remaining = offset - sign(offset) * width
+    }
+
+    fun take(key: String?, trackRefId: String?): Float {
+        val preview = target ?: return 0f
+        target = null
+        return if (preview.key == key || (preview.queueEntryId == null && preview.trackRefId == trackRefId)) {
+            remaining
+        } else 0f
+    }
+}
+
 /** Pixel movement is read only by graphics layers, never by composition or layout. */
 @Stable
 internal class HomeCarouselMotion(private val scope: CoroutineScope, private val minimumTravel: Float) {
@@ -34,7 +53,7 @@ internal class HomeCarouselMotion(private val scope: CoroutineScope, private val
         private set
     private var job: Job? = null
     private var alive = true
-    private var commandSent = false
+    private var incoming: HomeSwipeTarget? = null
     private var gestureTravel = 0f
 
     fun begin(targets: HomeSwipeTargets): Boolean {
@@ -54,6 +73,7 @@ internal class HomeCarouselMotion(private val scope: CoroutineScope, private val
     }
 
     fun release(animations: Boolean, onPrevious: () -> Unit, onNext: () -> Unit) {
+        if (busy || !alive) return
         val targets = frozenTargets ?: return
         val threshold = max(minimumTravel, width * 0.35f)
         val forward = offset < 0f
@@ -63,23 +83,24 @@ internal class HomeCarouselMotion(private val scope: CoroutineScope, private val
             return
         }
         busy = true
+        incoming = target.takeIf { animations }
+        // The player can acknowledge before the first frame. Never gate transport on drawing.
+        if (forward) onNext() else onPrevious()
+        if (!alive) return
         job = scope.launch {
             moveTo(if (forward) -width else width, animations)
-            if (!alive) return@launch
-            commandSent = true
-            if (forward) onNext() else onPrevious()
             // Playback owns the current item. Re-keying the carousel acknowledges success.
             // A failed command must not leave an optimistic cover stuck on screen.
             delay(1800)
+            incoming = null
             moveTo(0f, animations)
-            commandSent = false
             busy = false
             frozenTargets = null
         }
     }
 
     fun cancel(animations: Boolean) {
-        if (commandSent || !alive) return
+        if (busy || !alive) return
         job?.cancel()
         busy = false
         job = scope.launch {
@@ -90,10 +111,20 @@ internal class HomeCarouselMotion(private val scope: CoroutineScope, private val
 
     private suspend fun moveTo(target: Float, animations: Boolean) {
         if (!animations) { offset = target; return }
-        animate(offset, target, animationSpec = tween(180, easing = FastOutSlowInEasing)) { value, _ -> offset = value }
+        animate(offset, target, animationSpec = tween(PlaybackMotion.CoverSlideMs, easing = FastOutSlowInEasing)) { value, _ -> offset = value }
     }
 
-    fun dispose() { alive = false; job?.cancel() }
+    fun arrive(remaining: Float) {
+        if (remaining == 0f) return
+        offset = remaining
+        cancel(animations = true)
+    }
+
+    fun dispose(arrival: SwipeArrival) {
+        arrival.save(incoming, offset, width)
+        alive = false
+        job?.cancel()
+    }
 }
 
 /** Claim deliberate horizontal motion; leave vertical/diagonal scrolling to LazyColumn. */

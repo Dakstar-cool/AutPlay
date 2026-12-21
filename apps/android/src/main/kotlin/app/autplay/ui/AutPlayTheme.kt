@@ -94,6 +94,7 @@ public fun AutPlayTheme(
     androidx.compose.runtime.CompositionLocalProvider(
         LocalArtworkSettings provides artworkSettings,
         LocalInterfaceAnimationsEnabled provides interfaceAnimationsEnabled,
+        LocalSystemAnimationsEnabled provides rememberSystemAnimationsEnabled(),
         LocalAutPlaySemanticColors provides semantic,
         LocalAutPlayDimensions provides AutPlayDimensions(),
     ) {

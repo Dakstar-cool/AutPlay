@@ -6,13 +6,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>{{ page_title }} · {{ t("app_name") }}</title>
-  <link rel="stylesheet" href="/admin/static/admin-v2.css?v=16">
-  <script src="/admin/static/admin-forms-v1.js?v=3" defer></script>
+  <link rel="stylesheet" href="/admin/static/admin-v2.css?v=17">
+  <script src="/admin/static/admin-forms-v1.js?v=4" defer></script>
   <link rel="stylesheet" href="/admin/static/vault-disk-v1.css?v=2">
   <script src="/admin/static/admin-local-time-v1.js?v=2" defer></script>
   {% block head %}{% endblock %}
 </head>
-<body data-action-error="{{ t('passkey_action_error') }}">
+<body data-action-pending="{{ t('admin_action_pending') }}" data-action-error="{{ t('admin_action_error') }}">
   <a class="skip-link" href="#main">{{ t("skip_to_content") }}</a>
   {% if development_mode %}<p class="development-warning" role="status">{{ t("development_warning") }}</p>{% endif %}
   <header class="site-header">

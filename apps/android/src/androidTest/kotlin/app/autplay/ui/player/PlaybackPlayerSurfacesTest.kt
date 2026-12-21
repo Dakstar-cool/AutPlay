@@ -233,6 +233,7 @@ class PlaybackPlayerSurfacesTest {
 
     @Test fun missingAudioKeepsNavigationAndShowsDirectDownloadWithoutATimeline() {
         val calls = mutableListOf<String>()
+        val recovery = androidx.compose.runtime.mutableStateOf<String?>(null)
         composeRule.setContent { AutPlayTheme {
             NowPlayingScreen(
                 ordinaryState().copy(audioMissing = true, durationMs = null, isSeekable = false, seekEnabled = false,
@@ -241,6 +242,7 @@ class PlaybackPlayerSurfacesTest {
                 {}, {}, {}, {}, {}, {}, {}, {}, true, {},
                 onPrevious = { calls += "previous" }, onNext = { calls += "next" },
                 onRecoverAudio = { calls += "download" },
+                downloadState = recovery.value,
             )
         } }
         composeRule.onNodeWithText(context.getString(R.string.player_timeline_unknown)).assertDoesNotExist()
@@ -249,6 +251,14 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithContentDescription(context.getString(R.string.action_previous)).assertIsEnabled().performClick()
         composeRule.onNodeWithContentDescription(context.getString(R.string.action_next)).assertIsEnabled().performClick()
         composeRule.onNodeWithTag("player-recover-audio").performClick()
+        for ((state, label) in listOf(
+            "QUEUED" to R.string.download_state_queued,
+            "DOWNLOADING" to R.string.download_state_downloading,
+            "PAUSED" to R.string.download_state_paused,
+        )) {
+            composeRule.runOnIdle { recovery.value = state }
+            composeRule.onNodeWithText(context.getString(label)).assertIsNotEnabled()
+        }
         composeRule.runOnIdle { assertEquals(listOf("previous", "next", "download"), calls) }
     }
 
@@ -334,6 +344,9 @@ class PlaybackPlayerSurfacesTest {
             assertEquals(likeLeft, like.getUnclippedBoundsInRoot().left)
             assertEquals(count, calls.size)
             mini.performTouchInput { if (cancelGesture) cancel() else up() }
+            if (available && !cancelGesture && kotlin.math.abs(dp) == 100) {
+                assertEquals("Command must not wait for a frame", count + 1, calls.size)
+            }
             composeRule.mainClock.advanceTimeBy(480)
             assertEquals(origin, trackLeft(), 1f)
         }

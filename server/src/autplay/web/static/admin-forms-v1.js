@@ -48,9 +48,12 @@ document.addEventListener("submit", async (event) => {
   if (action.origin !== location.origin || !action.pathname.startsWith("/admin/")) return;
   if (form.dataset.pending === "true" || !form.reportValidity()) return;
   form.dataset.pending = "true";
-  const buttons = [...form.querySelectorAll("button[type=submit], input[type=submit]")];
+  const buttons = [...form.elements].filter((control) =>
+    control.type === "submit" && !control.matches(":disabled"));
   const data = new FormData(form, event.submitter);
+  const restoreFocus = document.activeElement === event.submitter;
   buttons.forEach((button) => { button.disabled = true; });
+  event.submitter?.setAttribute("aria-busy", "true");
   let status = form.querySelector("[data-form-status]");
   if (!status) {
     status = document.createElement("p");
@@ -59,6 +62,10 @@ document.addEventListener("submit", async (event) => {
     form.append(status);
   }
   status.textContent = "";
+  // Keep the live region outside the busy control so assistive tech can announce it.
+  const waiting = setTimeout(() => {
+    status.textContent = document.body.dataset.actionPending;
+  }, 350);
   try {
     const multipart = form.enctype === "multipart/form-data";
     const response = await fetch(action.href, {
@@ -70,6 +77,7 @@ document.addEventListener("submit", async (event) => {
     const destination = new URL(response.url);
     if (destination.origin !== location.origin || !destination.pathname.startsWith("/admin/")) throw new Error("ADMIN_ACTION_FAILED");
     if (response.redirected) {
+      status.textContent = "";
       location.assign(destination.href);
       return;
     }
@@ -80,9 +88,14 @@ document.addEventListener("submit", async (event) => {
     syncBackupScheduleControls(document);
     document.getElementById("main")?.focus();
   } catch {
-    status.textContent = document.body.dataset.actionError;
+    status.textContent = form.dataset.error || document.body.dataset.actionError;
   } finally {
+    clearTimeout(waiting);
     delete form.dataset.pending;
     buttons.forEach((button) => { button.disabled = false; });
+    event.submitter?.removeAttribute("aria-busy");
+    if (restoreFocus && form.isConnected && document.activeElement === document.body) {
+      event.submitter.focus({preventScroll: true});
+    }
   }
 });

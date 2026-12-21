@@ -43,21 +43,33 @@ import kotlinx.coroutines.flow.map
 internal val LocalTrackDownloads = compositionLocalOf<Map<String, DownloadIntentPresentation>> { emptyMap() }
 internal val LocalPreparingDownloads = compositionLocalOf<Set<String>> { emptySet() }
 
+@androidx.annotation.StringRes
+internal fun pendingDownloadLabel(state: String?): Int? = when (state) {
+    "REQUESTED" -> R.string.download_state_requested
+    "QUEUED" -> R.string.download_state_queued
+    "DOWNLOADING" -> R.string.download_state_downloading
+    "PAUSED" -> R.string.download_state_paused
+    else -> null
+}
+
 @Composable
 internal fun InlineTrackDownload(trackId: String, savedLocally: Boolean, available: Boolean = true, onClick: () -> Unit) {
     val download = LocalTrackDownloads.current[trackId]
     val saved = savedLocally || download?.state == "COMPLETED"
-    val preparing = trackId in LocalPreparingDownloads.current
-    val active = !saved && (preparing || download?.state in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED"))
+    val state = if (trackId in LocalPreparingDownloads.current) "REQUESTED" else download?.state
+    val pending = pendingDownloadLabel(state).takeUnless { saved }
+    val active = pending != null
     val transfer = if (active) liveTransferProgress(download?.transferId) else null
     val label = when {
         saved -> stringResource(R.string.music_saved_offline)
-        active -> listOfNotNull(stringResource(R.string.music_downloading), transfer?.let { transferredSize(it) }).joinToString(" · ")
+        pending != null -> listOfNotNull(stringResource(pending), transfer?.let { transferredSize(it) }).joinToString(" · ")
+        state == "FAILED" -> stringResource(R.string.download_retry_inline)
         else -> stringResource(R.string.action_download)
     }
     IconButton(onClick = onClick, enabled = available && !saved && !active,
         modifier = Modifier.size(48.dp).semantics { contentDescription = label }) {
-        if (active) DownloadProgressRing(transfer?.fraction, Modifier.size(40.dp), running = preparing || download?.state == "DOWNLOADING")
+        if (active) DownloadProgressRing(transfer?.fraction, Modifier.size(40.dp),
+            running = state == "DOWNLOADING", paused = state == "PAUSED")
         else AutPlayPlatformIcon(if (saved) AutPlayIcon.Downloaded else AutPlayIcon.Download, null, Modifier.size(24.dp),
             tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
     }
@@ -95,16 +107,18 @@ internal fun DownloadProgressRing(
     modifier: Modifier = Modifier,
     showPercent: Boolean = true,
     running: Boolean = true,
+    paused: Boolean = false,
     tint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.primary,
 ) {
     val ringModifier = modifier.size(52.dp)
-    if (fraction == null && running) {
+    val animate = running && !paused && rememberInterfaceAnimationsEnabled()
+    if (fraction == null && animate) {
         CircularProgressIndicator(ringModifier, color = tint, strokeWidth = 3.dp)
         return
     }
     val track = MaterialTheme.colorScheme.outlineVariant
     val target = (fraction ?: 0.0).toFloat().coerceIn(0f, 1f)
-    val duration = if (running && rememberInterfaceAnimationsEnabled()) 400 else 0
+    val duration = if (animate) 400 else 0
     val animated = animateFloatAsState(target, tween(duration, easing = LinearEasing), label = "Download progress")
     val semantics = if (fraction != null) Modifier.progressSemantics(target) else Modifier
     Box(ringModifier.then(semantics), contentAlignment = Alignment.Center) {
@@ -119,7 +133,14 @@ internal fun DownloadProgressRing(
                     Size(radius * 2, radius * 2), style = stroke)
             }
         }
-        if (showPercent && fraction != null) {
+        if (paused || !running || fraction == null) {
+            val icon = when {
+                paused -> AutPlayIcon.Pause
+                !running -> AutPlayIcon.Timer
+                else -> AutPlayIcon.Download
+            }
+            AutPlayPlatformIcon(icon, null, Modifier.size(20.dp), tint)
+        } else if (showPercent) {
             Text(progressPercent(fraction), modifier = Modifier.clearAndSetSemantics {},
                 style = MaterialTheme.typography.labelSmall, maxLines = 1)
         }

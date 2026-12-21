@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -139,7 +140,9 @@ internal fun QueueEditorPanel(
                                         { actions.moveDown(id) }
                                     } else null
                                     ListReorderHandle(drag, id, "queue-drag-$id", moveUp, moveDown, moveUpLabel, moveDownLabel)
-                                    IconButton(onClick = { actions.remove(id) }, modifier = Modifier.testTag("queue-remove-$id")) {
+                                    Spacer(Modifier.size(8.dp))
+                                    IconButton(onClick = { actions.remove(id) }, modifier = Modifier
+                                        .size(AutPlayTokens.dimensions.minimumTouchTarget).testTag("queue-remove-$id")) {
                                         Icon(painterResource(R.drawable.ic_autplay_close),
                                             stringResource(R.string.queue_remove), Modifier.size(24.dp))
                                     }

@@ -260,11 +260,7 @@ internal fun catalogWaitLabel(reason: String): Int = when (reason) {
 
 @Composable
 private fun downloadStateText(state: String): String = stringResource(
-    when (state) {
-        "REQUESTED" -> R.string.download_state_requested
-        "QUEUED" -> R.string.download_state_queued
-        "DOWNLOADING" -> R.string.download_state_downloading
-        "PAUSED" -> R.string.download_state_paused
+    pendingDownloadLabel(state) ?: when (state) {
         "COMPLETED" -> R.string.download_state_completed
         "FAILED" -> R.string.download_state_failed
         "CANCELLED", "CANCELED" -> R.string.download_state_cancelled

@@ -154,7 +154,8 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                         when {
                             active || downloading || work.downloadState == "PAUSED" ->
                                 DownloadProgressRing(transfer?.fraction, Modifier.size(38.dp).testTag("source-progress-${candidate.id}"),
-                                    running = active || work.downloadState == "DOWNLOADING")
+                                    running = active || work.downloadState == "DOWNLOADING",
+                                    paused = work.downloadState == "PAUSED")
                             work.downloadState == "COMPLETED" -> AutPlayPlatformIcon(AutPlayIcon.Downloaded, stringResource(R.string.music_saved_offline),
                                 Modifier.size(25.dp).testTag("source-ready-${candidate.id}"), tint = MaterialTheme.colorScheme.primary)
                             else -> IconButton(enabled = canDownload, onClick = { chooseDestination = true }) {

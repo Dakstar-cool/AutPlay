@@ -31,6 +31,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.SemanticsMatcher
@@ -167,6 +168,31 @@ class HomePlaybackHeroTest {
     }
 
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test fun pendingSkipAllowsPauseButKeepsTheOldTrackProtectedFromLikes() {
+        var skips = 0
+        var pauses = 0
+        composeRule.setContent {
+            AutPlayTheme {
+                HomePlaybackHero(
+                    state = HomePlaybackHeroUiState("first", "First", "Artist", true, true, false),
+                    localMode = true, onOpenPlayer = {}, onPlayTrack = {},
+                    onTogglePlayPause = { pauses++ }, onLike = { error("Stale like") },
+                    swipeTargets = HomeSwipeTargets(next = HomeSwipeTarget("next", "next", "Next", "Artist")),
+                    onNext = { skips++ },
+                )
+            }
+        }
+        composeRule.mainClock.autoAdvance = false
+        composeRule.onNodeWithTag("home-track-carousel").performTouchInput { swipeLeft() }
+        composeRule.mainClock.advanceTimeBy(32)
+        composeRule.onNodeWithContentDescription(context.getString(R.string.action_like)).assertIsNotEnabled()
+        composeRule.onNodeWithContentDescription(context.getString(R.string.action_pause)).performClick()
+        composeRule.runOnIdle {
+            assertEquals(1, skips)
+            assertEquals(1, pauses)
+        }
+    }
 
     @Test
     fun activeHeroKeepsPlayerTransportArtworkAndLikeInteractiveAtCompactWidth() {
