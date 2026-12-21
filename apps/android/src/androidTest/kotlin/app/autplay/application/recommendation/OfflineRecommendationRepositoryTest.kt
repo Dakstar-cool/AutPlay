@@ -880,7 +880,7 @@ class OfflineRecommendationRepositoryTest {
         val second = requireNotNull(queue.start(BINDING, next, false, { true }, reading) { _, _ -> error("network") })
         val restored = requireNotNull(playback.restoreActive())
         assertEquals(reading.genre, PersonalWaveSession.genreOf(restored.snapshot.sourceContextId))
-        assertEquals(null, WaveActivities.categoryOf(restored.snapshot.sourceContextId))
+        assertEquals(NamedWaveMix.Reading.key, WaveActivities.categoryOf(restored.snapshot.sourceContextId))
         assertEquals(listOf(refs[4], refs[3]), restored.entries.map { it.localUserTrackRefId })
         tag(4, """"genres":["Instrumental"]""")
         assertEquals(null, queue.start(BINDING, next.copy(snapshotId = second.value), false, { true }, reading) {
