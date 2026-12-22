@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import shutil
 import tempfile
 import threading
 import time
-import unicodedata
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
@@ -37,6 +35,8 @@ from .playlist import (
 )
 from .provider_cache import CachedProvider, ProviderMissCache
 from .providers.base import AcquisitionProvider
+from .publication import configured_owner, stored_receipt
+from .publication import track_key as _key
 from .queue_store import (
     audio_receipt,
     exclusive_lock,
@@ -48,16 +48,6 @@ from .queue_store import (
     write_json,
 )
 from .source_metadata import bounded_source_metadata
-
-
-def _key(item: PlaylistItem) -> str:
-    identity = [
-        " ".join(unicodedata.normalize("NFKC", field or "").casefold().split())
-        for field in (item.artist, item.title, item.album)
-    ]
-    if item.catalogue_id is not None:
-        identity += [item.catalogue_id, str(item.expected_duration_seconds)]
-    return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
 
 
 def _directory(path: Path) -> Path:
@@ -224,16 +214,27 @@ def _source_matches(
 def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[str, dict[str, Any]]:
     document = _load(root)
     output = output if output is not None else Path(document["output"])
-    result = {}
+    result: dict[str, dict[str, Any]] = {}
     for key, raw in document["jobs"].items():
         item = PlaylistItem(**raw)
-        if item.catalogue_id is None or _state(root, key)["state"] != "downloaded":
+        if item.catalogue_id is None:
             continue
-        # The file/Vault bridge verifies the exact bytes independently before publication.
+        state = _state(root, key)
+        if state["state"] == "needs_review":
+            result[item.catalogue_id] = {"needs_review": True}
+            continue
+        if state["state"] != "downloaded":
+            continue
+        directory = output / "tracks" / key
         try:
-            receipt = inspect_receipt(output / "tracks" / key, key)
+            stored = stored_receipt(directory, key)
+            receipt = stored or inspect_receipt(directory, key)
         except (OSError, ValueError, PlaylistDownloadError):
+            # A previously completed job with unavailable evidence is not a provider miss.
+            result[item.catalogue_id] = {"needs_review": True}
             continue
+        if stored:
+            result[item.catalogue_id] = {"needs_review": True}
         evidence = receipt.get("source_metadata")
         fields = evidence.get("fields") if isinstance(evidence, dict) else None
         if not isinstance(fields, dict):
@@ -252,6 +253,8 @@ def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[s
             "artist": fields["artist"],
             "duration_ms": round(measured * 1000),
         }
+        if stored:
+            result[item.catalogue_id]["stored_in_vault"] = True
     return result
 
 
@@ -326,6 +329,9 @@ class _VerifiedProvider:
             )
             if evidence is not None:
                 receipt["source_metadata"] = evidence
+            owner = configured_owner()
+            if owner:
+                receipt["vault_handoff_owner"] = owner
             write_json(output_directory / "receipt.json", receipt)
         except PlaylistDownloadError as error:
             raise ProviderFailure(self.name, str(error)) from error
@@ -418,10 +424,15 @@ def _reconcile(
     before = state.copy()
     destination = output / "tracks" / key
     try:
-        if destination.exists():
+        published = stored_receipt(destination, key)
+        if published:
+            _check_cached_duration(published, expected)
+            state.update(state="downloaded", error_code=None, stored_in_vault=True)
+        elif destination.exists():
             _check_cached_duration(
                 index.verify(key, force=state["state"] == "needs_review"), expected
             )
+            state.pop("stored_in_vault", None)
             state.update(state="downloaded", error_code=None)
         else:
             prepared = sorted(_staging_root(root, output, key).glob("*/receipt.json"))
@@ -458,6 +469,19 @@ def _process(
     key = _key(item)
     state = _state(root, key)
     state_path = root / "jobs" / f"{key}.json"
+    # Another output directory can finish publication while this item waits
+    # behind earlier downloads. Check again before spending a provider attempt.
+    try:
+        published = stored_receipt(output / "tracks" / key, key)
+        if published:
+            _check_cached_duration(published, item.expected_duration_seconds)
+            state.update(state="downloaded", error_code=None, stored_in_vault=True)
+            write_json(state_path, state)
+            return
+    except PlaylistDownloadError as error:
+        state.update(state="needs_review", error_code=str(error))
+        write_json(state_path, state)
+        return
     used_attempts = state["attempts"] - state.get("attempt_budget_reset", 0)
     if used_attempts >= max_attempts:
         state.update(state="failed", error_code="attempts_exhausted")
@@ -647,11 +671,11 @@ def retry_unsuccessful(root: Path, *, include_not_found: bool = False) -> dict[s
     return queue_status(root)
 
 
-def verify_downloads(root: Path) -> dict[str, Any]:
-    """Force byte verification and refresh this queue's index without network calls."""
+def verify_downloads(root: Path, *, output: Path | None = None) -> dict[str, Any]:
+    """Verify local bytes or the operator's durable handoff without network calls."""
     root = _directory(root)
     document = _load(root)
-    output = _directory(Path(document["output"]))
+    output = _directory(output if output is not None else Path(document["output"]))
     with (
         exclusive_lock(root / "queue.lock"),
         exclusive_lock(output / ".acquisition.lock"),

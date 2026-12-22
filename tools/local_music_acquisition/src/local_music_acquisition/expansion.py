@@ -16,15 +16,21 @@ from .models import PlaylistItem, ProviderFailure
 from .normalization import normalize_items, search_variants
 from .orchestrator import PlaylistDownloadError
 from .providers.base import AcquisitionProvider
-from .queue import _directory, _key, _load, _state, enqueue, run_queue
+from .publication import stored_receipt
+from .publication import track_key as _key
+from .queue import _directory, _load, _state, enqueue, run_queue
 from .queue_store import exclusive_lock, inspect_receipt, read_json, write_json
 from .related import POLICY_VERSION, RelatedCandidate, candidate_score, select_candidates
 
 
 def _existing(output: Path) -> dict[tuple[frozenset[str], str], PlaylistItem]:
     known: dict[tuple[frozenset[str], str], PlaylistItem] = {}
-    for path in sorted((output / "tracks").glob("*/receipt.json")):
-        receipt = inspect_receipt(path.parent, path.parent.name)
+    tracks = output / "tracks"
+    paths = sorted([*tracks.glob("*/receipt.json"), *tracks.glob("*/stored.json")])
+    for path in paths:
+        receipt = stored_receipt(path.parent, path.parent.name) or inspect_receipt(
+            path.parent, path.parent.name
+        )
         item = PlaylistItem(**receipt["item"])
         if _key(item) != path.parent.name:
             raise PlaylistDownloadError("expansion_existing_identity_invalid")

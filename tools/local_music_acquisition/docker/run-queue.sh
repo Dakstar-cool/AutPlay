@@ -50,6 +50,17 @@ if [[ -n "${ACQUISITION_EXPAND_SOURCE:-}" ]]; then
     options+=(--expand-missing-from /source-queue --candidate-limit "${ACQUISITION_CANDIDATE_LIMIT:-3}")
 fi
 container_options=()
+if [[ -n "${ACQUISITION_VAULT_INDEX+x}${ACQUISITION_VAULT_OWNER+x}" ]]; then
+    : "${ACQUISITION_VAULT_INDEX:?Set the operator publication index}"
+    : "${ACQUISITION_VAULT_OWNER:?Set the matching owner UUID}"
+    index=$(realpath -e -- "$ACQUISITION_VAULT_INDEX")
+    [[ "$index" == "$ACQUISITION_VAULT_INDEX" && "$index" != *','* && "$index" != *$'\n'* ]]
+    [[ "$index/" != "$music/"* && "$index/" != "$queue/"* ]]
+    [[ "$music/" != "$index/"* && "$queue/" != "$index/"* && "$index" != / ]]
+    test -f "$index/owner.json"
+    mounts+=(--mount "type=bind,src=$index,dst=/published,readonly")
+    container_options+=(--env ACQUISITION_VAULT_INDEX=/published --env ACQUISITION_VAULT_OWNER)
+fi
 # Use Docker's default profile unless an operator supplies a local profile.
 if [[ -n "${ACQUISITION_SECCOMP:-}" ]]; then
     seccomp=$(realpath -e -- "$ACQUISITION_SECCOMP")

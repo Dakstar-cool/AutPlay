@@ -927,6 +927,11 @@ class CatalogDownloads:
         for card, item in cards:
             track = self._operator_track(card, item)
             receipt = receipts.get(str(card.recording_mbid))
+            stored = isinstance(receipt, dict) and receipt.get("stored_in_vault") is True
+            if isinstance(receipt, dict) and receipt.get("needs_review") is True:
+                item.pop("operator_card")
+                item.update(state="failed", reason="catalogue_publication_needs_review")
+                continue
             library_id = self._operator_library_id(actor, card, track, receipt)
             if library_id is not None and isinstance(receipt, dict):
                 reference = self._operator_ready_ref(actor, library_id)
@@ -934,10 +939,15 @@ class CatalogDownloads:
                     item.update(state="vault", operator_ref=str(reference))
                     item.pop("operator_card")
                     continue
-                unlinked.append((receipt["sha256"], card, item))
-                continue
+                if not stored:
+                    unlinked.append((receipt["sha256"], card, item))
+                    continue
             item.pop("operator_card")
-            item.update(state="pending", operator_tried=True)
+            if stored:
+                # Never turn a retired staging file into a fresh provider request.
+                item.update(state="failed", reason="catalogue_publication_needs_review")
+            else:
+                item.update(state="pending", operator_tried=True)
         existing = self._operator_existing_refs(
             actor, [(digest, card) for digest, card, _ in unlinked]
         )

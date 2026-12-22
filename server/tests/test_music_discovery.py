@@ -233,6 +233,44 @@ def test_discography_waits_for_exact_operator_audio_then_falls_back_to_native_se
     control.submit_catalogue.assert_called_once()
 
 
+@pytest.mark.parametrize("outcome", ["stored", "removed", "review"])
+def test_archived_operator_track_never_restarts_provider_search(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.OWNER)
+    recording, reference = uuid4(), uuid4()
+    card = CatalogueTrackCard(
+        CatalogueContextEntity.RECORDING, recording, recording, "Song", "Artist", duration_ms=100000
+    )
+    item: dict[str, Any] = {
+        "state": "available",
+        "source_title": "Song",
+        "operator_card": card.document(),
+    }
+    receipt = (
+        {"needs_review": True}
+        if outcome == "review"
+        else {
+            "stored_in_vault": True,
+            "title": "Song",
+            "artist": "Artist",
+            "duration_ms": 100000,
+            "sha256": "a" * 64,
+        }
+    )
+    control, sources = Mock(), Mock()
+    control.catalogue_receipts.return_value = (1.0, {str(recording): receipt})
+    service = CatalogDownloads(Mock(), Mock(), Mock(), sources, catalogue_acquisition=control)
+    ready = Mock(return_value=reference if outcome == "stored" else None)
+    monkeypatch.setattr(service, "_operator_ready_ref", ready)
+    state = {"operator_submitted": True, "recordings": {str(recording): item}}
+    assert not service._operator_pass(owner, uuid4(), state)
+    assert item["state"] == ("vault" if outcome == "stored" else "failed")
+    assert "operator_card" not in item and "operator_tried" not in item
+    assert ready.call_count == int(outcome != "review")
+    sources.search.assert_not_called()
+
+
 def test_discography_checks_each_recording_only_once_in_vault() -> None:
     discovery = Mock()
     sources = Mock()

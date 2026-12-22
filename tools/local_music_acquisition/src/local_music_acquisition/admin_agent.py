@@ -279,7 +279,7 @@ class AcquisitionAgent:
         elif action in {"retry", "retry_not_found"}:
             retry_unsuccessful(queue, include_not_found=action == "retry_not_found")
         elif action == "verify":
-            verify_downloads(queue)
+            verify_downloads(queue, output=self.output)
         self._publish(queue_id)
 
     def _configuration(self, queue_id: UUID) -> dict[str, object]:

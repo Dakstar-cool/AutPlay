@@ -67,7 +67,14 @@ def test_receipt_replay_publishes_one_playable_entry(
     with Session(engine) as session:
         session.add(UserAccountRow(user_id=owner, display_name="owner", role="OWNER"))
         session.commit()
-    audio_dir = tmp_path / "music/tracks/key/jamendo"
+    tools = _PATH.parent
+    monkeypatch.syspath_prepend(str(tools))
+    monkeypatch.syspath_prepend(str(tools / "local_music_acquisition/src"))
+    handoff = importlib.import_module("acquisition_vault_handoff")
+    owner_key = importlib.import_module("local_music_acquisition.publication")
+    item = {"row_number": 1, "title": "Artist_-_Quiet_Song.mp3", "artist": "Artist", "album": None}
+    key = owner_key.track_key(owner_key.PlaylistItem(**item))
+    audio_dir = tmp_path / "music/tracks" / key / "jamendo"
     audio_dir.mkdir(parents=True)
     payload = b"immutable bridge test bytes"
     (audio_dir / "sample.flac").write_bytes(payload)
@@ -76,13 +83,14 @@ def test_receipt_replay_publishes_one_playable_entry(
         json.dumps(
             {
                 "schema_version": 1,
-                "key": "key",
+                "key": key,
+                "vault_handoff_owner": str(owner),
                 "provider": "jamendo",
                 "filename": "sample.flac",
                 "sha256": hashlib.sha256(payload).hexdigest(),
                 "bytes": len(payload),
                 "duration_seconds": 2,
-                "item": {"title": "Artist_-_Quiet_Song.mp3", "artist": "Artist", "album": None},
+                "item": item,
                 "source_metadata": {
                     "schema_version": 1,
                     "provider": "JAMENDO",
@@ -144,6 +152,7 @@ def test_receipt_replay_publishes_one_playable_entry(
     )
     checkpoint: dict[str, Any] = {
         "state": "DISCOVERED",
+        "sha256": receipt.sha256,
         "signature": list(receipt.signature),
     }
     try:
@@ -238,6 +247,24 @@ def test_receipt_replay_publishes_one_playable_entry(
             assert metadata.generation == metadata_identity[1]
             assert session.scalar(select(func.count()).select_from(LibraryEntryRow)) == 1
             assert session.scalar(select(func.count()).select_from(TrackMetadataRevisionRow)) == 3
+        storage = FilesystemVaultStorage.open_existing(tmp_path / "vault")
+        handoff.verify_publication(backend.sessions, storage, owner, changed, updated)
+        with pytest.raises(ValueError, match="publication mismatch"):
+            handoff.verify_publication(backend.sessions, storage, uuid4(), changed, updated)
+        state = tmp_path / "published"
+        state.mkdir()
+        bridge.save(state / f"{changed.identity}.json", updated)
+        index = tmp_path / "index"
+
+        def verify(value: Any, evidence: dict[str, Any]) -> None:
+            handoff.verify_publication(backend.sessions, storage, owner, value, evidence)
+
+        assert handoff.scan([tmp_path / "music"], state, index, owner, verify, apply=True) == {
+            "released": 1
+        }
+        assert not changed.audio.exists()
+        assert receipt_path.with_name("stored.json").exists()
+        handoff.verify_publication(backend.sessions, storage, owner, changed, updated)
         # Tampered completed bytes never enter import or upload.
         (audio_dir / "sample.flac").write_bytes(b"x" * len(payload))
         with pytest.raises(bridge.ReceiptError, match="integrity_mismatch"):
@@ -248,6 +275,8 @@ def test_receipt_replay_publishes_one_playable_entry(
             device.revoked_at = session.scalar(select(func.clock_timestamp()))
         with pytest.raises(bridge.ReceiptError, match="bridge_device_not_active"):
             backend.authorize()
+        with pytest.raises(ValueError, match="publication mismatch"):
+            handoff.verify_publication(backend.sessions, storage, owner, changed, updated)
     finally:
         backend.close()
         engine.dispose()
@@ -511,7 +540,15 @@ def test_owner_bridge_quality_upgrade_retains_playback_and_catalog_identity(
         assert upgraded["variant_id"] != first["variant_id"]
         for key in ("recording_id", "ref_id", "library_id"):
             assert upgraded[key] == first[key]
-        assert run(new)["quality_decision"] == "identical"
+        identical = run(new)
+        assert identical["quality_decision"] == "identical"
+        tools = _PATH.parent
+        monkeypatch.syspath_prepend(str(tools))
+        monkeypatch.syspath_prepend(str(tools / "local_music_acquisition/src"))
+        handoff = importlib.import_module("acquisition_vault_handoff")
+        storage = FilesystemVaultStorage.open_existing(tmp_path / "vault")
+        for result in (identical, upgraded):
+            handoff.verify_publication(backend.sessions, storage, owner, new, result)
         assert run(sample("same-rate"))["quality_decision"] == "kept"
         assert (
             str(backend.vault.resolve_playback_variant(backend.principal, UUID(first["ref_id"])))
