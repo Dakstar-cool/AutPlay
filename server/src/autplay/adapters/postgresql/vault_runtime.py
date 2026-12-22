@@ -812,6 +812,7 @@ class PostgresVaultRuntime(UploadRepository):
                 VaultObjectRow.byte_size,
                 VaultObjectRow.detected_mime_type,
                 VaultReplicaRow.verified_at,
+                AudioVariantRow.duration_ms,
             )
             .join(VaultObjectRow, VaultObjectRow.vault_object_id == VaultReplicaRow.vault_object_id)
             .join(
@@ -848,7 +849,7 @@ class PostgresVaultRuntime(UploadRepository):
             row = self._session.execute(
                 text(f"""
                 SELECT replica.storage_key, obj.sha256, obj.byte_size, obj.detected_mime_type,
-                       replica.verified_at
+                       replica.verified_at, variant.duration_ms
                 FROM ({PUBLISHED_AUDIO}) published
                 JOIN vault.audio_variant variant USING(audio_variant_id)
                 JOIN vault.vault_object obj USING(vault_object_id)
@@ -864,7 +865,7 @@ class PostgresVaultRuntime(UploadRepository):
         if row is None:
             raise VaultNotFoundError()
         return AuthorizedStream(
-            OpaqueStorageKey(row[0]), Sha256Digest(row[1]), row[2], row[3], row[4]
+            OpaqueStorageKey(row[0]), Sha256Digest(row[1]), row[2], row[3], row[4], row[5]
         )
 
     def resolve_playback_variant(self, principal: VaultPrincipal, user_track_ref_id: UUID) -> UUID:

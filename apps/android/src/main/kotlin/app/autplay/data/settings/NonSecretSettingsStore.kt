@@ -44,6 +44,8 @@ internal class OnboardingRevisionMigration(
     override suspend fun cleanUp(): Unit = Unit
 }
 
+enum class StreamQuality { ORIGINAL, ECONOMY }
+
 /** Non-secret, device-local connection preferences. Credentials belong in [CredentialStore]. */
 data class NonSecretSettings(
     val activeServerProfileId: ServerProfileId? = null,
@@ -63,6 +65,7 @@ data class NonSecretSettings(
     val libraryRootTreeUri: String? = null,
     val wavePrefetchMode: String = "NEXT",
     val smoothTrackTransitions: Boolean = false,
+    val streamQuality: StreamQuality = StreamQuality.ORIGINAL,
     /** Device-local DSP preferences; audio files and server metadata remain unchanged. */
     val playbackAudio: PlaybackAudioSettings = PlaybackAudioSettings(),
     /** Device-local playback dismissal checkpoint; never exported or synced. */
@@ -197,6 +200,7 @@ class DataStoreNonSecretSettingsStore(
         preferences[INTERFACE_ANIMATIONS] = settings.interfaceAnimationsEnabled
         preferences[ACCENT_PALETTE] = settings.accentPalette
         preferences[SMOOTH_TRACK_TRANSITIONS] = settings.smoothTrackTransitions
+        preferences[STREAM_QUALITY] = settings.streamQuality.name
         preferences[REPLAY_GAIN_MODE] = settings.playbackAudio.replayGainMode
         preferences[REPLAY_GAIN_PREAMP] = settings.playbackAudio.preampDb
         preferences[REPLAY_GAIN_PREVENT_CLIPPING] = settings.playbackAudio.preventClipping
@@ -276,6 +280,8 @@ class DataStoreNonSecretSettingsStore(
         interfaceAnimationsEnabled = preferences[INTERFACE_ANIMATIONS] ?: true,
         accentPalette = preferences[ACCENT_PALETTE] ?: "CORAL",
         smoothTrackTransitions = preferences[SMOOTH_TRACK_TRANSITIONS] ?: false,
+        streamQuality = StreamQuality.entries.firstOrNull { it.name == preferences[STREAM_QUALITY] }
+            ?: StreamQuality.ORIGINAL,
         playbackAudio = PlaybackAudioSettings(
             replayGainMode = preferences[REPLAY_GAIN_MODE] ?: "OFF",
             preampDb = (preferences[REPLAY_GAIN_PREAMP] ?: 0).coerceIn(-12, 12),
@@ -417,6 +423,7 @@ class DataStoreNonSecretSettingsStore(
         val INTERFACE_ANIMATIONS = booleanPreferencesKey("interface_animations_enabled")
         val ACCENT_PALETTE = stringPreferencesKey("accent_palette")
         val SMOOTH_TRACK_TRANSITIONS = booleanPreferencesKey("smooth_track_transitions")
+        val STREAM_QUALITY = stringPreferencesKey("stream_quality")
         val REPLAY_GAIN_MODE = stringPreferencesKey("replay_gain_mode")
         val REPLAY_GAIN_PREAMP = intPreferencesKey("replay_gain_preamp_db")
         val REPLAY_GAIN_PREVENT_CLIPPING = booleanPreferencesKey("replay_gain_prevent_clipping")

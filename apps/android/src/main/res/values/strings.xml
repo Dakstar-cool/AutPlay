@@ -494,6 +494,11 @@
     <string name="settings_scan_folder">Scan folder again</string>
     <string name="settings_folder_privacy">This folder is used for library updates. Searching the phone requests separate access to audio files. You can revoke permissions in Android settings.</string>
     <string name="settings_metered_downloads">Download tracks using mobile data</string>
+    <string name="settings_stream_quality">Streaming quality</string>
+    <string name="settings_stream_original">Maximum quality</string>
+    <string name="settings_stream_original_hint">Play the original. If the connection struggles, data saver takes over for the rest of the track.</string>
+    <string name="settings_stream_economy">Data saver</string>
+    <string name="settings_stream_economy_hint">Stream Opus at 128 kbps. Downloads and files on your phone keep their original quality.</string>
     <string name="settings_smooth_track_transitions">Preload the next track</string>
     <string name="settings_transfer">Transfer settings</string>
     <string name="settings_export">Save settings to a file</string>

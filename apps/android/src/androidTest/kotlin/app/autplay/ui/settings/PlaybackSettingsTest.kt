@@ -10,6 +10,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -18,6 +20,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
 import app.autplay.data.settings.NonSecretSettings
+import app.autplay.data.settings.StreamQuality
 import app.autplay.ui.AutPlayTheme
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -40,10 +43,13 @@ class PlaybackSettingsTest {
                 }
             }
         }
+        compose.onNodeWithTag("settings-stream-ORIGINAL").assertIsSelected()
+        compose.onNodeWithTag("settings-stream-ECONOMY").performScrollTo().performClick().assertIsSelected()
         val toggle = compose.onNodeWithContentDescription(context.getString(R.string.settings_smooth_track_transitions))
         toggle.performScrollTo().assertIsOff().performClick().assertIsOn()
         compose.runOnIdle {
             assertTrue(latest.smoothTrackTransitions)
+            assertTrue(latest.streamQuality == StreamQuality.ECONOMY)
             assertTrue(latest.downloadOnMeteredNetwork)
         }
         toggle.performClick().assertIsOff()

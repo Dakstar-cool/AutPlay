@@ -123,6 +123,7 @@ internal fun waveConnections(manager: ConnectivityManager) = callbackFlow<WaveCo
 internal suspend fun warmPersonalWaveTracks(
     context: Context, settings: NonSecretSettings, profile: ServerProfileId, tracks: List<LocalId>,
 ) {
+    if (settings.streamQuality == app.autplay.data.settings.StreamQuality.ECONOMY) return
     val connectivity = context.getSystemService(ConnectivityManager::class.java)
     fun prefixCount(): Int {
         val link = connectivity.waveConnection()

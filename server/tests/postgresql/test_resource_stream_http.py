@@ -257,3 +257,4 @@ def test_direct_stream_stops_before_file_io_when_admission_is_configured(
 
         monkeypatch.setattr(FilesystemVaultStorage, "open_range", forbidden)
         assert client.get(address, headers={**auth, "Range": "bytes=4-9"}).status_code == 503
+        assert client.get(address, headers={**auth, "AutPlay-Audio": "opus-128"}).status_code == 503

@@ -37,12 +37,14 @@ internal fun isTransientPlaybackFailure(error: Throwable): Boolean {
 private const val ADMISSION_RETRIES = 5
 
 @UnstableApi
-internal class PlaybackLoadErrorPolicy : DefaultLoadErrorHandlingPolicy(ADMISSION_RETRIES) {
+internal class PlaybackLoadErrorPolicy(
+    private val timeSeekOnly: Boolean = false,
+) : DefaultLoadErrorHandlingPolicy(ADMISSION_RETRIES) {
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
         retryDelayMs(loadErrorInfo.exception, loadErrorInfo.errorCount)
 
     internal fun retryDelayMs(error: IOException, count: Int): Long {
-        if (count > ADMISSION_RETRIES || !isTransientPlaybackFailure(error)) return C.TIME_UNSET
+        if (timeSeekOnly || count > ADMISSION_RETRIES || !isTransientPlaybackFailure(error)) return C.TIME_UNSET
         val admission = generateSequence<Throwable>(error) { it.cause }.take(16)
             .filterIsInstance<VaultPlaybackAdmission.Rejected>().firstOrNull()
         if (admission?.status == 503 && admission.fromServer) return 5_000L

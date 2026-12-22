@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable
+from threading import BoundedSemaphore
 from typing import Protocol
 from uuid import UUID
 
@@ -17,6 +18,7 @@ from autplay.application.vault_streaming import AuthorizedStream
 from autplay.domain.auth import OwnedObjectNotFoundError, Principal
 from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.domain.vault import ByteRange, VaultError
+from autplay.entrypoints.opus_http import opus_response
 from autplay.entrypoints.resource_admission_http import resource_admission_error
 from autplay.entrypoints.resource_io_http import require_resource_io_headers
 from autplay.entrypoints.resource_stream_http import ProcessStreamGateway
@@ -45,6 +47,7 @@ def create_stream_router(
     """Build streaming routes; parsing never occurs before authorization."""
 
     router = APIRouter(dependencies=[Depends(authenticated)])
+    encoders = BoundedSemaphore(4)
 
     @router.api_route("/stream/audio-variants/{audio_variant_id}", methods=["GET", "HEAD"])
     async def stream_audio_variant(audio_variant_id: UUID, request: Request) -> Response:
@@ -66,6 +69,10 @@ def create_stream_router(
             if getattr(error, "code", None) == "vault_resource_not_found":
                 raise _not_found() from error
             raise
+        if "autplay-audio" in request.headers or "autplay-start-ms" in request.headers:
+            return opus_response(
+                request, authorized, storage if process_gateway is None else None, encoders
+            )
         etag = f'"sha256-{authorized.sha256.hex}"'
         try:
             selected = select_range(
@@ -90,6 +97,7 @@ def create_stream_router(
             "Cache-Control": "private, no-store",
             "Content-Length": str(selected.length),
             "ETag": etag,
+            "Vary": "AutPlay-Audio, AutPlay-Start-Ms",
         }
         status_code = 206 if selected.partial else 200
         if selected.partial:

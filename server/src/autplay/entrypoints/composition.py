@@ -1084,6 +1084,7 @@ class _StreamLookup:
             byte_size=resolved.byte_size,
             media_type=resolved.media_type,
             verified_at=resolved.verified_at,
+            duration_ms=resolved.duration_ms,
         )
 
 

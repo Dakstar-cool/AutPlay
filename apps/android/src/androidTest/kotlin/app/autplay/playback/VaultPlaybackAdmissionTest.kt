@@ -46,6 +46,7 @@ class VaultPlaybackAdmissionTest {
         assertEquals(C.TIME_UNSET, policy.retryDelayMs(failure(503), 6))
         assertEquals(C.TIME_UNSET, policy.retryDelayMs(failure(503, server = false), 3))
         assertEquals(1_000L, policy.retryDelayMs(failure(502), 1))
+        assertEquals(C.TIME_UNSET, PlaybackLoadErrorPolicy(timeSeekOnly = true).retryDelayMs(failure(502), 1))
         assertEquals(2_000L, policy.retryDelayMs(failure(502), 2))
         assertEquals(C.TIME_UNSET, policy.retryDelayMs(failure(502), 3))
         assertEquals(C.TIME_UNSET, policy.retryDelayMs(VaultPlaybackAdmission.Rejected(403, true), 1))

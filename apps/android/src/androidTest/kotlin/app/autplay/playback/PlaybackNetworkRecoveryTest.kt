@@ -4,6 +4,8 @@ import android.net.Uri
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.data.settings.StreamQuality
+import app.autplay.data.settings.applicationNonSecretSettingsStore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -20,6 +22,118 @@ import org.junit.Test
 
 @UnstableApi
 class PlaybackNetworkRecoveryTest {
+    @org.junit.Before fun silenceTestPlayer() { AutPlayPlaybackService.qaSilentOutput = true }
+    @org.junit.After fun restoreTestPlayer() { AutPlayPlaybackService.qaSilentOutput = false }
+
+    @Test fun changingQualityDuringPlaybackKeepsTheEntryAndPosition() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture()
+        val starts = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val original = fixtureBytes()
+        val settings = applicationNonSecretSettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.getHeader("AutPlay-Audio") == null) return audioResponse(request, original)
+                    val start = request.getHeader("AutPlay-Start-Ms")!!.toLong()
+                    starts.add(start)
+                    return opusResponse(start)
+                }
+            })
+            fixture.start(listOf("vault"), startPositionMs = 7_000)
+            fixture.await("original") { fixture.main { fixture.controller!!.isPlaying } }
+            settings.mutate { it.copy(streamQuality = StreamQuality.ECONOMY) }
+            fixture.await("manual economy") {
+                starts.any { it >= 7_000 } && fixture.main { fixture.controller!!.isPlaying }
+            }
+            val position = fixture.main { fixture.controller!!.currentPosition }
+            assertTrue(position >= 7_000)
+            settings.mutate { it.copy(streamQuality = StreamQuality.ORIGINAL) }
+            fixture.await("return to original") {
+                fixture.main { fixture.controller!!.isPlaying && fixture.controller!!.currentPosition >= position + 500 }
+            }
+            assertEquals(fixture.entries[0].value, fixture.main { fixture.controller!!.currentMediaItem?.mediaId })
+        } finally { fixture.close() }
+    }
+
+    private fun opusResponse(start: Long): MockResponse {
+        val packets = ((40_000 - start) / 20).toInt().coerceAtLeast(1)
+        val audio = VaultOpusExtractorTest().recording(
+            pages = (packets - 1) / 100, packets = 100, lastPackets = (packets - 1) % 100 + 1,
+        )
+        return MockResponse().setHeader("Content-Type", "audio/ogg")
+            .setHeader("AutPlay-Audio", "opus-128").setHeader("AutPlay-Duration-Ms", "40000")
+            .setChunkedBody(Buffer().write(audio), 4096)
+    }
+
+    @Test fun delayedOriginalSwitchesToSeekableOpusWithoutChangingTheNextTrack() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture()
+        val starts = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val original = fixtureBytes()
+        val settings = applicationNonSecretSettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        val secondOriginal = AtomicBoolean()
+        val invalidRequest = AtomicBoolean()
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path.orEmpty().endsWith(fixture.audioIds[1])) {
+                        secondOriginal.set(request.getHeader("AutPlay-Audio") == null)
+                        return audioResponse(request, original)
+                    }
+                    if (request.getHeader("AutPlay-Audio") != "opus-128") {
+                        return audioResponse(request, original).throttleBody(8, 5, TimeUnit.SECONDS)
+                    }
+                    val start = request.getHeader("AutPlay-Start-Ms")?.toLongOrNull() ?: -1L
+                    if (start !in 0L..39_999L || request.getHeader("Range") != null ||
+                        request.getHeader("Authorization") == null) invalidRequest.set(true)
+                    starts.add(start)
+                    return opusResponse(start)
+                }
+            })
+            fixture.start(listOf("vault", "vault"), startPositionMs = 12_340)
+            try {
+                fixture.await("Opus resumes the same entry", 25_000) {
+                    starts.any { it in 12_300..12_400 } && fixture.main {
+                        fixture.controller!!.isPlaying && fixture.controller!!.currentPosition in 12_340..17_000
+                    }
+                }
+            } catch (failure: AssertionError) {
+                throw AssertionError("Opus request start positions in ms: $starts", failure)
+            }
+            assertEquals(fixture.entries[0].value, fixture.main { fixture.controller!!.currentMediaItem?.mediaId })
+            assertEquals(StreamQuality.ORIGINAL, settings.settings.first().streamQuality)
+            fixture.main { fixture.controller!!.seekTo(4_000) }
+            fixture.await("backward seek in Opus") {
+                starts.contains(4_000L) && fixture.main { fixture.controller!!.isPlaying && fixture.controller!!.currentPosition in 4_000..8_000 }
+            }
+            assertFalse(invalidRequest.get())
+            fixture.main { fixture.controller!!.seekToNextMediaItem() }
+            fixture.await("next entry in original quality") {
+                secondOriginal.get() && fixture.main { fixture.controller!!.currentMediaItemIndex == 1 && fixture.controller!!.isPlaying }
+            }
+        } finally { fixture.close() }
+    }
+
+    @Test fun manualEconomyOnLegacyServerRetriesOriginalOnceWithoutChangingPreference() = runBlocking {
+        val fixture = PlaybackServiceLifecycleTest.Fixture()
+        val attempts = AtomicInteger()
+        val settings = applicationNonSecretSettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        val original = fixtureBytes()
+        try {
+            fixture.vaultServer(object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.getHeader("AutPlay-Audio") != null) attempts.incrementAndGet()
+                    return audioResponse(request, original)
+                }
+            })
+            fixture.start(listOf("vault")) {
+                settings.mutate { it.copy(streamQuality = StreamQuality.ECONOMY) }
+            }
+            fixture.await("legacy original playback", 20_000) { fixture.main { fixture.controller!!.isPlaying } }
+            assertEquals(1, attempts.get())
+            assertEquals(StreamQuality.ECONOMY, settings.settings.first().streamQuality)
+        } finally { fixture.close() }
+    }
+
     @Test fun currentVariantLookupSurvivesShortServerOutageWithoutAnotherPlayCommand() = runBlocking {
         val fixture = PlaybackServiceLifecycleTest.Fixture()
         val requests = AtomicInteger()
@@ -232,11 +346,13 @@ class PlaybackNetworkRecoveryTest {
     @Test fun repeatedFailuresExhaustTheServiceBudgetAndStopOpeningTheSource() = runBlocking {
         val fixture = PlaybackServiceLifecycleTest.Fixture()
         val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val formats = java.util.concurrent.CopyOnWriteArrayList<String>()
         val started = android.os.SystemClock.elapsedRealtime()
         try {
             fixture.vaultServer(object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                    formats += request.getHeader("AutPlay-Audio") ?: "original"
                     requests += "$elapsed ${request.method} ${request.getHeader("Range")} connectionIndex=${request.sequenceNumber}"
                     return MockResponse().setResponseCode(503)
                 }
@@ -246,7 +362,13 @@ class PlaybackNetworkRecoveryTest {
                 PlaybackRuntimeState.state.value.unavailableReason == "NETWORK_RECOVERY_EXHAUSTED" &&
                     fixture.main { fixture.controller?.playWhenReady == false }
             }
-            val limit = 3 * (1 + PlaybackRecoveryPolicy.MAX_ATTEMPTS)
+            // The 3 s stall timer may win the race with the final original byte retry.
+            // Each subsequent service retry opens exactly one Opus stream, never a byte retry.
+            val originals = formats.takeWhile { it == "original" }.size
+            assertTrue("initial opens: $requests", originals in 2..3)
+            val economyOpens = 1 + PlaybackRecoveryPolicy.MAX_ATTEMPTS
+            assertEquals(List(economyOpens) { "opus-128" }, formats.drop(originals))
+            val limit = originals + economyOpens
             assertEquals("opens: $requests", limit, requests.size)
             delay(2_000)
             assertEquals("opens after exhaustion: $requests", limit, requests.size)
@@ -256,6 +378,7 @@ class PlaybackNetworkRecoveryTest {
     @Test fun terminalLoaderFailureRecoversTheSameEntryThroughFreshAuthorizedOpen() = runBlocking {
         val fixture = PlaybackServiceLifecycleTest.Fixture()
         val requests = AtomicInteger()
+        val economyRequests = AtomicInteger()
         val rangedRequests = AtomicInteger()
         val audioAvailable = AtomicBoolean(false)
         val invalidAuthorization = AtomicBoolean(false)
@@ -268,7 +391,8 @@ class PlaybackNetworkRecoveryTest {
                         return MockResponse().setResponseCode(401)
                     }
                     if (request.method == "GET") {
-                        requests.incrementAndGet()
+                        if (request.getHeader("AutPlay-Audio") == "opus-128") economyRequests.incrementAndGet()
+                        else requests.incrementAndGet()
                         if (request.getHeader("Range") != null) rangedRequests.incrementAndGet()
                     }
                     return if (audioAvailable.get()) audioResponse(request, bytes) else MockResponse().setResponseCode(503)
@@ -277,10 +401,13 @@ class PlaybackNetworkRecoveryTest {
             fixture.start(listOf("vault"), startPositionMs = 12_345)
             fixture.await("terminal loader failure") { fixture.main { fixture.controller?.playerError != null } }
             assertEquals(fixture.entries[0].value, fixture.main { fixture.controller?.currentMediaItem?.mediaId })
-            assertTrue("Loader did not exhaust its HTTP attempts", requests.get() >= 3)
+            assertTrue("Loader did not exhaust its HTTP attempts", requests.get() + economyRequests.get() >= 3)
             audioAvailable.set(true)
             fixture.await("service recovery") { fixture.main { fixture.controller?.isPlaying == true } }
-            assertTrue(requests.get() in 4..6)
+            // This legacy fixture ignores the Opus header after recovery. Keep the
+            // original request bound and verify negotiation stops after the first success.
+            assertTrue("original requests: $requests", requests.get() in 4..6)
+            assertTrue("Opus requests: $economyRequests", economyRequests.get() in 1..2)
             assertFalse("Audio opened without the fixture credential", invalidAuthorization.get())
             assertEquals(fixture.entries[0].value, fixture.main { fixture.controller?.currentMediaItem?.mediaId })
             assertNull(fixture.main { fixture.controller?.playerError })

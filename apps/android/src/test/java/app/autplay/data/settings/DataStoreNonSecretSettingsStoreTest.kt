@@ -65,6 +65,8 @@ class DataStoreNonSecretSettingsStoreTest {
         try {
             val store = hostPreferenceStore(firstScope, file)
             assertFalse(store.settings.first().smoothTrackTransitions)
+            assertEquals(StreamQuality.ORIGINAL, store.settings.first().streamQuality)
+            store.mutate { it.copy(streamQuality = StreamQuality.ECONOMY) }
             val checkpoint = MiniPlayerDismissalCheckpoint(store)
             assertFalse(checkpoint.restore())
             checkpoint.persist(true)
@@ -77,6 +79,7 @@ class DataStoreNonSecretSettingsStoreTest {
             val checkpoint = MiniPlayerDismissalCheckpoint(store)
             assertTrue(checkpoint.restore())
             assertTrue(store.settings.first().smoothTrackTransitions)
+            assertEquals(StreamQuality.ECONOMY, store.settings.first().streamQuality)
             assertEquals("BLUE", store.settings.first().accentPalette)
             store.mutate { it.copy(smoothTrackTransitions = false) }
             assertFalse(store.settings.first().smoothTrackTransitions)

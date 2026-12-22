@@ -43,6 +43,7 @@ import app.autplay.application.playback.RestoredPlaybackQueue
 import app.autplay.application.recommendation.PersonalWaveQueue
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.data.settings.applicationNonSecretSettingsStore
+import app.autplay.data.settings.StreamQuality
 import app.autplay.domain.LocalId
 import app.autplay.application.wave.WavePlaybackAnchor
 import app.autplay.domain.wave.DriftAction
@@ -119,6 +120,8 @@ class AutPlayPlaybackService : MediaSessionService() {
     private var personalWavePreload = false
     private val sourceTimelines = mutableMapOf<String, PlaybackSourceTimeline>()
     private val recovery = PlaybackRecoveryPolicy()
+    private val quality = StreamQualityPolicy()
+    private val suppressWarmup = MutableStateFlow(false)
     private var activePlaybackProfileId: String? = null
     private val audioPreferences = PlaybackAudioPreferences()
 
@@ -396,9 +399,27 @@ class AutPlayPlaybackService : MediaSessionService() {
                     }
                     onlineBinding.value = binding
                     val profileId = settings.activeServerProfileId?.value
-                    if (activePlaybackProfileId != profileId) recovery.cancel()
+                    if (activePlaybackProfileId != profileId || settings.accountSignedOut) {
+                        recovery.cancel()
+                        quality.reset()
+                        suppressWarmup.value = false
+                    }
                     activePlaybackProfileId = profileId
                     audioPreferences.value = settings.playbackAudio
+                    if (quality.preferred != settings.streamQuality) {
+                        quality.reset(settings.streamQuality)
+                        suppressWarmup.value = false
+                        if (!settings.accountSignedOut) {
+                            // Keep already resolved successors in sync as well as future resolutions.
+                            for (index in 0 until player.mediaItemCount) {
+                                if (index == player.currentMediaItemIndex) continue
+                                val item = player.getMediaItemAt(index)
+                                val updated = item.withEconomyStream(quality.economy(null))
+                                if (updated !== item) player.replaceMediaItem(index, updated)
+                            }
+                            applyStreamQuality()
+                        }
+                    }
                     if (smoothTrackTransitions != settings.smoothTrackTransitions) {
                         smoothTrackTransitions = settings.smoothTrackTransitions
                         updatePreloadConfiguration()
@@ -423,8 +444,9 @@ class AutPlayPlaybackService : MediaSessionService() {
         scope.launch {
             val playingAlbum = PlaybackRuntimeState.state.map { state -> state.queueSnapshotId.takeIf { state.isPlaying } }
                 .distinctUntilChanged()
-            combine(playingAlbum, playbackSettings, connection) { snapshotId, settings, link ->
-                snapshotId.takeIf { link.prefetch(settings.downloadOnMeteredNetwork) != WavePrefetchMode.OFF }
+            combine(playingAlbum, playbackSettings, connection, suppressWarmup) { snapshotId, settings, link, suppressed ->
+                snapshotId.takeIf { !suppressed && settings.streamQuality == StreamQuality.ORIGINAL &&
+                    link.prefetch(settings.downloadOnMeteredNetwork) != WavePrefetchMode.OFF }
             }.distinctUntilChanged().collectLatest { snapshotId ->
                 val queue = restored?.takeIf { it.snapshot.queueSnapshotId == snapshotId } ?: return@collectLatest
                 if (PersonalWaveSession.albumOf(queue.snapshot.sourceContextId) == null) return@collectLatest
@@ -507,6 +529,12 @@ class AutPlayPlaybackService : MediaSessionService() {
                 updateNetworkPriority()
                 stateMutex.withLock {
                     val position = sourcePositionMs()
+                    val owner = streamOwner()
+                    val buffering = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+                    if (quality.delayed(owner, SystemClock.elapsedRealtime(), position, buffering)) {
+                        applyStreamQuality()
+                        return@withLock
+                    }
                     val ticket = recovery.tick(
                         recoveryOwner(), SystemClock.elapsedRealtime(), position,
                         player.playWhenReady, player.playbackState == Player.STATE_BUFFERING,
@@ -1100,6 +1128,8 @@ class AutPlayPlaybackService : MediaSessionService() {
         scheduledPlayJob?.cancel()
         scheduledPlayJob = null
         queueGeneration += 1
+        quality.reset()
+        suppressWarmup.value = false
         waveExtensionJob?.cancel()
         waveExtensionJob = null
         waveAdvancePastMissingEntry = null
@@ -1173,7 +1203,7 @@ class AutPlayPlaybackService : MediaSessionService() {
                     val currentPositionMs = if (index == player.currentMediaItemIndex) {
                         sourcePositionMs()
                     } else null
-                    player.replaceMediaItem(index, resolution.item)
+                    player.replaceMediaItem(index, resolution.item.withEconomyStream(quality.economy(null)))
                     // Preserve explicit seek/restore; every new successor starts at its original head.
                     currentPositionMs?.let { player.seekTo(index, it) }
                     resolvedQueueEntryIds += entry.queueEntryId
@@ -1570,6 +1600,32 @@ class AutPlayPlaybackService : MediaSessionService() {
             deviceId = value.deviceId?.value ?: return null,
             serverProfileId = profile.value,
         )
+    }
+
+    private fun streamOwner(): PlaybackRecoveryOwner? {
+        val item = player.currentMediaItem ?: return null
+        if (accountSignedOut == true || !item.isNetworkTrack()) return null
+        val profile = item.localConfiguration?.uri?.authority ?: return null
+        if (profile != activePlaybackProfileId) return null
+        return PlaybackRecoveryOwner(queueGeneration, item.mediaId, profile)
+    }
+
+    private fun applyStreamQuality(): Boolean {
+        val owner = streamOwner() ?: return false
+        val item = player.currentMediaItem ?: return false
+        val updated = item.withEconomyStream(quality.economy(owner))
+        if (updated === item) return false
+        val index = player.currentMediaItemIndex
+        val position = sourcePositionMs()
+        val resume = player.playWhenReady
+        recovery.cancel()
+        seekBuffer.clear()
+        PlaybackRangeSeek.clear()
+        suppressWarmup.value = updated.isEconomyStream()
+        player.replaceMediaItem(index, updated)
+        player.seekTo(index, position)
+        if (resume && player.playbackState == Player.STATE_IDLE) player.prepare()
+        return true
     }
 
     private fun recoveryOwner(): PlaybackRecoveryOwner? {
@@ -2037,6 +2093,12 @@ class AutPlayPlaybackService : MediaSessionService() {
                         finalizeCurrentLocked(transitionMetrics, if (natural) ListeningEnd.AUTO else ListeningEnd.EXIT)
                     }
                     val queue = restored ?: return@withLock
+                    if (mediaItem?.mediaId == player.currentMediaItem?.mediaId) {
+                        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) quality.reset()
+                        quality.select(streamOwner())
+                        suppressWarmup.value = quality.economy(streamOwner())
+                        applyStreamQuality()
+                    }
                     scheduleWaveExtension(queue)
                     scheduleQueueResolution(queue, queueGeneration)
                     if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && player.currentMediaItem?.mediaId == mediaItem?.mediaId) {
@@ -2142,6 +2204,7 @@ class AutPlayPlaybackService : MediaSessionService() {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState != Player.STATE_BUFFERING) quality.clearDelay()
             if (playbackState != Player.STATE_BUFFERING) seekBuffer.clear()
             if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) PlaybackRangeSeek.clear()
             capturePlayerMetrics()?.let { lastPlayerMetrics = it }
@@ -2166,6 +2229,7 @@ class AutPlayPlaybackService : MediaSessionService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!playWhenReady) quality.clearDelay()
             if (!playWhenReady) recovery.cancel()
             if (reason != Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) return
             val armed = stopAfterQueueEntryId ?: return
@@ -2183,11 +2247,16 @@ class AutPlayPlaybackService : MediaSessionService() {
             seekBuffer.clear()
             val failedEntry = player.currentMediaItem?.mediaId
             val generation = queueGeneration
-            transitions.interrupted(failedEntry, ListeningEnd.ERROR)
-            recoveryOwner()?.let { recovery.error(it, SystemClock.elapsedRealtime(), isTransientPlaybackFailure(error)) }
+            val transient = isTransientPlaybackFailure(error)
+            val unsupported = generateSequence<Throwable>(error) { it.cause }.take(16).any { it is EconomyUnavailable }
             scope.launch {
                 stateMutex.withLock {
-                    if (generation != queueGeneration || failedEntry != player.currentMediaItem?.mediaId) return@withLock
+                    if (generation != queueGeneration || failedEntry != player.currentMediaItem?.mediaId ||
+                        player.playerError !== error) return@withLock
+                    if ((player.playWhenReady || unsupported) &&
+                        quality.failure(streamOwner(), transient, unsupported) && applyStreamQuality()) return@withLock
+                    transitions.interrupted(failedEntry, ListeningEnd.ERROR)
+                    recoveryOwner()?.let { recovery.error(it, SystemClock.elapsedRealtime(), transient) }
                     logicalSession?.takeIf { it.queueEntryId.value == failedEntry }
                         ?.let { checkpointCurrent(it, sourcePositionMs()) }
                 }

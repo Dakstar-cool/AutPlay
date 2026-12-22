@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
+import shutil
+import struct
 import threading
+import wave
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
+from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.domain.auth import (
     AccessAuthenticationUnavailableError,
     AccountRole,
@@ -19,14 +26,16 @@ from autplay.domain.auth import (
     Principal,
 )
 from autplay.domain.vault import ByteRange, OpaqueStorageKey, Sha256Digest
+from autplay.entrypoints.opus_http import opus_response
 from autplay.entrypoints.stream import create_stream_app
 from autplay.entrypoints.stream_http import AuthorizedStream, _stream
+from autplay.runtime.http import ApiError
 from autplay.runtime.settings import StreamSettings
 from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from starlette.requests import Request
 from starlette.testclient import TestClient
-from starlette.types import Scope
+from starlette.types import Message, Scope
 
 DATABASE_URL = "postgresql+psycopg://runtime:runtime@127.0.0.1:1/autplay"
 AUTH_SECRET = "runtime-test-signing-secret-at-least-32-bytes"
@@ -82,13 +91,156 @@ class Storage:
         return self.reader
 
 
-def _client(lookup: Lookup, storage: Storage) -> TestClient:
+def _client(lookup: Lookup, storage: Storage | FilesystemVaultStorage) -> TestClient:
     settings = StreamSettings(
         database_url=SecretStr(DATABASE_URL),
         auth_signing_secret=SecretStr(AUTH_SECRET),
     )
     app = create_stream_app(settings, lookup=lookup, auth_service=Auth(), storage=storage)  # type: ignore[arg-type]
     return TestClient(app)
+
+
+OPUS_HEADERS = {"Authorization": "Bearer good", "AutPlay-Audio": "opus-128"}
+
+
+def test_opus_disconnect_reaps_encoder_and_releases_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    class Process:
+        returncode: int | None = None
+        drained = False
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"OggS")
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def communicate(self) -> None:
+            self.drained = True
+
+    class FileStorage(Storage):
+        def open_range(
+            self, key: OpaqueStorageKey, byte_range: ByteRange, **kwargs: object
+        ) -> Reader:
+            reader = super().open_range(key, byte_range, **kwargs)
+            monkeypatch.setattr(reader, "fileno", lambda: 123, raising=False)
+            return reader
+
+    async def simulate() -> None:
+        storage = FileStorage()
+        process = Process()
+        permits = threading.BoundedSemaphore(1)
+        scope = cast(
+            Scope,
+            {
+                "type": "http",
+                "method": "GET",
+                "asgi": {"spec_version": "2.4"},
+                "headers": [(b"autplay-audio", b"opus-128")],
+            },
+        )
+        source = replace(Lookup().resolve(OWNER, uuid4()), duration_ms=1000)
+
+        async def spawn(*args: object, **kwargs: object) -> Process:
+            assert kwargs["stdin"] == 123
+            return process
+
+        async def receive() -> Message:
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            if message["type"] == "http.response.body":
+                assert message["body"] == b"OggS"
+                with pytest.raises(ApiError, match="opus_busy"):
+                    await opus_response(Request(scope), source, cast(Any, storage), permits)(
+                        scope, receive, send
+                    )
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(shutil, "which", lambda _: "ffmpeg")
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        with pytest.raises(asyncio.CancelledError):
+            await opus_response(Request(scope), source, cast(Any, storage), permits)(
+                scope, receive, send
+            )
+        assert storage.reader is not None and storage.reader.closed
+        assert process.returncode == -9 and process.drained
+        assert permits.acquire(blocking=False)
+
+    asyncio.run(simulate())
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"AutPlay-Start-Ms": "-1"},
+        {"AutPlay-Start-Ms": "12.3"},
+        {"AutPlay-Audio": "unknown"},
+        {"Range": "bytes=0-4"},
+        {"If-Range": "test"},
+        {"AutPlay-Resource-Type": "DOWNLOAD_INTENT"},
+    ],
+)
+def test_opus_authorize_before_negotiation(extra: dict[str, str]) -> None:
+    storage = Storage()
+    url = f"/api/v1/stream/audio-variants/{uuid4()}"
+    with _client(Lookup(), storage) as client:
+        assert client.get(url, headers=extra).status_code == 401
+        assert client.get(url, headers=OPUS_HEADERS | extra).status_code == 400
+        assert client.head(url, headers=OPUS_HEADERS).status_code == 400
+        assert client.get(url, headers=OPUS_HEADERS).status_code == 406
+        assert storage.reader is None
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires the runtime FFmpeg")
+def test_opus_stream_and_time_seek_leave_original_unchanged(tmp_path: Path) -> None:
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as writer:
+        writer.setparams((2, 2, 48000, 0, "NONE", ""))
+        writer.writeframes(bytes(48000 * 4 * 3))
+    payload = audio.getvalue()
+    storage = FilesystemVaultStorage(tmp_path)
+    key = OpaqueStorageKey("b" * 64)
+    storage.create_staging(key)
+    digest = Sha256Digest(hashlib.sha256(payload).digest())
+    storage.write_chunk(key, offset=0, payload=payload, payload_sha256=digest)
+    committed = storage.commit_staging(key, storage.verify_staging(key))
+    proof = AuthorizedStream(
+        committed.storage_key, digest, len(payload), "audio/wav", datetime.now(UTC), 3000
+    )
+
+    class AudioLookup(Lookup):
+        def resolve(
+            self, principal: Principal, audio_variant_id: UUID, *, direct_read: bool = False
+        ) -> AuthorizedStream:
+            assert principal == OWNER and direct_read
+            return proof
+
+    before = set(tmp_path.rglob("*"))
+    url = f"/api/v1/stream/audio-variants/{uuid4()}"
+    with _client(AudioLookup(), storage) as client:
+        for start in [0, 1230]:
+            response = client.get(url, headers=OPUS_HEADERS | {"AutPlay-Start-Ms": str(start)})
+            assert response.status_code == 200
+            assert response.headers["content-type"] == "audio/ogg"
+            assert response.headers["autplay-audio"] == "opus-128"
+            assert response.headers["autplay-duration-ms"] == "3000"
+            assert response.headers["accept-ranges"] == "none"
+            assert "etag" not in response.headers and "content-length" not in response.headers
+            data = response.content
+            assert data.startswith(b"OggS") and 0 < len(data) < len(payload) // 10
+            pre_skip = struct.unpack_from("<H", data, data.index(b"OpusHead") + 10)[0]
+            last_sample = struct.unpack_from("<Q", data, data.rindex(b"OggS") + 6)[0]
+            assert last_sample - pre_skip == (3000 - start) * 48
+        assert (
+            client.get(url, headers=OPUS_HEADERS | {"AutPlay-Start-Ms": "3000"}).status_code == 416
+        )
+        assert client.get(url, headers={"Authorization": "Bearer good"}).content == payload
+        assert set(tmp_path.rglob("*")) == before
 
 
 def test_stream_full_partial_head_and_range_policy() -> None:

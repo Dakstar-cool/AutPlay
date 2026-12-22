@@ -32,6 +32,12 @@ class _FileRangeReader:
         self._cancelled = cancelled
         self._closed = False
 
+    def fileno(self) -> int:
+        """Lend the already verified file to a local decoder until close()."""
+        if self._closed:
+            raise ValueError("closed Vault reader")
+        return self._descriptor
+
     def __iter__(self) -> Iterator[bytes]:
         try:
             while self._remaining > 0:

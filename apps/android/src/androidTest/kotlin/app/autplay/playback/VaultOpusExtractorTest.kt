@@ -353,7 +353,7 @@ class VaultOpusExtractorTest {
     }
 
     /** 20 ms Opus silence packets, with optional padding and a packet spanning two pages. */
-    private fun recording(
+    internal fun recording(
         pages: Int = 110,
         large: Boolean = false,
         lastSerial: Int = 7,

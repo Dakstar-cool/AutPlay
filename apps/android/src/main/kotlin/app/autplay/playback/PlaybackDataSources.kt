@@ -112,6 +112,8 @@ object PlaybackMediaSourceFactory {
         vaultSources: DataSource.Factory = cachedVault(context),
     ): androidx.media3.exoplayer.source.MediaSource.Factory {
         val streamCache = MediaDownloadComponents.get(context.applicationContext).streamCache
+        val economyVault = VaultPlaybackDataSource.productionFactory(context, streamHttp(), playback = true)
+        val economy = DataSource.Factory { EconomyDataSource(economyVault.createDataSource()) }
         val local = DefaultDataSource.Factory(context, DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(false).setConnectTimeoutMs(10_000).setReadTimeoutMs(15_000))
         val routing = DataSource.Factory {
@@ -126,6 +128,15 @@ object PlaybackMediaSourceFactory {
                 val measurements = config?.tag as? PlaybackMeasurements
                 val loudness = measurements?.gain ?: config?.tag as? ServerLoudness
                 if (config?.uri?.scheme == AndroidPlaybackSourceResolver.VAULT_SCHEME) {
+                    if (mediaItem.isEconomyStream()) {
+                        return ProgressiveMediaSource.Factory(economy, EconomyExtractors(loudness))
+                            .setContinueLoadingCheckIntervalBytes(16 * 1024)
+                            // A partial Ogg response has no resumable byte offset. The service
+                            // already handles transient errors by preparing at the played time.
+                            .setLoadErrorHandlingPolicy(PlaybackLoadErrorPolicy(timeSeekOnly = true))
+                            .createMediaSource(mediaItem)
+                            .withPlaybackWindow(measurements?.window)
+                    }
                     // Recheck the paused buffer before a large progressive read crosses a cache gap.
                     val extractors = loudness?.let { MeasuredAudioExtractors(it, streamCache) }
                         ?: playbackExtractorsFactory(streamCache)

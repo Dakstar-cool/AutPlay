@@ -7,6 +7,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.material3.RadioButton
+import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalIconButton
@@ -39,6 +43,7 @@ import app.autplay.LocalCheckForAndroidUpdate
 import app.autplay.R
 import app.autplay.application.social.ProfileStatisticsSettingsState
 import app.autplay.data.settings.NonSecretSettings
+import app.autplay.data.settings.StreamQuality
 import app.autplay.ui.AppLanguage
 import app.autplay.ui.AutPlayDialog
 import app.autplay.ui.AutPlayIcon
@@ -137,6 +142,32 @@ internal fun SettingsProductScreen(
             )
         }
         UiDestination.SettingsPlayback -> SettingsPageSurface {
+            Text(stringResource(R.string.settings_stream_quality), style = MaterialTheme.typography.titleMedium)
+            Column(Modifier.fillMaxWidth().selectableGroup()) {
+                StreamQuality.entries.forEach { quality ->
+                    val selected = settings.streamQuality == quality
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                            .testTag("settings-stream-${quality.name}")
+                            .selectable(selected, role = Role.RadioButton) {
+                                onUpdate { it.copy(streamQuality = quality) }
+                            }.padding(vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = selected, onClick = null)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(streamQualityLabel(quality), style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                stringResource(if (quality == StreamQuality.ORIGINAL)
+                                    R.string.settings_stream_original_hint else R.string.settings_stream_economy_hint),
+                                style = MaterialTheme.typography.bodyMedium, color = AutPlayTokens.colors.mutedText,
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = AutPlayTokens.colors.border)
             SettingsSwitchRow(
                 label = stringResource(R.string.settings_smooth_track_transitions),
                 checked = settings.smoothTrackTransitions,
@@ -489,9 +520,14 @@ private fun SettingsNavigationRow(destination: UiDestination, summary: String, o
 }
 
 @Composable
+private fun streamQualityLabel(quality: StreamQuality) = stringResource(
+    if (quality == StreamQuality.ORIGINAL) R.string.settings_stream_original else R.string.settings_stream_economy,
+)
+
+@Composable
 private fun settingsSummary(destination: UiDestination, settings: NonSecretSettings, accountSummary: String): String = when (destination) {
     UiDestination.SettingsAccount -> accountSummary
-    UiDestination.SettingsPlayback -> stringResource(R.string.settings_sound_summary)
+    UiDestination.SettingsPlayback -> streamQualityLabel(settings.streamQuality) + " · " + stringResource(R.string.settings_sound_summary)
     UiDestination.SettingsMusic -> stringResource(R.string.settings_music_summary)
     UiDestination.Downloads -> stringResource(R.string.settings_downloads_network)
     UiDestination.SettingsAppearance -> stringResource(R.string.settings_appearance_summary,

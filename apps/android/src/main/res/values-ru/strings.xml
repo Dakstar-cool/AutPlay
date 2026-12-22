@@ -506,6 +506,11 @@
     <string name="settings_scan_folder">Просканировать папку снова</string>
     <string name="settings_folder_privacy">Папка используется для обновления медиатеки. Поиск музыки на телефоне запрашивает отдельный доступ к аудиофайлам. Разрешения можно отозвать в настройках Android.</string>
     <string name="settings_metered_downloads">Скачивать треки через мобильный интернет</string>
+    <string name="settings_stream_quality">Качество по сети</string>
+    <string name="settings_stream_original">Максимальное качество</string>
+    <string name="settings_stream_original_hint">Слушайте оригинал. Если сеть подведёт, до конца трека включится экономия трафика.</string>
+    <string name="settings_stream_economy">Экономия трафика</string>
+    <string name="settings_stream_economy_hint">Поток Opus 128 кбит/с. Скачанные треки и файлы на телефоне сохраняют исходное качество.</string>
     <string name="settings_smooth_track_transitions">Предзагрузка следующего трека</string>
     <string name="settings_transfer">Перенос настроек</string>
     <string name="settings_export">Сохранить настройки в файл</string>
