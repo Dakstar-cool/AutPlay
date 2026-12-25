@@ -70,6 +70,19 @@ def test_python_license_override_is_pinned_to_the_reviewed_source_version() -> N
         )
 
 
+def test_tokenizers_license_fallback_only_covers_the_verified_python_release() -> None:
+    evidence = p14_release_audit._python_license_evidence
+    assert evidence({}, name="tokenizers", version="1.0.0") == [
+        "Apache-2.0 (source-verified at https://github.com/huggingface/tokenizers/blob/"
+        "e052d36970e84c51e8e7763688c0ef089f849b52/LICENSE; "
+        "sdist SHA256 dfac5a1cc74865e04dce81441ee8fefa74c9dc3bc83756575e6508efa31022b7)"
+    ]
+    assert evidence({"license_expression": "MIT"}, name="tokenizers", version="1.0.0") == ["MIT"]
+    for name, version in (("tokenizers", "1.0.1"), ("other-tokenizers", "1.0.0")):
+        with pytest.raises(RuntimeError, match="license metadata is missing"):
+            evidence({}, name=name, version=version)
+
+
 def test_android_smoke_requires_the_dev_signed_rc_artifact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

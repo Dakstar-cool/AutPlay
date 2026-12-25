@@ -77,6 +77,13 @@ PYTHON_LICENSE_OVERRIDES: dict[tuple[str, str], tuple[str, ...]] = {
         "source-verified at https://docs.nvidia.com/cuda/archive/13.0.3/eula/index.html; "
         "wheel SHA256 d693caaa261214ddd7dbb60d68e71cbed884e68c2be7509778f3051da0b91c3f)",
     ),
+    # PyPI provenance links this sdist to the publishing commit. The Python
+    # bindings omit license fields, so use the license from that exact tree.
+    ("tokenizers", "1.0.0"): (
+        "Apache-2.0 (source-verified at https://github.com/huggingface/tokenizers/blob/"
+        "e052d36970e84c51e8e7763688c0ef089f849b52/LICENSE; "
+        "sdist SHA256 dfac5a1cc74865e04dce81441ee8fefa74c9dc3bc83756575e6508efa31022b7)",
+    ),
     (
         "yandex-music-downloader",
         "3.5.5",
