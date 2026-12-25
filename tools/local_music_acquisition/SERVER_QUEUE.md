@@ -363,6 +363,10 @@ ACQUISITION_ENABLE_BANDCAMP=1
 ```
 
 For YouTube add `yt_dlp` to the list and set `ACQUISITION_ENABLE_YOUTUBE=1`.
+For Jamendo add `jamendo` (CLI option `--jamendo-requires-proxy`) to route
+only the authorized file transfer. The API requests and client ID stay on
+the direct connection. For example, the Sona QA profile uses
+`ACQUISITION_PROXY_PROVIDERS=yt_dlp,soundcloud,jamendo` with direct Bandcamp.
 The existing source rights flags remain required. `ACQUISITION_XRAY_ASSETS` may
 point to an existing directory with geo assets if the config uses them.
 Binary, config and assets are mounted read-only. The existing container UID must
