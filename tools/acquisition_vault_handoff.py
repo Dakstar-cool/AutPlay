@@ -15,7 +15,7 @@ import stat
 import time
 from collections import Counter
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid5
@@ -151,6 +151,9 @@ def handoff(
     apply: bool = False,
     index_only: bool = False,
     include_existing: bool = False,
+    legacy_checkpoint: Callable[[dict[str, Any]], bool] | None = None,
+    before_release: Callable[[Path, Receipt, dict[str, Any]], None] | None = None,
+    retire_empty_directory: bool = False,
 ) -> str:
     """One idempotent transition. Never infer success from a missing audio file."""
     key = path.parent.name
@@ -185,18 +188,25 @@ def handoff(
     checkpoint_file = state / f"{receipt.identity}.json"
     if not checkpoint_file.exists():
         return "waiting"
+    fingerprint(checkpoint_file)
     checkpoint = read_json(checkpoint_file, max_bytes=65536)
+    metadata_ready = (
+        checkpoint.get("metadata_state") == "SCHEDULED"
+        and checkpoint.get("metadata_sha256") == receipt.metadata_sha256
+    )
+    if (
+        not metadata_ready
+        and legacy_checkpoint is not None
+        and before_release is not None
+        and target == str(owner)
+        and not any(k.startswith("metadata_") for k in checkpoint)
+    ):
+        metadata_ready = legacy_checkpoint(checkpoint)
     decision = checkpoint.get("quality_decision")
     if (
         checkpoint.get("state") != "PUBLISHED"
         or decision not in {None, "identical", "upgraded", "replayed"}
-        or (
-            decision != "identical"
-            and (
-                checkpoint.get("metadata_state") != "SCHEDULED"
-                or checkpoint.get("metadata_sha256") != receipt.metadata_sha256
-            )
-        )
+        or (decision != "identical" and not metadata_ready)
         or checkpoint.get("sha256") != receipt.sha256
         or checkpoint.get("signature") != list(receipt.signature)
         or (
@@ -239,6 +249,15 @@ def handoff(
             raise ValueError("index not durable")
         if index_only:
             return "indexed"
+        if before_release is not None:
+            before_release(index / f"{key}.json", receipt, checkpoint)
+            if (
+                original != fingerprint(path)
+                or source != fingerprint(receipt.audio)
+                or read_json(checkpoint_file, max_bytes=65536) != checkpoint
+                or publication(index, str(owner), key) != doc
+            ):
+                raise ValueError("publication changed")
         if path != marker:
             if marker.exists() or marker.is_symlink():
                 raise ValueError("conflicting marker")
@@ -250,6 +269,12 @@ def handoff(
             raise ValueError("source changed")
         receipt.audio.unlink()
         sync_directory(receipt.audio.parent)
+        # Manual handoff keeps the provider directory. The watcher may retire
+        # an empty directory only. Attribution or any other file keeps it.
+        if retire_empty_directory:
+            with suppress(OSError):
+                receipt.audio.parent.rmdir()
+                sync_directory(marker.parent)
     return "released"
 
 

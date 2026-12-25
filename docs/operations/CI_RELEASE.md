@@ -172,9 +172,13 @@ signed client, images and target have passed their own checks.
    independent deletion and consent ledgers.
 2. Compare a clean install with an upgraded copy. Run the new migrations once with
    workers stopped. Check the [expected head](../../server/src/autplay/adapters/postgresql/readiness.py)
-   (`0095_artist_subscription` follows 0094). This revision includes explicit artist
-   subscriptions, account-specific follow settings and publication history. Reject the
-   earlier unnumbered QA database. Never deploy a rehearsal database. Start the matching API and Stream with admission configured
+   (`0096_playlist_themes` follows `0095_artist_subscription`). This revision adds a
+   private cache for [nightly playlist analysis](../../gpu/README.md#playlist-themes).
+   Revision 0095 includes artist subscriptions, follow settings and publication history. Reject the
+   earlier unnumbered QA database. Never deploy a rehearsal database. After an object-only
+   restore, run [vault-init and verify the Vault layout](BACKUP_RESTORE.md#isolated-restore)
+   before starting Stream. Check that the restored object hashes and modification times
+   are unchanged. Start the matching API and Stream with admission configured
    in verified static B. Drain direct reads and writes before activating budgets.
    Check the [entry points and pool limits](RESOURCE_MEASUREMENT.md#маршруты-и-пулы-бд-в-118).
    Keep external work paused. Reconcile unfinished jobs and
@@ -185,7 +189,8 @@ signed client, images and target have passed their own checks.
    and workers. A 1.1.7 agent understands pause only. Keep cancelled queues isolated
    from legacy resume commands, including requests already in the spool.
 4. Check the previous client against the approved server contract before opening access.
-   Upgrade the matching Android package in place to build 57. Verify Room 28, queue
+   Upgrade the matching Android package in place to build 57. Verify Room 28 → 29 → 30,
+   playlist ownership and eligibility for analysis, queue
    identity and position, local bytes and permissions, manual edits, subscriptions,
    current consent and a new write. Keep automatic work paused on any mismatch.
 
@@ -199,8 +204,10 @@ signed client, images and target have passed their own checks.
   previous intact installation can take over after the candidate stops. After new
   writes, retain the current generation. Use a compatible build or a forward fix.
   An isolated 0090 clone can test the previous code. Never downgrade a live database,
-  bypass the migration guards or start 1.1.7 on 0094 or the QA schema. The QA downgrade
-  refuses to discard artist subscriptions. Preserve the current database and restore
+  bypass the migration guards or start 1.1.7 on any schema other than 0090.
+  On an isolated clone, reverting 0096 drops the derived playlist cache. Reverting
+  0095 refuses to discard subscriptions, follow settings or publication history.
+  Preserve the current database and restore
   a verified pre-upgrade backup if required.
 - **Data failure.** On corruption, missing bytes or unreconciled writes, keep both
   installations offline for writes. Restore the verified generation to a fresh

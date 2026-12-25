@@ -547,6 +547,45 @@ def test_late_indexed_album_newer_than_last_release_enters_an_existing_overview(
     ]
 
 
+def test_artist_overview_keeps_fourteen_day_boundary_even_with_a_newer_edition() -> None:
+    artist, newest, boundary = uuid4(), uuid4(), uuid4()
+    today = date(2026, 12, 24)
+    cutoff = today - timedelta(days=14)
+
+    def card(identity: UUID, day: date) -> MusicDiscoveryCard:
+        return MusicDiscoveryCard(
+            MusicDiscoveryEntity.RELEASE,
+            identity,
+            "Release",
+            release_id=identity,
+            release_date=day.isoformat(),
+        )
+
+    class LateEdition(Provider):
+        def artist_releases(
+            self, artist_id: object, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            return MusicDiscoveryPage((card(newest, today),), limit, offset, 2, 1)
+
+        def recent_artist_releases(
+            self, artist_id: UUID, start: date, end: date, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            assert start <= cutoff and end == today and offset == 0
+            return MusicDiscoveryPage((card(boundary, cutoff),), limit, offset, 1, 1)
+
+    provider = LateEdition()
+    preview = build_artist_overview(provider, artist, None, today)
+    assert preview["delta_start"] == cutoff.isoformat()
+    for saved in (preview, {**preview, "checked_day": today.isoformat(), "delta_offset": None}):
+        refreshed = build_artist_overview(provider, artist, saved, today)
+        assert [
+            row["release_id"] for row in cast(list[dict[str, object]], refreshed["latest"])
+        ] == [
+            str(newest),
+            str(boundary),
+        ]
+
+
 def test_recent_release_index_failure_resumes_from_edition_browse() -> None:
     artist = uuid4()
 
@@ -608,7 +647,7 @@ def test_artist_snapshot_updates_latest_without_rereading_tracks_or_replacing_ed
     first = build_artist_overview(provider, artist, base, today)
     assert first["delta_offset"] == 1 and first["checked_day"] == base["checked_day"]
     final = build_artist_overview(provider, artist, first, today)
-    assert calls == [(date(2026, 11, 17), today, 0), (date(2026, 11, 17), today, 1)]
+    assert calls == [(date(2026, 11, 11), today, 0), (date(2026, 11, 11), today, 1)]
     assert len(provider.calls) == 2
     assert final["tracks"] == base["tracks"] and final["releases"] == base["releases"]
     patch = artist_overview_view(final, token)

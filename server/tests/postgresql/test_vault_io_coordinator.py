@@ -73,6 +73,7 @@ def assert_closed(harness: AdmissionHarness, coordinator: VaultIoCoordinator) ->
         assert session.scalar(select(func.count()).select_from(ResourceIoPermitRow)) == 0
 
 
+@pytest.mark.parametrize("resource_type", ["PLAY_INSTANCE", "DOWNLOAD_INTENT"])
 @pytest.mark.parametrize(
     ("phase", "held_attempts", "hold_pool"),
     [
@@ -84,9 +85,10 @@ def assert_closed(harness: AdmissionHarness, coordinator: VaultIoCoordinator) ->
         ("open_io", 2, True),
     ],
 )
-def test_playback_start_retries_a_transient_database_wait_once(
+def test_stream_start_retries_a_transient_database_wait_once(
     admission: AdmissionHarness,
     monkeypatch: pytest.MonkeyPatch,
+    resource_type: str,
     phase: str,
     held_attempts: int,
     hold_pool: bool,
@@ -96,8 +98,14 @@ def test_playback_start_retries_a_transient_database_wait_once(
     variant_id = admission.variant(actor)
     with admission.sessions() as session:
         recording_id = present(session.get(AudioVariantRow, variant_id)).recording_id
-    active = fence(admission.service.acquire(actor, play()))
-    admission.service.attach(actor, active, 0, recording_id, None)
+    request = (
+        play()
+        if resource_type == "PLAY_INSTANCE"
+        else ResourceRequest(uuid4(), ResourceKind.TRANSFER, resource_type, uuid4(), variant_id)
+    )
+    active = fence(admission.service.acquire(actor, request))
+    if resource_type == "PLAY_INSTANCE":
+        admission.service.attach(actor, active, 0, recording_id, None)
 
     runtime = ResourceIoRuntime(
         StreamSettings(
@@ -135,7 +143,7 @@ def test_playback_start_retries_a_transient_database_wait_once(
         runtime.start()
         try:
             opening = runtime.coordinator.open(
-                actor, active, resource_type="PLAY_INSTANCE", target_id=variant_id
+                actor, active, resource_type=resource_type, target_id=variant_id
             )
             if held_attempts == 2:
                 with pytest.raises(PoolTimeout if hold_pool else DBAPIError):

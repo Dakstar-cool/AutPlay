@@ -1,4 +1,4 @@
-"""Seven independent catalogue adapters. Feed position is a rank only for actual charts."""
+"""Independent metadata adapters. Feed position is a rank only for actual charts."""
 
 from __future__ import annotations
 
@@ -14,9 +14,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID
 
+from autplay.adapters.public_charts import chart_tracks
 from autplay.adapters.release_source_http import ReleaseHttp, ReleaseSourceError
 from autplay.domain.music_discovery import source_title
 from autplay.domain.popular_releases import (
+    PUBLIC_CHARTS,
     RELEASE_SOURCES,
     ReleasePolicy,
     ReleaseSignal,
@@ -198,9 +200,17 @@ class PopularReleaseSources:
             try:
                 if source in self.credentials.errors:
                     raise ReleaseSourceError(self.credentials.errors[source])
-                reader = getattr(self, source)
-                for track in reader(today):
-                    result.tracks.append(track)
+                if source in PUBLIC_CHARTS:
+                    chart = getattr(self.http, "chart", None)
+                    if chart is None:
+                        raise ReleaseSourceError("endpoint_unavailable")
+                    result.tracks.extend(
+                        chart_tracks(source, chart(source), self.policy.source_limit)
+                    )
+                else:
+                    reader = getattr(self, source)
+                    for track in reader(today):
+                        result.tracks.append(track)
                 count = len(result.tracks) - before
                 result.sources[source] = {"state": "ok" if count else "empty", "observed": count}
             except ReleaseSourceError as error:

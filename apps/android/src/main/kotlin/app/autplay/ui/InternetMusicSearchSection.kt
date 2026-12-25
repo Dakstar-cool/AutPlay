@@ -29,11 +29,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.flowOf
 
 private data class InternetSourceRequestKey(val query: String, val request: Int, val kind: LibrarySearchKind,
-    val profile: String?, val user: String?, val device: String?, val contextId: String?)
+    val profile: String?, val user: String?, val device: String?, val contextId: String?, val fromSearchBar: Boolean)
 
 @Composable
 internal fun InternetMusicSearchSection(query: String, request: Int, kind: LibrarySearchKind = LibrarySearchKind.All,
-    catalogueContextId: String? = null, session: InternetMusicUiSession? = null,
+    catalogueContextId: String? = null, session: InternetMusicUiSession? = LocalInternetMusicSession.current,
+    fromSearchBar: Boolean = false,
     onCatalogueContextExpired: (() -> Unit)? = null,
     vaultTracks: List<VaultSearchUiItem> = emptyList(),
     onPlayVault: ((String) -> Unit)? = null,
@@ -49,7 +50,8 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
     val profile = if (session != null) session.binding?.serverProfileId else settings?.activeServerProfileId
     val user = if (session != null) session.binding?.userId else settings?.activeUserId
     val device = if (session != null) session.binding?.deviceId else settings?.deviceId
-    val key = InternetSourceRequestKey(query.trim().take(200), request, kind, profile?.value, user?.value, device?.value, catalogueContextId)
+    val key = InternetSourceRequestKey(query.trim().take(200), request, kind, profile?.value, user?.value, device?.value,
+        catalogueContextId, fromSearchBar && catalogueContextId == null)
     val currentKey by rememberUpdatedState(key)
     val searchSession = remember(key) { InternetSourceSearchSession(key.query, catalogueContextId) }
     var attempt by remember(key) { mutableStateOf(searchSession.current) }
@@ -69,7 +71,11 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         loading = true
         try {
             val client = session?.client ?: AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
-            val response = client.searchInternetMusic(expectedAttempt.query, expectedAttempt.operationId, expectedAttempt.catalogueContextId)
+            val response = if (key.fromSearchBar) {
+                client.searchInternetFromBar(expectedAttempt.query, expectedAttempt.operationId)
+            } else {
+                client.searchInternetMusic(expectedAttempt.query, expectedAttempt.operationId, expectedAttempt.catalogueContextId)
+            }
             if (currentKey == key && searchSession.accepts(expectedAttempt)) result = response
         } catch (error: CancellationException) { throw error
         } catch (error: Exception) {

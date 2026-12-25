@@ -11,7 +11,7 @@ from pydantic import SecretStr
 from test_devices import _runner
 
 
-@pytest.mark.parametrize("arguments", [["--once"], ["--serve-sona-shadow"]])
+@pytest.mark.parametrize("arguments", [["--once"], ["--serve-sona-shadow"], ["--playlist-themes"]])
 def test_missing_ledger_blocks_gpu_composition(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -38,7 +38,7 @@ def test_missing_ledger_blocks_gpu_composition(
     assert not settings.privacy_ledger_path.exists()
 
 
-@pytest.mark.parametrize("arguments", [["--once"], ["--serve-sona-shadow"]])
+@pytest.mark.parametrize("arguments", [["--once"], ["--serve-sona-shadow"], ["--playlist-themes"]])
 def test_missing_consent_ledger_blocks_gpu_before_readiness_and_handlers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

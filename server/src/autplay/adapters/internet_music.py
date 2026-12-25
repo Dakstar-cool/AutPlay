@@ -34,6 +34,9 @@ class InternetMusicProvider:
     def search(self, query: str) -> list[dict[str, Any]]:
         return self._search(query, released_performance=False)
 
+    def search_interactive(self, query: str) -> list[dict[str, Any]]:
+        return self._search(query, released_performance=False, timeout=5)
+
     def search_favorites(self, query: str) -> list[dict[str, Any]]:
         return self._search(query, released_performance=False, favorites=True)
 
@@ -50,6 +53,7 @@ class InternetMusicProvider:
         released_performance: bool,
         include_explicit: bool = False,
         favorites: bool = False,
+        timeout: float = 35,
     ) -> list[dict[str, Any]]:
         launcher, environment = provider_child_launch()
         result = subprocess.run(
@@ -65,7 +69,7 @@ class InternetMusicProvider:
                 *(["--favorites-expansion"] if favorites else []),
             ],
             capture_output=True,
-            timeout=35,
+            timeout=timeout,
             check=True,
             env=environment,
         )

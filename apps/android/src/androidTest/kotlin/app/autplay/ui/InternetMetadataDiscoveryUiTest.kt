@@ -1,6 +1,10 @@
 package app.autplay.ui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
@@ -20,6 +24,7 @@ import app.autplay.localizedAppContext
 import app.autplay.application.search.LibrarySearchKind
 import app.autplay.application.server.*
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.data.security.CredentialStore
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
@@ -41,6 +46,65 @@ import org.junit.Test
 class InternetMetadataDiscoveryUiTest {
     @get:Rule val compose = createComposeRule()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
+
+    /** Opt in only with a disposable search API behind adb reverse. No acquisition or profile writes. */
+    @Test fun qaLibrarySearchBarShowsMultipleProvidersOverHttp() {
+        val args = InstrumentationRegistry.getArguments()
+        val port = args.getString("searchQaPort")?.toIntOrNull()
+        org.junit.Assume.assumeTrue(context.packageName == "app.autplay.qa.musicshare" &&
+            port != null && port in 1024..65535)
+        val origin = "http://127.0.0.1:$port"
+        val credentials = object : CredentialStore {
+            override suspend fun read(profileId: ServerProfileId): ByteArray? =
+                if (profileId == BINDING.serverProfileId) "qa-search-only".toByteArray() else null
+            override suspend fun write(profileId: ServerProfileId, material: ByteArray) = error("Unexpected rotation")
+            override suspend fun clear(profileId: ServerProfileId) = error("Unexpected clear")
+        }
+        val api = ServerFeatureRepository(origin, origin, BINDING.serverProfileId, credentials)
+        val work = FakeWork()
+        val session = InternetMusicUiSession(BINDING, api, work)
+        val state = mutableStateOf(SearchScreenUiState("", emptyList(), false, vaultAvailable = true,
+            kind = LibrarySearchKind.Track))
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session) {
+                    androidx.compose.material3.Surface {
+                        Column {
+                            LibrarySearchField(state.value.query,
+                                { state.value = state.value.copy(query = it, searched = false) },
+                                { state.value = state.value.copy(searched = true) },
+                                Modifier.fillMaxWidth(), LibrarySearchCategory.Track, {})
+                            SearchProductScreen(state.value, PaddingValues(0.dp), {}, {}, {},
+                                showQueryField = false, automaticInternet = true)
+                        }
+                    }
+                }
+            }
+        }
+        val field = compose.onNodeWithTag("unified-search-query")
+        field.performTextInput(args.getString("searchQaQuery") ?: "Test Tone")
+        compose.onNodeWithTag("internet-music-results").assertDoesNotExist()
+        field.performImeAction()
+        val labels = listOf("Hitmo", "Zvyki", "Zvukofon", "LightAudio", "MorsMusic",
+            "SoundCloud", "Jamendo", "YouTube", "Bandcamp")
+        val details = SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) and
+            hasAnyAncestor(hasTestTag("internet-music-results"))
+        fun providers() = compose.onAllNodes(details, useUnmergedTree = true).fetchSemanticsNodes()
+            .flatMap { it.config[SemanticsProperties.Text] }.map { it.text.substringBefore(" · ") }
+            .filter { it in labels }
+        compose.waitUntil(25_000) { providers().isNotEmpty() }
+        val seen = providers()
+        assertTrue("Unexpected providers $seen", seen.first() in labels.take(5) && seen.distinct().size >= 2)
+        assertTrue(work.requests.isEmpty())
+        compose.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
+            context.openFileOutput("qa-search-bar.png", android.content.Context.MODE_PRIVATE).use {
+                check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+            }
+        }
+        InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
+            putString("stream", "Search providers $seen")
+        })
+    }
 
     @Test fun confirmedEditionOpensByIdFromTheArtistPageWithoutAnAudioOperation() {
         val port = FakePort()

@@ -178,3 +178,49 @@ def test_jamendo_transport_retries_once_with_bounded_wall_clock(
     assert "--http1.1" in arguments
     assert arguments[arguments.index("--retry") + 1] == "1"
     assert captured["timeout"] == 24
+
+
+def test_search_deadline_bounds_compressed_request(monkeypatch, tmp_path):
+    key = tmp_path / "key"
+    key.write_text("test-client")
+    monkeypatch.setattr(jamendo.shutil, "which", lambda _: "curl")
+    monkeypatch.setattr(jamendo.time, "monotonic", lambda: 10.0)
+    calls = []
+
+    def run(args, **kw):
+        calls.append((args, kw))
+        Path(args[args.index("--output") + 1]).write_bytes(b"{}")
+        return subprocess.CompletedProcess(args, 0, "application/json\n200", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    transport = jamendo.CurlTransport(key, search_deadline=12.0)
+    transport.fetch_search_response("ambient", limit=10)
+    [(args, options)] = calls
+    assert "--compressed" in args and args[args.index("--retry") + 1] == "0"
+    assert 0 < float(args[args.index("--max-time") + 1]) < options["timeout"] < 2
+    assert "test-client" not in args and options["input"] == "test-client"
+    with pytest.raises(jamendo.JamendoToolError, match="search_request_failed"):
+        jamendo.CurlTransport(key, search_deadline=9.0).fetch_search_response("test", limit=10)
+    assert len(calls) == 1
+
+
+def test_pagination_uses_raw_offsets_and_rejects_bad_later_page(monkeypatch):
+    calls = []
+    transport = object.__new__(jamendo.CurlTransport)
+
+    def fetch(query, limit, offset):
+        calls.append((limit, offset))
+        return json.dumps(
+            {
+                "headers": {"status": "success", "code": 0},
+                "results": [{"id": str(i)} for i in range(offset, offset + limit)],
+            }
+        ).encode()
+
+    monkeypatch.setattr(transport, "_search_page", fetch)
+    raw = transport.fetch_search_response("query", limit=25)
+    assert calls == [(10, 0), (10, 10), (5, 20)]
+    assert [r["id"] for r in json.loads(raw)["results"]] == [str(i) for i in range(25)]
+    monkeypatch.setattr(transport, "_search_page", lambda q, n, i: b"{}" if i else fetch(q, n, i))
+    with pytest.raises(jamendo.JamendoToolError, match="search_response_invalid"):
+        transport.fetch_search_response("query", limit=11)

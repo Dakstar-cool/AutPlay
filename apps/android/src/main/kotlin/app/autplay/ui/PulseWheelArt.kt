@@ -19,6 +19,7 @@ import kotlin.math.*
 internal data class PulseSign(
     val key: String, val title: String, val tint: Color, val path: String,
     val accent: Color?, val detail: String?,
+    val peaks: PulsePeaks? = pulsePeaks(key),
 )
 
 internal fun loadPulseSigns(russian: Boolean): Map<String, PulseSign> {
@@ -86,27 +87,58 @@ internal fun PulseSymbol(sign: PulseSign?, color: Color, modifier: Modifier) {
     }
 }
 
+// A chip owns the 20 bars to either side of its icon. Offsets 0..5 are clear for the glyph.
+// The TSV holds amplitudes from the icon outwards (6..20 on the left, then 6..20 on the right).
 private const val Bars = 41
-private val peaks = intArrayOf(13, 27, 17, 29, 21, 12, 25, 16, 28, 18, 12, 28, 19, 29, 14, 22)
-private class Bar(gap: Int, private val i: Int) {
-    private val peak = peaks[gap]
-    private val echo = if (peak < 20) 28 + gap % 3 else 11 + gap % 4
-    private fun bump(c: Int, w: Float): Float = exp(-.5f * ((i - c) / w).pow(2))
-    val main = bump(peak, 2.4f + .55f * (gap % 4))
-    val minor = bump(echo, 2.2f + .49f * (gap % 3))
-    val phase = (gap * Bars + i) * .47f
-    val u = i.toFloat() / Bars
+private const val Radius = Bars / 2
+private const val FirstBar = 6
+private const val Samples = Radius - FirstBar + 1
+
+internal class PulsePeaks(private val values: FloatArray) {
+    fun height(offset: Int): Float {
+        val distance = abs(offset)
+        if (distance < FirstBar) return 0f
+        return values[(if (offset < 0) 0 else Samples) + distance - FirstBar]
+    }
+}
+
+private val outlines by lazy {
+    requireNotNull(PulseSign::class.java.getResourceAsStream("/autplay-pulse-peaks.tsv"))
+        .bufferedReader(Charsets.UTF_8).useLines { rows ->
+            rows.associate { line ->
+                val fields = line.split('\t')
+                require(fields.size == 1 + Samples * 2)
+                fields[0] to FloatArray(Samples * 2) { fields[it + 1].toFloat() }
+            }
+        }
+}
+
+// The canonical sign key is the same in both locales and along every path to a sub-wave.
+internal fun pulsePeaks(key: String): PulsePeaks? {
+    outlines[key]?.let { return PulsePeaks(it) }
+    val parts = key.split('+').mapNotNull { outlines[it] }
+    if (parts.isEmpty()) return null
+    if (parts.size == 1) return PulsePeaks(parts.first())
+    return PulsePeaks(FloatArray(Samples * 2) { i ->
+        val near = if (i < Samples) parts.first()[i] else parts.last()[i]
+        val far = if (i < Samples) parts.last()[i] else parts.first()[i]
+        if (parts.size == 2) .75f * near + .25f * far
+        else .55f * near + .30f * parts[1][i] + .15f * far
+    })
+}
+
+private class Bar(val offset: Int) {
+    val u = offset.toFloat() / Bars
     private val wave = sin(PI.toFloat() * u).pow(2)
     val gate = (wave * 1.7f).coerceAtMost(1f)
     val alpha = ((wave - .16f) * 1.65f).coerceIn(0f, 1f).pow(1.5f)
-    val height = (3.4f + 16.5f * main + 7.5f * minor) *
-        (.84f + .1f * cos((i - peak) * 2.21f) + .06f * sin((gap * Bars + i) * .87f))
+    val phase = offset * .47f
 }
-private val profiles = Array(peaks.size) { gap -> Array(Bars) { Bar(gap, it) } }
+private val bars = (-Radius..Radius).filter { abs(it) >= FirstBar }.map(::Bar)
 
 @Composable
 internal fun PulseRibbon(
-    colors: List<Color>, playing: Boolean, modifier: Modifier, turn: () -> Float,
+    colors: List<Color>, peaks: List<PulsePeaks?>, playing: Boolean, modifier: Modifier, turn: () -> Float,
 ) {
     val motion = rememberPulseMotion(playing)
     val dark = MaterialTheme.colorScheme.background.luminance() < .5f
@@ -124,21 +156,23 @@ internal fun PulseRibbon(
             drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = if (dark) .24f else .12f),
                 glow.copy(alpha = 0f)), middle, 102 * unit), 102 * unit, middle)
         }
-        for (gap in start - 2..start + 2) {
-            val profile = profiles[Math.floorMod(gap, colors.size) % profiles.size]
-            for (bar in profile) {
-                val d = gap - position + bar.u
+        for (chip in start - 2..start + 2) {
+            val profile = peaks[Math.floorMod(chip, peaks.size)]
+            for (bar in bars) {
+                val d = chip - position + bar.u
                 if (abs(d) > 1.51f || bar.alpha <= 0f) continue
                 val x = center.x + d * stride
                 val signal = (x / size.width * 6).coerceIn(0f, 6f)
                 val lo = signal.toInt()
                 val e = frame.bands[lo] + (frame.bands[min(6, lo + 1)] - frame.bands[lo]) * (signal - lo)
                 val swell = sin(frame.time * 1.6f - bar.phase * .093f)
-                val y = 44 + 8 * (1 - cos(min(abs(d), 1f) * PI.toFloat())) + bar.gate * (2.5f * swell - 3 - 7 * bar.main + 3 * bar.minor)
-                val h = 1.25f + bar.gate * bar.height * (1 + .1f * sin(bar.phase - frame.time * 2.35f)) * (1 + .43f * e)
+                val height = profile?.height(bar.offset) ?: 4f
+                val y = 44 + 8 * (1 - cos(min(abs(d), 1f) * PI.toFloat())) +
+                    bar.gate * (2.5f * swell - 2f - .29f * height)
+                val h = 1.25f + height * (1 + .1f * sin(bar.phase - frame.time * 2.35f)) * (1 + .43f * e)
                 val top = Offset(x, (y - h) * unit)
                 val bottom = Offset(x, (y + h) * unit)
-                val color = blend(gap, bar.u)
+                val color = if (bar.u < 0) blend(chip - 1, 1 + bar.u) else blend(chip, bar.u)
                 drawLine(color, top, bottom, 3.8f * unit, StrokeCap.Round, alpha = .12f * bar.alpha)
                 drawLine(color, top, bottom, 1.65f * unit, StrokeCap.Round, alpha = .88f * bar.alpha)
             }

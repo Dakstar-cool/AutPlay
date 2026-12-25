@@ -7,13 +7,6 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric import ec
-from fastapi import FastAPI, Request
-from psycopg.types.json import Jsonb
-from sqlalchemy import func, select
-from sqlalchemy.exc import DBAPIError
-from starlette.testclient import TestClient
-
 from autplay.adapters.postgresql.models import (
     DeviceEventInboxRow,
     ListeningEventRow,
@@ -29,6 +22,12 @@ from autplay.application.sync import SyncService
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.profile_pairing import ProfilePairingError
 from autplay.entrypoints.portable_account_http import create_portable_account_router
+from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import FastAPI, Request
+from psycopg.types.json import Jsonb
+from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
+from starlette.testclient import TestClient
 
 from .conftest import DatabaseHarness
 from .test_portable_account_data import EPOCH, _listening
@@ -286,7 +285,7 @@ def test_downgrade_protects_portable_wave(
         database_harness.downgrade(database_name, previous)
     with database_harness.connect(database_name) as connection:
         head = connection.execute("SELECT version_num FROM public.alembic_version").fetchone()
-        assert head == (("0095_artist_subscription" if with_activity else previous),)
+        assert head == (("0096_playlist_themes" if with_activity else previous),)
         saved = connection.execute(
             "SELECT document,content_hash FROM account.portable_record "
             "WHERE user_id=%s AND record_id=%s",

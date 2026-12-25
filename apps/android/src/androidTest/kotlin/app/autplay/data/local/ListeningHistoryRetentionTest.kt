@@ -27,6 +27,47 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ListeningHistoryRetentionTest {
+    @Test fun v28RecoversOnlyTitlesChosenByTheOwner(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val name = "playlist-migration-${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(instrumentation, context.getDatabasePath(name),
+            BundledSQLiteDriver(), AutPlayDatabase::class)
+        try {
+            helper.createDatabase(28).use { connection ->
+                fun change(id: String, key: String, kind: String, title: String) {
+                    connection.execSQL("""INSERT INTO local_mutation_outbox
+                        (local_change_id,event_type,schema_version,aggregate_type,aggregate_local_id,
+                        payload_json,occurred_at_ms,materialization_state)
+                        VALUES ('$key','$kind',1,'PLAYLIST','$id','{"name":"$title"}',1,'UNMATERIALIZED')""")
+                }
+                for (id in listOf("manual", "chooser", "imported", "renamed", "unproven", "remote")) {
+                    connection.execSQL("""INSERT INTO playlist
+                        (local_playlist_id,name,visibility,playlist_type,sync_state,last_local_sequence,
+                         created_at_ms,updated_at_ms,server_profile_id)
+                        VALUES ('$id','Спорт','PRIVATE','MANUAL','LOCAL_ONLY',0,1,1,'legacy-unscoped')""")
+                    if (id == "unproven") continue
+                    val key = when (id) {
+                        "manual", "remote" -> LocalId.random().value
+                        "chooser" -> java.util.UUID.nameUUIDFromBytes("playlist:$id:create".toByteArray()).toString()
+                        else -> java.util.UUID.nameUUIDFromBytes("shared-playlist:$id:changes".toByteArray()).toString()
+                    }
+                    change(id, key, "PLAYLIST_CREATED", if (id == "renamed" || id == "remote") "Сон" else "Спорт")
+                    if (id == "renamed" || id == "imported") {
+                        change(id, LocalId.random().value, "PLAYLIST_METADATA_PATCHED", "Спорт")
+                    }
+                }
+            }
+            helper.runMigrationsAndValidate(29, listOf(AutPlayDatabase.MIGRATION_28_29)).use { connection ->
+                assertEquals(3L, connection.number("SELECT count(*) FROM playlist WHERE owner_named=1"))
+                assertEquals(3L, connection.number("""SELECT count(*) FROM playlist WHERE owner_named=1
+                    AND local_playlist_id IN ('manual','chooser','renamed')"""))
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun v27UpgradeRetainsWaveAfterEvictionAndPortableCapture(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

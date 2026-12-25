@@ -12,11 +12,11 @@ class PulseWheelArtTest {
 
     @Test fun localizedArtMatchesTheFullQAMatrix() {
         val english = loadPulseSigns(false)
-        assertEquals(335, signs.size)
-        assertEquals(77, signs.keys.count { '+' !in it })
-        assertEquals(97, signs.keys.count { k -> k.count { it == '+' } == 1 })
+        assertEquals(342, signs.size)
+        assertEquals(82, signs.keys.count { '+' !in it })
+        assertEquals(99, signs.keys.count { k -> k.count { it == '+' } == 1 })
         assertEquals(161, signs.keys.count { k -> k.count { it == '+' } == 2 })
-        assertEquals(128, signs.values.count { it.detail != null && it.accent != null })
+        assertEquals(130, signs.values.count { it.detail != null && it.accent != null })
         assertEquals(signs.keys, english.keys)
         val sign = signs.getValue(lunar)
         assertEquals("Лунный бит", sign.title)

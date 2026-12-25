@@ -9,6 +9,9 @@ from autplay.ports.track_metadata import MetadataProviderError
 
 PREVIEW_SIZE = 25
 RELEASE_OVERLAP = timedelta(days=7)
+# Home can show a liked artist's release on its fourteenth day. This is a
+# metadata lookback only, independent of subscription acquisition authority.
+HOME_RELEASE_AGE = timedelta(days=14)
 BASELINE_LIFETIME = timedelta(days=30)
 
 
@@ -68,9 +71,9 @@ def build_artist_overview(
             data["checked_day"] = today.isoformat()
             data["delta_offset"] = None
             return data
-        # Anything newer than the newest dated edition in the browse preview can affect the hero.
+        # A newer preview must not hide a different release indexed late.
         start = _release_day(albums[0]) if albums else None
-        data["delta_start"] = (start or date.min).isoformat()
+        data["delta_start"] = min(start or date.min, today - HOME_RELEASE_AGE).isoformat()
         data["delta_end"] = today.isoformat()
         data["delta_offset"] = 0
         # Publish the first screen before scanning a prolific artist's release history.
@@ -83,7 +86,7 @@ def build_artist_overview(
             date.fromisoformat(str(data["checked_day"])),
             _release_day(latest[0]) if latest else None,
         )
-        data["delta_start"] = start.isoformat()
+        data["delta_start"] = min(start, today - HOME_RELEASE_AGE).isoformat()
         data["delta_end"] = today.isoformat()
         data["delta_offset"] = 0
     if not isinstance(provider, DatedArtistReleases):

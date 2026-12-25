@@ -358,9 +358,16 @@ class ServerFeatureRepository(
             .requiredString("audio_variant_id", UUID_TEXT_LENGTH)
     }
 
-    override suspend fun searchInternetMusic(query: String, operationId: String, catalogueContextId: String?): InternetMusicSearch {
+    override suspend fun searchInternetMusic(query: String, operationId: String, catalogueContextId: String?): InternetMusicSearch =
+        internetSearch(query, operationId, catalogueContextId, fromBar = false)
+
+    override suspend fun searchInternetFromBar(query: String, operationId: String): InternetMusicSearch =
+        internetSearch(query, operationId, null, fromBar = true)
+
+    private suspend fun internetSearch(query: String, operationId: String, catalogueContextId: String?, fromBar: Boolean): InternetMusicSearch {
         catalogueContextId?.let(::catalogueUuid)
-        val root = musicPost("/music/internet/search?limit=25", buildJsonObject {
+        val scope = if (fromBar) "&search_bar=true" else ""
+        val root = musicPost("/music/internet/search?limit=25$scope", buildJsonObject {
             put("query", query); put("operation_id", operationId)
             catalogueContextId?.let { put("catalogue_context_id", it) }
         })
@@ -396,6 +403,10 @@ class ServerFeatureRepository(
     suspend fun finishArtistWelcome(selected: List<String>, requireMinimum: Boolean) {
         musicPost("/artist-onboarding/finish", WelcomeArtist.choices(selected, requireMinimum))
     }
+
+    internal suspend fun playlistThemes(titles: JsonObject): JsonObject =
+        musicPost("/artist-onboarding/playlist-themes", buildJsonObject { put("titles", titles) })
+            .getValue("playlists").jsonObject
 
     internal suspend fun wheelProfile(): JsonObject = try {
         authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/wheel-profile").get().build()).jsonObject

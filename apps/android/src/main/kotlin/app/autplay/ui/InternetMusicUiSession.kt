@@ -1,6 +1,7 @@
 package app.autplay.ui
 
 import android.content.Context
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.work.WorkManager
 import app.autplay.AutPlayRuntime
 import app.autplay.work.InternetMusicWork
@@ -32,6 +33,9 @@ internal fun observeInternetMusicWork(context: Context, profileId: String, searc
 /** Optional presentation dependency; the normal app resolves the active binding through its runtime. */
 internal data class InternetMusicUiSession(val binding: ClientEventBinding?, val client: InternetMetadataDiscoveryPort,
     val work: InternetMusicUiWork? = null)
+
+/** Allows a search screen to use a scoped session without replacing the active account. */
+internal val LocalInternetMusicSession = staticCompositionLocalOf<InternetMusicUiSession?> { null }
 
 /** Presentation boundary for observing and requesting the existing acquisition worker. */
 internal interface InternetMusicUiWork {

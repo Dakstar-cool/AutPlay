@@ -305,7 +305,22 @@ data class UserTrackPreferenceEntity(
 )
 
 @Entity(tableName = "playlist", indices = [Index(value = ["server_profile_id", "server_playlist_id"], unique = true), Index(value = ["server_profile_id"])])
-data class PlaylistEntity(@PrimaryKey @ColumnInfo(name = "local_playlist_id") val localPlaylistId: String, @ColumnInfo(name = "server_playlist_id") val serverPlaylistId: String?, val name: String, val description: String?, val visibility: String, @ColumnInfo(name = "playlist_type") val playlistType: String, @ColumnInfo(name = "smart_rule_version") val smartRuleVersion: Long?, @ColumnInfo(name = "smart_rule_json") val smartRuleJson: String?, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "server_row_version") val serverRowVersion: Long?, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "created_at_ms") val createdAtMs: Long, @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long, @ColumnInfo(name = "deleted_at_ms") val deletedAtMs: Long?, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped")
+data class PlaylistEntity(@PrimaryKey @ColumnInfo(name = "local_playlist_id") val localPlaylistId: String, @ColumnInfo(name = "server_playlist_id") val serverPlaylistId: String?, val name: String, val description: String?, val visibility: String, @ColumnInfo(name = "playlist_type") val playlistType: String, @ColumnInfo(name = "smart_rule_version") val smartRuleVersion: Long?, @ColumnInfo(name = "smart_rule_json") val smartRuleJson: String?, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "server_row_version") val serverRowVersion: Long?, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "created_at_ms") val createdAtMs: Long, @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long, @ColumnInfo(name = "deleted_at_ms") val deletedAtMs: Long?, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped",
+    @ColumnInfo(name = "owner_named", defaultValue = "0") val ownerNamed: Boolean = false,
+    @ColumnInfo(name = "wave_analysis_json") val waveAnalysisJson: String? = null,
+)
+
+/** Explicit local answer for a single wave. No answer is represented by absence of a row. */
+@Entity(tableName = "wave_suitability", primaryKeys = ["server_profile_id", "local_user_track_ref_id", "theme"],
+    foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"],
+        childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index(value = ["local_user_track_ref_id"])])
+data class WaveSuitabilityEntity(
+    @ColumnInfo(name = "server_profile_id") val profile: String,
+    @ColumnInfo(name = "local_user_track_ref_id") val refId: String,
+    val theme: String,
+    val fits: Boolean,
+)
 
 @Entity(tableName = "playlist_entry", foreignKeys = [ForeignKey(entity = PlaylistEntity::class, parentColumns = ["local_playlist_id"], childColumns = ["local_playlist_id"], onDelete = ForeignKey.RESTRICT), ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["server_profile_id", "server_playlist_entry_id"], unique = true), Index(value = ["local_playlist_id", "active_position_key"], unique = true), Index(value = ["local_user_track_ref_id"]), Index(value = ["server_profile_id"])])
 data class PlaylistEntryEntity(@PrimaryKey @ColumnInfo(name = "local_playlist_entry_id") val localPlaylistEntryId: String, @ColumnInfo(name = "server_playlist_entry_id") val serverPlaylistEntryId: String?, @ColumnInfo(name = "local_playlist_id") val localPlaylistId: String, @ColumnInfo(name = "local_user_track_ref_id") val localUserTrackRefId: String, @ColumnInfo(name = "position_key") val positionKey: String, @ColumnInfo(name = "active_position_key") val activePositionKey: String?, @ColumnInfo(name = "source_position") val sourcePosition: Long?, @ColumnInfo(name = "added_at_ms") val addedAtMs: Long, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "server_row_version") val serverRowVersion: Long?, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "removed_at_ms") val removedAtMs: Long?, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped")

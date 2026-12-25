@@ -126,7 +126,7 @@ object PortableAccountDataCodec {
             put("genres", JsonArray(genres.map(::JsonPrimitive))); put("started_at_ms", row.startedAtMs); put("played_ms", row.playedMs)
             put("duration_ms", row.durationMs?.let(::JsonPrimitive) ?: JsonNull); put("excluded_from_taste", row.excluded)
             put("event_origin", row.origin); put("context", row.context)
-            WaveActivitySignal.from(row.origin, row.excluded, row.waveActivityId, row.waveSessionId,
+            WaveActivitySignal.fromLocal(row.origin, row.excluded, row.waveActivityId, row.waveSessionId,
                 row.waveMetadataRevision, row.waveEndReason)?.let { put(WaveActivitySignal.KEY, it.wire()) }
         })
     }

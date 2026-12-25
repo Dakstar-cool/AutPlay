@@ -2,6 +2,7 @@ package app.autplay.application.recommendation
 
 import app.autplay.BuildConfig
 import app.autplay.application.library.TrackMetadata
+import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.TrackMetadataEntity
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -63,7 +64,10 @@ internal enum class NamedWaveMix(val id: String, val version: String, private va
 }
 
 /** Recheck the latest metadata before replacing or extending a queue. */
-internal class WheelSelection(genre: String, rows: List<TrackMetadataEntity>) {
+internal class WheelSelection(
+    genre: String, rows: List<TrackMetadataEntity>,
+    private val playlist: Map<String, Double> = emptyMap(),
+) {
     private val recipe = NamedWaveMix.available[genre]
     private val tags = buildMap {
         for (row in rows) {
@@ -77,7 +81,19 @@ internal class WheelSelection(genre: String, rows: List<TrackMetadataEntity>) {
         }
     }
 
-    fun contains(id: String): Boolean = id in tags
+    fun contains(id: String): Boolean = id in tags || (recipe == null && id in playlist)
 
-    fun order(ids: List<String>): List<String> = recipe?.order(ids, tags) ?: ids
+    fun order(ids: List<String>): List<String> = recipe?.order(ids, tags)
+        ?: if (playlist.isEmpty()) ids else ids.sortedByDescending {
+            maxOf(playlist[it] ?: 0.0, if (it in tags) 1.0 else 0.0)
+        }
+}
+
+internal suspend fun AutPlayDatabase.wheelSelection(
+    profile: String, genre: String, ids: List<String>,
+    weights: PlaylistWaveWeights? = null,
+): WheelSelection {
+    val personal = weights ?: PlaylistWaveWeights.load(this, profile)
+    val rows = trackMetadataDao().forTracks(profile, ids).filterNot { personal.rejects(it.localUserTrackRefId, genre) }
+    return WheelSelection(genre, rows, ids.mapNotNull { id -> personal.byTrack[id]?.get(genre)?.let { id to it } }.toMap())
 }

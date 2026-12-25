@@ -4,12 +4,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+from fastapi import FastAPI, Request
+from starlette.testclient import TestClient
+
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError
 from autplay.entrypoints.music_http import create_music_router
 from autplay.runtime.http import ApiError, install_error_handlers
-from fastapi import FastAPI, Request
-from starlette.testclient import TestClient
 
 
 def client(*, enabled: bool = True) -> TestClient:
@@ -18,8 +19,16 @@ def client(*, enabled: bool = True) -> TestClient:
             raise ApiError("unauthorized", "Authentication required.", 401)
         request.state.principal = "owner"
 
-    def search(principal: object, query: str, operation_id: UUID) -> dict[str, Any]:
+    def search(
+        principal: object,
+        query: str,
+        operation_id: UUID,
+        context: UUID | None = None,
+        *,
+        search_bar: bool = False,
+    ) -> dict[str, Any]:
         assert principal == "owner"
+        assert search_bar == (query == "bar" and context is None)
         if query == "unavailable":
             raise MusicError("music_search_failed", "Search unavailable.", 503, retryable=True)
         return {"search_id": str(operation_id), "candidates": []}
@@ -81,3 +90,14 @@ def test_music_search_disabled_has_no_provider_call() -> None:
         )
         assert result.status_code == 503
         assert result.json()["error"]["code"] == "music_search_disabled"
+
+
+def test_search_bar_opt_in_does_not_change_catalogue_requests() -> None:
+    with client() as http:
+        for extra in ({}, {"catalogue_context_id": str(uuid4())}):
+            response = http.post(
+                "/music/internet/search?search_bar=true",
+                json={"query": "bar", "operation_id": str(uuid4()), **extra},
+                headers={"Authorization": "Bearer owner"},
+            )
+            assert response.status_code == 200

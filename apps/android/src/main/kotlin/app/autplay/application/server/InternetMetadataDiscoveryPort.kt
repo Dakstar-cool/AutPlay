@@ -15,6 +15,8 @@ interface InternetMetadataDiscoveryPort {
     suspend fun discoveryReleaseTracks(id: String, limit: Int = 25, offset: Int = 0): InternetMetadataDiscoveryPage
     suspend fun createMusicCatalogueContext(selection: MusicCatalogueContextRequest): MusicCatalogueContext
     suspend fun searchInternetMusic(query: String, operationId: String, catalogueContextId: String? = null): InternetMusicSearch
+    suspend fun searchInternetFromBar(query: String, operationId: String): InternetMusicSearch =
+        searchInternetMusic(query, operationId)
 }
 
 data class CatalogueTrackReference(val id: String, val rowVersion: Long, val recordingId: String?,

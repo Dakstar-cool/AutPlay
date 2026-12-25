@@ -8,6 +8,10 @@ from autplay_gpu.settings import load_gpu_settings
 
 def test_gpu_settings_support_auto_and_stable_manual_selection() -> None:
     assert load_gpu_settings({}).device_selector == "auto"
+    assert load_gpu_settings({}).playlist_night_hour_utc == 0
+    assert (
+        load_gpu_settings({"AUTPLAY_PLAYLIST_NIGHT_HOUR_UTC": "23"}).playlist_night_hour_utc == 23
+    )
     assert (
         load_gpu_settings({"AUTPLAY_GPU_DEVICE_SELECTOR": "pci:00000000:01:00.0"}).device_selector
         == "pci:00000000:01:00.0"
@@ -40,6 +44,9 @@ def test_gpu_settings_support_auto_and_stable_manual_selection() -> None:
 
 
 def test_gpu_settings_reject_ambiguous_name_or_malformed_selector() -> None:
+    with pytest.raises(ValueError, match="invalid GPU worker configuration"):
+        load_gpu_settings({"AUTPLAY_PLAYLIST_NIGHT_HOUR_UTC": "24"})
+
     with pytest.raises(ValueError, match="invalid GPU worker configuration"):
         load_gpu_settings({"AUTPLAY_GPU_DEVICE_SELECTOR": "name:RTX 3060"})
 

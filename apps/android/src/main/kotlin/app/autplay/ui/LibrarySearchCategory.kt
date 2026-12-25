@@ -81,7 +81,9 @@ internal fun WaveSearchResults(
     play: (HomeWheelMix) -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val names = remember(context) { namedWaveSearchIndex(context) }
+    val names = remember(context, mixes.keys) {
+        namedWaveSearchIndex(context) + app.autplay.application.recommendation.PlaylistThemes.searchNames(mixes.keys)
+    }
     val matches = remember(query, names) { WaveActivities.search(query, names) }
     LazyColumn(Modifier.testTag("wave-search-results"), contentPadding = PaddingValues(
         start = 16.dp, end = 16.dp, top = 12.dp, bottom = padding.calculateBottomPadding() + 16.dp),

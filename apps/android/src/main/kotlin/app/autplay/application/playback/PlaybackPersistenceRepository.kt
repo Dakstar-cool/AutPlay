@@ -12,7 +12,8 @@ import app.autplay.application.search.VaultSearchResult
 import app.autplay.application.server.ServerRecommendationResult
 import app.autplay.application.recommendation.selectSongRefs
 import app.autplay.application.recommendation.PersonalWaveSession
-import app.autplay.application.recommendation.WheelSelection
+import app.autplay.application.recommendation.wheelSelection
+import app.autplay.application.recommendation.PlaylistWaveWeights
 import app.autplay.application.recommendation.WaveActivities
 import app.autplay.application.recommendation.rankActivityTracks
 import app.autplay.application.sync.ClientEventBinding
@@ -286,9 +287,21 @@ class PlaybackPersistenceRepository(
                     includeSyncedCatalog = vaultAvailable && remote != null, balanceArtists = true, requireWaveAudio = true,
                 )
                 val genre = wave.genre
-                val matching = if (genre == null || candidates.isEmpty()) candidates else {
-                    val eligible = WheelSelection(genre, database.trackMetadataDao().forTracks(profile, candidates))
-                    eligible.order(candidates.filter(eligible::contains))
+                val matching = if (genre == null) candidates else {
+                    val personal = PlaylistWaveWeights.load(database, profile)
+                    val weights = personal.forTheme(genre)
+                    // A random library sample may miss the entire thematic playlist.
+                    val ordered = weights.keys.sortedByDescending { weights[it] }.asSequence().chunked(200)
+                    val extra = mutableListOf<String>()
+                    for (ids in ordered) {
+                        extra += library.playbackCandidates(profile, vaultAvailable, 200 - extra.size,
+                            excludeSnapshot = snapshotId, requireWaveAudio = true, onlyTrackIds = ids,
+                            includePlaylist = true)
+                        if (extra.size >= 200) break
+                    }
+                    val pool = (candidates + extra).distinct()
+                    val eligible = database.wheelSelection(profile, genre, pool, personal)
+                    eligible.order(pool.filter(eligible::contains)).take(200)
                 }
                 val ranked = database.rankActivityTracks(profile, genre, matching, now)
                 library.selectSongRefs(profile, ranked, now, wave = true,
@@ -607,7 +620,7 @@ class PlaybackPersistenceRepository(
             else -> queueEntry.sourceOrigin
         }
         val snapshot = requireNotNull(database.queueDao().snapshot(queueEntry.queueSnapshotId))
-        val activity = WaveActivities.categoryOf(snapshot.sourceContextId)
+        val activity = WaveActivities.localCategoryOf(snapshot.sourceContextId)
             ?.takeIf { origin == "WAVE" || origin == "RECOMMENDED" }
         val result = history.recordListening(
             waveActivityId = activity,

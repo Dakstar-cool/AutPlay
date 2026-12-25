@@ -23,7 +23,7 @@ class SearchBody(BaseModel):
 class SelectBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     search_id: UUID
-    candidate_id: str = Field(pattern=r"^[A-Za-z0-9_-]{11}$")
+    candidate_id: str = Field(pattern=r"^([A-Za-z0-9_-]{11}|agent-[0-9a-f]{32})$")
 
 
 class PublishBody(BaseModel):
@@ -77,13 +77,20 @@ def create_music_router(
 
     @router.post("/internet/search")
     def search(
-        body: SearchBody, request: Request, limit: int = Query(5, ge=1, le=25)
+        body: SearchBody,
+        request: Request,
+        limit: int = Query(5, ge=1, le=25),
+        search_bar: bool = False,
     ) -> dict[str, Any]:
         if not internet_enabled:
             raise ApiError(
                 "music_search_disabled", "Internet search is unavailable on this server.", 503
             )
-        if body.catalogue_context_id is None:
+        if search_bar and body.catalogue_context_id is None:
+            result = service.search(
+                request.state.principal, body.query, body.operation_id, search_bar=True
+            )
+        elif body.catalogue_context_id is None:
             result = service.search(request.state.principal, body.query, body.operation_id)
         else:
             result = service.search(

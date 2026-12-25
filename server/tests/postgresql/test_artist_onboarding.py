@@ -267,6 +267,9 @@ def test_artist_welcome_http_uses_authenticated_account(database_url: str) -> No
     with TestClient(app) as client:
         assert client.get(route).status_code == 401
         assert client.get(route + "/preferences").status_code == 401
+        themes = route + "/playlist-themes"
+        proof = {"titles": {str(uuid4()): "a" * 64}}
+        assert client.post(themes, json=proof).status_code == 401
         assert client.put(route + "/preferences", json={"artists": []}).status_code == 401
         client.headers.update({"Authorization": "Bearer good"})
         assert client.get(route).json() == {
@@ -289,6 +292,9 @@ def test_artist_welcome_http_uses_authenticated_account(database_url: str) -> No
             "imported_artist_ids": [],
         }
         assert client.get(route + "/wheel-profile").json() == {"genres": {}, "artists": {}}
+        assert client.post(themes, json=proof).json() == {"playlists": {}}
+        assert client.post(themes, json={**proof, "owner": str(uuid4())}).status_code == 422
+        assert client.post(themes, json={"titles": {str(uuid4()): "private"}}).status_code == 422
         assert client.get(route + "/preferences").json() == {"artists": []}
         assert (
             client.put(route + "/preferences", json={"artists": [str(uuid4())]}).status_code == 409

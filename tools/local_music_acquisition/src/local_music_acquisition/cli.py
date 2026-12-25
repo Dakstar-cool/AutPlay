@@ -12,7 +12,8 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from .orchestrator import PlaylistDownloadError, download_playlist
-from .providers.base import AcquisitionProvider, queue_source_order
+from .providers.base import HTTP_SOURCES, SOURCE_ORDERS, AcquisitionProvider, queue_source_order
+from .providers.direct_http import DirectHttpProvider
 from .providers.hitmo_provider import HitmoProvider
 from .providers.jamendo_provider import JamendoProvider
 from .providers.music_sites import BandcampProvider, SoundCloudProvider
@@ -39,7 +40,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Download an authorized TXT playlist through Jamendo, Hitmo, yt-dlp, "
-            "and optional SoundCloud, Bandcamp and Yandex contours."
+            "optional SoundCloud, Bandcamp, Yandex and direct HTTP providers."
         )
     )
     parser.add_argument("input", type=Path, help="UTF-8 or CP1251 TXT playlist.")
@@ -54,6 +55,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--hitmo-timeout", type=float, default=45.0)
     parser.add_argument("--hitmo-rights-confirmed", action="store_true")
+    for name in HTTP_SOURCES:
+        parser.add_argument(f"--enable-{name}", action="store_true")
+        parser.add_argument(f"--{name}-rights-confirmed", action="store_true")
     parser.add_argument(
         "--hitmo-with-soundcloud",
         action="store_true",
@@ -103,6 +107,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--provider-failure-threshold", type=_bounded_integer(1, 100), default=2)
     parser.add_argument("--queue-dir", type=Path, help="Use a durable per-track server queue.")
+    parser.add_argument("--source-order", choices=SOURCE_ORDERS, default="ordered")
     parser.add_argument(
         "--auto-durations",
         action="store_true",
@@ -149,12 +154,19 @@ def main(arguments: Sequence[str] | None = None) -> int:
     cleanup_failed = False
     try:
         options = _parser().parse_args(arguments)
+        if options.source_order != "ordered" and (
+            options.queue_dir is None
+            or options.expand_missing_from
+            or options.hitmo_with_soundcloud
+        ):
+            raise PlaylistDownloadError("source_order_requires_standard_queue")
         if options.auto_durations and (options.queue_dir is None or options.expand_missing_from):
             raise PlaylistDownloadError("auto_durations_requires_standard_queue")
         if options.hitmo_with_soundcloud:
             if (
                 options.disable_hitmo
                 or options.enable_bandcamp
+                or any(getattr(options, f"enable_{name}") for name in HTTP_SOURCES)
                 or options.yandex_token_file
                 or options.jamendo_client_id_file
                 or options.yt_dlp_requires_proxy
@@ -178,6 +190,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             raise PlaylistDownloadError("hitmo_concurrency_requires_http_queue")
         if options.hitmo_concurrency is None:
             options.hitmo_concurrency = min(2, options.workers) if http_queue else 1
+        enabled_http = [name for name in HTTP_SOURCES if getattr(options, f"enable_{name}")]
+        for name in enabled_http:
+            if not options.check_runtime and not getattr(options, f"{name}_rights_confirmed"):
+                raise PlaylistDownloadError(f"{name}_rights_confirmation_required")
         catalog = options.normalization_catalog
         if catalog is None and (options.output_dir / "normalization-catalog.json").is_file():
             catalog = options.output_dir / "normalization-catalog.json"
@@ -272,6 +288,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
             if options.yandex_rights_confirmed:
                 rights.add("yandex")
+        for name in enabled_http:
+            providers.append(
+                DirectHttpProvider(
+                    name,
+                    rights_confirmed=getattr(options, f"{name}_rights_confirmed"),
+                    max_bytes=options.max_mib * 1024 * 1024,
+                )
+            )
+            rights.add(name)
         if options.queue_dir is not None:
             order = queue_source_order(provider.name for provider in providers)
             providers.sort(key=lambda provider: order.index(provider.name))
@@ -365,6 +390,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 },
                 miss_cache_ttl_seconds=options.miss_cache_ttl_seconds,
                 miss_cache_namespace=namespace,
+                source_order=options.source_order,
             )
         else:
             from .queue import StandaloneDownloadProvider

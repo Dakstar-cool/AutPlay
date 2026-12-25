@@ -30,6 +30,7 @@ from .orchestrator import DownloadSession, PlaylistDownloadError
 from .playlist import (
     CATALOGUE_HEADER,
     MAX_IMPORT_BYTES,
+    SHARED_HEADER,
     normalize_numbered_collection,
     parse_playlist,
 )
@@ -70,11 +71,13 @@ def enqueue(
 ) -> dict[str, Any]:
     with input_file.open("rb") as handle:
         payload = handle.read(MAX_IMPORT_BYTES + 1)
-    if normalize and not payload.startswith((CATALOGUE_HEADER + "\n").encode()):
+    if normalize and not payload.startswith(
+        ((CATALOGUE_HEADER + "\n").encode(), (SHARED_HEADER + "\n").encode())
+    ):
         payload, _stats = normalize_numbered_collection(payload)
     parsed = parse_playlist(payload)
     changes: list[dict[str, Any]]
-    if parsed.rows[0].catalogue_id is not None:
+    if parsed.rows[0].pass_id is not None:
         rows, changes = parsed.rows, []
     else:
         rows, changes = normalize_items(parsed.rows, catalog_path=normalization_catalog)
@@ -84,6 +87,8 @@ def enqueue(
             item_data.pop("expected_duration_seconds", None)
         if item_data.get("catalogue_id") is None:
             item_data.pop("catalogue_id", None)
+        if item_data.get("request_id") is None:
+            item_data.pop("request_id", None)
     if not jobs:
         raise PlaylistDownloadError("queue_has_no_valid_tracks")
     root, output = _directory(root), _directory(output)
@@ -199,7 +204,10 @@ def _source_matches(
             {"track": title, "artist": artist}, artist=item.artist, title=item.title
         )
     return (
-        fields.get("mb_recording_id", item.catalogue_id) == item.catalogue_id
+        (
+            item.catalogue_id is None
+            or fields.get("mb_recording_id", item.catalogue_id) == item.catalogue_id
+        )
         and not album_edit_conflict(fields.get("album"), item.title, item.album)
         and identity_ok
         and item.expected_duration_seconds is not None
@@ -217,11 +225,11 @@ def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[s
     result: dict[str, dict[str, Any]] = {}
     for key, raw in document["jobs"].items():
         item = PlaylistItem(**raw)
-        if item.catalogue_id is None:
+        if item.pass_id is None:
             continue
         state = _state(root, key)
         if state["state"] == "needs_review":
-            result[item.catalogue_id] = {"needs_review": True}
+            result[item.pass_id] = {"needs_review": True}
             continue
         if state["state"] != "downloaded":
             continue
@@ -231,10 +239,10 @@ def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[s
             receipt = stored or inspect_receipt(directory, key)
         except (OSError, ValueError, PlaylistDownloadError):
             # A previously completed job with unavailable evidence is not a provider miss.
-            result[item.catalogue_id] = {"needs_review": True}
+            result[item.pass_id] = {"needs_review": True}
             continue
         if stored:
-            result[item.catalogue_id] = {"needs_review": True}
+            result[item.pass_id] = {"needs_review": True}
         evidence = receipt.get("source_metadata")
         fields = evidence.get("fields") if isinstance(evidence, dict) else None
         if not isinstance(fields, dict):
@@ -246,7 +254,7 @@ def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[s
             item, fields, measured, provider=receipt.get("provider")
         ):
             continue
-        result[item.catalogue_id] = {
+        result[item.pass_id] = {
             "sha256": receipt["sha256"],
             "provider": receipt["provider"],
             "title": fields["title"],
@@ -254,7 +262,7 @@ def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[s
             "duration_ms": round(measured * 1000),
         }
         if stored:
-            result[item.catalogue_id]["stored_in_vault"] = True
+            result[item.pass_id]["stored_in_vault"] = True
     return result
 
 
@@ -271,7 +279,7 @@ class _VerifiedProvider:
         directory = output_directory / self.name
         make_directory(directory)
         check = (
-            HitmoCheck(allow_alternate=item.catalogue_id is None and not item.album)
+            HitmoCheck(allow_alternate=item.pass_id is None and not item.album)
             if self.name == "hitmo"
             else None
         )
@@ -310,7 +318,7 @@ class _VerifiedProvider:
             ):
                 raise PlaylistDownloadError("queue_provider_artifact_mismatch")
             evidence = bounded_source_metadata(artifact.source_metadata, provider=self.name)
-            if item.catalogue_id is not None:
+            if item.pass_id is not None:
                 fields = evidence.get("fields") if evidence is not None else None
                 duration = receipt["duration_seconds"]
                 if not isinstance(fields, dict) or not _source_matches(
@@ -318,20 +326,24 @@ class _VerifiedProvider:
                 ):
                     raise ProviderMiss(self.name, "exact_match_not_found")
             # Keep the verified bytes and duration intact, including silent boundaries.
+            item_data = asdict(item)
+            owner = configured_owner()
+            if owner:
+                # Legacy Sona readers predate request_id on ordinary playlist items.
+                if item.request_id is None:
+                    item_data.pop("request_id")
+                receipt["vault_handoff_owner"] = owner
             receipt.update(
                 {
                     "schema_version": 1,
                     "key": _key(item),
                     "provider": self.name,
-                    "item": asdict(item),
+                    "item": item_data,
                     "identity_version": artifact.identity_version,
                 }
             )
             if evidence is not None:
                 receipt["source_metadata"] = evidence
-            owner = configured_owner()
-            if owner:
-                receipt["vault_handoff_owner"] = owner
             write_json(output_directory / "receipt.json", receipt)
         except PlaylistDownloadError as error:
             raise ProviderFailure(self.name, str(error)) from error
@@ -465,6 +477,7 @@ def _process(
     retry_seconds: int,
     max_bytes: int,
     index: DownloadIndex,
+    turn: int,
 ) -> None:
     key = _key(item)
     state = _state(root, key)
@@ -509,7 +522,7 @@ def _process(
     state.update(state="running", attempts=next_attempt, updated_unix=now)
     write_json(state_path, state)
     make_directory(stage)
-    outcome = session.download(item, stage)
+    outcome = session.download(item, stage, turn=turn)
     state.update(error_code=outcome.error_code, provider=outcome.provider, updated_unix=time.time())
     if outcome.status == "downloaded":
         _publish(stage, output / "tracks" / key, key)
@@ -551,6 +564,7 @@ def run_queue(
     provider_concurrency: Mapping[str, int] | None = None,
     miss_cache_ttl_seconds: int = 0,
     miss_cache_namespace: str | None = None,
+    source_order: str = "ordered",
 ) -> dict[str, Any]:
     if not 1 <= max_workers <= 4 or not 1 <= max_attempts <= 10 or not 1 <= retry_seconds <= 3600:
         raise PlaylistDownloadError("queue_policy_invalid")
@@ -575,6 +589,7 @@ def run_queue(
         rights_confirmed,
         cooldown_seconds=retry_seconds,
         provider_concurrency=provider_concurrency,
+        source_order=source_order,
     )
     root = _directory(root)
     document = _load(root)
@@ -595,6 +610,23 @@ def run_queue(
                 state["state"] == "retry" and state.get("next_retry", 0) <= time.time()
             ):
                 ready.append(PlaylistItem(**item))
+        # JSON keys are sorted by hash on disk. Assign turns in playlist order
+        # before dispatch, never by the order in which worker threads wake up.
+        if source_order != "ordered":
+            ready.sort(key=lambda row: row.row_number)
+        # Phone, playlist and release submissions each have their own one-row queue.
+        # Their common output lock serializes the cursor across launcher processes.
+        cursor = output / ".source-turn.json"
+        turn = 0
+        if ready and session.rotation_size > 1 and cursor.exists():
+            # A damaged scheduling hint must not make a valid queue unrecoverable.
+            try:
+                saved = read_json(cursor, max_bytes=1024)
+            except PlaylistDownloadError:
+                saved = {}
+            if saved.get("mode") == source_order and type(saved.get("next")) is int:
+                turn = saved["next"] % session.rotation_size
+        initial_turn = turn
         items = iter(ready)
         with ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="server-acquire"
@@ -626,12 +658,16 @@ def run_queue(
                             retry_seconds=retry_seconds,
                             max_bytes=max_bytes,
                             index=index,
+                            turn=turn,
                         )
                     )
+                    turn += 1
                 if active:
                     done, active = wait(active, return_when=FIRST_COMPLETED)
                     for future in done:
                         future.result()
+        if session.rotation_size > 1 and turn != initial_turn:
+            write_json(cursor, {"mode": source_order, "next": turn % session.rotation_size})
         write_json(
             root / "runtime.json",
             {
@@ -639,6 +675,7 @@ def run_queue(
                 "finished_unix": time.time(),
                 "elapsed_seconds": round(time.monotonic() - started, 3),
                 "workers": max_workers,
+                "source_order": source_order,
                 "providers": session.metrics(),
                 "index": index.summary(),
                 "miss_cache": cache.summary()

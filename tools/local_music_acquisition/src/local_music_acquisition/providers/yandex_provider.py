@@ -434,12 +434,11 @@ class YandexProvider:
             raise ProviderFailure(self.name, "initialization_failed") from error
         return self._client
 
-    def acquire(self, item: PlaylistItem, output_directory: Path) -> AcquiredArtifact:
-        deadline = time.monotonic() + self._timeout_seconds
+    def search_tracks(self, query: str) -> list[Any]:
         client = self._client_or_raise()
         try:
             search = client.search(
-                f"{item.artist} - {item.title}",
+                query,
                 nocorrect=True,
                 type_="track",
                 page=0,
@@ -451,7 +450,12 @@ class YandexProvider:
         results = getattr(getattr(search, "tracks", None), "results", None)
         if not isinstance(results, list):
             raise ProviderFailure(self.name, "search_response_invalid")
-        match = _select_track(results[: self._search_limit], item)
+        return results[: self._search_limit]
+
+    def acquire(self, item: PlaylistItem, output_directory: Path) -> AcquiredArtifact:
+        deadline = time.monotonic() + self._timeout_seconds
+        match = _select_track(self.search_tracks(f"{item.artist} - {item.title}"), item)
+        client = self._client_or_raise()
         try:
             downloadable = ymd_core.to_downloadable_track(
                 match, self._quality, output_directory / "download"

@@ -21,10 +21,18 @@ internal object WaveActivities {
         .lowercase(Locale.ROOT).replace(separators, " ").trim()
     private val tags = activities.flatMap { activity -> activity.tags.map { it to activity.id } }.toMap()
     fun fromTag(raw: String): String? = tags[normalize(raw)]
+
+    fun vocabulary() = activities.associate { it.id to (it.tags + it.queries) }
     // A mix is a versioned listening context. It is never a metadata tag or an alias.
     private val contextIds = setOf("genre_other", "album_wave", "work_mode", "sleep_mode")
     fun isHistoryId(id: String): Boolean = fromTag(id) == id || NamedWaveMix.entries.any { it.key == id } ||
         WaveWheel.genre(id) == id || id in contextIds
+
+    // Keep an exact, allowlisted chip locally. The wire protocol still uses its existing categories.
+    fun localCategoryOf(context: String?): String? {
+        val key = PersonalWaveSession.genreOf(context)
+        return key?.takeIf { it in MueWheel.axes || it in MueWheel.branches } ?: categoryOf(context)
+    }
 
     fun categoryOf(context: String?): String? {
         if (!PersonalWaveSession.isPersonalQueue(context)) return null
@@ -45,8 +53,8 @@ internal object WaveActivities {
     fun search(raw: String, mixes: Map<String, List<String>> = emptyMap()): List<String> {
         val query = normalize(raw)
         val named = mixes.filterValues { names -> names.any { query in normalize(it) } }.keys
-        return named.toList() + activities.filter { activity ->
+        return (named.toList() + activities.filter { activity ->
             activity.tags.any { query in it } || activity.queries.any { query in it }
-        }.sortedByDescending { query in it.tags }.map { it.id }
+        }.sortedByDescending { query in it.tags }.map { it.id }).distinct()
     }
 }

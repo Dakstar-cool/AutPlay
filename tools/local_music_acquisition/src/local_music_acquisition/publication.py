@@ -21,8 +21,8 @@ def track_key(item: PlaylistItem) -> str:
         " ".join(unicodedata.normalize("NFKC", field or "").casefold().split())
         for field in (item.artist, item.title, item.album)
     ]
-    if item.catalogue_id is not None:
-        identity += [item.catalogue_id, str(item.expected_duration_seconds)]
+    if item.pass_id is not None:
+        identity += [item.pass_id, str(item.expected_duration_seconds)]
     return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
 
 

@@ -33,6 +33,7 @@ JAMENDO_TRACKS_URL = "https://api.jamendo.com/v3.0/tracks/"
 MAX_QUERY_LENGTH = 200
 MAX_RESULTS = 50
 MAX_SEARCH_BYTES = 2 * 1024 * 1024
+SEARCH_PAGE_SIZE = 10
 DEFAULT_MAX_DOWNLOAD_BYTES = 150 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 15
 MIN_PROVIDER_INTERVAL_SECONDS = 1.0
@@ -158,11 +159,14 @@ class DownloadTransport(Protocol):
 class CurlTransport:
     """Sequential HTTPS-only Jamendo transport with redirects disabled."""
 
+    _search_deadline: float | None = None
+
     def __init__(
         self,
         client_id_file: Path,
         *,
         timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+        search_deadline: float | None = None,
     ) -> None:
         if not 5 <= timeout_seconds <= 15:
             raise JamendoToolError("timeout_invalid")
@@ -173,11 +177,28 @@ class CurlTransport:
         self._client_id = load_client_id(client_id_file)
         self._curl = curl_path
         self._timeout_seconds = timeout_seconds
+        self._search_deadline = search_deadline
         self._last_request_started_at: float | None = None
 
     def fetch_search_response(self, query: str, *, limit: int) -> bytes:
-        """Request one relevance-ordered page from the official tracks API."""
+        """Bound each response, keeping the caller's full result window."""
+        if not 1 <= limit <= MAX_RESULTS:
+            raise JamendoToolError("limit_invalid")
+        if limit <= SEARCH_PAGE_SIZE:
+            return self._search_page(query, limit, 0)
+        results: list[object] = []
+        for offset in range(0, limit, SEARCH_PAGE_SIZE):
+            size = min(SEARCH_PAGE_SIZE, limit - offset)
+            page = _response_results(self._search_page(query, size, offset), limit=size)
+            results.extend(page)
+            if len(page) < size:
+                break
+        return json.dumps(
+            {"headers": {"status": "success", "code": 0}, "results": results},
+            ensure_ascii=False,
+        ).encode()
 
+    def _search_page(self, query: str, limit: int, offset: int) -> bytes:
         with tempfile.TemporaryDirectory(prefix="autplay-jamendo-search-") as directory:
             response_path = Path(directory) / "response.json"
             self._request_to_file(
@@ -186,6 +207,7 @@ class CurlTransport:
                 parameters=(
                     ("format", "json"),
                     ("limit", str(limit)),
+                    ("offset", str(offset)),
                     ("order", "relevance"),
                     ("search", query),
                     ("include", "licenses"),
@@ -262,8 +284,15 @@ class CurlTransport:
         include_client_id: bool = True,
     ) -> TransferReceipt:
         self._wait_for_request_slot()
+        deadline = self._search_deadline if failure_code == "search_request_failed" else None
+        timeout = float(self._timeout_seconds)
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic() - 0.15)
+            if timeout < 0.1:
+                raise JamendoToolError(failure_code)
         arguments = [
             self._curl,
+            "--disable",
             "--silent",
             "--show-error",
             "--fail",
@@ -275,9 +304,9 @@ class CurlTransport:
             "--connect-timeout",
             "10",
             "--max-time",
-            str(self._timeout_seconds),
+            f"{timeout:.3f}",
             "--retry",
-            "1",
+            "1" if deadline is None else "0",
             "--retry-delay",
             "1",
             "--retry-max-time",
@@ -292,6 +321,7 @@ class CurlTransport:
         if include_client_id or parameters:
             arguments.append("--get")
         if include_client_id:
+            arguments.extend(("--compressed", "--noproxy", "*"))
             arguments.extend(("--data-urlencode", "client_id@-"))
         for name, value in parameters:
             arguments.extend(("--data-urlencode", f"{name}={value}"))
@@ -311,7 +341,7 @@ class CurlTransport:
                 check=True,
                 capture_output=True,
                 text=True,
-                timeout=self._timeout_seconds * 2 + 4,
+                timeout=self._timeout_seconds * 2 + 4 if deadline is None else timeout + 0.1,
             )
         except (OSError, subprocess.SubprocessError) as error:
             raise JamendoToolError(failure_code) from error
@@ -363,6 +393,11 @@ def parse_search_response(
     authorization check for one exact track.
     """
 
+    results = _response_results(payload, limit=limit)
+    return _parse_candidates(results, strict_candidates=strict_candidates)
+
+
+def _response_results(payload: bytes, *, limit: int) -> list[object]:
     if len(payload) > MAX_SEARCH_BYTES:
         raise JamendoToolError("search_response_too_large")
     try:
@@ -385,6 +420,12 @@ def parse_search_response(
     if not isinstance(results, list) or len(results) > limit:
         raise JamendoToolError("search_response_invalid")
 
+    return results
+
+
+def _parse_candidates(
+    results: list[object], *, strict_candidates: bool
+) -> tuple[TrackCandidate, ...]:
     candidates: list[TrackCandidate] = []
     seen: set[str] = set()
     for raw_result in results:
@@ -418,7 +459,7 @@ def search_tracks(
     transport: SearchTransport,
     limit: int = 20,
 ) -> tuple[TrackCandidate, ...]:
-    """Run one official API search and return artist-authorized candidates."""
+    """Search the official API and return artist-authorized candidates."""
 
     normalized_query = " ".join(query.split())
     if not normalized_query or len(normalized_query) > MAX_QUERY_LENGTH:

@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from autplay.adapters.postgresql.models import ArtistSubscriptionRow, FollowPolicyRow, JobRow
+from autplay.adapters.postgresql.readiness import EXPECTED_MIGRATION_HEAD
 from autplay.application.artist_subscriptions import ArtistSubscriptions
 from autplay.application.music_account_reset import MusicAccountReset
 from autplay.application.music_library import MusicError
@@ -112,6 +113,11 @@ def test_artist_subscription_upgrade_guard(
     with pytest.raises(DBAPIError, match="artist subscriptions exist"):
         database_harness.downgrade(empty_database_name, previous)
     with database_harness.connect(empty_database_name) as conn:
+        # Refusal at 0095 must roll back the preceding DROP in 0096, too.
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            EXPECTED_MIGRATION_HEAD,
+        )
+        assert conn.execute("SELECT count(*) FROM playlist.wave_analysis").fetchone() == (0,)
         assert conn.execute("SELECT user_id FROM discovery.artist_subscription").fetchall() == [
             user
         ]

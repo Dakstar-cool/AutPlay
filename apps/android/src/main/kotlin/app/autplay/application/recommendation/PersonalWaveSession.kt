@@ -36,7 +36,8 @@ data class PersonalWaveSession(
         private const val PREFIX = "PERSONAL_WAVE_V1"
         internal fun isPersonalQueue(context: String?) = context?.startsWith("$PREFIX|") == true
         private val GENRE = Regex("[a-z_]{1,24}")
-        private fun isGenre(value: String) = GENRE.matches(value) || HomeWheelTags.customLabel(value) != null
+        private fun isGenre(value: String) = GENRE.matches(value) || HomeWheelTags.customLabel(value) != null ||
+            value in MueWheel.branches
         private val MODES = setOf("GENERAL", "SLEEP", "WORK")
 
         fun start(context: String?, now: LocalDateTime = LocalDateTime.now(), genre: String? = null, album: AlbumWave? = null) =

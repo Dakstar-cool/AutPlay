@@ -27,8 +27,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
-private const val HOME_RELEASE_REFRESH_MS = 60 * 60_000L
-private const val HOME_PENDING_RELEASE_REFRESH_MS = 30_000L
+internal const val HOME_RELEASE_REFRESH_MS = 60 * 60_000L
+internal const val HOME_PENDING_RELEASE_REFRESH_MS = 30_000L
 
 @Composable
 internal fun rememberHomeCatalogueReleases(
@@ -114,14 +114,17 @@ internal fun homeCatalogueReleaseCards(
     artists: Set<String>,
     today: LocalDate,
     followedArtist: String? = null,
+    likedArtist: String? = null,
 ): List<CoreReleaseSummary> {
-    val mbid = followedArtist ?: document.getValue("artist_mbid").jsonPrimitive.content
+    require(followedArtist == null || likedArtist == null)
+    val mbid = followedArtist ?: likedArtist ?: document.getValue("artist_mbid").jsonPrimitive.content
     return decodeArtistOverview(mbid, document).latest.items.mapNotNull { item ->
         val target = item.browseTarget ?: return@mapNotNull null
-        if (followedArtist != null) {
-            // Validate the requested MBID in decodeArtistOverview. Never match a follow by display name.
+        if (followedArtist != null || likedArtist != null) {
+            // decodeArtistOverview checks the requested MBID, including joint releases.
             val day = item.releaseDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-            if (day == null || day !in today.minusDays(6)..today) return@mapNotNull null
+            val maxAge = if (likedArtist != null) 14L else 6L
+            if (day == null || day !in today.minusDays(maxAge)..today) return@mapNotNull null
         } else if (!isWeeklyArtistRelease(item.artist, item.releaseDate, artists, today)) return@mapNotNull null
         CoreReleaseSummary(
             target.entityId, item.title, item.artist, item.releaseDate, mbid = target.entityId, catalogueOnly = true,
@@ -135,12 +138,13 @@ internal fun mergeHomeWeeklyReleases(
     catalogue: List<CoreReleaseSummary>,
     followed: List<CoreReleaseSummary> = emptyList(),
     library: List<CoreReleaseSummary> = emptyList(),
+    liked: List<CoreReleaseSummary> = emptyList(),
 ): List<CoreReleaseSummary> {
-    val subscriptions = followed.distinctBy { it.mbid ?: it.stableId }
-    val owned = if (subscriptions.isEmpty()) emptyMap() else (library + local)
+    val explicit = (followed + liked).distinctBy { it.mbid ?: it.stableId }
+    val owned = if (explicit.isEmpty()) emptyMap() else (library + local)
         .filter { it.mbid != null && !it.catalogueOnly }.associateBy { it.mbid }
-    val preferred = subscriptions.map { card ->
-        owned[card.mbid]?.copy(fromSubscription = true, releaseDateText = card.releaseDateText) ?: card
+    val preferred = explicit.map { card ->
+        owned[card.mbid]?.copy(fromSubscription = card.fromSubscription, releaseDateText = card.releaseDateText) ?: card
     }
     return (preferred + local + catalogue).distinctBy { it.mbid ?: it.stableId }
         .sortedByDescending { it.releaseDateText }

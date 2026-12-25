@@ -1,0 +1,167 @@
+"""M04 owner-scoped enrollment, nightly projection and snapshot delivery."""
+
+import hashlib
+import json
+from collections import Counter
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
+
+from autplay.domain.playlist_themes import (
+    MODEL_VERSION,
+    Evidence,
+    classify,
+    title_allowed,
+    track_tags,
+)
+
+BATCH = 64
+_NAME = "encode(sha256(convert_to(p.name, 'UTF8')), 'hex')"
+_ELIGIBLE = """
+    p.deleted_at IS NULL AND p.playlist_type='MANUAL'
+    AND u.status='ACTIVE' AND u.deleted_at IS NULL
+"""
+_ENROLL = text(f"""
+    INSERT INTO playlist.wave_analysis (playlist_id, name_digest)
+    SELECT p.playlist_id, {_NAME}
+    FROM playlist.playlist p JOIN account.user_account u ON u.user_id=p.owner_user_id
+    JOIN jsonb_each_text(CAST(:proof AS jsonb)) requested ON p.playlist_id=requested.key::uuid
+    WHERE p.owner_user_id=:owner AND requested.value={_NAME} AND {_ELIGIBLE}
+    ORDER BY p.playlist_id
+    ON CONFLICT (playlist_id) DO UPDATE SET
+        name_digest=excluded.name_digest, signature=NULL, input_digest=NULL, topics='{{}}'::jsonb
+    WHERE wave_analysis.name_digest<>excluded.name_digest
+""")
+_READ = text(f"""
+    SELECT a.playlist_id, a.signature, a.topics, a.checked_night
+    FROM playlist.wave_analysis a JOIN playlist.playlist p USING(playlist_id)
+    JOIN account.user_account u ON u.user_id=p.owner_user_id
+    JOIN jsonb_each_text(CAST(:proof AS jsonb)) requested ON p.playlist_id=requested.key::uuid
+    WHERE p.owner_user_id=:owner AND requested.value=a.name_digest AND {_ELIGIBLE}
+        AND a.name_digest={_NAME} AND a.signature IS NOT NULL AND a.topics<>'{{}}'::jsonb
+""")
+
+
+def playlist_snapshot(
+    sessions: sessionmaker[Session], owner: UUID, proofs: dict[UUID, str]
+) -> dict[str, object]:
+    """Only the owner can confirm a title. Unconfirmed imports get no job or result."""
+    if not proofs:
+        return {}
+    with sessions.begin() as session:
+        params = {"owner": owner, "proof": json.dumps({str(k): v for k, v in proofs.items()})}
+        session.execute(_ENROLL, params)
+        return {
+            str(key): {
+                "signature": signature,
+                "topics": topics,
+                "expires_ms": int(
+                    datetime.combine(
+                        night + timedelta(days=3), datetime.min.time(), tzinfo=UTC
+                    ).timestamp()
+                    * 1000
+                ),
+            }
+            for key, signature, topics, night in session.execute(_READ, params)
+        }
+
+
+_DUE = text(f"""
+    SELECT a.playlist_id, p.name, a.name_digest, a.input_digest
+    FROM playlist.wave_analysis a JOIN playlist.playlist p USING(playlist_id)
+    JOIN account.user_account u ON u.user_id=p.owner_user_id
+    WHERE {_ELIGIBLE} AND a.name_digest={_NAME}
+        AND (a.checked_night IS NULL OR a.checked_night < :night)
+    ORDER BY a.checked_night NULLS FIRST, a.playlist_id LIMIT :batch
+""")
+_TRACKS = text("""
+    SELECT e.playlist_id, t.user_track_ref_id,
+        COALESCE(v.excluded_from_taste OR v.preference='DISLIKED',false) AS blocked,
+        m.document#>'{fields,genres}',m.document#>'{fields,moods}',m.document#>'{fields,activities}'
+    FROM (SELECT DISTINCT playlist_id, user_track_ref_id FROM playlist.playlist_entry
+          WHERE playlist_id=ANY(:ids) AND removed_at IS NULL) e
+    JOIN playlist.playlist p USING(playlist_id)
+    JOIN library.user_track_ref t ON t.user_track_ref_id=e.user_track_ref_id
+        AND t.user_id=p.owner_user_id AND t.deleted_at IS NULL
+    LEFT JOIN library.track_metadata m ON m.user_track_ref_id=t.user_track_ref_id
+    LEFT JOIN library.user_track_preference v ON v.user_track_ref_id=t.user_track_ref_id
+    ORDER BY e.playlist_id,t.user_track_ref_id
+""")
+
+
+def _inputs(session: Session, names: dict[UUID, str]) -> dict[UUID, tuple[Evidence, str, str]]:
+    # Match the Android signature over the exact title and sorted, unique server refs.
+    hashes = {key: hashlib.sha256(name.encode()) for key, name in names.items()}
+    counts: dict[UUID, Counter[str]] = {key: Counter() for key in names}
+    sizes: Counter[UUID] = Counter()
+    rows = session.execute(_TRACKS, {"ids": list(names)}, execution_options={"yield_per": 256})
+    for key, ref, blocked, genres, moods, activities in rows:
+        hashes[key].update(("\n" + str(ref)).encode())
+        if blocked:
+            continue
+        sizes[key] += 1
+        counts[key].update(track_tags(genres=genres, moods=moods, activities=activities))
+    result = {}
+    for key, name in names.items():
+        evidence = Evidence(name, sizes[key], dict(counts[key]))
+        signature = hashes[key].hexdigest()
+        inputs = json.dumps([MODEL_VERSION, signature, sizes[key], counts[key]], sort_keys=True)
+        result[key] = evidence, signature, hashlib.sha256(inputs.encode()).hexdigest()
+    return result
+
+
+def analyze_due(
+    sessions: sessionmaker[Session],
+    now: datetime,
+    *,
+    hour_utc: int = 0,
+    predict: Callable[[list[str]], list[list[float]]],
+) -> int:
+    """At most one batch per tick across workers. Resume unfinished lists during the night."""
+    shifted = now.astimezone(UTC) - timedelta(hours=hour_utc)
+    if shifted.hour >= 4:
+        return 0
+    night = shifted.date()
+    with sessions.begin() as session:
+        if not session.scalar(text("SELECT pg_try_advisory_xact_lock(118, 4)")):
+            return 0
+        due = session.execute(_DUE, {"night": night, "batch": BATCH}).all()
+        if not due:
+            return 0
+        inputs = _inputs(session, {row.playlist_id: row.name for row in due})
+        changed = [key for key, _, _, old in due if old != inputs[key][2]]
+        active = [
+            key for key in changed if inputs[key][0].tracks and title_allowed(inputs[key][0].title)
+        ]
+        labels: dict[UUID, dict[str, float]] = {}
+        if active:
+            predictions = predict([inputs[key][0].title for key in active])
+            for key, scores in zip(active, predictions, strict=True):
+                labels[key] = classify(inputs[key][0], scores)
+        # No row lock during inference. A concurrent rename or deletion invalidates the result.
+        session.execute(
+            text(f"""
+            UPDATE playlist.wave_analysis a SET checked_night=:night,
+                signature=:signature, input_digest=:digest,
+                topics=CASE WHEN a.input_digest=:digest THEN a.topics
+                            ELSE CAST(:labels AS jsonb) END
+            FROM playlist.playlist p, account.user_account u
+            WHERE a.playlist_id=:key AND p.playlist_id=a.playlist_id AND u.user_id=p.owner_user_id
+                AND a.name_digest=:name AND a.name_digest={_NAME} AND {_ELIGIBLE}
+        """),
+            [
+                {
+                    "key": key,
+                    "night": night,
+                    "name": name_hash,
+                    "digest": inputs[key][2],
+                    "signature": inputs[key][1],
+                    "labels": json.dumps(labels.get(key, {})),
+                }
+                for key, _, name_hash, _ in due
+            ],
+        )
+        return len(due)

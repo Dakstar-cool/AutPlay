@@ -16,6 +16,8 @@ from autplay.adapters.postgresql.models import UserTrackRefRow
 from autplay.adapters.postgresql.shared_catalog import OWNER_AUDIO, PUBLISHED_AUDIO
 from autplay.adapters.postgresql.stage_credits import CATALOG_MEMBERS
 from autplay.application.job_worker import JobExecutionContext
+from autplay.application.shared_acquisition import AgentRecording, SharedAcquisition
+from autplay.domain.auth import Principal
 from autplay.domain.featured_artists import primary_credit
 from autplay.domain.import_identity import normalize_text
 from autplay.domain.jobs import JobKey, JobLease, JsonValue, RetryableJobError, TerminalJobError
@@ -421,8 +423,12 @@ class PlaylistVaultHandler:
         sessions: sessionmaker[Session],
         search: Callable[[str], Iterable[dict[str, Any]]],
         acquire: AcquireCandidate,
+        *,
+        agent: SharedAcquisition | None = None,
+        authorize: Callable[[], Principal] | None = None,
     ) -> None:
         self.sessions, self.search, self.acquire = sessions, search, acquire
+        self.agent, self.authorize = agent, authorize
 
     def __call__(self, context: JobExecutionContext, lease: JobLease) -> None:
         owner = lease.user_id
@@ -513,7 +519,43 @@ class PlaylistVaultHandler:
                         normalize_text(m.title or "")
                         for m in session.execute(text(_MEMBERS), params)
                     }
+        # Known durations let us submit the playlist member without a separate search.
+        # With incomplete metadata, keep the same unambiguous selection rules below.
+        saved = (lease.checkpoint or {}).get("agent_recording")
+        if saved is not None and (
+            self.agent is None
+            or owner != self.agent.owner
+            or self.authorize is None
+            or not ref
+            or not title
+            or "candidates" in (lease.checkpoint or {})
+        ):
+            raise TerminalJobError("agent_recording_not_authorized")
+        if (
+            (not recording or saved is not None)
+            and ref
+            and title
+            and self.agent is not None
+            and owner == self.agent.owner
+            and self.authorize is not None
+            and "candidates" not in (lease.checkpoint or {})
+        ):
+            item = AgentRecording.from_metadata(artist, title, duration)
+            if saved is not None and (item is None or str(item.request_id) != saved):
+                self.agent.cancel(self.authorize(), lease.fence.job_id, UUID(str(saved)))
+                raise TerminalJobError("agent_recording_not_authorized")
+            if item is not None:
+                context.raise_if_cancelled()
+                actor = self.authorize()
+                if saved is None:
+                    context.checkpoint({"agent_recording": str(item.request_id)})
+                published = self.agent.acquire(
+                    actor, context, item, waits=lease.resource_wait_count
+                )
+                context.raise_if_cancelled()
+                recording = published.recording
         if not recording:
+            shared_plan = (lease.checkpoint or {}).get("agent_plan") is True
             saved_plan = (lease.checkpoint or {}).get("candidates")
             plan: list[dict[str, Any]]
             if isinstance(saved_plan, list) and all(isinstance(c, dict) for c in saved_plan):
@@ -545,13 +587,38 @@ class PlaylistVaultHandler:
                         }
                     )
                     return
-                context.checkpoint({"candidates": [*plan]})
+                shared_plan = self.agent is not None and owner == self.agent.owner
+                context.checkpoint(
+                    {"candidates": [*plan], **({"agent_plan": True} if shared_plan else {})}
+                )
             for candidate in plan:
                 context.raise_if_cancelled()
                 # Resume may encounter plans written before the cover filter.
                 if lease.key == FAVORITES_ARTIST and cover_evidence(candidate):
                     continue
-                recording = self.acquire(candidate, context, supplemental=ref is None)
+                if shared_plan:
+                    if self.agent is None or self.authorize is None or self.agent.owner != owner:
+                        raise TerminalJobError("agent_recording_not_authorized")
+                    item = AgentRecording.from_metadata(
+                        candidate.get("artist"),
+                        candidate.get("title"),
+                        candidate.get("duration_ms"),
+                    )
+                    if item is None:
+                        continue
+                    if ref and (
+                        normalize_text(item.artist) != normalize_text(artist)
+                        or normalize_text(item.title) != normalize_text(title or "")
+                        or (duration and abs(duration - item.duration_ms) > 2000)
+                    ):
+                        raise TerminalJobError("agent_recording_mismatch")
+                    published = self.agent.acquire(
+                        self.authorize(), context, item, waits=lease.resource_wait_count
+                    )
+                    context.raise_if_cancelled()
+                    recording = published.recording
+                else:
+                    recording = self.acquire(candidate, context, supplemental=ref is None)
         if ref and recording:
             from autplay.application.sync import _acquire_sync_owner_publish_lock
 

@@ -8,17 +8,21 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from uuid import UUID
 
 from .orchestrator import PlaylistDownloadError
-from .providers.base import queue_source_order
+from .playlist import SHARED_HEADER
+from .providers.base import HTTP_SOURCES, queue_source_order
 from .queue import catalogue_pass_receipts, queue_status, retry_unsuccessful, verify_downloads
 from .queue_store import exclusive_lock, make_directory, read_json, sync_directory, write_json
 
 _COUNTS = ("pending", "running", "retry", "downloaded", "not_found", "failed", "needs_review")
-_PROVIDERS = frozenset({"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex"})
+_PROVIDERS = frozenset(
+    {"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex", *HTTP_SOURCES}
+)
 _PROVIDER_COUNTS = ("requests", "downloaded", "misses", "failures", "deferred")
 _CATALOGUE_LAUNCH_FAILURE_LIMIT = 3
 _CATALOGUE_LAUNCH_RETRY_SECONDS = 60
@@ -54,12 +58,33 @@ class AcquisitionAgent:
             enabled_sources.insert(0, "jamendo")
         if self.launcher_environment.get("ACQUISITION_YANDEX_TOKEN"):
             enabled_sources.append("yandex")
+        for name in HTTP_SOURCES:
+            key = f"ACQUISITION_ENABLE_{name.upper()}"
+            flag = self.launcher_environment.setdefault(key, "0")
+            if flag not in {"0", "1"}:
+                raise ValueError("acquisition_agent_source_policy_invalid")
+            if flag == "1":
+                enabled_sources.append(name)
         if not enabled_sources:
             raise ValueError("acquisition_agent_source_policy_missing")
-        self.enabled_sources = queue_source_order(enabled_sources)
+        self.source_order = self.launcher_environment.get("ACQUISITION_SOURCE_ORDER", "round-robin")
+        self.enabled_sources = queue_source_order(enabled_sources, self.source_order)
+        configured = self.launcher_environment.get("ACQUISITION_AUTHORIZED_SOURCES", "").strip()
+        rights = {name.strip() for name in configured.split(",")} if configured else set()
+        if not rights.issubset(_PROVIDERS):
+            raise ValueError("acquisition_agent_authorization_invalid")
+        self.declared_sources = frozenset(rights)
+        search_bar = self.launcher_environment.get("ACQUISITION_SEARCH_BAR", "1")
+        if search_bar not in {"0", "1"}:
+            raise ValueError("invalid_search_bar_setting")
+        self.search_bar = search_bar == "1" and bool(self.authorized_sources)
         self.active_id: UUID | None = None
         self.process: subprocess.Popen[bytes] | None = None
         self._stopping = False
+
+    @property
+    def authorized_sources(self) -> list[str]:
+        return [name for name in self.enabled_sources if name in self.declared_sources]
 
     def run(self, *, interval: float = 10.0) -> None:
         if not 0.2 <= interval <= 60:
@@ -67,10 +92,28 @@ class AcquisitionAgent:
         signal.signal(signal.SIGTERM, self._stop)
         signal.signal(signal.SIGINT, self._stop)
         with exclusive_lock(self.control / "agent.lock"):
-            while not self._stopping:
-                self.tick()
-                time.sleep(interval)
-            self._finish_active()
+            stopped = threading.Event()
+            search = None
+            if self.search_bar:
+                from .search_inbox import SearchInbox
+
+                inbox = SearchInbox(
+                    self.control,
+                    self.authorized_sources,
+                    self.launcher_environment,
+                    self._write_control_json,
+                )
+                search = threading.Thread(target=inbox.run, args=(stopped,), name="search-inbox")
+                search.start()
+            try:
+                while not self._stopping:
+                    self.tick()
+                    time.sleep(interval)
+                self._finish_active()
+            finally:
+                stopped.set()
+                if search is not None:
+                    search.join()
 
     def tick(self) -> None:
         if self.process is not None and self.process.poll() is not None:
@@ -94,13 +137,20 @@ class AcquisitionAgent:
             self._resume_catalogue_work()
         if self.active_id is not None:
             self._publish(self.active_id)
+        enabled = self.enabled_sources
         self._write_control_json(
             self.control / "agent.json",
             {
                 "schema_version": 1,
                 "last_seen_unix": time.time(),
                 "active_queue": str(self.active_id) if self.active_id is not None else None,
-                "sources": self.enabled_sources,
+                "sources": enabled,
+                "source_order": self.source_order,
+                "search_bar_version": int(self.search_bar),
+                "direct_http_sources": [name for name in enabled if name in HTTP_SOURCES],
+                "declared_sources": sorted(self.declared_sources),
+                "shared_acquisition_version": 1,
+                "authorized_sources": [name for name in enabled if name in self.declared_sources],
                 "catalogue_version": 1,
                 "catalogue_cancel_version": 1,
                 "catalogue_execution_version": 1,
@@ -127,13 +177,22 @@ class AcquisitionAgent:
                         "soundcloud_concurrency",
                     },
                 )
-                or value["schema_version"] != 1
+                or type(value["schema_version"]) is not int
+                or value["schema_version"] not in (1, 2)
             ):
                 raise ValueError("invalid request")
             queue_id = UUID(value["queue_id"])
             if str(queue_id) != value["queue_id"]:
                 raise ValueError("invalid queue id")
             action = value["action"]
+            # Older agents reject v2 before touching a shared job. Never downgrade a
+            # queued shared pass if a different binary takes over the control directory.
+            if action == "submit":
+                status = read_json(self.control / "status" / f"{queue_id}.json", max_bytes=16_384)
+                if (value["schema_version"] == 2) != ("shared_sources" in status):
+                    raise ValueError("shared acquisition version mismatch")
+            elif value["schema_version"] != 1:
+                raise ValueError("invalid action version")
             queue = self.queues / str(queue_id)
             if action == "cancel":
                 if set(value) != {"schema_version", "action", "queue_id"} or not self._is_catalogue(
@@ -217,6 +276,37 @@ class AcquisitionAgent:
             os.replace(path, rejected / path.name)
             sync_directory(rejected)
 
+    def _shared_sources(self, status: dict[str, object]) -> set[str]:
+        submitted = status.get("shared_sources")
+        if (
+            status.get("catalogue") is not True
+            or not isinstance(submitted, list)
+            or not submitted
+            or not all(isinstance(s, str) and s in _PROVIDERS for s in submitted)
+            or len(set(submitted)) != len(submitted)
+        ):
+            raise ValueError("invalid shared source policy")
+        return set(self.authorized_sources).intersection(submitted)
+
+    @staticmethod
+    def _restrict_sources(environment: dict[str, str], allowed: set[str]) -> None:
+        # run-queue.sh derives the CLI rights switches from the child environment.
+        for provider in ("HITMO", "YOUTUBE", "SOUNDCLOUD", "BANDCAMP"):
+            name = "yt_dlp" if provider == "YOUTUBE" else provider.casefold()
+            if name not in allowed:
+                environment[f"ACQUISITION_ENABLE_{provider}"] = "0"
+        for name, key in (
+            ("jamendo", "ACQUISITION_JAMENDO_ID"),
+            ("soundcloud", "ACQUISITION_SOUNDCLOUD_CLIENT_ID"),
+            ("yandex", "ACQUISITION_YANDEX_TOKEN"),
+        ):
+            if name not in allowed:
+                environment.pop(key, None)
+        for name in HTTP_SOURCES:
+            if name not in allowed:
+                environment[f"ACQUISITION_ENABLE_{name.upper()}"] = "0"
+        environment["ACQUISITION_AUTHORIZED_SOURCES"] = ",".join(sorted(allowed))
+
     def _start(self, queue_id: UUID, value: dict[str, object]) -> None:
         workers = self._bounded(value.get("workers"), 1, 4)
         youtube = self._bounded(value.get("yt_dlp_concurrency"), 1, 2)
@@ -228,10 +318,36 @@ class AcquisitionAgent:
         queue.mkdir(parents=True, exist_ok=True, mode=0o700)
         if queue.is_symlink():
             raise ValueError("queue invalid")
-        environment = self.launcher_environment
-        if self._is_catalogue(queue_id):
+        environment = self.launcher_environment.copy()
+        # Also restrict manual/catalogue launches before passing the environment to the launcher.
+        for name in HTTP_SOURCES:
+            if name not in self.declared_sources:
+                environment[f"ACQUISITION_ENABLE_{name.upper()}"] = "0"
+        status = read_json(self.control / "status" / f"{queue_id}.json", max_bytes=16_384)
+        with playlist.open("rb") as stream:
+            header = stream.readline(256).removeprefix(b"\xef\xbb\xbf").rstrip(b"\r\n")
+            shared = header == SHARED_HEADER.encode()
+        if shared != ("shared_sources" in status) or (
+            shared and status.get("catalogue") is not True
+        ):
+            raise ValueError("shared acquisition policy missing")
+        if status.get("catalogue") is True:
             environment = {k: v for k, v in environment.items() if k != "ACQUISITION_EXPAND_SOURCE"}
             environment["ACQUISITION_CATALOGUE_QUEUE_ID"] = str(queue_id)
+            if shared:
+                allowed = self._shared_sources(status)
+                if not allowed:
+                    write_json(queue / "cancelled", {"version": 1})
+                    self._publish(queue_id)
+                    return
+                self._restrict_sources(environment, allowed)
+        ordering = []
+        if (
+            self.source_order != "ordered"
+            and len(self.enabled_sources) > 1
+            and not environment.get("ACQUISITION_EXPAND_SOURCE")
+        ):
+            ordering = ["--source-order", self.source_order]
         self.process = subprocess.Popen(
             [
                 str(self.launcher),
@@ -244,6 +360,7 @@ class AcquisitionAgent:
                 str(youtube),
                 "--soundcloud-concurrency",
                 str(soundcloud),
+                *ordering,
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -386,6 +503,10 @@ class AcquisitionAgent:
             if (queue / "queue.json").is_file()
             else {}
         )
+        status = read_json(self.control / "status" / f"{queue_id}.json", max_bytes=16_384)
+        if "shared_sources" in status:
+            allowed = self._shared_sources(status)
+            receipts = {key: row for key, row in receipts.items() if row.get("provider") in allowed}
         self._write_control_json(
             path, {"schema_version": 1, "finished_unix": time.time(), "receipts": receipts}
         )

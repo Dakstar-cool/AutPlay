@@ -23,6 +23,8 @@ from autplay.adapters.popular_release_sources import (
 from autplay.adapters.release_source_http import PublicReleaseHttp
 from autplay.application.job_worker import JobExecutionContext
 from autplay.application.playlist_vault import choose_candidates
+from autplay.application.shared_acquisition import AgentRecording, SharedAcquisition
+from autplay.domain.auth import Principal
 from autplay.domain.jobs import JobKey, JobLease, RetryableJobError, TerminalJobError
 from autplay.domain.popular_releases import ReleasePolicy, ReleaseTrack
 
@@ -102,10 +104,12 @@ class PopularReleaseWatcher:
         authorize: Callable[[], object],
         scan: Callable[[ReleaseSettings, date], ReleaseScan] = scan_releases,
         downloads_enabled: Callable[[], bool] = lambda: True,
+        agent: SharedAcquisition | None = None,
     ) -> None:
         self.config, self.report, self.queue = config, report, queue
         self.authorize, self.scan = authorize, scan
         self.downloads_enabled = downloads_enabled
+        self.agent = agent
         self.stage = "idle"
         self.last_success_at: datetime | None = None
 
@@ -173,7 +177,31 @@ class PopularReleaseWatcher:
                 seconds = min(86400, max(1, int(status.get("retry_after", 60))))
                 status["retry_at"] = (now + timedelta(seconds=seconds)).isoformat()
         result.sources.update(paused)
+        # A discovery feed cannot select an execution route or grant access.
+        shared = (
+            self.agent is not None
+            and self.agent.control.catalogue_status(self.agent.root).shared_ready
+        )
+        result.tracks = [
+            replace(
+                t,
+                agent_route=bool(
+                    shared
+                    and t.recording_mbid
+                    and AgentRecording.from_metadata(
+                        t.artist, t.title, t.duration_ms, mbid=t.recording_mbid
+                    )
+                ),
+            )
+            for t in result.tracks
+        ]
         document = scan_document(result, settings.policy, now.date())
+        if self.agent is not None:
+            for candidate in document["candidates"]:
+                if candidate["decision"] == "eligible" and not candidate.get("agent_route"):
+                    candidate["decision"] = (
+                        "agent_unavailable" if not shared else "insufficient_match_evidence"
+                    )
         eligible = [
             track
             for track in result.tracks
@@ -192,6 +220,9 @@ class PopularReleaseWatcher:
             self.stage = "authorize"
             self.authorize()
             self.stage = "enqueue"
+            if self.agent is not None:
+                # Never silently fall back to a native download after source denial.
+                eligible = [track for track in eligible if track.agent_route]
             document["queue"] = self.queue.enqueue(eligible, settings.policy, now)
         else:
             document["queue"] = {}
@@ -260,10 +291,12 @@ class PopularReleaseHandler:
         enabled: Callable[[], bool],
         policy: Callable[[], ReleasePolicy] = ReleasePolicy,
         today: Callable[[], date] = lambda: datetime.now(UTC).date(),
+        agent: SharedAcquisition | None = None,
     ) -> None:
         self.owner, self.search, self.acquire = owner, search, acquire
         self.present, self.authorize, self.enabled = present, authorize, enabled
         self.policy, self.today = policy, today
+        self.agent = agent
 
     def __call__(self, context: JobExecutionContext, lease: JobLease) -> None:
         if lease.user_id != self.owner:
@@ -285,6 +318,30 @@ class PopularReleaseHandler:
             return
         if self.present(track):
             context.checkpoint({"result": "ALREADY_PRESENT"})
+            return
+        if track.agent_route:
+            if self.agent is None or self.agent.owner != self.owner or not track.recording_mbid:
+                raise TerminalJobError("agent_recording_not_authorized")
+            item = AgentRecording.from_metadata(
+                track.artist, track.title, track.duration_ms, mbid=track.recording_mbid
+            )
+            actor = self.authorize()
+            if not isinstance(actor, Principal):
+                raise TerminalJobError("agent_recording_not_authorized")
+            if item is None:
+                self.agent.cancel(actor, lease.fence.job_id, UUID(track.recording_mbid))
+                raise TerminalJobError("agent_recording_not_authorized")
+            if not self.enabled():
+                raise RetryableJobError("popular_release.downloads_disabled")
+            result = self.agent.acquire(actor, context, item, waits=lease.resource_wait_count)
+            context.raise_if_cancelled()
+            context.checkpoint(
+                {
+                    "result": "PUBLISHED",
+                    "recording_id": str(result.recording),
+                    "provider": result.provider,
+                }
+            )
             return
         query = f"{track.artist} {track.title}"
         if len(query) > 200 or track.duration_ms is None:

@@ -13,14 +13,16 @@ class WeeklyArtistReleasesTest {
         val activity = (1..13).flatMap { i -> (1..3).map {
             app.autplay.data.local.dao.ReleaseArtistActivity("Artist $i", "$i-$it", -1)
         } }
-        assertTrue(recommendedReleaseArtists(rows, activity.take(2)).isEmpty())
+        assertTrue(recommendedReleaseArtists(rows, emptyList()).isEmpty())
+        assertEquals(setOf("artist 1"), recommendedReleaseArtists(rows, activity.take(1)))
         val listens = (1L..3L).map { day ->
             app.autplay.data.local.dao.ReleaseArtistActivity("Artist 1", null, day)
         }
-        assertTrue(recommendedReleaseArtists(rows, List(5) { listens.first() }).isEmpty())
+        assertEquals(setOf("artist 1"), recommendedReleaseArtists(rows, listOf(listens.first())))
+        assertEquals(setOf("artist 1"), recommendedReleaseArtists(rows, List(5) { listens.first() }))
         assertEquals(1, recommendedReleaseArtists(rows, listens).size)
         assertEquals(setOf("artist 1"), recommendedReleaseArtists(emptyList(), listens))
-        assertTrue(recommendedReleaseArtists(emptyList(), listens.take(2)).isEmpty())
+        assertEquals(setOf("artist 1"), recommendedReleaseArtists(emptyList(), listens.take(1)))
         val artists = recommendedReleaseArtists(rows, activity)
         assertEquals(10, artists.size)
         val today = LocalDate.parse("2026-11-25")

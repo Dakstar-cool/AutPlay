@@ -25,6 +25,9 @@ import androidx.compose.ui.test.performClick
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
 import app.autplay.application.recommendation.HomeWheelMix
+import app.autplay.application.recommendation.HomeWheelSuggestions
+import app.autplay.application.recommendation.MueWheel
+import app.autplay.application.recommendation.PlaylistThemes
 import app.autplay.application.recommendation.NamedWaveMix
 import app.autplay.application.recommendation.WaveActivities
 import app.autplay.localizedAppContext
@@ -36,6 +39,68 @@ import org.junit.Test
 
 class NamedWaveMixTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun playlistRenameUpdatesPulseAndSearchWithoutDispatchingAnotherPlay() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val local = localizedAppContext(context, AppLanguage.Russian)
+        val index = PlaylistThemes.Index(emptyMap())
+        val title = mutableStateOf("Тренировка")
+        val played = mutableListOf<String>()
+        compose.setContent {
+            val weights = index.weights(title.value)
+            val mixes = weights.keys.associateWith { HomeWheelMix(it, null, setOf("a", "b")) }
+            val roots = MueWheel.roots(18, HomeWheelSuggestions(weights, mixes))
+            CompositionLocalProvider(LocalContext provides local, LocalResources provides local.resources,
+                androidx.compose.ui.platform.LocalConfiguration provides local.resources.configuration) {
+                AutPlayTheme {
+                    Surface {
+                        Column {
+                            HomeWaveWheel(roots, mixes, true, false) { played.add(it.genre) }
+                            WaveSearchResults(title.value, mixes, true, PaddingValues()) { played.add(it.genre) }
+                        }
+                    }
+                }
+            }
+        }
+        val wheel = hasAnyAncestor(hasTestTag("home-wave-wheel"))
+        fun capture(file: String) {
+            if (InstrumentationRegistry.getArguments().getString("mixCapture") != "true") return
+            val bitmap = compose.onRoot().captureToImage().asAndroidBitmap()
+            context.openFileOutput(file, 0).use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        }
+        compose.onNode(wheel and hasText("Тренировка")).assertIsSelected().performClick()
+        compose.onNodeWithTag("wave-search-running").assertIsDisplayed()
+        capture("gym.png")
+        compose.runOnIdle {
+            assertEquals(listOf("workout"), played)
+            title.value = "Перед сном"
+        }
+        compose.onNode(wheel and hasText("Перед сном")).assertIsSelected()
+        compose.onNodeWithTag("wave-search-running").assertDoesNotExist()
+        capture("sleep.png")
+        compose.onNodeWithTag("wave-search-sleep").performClick()
+        compose.runOnIdle { assertEquals(listOf("workout", "sleep"), played) }
+    }
+
+    @Test fun playlistThemeSearchCanStartAnExtraCategoryInEitherLanguage() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val language = mutableStateOf(AppLanguage.Russian)
+        val mix = HomeWheelMix("sport", null, setOf("a", "b"))
+        val played = mutableListOf<String>()
+        compose.setContent {
+            val local = androidx.compose.runtime.remember(language.value) { localizedAppContext(context, language.value) }
+            CompositionLocalProvider(LocalContext provides local, LocalResources provides local.resources) {
+                AutPlayTheme {
+                    WaveSearchResults("спорт", mapOf("sport" to mix), true, PaddingValues()) { played.add(it.genre) }
+                }
+            }
+        }
+        val sport = hasTestTag("wave-search-sport")
+        compose.onNode(sport and hasText("Спорт")).performClick()
+        compose.runOnIdle { language.value = AppLanguage.English }
+        compose.onNode(sport and hasText("Sport")).performClick()
+        compose.runOnIdle { assertEquals(listOf("sport", "sport"), played) }
+    }
 
     @Test fun eitherLanguageFindsTheSameVersionedCardAndUnavailableMixCannotStart() {
         assumeTrue(NamedWaveMix.available.isNotEmpty())

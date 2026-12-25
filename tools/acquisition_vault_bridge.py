@@ -202,6 +202,7 @@ class Backend:
 
     def __init__(self, owner: UUID, *, provision: bool = False) -> None:
         from autplay.application.imports import ImportService
+        from autplay.application.shared_acquisition import SharedAcquisition
         from autplay.domain.resource_admission import LocalBridgeClaim
         from autplay.entrypoints.composition import build_vault_http_service
         from autplay.entrypoints.resource_composition import ResourceIoRuntime
@@ -223,6 +224,11 @@ class Backend:
         self.imports = ImportService(self.sessions)
         self.vault = build_vault_http_service(settings, self.engine)
         self.principal = self.authorize(provision=provision)
+        root = settings.catalogue_acquisition_control_root
+        self.agent = (
+            SharedAcquisition(root, owner, self.sessions)
+            if root is not None and settings.catalogue_acquisition_owner_id == owner else None
+        )
         self.bridge = LocalBridgeClaim(self.owner, self.device)
         self.resource = ResourceIoRuntime(settings, maximum=16)
         self.resource.start()
@@ -290,6 +296,7 @@ class Backend:
         from autplay.application.sync import _acquire_sync_owner_publish_lock
         from autplay.application.vault_names import project_owner_names
         from autplay.adapters.postgresql.recording_upgrade import UpgradeReview, route
+        from autplay.domain.resource_admission import ResourceAdmissionError
         from sqlalchemy import select
 
         state = dict(checkpoint)
@@ -391,6 +398,11 @@ class Backend:
         if upload.state == "OPEN":
             verify_audio(receipt)
             offset = upload.offset
+            # A rolled back commit may have written bytes, but only PostgreSQL
+            # determines where to resume. Never seek past an uncommitted chunk.
+            if state.get("retry_offset") != offset:
+                state.pop("retry_offset", None)
+                state.pop("chunk_attempt", None)
             with receipt.audio.open("rb") as handle:
                 handle.seek(offset)
                 # Bounded work keeps newly completed tracks responsive during backfill.
@@ -398,14 +410,29 @@ class Backend:
                     payload = handle.read(1024 * 1024)
                     if not payload:
                         break
-                    offset = asyncio.run(
-                        self._append_chunk(
-                            upload_id,
-                            offset=offset,
-                            chunk_index=offset // (1024 * 1024),
-                            payload=payload,
+                    attempt = state.get("chunk_attempt", 0)
+                    try:
+                        offset = asyncio.run(
+                            self._append_chunk(
+                                upload_id,
+                                offset=offset,
+                                chunk_index=offset // (1024 * 1024),
+                                payload=payload,
+                                attempt=attempt,
+                            )
                         )
-                    )
+                    except ResourceAdmissionError as error:
+                        if error.code == "bridge_chunk_waiting":
+                            # Keep the existing admission ID and position in the queue.
+                            return state
+                        if error.code not in {"resource_commit_busy", "bridge_chunk_released"}:
+                            raise
+                        # The previous fence has been released. Persist a fresh admission
+                        # attempt for this offset only. The next advance re-reads status.
+                        time.sleep(min(0.5, 0.05 * 2 ** min(attempt, 4)))
+                        return {**state, "retry_offset": offset, "chunk_attempt": attempt + 1}
+                    state.pop("retry_offset", None)
+                    state.pop("chunk_attempt", None)
             if offset == receipt.byte_size:
                 self.vault.complete(self.principal, upload_id)
                 state["state"] = "INGESTING"
@@ -535,6 +562,7 @@ class Backend:
         offset: int,
         chunk_index: int,
         payload: bytes,
+        attempt: int = 0,
     ) -> int:
         from autplay.domain.resource_admission import (
             AdmissionState,
@@ -553,6 +581,8 @@ class Backend:
             NAMESPACE_URL,
             f"autplay:acquisition-bridge-upload:v1:{upload_id}:{chunk_index}",
         )
+        if attempt:
+            operation_id = uuid5(operation_id, f"retry:{attempt}")
         request = ResourceRequest(
             operation_id,
             ResourceKind.TRANSFER,
@@ -561,15 +591,21 @@ class Backend:
             upload_id,
         )
         status = self.resource.service.acquire_bridge(self.bridge, request)
+        if status.operation.state == AdmissionState.RELEASED:
+            # Includes a restart after release but before saving the next attempt.
+            raise ResourceAdmissionError("bridge_chunk_released")
+        if status.operation.state == AdmissionState.WAITING:
+            raise ResourceAdmissionError("bridge_chunk_waiting")
         if status.operation.state != AdmissionState.ACTIVE or status.operation.fence is None:
             raise ResourceAdmissionError("resource_execution_busy")
         fence = status.operation.fence
-        io = await self.resource.coordinator.open_bridge(
-            self.bridge,
-            fence,
-            target_id=upload_id,
-        )
+        io = None
         try:
+            io = await self.resource.coordinator.open_bridge(
+                self.bridge,
+                fence,
+                target_id=upload_id,
+            )
             digest = hashlib.sha256(payload).hexdigest()
             command = AdmittedChunk(
                 self.principal,
@@ -582,7 +618,8 @@ class Backend:
             return await io.perform(lambda: vault.append_admitted(command, io))
         finally:
             try:
-                await io.close()
+                if io is not None:
+                    await io.close()
             finally:
                 self.resource.service.release(self.bridge, fence)
 
@@ -695,10 +732,10 @@ def advance_checkpoint(
         return {**previous, "state": "NEEDS_REVIEW", "error": receipt.policy_reasons[0]}
     if previous.get("retry_at", 0) > time.time():
         return previous
+    updated = previous.copy()
     try:
         if previous["signature"] != list(receipt.signature):
             raise ReceiptError("source_changed")
-        updated = previous
         for _ in range(6):
             next_state = backend.advance(receipt, updated)
             if next_state == updated or next_state["state"] == "PUBLISHED":
@@ -707,6 +744,7 @@ def advance_checkpoint(
             updated = next_state
         updated.pop("error", None)
         updated.pop("retry_at", None)
+        updated.pop("lock_retries", None)
         updated.pop("failures", None)
         if updated["state"] == "PUBLISHED":
             return advance_metadata_checkpoint(backend, receipt, updated)
@@ -714,6 +752,16 @@ def advance_checkpoint(
     except ReceiptError as error:
         return {**previous, "state": "NEEDS_REVIEW", "error": str(error)}
     except Exception as error:
+        # PostgreSQL lock_timeout outside the final commit guard. Preserve durable
+        # progress instead of restarting the whole import or counting a bad file.
+        if getattr(getattr(error, "orig", None), "sqlstate", None) == "55P03":
+            retries = min(5, previous.get("lock_retries", 0) + 1)
+            return {
+                **updated,
+                "lock_retries": retries,
+                "error": "resource_commit_busy",
+                "retry_at": time.time() + 0.125 * (2**retries),
+            }
         attempts = previous.get("failures", 0) + 1
         return {
             **previous,
@@ -926,7 +974,10 @@ def playlist_worker(backend, root, stop, watcher, release_config=None):
     from sqlalchemy.exc import OperationalError
 
     publisher = PlaylistCatalogPublisher(backend, root, stop)
-    handler = PlaylistVaultHandler(backend.sessions, publisher.search, publisher.acquire)
+    handler = PlaylistVaultHandler(
+        backend.sessions, publisher.search, publisher.acquire,
+        agent=getattr(backend, "agent", None), authorize=backend.authorize,
+    )
     handlers = {
         key: handler for key in (
             COLLECTION_TRACK, FAVORITES_PLAN, PLAYLIST_TRACK, PLAYLIST_ARTIST,
@@ -934,7 +985,8 @@ def playlist_worker(backend, root, stop, watcher, release_config=None):
         )
     }
     handlers[FAVORITES_ARTIST] = PlaylistVaultHandler(
-        backend.sessions, publisher.search_favorites, partial(publisher.acquire, exclude_covers=True)
+        backend.sessions, publisher.search_favorites, partial(publisher.acquire, exclude_covers=True),
+        agent=getattr(backend, "agent", None), authorize=backend.authorize,
     )
     release_worker = None
     if release_config is not None:
@@ -962,6 +1014,7 @@ def playlist_worker(backend, root, stop, watcher, release_config=None):
             present=release_queue.present, authorize=backend.authorize,
             enabled=release_enabled,
             policy=lambda: read_release_settings(release_config).policy,
+            agent=getattr(backend, "agent", None),
         )
         release_worker = build_cpu_worker(
             uow_factory=SqlAlchemyJobUnitOfWorkFactory(backend.sessions, claim_owner=backend.owner),
@@ -1009,6 +1062,7 @@ def popular_release_scans(backend, config, report, stop):
         backend.authorize,
         scan=lambda settings, today: scan_releases(settings, today, stop=stop.is_set),
         downloads_enabled=lambda: backend.playlist_downloads_enabled,
+        agent=getattr(backend, "agent", None),
     )
     while not stop.is_set():
         code = None

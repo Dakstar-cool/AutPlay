@@ -512,6 +512,7 @@ public fun SearchProductScreen(
         if (showQueryField) item(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
         if (automaticRequest && state.kind != LibrarySearchKind.Artist) {
             item(key = "search:internet") { InternetMusicSearchSection(state.query, 1, state.kind,
+                fromSearchBar = true,
                 vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
                 onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog) }
         }
@@ -594,6 +595,7 @@ public fun SearchProductScreen(
         }
         if (internetActive && !automaticRequest) {
             item(key = "search:internet") { InternetMusicSearchSection(internetQuery, internetRequest, state.kind,
+                fromSearchBar = true,
                 vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
                 onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog) }
         }

@@ -28,6 +28,7 @@ import app.autplay.application.search.LocalTrackSearchRepository
 import app.autplay.application.search.SafeFtsQueryBuilder
 import app.autplay.application.recommendation.selectSongRefs
 import app.autplay.application.recommendation.ActivityListening
+import app.autplay.application.recommendation.PlaylistWaveWeights
 import app.autplay.application.recommendation.rankActivityTracks
 import app.autplay.application.portableaccount.PortableAccountDataRepository
 import app.autplay.application.portableaccount.PortableDataPage
@@ -1226,6 +1227,43 @@ class SyncCoordinatorAcceptanceTest {
         assertTrue(repository.observePlaylistOrderConflicts(profile.value).first().isEmpty())
     }
 
+    @Test fun replayAndRemovalPreserveOnlyTheRemainingPlaylistSignals(): Unit = runBlocking {
+        seed(profile, "before")
+        fun id() = UUID.randomUUID().toString()
+        val track = id()
+        val gym = id()
+        val run = id()
+        val gymEntry = id()
+        val runEntry = id()
+        fun playlist(seq: Long, list: String, entry: String, title: String) = listOf(
+            RemoteEvent(id(), seq, "PLAYLIST_CREATED", 1, """{"name":"Imported"}""", "PLAYLIST", list, 1),
+            RemoteEvent(id(), seq + 1, "PLAYLIST_METADATA_PATCHED", 1, """{"name":"$title"}""", "PLAYLIST", list, 2),
+            RemoteEvent(id(), seq + 2, "PLAYLIST_ENTRY_UPSERTED", 1,
+                """{"server_playlist_id":"$list","server_user_track_ref_id":"$track","position_key":"00000000:$entry"}""",
+                "PLAYLIST_ENTRY", entry, 1),
+        )
+        fun remove(seq: Long, entry: String) = RemoteEvent(id(), seq, "AGGREGATE_DELETED", 1,
+            "{}", "PLAYLIST_ENTRY", entry, 2, "DELETE", id(), Long.MAX_VALUE)
+        suspend fun pull(cursor: String, events: List<RemoteEvent>): Map<String, Double> {
+            val transport = FakeTransport(pull = PullPage(cursor, false, events))
+            assertTrue(SyncCoordinator(db, transport).run(binding))
+            val ref = requireNotNull(db.libraryDao().trackRefByServerId(profile.value, track))
+            return PlaylistWaveWeights.load(db, profile.value).byTrack[ref.localUserTrackRefId].orEmpty()
+        }
+        val events = listOf(RemoteEvent(id(), 1, "USER_TRACK_REF_CREATED", 1,
+            """{"title":"Test song"}""", "USER_TRACK_REF", track, 1)) +
+            playlist(2, gym, gymEntry, "Тренировка") + playlist(5, run, runEntry, "Для бега")
+        val direct = pull("both", events)
+        assertEquals(1.0, direct["workout"])
+        assertEquals(1.0, direct["running"])
+        assertEquals(direct, pull("replay", events))
+        assertEquals(2, db.playlistDao().waveMembers(profile.value).size)
+        val adjacent = pull("gym", listOf(remove(8, runEntry)))
+        assertEquals(1.0, adjacent["workout"])
+        assertEquals(.55, adjacent.getValue("running"), .0001)
+        assertTrue(pull("empty", listOf(remove(9, gymEntry))).isEmpty())
+    }
+
     @Test fun playlistDescriptionCanBeClearedWithoutClearingMissingFields() = runBlocking {
         seed(profile, "before")
         val id = "aaaaaaaa-0000-4000-8000-000000000004"
@@ -1238,6 +1276,13 @@ class SyncCoordinatorAcceptanceTest {
         val playlist = db.playlistDao().playlistByServerId(profile.value, id)!!
         assertEquals("Playlist", playlist.name)
         assertEquals(null, playlist.description)
+        assertFalse(playlist.ownerNamed)
+        val rename = patch.copy(eventId = UUID.randomUUID().toString(), sequence = 3, serverRowVersion = 3,
+            payloadJson = """{"name":"Тренировка"}""")
+        for (cursor in listOf("three", "replay")) {
+            assertTrue(SyncCoordinator(db, FakeTransport(pull = PullPage(cursor, false, listOf(rename)))).run(binding))
+            assertEquals("Тренировка", db.playlistDao().ownerNamed(profile.value).single().name)
+        }
     }
 
     @Test fun invalidTextRollsBackTheWholePageIncludingSearchAndCursor() = runBlocking {

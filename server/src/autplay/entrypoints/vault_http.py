@@ -22,7 +22,7 @@ from autplay.entrypoints.resource_admission_http import resource_admission_error
 from autplay.entrypoints.resource_io_http import require_resource_io_headers
 from autplay.runtime.http import ApiError
 from autplay.runtime.resource_io_scope import resource_io_scope
-from autplay.runtime.vault_io import VaultIoCoordinator, VaultIoSession, retry_upload_conflict
+from autplay.runtime.vault_io import VaultIoCoordinator, VaultIoSession, retry_transfer_conflict
 
 _MAX_OBJECT_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_CHUNK_BYTES = 1024 * 1024
@@ -208,7 +208,7 @@ def create_vault_router(
         # Both endpoints run in the sync thread pool. Direct uploads have no retained writer.
         if coordinator is None:
             return action()
-        return retry_upload_conflict(action, busy_code="resource_execution_busy")
+        return retry_transfer_conflict(action, busy_code="resource_execution_busy")
 
     @router.post("/uploads/{upload_id}/complete", status_code=202, response_model=None)
     def complete_upload(upload_id: UUID, request: Request) -> JSONResponse:

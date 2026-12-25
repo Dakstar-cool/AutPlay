@@ -53,6 +53,42 @@ def setup_queue(tmp_path: Path, text: str = "Artist - Track\n") -> tuple[Path, P
     return root, output
 
 
+def test_vault_handoff_requires_matching_owner_index_and_marker(tmp_path, audio, monkeypatch):
+    from local_music_acquisition.publication import receipt_digest
+
+    index = tmp_path / "index"
+    index.mkdir()
+    owner = str(uuid4())
+    write_json(index / "owner.json", dict(schema_version=1, owner=owner))
+    monkeypatch.setenv("ACQUISITION_VAULT_OWNER", owner)
+    monkeypatch.setenv("ACQUISITION_VAULT_INDEX", str(index))
+    root, output = setup_queue(tmp_path)
+    provider = Provider(audio)
+    assert queue.run_queue(root, providers=(provider,))["downloaded"] == 1
+    path = next(output.glob("tracks/*/receipt.json"))
+    doc = read_json(path)
+    assert doc["vault_handoff_owner"] == owner
+    assert "request_id" not in doc["item"]
+    proof = dict(
+        schema_version=1,
+        state="stored_in_vault",
+        owner=owner,
+        receipt=doc,
+        receipt_sha256=receipt_digest(doc),
+    )
+    record = index / (doc["key"] + ".json")
+    write_json(record, proof)
+    path.rename(path.with_name("stored.json"))
+    (path.parent / doc["provider"] / doc["filename"]).unlink()
+    assert queue.run_queue(root, providers=(provider,))["downloaded"] == 1
+    for corrupt in ({"owner": str(uuid4())}, {"receipt_sha256": "0" * 64}):
+        write_json(record, {**proof, **corrupt})
+        assert queue.run_queue(root, providers=(provider,))["needs_review"] == 1
+    record.unlink()
+    assert queue.run_queue(root, providers=(provider,))["needs_review"] == 1
+    assert provider.calls == 1
+
+
 def test_receipt_and_resume_keep_original_silent_edges(tmp_path: Path) -> None:
     stream = io.BytesIO()
     with wave.open(stream, "wb") as wav:
@@ -487,9 +523,9 @@ def test_parallel_waiters_do_not_spend_budget_when_circuit_opens(tmp_path, audio
     barrier = threading.Barrier(4)
     invoke = orchestrator._ProviderLane.invoke
 
-    def simultaneous(lane, item, directory):
+    def simultaneous(lane, item, directory, *, first):
         barrier.wait(timeout=5)
-        return invoke(lane, item, directory)
+        return invoke(lane, item, directory, first=first)
 
     monkeypatch.setattr(orchestrator._ProviderLane, "invoke", simultaneous)
     summary = queue.run_queue(root, providers=(provider,), max_workers=4, max_attempts=1)

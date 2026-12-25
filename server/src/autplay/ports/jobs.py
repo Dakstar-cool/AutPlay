@@ -103,6 +103,11 @@ class JobRepository(Protocol):
 
         ...
 
+    def defer_for_agent(self, fence: LeaseFence) -> ResourceWaitTransition:
+        """Release a live music job while the external agent or Vault finishes its pass."""
+
+        ...
+
     def defer_for_resource(
         self, fence: LeaseFence, operation_id: UUID, delay: timedelta
     ) -> ResourceWaitTransition:

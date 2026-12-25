@@ -52,6 +52,7 @@ from autplay.application.playlist_shares import PlaylistShares
 from autplay.application.profile_pairing import ProfilePairingService
 from autplay.application.public_access import PublicAccessService
 from autplay.application.resource_policy import ResourcePolicyService
+from autplay.application.shared_acquisition import SharedAcquisition
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.track_metadata import TrackMetadataService
 from autplay.application.training_consent import TrainingConsentService
@@ -484,6 +485,15 @@ def create_app(
         sessionmaker(engine, class_=Session, expire_on_commit=False),
         uploads,
         release_lookup=music_discovery.recording_sources if music_discovery else None,
+        recording_lookup=music_discovery.recording_candidates if music_discovery else None,
+        agent=SharedAcquisition(
+            resolved_settings.catalogue_acquisition_control_root,
+            resolved_settings.catalogue_acquisition_owner_id,
+            sessionmaker(engine, class_=Session, expire_on_commit=False),
+        )
+        if resolved_settings.catalogue_acquisition_control_root is not None
+        and resolved_settings.catalogue_acquisition_owner_id is not None
+        else None,
     )
     follow_refresh = None
     if music_discovery and resolved_settings.artist_release_approvals_path is not None:

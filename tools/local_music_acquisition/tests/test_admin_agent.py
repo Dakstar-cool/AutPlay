@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from local_music_acquisition.admin_agent import AcquisitionAgent
-from local_music_acquisition.playlist import CATALOGUE_HEADER
+from local_music_acquisition.playlist import CATALOGUE_HEADER, SHARED_HEADER, parse_playlist
 from local_music_acquisition.queue import enqueue
 from local_music_acquisition.queue_store import exclusive_lock, write_json
 
@@ -26,6 +26,10 @@ def test_agent_reports_actual_queue_order_without_enabling_other_sources(tmp_pat
     agent = AcquisitionAgent(*args)
     assert agent.enabled_sources == ("hitmo", "soundcloud", "jamendo", "yt_dlp")
     monkeypatch.delenv("ACQUISITION_ENABLE_SOUNDCLOUD")
+    agent = AcquisitionAgent(*args)
+    assert agent.enabled_sources == ("hitmo", "jamendo", "yt_dlp")
+    assert agent.source_order == "round-robin"
+    monkeypatch.setenv("ACQUISITION_SOURCE_ORDER", "ordered")
     agent = AcquisitionAgent(*args)
     assert agent.enabled_sources == ("jamendo", "hitmo", "yt_dlp")
     assert agent.launcher_environment["ACQUISITION_ENABLE_SOUNDCLOUD"] == "0"
@@ -226,6 +230,82 @@ class _Process:
 
     def poll(self) -> int | None:
         return self.returncode
+
+
+@pytest.mark.parametrize(
+    "authorized", ["hitmo", "jamendo", "soundcloud", "yt_dlp", "bandcamp", "yandex", ""]
+)
+def test_shared_pass_uses_only_operator_authorized_sources(tmp_path, monkeypatch, authorized):
+    for key in list(os.environ):
+        if key.startswith("ACQUISITION_"):
+            monkeypatch.delenv(key)
+    flags = {
+        "hitmo": "HITMO",
+        "yt_dlp": "YOUTUBE",
+        "soundcloud": "SOUNDCLOUD",
+        "bandcamp": "BANDCAMP",
+    }
+    for flag in flags.values():
+        monkeypatch.setenv(f"ACQUISITION_ENABLE_{flag}", "1")
+    monkeypatch.setenv("ACQUISITION_JAMENDO_ID", "operator-file")
+    monkeypatch.setenv("ACQUISITION_YANDEX_TOKEN", "operator-file")
+    monkeypatch.setenv("ACQUISITION_SOUNDCLOUD_CLIENT_ID", "operator-file")
+    if authorized:
+        monkeypatch.setenv("ACQUISITION_AUTHORIZED_SOURCES", authorized)
+    control = tmp_path / "control"
+    for folder in ("status", "handled", "requests", "playlists", "catalogue-results"):
+        (control / folder).mkdir(parents=True)
+    launcher = tmp_path / "launcher"
+    launcher.touch()
+    worker = AcquisitionAgent(control, tmp_path / "queues", tmp_path / "music", launcher)
+    launches = []
+
+    def launch(_arguments, **kwargs):
+        launches.append(kwargs["env"])
+        return _Process()
+
+    monkeypatch.setattr("local_music_acquisition.admin_agent.subprocess.Popen", launch)
+    queue, request = uuid4(), uuid4()
+    options = dict(workers=2, yt_dlp_concurrency=1, soundcloud_concurrency=1)
+    write_json(
+        control / "status" / f"{queue}.json",
+        dict(options, catalogue=True, shared_sources=list(worker.enabled_sources)),
+    )
+    write_json(
+        control / "requests" / f"{queue}.json",
+        dict(options, schema_version=2, queue_id=str(queue), action="submit"),
+    )
+    playlist = control / "playlists" / f"{queue}.txt"
+    playlist.write_bytes(f"{SHARED_HEADER}\n{request}\tArtist\tSong\t\t180000\t\n".encode())
+    worker.tick()
+    state = json.loads((control / "agent.json").read_bytes())
+    assert state["shared_acquisition_version"] == 1
+    assert state["authorized_sources"] == ([authorized] if authorized else [])
+    if not authorized:
+        assert not launches
+        assert (worker.queues / str(queue) / "cancelled").exists()
+        return
+    (env,) = launches
+    assert env["ACQUISITION_AUTHORIZED_SOURCES"] == authorized
+    for name, flag in flags.items():
+        assert env[f"ACQUISITION_ENABLE_{flag}"] == ("1" if name == authorized else "0")
+    assert ("ACQUISITION_JAMENDO_ID" in env) == (authorized == "jamendo")
+    assert ("ACQUISITION_YANDEX_TOKEN" in env) == (authorized == "yandex")
+    assert ("ACQUISITION_SOUNDCLOUD_CLIENT_ID" in env) == (authorized == "soundcloud")
+    root = worker.queues / str(queue)
+    enqueue(playlist, root, worker.output, normalize=True)
+    (job,) = json.loads((root / "queue.json").read_bytes())["jobs"].values()
+    assert job["request_id"] == str(request)
+    assert job["expected_duration_seconds"] == 180
+    assert "catalogue_id" not in job
+
+
+def test_shared_request_keeps_musicbrainz_identity_separate():
+    request, recording = uuid4(), uuid4()
+    payload = f"{SHARED_HEADER}\n{request}\tArtist\tSong\tAlbum\t180000\t{recording}\n"
+    (item,) = parse_playlist(payload.encode()).rows
+    assert item.pass_id == str(request)
+    assert item.catalogue_id == str(recording)
 
 
 def test_agent_uses_fixed_launcher_and_operator_paths(tmp_path, monkeypatch) -> None:

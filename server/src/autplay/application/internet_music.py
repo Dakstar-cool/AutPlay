@@ -54,6 +54,8 @@ from autplay.application.acquisition_progress import (
 )
 from autplay.application.job_worker import JobExecutionContext, JobLeaseLost, JobResourceWait
 from autplay.application.music_library import MusicError, MusicLibraryService
+from autplay.application.search_bar import LABELS, search_tracks
+from autplay.application.shared_acquisition import AGENT_PROVIDER, AgentRecording, SharedAcquisition
 from autplay.application.source_selection import ReleaseLookup, ranked_sources
 from autplay.application.subscription_release import ApprovedReleaseTrack
 from autplay.application.sync import _acquire_sync_owner_publish_lock
@@ -93,12 +95,46 @@ class InternetMusicService:
         provider: InternetMusicProvider | None = None,
         *,
         release_lookup: ReleaseLookup | None = None,
+        recording_lookup: Callable[[Principal, str], list[dict[str, Any]]] | None = None,
+        agent: SharedAcquisition | None = None,
     ) -> None:
         self.sessions = sessions
         self.vault = vault
         self.library = MusicLibraryService(sessions, vault)
         self.provider = provider or InternetMusicProvider(release_details=True)
         self.release_lookup = release_lookup
+        self.recording_lookup = recording_lookup
+        self.agent = agent
+
+    def _agent_search(
+        self,
+        agent: SharedAcquisition,
+        principal: Principal,
+        query: str,
+        *,
+        search_bar: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not agent.available(principal):
+            raise MusicError(
+                "music_search_unavailable", "No authorized source available.", 503, retryable=True
+            )
+        if search_bar:
+            combined = search_tracks(agent, principal, query, self.provider)
+            if combined is not None:
+                if not combined and self.recording_lookup is not None:
+                    return agent.candidates(principal, self.recording_lookup(principal, query))
+                return combined
+        # These are metadata lookups only. The operator chooses the audio source later.
+        try:
+            rows = self.provider.search(query)
+        except Exception:
+            if self.recording_lookup is None:
+                raise
+            rows = []
+        results = agent.candidates(principal, rows)
+        if not results and self.recording_lookup is not None:
+            results = agent.candidates(principal, self.recording_lookup(principal, query))
+        return results
 
     def search(
         self,
@@ -106,6 +142,8 @@ class InternetMusicService:
         query: str,
         operation_id: UUID,
         catalogue_context_id: UUID | None = None,
+        *,
+        search_bar: bool = False,
     ) -> dict[str, Any]:
         query = " ".join(query.split())
         if not 1 <= len(query) <= 200:
@@ -145,8 +183,22 @@ class InternetMusicService:
                     429,
                     retryable=True,
                 )
+        # Only standard phone searches use automatic source selection. A bulk
+        # catalogue pass and explicit provider selections retain their own contracts.
+        shared = (
+            self.agent
+            if (
+                self.agent is not None
+                and catalogue_context_id is None
+                and self.agent.owner == principal.user_id
+                and principal.role is AccountRole.OWNER
+            )
+            else None
+        )
         try:
-            if performance is None:
+            if shared is not None:
+                candidates = self._agent_search(shared, principal, query, search_bar=search_bar)
+            elif performance is None:
                 candidates = [
                     dict(item, policy=SEARCH_POLICY)
                     for item in self.provider.search(query)
@@ -163,7 +215,10 @@ class InternetMusicService:
                         measured_duration_ms=item["duration_ms"],
                     )
                 ]
-            candidates = ranked_sources(candidates, card, principal, self.release_lookup)
+            if shared is None:
+                candidates = ranked_sources(candidates, card, principal, self.release_lookup)
+        except MusicError:
+            raise
         except Exception as error:
             raise MusicError(
                 "music_search_unavailable",
@@ -348,6 +403,20 @@ class InternetMusicService:
                 raise MusicError(
                     "music_candidate_not_found", "Select a result from this search.", 404
                 )
+            agent_selection = candidate.get("provider") == AGENT_PROVIDER
+            if agent_selection and "_search_source" in candidate:
+                # A discovery label is not a storage provider or part of the selection identity.
+                candidate = {k: v for k, v in candidate.items() if k != "_search_source"}
+            if agent_selection and (
+                self.agent is None
+                or principal.user_id != self.agent.owner
+                or principal.role is not AccountRole.OWNER
+                or bulk
+                or recording_mbid is not None
+                or not self.agent.available(principal)
+                or AgentRecording.from_candidate(candidate) is None
+            ):
+                raise MusicError("music_search_expired", "Search again for this recording.", 409)
             if candidate.get("policy") not in ACQUISITION_POLICIES or has_non_track_label(
                 candidate.get("title")
             ):
@@ -389,6 +458,12 @@ class InternetMusicService:
                 .order_by(exact_source.desc(), InternetAcquisitionRow.created_at.desc())
             )
             for previous in previous_selections:
+                if (
+                    agent_selection or previous.selected_snapshot.get("provider") == AGENT_PROVIDER
+                ) and (
+                    previous.candidate_id != candidate_id or previous.selected_snapshot != candidate
+                ):
+                    continue
                 if previous.state != "READY" and has_non_track_label(
                     previous.selected_snapshot.get("title")
                 ):
@@ -436,11 +511,11 @@ class InternetMusicService:
                         self._restore_ready(session, principal, previous)
                     return status
             saved = None
-            if recording_mbid is None:
+            if recording_mbid is None and not agent_selection:
                 saved = self._imported_source(session, principal.user_id, candidate)
                 if saved is None:
                     saved = owned_match(session, principal.user_id, candidate)
-            if saved is None and recording_mbid is None:
+            if saved is None and recording_mbid is None and not agent_selection:
                 saved = attach_published_match(
                     session, VaultPrincipal(principal.user_id, principal.device_id), candidate
                 )
@@ -464,7 +539,9 @@ class InternetMusicService:
                 EnqueueJob(
                     key=INTERNET_ACQUIRE_JOB,
                     user_id=principal.user_id,
-                    payload={"acquisition_id": str(identity)},
+                    payload={"acquisition_id": str(identity), "agent": True}
+                    if agent_selection
+                    else {"acquisition_id": str(identity)},
                     priority=4 if approved_release is not None else (3 if bulk else 2),
                     idempotency_scope=f"music-acquire:{principal.user_id}",
                     idempotency_key=f"{search_id}:{candidate_id}",
@@ -659,7 +736,13 @@ class InternetMusicService:
             "contract_version": "internet-music-v1",
             "search_id": str(row.search_id),
             "candidates": [
-                {key: value for key, value in item.items() if key != "policy"}
+                {
+                    key: LABELS.get(item.get("_search_source", ""), value)
+                    if key == "provider" and value == AGENT_PROVIDER
+                    else value
+                    for key, value in item.items()
+                    if key not in {"policy", "_recording_mbid", "_album", "_search_source"}
+                }
                 for item in row.candidates
                 if item.get("policy") in ACQUISITION_POLICIES
                 and not has_non_track_label(item.get("title"))

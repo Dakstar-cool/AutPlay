@@ -106,6 +106,20 @@ if [[ -n "${ACQUISITION_YANDEX_TOKEN:-}" ]]; then
     mounts+=(--mount "type=bind,src=$yandex_token,dst=/run/secrets/yandex-token,readonly")
     options+=(--yandex-token-file /run/secrets/yandex-token --yandex-rights-confirmed)
 fi
+# Enabling a direct HTTP source alone must never confirm the operator's rights.
+IFS=',' read -ra declared <<< "${ACQUISITION_AUTHORIZED_SOURCES:-}"
+for provider in zvyki zvukofon lightaudio morsmusic; do
+    variable="ACQUISITION_ENABLE_${provider^^}"
+    enabled=${!variable:-0}
+    [[ "$enabled" == 0 || "$enabled" == 1 ]] || exit 2
+    [[ "$enabled" == 1 ]] || continue
+    for source in "${declared[@]}"; do
+        if [[ "$source" =~ ^[[:space:]]*$provider[[:space:]]*$ ]]; then
+            options+=("--enable-$provider" "--$provider-rights-confirmed")
+            break
+        fi
+    done
+done
 for catalog_name in NORMALIZATION SOURCE; do
     variable="ACQUISITION_${catalog_name}_CATALOG"
     if [[ -n "${!variable:-}" ]]; then

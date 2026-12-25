@@ -34,8 +34,11 @@ class GpuWorkerSettings:
     sona_bind_port: int = 8787
     sona_max_admitted_inferences: int = 4
     sona_inference_timeout_seconds: float = 30.0
+    playlist_night_hour_utc: int = 0
 
     def __post_init__(self) -> None:
+        if not 0 <= self.playlist_night_hour_utc <= 23:
+            raise ValueError("Invalid playlist night start hour")
         if _SELECTOR.fullmatch(self.device_selector) is None:
             raise ValueError("GPU device selector is invalid")
         if not 1 <= self.minimum_total_memory_mib <= 1_048_576:
@@ -77,6 +80,7 @@ def load_gpu_settings(environ: dict[str, str] | None = None) -> GpuWorkerSetting
     values = os.environ if environ is None else environ
     try:
         return GpuWorkerSettings(
+            playlist_night_hour_utc=int(values.get("AUTPLAY_PLAYLIST_NIGHT_HOUR_UTC", "0")),
             device_selector=values.get("AUTPLAY_GPU_DEVICE_SELECTOR", "auto"),
             minimum_total_memory_mib=int(values.get("AUTPLAY_GPU_MIN_MEMORY_MIB", "4096")),
             minimum_compute_major=int(values.get("AUTPLAY_GPU_MIN_COMPUTE_MAJOR", "7")),

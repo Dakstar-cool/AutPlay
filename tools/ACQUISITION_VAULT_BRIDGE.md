@@ -135,6 +135,38 @@ available to all queues. Switching back to a pre-upgrade worker requires
 restoring its audio and original receipts first.
 
 
+### Automatic handoff on Sona
+
+The host runs `autplay-vault-handoff.service` separately from the bridge.
+The web queue mounts its owner's publication index read-only and writes
+`vault_handoff_owner` into new receipts. Only the eight bridge output roots
+listed in `acquisition_vault_sona.py` and the unit are enrolled. Standalone
+playlist jobs, pre-enrollment files and unmarked receipts stay outside the
+policy. Do not run a second handoff process against the same queues.
+
+The service checks for changes about every 30 seconds. A queue holding
+`.acquisition.lock` retains its files until it releases the lock. A reader
+detected by `fuser`, an uncertain result or a failed verification defers the
+operation. The service compares the source and local Vault object against
+the receipt, confirms the exact published upload and owner playback in a
+read-only transaction, then writes the index and a private recovery record.
+Only the matching download and its empty provider directory can be removed.
+A retained `stored.json` lets the worker reuse the verified publication.
+
+For Sona's older bridge, only the exact 11-field published checkpoint
+without metadata fields qualifies for the compatibility path. Any metadata
+field requires a matching scheduled metadata digest. The generic operator
+continues to require that digest for every release.
+
+Check `systemctl is-active autplay-vault-handoff.service` and the timestamp
+and counters in `/run/autplay-vault-handoff/status.json`. The released count
+covers the current process lifetime. Back up `published`, `backup/automatic`
+and `/etc/autplay-vault-handoff.json` with the original migration receipts.
+The private configuration pins the owner, enrollment time and hashes of
+the deployed worker, launcher and publication modules. A mismatch suspends
+retirement. Revalidate the queue and replay a test receipt before updating
+those hashes. Preserve the enrollment time across upgrades.
+
 ## Music Preservation Watcher
 
 The bridge runs a preservation scan for its owner at startup and once seven days have

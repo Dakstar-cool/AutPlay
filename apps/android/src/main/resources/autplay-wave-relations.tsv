@@ -1,0 +1,49 @@
+id	aliases	neighbors
+rock	рок|rock	tag:alternative|tag:alternative rock|tag:metal|tag:punk|tag:blues
+pop	поп|pop	tag:r&b|tag:dance
+electronic	электроника|electronic	tag:dance|tag:ambient
+classical	классика|классическая музыка|classical	calm|focus
+jazz	джаз|jazz	tag:blues|tag:soul|tag:funk
+hip_hop	хип хоп|хипхоп|hip hop|hiphop|рэп|rap	tag:r&b|tag:soul|tag:funk
+tag:alternative	альтернатива|alternative	rock
+tag:metal	метал|металл|metal	rock|aggressive
+tag:punk	панк|punk	rock
+tag:blues	блюз|blues	jazz|rock
+tag:soul	соул|soul	jazz|hip_hop
+tag:funk	фанк|funk	jazz|hip_hop
+tag:dance	танцевальная музыка|dance music	electronic|pop|dance
+tag:r&b	r&b|rnb|ритм энд блюз	pop|hip_hop|tag:soul
+tag:ambient	эмбиент|эмбиэнт|ambient	electronic|meditation
+tag:latin	латина|латино|latin	dance|party
+tag:country	кантри|country	tag:folk
+tag:folk	фолк|folk	classical
+tag:reggae	регги|реггей|reggae	positive|mellow
+workout	для подхода|для подходов|для тренировки|тренировки|зал|для зала|тренажерный зал|gym	sport|running|energy|motivation
+sport	для спорта|спортивное|sports	workout|running|energy
+running	бегу|пробежки|для пробежки|для пробежек	workout|sport|energy
+dance	танцевать|танцевальная|танцевальное	party|energy|fun
+party	вечеринки|для вечеринки|тусовка	dance|fun|happy
+sleep	для сна|засыпание|before sleep	calm|meditation|mellow
+meditation	для медитации|медитации	calm|focus|sleep
+focus	для работы|для учебы|для концентрации|сосредоточенность	calm|meditation
+wake_up	утренняя|по утрам|morning	energy|positive
+evening	вечером|вечернее	calm|romance
+energy	энергичная|бодрость	uplift|motivation
+calm	спокойная|для отдыха|спокойное	mellow|dreamy
+mellow	безмятежность	calm|dreamy
+melancholy	меланхоличное|меланхоличная	sad|dreamy
+sad	грустное|грустная|печаль	melancholy|emotional|dark
+happy	радостная|радостное	fun|positive|uplift
+fun	веселье|веселая	humor|happy
+humor	юмор|смешное	fun|positive
+aggressive	агрессия|агрессивная	dark|energy
+dark	мрачная|мрак	sad|aggressive
+romance	романтика|романтическое|любовь	sultry|dreamy|emotional
+sultry	чувственная|чувственность	romance|mellow
+dreamy	мечты|мечтательная	calm|melancholy|romance
+hope	надежда	uplift|inspiration
+inspiration	для вдохновения	hope|motivation
+uplift	подъем|воодушевляющее	positive|inspiration
+positive	позитив|позитивная	happy|uplift
+emotional	эмоции|эмоциональная	sad|romance
+motivation	для мотивации|мотивационное	inspiration|energy

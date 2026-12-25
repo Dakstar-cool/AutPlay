@@ -10,7 +10,8 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import UUID
+from typing import Any
+from uuid import UUID, uuid4
 
 from autplay.domain.acquisition_policy import MAX_REFERENCE_SECONDS
 from autplay.domain.auth import AccountRole, Principal
@@ -19,11 +20,40 @@ from autplay.domain.web_admin import WebActor, WebAdminError
 MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
 MAX_CATALOGUE_ROWS = 10_000
 _CATALOGUE_HEADER = "recording_mbid\tartist\ttitle\talbum\tduration_ms"
+_SHARED_HEADER = "request_id\tartist\ttitle\talbum\tduration_ms\trecording_mbid"
 _IDENTITY = re.compile(r"^[^\x00-\x1f\x7f]{1,200}$")
 _ACTIONS = frozenset({"run", "pause", "resume", "retry", "retry_not_found", "verify"})
 _COUNTS = ("pending", "running", "retry", "downloaded", "not_found", "failed", "needs_review")
-_PROVIDERS = frozenset({"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex"})
+DIRECT_HTTP_SOURCES = ("zvyki", "zvukofon", "lightaudio", "morsmusic")
+_PROVIDERS = frozenset(
+    {"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex", *DIRECT_HTTP_SOURCES}
+)
 _PROVIDER_COUNTS = ("requests", "downloaded", "misses", "failures", "deferred")
+CATALOGUE_CAPABILITIES = (
+    "catalogue_version",
+    "catalogue_execution_version",
+    "catalogue_cancel_version",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogueAgentStatus:
+    sources: tuple[str, ...]
+    missing: tuple[str, ...]
+    authorized_sources: tuple[str, ...] = ()
+    shared_supported: bool = False
+    declared_sources: tuple[str, ...] = ()
+    direct_http_sources: tuple[str, ...] = ()
+    search_bar: bool = False
+    source_order: str = "ordered"
+
+    @property
+    def shared_ready(self) -> bool:
+        return self.ready and self.shared_supported and bool(self.authorized_sources)
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.sources) and not self.missing
 
 
 def _valid_identity(value: str) -> bool:
@@ -88,7 +118,7 @@ class AcquisitionControlService:
         self._catalogue_owner = catalogue_owner
         names: tuple[str, ...] = ("requests", "playlists", "status")
         if catalogue_owner is not None:
-            names += ("catalogue-results",)
+            names += ("catalogue-results", "search")
         for name in names:
             directory = root / name
             if directory.is_symlink() or directory.is_junction():
@@ -168,20 +198,25 @@ class AcquisitionControlService:
         return self._online_agent() is not None
 
     def _online_agent(self) -> dict[str, object] | None:
-        path = self._root / "agent.json"
-        if not path.is_file():
-            return None
+        return self.read_heartbeat(self._root)
+
+    @classmethod
+    def read_heartbeat(cls, root: Path) -> dict[str, object] | None:
+        path = root / "agent.json"
         try:
-            document = self._read(path)
+            if not path.is_file() or path.is_symlink():
+                return None
+            document = cls._read(path)
             seen = document.get("last_seen_unix")
             if (
-                document.get("schema_version") == 1
+                type(document.get("schema_version")) is int
+                and document["schema_version"] == 1
                 and isinstance(seen, int | float)
                 and not isinstance(seen, bool)
                 and 0 <= time.time() - seen <= 30
             ):
                 return document
-        except OSError, ValueError, TypeError:
+        except OSError, ValueError, TypeError, OverflowError:
             pass
         return None
 
@@ -196,25 +231,101 @@ class AcquisitionControlService:
             not isinstance(values, list)
             or not 1 <= len(values) <= len(_PROVIDERS)
             or any(not isinstance(name, str) or name not in _PROVIDERS for name in values)
+            or len(set(values)) != len(values)
         ):
             return ()
         return tuple(values)
 
-    def catalogue_available(self, actor: Principal) -> bool:
-        if actor.user_id != self._catalogue_owner or actor.role is not AccountRole.OWNER:
-            return False
-        agent = self._online_agent()
-        return bool(
-            agent
-            and all(
-                type(agent.get(key)) is int and agent[key] == 1
-                for key in (
-                    "catalogue_version",
-                    "catalogue_execution_version",
-                    "catalogue_cancel_version",
-                )
+    @classmethod
+    def catalogue_status(cls, root: Path) -> CatalogueAgentStatus:
+        """Read only. Use the same negotiation for rollout checks and live requests."""
+        agent = cls.read_heartbeat(root)
+        if agent is None:
+            return CatalogueAgentStatus((), ("heartbeat",))
+        missing = tuple(
+            key
+            for key in CATALOGUE_CAPABILITIES
+            if type(agent.get(key)) is not int or agent[key] != 1
+        )
+        sources = cls._agent_sources(agent)
+        version = agent.get("shared_acquisition_version")
+        supported = type(version) is int and version == 1
+        authorized = cls._agent_sources({"sources": agent.get("authorized_sources")})
+        declared = cls._agent_sources({"sources": agent.get("declared_sources", list(authorized))})
+        direct_http = cls._agent_sources({"sources": agent.get("direct_http_sources")})
+        if (
+            not supported
+            or not set(authorized).issubset(sources)
+            or not set(authorized).issubset(declared)
+            or set(direct_http) != set(sources).intersection(DIRECT_HTTP_SOURCES)
+        ):
+            authorized = ()
+        return CatalogueAgentStatus(
+            sources,
+            missing if sources else (*missing, "sources"),
+            authorized,
+            supported,
+            declared,
+            direct_http,
+            type(agent.get("search_bar_version")) is int and agent["search_bar_version"] == 1,
+            "round-robin" if agent.get("source_order") == "round-robin" else "ordered",
+        )
+
+    def search_sources(
+        self, actor: Principal, query: str, sources: tuple[str, ...]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """One short-lived owner request. Never pass URLs or credentials to the API."""
+        self._require_catalogue_owner(actor)
+        status = self.catalogue_status(self._root)
+        if not status.shared_ready or not status.search_bar or not _valid_identity(query):
+            return {}
+        names = [s for s in status.authorized_sources if s != "yt_dlp" and s in sources]
+        if not names:
+            return {}
+        directory = self._root / "search"
+        if directory.is_symlink() or directory.is_junction():
+            return {}
+        request = directory / f"{uuid4()}.query"
+        reply = request.with_suffix(".reply")
+        deadline = time.monotonic() + 5.0
+        try:
+            self._write_new(
+                request,
+                json.dumps(
+                    {
+                        "version": 1,
+                        "query": query,
+                        "sources": names,
+                        "expires": time.time() + 5.0,
+                    }
+                ).encode(),
             )
-            and self._agent_sources(agent)
+            while time.monotonic() < deadline:
+                if reply.is_file():
+                    document = self._read(reply, max_bytes=1024**2)
+                    results = document.get("results")
+                    if document.get("version") != 1 or not isinstance(results, dict):
+                        break
+                    return {
+                        name: [row for row in rows[:25] if isinstance(row, dict)]
+                        for name, rows in results.items()
+                        if name in names and isinstance(rows, list)
+                    }
+                if not request.exists():
+                    break
+                time.sleep(0.05)
+        except OSError, ValueError, WebAdminError:
+            return {}
+        finally:
+            request.unlink(missing_ok=True)
+            reply.unlink(missing_ok=True)
+        return {}
+
+    def catalogue_available(self, actor: Principal) -> bool:
+        return (
+            actor.user_id == self._catalogue_owner
+            and actor.role is AccountRole.OWNER
+            and self.catalogue_status(self._root).ready
         )
 
     def submit_catalogue(
@@ -222,13 +333,23 @@ class AcquisitionControlService:
         actor: Principal,
         queue: UUID,
         tracks: list[CatalogueAcquisitionTrack],
+        *,
+        shared: bool = False,
+        recording_mbid: UUID | None = None,
     ) -> bool:
         self._require_catalogue_owner(actor)
-        if not self.catalogue_available(actor) or not 1 <= len(tracks) <= MAX_CATALOGUE_ROWS:
+        agent = self.catalogue_status(self._root)
+        if not agent.ready or not 1 <= len(tracks) <= MAX_CATALOGUE_ROWS:
             return False
-        payload = (
-            "\n".join([_CATALOGUE_HEADER, *(track.line() for track in tracks)]) + "\n"
-        ).encode()
+        if shared:
+            if not agent.shared_ready or len(tracks) != 1:
+                return False
+            line = tracks[0].line() + "\t" + (str(recording_mbid) if recording_mbid else "")
+            payload = f"{_SHARED_HEADER}\n{line}\n".encode()
+        else:
+            payload = (
+                "\n".join([_CATALOGUE_HEADER, *(track.line() for track in tracks)]) + "\n"
+            ).encode()
         if len(payload) > MAX_PLAYLIST_BYTES:
             return False
         playlist = self._root / "playlists" / f"{queue}.txt"
@@ -245,12 +366,26 @@ class AcquisitionControlService:
             self._write_new(playlist, payload)
         options = {"workers": 2, "yt_dlp_concurrency": 1, "soundcloud_concurrency": 1}
         if not status.exists():
-            self._write_new(status, self._queued_status(options, catalogue=True))
-        elif self._read(status).get("catalogue") is not True:
-            raise WebAdminError("operation_conflict")
+            self._write_new(
+                status,
+                self._queued_status(
+                    options, catalogue=True, authorized=agent.authorized_sources if shared else ()
+                ),
+            )
+        else:
+            previous = self._read(status)
+            if previous.get("catalogue") is not True or ("shared_sources" in previous) != shared:
+                raise WebAdminError("operation_conflict")
         if not (command.exists() or (self._root / "handled" / command.name).exists()):
-            self._write_new(command, self._submit_command(queue, options))
+            self._write_new(command, self._submit_command(queue, options, shared=shared))
         return True
+
+    def submitted_sources(self, actor: Principal, queue: UUID) -> tuple[str, ...]:
+        self._require_catalogue_owner(actor)
+        status = self._read(self._root / "status" / f"{queue}.json")
+        if status.get("catalogue") is not True:
+            return ()
+        return self._agent_sources({"sources": status.get("shared_sources")})
 
     def catalogue_progress(self, actor: Principal, queue: UUID) -> dict[str, int] | None:
         self._require_catalogue_owner(actor)
@@ -326,7 +461,9 @@ class AcquisitionControlService:
             )
 
     @staticmethod
-    def _queued_status(options: dict[str, int], *, catalogue: bool = False) -> bytes:
+    def _queued_status(
+        options: dict[str, int], *, catalogue: bool = False, authorized: tuple[str, ...] = ()
+    ) -> bytes:
         return json.dumps(
             {
                 "state": "queued",
@@ -336,14 +473,20 @@ class AcquisitionControlService:
                 **options,
                 "last_error": None,
                 **({"catalogue": True} if catalogue else {}),
+                **({"shared_sources": authorized} if authorized else {}),
             },
             separators=(",", ":"),
         ).encode("ascii")
 
     @staticmethod
-    def _submit_command(queue: UUID, options: dict[str, int]) -> bytes:
+    def _submit_command(queue: UUID, options: dict[str, int], *, shared: bool = False) -> bytes:
         return json.dumps(
-            {"schema_version": 1, "action": "submit", "queue_id": str(queue), **options},
+            {
+                "schema_version": 2 if shared else 1,
+                "action": "submit",
+                "queue_id": str(queue),
+                **options,
+            },
             separators=(",", ":"),
         ).encode("ascii")
 

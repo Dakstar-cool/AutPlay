@@ -19,7 +19,13 @@ from autplay.adapters.postgresql.models.resource_admission import ResourceIoPerm
 from autplay.application.auth import AuthService
 from autplay.application.resource_admission import ResourceAdmissionService
 from autplay.domain.auth import InvalidAccessTokenError, Principal
-from autplay.domain.resource_admission import ResourceKind, ResourceRequest
+from autplay.domain.resource_admission import (
+    ActivationFence,
+    IoPermit,
+    ResourceAdmissionError,
+    ResourceKind,
+    ResourceRequest,
+)
 from autplay.domain.resource_execution import (
     ExecutionStatus,
     ExecutionTicket,
@@ -112,6 +118,12 @@ def test_gated_http_preserves_ranges_and_heads_without_unadmitted_file_reads(
 ) -> None:
     closures: list[ProcessExitEvidence] = []
     original_confirm = ResourceAdmissionService.confirm_execution_exit
+    observed_stops: list[ExecutionTicket] = []
+    original_stop = ResourceAdmissionService.stop_execution
+
+    def capture_stop(service: ResourceAdmissionService, ticket: ExecutionTicket) -> ExecutionStatus:
+        observed_stops.append(ticket)
+        return original_stop(service, ticket)
 
     def capture_confirm(
         service: ResourceAdmissionService, ticket: ExecutionTicket, proof: ProcessExitEvidence
@@ -121,6 +133,7 @@ def test_gated_http_preserves_ranges_and_heads_without_unadmitted_file_reads(
         return status
 
     monkeypatch.setattr(ResourceAdmissionService, "confirm_execution_exit", capture_confirm)
+    monkeypatch.setattr(ResourceAdmissionService, "stop_execution", capture_stop)
     admission.budget()
     actor = admission.actor()
     variant_id, recording_id = seed_variant(admission, actor, tmp_path)
@@ -182,6 +195,60 @@ def test_gated_http_preserves_ranges_and_heads_without_unadmitted_file_reads(
             (ExitKind.PROCESS_EXIT, 0),
             (ExitKind.PROCESS_EXIT, 0),
         ]
+        assert not observed_stops
+
+        # A committed receipt can outlive a lost reply. Reconcile the same
+        # process and permit without replaying the HTTP read or issuing STOP.
+        confirm = admission.service.confirm_execution_exit
+        replies: list[tuple[ExecutionTicket, ProcessExitEvidence]] = []
+
+        def lose_first_reply(
+            ticket: ExecutionTicket, proof: ProcessExitEvidence
+        ) -> ExecutionStatus:
+            status = confirm(ticket, proof)
+            replies.append((ticket, proof))
+            if len(replies) == 1:
+                raise ConnectionError("synthetic lost exit acknowledgement")
+            return status
+
+        with monkeypatch.context() as patch:
+            patch.setattr(admission.service, "confirm_execution_exit", lose_first_reply)
+            verified = client.get(address, headers={**headers, "Range": "bytes=17-42"})
+            assert verified.status_code == 206 and verified.content == PAYLOAD[17:43]
+            idle(coordinator)
+        assert len(replies) == 2 and replies[0] == replies[1]
+        assert not observed_stops
+        with admission.sessions() as session:
+            assert session.scalar(select(func.count()).select_from(ResourceIoPermitRow)) == 0
+
+        if resource_type == "DOWNLOAD_INTENT":
+            # The previous reader finished, but its permit is still visible to
+            # the next range. Close it only after the new request hits the cap.
+            open_io = admission.service.open_io
+            prior = open_io(actor, activation, variant_id, resource_type=resource_type)
+            attempts = 0
+
+            def open_after_exit(
+                user: Principal, grant: ActivationFence, target: UUID, *, resource_type: str
+            ) -> IoPermit:
+                nonlocal attempts
+                attempts += 1
+                try:
+                    return open_io(user, grant, target, resource_type=resource_type)
+                except ResourceAdmissionError as error:
+                    assert attempts == 1 and error.code == "resource_io_busy"
+                    admission.service.close_io(prior)
+                    raise
+
+            with monkeypatch.context() as patch:
+                patch.setattr(admission.service, "open_io", open_after_exit)
+                resumed = client.get(address, headers={**headers, "Range": "bytes=90001-"})
+            assert attempts == 2
+            assert resumed.status_code == 206 and resumed.content == PAYLOAD[90001:]
+            assert (
+                resumed.headers["content-range"] == f"bytes 90001-{len(PAYLOAD) - 1}/{len(PAYLOAD)}"
+            )
+            idle(coordinator)
 
         held = asyncio.run(
             coordinator.open(actor, activation, resource_type=resource_type, target_id=variant_id)

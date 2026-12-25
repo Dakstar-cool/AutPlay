@@ -94,7 +94,7 @@ class PostgresPopularReleaseQueue:
                     raw = job.payload["track"]
                     assert isinstance(raw, dict)
                     old = ReleaseTrack.parse(raw)
-                    if old.verified_youtube_ids:
+                    if old.verified_youtube_ids or old.agent_route:
                         previous.append(old)
             repository = PostgresJobRepository(session)
             candidates = [

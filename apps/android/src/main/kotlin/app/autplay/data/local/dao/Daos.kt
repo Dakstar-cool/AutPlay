@@ -28,6 +28,9 @@ data class LibraryReleaseRow(@Embedded val release: ReleaseProjectionEntity, val
 data class EditionCoverTrack(val releaseId: String, val trackRef: String?)
 data class LibraryPlaylistRow(@Embedded val playlist: PlaylistEntity, val artworkTrackId: String?)
 data class PlaylistOrderRow(val entryId: String, val trackRefId: String, val unavailable: Boolean)
+data class PlaylistWaveMember(val playlistId: String, val refId: String)
+data class PlaylistServerMember(val playlistId: String, val serverRef: String?)
+data class PlaylistAnalysisTitle(val serverId: String, val title: String)
 
 
 data class LibraryArtistTrack(val trackId: String, val recordingId: String?, val title: String?, val artist: String?,
@@ -379,6 +382,15 @@ data class WaveListen(val refId: String, val startedAtMs: Long, val playedMs: Lo
 
 @Dao
 interface LibraryDao {
+    @Upsert suspend fun setWaveSuitability(answer: WaveSuitabilityEntity)
+
+    @Query("DELETE FROM wave_suitability WHERE server_profile_id=:profile AND local_user_track_ref_id=:ref AND theme=:theme")
+    suspend fun clearWaveSuitability(profile: String, ref: String, theme: String)
+
+    @Query("""SELECT a.* FROM wave_suitability a JOIN user_track_ref u USING(server_profile_id, local_user_track_ref_id)
+        WHERE a.server_profile_id=:profileId AND u.deleted_at_ms IS NULL AND """ + WAVE_ALLOWED)
+    suspend fun waveSuitability(profileId: String): List<WaveSuitabilityEntity>
+
     @Query("""
         SELECT refId, started_at_ms AS startedAtMs, playedMs, origin FROM (
             SELECT local_user_track_ref_id AS refId, started_at_ms, played_ms AS playedMs, event_origin AS origin, listening_event_id
@@ -530,6 +542,12 @@ interface LibraryDao {
                   WHERE l.local_user_track_ref_id = u.local_user_track_ref_id
                     AND l.server_profile_id = :profileId AND l.removed_at_ms IS NULL
               )
+              OR (:includePlaylist = 1 AND EXISTS (
+                  SELECT 1 FROM playlist_entry e JOIN playlist p USING(server_profile_id, local_playlist_id)
+                  WHERE e.local_user_track_ref_id=u.local_user_track_ref_id AND e.server_profile_id=:profileId
+                    AND e.removed_at_ms IS NULL AND p.deleted_at_ms IS NULL AND p.owner_named=1
+                    AND p.playlist_type='MANUAL'
+              ))
               OR (
                   :includeSyncedCatalog = 1 AND :vaultAvailable = 1 AND u.sync_state = 'CLEAN'
                   AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
@@ -588,6 +606,7 @@ interface LibraryDao {
         requireWaveAudio: Boolean = false,
         onlyTrackIds: List<String> = emptyList(),
         restrictTrackIds: Boolean = onlyTrackIds.isNotEmpty(),
+        includePlaylist: Boolean = false,
     ): List<String>
 
     @Query("""
@@ -876,6 +895,38 @@ interface ServerFeatureProjectionDao {
 
 @Dao
 interface PlaylistDao {
+    @Query("""SELECT server_playlist_id AS serverId, name AS title FROM playlist
+        WHERE server_profile_id=:profile AND owner_named=1 AND playlist_type='MANUAL'
+          AND deleted_at_ms IS NULL AND server_playlist_id IS NOT NULL ORDER BY server_playlist_id""")
+    fun observeAnalysisTitles(profile: String): Flow<List<PlaylistAnalysisTitle>>
+
+    @Query("""SELECT DISTINCT p.local_playlist_id AS playlistId, u.server_user_track_ref_id AS serverRef
+        FROM playlist p JOIN playlist_entry e USING(server_profile_id, local_playlist_id)
+        JOIN user_track_ref u USING(server_profile_id, local_user_track_ref_id)
+        WHERE p.server_profile_id=:profile AND p.owner_named=1 AND p.playlist_type='MANUAL'
+          AND p.deleted_at_ms IS NULL AND e.removed_at_ms IS NULL AND u.deleted_at_ms IS NULL
+          AND p.wave_analysis_json IS NOT NULL""")
+    suspend fun serverMembers(profile: String): List<PlaylistServerMember>
+
+    @Query("""UPDATE playlist SET wave_analysis_json=:snapshot
+        WHERE server_profile_id=:profile AND server_playlist_id=:serverId AND name=:title
+          AND owner_named=1 AND playlist_type='MANUAL' AND deleted_at_ms IS NULL
+          AND wave_analysis_json IS NOT :snapshot""")
+    suspend fun saveAnalysis(profile: String, serverId: String, title: String, snapshot: String?)
+
+    @Query("""SELECT * FROM playlist WHERE server_profile_id=:profile AND owner_named=1
+        AND playlist_type='MANUAL' AND deleted_at_ms IS NULL""")
+    suspend fun ownerNamed(profile: String): List<PlaylistEntity>
+
+    @Query("""
+        SELECT DISTINCT p.local_playlist_id AS playlistId, u.local_user_track_ref_id AS refId
+        FROM playlist p JOIN playlist_entry e USING(server_profile_id, local_playlist_id)
+        JOIN user_track_ref u USING(server_profile_id, local_user_track_ref_id)
+        WHERE p.server_profile_id=:profileId AND p.owner_named=1 AND p.playlist_type='MANUAL'
+          AND p.deleted_at_ms IS NULL AND e.removed_at_ms IS NULL AND u.deleted_at_ms IS NULL
+          AND """ + WAVE_ALLOWED)
+    suspend fun waveMembers(profileId: String): List<PlaylistWaveMember>
+
     @Upsert suspend fun upsertPlaylist(row: PlaylistEntity)
     // Deleting a playlist emits one journal event for the parent, never one per entry.
     // Only settle pending removals from that exact event. Preserve unrelated local edits.

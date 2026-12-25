@@ -32,6 +32,12 @@ class PlaylistItem:
     error_code: str | None = None
     expected_duration_seconds: float | None = None
     catalogue_id: str | None = None
+    request_id: str | None = None
+
+    @property
+    def pass_id(self) -> str | None:
+        """A correlation ID never serves as evidence of a MusicBrainz identity."""
+        return self.request_id or self.catalogue_id
 
 
 @dataclass(frozen=True, slots=True)

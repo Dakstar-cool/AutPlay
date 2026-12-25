@@ -16,6 +16,19 @@ claim its downloads. No database migration is required.
 | Last.fm | Global top tracks | `AUTPLAY_RELEASE_LASTFM_API_KEY` |
 | Spotify | New-release albums, or albums by explicitly configured artist IDs | `AUTPLAY_RELEASE_SPOTIFY_CLIENT_ID`, `AUTPLAY_RELEASE_SPOTIFY_CLIENT_SECRET` |
 | Chartmetric | Apple Music charts enriched with track identifiers | `AUTPLAY_RELEASE_CHARTMETRIC_REFRESH_TOKEN`, API entitlement |
+| [Zvyki](https://zvyki.com/) | Visible top tracks and durations | `zvyki` |
+| [Zvukofon](https://muz.zvukofon.com/) | Visible chart entries and durations | `zvukofon` |
+| [LightAudio](https://lightaudio.ru/) | Weekly chart on [the current landing page](https://web.ligaudio.ru/) | `lightaudio` |
+| [MorsMusic](https://ruo.morsmusic.org/) | Popular tracks and durations | `morsmusic` |
+
+The four HTML readers request only fixed public landing pages and ignore media links.
+A chart rank supplies popularity evidence. Confirm the recording and release date separately.
+An existing explicit `sources` array must include the new keys to collect these charts.
+A changed layout or non-HTML response is reported as `schema_invalid`.
+
+The [acquisition agent](SHARED_ACQUISITION.md#прямой-http-поиск) handles direct search
+and audio transfer separately for the same four sites. Enabling a chart reader does
+not grant download permission. The agent checks source permissions before searching.
 
 Each credential can instead be supplied through the same name with `_FILE` appended.
 Do not set both forms. Keep secrets out of TOML and Git. Reports contain stable error codes,
@@ -60,9 +73,10 @@ mean every source succeeded; inspect `sources` and each candidate's `decision`.
 
 Common decisions include `eligible`, `first_release_unverified`, `outside_release_window`,
 `future_release`, `popularity_unverified` and `insufficient_match_evidence`. A chart signal shared
-by incompatible recordings is reported as `recording_ambiguous`. A candidate with no active
-MusicBrainz link to the source recording is reported as `source_recording_unverified`. Both cases
-stay out of the job queue. Common source states include `missing_credentials`, `access_denied`,
+by incompatible recordings is reported as `recording_ambiguous`. The standalone metadata report and legacy
+route require an active source link and can report `source_recording_unverified`.
+The [shared queue](SHARED_ACQUISITION.md) can route an eligible verified recording
+without a YouTube link. A missing agent or source authorization blocks that route. Common source states include `missing_credentials`, `access_denied`,
 `rate_limited`, `partial`, `cooldown` and `ok`.
 An outage in one source preserves results from the others. Request and response limits apply,
 and a provider's Retry-After cooldown survives bridge restarts.
@@ -97,7 +111,7 @@ verified jobs suppress repeats when enrichment adds ISRCs or chart ranks later. 
 without source recording evidence ends without downloading. A subsequent scan can queue a
 verified replacement. The UTC budget still counts previously queued jobs for the current day.
 
-The scanner reads the selected MusicBrainz recording's active streaming links. A YouTube
+The scanner reads the selected MusicBrainz recording's active streaming links. On the legacy path a YouTube
 Music search candidate must match one of those source IDs, the full title and artist credit,
 and the duration within two seconds. A known Explicit or Clean flag must also agree.
 Competing candidates stay queued for neither version. Existing published Vault recordings

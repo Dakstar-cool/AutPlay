@@ -11,9 +11,6 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text
-from sqlalchemy.orm import Session, sessionmaker
-
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.adapters.filesystem.vault_child import ChildProtocolError
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
@@ -81,6 +78,8 @@ from autplay.ports.track_metadata import (
     PlaybackWindow,
     TrackLoudness,
 )
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session, sessionmaker
 
 from .test_acquisition_authority import Provider as SearchProvider
 from .test_internet_handoff import ready
@@ -778,13 +777,29 @@ def test_acquisition_replacement_retains_unstarted_mood_analysis(
 
 
 @pytest.mark.usefixtures("internal_io_budget")
-def test_six_provider_attempts_after_budget_waits(database_url: str) -> None:
+@pytest.mark.parametrize("workload_version", [1, 3])
+def test_six_provider_attempts_after_budget_waits(database_url: str, workload_version: int) -> None:
+    from autplay.adapters.postgresql.internal_io import PostgresInternalIoBudget, internal_io_usage
     from autplay.adapters.postgresql.metadata_execution import PostgresMetadataExecutionRepository
+    from autplay.adapters.postgresql.provider_maintenance import (
+        PostgresProviderMaintenanceRepository,
+    )
     from autplay.application.job_worker import JobResourceWait
     from autplay.domain.jobs import RetryPolicy, TerminalJobError
+    from autplay.domain.resource_admission import ResourceAdmissionError
+
+    from .test_internal_io import inventory_ticket
 
     engine, sessions, principal, ref_id, service = setup(database_url)
     try:
+        # A legacy policy excludes metadata. Under v3 an inventory can occupy the last slot.
+        if workload_version == 3:
+            with sessions.begin() as session:
+                session.execute(text("UPDATE account.internal_io_policy SET workload_version=3"))
+            PostgresInternalIoBudget(sessions).set_limit(uuid4(), 2, 1)
+            maintenance = PostgresProviderMaintenanceRepository(sessions)
+            scanner = inventory_ticket()
+            maintenance.prepare(scanner)
         assert service.enqueue_missing() == 1
         provider = Provider()
         provider.search_error = MetadataProviderError("provider_busy")
@@ -795,8 +810,18 @@ def test_six_provider_attempts_after_budget_waits(database_url: str) -> None:
                 ticket = repository.plan(
                     ref_id, int(str(lease.payload["generation"])), lease.fence, uuid4()
                 )
+                if workload_version == 3:
+                    with pytest.raises(ResourceAdmissionError, match="internal_io_busy"):
+                        repository.prepare(ticket)
                 with pytest.raises(JobResourceWait):
                     repository.defer(ticket)
+                assert provider.query is None
+                if workload_version == 3 and delivery == 2:
+                    maintenance.confirm(
+                        scanner, ProcessExitEvidence(ExitKind.NOT_STARTED, b"n" * 32)
+                    )
+                    with sessions.begin() as session:
+                        assert internal_io_usage(session) == 0
             elif delivery < 8:
                 assert lease.retry_attempt_no == delivery - 2
                 with pytest.raises(RetryableJobError, match="provider_busy") as retry:

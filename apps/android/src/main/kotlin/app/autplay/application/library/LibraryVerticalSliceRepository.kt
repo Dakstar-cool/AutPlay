@@ -223,7 +223,7 @@ class LibraryVerticalSliceRepository(
                 ensureOwned(binding, existing.serverProfileId)
                 return@withWriteTransaction SliceMutationResult(change(0), binding != null, existing.lastLocalSequence)
             }
-            val created = writePlaylist(binding, playlistId, change(0), snapshot.name, snapshot.description, now)
+            val created = writePlaylist(binding, playlistId, change(0), snapshot.name, snapshot.description, now, ownerNamed = false)
             val knownByLabel = if (snapshot.shareToken == null) {
                 snapshot.tracks.mapNotNull { it.title }.distinct().chunked(400)
                     .flatMap { database.libraryDao().tracksByImportTitles(profile, it) }
@@ -276,14 +276,14 @@ class LibraryVerticalSliceRepository(
         return playlistId
     }
 
-    private suspend fun writePlaylist(binding: ClientEventBinding?, playlistId: LocalId, changeId: LocalId, name: String, description: String?, now: Long): SliceMutationResult {
+    private suspend fun writePlaylist(binding: ClientEventBinding?, playlistId: LocalId, changeId: LocalId, name: String, description: String?, now: Long, ownerNamed: Boolean = true): SliceMutationResult {
         val metadata = validatedPlaylistMetadata(name, description)
         return writeMutation(binding, changeId, "PLAYLIST_CREATED", "PLAYLIST", playlistId, now, { "{\"description\":${metadata.description?.let(::q) ?: "null"},\"name\":${q(metadata.name)}}" }) { sequence, bound ->
             database.playlistDao().insertPlaylist(
                 PlaylistEntity(
                     playlistId.value, null, metadata.name, metadata.description, "PRIVATE", "MANUAL", null, null,
                     sync(bound), null, sequence, now, now, null,
-                    binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID,
+                    binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID, ownerNamed,
                 ),
             )
         }
@@ -294,7 +294,10 @@ class LibraryVerticalSliceRepository(
         return mutate(binding, changeId, "PLAYLIST_METADATA_PATCHED", "PLAYLIST", playlistId, now, "{\"description\":${metadata.description?.let(::q) ?: "null"},\"name\":${q(metadata.name)}}") { sequence, bound ->
             val row = database.playlistDao().playlist(playlistId.value) ?: missing()
             ensureOwned(binding, row.serverProfileId)
-            database.playlistDao().upsertPlaylist(row.copy(name = metadata.name, description = metadata.description, updatedAtMs = now, syncState = sync(bound), lastLocalSequence = sequence))
+            database.playlistDao().upsertPlaylist(row.copy(name = metadata.name, description = metadata.description,
+                ownerNamed = row.ownerNamed || row.name != metadata.name,
+                waveAnalysisJson = row.waveAnalysisJson?.takeIf { row.name == metadata.name },
+                updatedAtMs = now, syncState = sync(bound), lastLocalSequence = sequence))
         }
     }
 
@@ -514,7 +517,7 @@ class LibraryVerticalSliceRepository(
         val kind = surface?.let { database.libraryDao().waveRecordings(track.serverProfileId, listOf(trackRefId.value))
             .singleOrNull()?.let { row -> waveVersion(row).kind } }
         val variationFields = buildString {
-            WaveActivitySignal.from(origin, excluded, waveActivityId, waveSessionId, waveMetadataRevision, waveEndReason)
+            WaveActivitySignal.fromLocal(origin, excluded, waveActivityId, waveSessionId, waveMetadataRevision, waveEndReason)
                 ?.let { append(",\"wave_activity\":").append(it.wire()) }
             if (surface != null) append(",\"variation_surface\":" + q(surface))
             if (kind != null) append(",\"variation_kind\":" + q(kind))

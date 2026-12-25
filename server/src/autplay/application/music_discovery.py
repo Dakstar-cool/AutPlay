@@ -25,6 +25,7 @@ from autplay.adapters.postgresql.catalog_images import (
     release_artwork_key,
 )
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
+from autplay.adapters.public_music_search import _credit
 from autplay.adapters.public_track_metadata import _lucene, is_cover_url
 from autplay.application.artist_overview import artist_overview_view, build_artist_overview
 from autplay.application.artist_portraits import (
@@ -44,6 +45,7 @@ from autplay.domain.music_discovery import (
     MusicDiscoveryValidationError,
     discovery_page_bounds,
     discovery_query,
+    source_title,
 )
 from autplay.domain.web_artwork import yandex_search_url
 from autplay.domain.yandex_artists import artist_query, artist_suggestions
@@ -622,6 +624,38 @@ class MusicDiscoveryService:
             key=f"artist_tracks_v2:{artist_id}",
             schedule=schedule,
         )
+
+    def recording_candidates(self, principal: Principal, query: str) -> list[dict[str, Any]]:
+        """Fallback metadata for phone searches, through the existing catalogue transport."""
+        if self.read_public is None:
+            return []
+        url = "https://musicbrainz.org/ws/2/recording/?" + urlencode(
+            {"query": _lucene(query), "fmt": "json", "limit": 25}
+        )
+        rows = self._public_document(principal, url).get("recordings")
+        if not isinstance(rows, list) or len(rows) > 25:
+            return []
+        results = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+                continue
+            note = row.get("disambiguation")
+            if note is not None and not isinstance(note, str):
+                continue
+            with suppress(ValueError):
+                recording = UUID(str(row.get("id")))
+                title = source_title(row["title"], None, note)
+                artist = _credit(row.get("artist-credit"))
+                if title and artist:
+                    results.append(
+                        {
+                            "_recording_mbid": str(recording),
+                            "artist": artist,
+                            "title": title,
+                            "duration_ms": row.get("length"),
+                        }
+                    )
+        return results
 
     def recording_sources(self, principal: Principal, recording: UUID) -> dict[str, object]:
         """One cached public recording lookup only when admitted sources compete."""

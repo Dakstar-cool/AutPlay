@@ -134,15 +134,21 @@ class EmbeddingResult:
             raise ValueError("embedding vector dimension is invalid")
         if any(not math.isfinite(value) for value in self.vector):
             raise ValueError("embedding vector contains a non-finite value")
-        if len(self.tags) > MAX_TAGS:
-            raise ValueError("tag result is not bounded")
-        seen: set[str] = set()
-        for key, score in self.tags:
-            if not 1 <= len(key) <= 200 or key in seen or not math.isfinite(score):
-                raise ValueError("tag result is invalid")
-            if not 0 <= score <= 1:
-                raise ValueError("tag score must be between zero and one")
-            seen.add(key)
+        validate_tag_scores(self.tags)
+
+
+def validate_tag_scores(tags: tuple[tuple[str, float], ...]) -> None:
+    """Validate P12 tag scores independently of a vector or a publication job."""
+
+    if len(tags) > MAX_TAGS:
+        raise ValueError("tag result is not bounded")
+    seen: set[str] = set()
+    for key, score in tags:
+        if not 1 <= len(key) <= 200 or key in seen or not math.isfinite(score):
+            raise ValueError("tag result is invalid")
+        if not 0 <= score <= 1:
+            raise ValueError("tag score must be between zero and one")
+        seen.add(key)
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,5 +292,6 @@ __all__ = (
     "EmbeddingResult",
     "GpuBenchmarkReport",
     "preprocessing_input_sha256",
+    "validate_tag_scores",
     "vector_sha256",
 )

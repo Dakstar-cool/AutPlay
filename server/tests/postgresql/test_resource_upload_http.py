@@ -106,7 +106,7 @@ def acquire(client: TestClient, upload_id: UUID) -> dict[str, str]:
 
 
 def test_real_api_chunk_and_exact_retry_commit_one_receipt_with_separate_control_pool(
-    admission: AdmissionHarness, tmp_path: Path
+    admission: AdmissionHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     admission.budget()
     actor = admission.actor()
@@ -114,6 +114,18 @@ def test_real_api_chunk_and_exact_retry_commit_one_receipt_with_separate_control
     storage = FilesystemVaultStorage(tmp_path)
     key = OpaqueStorageKey(upload_id.hex)
     app, coordinator, control = application(admission, actor, tmp_path)
+    receipts: list[ExecutionTicket] = []
+    confirm = coordinator.service.confirm_execution_exit
+
+    def verified_exit(ticket: ExecutionTicket, proof: ProcessExitEvidence) -> ExecutionStatus:
+        assert proof.child is not None
+        status = confirm(ticket, proof)
+        receipts.append(ticket)
+        if len(receipts) == 2:
+            raise ConnectionError("synthetic lost writer exit acknowledgement")
+        return status
+
+    monkeypatch.setattr(coordinator.service, "confirm_execution_exit", verified_exit)
     try:
         with TestClient(app) as client:
             headers = {**chunk_headers(), **acquire(client, upload_id)}
@@ -124,6 +136,8 @@ def test_real_api_chunk_and_exact_retry_commit_one_receipt_with_separate_control
                 assert response.status_code == 204
                 assert response.headers["upload-offset"] == "100"
             idle(coordinator)
+            assert len(receipts) == 3 and receipts[1] == receipts[2]
+            assert receipts[0].execution_id != receipts[1].execution_id
             with admission.sessions() as session:
                 row = present(session.get(UploadSessionRow, upload_id))
                 assert row.received_size == 100 and row.chunk_count == 1

@@ -20,6 +20,7 @@ from autplay.application.job_worker import JobLeaseLost
 from autplay.application.music_library import MusicError, MusicLibraryService
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.track_metadata import TrackMetadataService
+from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.discovery import DiscoveryError
 from autplay.domain.dispatch import ingest_priority
 from autplay.domain.jobs import JobKey, RetryableJobError, TerminalJobError
@@ -44,10 +45,12 @@ from .models import (
     RecordingRedirectRow,
     RecordingRow,
     UploadSessionRow,
+    UserAccountRow,
     UserTrackRefRow,
 )
 from .models.resource_admission import ResourceIoExecutionRow
 from .resource_limits import lock_resource_admission
+from .vault_runtime import PostgresVaultRuntime
 
 
 class PostgresInternetAcquisitionRepository:
@@ -486,6 +489,47 @@ class PostgresInternetAcquisitionRepository:
             if result is None:
                 raise TerminalJobError("music_handoff_conflict")
             return result
+
+    def agent_selection(
+        self,
+        claim: AcquisitionClaim,
+        *,
+        published: tuple[UUID, UUID] | None = None,
+    ) -> tuple[Principal, dict[str, object]] | None:
+        """Check the live fence, user and session on both sides of the external pass."""
+        with self._transaction(claim) as (session, source):
+            self._authorize(session, source)
+            account = session.get(UserAccountRow, source.user_id)
+            if (
+                account is None
+                or account.role != "OWNER"
+                or account.status != "ACTIVE"
+                or account.deleted_at is not None
+                or source.candidate_id != source.selected_snapshot.get("candidate_id")
+                or not source.candidate_id.startswith("agent-")
+            ):
+                raise TerminalJobError("source_authorization_unavailable")
+            if source.state == "READY":
+                return None
+            if source.state not in {"QUEUED", "DOWNLOADING"} or source.upload_id is not None:
+                raise TerminalJobError("music_acquisition_unavailable")
+            source.updated_at = self._now(session)
+            source.error_code = None
+            if published is not None:
+                ref, variant = published
+                if (
+                    PostgresVaultRuntime(session).resolve_owner_playback_variant(
+                        source.user_id, ref
+                    )
+                    != variant
+                ):
+                    raise TerminalJobError("agent_publication_missing")
+                source.user_track_ref_id, source.audio_variant_id = ref, variant
+                source.state = "READY"
+                return None
+            source.state = "DOWNLOADING"
+            actor = Principal(source.user_id, source.device_id, UUID(int=0), AccountRole.OWNER)
+            return actor, dict(source.selected_snapshot)
 
     def record_error(self, claim: AcquisitionClaim, error_code: str, *, terminal: bool) -> None:
         with self._transaction(claim) as (session, source):

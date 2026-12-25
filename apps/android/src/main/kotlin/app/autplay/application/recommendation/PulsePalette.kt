@@ -20,13 +20,13 @@ import kotlinx.serialization.json.*
 internal object PulsePalette {
     val qaSnapshotsEnabled = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in
         setOf("app.autplay.qa", "app.autplay.qa.musicshare")
-    private val moods = setOf("fun", "sad", "happy", "calm", "energy", "aggressive", "melancholy", "romance",
+    val moods = setOf("fun", "sad", "happy", "calm", "energy", "aggressive", "melancholy", "romance",
         "sultry", "dreamy", "dark", "hope", "inspiration", "uplift", "positive", "humor", "emotional", "motivation", "mellow")
-    private val activities = setOf("dance", "party", "running", "focus", "workout", "sport", "meditation", "sleep", "wake_up")
-    private val genres = setOf("genre:electronic", "genre:rock", "genre:hip_hop", "genre:pop",
+    val activities = setOf("dance", "party", "running", "focus", "workout", "sport", "meditation", "sleep", "wake_up")
+    val genres = setOf("genre:electronic", "genre:rock", "genre:hip_hop", "genre:pop",
         "genre:classical", "genre:jazz", "other:metal", "other:folk", "other:country", "other:reggae",
         "other:rnb", "other:blues", "other:latin", "other:ambient")
-    private val aliases = mapOf(
+    val aliases = mapOf(
         "melancholic" to "melancholy", "romantic" to "romance", "love" to "romance",
         "sexy" to "sultry", "dream" to "dreamy", "hopeful" to "hope", "inspiring" to "inspiration",
         "uplifting" to "uplift", "funny" to "humor", "motivational" to "motivation", "meditative" to "meditation",

@@ -22,6 +22,14 @@ internal class WaveActivitySignal private constructor(
         private val fields = setOf("id", "session_id", "metadata_revision", "end_reason")
         private val reasons = setOf("MANUAL_NEXT", "AUTO", "SLEEP_TIMER", "ERROR", "EXIT")
 
+        fun fromLocal(
+            origin: String, excluded: Boolean, id: String?, session: String?, revision: Long?, reason: String?,
+        ): WaveActivitySignal? {
+            val wireId = if (id != null && !WaveActivities.isHistoryId(id) &&
+                (id in MueWheel.axes || id in MueWheel.branches)) "genre_other" else id
+            return from(origin, excluded, wireId, session, revision, reason)
+        }
+
         fun from(
             origin: String, excluded: Boolean, id: String?, session: String?, revision: Long?, reason: String?,
         ): WaveActivitySignal? {

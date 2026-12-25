@@ -157,9 +157,9 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val library = database.libraryDao()
         val candidates = library.playbackCandidates(
             profile, binding != null && online, trackIds.size, balanceArtists = true, requireWaveAudio = true,
-            onlyTrackIds = trackIds.toList(),
+            onlyTrackIds = trackIds.toList(), includePlaylist = true,
         )
-        val matching = WheelSelection(genre, database.trackMetadataDao().forTracks(profile, candidates))
+        val matching = database.wheelSelection(profile, genre, candidates)
         val account = binding?.userId?.value ?: database.portableAccountDao().scope(profile)?.accountId ?: profile
         val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
         val ranked = database.rankActivityTracks(profile, genre, matching.order(preferred), now)
@@ -258,7 +258,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val genreRefs = wave.genre?.let { genre ->
             val refs = candidates.map { row -> row.localUserTrackRefId }
                 .filter { mix == null || it in mix.trackIds }
-            WheelSelection(genre, database.trackMetadataDao().forTracks(binding.serverProfileId.value, refs))
+            database.wheelSelection(binding.serverProfileId.value, genre, refs)
         }
         val byRecording = candidates.filter { genreRefs == null || genreRefs.contains(it.localUserTrackRefId) }
             .groupBy { it.recordingId }

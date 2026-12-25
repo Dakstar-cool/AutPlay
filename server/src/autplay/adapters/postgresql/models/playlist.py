@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from sqlalchemy import (
@@ -123,6 +123,29 @@ class PlaylistRow(Base):
         ),
         {"schema": "playlist"},
     )
+
+
+class PlaylistWaveAnalysisRow(Base):
+    __tablename__ = "wave_analysis"
+    __table_args__ = (
+        CheckConstraint("jsonb_typeof(topics) = 'object'", name="wave_analysis_topics_check"),
+        {"schema": "playlist"},
+    )
+    playlist_id: Mapped[UUID] = mapped_column(
+        ForeignKey("playlist.playlist.playlist_id", ondelete="CASCADE"), primary_key=True
+    )
+    name_digest: Mapped[str] = mapped_column(Text)
+    checked_night: Mapped[date | None]
+    input_digest: Mapped[str | None] = mapped_column(Text)
+    signature: Mapped[str | None] = mapped_column(Text)
+    topics: Mapped[dict[str, float]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+
+
+Index(
+    "ix_wave_analysis_due",
+    PlaylistWaveAnalysisRow.checked_night.nulls_first(),
+    PlaylistWaveAnalysisRow.playlist_id,
+)
 
 
 class PlaylistEntryRow(Base):
@@ -290,6 +313,7 @@ __all__ = (
     "ImportedTrackReferenceRow",
     "PlaylistEntryRow",
     "PlaylistRow",
+    "PlaylistWaveAnalysisRow",
     "SharedPlaylistSnapshotRow",
     "SmartPlaylistRuleRow",
 )

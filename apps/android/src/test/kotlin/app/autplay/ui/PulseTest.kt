@@ -31,17 +31,18 @@ class PulseTest {
         }
     }
 
-    @Test fun sharedTagsAreDisplayOnlyAndLoseUnsupportedAssociations() {
+    @Test fun onlyCanonicalModelTagsCanFormMixesAndDecorativeAliasesRemainDisplayOnly() {
         var shared: Set<String>? = null
-        fun add(moods: String) {
+        fun add(moods: String, expected: Set<String> = setOf("hip_hop")) {
             val payload = """{"revision":1,"state":"READY","fields":{"genres":["hip-hop"],"moods":[$moods]}}"""
             val tags = HomeWheelRanking.mixTags(payload)
-            assertEquals(setOf("hip_hop"), tags)
+            assertEquals(expected, tags)
+            assertFalse("mue:dreamy+meditation+genre:hip_hop" in tags)
             val card = TrackMetadata.decode(Json.parseToJsonElement(payload).jsonObject)
             val labels = PulsePalette.labels(card, null).filterTo(mutableSetOf()) { "genre:hip_hop" in it.split('+') }
             shared = shared?.intersect(labels) ?: labels
         }
-        add("\"dreamy\",\"meditation\"")
+        add("\"dreamy\",\"meditation\"", setOf("hip_hop", "dreamy", "meditation", "mue:meditation+genre:hip_hop"))
         add("\"dream\",\"meditative\"")
         assertTrue("dreamy+meditation+genre:hip_hop" in shared.orEmpty())
         add("\"dream\"")

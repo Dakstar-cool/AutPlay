@@ -1,6 +1,7 @@
 """First-login artist choices belong to the authenticated account."""
 
 from collections.abc import Callable
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
@@ -8,7 +9,15 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from autplay.adapters.postgresql.artist_onboarding import ArtistOnboarding
+from autplay.adapters.postgresql.playlist_themes import playlist_snapshot
 from autplay.runtime.http import ApiError
+
+
+class PlaylistProofs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    titles: dict[UUID, Annotated[str, Field(pattern="^[a-f0-9]{64}$")]] = Field(
+        min_length=1, max_length=100
+    )
 
 
 class BrowseArtists(BaseModel):
@@ -67,6 +76,11 @@ def artist_onboarding_router(
     @router.get("/wheel-profile")
     def wheel_profile(request: Request) -> JSONResponse:
         return JSONResponse(service.wheel_profile(request.state.principal.user_id), headers=headers)
+
+    @router.post("/playlist-themes")
+    def playlist_themes(request: Request, body: PlaylistProofs) -> JSONResponse:
+        topics = playlist_snapshot(service.sessions, request.state.principal.user_id, body.titles)
+        return JSONResponse({"playlists": topics}, headers=headers)
 
     @router.get("/preferences")
     def preferences(request: Request) -> JSONResponse:

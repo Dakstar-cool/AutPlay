@@ -551,6 +551,28 @@ WHERE job_id=:job_id
         )
         return ResourceWaitTransition.DEFERRED
 
+    def defer_for_agent(self, fence: LeaseFence) -> ResourceWaitTransition:
+        cancelled = self._lock_active_lease(fence)
+        if cancelled is None:
+            return ResourceWaitTransition.LOST_LEASE
+        if cancelled:
+            self._finish(
+                fence, outcome=JobAttemptOutcome.CANCELLED, state=JobState.CANCELLED, error=None
+            )
+            return ResourceWaitTransition.CANCELLED
+        self._finish(
+            fence,
+            outcome=JobAttemptOutcome.RESOURCE_WAIT,
+            state=JobState.RETRY_WAIT,
+            error=None,
+            retry_delay=timedelta(seconds=10),
+        )
+        self._session.execute(
+            text("UPDATE jobs.job SET resource_wait_count=resource_wait_count+1 WHERE job_id=:job"),
+            {"job": fence.job_id},
+        )
+        return ResourceWaitTransition.DEFERRED
+
     def defer_for_ingest(self, fence: LeaseFence, upload_id: UUID) -> ResourceWaitTransition:
         """Wait for this acquisition's sealed upload without polling or burning attempts."""
         cancelled = self._lock_active_lease(fence)

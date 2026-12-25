@@ -227,7 +227,9 @@ def _soundcloud_version(info: dict[str, Any], artist: str, title: str) -> bool:
     return True
 
 
-def _bandcamp_search(artist: str, title: str, proxy_url: str | None = None) -> list[dict[str, Any]]:
+def _bandcamp_search(
+    artist: str, title: str, proxy_url: str | None = None, *, timeout: float = 15
+) -> list[dict[str, Any]]:
     # This public search endpoint avoids interpreting the HTML search interstitial as a miss.
     with requests.Session() as session:
         session.trust_env = False
@@ -236,8 +238,12 @@ def _bandcamp_search(artist: str, title: str, proxy_url: str | None = None) -> l
         try:
             with session.post(
                 "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic",
-                json={"search_text": f"{artist} {title}", "search_filter": "t", "full_page": True},
-                timeout=(10, 15),
+                json={
+                    "search_text": f"{artist} {title}".strip(),
+                    "search_filter": "t",
+                    "full_page": True,
+                },
+                timeout=(min(10, timeout), timeout),
                 stream=True,
                 allow_redirects=False,
             ) as response:
@@ -269,6 +275,7 @@ def _bandcamp_search(artist: str, title: str, proxy_url: str | None = None) -> l
                 "ie_key": "Bandcamp",
                 "artist": row.get("band_name"),
                 "track": row.get("name"),
+                "duration": row.get("duration"),
                 "webpage_url": row.get("item_url_path"),
             }
         )

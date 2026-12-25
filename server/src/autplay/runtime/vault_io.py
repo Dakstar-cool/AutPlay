@@ -38,6 +38,7 @@ from autplay.domain.resource_execution import (
     ExecutionState,
     ExecutionStatus,
     ExecutionTicket,
+    ExitKind,
     ProcessIdentity,
 )
 from autplay.domain.vault import StorageOperationError
@@ -50,13 +51,13 @@ _LOG = logging.getLogger(__name__)
 _DOWNLOAD_START_GRACE = 0.2
 
 
-def retry_upload_conflict[T](
+def retry_transfer_conflict[T](
     action: Callable[[], T],
     *,
     busy_code: str,
     pause: Callable[[float], object] = sleep,
 ) -> T:
-    """Bridge the short gap between a chunk's 204 and confirmed writer exit.
+    """Bridge the gap between a completed chunk or range and confirmed I/O exit.
 
     Call only for a pre-mutation guard in a fresh transaction. Never hold a
     transaction during backoff or replay a body, a write or an unknown outcome.
@@ -142,7 +143,9 @@ class VaultIoSession:
         self.deadline = ResourceIoDeadline(monotonic())
         self._coordinator, self._actor = coordinator, actor
         self._fence, self._resource_type, self._target_id = fence, resource_type, target_id
-        self._playback_start_retry = resource_type == "PLAY_INSTANCE"
+        self._stream_start_retry = resource_type == "PLAY_INSTANCE" or (
+            resource_type == "DOWNLOAD_INTENT" and isinstance(actor, Principal)
+        )
         self._tree_factory, self._launch = tree_factory, launch
         self._permit: IoPermit | None = None
         self._child: RetainedVaultProcess | None = None
@@ -243,18 +246,19 @@ class VaultIoSession:
         try:
             return action()
         except (DBAPIError, PoolTimeout) as error:
-            if not self._playback_start_retry:
+            if not self._stream_start_retry:
                 raise
             if isinstance(error, DBAPIError):
                 if error.connection_invalidated or getattr(error.orig, "sqlstate", None) != "55P03":
                     raise
-                event = "playback_start_lock_retry"
+                cause = "lock"
             else:
-                event = "playback_start_pool_retry"
+                cause = "pool"
             # Pool checkout failed before SQL ran, or PostgreSQL aborted the
             # transaction. Unknown outcomes still use retained reconciliation.
-            self._playback_start_retry = False
-        _LOG.info(event, extra={"component": phase})
+            self._stream_start_retry = False
+        purpose = "playback" if self._resource_type == "PLAY_INSTANCE" else "download"
+        _LOG.info(f"{purpose}_start_{cause}_retry", extra={"component": phase})
         self._stop.wait(0.05)
         self.deadline.check()
         return action()
@@ -267,8 +271,12 @@ class VaultIoSession:
                 self._actor, self._fence, self._target_id, resource_type=self._resource_type
             )
 
-        if self._resource_type == "UPLOAD_INTENT" and isinstance(self._actor, Principal):
-            self._permit = retry_upload_conflict(
+        # A client can request its next range before the previous reader's permit
+        # closes. Retry only the pre-I/O guard, rechecking ownership on each attempt.
+        if self._resource_type in ("UPLOAD_INTENT", "DOWNLOAD_INTENT") and isinstance(
+            self._actor, Principal
+        ):
+            self._permit = retry_transfer_conflict(
                 lambda: self._startup_transaction("open_io", open_permit),
                 busy_code="resource_io_busy",
                 pause=self._stop.wait,
@@ -451,6 +459,28 @@ class VaultIoSession:
             service.close_io(self._permit)
             return True
         child = self._child
+        # A successful HTTP command may have already reaped its reader or
+        # writer. Wait for the worker (including any transaction) to finish
+        # before acknowledging the exact registered child. An idempotent PATCH
+        # can leave an unused writer to be terminated. Report its actual exit
+        # code; the exit itself never proves a chunk was committed.
+        command = self._pending
+        if (
+            isinstance(self._actor, Principal)
+            and self._registered.done()
+            and command is not None
+            and command.done()
+            and not command.cancelled()
+            and command.exception() is None
+        ):
+            if not self._worker_done.done():
+                return False
+            proof = child.exit_evidence(self.registered.child)
+            if proof is not None and proof.kind == ExitKind.PROCESS_EXIT:
+                status = service.confirm_execution_exit(child.ticket, proof)
+                service.close_io(self._permit)
+                self._coordinator.supervisor.forget(child, status)
+                return True
         sealed = child.seal_without_spawn()
         if not self._worker_started and sealed and not self._worker_done.done():
             self._worker_done.set_result(None)

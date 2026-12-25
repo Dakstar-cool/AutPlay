@@ -3,6 +3,7 @@ package app.autplay
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.Json
 import app.autplay.application.recommendation.WheelSeeds
+import app.autplay.application.recommendation.PlaylistAnalysis
 import app.autplay.ui.AutPlayDialog
 import app.autplay.ui.LibrarySearchCategory
 
@@ -1547,8 +1548,9 @@ private fun OfflineLibraryScreen(
             }
         }
     }
+    val collectionPreferences = rememberCollectionPreferences(context, binding?.userId?.value ?: settings.portableAccountId, activeProfileId)
     val homeContent = homeFeedContent(context, view, settings.m5Binding?.bindingCommitId, coreBindingKey,
-        binding, activeHomeFeed, homeRetryNonce, presentationResults, libraryReleases,
+        binding, activeHomeFeed, homeRetryNonce, presentationResults, libraryReleases, collectionPreferences.favorites,
         searchingWaves = destination == UiDestination.Library && searchCategory == LibrarySearchCategory.Wave)
     val personalWaveRoomState by (waveCoordinator?.uiState ?: flowOf(app.autplay.application.wave.WaveUiState()))
         .collectAsState(initial = app.autplay.application.wave.WaveUiState())
@@ -1681,7 +1683,6 @@ private fun OfflineLibraryScreen(
         coreProductState.selectDetail(target)
         navigation.openLibraryDetail()
     }
-    val collectionPreferences = rememberCollectionPreferences(context, binding?.userId?.value ?: settings.portableAccountId, activeProfileId)
     fun openCoreCollection(section: LibrarySection, stableId: String) {
         collectionPreferences.detail(section, stableId)?.let(::openCoreDetail)
     }
@@ -3015,10 +3016,12 @@ private fun homeFeedContent(
     context: android.content.Context, view: String, commit: String?, coreBindingKey: String,
     binding: ClientEventBinding?, activeHomeFeed: HomeFeed?, homeRetryNonce: Boolean, presentationResults: Map<String, RecommendationPresentationResult>,
     libraryReleases: List<CoreReleaseSummary>,
+    favorites: List<app.autplay.data.local.CollectionPreferenceEvent>,
     searchingWaves: Boolean,
 ): HomeFeedContent {
     val wheelOwner = homeWheelOwner(coreBindingKey, binding, commit)
     val followedReleases = rememberFollowedReleases(context, binding, view == "Home", homeRetryNonce)
+    val likedReleases = rememberLikedArtistReleases(context, binding, favorites, view == "Home", homeRetryNonce)
     val catalogueReleases = rememberHomeCatalogueReleases(
         context, binding, activeHomeFeed?.releaseArtists.orEmpty(), view == "Home", homeRetryNonce,
     )
@@ -3047,6 +3050,30 @@ private fun homeFeedContent(
                 }
         }
     }
+    LaunchedEffect(view, wheelOwner, coreBindingKey, searchingWaves, homeRetryNonce) {
+        // M04 requires a server with playlist analysis. Keep the rollout pilot separate from local M03.
+        if (!BuildConfig.DEBUG || BuildConfig.APPLICATION_ID !in setOf("app.autplay.qa", "app.autplay.qa.musicshare")) {
+            return@LaunchedEffect
+        }
+        if ((view == "Home" || searchingWaves) && binding != null && binding.serverProfileId.value == coreBindingKey) {
+            val database = AutPlayRuntime.database(context)
+            val network = networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java))
+            combine(network, PlaylistAnalysis.titles(database, coreBindingKey)) { online, titles ->
+                if (online) titles else emptyMap()
+            }.distinctUntilChanged().collectLatest { titles ->
+                if (titles.isEmpty()) return@collectLatest
+                while (true) {
+                    try {
+                        PlaylistAnalysis.refresh(database, coreBindingKey, titles) { proof ->
+                            AutPlayRuntime.serverFeatures(context, binding).playlistThemes(proof)
+                        }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { /* Offline or older Sona. M03 remains available. */ }
+                    delay(60 * 60_000L)
+                }
+            }
+        }
+    }
     LaunchedEffect(view, wheelOwner, coreBindingKey) {
         if (view == "Home") app.autplay.application.library.TrackMetadataRepository(context).refreshLegacyTags(coreBindingKey)
     }
@@ -3054,8 +3081,8 @@ private fun homeFeedContent(
         if (view == "Home" || searchingWaves) {
             val database = AutPlayRuntime.database(context)
             val changes = database.invalidationTracker.createFlow(
-                "library_entry", "user_track_ref", "track_metadata_projection",
-                "user_track_preference", "local_audio_state", "download_intent", "listening_event",
+                "library_entry", "user_track_ref", "track_metadata_projection", "playlist", "playlist_entry",
+                "user_track_preference", "local_audio_state", "download_intent", "listening_event", "wave_suitability",
                 "portable_account_record", "portable_account_scope", "portable_listening_alias",
             )
             val connection = if (coreBindingKey == LEGACY_PROFILE_ID) flowOf(false)
@@ -3075,7 +3102,7 @@ private fun homeFeedContent(
         }
     }
     val wheelOrder = remember(wheelHour, wheelSuggestions) {
-        app.autplay.application.recommendation.HomeWheelRanking.ring(wheelHour, wheelSuggestions.weights, wheelSuggestions.mixes.keys, wheelSuggestions.taste)
+        app.autplay.application.recommendation.MueWheel.roots(wheelHour, wheelSuggestions)
     }
     val homeRecommendationSectionLabel = stringResource(R.string.home_recommendations)
     val homeRecommendations = activeHomeFeed?.recommendationSections.orEmpty().flatMap { (section, items) ->
@@ -3109,5 +3136,6 @@ private fun homeFeedContent(
             app.autplay.application.recommendation.isWeeklyArtistRelease(it.artistName, it.releaseDateText, artists, releaseDay)
         }.distinctBy(CoreReleaseSummary::stableId).sortedByDescending { it.releaseDateText }
     }
-    return HomeFeedContent(visit, mergeHomeWeeklyReleases(homeReleases, catalogueReleases, followedReleases, libraryReleases), homeRecommendations, wheelOrder, wheelSuggestions)
+    return HomeFeedContent(visit, mergeHomeWeeklyReleases(homeReleases, catalogueReleases, followedReleases,
+        libraryReleases, likedReleases), homeRecommendations, wheelOrder, wheelSuggestions)
 }
