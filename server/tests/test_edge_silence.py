@@ -8,12 +8,11 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from mutagen import File as open_audio_tags
-
 from autplay.adapters.media import edge_silence
 from autplay.adapters.media.tools import SubprocessExecutableRunner
 from autplay.adapters.media.track_metadata import FfmpegMetadataReader
 from autplay.domain.vault import MediaToolTimeoutError
+from mutagen import File as open_audio_tags
 
 RATE = 16000
 TOOLS = pytest.mark.skipif(

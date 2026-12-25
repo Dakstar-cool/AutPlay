@@ -12,10 +12,6 @@ from uuid import UUID, uuid4
 
 import pytest
 import rfc8785
-from cryptography.hazmat.primitives.asymmetric import ec
-from sqlalchemy import create_engine, select, text
-from sqlalchemy.orm import Session, sessionmaker
-
 from autplay.adapters.postgresql.models import (
     BootstrapSessionRow,
     BootstrapSnapshotItemRow,
@@ -38,6 +34,9 @@ from autplay.domain.recommendations import (
     RecommendationSurface,
 )
 from autplay.entrypoints.composition import build_recommendation_service
+from cryptography.hazmat.primitives.asymmetric import ec
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.orm import Session, sessionmaker
 
 
 def _principal(session: Session, name: str) -> Principal:
@@ -239,9 +238,8 @@ def test_v1_bind_and_push_complete_when_bind_waits_for_the_push_cursor(
     """
     from time import monotonic
 
-    from sqlalchemy import event as sql_events
-
     from autplay.adapters.postgresql.models import DeviceEventInboxRow, IdempotencyRecordRow
+    from sqlalchemy import event as sql_events
 
     engine = create_engine(
         database_url,

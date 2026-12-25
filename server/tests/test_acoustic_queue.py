@@ -5,14 +5,22 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+from autplay.adapters.media.recording_audit import Edition
 from autplay.adapters.postgresql.recording_reference import _validated, evidence
-from autplay.domain.recording_evidence import assess, check_version, reference_bitrate, screen
+from autplay.domain.recording_evidence import (
+    Document,
+    assess,
+    check_version,
+    reference_bitrate,
+    screen,
+)
+from autplay.domain.vault import MediaValidationError
 from autplay.entrypoints import acoustic_queue
-from autplay.entrypoints.acoustic_queue import Edition, Worker, run
+from autplay.entrypoints.acoustic_queue import Worker, run
 from sqlalchemy.exc import SQLAlchemyError
 
 
-def sample():
+def sample() -> tuple[Document, set[str], dict[str, Document]]:
     mbid, work, group = [str(uuid4()) for _ in range(3)]
     code = "USAA12312345"
     row = dict(id=mbid, artists=["Artist"], title="Song", duration=180, isrcs=[code])
@@ -53,7 +61,7 @@ def sample():
     return job, {code}, {"recording": doc, "work": reverse}
 
 
-def test_inconclusive_and_mixed_credits_do_not_veto():
+def test_inconclusive_and_mixed_credits_do_not_veto() -> None:
     job, _, _ = sample()
     hit = job["matches"][0]
     row = hit["recordings"][0]
@@ -73,7 +81,7 @@ def test_inconclusive_and_mixed_credits_do_not_veto():
 @pytest.mark.parametrize(
     "reason", ["cover", "reverse", "version", "duration", "ambiguous", "missing", "rival"]
 )
-def test_do_not_promote_ambiguous_evidence(reason):
+def test_do_not_promote_ambiguous_evidence(reason: str) -> None:
     job, codes, docs = sample()
     if reason == "cover":
         docs["recording"]["relations"][0]["attributes"] = ["cover"]
@@ -96,7 +104,7 @@ def test_do_not_promote_ambiguous_evidence(reason):
         assert result["status"] == "cover"
 
 
-def test_binding(tmp_path: Path):
+def test_binding(tmp_path: Path) -> None:
     job, codes, docs = sample()
     sha = "a" * 64
     result = assess(job, codes, lambda k, _: docs[k])
@@ -118,7 +126,9 @@ def test_binding(tmp_path: Path):
     root.mkdir()
     path = root / (sha + ".json")
     path.write_text(json.dumps(record))
-    assert evidence(tmp_path, sha, "Artist", "Song")["isrc"] in codes
+    bound = evidence(tmp_path, sha, "Artist", "Song")
+    assert bound is not None
+    assert bound["isrc"] in codes
     assert not evidence(tmp_path, sha, "Different", "Song")
     for changed in (
         {"sha256": "b" * 64},
@@ -133,7 +143,7 @@ def test_binding(tmp_path: Path):
         assert not evidence(tmp_path, sha, "Artist", "Song")
 
 
-def test_decision_unlinked_before_request_is_not_resubmitted(tmp_path: Path):
+def test_decision_unlinked_before_request_is_not_resubmitted(tmp_path: Path) -> None:
     exchange = tmp_path / "exchange"
     folder = exchange / "candidate-abcdefgh"
     folder.mkdir(parents=True)
@@ -147,7 +157,7 @@ def test_decision_unlinked_before_request_is_not_resubmitted(tmp_path: Path):
     assert (folder / "claimed.json").exists()
 
 
-def stored():
+def stored() -> Document:
     return dict(
         artist="Artist",
         title="Song",
@@ -159,14 +169,16 @@ def stored():
     )
 
 
-def test_vault_reuse_requires_exact_evidence():
-    def valid(proof, payload=b"AQ" + b"x" * 100):
+def test_vault_reuse_requires_exact_evidence() -> None:
+    def valid(proof: Document, payload: bytes | None = b"AQ" + b"x" * 100) -> Document | None:
         return _validated(
             payload, {"recording_reference": proof}, "a" * 64, "Artist", "Song", 180000
         )
 
     proof = stored()
-    assert valid(proof)["isrc"] == proof["isrc"]
+    validated = valid(proof)
+    assert validated is not None
+    assert validated["isrc"] == proof["isrc"]
     for fields in (
         {"score": 0.96},
         {"title": "Song (Live)"},
@@ -184,11 +196,11 @@ def test_vault_reuse_requires_exact_evidence():
 @pytest.mark.parametrize(
     "case", ["reused", "missing", "disabled", "offline", "catalog", "tags", "cover"]
 )
-def test_lookup_before_decoding(monkeypatch, tmp_path, case):
+def test_lookup_before_decoding(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str) -> None:
     song = tmp_path / "file"
     song.write_bytes(b"test")
     proof = stored()
-    job = dict(artist="Artist", title="Song", sha256=proof["sha256"], seconds=180)
+    job: Document = dict(artist="Artist", title="Song", sha256=proof["sha256"], seconds=180)
     worker = Worker.__new__(Worker)
     worker.vault = None if case == "disabled" else Mock()
     worker.editions = (
@@ -197,7 +209,8 @@ def test_lookup_before_decoding(monkeypatch, tmp_path, case):
         else [Edition("Artist", "Song", "Album", 180, proof["isrc"], "catalog")]
     )
     worker.keys = (Mock(), Mock())
-    worker.api = Mock()
+    api = Mock()
+    worker.api = api
     worker.next_lookup = 0
     expected = proof | {"fingerprint": "AQstored"}
     lookup = Mock(return_value=None if case == "missing" else expected)
@@ -214,15 +227,15 @@ def test_lookup_before_decoding(monkeypatch, tmp_path, case):
         assert job["fingerprint"] == "AQstored"
         assert job["vault_proof"]["mbid"] == proof["mbid"]
         fingerprint.assert_not_called()
-        worker.api.acoustid_matches.assert_not_called()
+        api.acoustid_matches.assert_not_called()
     else:
         assert "vault_proof" not in job
         fingerprint.assert_called_once_with(song)
-        worker.api.acoustid_matches.assert_called_once()
+        api.acoustid_matches.assert_called_once()
         assert job.get("vault_unavailable", False) == (case == "offline")
 
 
-def test_corrupt_exchange_never_reaches_vault(tmp_path):
+def test_corrupt_exchange_never_reaches_vault(tmp_path: Path) -> None:
     worker = Worker.__new__(Worker)
     worker.state = tmp_path
     (tmp_path / "pending").mkdir()
@@ -240,7 +253,9 @@ def test_corrupt_exchange_never_reaches_vault(tmp_path):
     ("counts", "decision"),
     [((6, 3), "wrong_version"), ((2, 4), "wrong_version"), ((8, 1), "review"), ((2, 3), "review")],
 )
-def test_unidentified_audio_needs_both_edges(monkeypatch, counts, decision):
+def test_unidentified_audio_needs_both_edges(
+    monkeypatch: pytest.MonkeyPatch, counts: tuple[int, int], decision: str
+) -> None:
     worker = Worker.__new__(Worker)
     worker.editions = []
     job, _, _ = sample()
@@ -252,11 +267,11 @@ def test_unidentified_audio_needs_both_edges(monkeypatch, counts, decision):
 
 
 @pytest.mark.parametrize("case", ["title", "version", "requested", "matched", "album", "offline"])
-def test_live_labels_and_protected_versions(monkeypatch, case):
+def test_live_labels_and_protected_versions(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     job, _, docs = sample()
     worker = Worker.__new__(Worker)
     worker.editions = []
-    worker.lookup = lambda kind, _: docs[kind]
+    monkeypatch.setattr(worker, "lookup", lambda kind, _: docs[kind])
     if case != "matched":
         job["matches"] = []
     if case == "requested":
@@ -264,7 +279,7 @@ def test_live_labels_and_protected_versions(monkeypatch, case):
         job["tags"] = {"version": "Live"}
     elif case != "offline":
         job["tags"] = {case: "Live" if case == "version" else "Song (Live)"}
-    check = Mock(side_effect=acoustic_queue.MediaValidationError())
+    check = Mock(side_effect=MediaValidationError())
     monkeypatch.setattr(acoustic_queue, "inspect_audience", check)
     decision = worker._screen(job, Path("audio"))
     if case in ("title", "version"):
@@ -275,7 +290,7 @@ def test_live_labels_and_protected_versions(monkeypatch, case):
 
 
 @pytest.mark.parametrize("reason", ["performance", "note", "title", "vault"])
-def test_live_rejected_before_publication(reason):
+def test_live_rejected_before_publication(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
     job, _, docs = sample()
     doc = docs["recording"]
     if reason == "note":
@@ -289,13 +304,14 @@ def test_live_rejected_before_publication(reason):
         job.update(matches=[], vault_proof={"mbid": doc["id"]})
     worker = Worker.__new__(Worker)
     worker.editions = []
-    worker.lookup = Mock(return_value=doc)
+    lookup = Mock(return_value=doc)
+    monkeypatch.setattr(worker, "lookup", lookup)
     assert worker._screen(job) == "wrong_version"
     assert job["version_check"] == "live"
-    worker.lookup.assert_called_once_with("recording", doc["id"])
+    lookup.assert_called_once_with("recording", doc["id"])
 
 
-def test_concert_ambiguity_and_explicit_requests():
+def test_concert_ambiguity_and_explicit_requests() -> None:
     job, codes, docs = sample()
     doc = docs["recording"]
     doc["relations"][0]["attributes"] = ["live"]
@@ -311,7 +327,7 @@ def test_concert_ambiguity_and_explicit_requests():
     assert lookup.call_count == 1
 
 
-def test_version_failures_do_not_become_a_positive_match():
+def test_version_failures_do_not_become_a_positive_match() -> None:
     job, codes, docs = sample()
     doc = docs["recording"]
     doc["releases"][0]["title"] = "Live at the Arena"
@@ -328,11 +344,11 @@ def test_version_failures_do_not_become_a_positive_match():
     "bps,expected",
     [(None, False), (True, False), (96000, False), (191999, False), (192000, True), (320000, True)],
 )
-def test_reference_bitrate_threshold(bps, expected):
+def test_reference_bitrate_threshold(bps: int | None, expected: bool) -> None:
     assert reference_bitrate(bps) is expected
 
 
-def test_duration_requires_one_official_recording_close_to_both_timings():
+def test_duration_requires_one_official_recording_close_to_both_timings() -> None:
     from autplay.domain.recording_evidence import duration_evidence
 
     job, _, docs = sample()
@@ -350,7 +366,7 @@ def test_duration_requires_one_official_recording_close_to_both_timings():
         sha256=job["sha256"],
         score=0.99,
     )
-    for bad in (
+    invalid_recordings: tuple[Document, ...] = (
         {"length": 180500},
         {"length": 179000},
         {"length": None},
@@ -360,16 +376,18 @@ def test_duration_requires_one_official_recording_close_to_both_timings():
         {"disambiguation": "live"},
         {"artist-credit": [{"artist": {"name": "Bliss"}}]},
         {"relations": [dict(doc["relations"][0], attributes=["cover"])]},
-    ):
+    )
+    for bad in invalid_recordings:
         assert duration_evidence(job, expected, Mock(return_value=doc | bad)) is None
     assert duration_evidence(job, 182.3, lookup) is None
     assert duration_evidence(job, 179, lookup) is None
-    for diff in (
+    invalid_jobs: tuple[Document, ...] = (
         {"provider": "soundcloud"},
         {"tags": {"isrc": "GBXXX9912345"}},
         {"version_check": "requested_live"},
         {"matches": []},
-    ):
+    )
+    for diff in invalid_jobs:
         assert duration_evidence(job | diff, expected, lookup) is None
     group = job["matches"][0]
     group["score"] = 0.9899

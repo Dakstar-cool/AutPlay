@@ -13,7 +13,6 @@ from uuid import uuid4
 
 import httpx2
 import pytest
-
 from autplay.adapters.popular_release_sources import (
     PopularReleaseSources,
     ReleaseCredentials,

@@ -3,7 +3,6 @@
 from dataclasses import replace
 
 import pytest
-
 from autplay.application.mue_ranking import WaveRecording, rank_wave
 from autplay.application.mue_shadow import MusicShadowPolicy
 

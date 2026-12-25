@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
 from autplay.adapters.postgresql.models import (
     AudioFingerprintRow,
     AudioVariantRow,
@@ -18,8 +21,6 @@ from autplay.domain.import_identity import normalize_text
 from autplay.domain.music_variations import cover_evidence, variation_kind
 from autplay.domain.recording_evidence import MIN_SCORE, reference_bitrate
 from autplay.domain.recording_upgrade import Audio, compare
-from sqlalchemy import select, text
-from sqlalchemy.orm import Session
 
 POLICY = "acquisition-verified-upload-v1"
 

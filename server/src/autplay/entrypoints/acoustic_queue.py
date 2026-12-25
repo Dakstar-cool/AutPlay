@@ -18,6 +18,10 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
 from autplay.adapters.media.recording_audit import (
     MAX_SECONDS,
     Edition,
@@ -42,9 +46,6 @@ from autplay.domain.recording_evidence import (
 from autplay.domain.vault import MediaValidationError
 from autplay.ports.track_metadata import MetadataProviderError
 from autplay.runtime.settings import audit_acoustid_keys, load_worker_settings
-from sqlalchemy import Engine, create_engine
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
 
 
 def _write(path: Path, value: Document) -> None:

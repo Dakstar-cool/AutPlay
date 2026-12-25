@@ -4,7 +4,6 @@ from dataclasses import replace
 from math import inf, nan
 
 import pytest
-
 from autplay.application.mue_shadow import MusicShadow, MusicShadowPolicy, Scores
 from autplay.domain.enrichment import MAX_TAGS, validate_tag_scores
 

@@ -9,7 +9,6 @@ from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 import pytest
-
 from autplay.adapters.popular_release_sources import ReleaseScan
 from autplay.application.acquisition_control import DIRECT_HTTP_SOURCES, AcquisitionControlService
 from autplay.application.internet_music import INTERNET_ACQUIRE_JOB

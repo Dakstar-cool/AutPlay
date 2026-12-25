@@ -8,7 +8,6 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
-
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError
 from autplay.application.search_bar import LABELS, ranked_tracks

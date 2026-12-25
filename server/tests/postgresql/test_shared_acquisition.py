@@ -9,8 +9,6 @@ from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
-
 from autplay.adapters.postgresql.internet_acquisition import PostgresInternetAcquisitionRepository
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
 from autplay.adapters.postgresql.models import (
@@ -41,6 +39,7 @@ from autplay.domain.auth import AccountRole
 from autplay.domain.popular_releases import ReleasePolicy, ReleaseSignal, ReleaseTrack
 from autplay.entrypoints.music_http import SelectBody
 from autplay.entrypoints.music_worker import MusicSourceRouter
+from sqlalchemy import select
 
 from .test_acquisition_authority import Provider
 from .test_resource_admission_runtime import AdmissionHarness, admission, present

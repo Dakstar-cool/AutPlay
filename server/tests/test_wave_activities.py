@@ -3,7 +3,6 @@
 from uuid import uuid4
 
 import pytest
-
 from autplay.domain.track_metadata import validate_fields
 from autplay.domain.wave_activities import (
     CHILD_MOOD_IDS,

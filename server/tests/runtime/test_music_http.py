@@ -4,13 +4,12 @@ from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, Request
-from starlette.testclient import TestClient
-
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError
 from autplay.entrypoints.music_http import create_music_router
 from autplay.runtime.http import ApiError, install_error_handlers
+from fastapi import FastAPI, Request
+from starlette.testclient import TestClient
 
 
 def client(*, enabled: bool = True) -> TestClient:

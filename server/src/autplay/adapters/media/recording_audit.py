@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
+
 from autplay.adapters.media.tools import SubprocessExecutableRunner
 from autplay.domain.import_identity import normalize_text
 from autplay.domain.music_variations import cover_evidence
 from autplay.domain.vault import MediaValidationError
-from numpy.typing import NDArray
 
 RATE = 11_025
 MAX_SECONDS = 600
