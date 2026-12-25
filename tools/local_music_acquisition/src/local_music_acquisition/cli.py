@@ -71,7 +71,7 @@ def _parser() -> argparse.ArgumentParser:
         parser.add_argument(f"--{site}-timeout", type=float, default=120.0)
         parser.add_argument(f"--{site}-rights-confirmed", action="store_true")
     parser.add_argument("--soundcloud-client-id-file", type=Path)
-    for provider in ("yt-dlp", "soundcloud", "bandcamp"):
+    for provider in ("yt-dlp", "soundcloud", "bandcamp", "jamendo"):
         parser.add_argument(f"--{provider}-requires-proxy", action="store_true")
     parser.add_argument("--xray-binary", type=Path, default=Path("/usr/local/bin/xray"))
     parser.add_argument("--xray-config", type=Path, default=Path("/usr/local/etc/xray/config.json"))
@@ -170,6 +170,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 or options.yandex_token_file
                 or options.jamendo_client_id_file
                 or options.yt_dlp_requires_proxy
+                or options.jamendo_requires_proxy
             ):
                 raise PlaylistDownloadError("hitmo_soundcloud_provider_conflict")
             options.disable_jamendo = options.disable_yt_dlp = options.enable_soundcloud = True
@@ -213,7 +214,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         xray = None
         if any(
             getattr(options, f"{name}_requires_proxy")
-            for name in ("yt_dlp", "soundcloud", "bandcamp")
+            for name in ("yt_dlp", "soundcloud", "bandcamp", "jamendo")
         ):
             xray = XrayManager(
                 XrayConfig(
@@ -233,6 +234,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     options.jamendo_client_id_file,
                     limit=options.jamendo_limit,
                     timeout_seconds=options.jamendo_timeout,
+                    media_route=xray if options.jamendo_requires_proxy else None,
                     max_bytes=options.max_mib * 1024 * 1024,
                 )
             )

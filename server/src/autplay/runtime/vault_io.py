@@ -466,7 +466,7 @@ class VaultIoSession:
         # code; the exit itself never proves a chunk was committed.
         command = self._pending
         if (
-            isinstance(self._actor, Principal)
+            isinstance(self._actor, (Principal, LocalBridgeClaim))
             and self._registered.done()
             and command is not None
             and command.done()

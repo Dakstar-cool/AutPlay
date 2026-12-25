@@ -18,6 +18,7 @@ from autplay.domain.vault import (
     VaultCapacityError,
     VaultLimits,
 )
+from autplay.domain.vault_rules import BRIDGE_BATCH_CHUNKS
 from autplay.runtime.resource_io_deadline import IoStopped
 
 from .vault_child import ChildProtocolError, decode_document
@@ -59,6 +60,9 @@ class ProcessVaultChunkWriter:
         payload: bytes,
         payload_sha256: Sha256Digest,
     ) -> ChunkWriteResult:
+        batch = len(payload) > self._limits.max_chunk_bytes
+        if len(payload) > self._limits.max_chunk_bytes * BRIDGE_BATCH_CHUNKS:
+            raise UploadLimitError()
         child = self._child
         done = threading.Event()
         watcher = threading.Thread(
@@ -73,7 +77,8 @@ class ProcessVaultChunkWriter:
                 child.go(
                     {
                         "version": 1,
-                        "kind": "UPLOAD",
+                        "kind": "BRIDGE_UPLOAD" if batch else "UPLOAD",
+                        **({"batch_bytes": len(payload)} if batch else {}),
                         "root": str(self._root),
                         "key": key.value,
                         "max_object_bytes": self._limits.max_object_bytes,

@@ -66,7 +66,15 @@ class DirectHttpProvider:
             "POST" if form is not None else "GET",
             url,
             data=form,
-            headers={"Accept": "audio/mpeg,application/octet-stream" if audio else "text/html"},
+            headers={
+                "Accept": (
+                    "audio/mpeg,audio/mp4,application/octet-stream"
+                    if audio and self.name == "zvyki"
+                    else "audio/mpeg,application/octet-stream"
+                    if audio
+                    else "text/html"
+                )
+            },
             timeout=(min(9.1, remaining), min(15, remaining)),
             stream=True,
             allow_redirects=False,
@@ -164,19 +172,27 @@ class DirectHttpProvider:
             raise ProviderFailure(self.name, "attachment_url_rejected")
         return attachment
 
-    def _transfer(self, client: requests.Session, url: str, target: Path, deadline: float) -> str:
+    def _transfer(
+        self, client: requests.Session, url: str, target: Path, deadline: float
+    ) -> tuple[str, str]:
+        delegated = False
         for _ in range(3):
             with self._request(client, url, deadline, audio=True) as response:
                 if response.status_code in _REDIRECTS:
-                    redirect = safe_url(
-                        self.name, response.headers.get("Location", ""), kind="audio"
-                    )
+                    if delegated:
+                        raise ProviderFailure(self.name, "redirect_rejected")
+                    location = response.headers.get("Location", "")
+                    redirect = safe_url(self.name, location, kind="audio")
+                    if not redirect:
+                        redirect = safe_url(self.name, location, kind="attachment_redirect")
+                        delegated = True
                     if not redirect:
                         raise ProviderFailure(self.name, "redirect_rejected")
                     url = redirect
                     continue
                 mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
-                if mime not in {"audio/mpeg", "audio/mp3", "application/octet-stream"}:
+                m4a = self.name == "zvyki" and mime in {"audio/mp4", "audio/x-m4a"}
+                if not m4a and mime not in {"audio/mpeg", "audio/mp3", "application/octet-stream"}:
                     raise ProviderMiss(self.name, "source_format_unsupported")
                 size = response.headers.get("Content-Length")
                 if size is not None and (
@@ -196,7 +212,26 @@ class DirectHttpProvider:
                         digest.update(part)
                 if not count or (size is not None and count != int(size)):
                     raise ProviderFailure(self.name, "incomplete_attachment")
-                return digest.hexdigest()
+                with target.open("rb") as media:
+                    prefix = media.read(12)
+                mp4 = prefix[4:8] == b"ftyp" and prefix[8:12] in {
+                    b"M4A ",
+                    b"isom",
+                    b"mp42",
+                    b"mp41",
+                }
+                if m4a or mp4:
+                    if not mp4 or not (
+                        m4a or (self.name == "zvyki" and mime == "application/octet-stream")
+                    ):
+                        raise ProviderMiss(self.name, "source_format_unsupported")
+                    return digest.hexdigest(), ".m4a"
+                if not (
+                    prefix.startswith(b"ID3")
+                    or (len(prefix) >= 2 and prefix[0] == 255 and prefix[1] & 224 == 224)
+                ):
+                    raise ProviderMiss(self.name, "source_format_unsupported")
+                return digest.hexdigest(), ".mp3"
         raise ProviderFailure(self.name, "redirect_limit")
 
     def acquire(self, item: PlaylistItem, output_directory: Path) -> AcquiredArtifact:
@@ -222,8 +257,10 @@ class DirectHttpProvider:
                     dir=output_directory, prefix=".http-"
                 ) as directory:
                     path = Path(directory) / "track.mp3"
-                    digest = self._transfer(client, url, path, deadline)
-                    if not _looks_like_audio(path):
+                    digest, extension = self._transfer(client, url, path, deadline)
+                    if extension == ".m4a":
+                        path = path.rename(path.with_suffix(extension))
+                    elif not _looks_like_audio(path):
                         raise ProviderMiss(self.name, "source_format_unsupported")
                     duration = audio_duration(path, expected_seconds=selected.seconds)
                     if abs(duration - selected.seconds) > 2:
@@ -232,7 +269,7 @@ class DirectHttpProvider:
                     check_recording(
                         path, duration, item.expected_duration_seconds, full_decode=True
                     )
-                    _publish_exclusive(path, output_directory, digest + ".mp3")
+                    _publish_exclusive(path, output_directory, digest + extension)
         except (ProviderMiss, ProviderFailure):
             raise
         except RecordingMismatch as error:

@@ -756,17 +756,35 @@ class _AdmittedVaultHttpService:
                     minimum_free_bytes=self._minimum_free_bytes,
                 ),
             )
-            result = service.append(
-                _vault_principal(command.principal),
-                command.upload_id,
-                offset=command.offset,
-                chunk_index=command.chunk_index,
-                payload=command.payload,
-                payload_sha256=Sha256Digest(bytes.fromhex(command.payload_sha256)),
-            )
             actor = io.actor
             if not isinstance(actor, (Principal, LocalBridgeClaim)):
                 raise ResourceAdmissionError("resource_purpose_mismatch")
+            principal = _vault_principal(command.principal)
+            digest = Sha256Digest(bytes.fromhex(command.payload_sha256))
+            if isinstance(actor, LocalBridgeClaim) and len(command.payload) > info.chunk_size:
+                if (
+                    actor.user_id != principal.user_id
+                    or actor.device_id != principal.device_id
+                    or info.chunk_size != self._limits.max_chunk_bytes
+                ):
+                    raise ResourceAdmissionError("resource_purpose_mismatch")
+                result = service.append_bridge_batch(
+                    principal,
+                    info,
+                    offset=command.offset,
+                    chunk_index=command.chunk_index,
+                    payload=command.payload,
+                    payload_sha256=digest,
+                )
+            else:
+                result = service.append(
+                    principal,
+                    command.upload_id,
+                    offset=command.offset,
+                    chunk_index=command.chunk_index,
+                    payload=command.payload,
+                    payload_sha256=digest,
+                )
             unit.commit_admitted_upload(actor, command.upload_id, stopped=io.deadline.stopped)
         return result.next_offset
 

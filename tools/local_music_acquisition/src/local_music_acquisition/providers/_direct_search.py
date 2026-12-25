@@ -87,6 +87,22 @@ def safe_url(source: str, link: str, *, kind: str) -> str | None:
             return None
         host = parsed.netloc
         same = host == urlsplit(ORIGINS[source]).hostname
+        if kind == "attachment_redirect":
+            # Only an actual download response may delegate to a storage host.
+            # Never accept it as a search result, a page, or a redirect chain.
+            if (
+                not raw.scheme
+                or parsed.query
+                or "%" in path
+                or path.count("/") != parsed.path.count("/")
+                or not path.lower().endswith(".mp3")
+            ):
+                return None
+            if source == "morsmusic" and host == "deliciouscranberry.com":
+                return url if re.fullmatch(r"/load/[^/]+/[^/]+", path) else None
+            if source == "zvukofon" and re.fullmatch(r"nc[1-9][0-9]?\.deliciouspumpkin\.com", host):
+                return url if re.fullmatch(r"/[^/]+/get/[^/]+/[^/]+/[^/]+", path) else None
+            return None
         if kind == "search":
             prefixes = {
                 "zvyki": "/search/",

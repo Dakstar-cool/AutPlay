@@ -159,7 +159,7 @@ if [[ -n "${ACQUISITION_PROXY_PROVIDERS:-}" ]]; then
     for provider in "${proxy_providers[@]}"; do
         case "$provider" in
             yt_dlp|yt-dlp) options+=(--yt-dlp-requires-proxy) ;;
-            soundcloud|bandcamp) options+=("--$provider-requires-proxy") ;;
+            soundcloud|bandcamp|jamendo) options+=("--$provider-requires-proxy") ;;
             *) printf 'Unsupported proxy provider\n' >&2; exit 2 ;;
         esac
     done

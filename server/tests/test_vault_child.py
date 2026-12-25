@@ -112,6 +112,51 @@ def upload_command(root: Path, key: str, payload: bytes, *, offset: int = 0) -> 
     }
 
 
+def test_bridge_batch_reconciles_one_uncommitted_tail(tmp_path: Path) -> None:
+    root = tmp_path / "objects-root"
+    payload = b"abcdefghij"
+    doc = upload_command(root, "batch", payload, offset=4)
+    doc.update(kind="BRIDGE_UPLOAD", max_chunk_bytes=4, batch_bytes=len(payload))
+    storage = FilesystemVaultStorage(root)
+    storage.prepare_upload_staging(OpaqueStorageKey("batch"), 0)
+    path = root / "staging" / "batch"
+    path.write_bytes(b"keep-uncommitted")
+    for _ in range(2):
+        source, destination = io.BytesIO(), io.BytesIO()
+        for start in range(0, len(payload), 4):
+            write_frame(source, b"D", payload[start : start + 4])
+        source.seek(0)
+        execute_command(doc, source, destination)
+        assert path.read_bytes() == b"keep" + payload
+        destination.seek(0)
+        tag, result = read_frame(destination)
+        assert tag == b"R" and decode_document(result) == {"next_offset": 14}
+
+
+@pytest.mark.parametrize("size", [0, 4, 33, 99])
+def test_bridge_batch_rejects_out_of_range_before_io(tmp_path: Path, size: int) -> None:
+    root = tmp_path / "unused"
+    doc = upload_command(root, "batch", b"a" * 100)
+    doc.update(kind="BRIDGE_UPLOAD", max_chunk_bytes=4, batch_bytes=size)
+    with pytest.raises(ChildProtocolError):
+        execute_command(doc, io.BytesIO(), io.BytesIO())
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("last", [b"", b"x", b"xyz"])
+def test_bridge_batch_does_not_store_partial_frames(tmp_path: Path, last: bytes) -> None:
+    root = tmp_path / "unused"
+    doc = upload_command(root, "batch", b"abcdef")
+    doc.update(kind="BRIDGE_UPLOAD", max_chunk_bytes=4, batch_bytes=6)
+    source = io.BytesIO()
+    write_frame(source, b"D", b"abcd")
+    write_frame(source, b"D", last)
+    source.seek(0)
+    with pytest.raises(ChildProtocolError):
+        execute_command(doc, source, io.BytesIO())
+    assert not root.exists()
+
+
 def test_no_storage_initialization_before_complete_go_and_payload(tmp_path: Path) -> None:
     root = tmp_path / "not-initialized"
     with child() as worker:

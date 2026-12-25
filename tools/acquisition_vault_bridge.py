@@ -211,6 +211,11 @@ class Backend:
         from sqlalchemy.orm import sessionmaker
 
         settings = load_api_settings()
+        self.chunk_bytes = settings.vault_max_chunk_bytes
+        # All local transfers on this backend share a single admission actor.
+        # Keep import, validation, ingest and publication concurrent. Competing
+        # local writes otherwise queue repeatedly for the same commit guard.
+        self._upload_lane = threading.Lock()
         self.playlist_downloads_enabled = settings.internet_music_enabled
         self.engine = create_engine(
             settings.database_url.get_secret_value(),
@@ -297,6 +302,7 @@ class Backend:
         from autplay.application.vault_names import project_owner_names
         from autplay.adapters.postgresql.recording_upgrade import UpgradeReview, route
         from autplay.domain.resource_admission import ResourceAdmissionError
+        from autplay.domain.vault_rules import BRIDGE_BATCH_CHUNKS
         from sqlalchemy import select
 
         state = dict(checkpoint)
@@ -406,21 +412,24 @@ class Backend:
             with receipt.audio.open("rb") as handle:
                 handle.seek(offset)
                 # Bounded work keeps newly completed tracks responsive during backfill.
-                for _ in range(32):
-                    payload = handle.read(1024 * 1024)
-                    if not payload:
-                        break
+                chunk_bytes = self.chunk_bytes
+                for _ in range(0, 32, BRIDGE_BATCH_CHUNKS):
                     attempt = state.get("chunk_attempt", 0)
                     try:
-                        offset = asyncio.run(
-                            self._append_chunk(
-                                upload_id,
-                                offset=offset,
-                                chunk_index=offset // (1024 * 1024),
-                                payload=payload,
-                                attempt=attempt,
+                        with self._upload_lane:
+                            payload = handle.read(chunk_bytes * BRIDGE_BATCH_CHUNKS)
+                            if not payload:
+                                break
+                            offset = asyncio.run(
+                                self._append_chunk(
+                                    upload_id,
+                                    offset=offset,
+                                    chunk_index=offset // chunk_bytes,
+                                    payload=payload,
+                                    attempt=attempt,
+                                )
                             )
-                        )
+                            del payload
                     except ResourceAdmissionError as error:
                         if error.code == "bridge_chunk_waiting":
                             # Keep the existing admission ID and position in the queue.
@@ -433,6 +442,8 @@ class Backend:
                         return {**state, "retry_offset": offset, "chunk_attempt": attempt + 1}
                     state.pop("retry_offset", None)
                     state.pop("chunk_attempt", None)
+                    if offset == receipt.byte_size:
+                        break
             if offset == receipt.byte_size:
                 self.vault.complete(self.principal, upload_id)
                 state["state"] = "INGESTING"

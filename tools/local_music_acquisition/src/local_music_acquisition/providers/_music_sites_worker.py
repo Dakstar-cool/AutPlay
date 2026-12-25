@@ -151,10 +151,42 @@ class _NativeBandcampIE(BandcampIE):  # type: ignore[misc]
     """Keep native membership IDs from the same page the pinned extractor verifies."""
 
     _native_membership: dict[str, object]
+    _page_client: requests.Session
+    _free_page: str | None = None
 
     @classmethod
     def ie_key(cls) -> str:
         return "Bandcamp"
+
+    def _download_webpage(self, url: str, *args: Any, **kwargs: Any) -> str:
+        """Use the same bounded public HTML transport as catalogue search."""
+        if not isinstance(url, str) or not (
+            _track_url(url, "bandcamp") == url or url == self._free_page
+        ):
+            raise _SourceError("source_url_invalid")
+        try:
+            with self._page_client.get(
+                url, timeout=(9, 15), stream=True, allow_redirects=False
+            ) as response:
+                if response.status_code in {401, 403, 429, 451}:
+                    raise _SourceError("source_access_restricted")
+                if response.status_code != 200 or not response.headers.get(
+                    "Content-Type", ""
+                ).startswith("text/html"):
+                    raise _SourceError("metadata_failed")
+                body = bytearray()
+                for block in response.iter_content(64 * 1024):
+                    body.extend(block)
+                    if len(body) > _SEARCH_BYTES:
+                        raise _SourceError("metadata_failed")
+                page = body.decode("utf-8")
+                if re.search(r"<title>\s*Client Challenge\s*</title>", page, re.I):
+                    raise _SourceError("source_access_restricted")
+                return page
+        except requests.Timeout as error:
+            raise _SourceError("metadata_timeout") from error
+        except (requests.RequestException, UnicodeError) as error:
+            raise _SourceError("metadata_failed") from error
 
     def _extract_data_attr(
         self, webpage: str, video_id: str, attr: str = "tralbum", fatal: bool = True
@@ -169,11 +201,58 @@ class _NativeBandcampIE(BandcampIE):  # type: ignore[misc]
                     "native_art_id": current.get("art_id") or result.get("art_id"),
                     "track_id": current.get("id"),
                 }
+            if result.get("freeDownloadPage"):
+                page = result["freeDownloadPage"]
+                if (
+                    not isinstance(current, dict)
+                    or not self._native_membership.get("track_id")
+                    or current.get("require_email")
+                    or current.get("minimum_price") not in (0, None)
+                    or str(result.get("id")) != str(current["id"])
+                    or not isinstance(page, str)
+                    or not page.startswith("https://bandcamp.com/download?")
+                    or _media_url(page, "bandcamp") != page
+                ):
+                    raise _SourceError("original_download_unavailable", miss=True)
+                self._free_page = page
+        if attr == "blob" and isinstance(result, dict):
+            items = result.get("digital_items") or result.get("download_items")
+            if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+                raise _SourceError("original_download_unavailable", miss=True)
+            item = items[0]
+            if (
+                item.get("type") != "track"
+                or not self._free_page
+                or str(item.get("item_id")) != str(self._native_membership.get("track_id"))
+            ):
+                raise _SourceError("exact_match_not_found", miss=True)
+            downloads = item.get("downloads")
+            if not isinstance(downloads, dict):
+                raise _SourceError("original_download_unavailable", miss=True)
+            # Ask the native extractor for one artist-offered original only.
+            for name in sorted(_ORIGINAL_FORMATS, key=_ORIGINAL_FORMATS.__getitem__, reverse=True):
+                fmt = downloads.get(name)
+                if not isinstance(fmt, dict):
+                    continue
+                link = _media_url(fmt.get("url"), "bandcamp")
+                if link and urlsplit(link).path == "/download/track":
+                    item["downloads"] = {name: dict(fmt, url=link)}
+                    break
+            else:
+                raise _SourceError("original_download_unavailable", miss=True)
         return result
 
     def _real_extract(self, url: str) -> dict[str, Any]:
         self._native_membership = {}
-        result: dict[str, Any] = super()._real_extract(url)
+        self._free_page = None
+        with requests.Session() as client:
+            client.trust_env = False
+            client.headers.update({"User-Agent": "AutPlay/1.1.8"})
+            proxy = self.get_param("proxy") if self._downloader else None
+            if proxy:
+                client.proxies.update({"http": proxy, "https": proxy})
+            self._page_client = client
+            result: dict[str, Any] = super()._real_extract(url)
         if str(result.get("id")) == str(self._native_membership.get("track_id")):
             result.update(
                 {key: value for key, value in self._native_membership.items() if key != "track_id"}

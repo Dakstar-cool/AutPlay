@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import re
 
+# Local acquisition only. HTTP requests, pipe frames and database receipts keep
+# their per-chunk limits. This bounds the lifetime and memory of one admitted GO.
+BRIDGE_BATCH_CHUNKS = 8
+
 _OPAQUE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}\Z")
 
 

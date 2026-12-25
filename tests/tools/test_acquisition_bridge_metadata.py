@@ -128,10 +128,14 @@ def published(value):
 
 
 def test_bridge_retries_same_offset_with_new_admission_after_release(tmp_path, monkeypatch):
+    import threading
+
     from autplay.domain.resource_admission import AdmissionState, ResourceAdmissionError
 
     value = receipt(tmp_path)
     backend = object.__new__(bridge.Backend)
+    backend._upload_lane = threading.Lock()
+    backend.chunk_bytes = 1024 * 1024
     backend.principal = Mock()
     backend.bridge = Mock()
     backend.resource = MagicMock()

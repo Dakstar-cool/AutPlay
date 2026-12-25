@@ -622,6 +622,34 @@ def test_worker_downloads_real_http_audio_and_rejects_short_fragments(
         thread.join(timeout=5)
 
 
+def test_bandcamp_free_download_is_bound_to_track(monkeypatch):
+    extractor = worker._NativeBandcampIE()
+    extractor._native_membership = {}
+    data = {
+        "id": 7,
+        "current": {"id": 7, "type": "track", "minimum_price": 0},
+        "freeDownloadPage": "https://bandcamp.com/download?item=7",
+    }
+    monkeypatch.setattr(worker.BandcampIE, "_extract_data_attr", lambda *args: data)
+    extractor._extract_data_attr("fixture", "7")
+    for field in ("require_email", "minimum_price"):
+        data["current"][field] = 1
+        with pytest.raises(worker._SourceError, match="original_download_unavailable"):
+            extractor._extract_data_attr("fixture", "7")
+        data["current"][field] = 0
+    link = {"url": "https://popplers5.bandcamp.com/download/track?item=7"}
+    item = {"type": "track", "item_id": 8, "downloads": {"mp3-320": link, "flac": link}}
+    data = {"digital_items": [item]}
+    with pytest.raises(worker._SourceError, match="exact_match_not_found"):
+        extractor._extract_data_attr("fixture", "7", "blob")
+    item["item_id"] = 7
+    extractor._extract_data_attr("fixture", "7", "blob")
+    assert list(item["downloads"]) == ["mp3-320"]
+    item["downloads"] = {"mp3-320": {"url": "https://unrelated.invalid/download/track"}}
+    with pytest.raises(worker._SourceError, match="original_download_unavailable"):
+        extractor._extract_data_attr("fixture", "7", "blob")
+
+
 def test_builtin_bandcamp_extractor_retains_only_exact_track_membership(monkeypatch):
     extractor = worker._NativeBandcampIE()
     monkeypatch.setattr(

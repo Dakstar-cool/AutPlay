@@ -213,7 +213,14 @@ class RetainedVaultProcess[
             self._go_sent = True
         self._write(b"G", encoded)
         if payload is not None:
-            self._write(b"D", payload)
+            if command.get("kind") == "BRIDGE_UPLOAD":
+                block = command.get("max_chunk_bytes")
+                if type(block) is not int or block < 1:
+                    raise ChildProtocolError()
+                for start in range(0, len(payload), block):
+                    self._write(b"D", payload[start : start + block])
+            else:
+                self._write(b"D", payload)
 
     def next_block(self) -> tuple[bytes, bytes]:
         self._write(b"N", b"")

@@ -81,7 +81,7 @@ def check_runtime(options: argparse.Namespace) -> dict[str, object]:
             )
     if any(
         getattr(options, f"{name}_requires_proxy", False)
-        for name in ("yt_dlp", "soundcloud", "bandcamp")
+        for name in ("yt_dlp", "soundcloud", "bandcamp", "jamendo")
     ):
         settings = XrayConfig(
             binary=options.xray_binary,

@@ -86,6 +86,78 @@ def silence() -> bytes:
     ).stdout
 
 
+@pytest.mark.parametrize(
+    ("name", "cdn"),
+    [
+        ("zvukofon", "https://nc11.deliciouspumpkin.com/id/get/one/two/file.mp3"),
+        ("morsmusic", "https://deliciouscranberry.com/load/id/file.mp3"),
+    ],
+)
+def test_storage_redirect_is_one_hop_only(
+    tmp_path: Path, network: Mock, silence: bytes, name: str, cdn: str
+) -> None:
+    assert safe_url(name, cdn, kind="audio") is None
+    assert safe_url(name, cdn, kind="attachment_redirect") == cdn
+    for bad in (
+        cdn.replace("https:", "http:"),
+        cdn.replace(".com/", ".com.example/"),
+        cdn.replace("id/", "%2e%2e/"),
+        cdn.replace("id/", "a%2fb/"),
+        cdn.replace("id/", "%252e%252e/"),
+        cdn + "?url=elsewhere",
+        cdn + "#fragment",
+        cdn.replace(".mp3", ".html"),
+    ):
+        assert safe_url(name, bad, kind="attachment_redirect") is None
+    provider = DirectHttpProvider(name, rights_confirmed=True)
+    network.side_effect = [
+        *sequence(name),
+        response(status=302, Location=cdn),
+        response(status=302, Location=cdn),
+    ]
+    with pytest.raises(ProviderFailure, match="redirect_rejected"):
+        provider.acquire(SONG, tmp_path)
+    network.side_effect = [
+        *sequence(name),
+        response(status=302, Location=cdn),
+        response(silence, "audio/mpeg"),
+    ]
+    assert provider.acquire(SONG, tmp_path).provider == name
+
+
+def test_zvyki_keeps_real_m4a_and_rejects_mislabeled_mp3(
+    tmp_path: Path, network: Mock, silence: bytes
+) -> None:
+    provider = DirectHttpProvider("zvyki", rights_confirmed=True)
+    network.side_effect = [*sequence("zvyki"), response(silence, "audio/mp4")]
+    with pytest.raises(ProviderMiss, match="source_format_unsupported"):
+        provider.acquire(SONG, tmp_path)
+    path = tmp_path / "input.m4a"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc",
+            "-t",
+            "65",
+            "-c:a",
+            "aac",
+            str(path),
+        ],
+        check=True,
+        timeout=30,
+    )
+    data = path.read_bytes()
+    path.unlink()
+    network.side_effect = [*sequence("zvyki"), response(data, 'audio/mp4; name="sample.m4a"')]
+    provider.acquire(SONG, tmp_path)
+    assert (tmp_path / (hashlib.sha256(data).hexdigest() + ".m4a")).read_bytes() == data
+
+
 def response(
     payload: str | bytes = "", mime: str = "text/html", status: int = 200, **headers: str
 ) -> requests.Response:

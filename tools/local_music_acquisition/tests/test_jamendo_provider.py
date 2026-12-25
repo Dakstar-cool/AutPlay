@@ -27,6 +27,33 @@ def _candidate(artist: str, title: str) -> jamendo.TrackCandidate:
     )
 
 
+def test_mislabeled_storage_audio_requires_full_decode_and_exact_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    track = _candidate("Artist", "Title")
+    path = tmp_path / "test.mp3.part"
+    path.write_bytes(b"ID3" + bytes(2045))
+    receipt = jamendo.TransferReceipt("text/html", 2048)
+    for bad in (None, replace(track, track_id="9")):
+        with pytest.raises(jamendo.JamendoToolError, match="downloaded_content_invalid"):
+            jamendo._validate_download(path, receipt, track=bad)
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args[0])
+        assert args[args.index("-protocol_whitelist") + 1] == "file"
+        if args[0] == "ffmpeg":
+            raise subprocess.CalledProcessError(1, args)
+        return SimpleNamespace(
+            stdout=b'{"streams":[{"codec_type":"audio","codec_name":"mp3"}],"format":{"duration":180}}'
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(jamendo.JamendoToolError, match="downloaded_content_invalid"):
+        jamendo._validate_download(path, receipt, track=track)
+    assert commands == ["ffprobe", "ffmpeg"]
+
+
 def _provider() -> JamendoProvider:
     provider = object.__new__(JamendoProvider)
     provider._transport = object()

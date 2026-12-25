@@ -22,11 +22,14 @@ import tempfile
 import time
 import unicodedata
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Never, Protocol
 from urllib.parse import urlsplit
+
+from ..xray import XrayManager, proxy_address
 
 JAMENDO_API_VERSION = "3.0"
 JAMENDO_TRACKS_URL = "https://api.jamendo.com/v3.0/tracks/"
@@ -160,6 +163,7 @@ class CurlTransport:
     """Sequential HTTPS-only Jamendo transport with redirects disabled."""
 
     _search_deadline: float | None = None
+    _media_route: XrayManager | None = None
 
     def __init__(
         self,
@@ -167,6 +171,7 @@ class CurlTransport:
         *,
         timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
         search_deadline: float | None = None,
+        media_route: XrayManager | None = None,
     ) -> None:
         if not 5 <= timeout_seconds <= 15:
             raise JamendoToolError("timeout_invalid")
@@ -178,6 +183,7 @@ class CurlTransport:
         self._curl = curl_path
         self._timeout_seconds = timeout_seconds
         self._search_deadline = search_deadline
+        self._media_route = media_route
         self._last_request_started_at: float | None = None
 
     def fetch_search_response(self, query: str, *, limit: int) -> bytes:
@@ -262,15 +268,19 @@ class CurlTransport:
 
         if not _is_jamendo_download_url(download_url):
             raise JamendoToolError("download_url_invalid")
-        return self._request_to_file(
-            download_url,
-            destination,
-            parameters=(),
-            accept="audio/mpeg,application/octet-stream;q=0.9,*/*;q=0.1",
-            max_bytes=max_bytes,
-            failure_code="download_failed",
-            include_client_id=False,
-        )
+        # Keep the application ID on the direct API connection. Only the
+        # freshly authorized storage transfer uses the operator's media route.
+        with self._media_route.lease() if self._media_route else nullcontext() as route:
+            return self._request_to_file(
+                download_url,
+                destination,
+                parameters=(),
+                accept="audio/mpeg,application/octet-stream;q=0.9,*/*;q=0.1",
+                max_bytes=max_bytes,
+                failure_code="download_failed",
+                include_client_id=False,
+                media_proxy=route,
+            )
 
     def _request_to_file(
         self,
@@ -282,6 +292,7 @@ class CurlTransport:
         max_bytes: int,
         failure_code: str,
         include_client_id: bool = True,
+        media_proxy: str | None = None,
     ) -> TransferReceipt:
         self._wait_for_request_slot()
         deadline = self._search_deadline if failure_code == "search_request_failed" else None
@@ -320,6 +331,11 @@ class CurlTransport:
         ]
         if include_client_id or parameters:
             arguments.append("--get")
+        if media_proxy is not None:
+            if include_client_id or not _is_jamendo_download_url(url):
+                raise JamendoToolError("download_url_invalid")
+            proxy_address(media_proxy)
+            arguments.extend(("--proxy", media_proxy, "--noproxy", ""))
         if include_client_id:
             arguments.extend(("--compressed", "--noproxy", "*"))
             arguments.extend(("--data-urlencode", "client_id@-"))
@@ -547,7 +563,7 @@ def download_track(
             audio_temporary_path,
             max_bytes=max_bytes,
         )
-        _validate_download(audio_temporary_path, receipt)
+        _validate_download(audio_temporary_path, receipt, track=refreshed)
         _write_attribution(attribution_temporary_path, refreshed)
         audio_path, attribution_path = _publish_pair(
             audio_temporary_path,
@@ -755,7 +771,9 @@ def _looks_like_mp3(path: Path) -> bool:
     return len(header) >= 2 and header[0] == 0xFF and (header[1] & 0xE0) == 0xE0
 
 
-def _validate_download(path: Path, receipt: TransferReceipt) -> None:
+def _validate_download(
+    path: Path, receipt: TransferReceipt, *, track: TrackCandidate | None = None
+) -> None:
     if receipt.byte_count < 1024:
         raise JamendoToolError("downloaded_content_invalid")
     try:
@@ -765,8 +783,74 @@ def _validate_download(path: Path, receipt: TransferReceipt) -> None:
         raise JamendoToolError("downloaded_content_invalid") from error
     if prefix.startswith((b"<!doctype html", b"<html")):
         raise JamendoToolError("downloaded_content_invalid")
-    if receipt.content_type not in _AUDIO_CONTENT_TYPES or not _looks_like_mp3(path):
+    if not _looks_like_mp3(path):
         raise JamendoToolError("downloaded_content_invalid")
+    if receipt.content_type in _AUDIO_CONTENT_TYPES:
+        return
+    # Some authorized Jamendo storage replies mislabel an MP3 as text/html.
+    # Require an exact host/path binding, one complete MP3 and matching credits.
+    if (
+        receipt.content_type != "text/html"
+        or track is None
+        or not _is_jamendo_download_url(track.download_url, track_id=track.track_id)
+        or path.stat().st_size != receipt.byte_count
+    ):
+        raise JamendoToolError("downloaded_content_invalid")
+    from ..recording import RecordingMismatch, check_tags
+
+    media = ["-protocol_whitelist", "file", "-f", "mp3", "-i", str(path)]
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                *media,
+                "-show_entries",
+                "stream=codec_type,codec_name:format=duration",
+                "-of",
+                "json",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+        info = json.loads(probe.stdout)
+        streams = [s["codec_name"] for s in info["streams"] if s["codec_type"] == "audio"]
+        if (
+            streams != ["mp3"]
+            or not abs(float(info["format"]["duration"]) - track.duration_seconds) <= 2
+        ):
+            raise ValueError
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                *media,
+                "-map",
+                "0:a:0",
+                "-f",
+                "null",
+                "-",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+        )
+        check_tags(path, track.artist, track.title)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        subprocess.SubprocessError,
+        RecordingMismatch,
+    ):
+        raise JamendoToolError("downloaded_content_invalid") from None
 
 
 def _write_attribution(path: Path, track: TrackCandidate) -> None:

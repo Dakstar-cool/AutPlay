@@ -13,7 +13,13 @@ import struct
 import sys
 from contextlib import suppress
 
-from autplay.domain.vault_rules import VaultError, check_limits, check_range, check_storage_key
+from autplay.domain.vault_rules import (
+    BRIDGE_BATCH_CHUNKS,
+    VaultError,
+    check_limits,
+    check_range,
+    check_storage_key,
+)
 
 from . import TYPE_CHECKING
 
@@ -137,9 +143,11 @@ def execute_command(
     kind = _string(command, "kind")
     extra = (
         {"committed_size", "expected_size", "minimum_free_bytes", "offset", "payload_sha256"}
-        if kind == "UPLOAD"
+        if kind in {"UPLOAD", "BRIDGE_UPLOAD"}
         else {"start", "end", "expected_size", "verified_at"}
     )
+    if kind == "BRIDGE_UPLOAD":
+        extra.add("batch_bytes")
     if (
         set(command) != common | extra
         or type(command["version"]) is not int
@@ -154,7 +162,7 @@ def execute_command(
     block_bytes = _integer(command, "io_block_bytes", maximum=MAX_PAYLOAD_BYTES)
     max_chunk = _integer(command, "max_chunk_bytes", maximum=MAX_PAYLOAD_BYTES)
     max_chunks = _integer(command, "max_chunks", maximum=2**53 - 1)
-    if kind == "UPLOAD":
+    if kind in {"UPLOAD", "BRIDGE_UPLOAD"}:
         import hashlib
 
         from autplay.domain.vault import (
@@ -168,12 +176,7 @@ def execute_command(
         from .vault import FilesystemVaultStorage
 
         key = OpaqueStorageKey(raw_key)
-        limits = VaultLimits(
-            max_object_bytes=max_object,
-            max_chunk_bytes=max_chunk,
-            max_chunks=max_chunks,
-            io_block_bytes=block_bytes,
-        )
+        check_limits(max_object, max_chunk, max_chunks, block_bytes)
         offset = _integer(command, "offset", maximum=max_object)
         committed_size = _integer(command, "committed_size", maximum=max_object)
         expected_size = _integer(command, "expected_size", maximum=max_object)
@@ -181,9 +184,36 @@ def execute_command(
         if offset != committed_size or not 0 <= committed_size < expected_size:
             raise ChildProtocolError()
         declared = Sha256Digest(bytes.fromhex(_string(command, "payload_sha256")))
-        tag, payload = read_frame(source, maximum=limits.max_chunk_bytes)
-        if tag != b"D" or not payload or offset + len(payload) > expected_size:
-            raise ChildProtocolError()
+        if kind == "BRIDGE_UPLOAD":
+            size = _integer(command, "batch_bytes", maximum=max_chunk * BRIDGE_BATCH_CHUNKS)
+            if (
+                size <= max_chunk
+                or offset % max_chunk
+                or offset + size > expected_size
+                or (size % max_chunk and offset + size != expected_size)
+            ):
+                raise ChildProtocolError()
+            parts = []
+            for start in range(0, size, max_chunk):
+                length = min(size - start, max_chunk)
+                tag, part = read_frame(source, maximum=length)
+                if tag != b"D" or len(part) != length:
+                    raise ChildProtocolError()
+                parts.append(part)
+            payload = b"".join(parts)
+            del parts
+        else:
+            tag, payload = read_frame(source, maximum=max_chunk)
+            if tag != b"D" or not payload or offset + len(payload) > expected_size:
+                raise ChildProtocolError()
+        # Local to this one child and one verified write. Protocol frames and
+        # the parent's individual database receipts retain the original limit.
+        limits = VaultLimits(
+            max_object_bytes=max_object,
+            max_chunk_bytes=max(max_chunk, len(payload)),
+            max_chunks=max_chunks,
+            io_block_bytes=block_bytes,
+        )
         if hashlib.sha256(payload).digest() != declared.value:
             raise ChunkIntegrityError()
         storage = FilesystemVaultStorage(root, limits=limits)
