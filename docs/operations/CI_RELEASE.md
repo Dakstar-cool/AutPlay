@@ -7,7 +7,9 @@
 | `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across three parallel jobs, each with disposable PostgreSQL cleanup |
 | `ci-android.yml` | Pull request, `master`, manual | Android lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
 | `ci-android-connected.yml` | Manual, twice-weekly schedule | Android API 26 lifecycle, WorkManager, Room and process-death checks with seven-day test evidence |
+| `ci-acquisition.yml` | Pull request, `master`, manual | Acquisition dependency lock, static checks and Linux tests |
 | `ci-gpu-static.yml` | GPU/server-path pull request/`master`, manual | Isolated GPU lock/lint/format/type/unit checks on a CPU runner |
+| `ci-training.yml` | Pull request, `master`, manual | Sona training dependencies, static checks and tests in the Linux CUDA environment without hardware claims |
 | `release-candidate.yml` | Version tag or manual selection of an existing tag | Unsigned APK, CPU Docker image archive, commit/artifact-bound release-audit package and SHA-256 manifest retained for 14 days |
 
 `Server / Linux` requires all three server jobs to pass. The `core` job runs contract/release
@@ -75,9 +77,10 @@ manifest and `SHA256SUMS`.
 | Action | Exact commit | Upstream release |
 | --- | --- | --- |
 | `actions/checkout` | `3d3c42e5aac5ba805825da76410c181273ba90b1` | `v7.0.1` |
-| `astral-sh/setup-uv` | `68559e99cc807c1eb7e9238fd43a15bba460eec2` | `v10.3.3` |
-| `actions/setup-java` | `b843ebf9b913146b38da2eaa7aeddf76074ae1ad` | `v6.1.0` |
+| `astral-sh/setup-uv` | `36300bab3f61b84e19f32b6bd26b7897f3c7e951` | `v10.4.2` |
+| `actions/setup-java` | `d1374f8ac74474200d16ef8ecee22c7ae7a51880` | `v6.3.0` |
 | `actions/upload-artifact` | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` | `v7.0.2` |
+| `ReactiveCircus/android-emulator-runner` | `a421e43855164a8197daf9d8d40fe71c6996bb0d` | `v2.38.0` |
 
 The action commits were resolved from official upstream tags and verified commits. The hosted Linux
 jobs download the versioned Microsoft OpenJDK `17.0.20+8-LTS` x64 archive from the official
