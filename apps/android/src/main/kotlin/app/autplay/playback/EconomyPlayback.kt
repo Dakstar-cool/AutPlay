@@ -25,6 +25,7 @@ private const val AUDIO = "AutPlay-Audio"
 private const val OPUS = "opus-128"
 private const val DURATION = "AutPlay-Duration-Ms"
 
+@androidx.annotation.OptIn(UnstableApi::class)
 internal fun MediaItem.isNetworkTrack(): Boolean =
     localConfiguration?.uri?.scheme == AndroidPlaybackSourceResolver.VAULT_SCHEME &&
         mediaMetadata.extras?.getString("selected_source") == SelectedAudioSource.VAULT_STREAM.name
