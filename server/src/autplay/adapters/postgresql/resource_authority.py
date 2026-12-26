@@ -40,35 +40,50 @@ class ResourceAuthorityGate:
     ) -> ResourceAuthority:
         # Enqueue already owns admission; taking FOR UPDATE before its sync-owner
         # lock would conflict with a publisher's FK KEY SHARE on this account.
-        account_query = select(UserAccountRow).where(UserAccountRow.user_id == actor.user_id)
-        device_query = select(DeviceRow).where(DeviceRow.device_id == actor.device_id)
-        session_query = select(UserSessionRow).where(UserSessionRow.session_id == actor.session_id)
+        # Keep the lock order account -> device -> session in one round trip.
+        # Each locking query needs its predecessor's row before it can return a match.
+        account_query = select(UserAccountRow.user_id, UserAccountRow.authority_generation).where(
+            UserAccountRow.user_id == actor.user_id,
+            UserAccountRow.status == "ACTIVE",
+            UserAccountRow.deleted_at.is_(None),
+        )
         if lock_rows:
-            account_query = account_query.with_for_update()
-            device_query = device_query.with_for_update()
-            session_query = session_query.with_for_update()
-        account = self._s.scalar(account_query.execution_options(populate_existing=True))
-        device = self._s.scalar(device_query.execution_options(populate_existing=True))
-        session = self._s.scalar(session_query.execution_options(populate_existing=True))
+            account_query = account_query.with_for_update(of=UserAccountRow)
+        account = account_query.cte("active_account").prefix_with("MATERIALIZED")
+        device_query = (
+            select(DeviceRow.device_id, account.c.authority_generation)
+            .join_from(DeviceRow, account, DeviceRow.user_id == account.c.user_id)
+            .where(DeviceRow.device_id == actor.device_id, DeviceRow.revoked_at.is_(None))
+        )
+        if lock_rows:
+            device_query = device_query.with_for_update(of=DeviceRow)
+        device = device_query.cte("active_device").prefix_with("MATERIALIZED")
+        session_query = (
+            select(
+                UserSessionRow.session_id,
+                UserSessionRow.family_id,
+                UserSessionRow.session_mode,
+                UserSessionRow.expires_at,
+                device.c.authority_generation,
+            )
+            .join_from(UserSessionRow, device, UserSessionRow.device_id == device.c.device_id)
+            .where(
+                UserSessionRow.user_id == actor.user_id,
+                UserSessionRow.session_id == actor.session_id,
+                UserSessionRow.revoked_at.is_(None),
+                UserSessionRow.session_mode.in_(("LEGACY", "V2")),
+            )
+        )
+        if lock_rows:
+            session_query = session_query.with_for_update(of=UserSessionRow)
+        session = self._s.execute(session_query).one_or_none()
+        # A wait for any of the three rows can outlive the session.
         now = self._now()
-        if (
-            account is None
-            or account.status != "ACTIVE"
-            or account.deleted_at is not None
-            or device is None
-            or device.user_id != actor.user_id
-            or device.revoked_at is not None
-            or session is None
-            or session.user_id != actor.user_id
-            or session.device_id != actor.device_id
-            or session.revoked_at is not None
-            or session.expires_at <= now
-            or session.session_mode not in {"LEGACY", "V2"}
-        ):
+        if session is None or session.expires_at <= now:
             raise ResourceAdmissionError()
         return ResourceAuthority(
             actor.user_id,
-            account.authority_generation,
+            session.authority_generation,
             AuthorityKind.DEVICE_SESSION,
             actor.device_id,
             (session.family_id or session.session_id)
