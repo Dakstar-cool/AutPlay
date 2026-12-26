@@ -121,4 +121,55 @@ class WaveQuestionsTest {
         assertEquals(score(), score(from, to.copy(choice = WaveFit.UNSURE)))
         assertEquals(score(from, to), score(from, to, from.copy(refId = "alias"), to.copy(refId = "alias")))
     }
+
+    @Test fun correctedAnswerAppliesToAllAliasesOnceRegardlessOfRowOrder() {
+        val no = WaveSuitabilityEntity("p", "one", "running", WaveFit.NO, "s:1", "a", 100)
+        val yes = no.copy(refId = "two", choice = WaveFit.STRONG, eventId = "b", answeredAtMs = 101)
+        val paired = no.copy(theme = "workout", choice = WaveFit.PARTIAL, eventId = "c")
+        val expected = PlaylistThemes.Index(emptyMap(), listOf(yes, paired)).weights("Тренировка")
+        val rows = listOf(no, yes, paired, no.copy(refId = "two"), yes.copy(refId = "one"), yes)
+        for (answers in listOf(rows, rows.reversed())) {
+            val result = PlaylistWaveWeights.combine(emptyMap(), emptyList(), answers)
+            for (ref in listOf("one", "two")) {
+                assertFalse(result.rejects(ref, "running"))
+                assertEquals(1.25, result.forTheme("running").getValue(ref), 0.0)
+            }
+            assertEquals(expected, PlaylistThemes.Index(emptyMap(), answers).weights("Тренировка"))
+        }
+    }
+
+    @Test fun legacyRepliesStayLocalAndProfileMixingIsRejected() {
+        val old = WaveSuitabilityEntity("p", "one", "running", WaveFit.NO)
+        val decision = old.copy(refId = "two", recordingKey = "s:1", choice = WaveFit.PARTIAL,
+            eventId = "event", answeredAtMs = 20)
+        val other = decision.copy(refId = "three", recordingKey = "s:2", choice = WaveFit.NO)
+        val current = listOf(old, decision, other).currentWaveAnswers().associateBy { it.refId }
+        assertEquals(old, current["one"])
+        assertEquals(decision, current["two"])
+        assertEquals(other, current["three"])
+        assertThrows(IllegalArgumentException::class.java) {
+            listOf(decision, decision.copy(profile = "another")).currentWaveAnswers()
+        }
+        val updated = listOf(old, decision, decision.copy(refId = "one")).currentWaveAnswers()
+        assertEquals(2, updated.size)
+        assertTrue(updated.all { it.choice == WaveFit.PARTIAL })
+    }
+
+    @Test fun unsureCorrectionReplacesEarlierSignalWithoutCreatingAnotherVote() {
+        val reject = WaveSuitabilityEntity("p", "one", "running", WaveFit.NO, "s:1", "a", 100)
+        val unsure = reject.copy(choice = WaveFit.UNSURE, eventId = "b", refId = "two")
+        val paired = reject.copy(theme = "workout", choice = WaveFit.STRONG, eventId = "c")
+        val lists = mapOf("gym" to mapOf("running" to .6))
+        val members = listOf("one", "two").map { PlaylistWaveMember("gym", it) }
+        val base = PlaylistThemes.Index(emptyMap()).weights("Тренировка")
+        for (answers in listOf(listOf(reject, unsure, paired), listOf(unsure, paired, reject))) {
+            val result = PlaylistWaveWeights.combine(lists, members, answers)
+            for (ref in listOf("one", "two")) {
+                assertTrue(result.answered(ref, "running"))
+                assertFalse(result.rejects(ref, "running"))
+                assertEquals(.6, result.forTheme("running").getValue(ref), 0.0)
+            }
+            assertEquals(base, PlaylistThemes.Index(emptyMap(), answers).weights("Тренировка"))
+        }
+    }
 }

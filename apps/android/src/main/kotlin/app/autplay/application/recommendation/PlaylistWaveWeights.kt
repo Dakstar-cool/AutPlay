@@ -5,6 +5,35 @@ import app.autplay.data.local.dao.PlaylistWaveMember
 import app.autplay.data.local.entity.WaveSuitabilityEntity
 import app.autplay.data.local.entity.WaveFit
 
+// Break timestamp ties by event ID. A contradictory replay of one event must not undo a veto.
+private val answerOrder = compareBy<WaveSuitabilityEntity>(
+    { it.answeredAtMs }, { it.eventId }, { it.choice == WaveFit.NO }, { it.choice.name },
+)
+
+/** Room projects an answer onto every live alias. Resolve corrections before applying any vote. */
+internal fun List<WaveSuitabilityEntity>.currentWaveAnswers(): List<WaveSuitabilityEntity> {
+    if (size < 2) return this
+    require(all { it.profile == first().profile })
+    val latest = mutableMapOf<Pair<String, String>, WaveSuitabilityEntity>()
+    for (answer in this) {
+        val recording = answer.recordingKey ?: continue
+        val key = recording to answer.theme
+        val old = latest[key]
+        if (old == null || answerOrder.compare(answer, old) > 0) latest[key] = answer
+    }
+    // Legacy decisions without a recording key stay on their original reference.
+    val references = mutableMapOf<Pair<String, String>, WaveSuitabilityEntity>()
+    for (row in this) {
+        val current = row.recordingKey?.let { latest.getValue(it to row.theme) } ?: row
+        val key = row.refId to row.theme
+        val old = references[key]
+        if (old == null || answerOrder.compare(current, old) > 0) {
+            references[key] = if (current.refId == row.refId) current else current.copy(refId = row.refId)
+        }
+    }
+    return references.values.toList()
+}
+
 /** An ephemeral projection. Re-read inside the playback transaction instead of trusting an old wheel. */
 internal class PlaylistWaveWeights private constructor(
     val byTrack: Map<String, Map<String, Double>>,
@@ -56,7 +85,7 @@ internal class PlaylistWaveWeights private constructor(
                 }
             }
             val rejected = mutableMapOf<String, MutableSet<String>>()
-            for ((_, ref, theme, choice) in answers) {
+            for ((_, ref, theme, choice) in answers.currentWaveAnswers()) {
                 if (!PlaylistThemes.supported(theme) && theme !in MueWheel.branches) continue
                 val current = tracks[ref].orEmpty()
                 if (choice == WaveFit.UNSURE) continue

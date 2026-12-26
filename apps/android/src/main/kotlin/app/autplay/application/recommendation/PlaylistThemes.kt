@@ -75,9 +75,9 @@ internal object PlaylistThemes {
     ) {
         // Only paired answers about the same song adjust a link. Never invent a link from feedback.
         private val affinity = buildMap<Pair<String, String>, Int> {
-            for (song in answers.filterNot { it.choice == WaveFit.UNSURE }
-                .distinctBy { (it.recordingKey ?: it.refId) to it.theme }
-                .groupBy { it.recordingKey ?: it.refId }.values) {
+            for (song in answers.currentWaveAnswers().filterNot { it.choice == WaveFit.UNSURE }
+                .distinctBy { (it.recordingKey ?: "r:${it.refId}") to it.theme }
+                .groupBy { it.recordingKey ?: "r:${it.refId}" }.values) {
                 for (from in song) if (from.choice != WaveFit.NO) for (to in song) {
                     if (from.theme == to.theme) continue
                     val pair = from.theme to to.theme
