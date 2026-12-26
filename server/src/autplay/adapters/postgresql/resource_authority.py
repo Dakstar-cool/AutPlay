@@ -27,7 +27,7 @@ from .models.audit import AuditEventRow
 from .models.discovery import AcquisitionAttemptRow, DiscoveryCandidateRow
 from .models.internet_music import InternetAcquisitionRow
 from .models.jobs import JobRow
-from .models.vault import AudioVariantRow, UploadSessionRow
+from .models.vault import UploadSessionRow
 from .vault_runtime import PostgresVaultRuntime
 
 
@@ -369,18 +369,11 @@ class ResourceAuthorityGate:
         if authority.device_id is None:
             raise ResourceAdmissionError("resource_target_unavailable")
         try:
-            PostgresVaultRuntime(self._s).resolve_stream(
+            _, recording_id = PostgresVaultRuntime(self._s).resolve_stream_with_recording(
                 VaultPrincipal(authority.user_id, authority.device_id), audio_variant_id
             )
         except VaultNotFoundError as error:
             raise ResourceAdmissionError("resource_target_unavailable") from error
-        recording_id = self._s.scalar(
-            select(AudioVariantRow.recording_id).where(
-                AudioVariantRow.audio_variant_id == audio_variant_id
-            )
-        )
-        if recording_id is None:
-            raise ResourceAdmissionError("resource_target_unavailable")
         return recording_id
 
     def target(

@@ -1,5 +1,6 @@
 from uuid import UUID, uuid4
 
+import pytest
 from autplay.adapters.postgresql.playback_search import (
     prepare_playback,
     prepare_room_playback,
@@ -8,6 +9,7 @@ from autplay.adapters.postgresql.playback_search import (
 )
 from autplay.adapters.postgresql.shared_catalog import enable_bridge_catalog
 from autplay.adapters.postgresql.vault_runtime import PostgresVaultRuntime
+from autplay.application.vault_uploads import VaultNotFoundError, VaultPrincipal
 from autplay.domain.auth import Principal
 from autplay.domain.music_search import MusicSearchKind
 from sqlalchemy import text
@@ -31,6 +33,10 @@ def test_private_and_published_search_only_prepares_playback_on_request(database
             owned = search(uploader)[0]
             assert owned["user_track_ref_id"] == str(track)
             recording = UUID(str(owned["recording_id"]))
+            runtime = PostgresVaultRuntime(session)
+            audience = VaultPrincipal(listener.user_id, listener.device_id)
+            with pytest.raises(VaultNotFoundError):
+                runtime.resolve_stream_with_recording(audience, variant)
             assert prepare_room_playback(session, listener, recording) is None
             assert prepare_playback(session, listener.user_id, [uuid4()]) == []
             session.execute(
@@ -40,6 +46,9 @@ def test_private_and_published_search_only_prepares_playback_on_request(database
                 )
             )
             assert enable_bridge_catalog(session) == 1
+            stream, target = runtime.resolve_stream_with_recording(audience, variant)
+            assert target == recording
+            assert stream == runtime.resolve_stream(audience, variant)
             assert len(search(uploader)) == 1
             (hit,) = search(listener)
             assert (hit["title"], hit["artist"], hit["duration_ms"]) == (
@@ -78,6 +87,8 @@ def test_private_and_published_search_only_prepares_playback_on_request(database
                 ),
                 {"id": UUID(str(hit["catalog_id"]))},
             )
+            with pytest.raises(VaultNotFoundError):
+                runtime.resolve_stream_with_recording(audience, variant)
             assert search(listener) == []
             assert prepare_room_playback(session, listener, recording) is None
             assert prepare_playback(session, listener.user_id, [UUID(str(hit["catalog_id"]))]) == []
