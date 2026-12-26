@@ -133,7 +133,7 @@ PY
 дренирования можно выполнить из корня проекта
 
 ```sh
-uv run --project server --frozen python -m autplay.entrypoints.resource_evidence environment.json workload.json resource-v1.json internal-v3.json operations.json
+uv run --project server --frozen python -m autplay.entrypoints.resource_evidence --fixed-load environment.json workload.json resource-v1.json internal-v3.json operations.json
 ```
 
 Команда работает без соединения с БД и ничего не применяет. Хеши первых двух
@@ -145,6 +145,19 @@ uv run --project server --frozen python -m autplay.entrypoints.resource_evidence
 `acceptance_minima`, `minimum_successful_internal_operations`,
 `minimum_internal_mib_per_second` и `workload_paths` из всех 17 путей в алфавитном
 порядке. Точные файлы сохраните вместе с описанием выборки и подтверждением согласования.
+
+Для фиксированной ступени T10 до запуска запишите в рецепт объект `active_targets`.
+В нём нужны ровно три целых положительных значения, например
+`{"playback":4,"transfer":1,"internal":1}`. Это пример формата. Согласуйте числа
+для своего стенда. Минимум занятых мест каждой группы за всё окно должен совпасть
+с заданной ступенью. Если замерена другая ступень, согласуйте новый рецепт и
+повторите опыт. Не подгоняйте рецепт задним числом.
+
+Параметр `--fixed-load` требует наличия целей. Если они указаны, сверка выполняется
+и без этого параметра. Для старого рецепта без целей обычная проверка вернёт
+`active_targets_verified: false`. Такой результат не подтверждает T10. Даже при
+совпадении целей остаются отдельные проверки реального оборудования, качества звука,
+исходных счётчиков и следующей недопустимой ступени.
 
 В журнале `operations.json` укажите те же `measurement_id`, `measured_at`,
 `duration_seconds`, `sample_count` и массив `operations`. Каждая строка представляет

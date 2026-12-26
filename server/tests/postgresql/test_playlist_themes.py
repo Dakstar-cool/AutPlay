@@ -54,6 +54,7 @@ def _seed_synths(sessions: sessionmaker[Session]) -> UUID:
 
 def _set_synth_genre(sessions: sessionmaker[Session], enabled: bool) -> None:
     with sessions.begin() as s:
+        s.execute(text("SET LOCAL lock_timeout = '2s'"))
         s.execute(
             text("""UPDATE library.track_metadata SET document=jsonb_set(
                     document,'{fields,genres}',CAST(:labels AS jsonb))
@@ -65,6 +66,111 @@ def _set_synth_genre(sessions: sessionmaker[Session], enabled: bool) -> None:
 def _synth_scores(titles: list[str]) -> list[list[float]]:
     assert titles == [SYNTH_TITLE]
     return [[0.87 if key == "electronic" else 0.85 for key, _ in EXAMPLES]]
+
+
+def test_prediction_discards_votes_changed_during_scoring_and_retries(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine)
+    night = datetime(2026, 12, 21, tzinfo=UTC)
+    proof = {SYNTH_LIST: sha256(SYNTH_TITLE.encode()).hexdigest()}
+    try:
+        who = _seed_synths(sessions)
+        _set_synth_genre(sessions, True)
+        assert playlist_snapshot(sessions, who, proof) == {}
+
+        def change_metadata(titles: list[str]) -> list[list[float]]:
+            _set_synth_genre(sessions, False)
+            return _synth_scores(titles)
+
+        analyze_due(sessions, night, predict=change_metadata)
+        assert playlist_snapshot(sessions, who, proof) == {}
+        assert analyze_due(sessions, night, predict=_synth_scores) == 1
+        assert playlist_snapshot(sessions, who, proof) == {}
+        assert analyze_due(sessions, night, predict=_synth_scores) == 0
+    finally:
+        engine.dispose()
+
+
+def test_prediction_rechecks_cached_sibling_after_taste_exclusion(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine)
+    night = datetime(2026, 12, 21, tzinfo=UTC)
+    proof = {SYNTH_LIST: sha256(SYNTH_TITLE.encode()).hexdigest()}
+    try:
+        who = _seed_synths(sessions)
+        _set_synth_genre(sessions, True)
+        assert playlist_snapshot(sessions, who, proof) == {}
+        assert analyze_due(sessions, night, predict=_synth_scores) == 1
+        assert str(SYNTH_LIST) in playlist_snapshot(sessions, who, proof)
+        other = uuid4()
+        with sessions.begin() as s:
+            s.execute(
+                text("""INSERT INTO playlist.playlist(playlist_id,owner_user_id,name)
+                        VALUES (:id,:owner,'Orbit')"""),
+                {"id": other, "owner": who},
+            )
+            s.execute(
+                text("""INSERT INTO playlist.playlist_entry(
+                        playlist_id,user_track_ref_id,position_key,added_by_user_id)
+                        VALUES (:id,:ref,'0',:owner)"""),
+                {"id": other, "owner": who, "ref": SYNTH_REFS[0]},
+            )
+        proof[other] = sha256(b"Orbit").hexdigest()
+        assert set(playlist_snapshot(sessions, who, proof)) == {str(SYNTH_LIST)}
+
+        def exclude_track(titles: list[str]) -> list[list[float]]:
+            assert titles == ["Orbit"]  # The first playlist is a cache hit.
+            with sessions.begin() as s:
+                s.execute(text("SET LOCAL lock_timeout = '2s'"))
+                s.execute(
+                    text("""INSERT INTO library.user_track_preference
+                            (user_track_ref_id, excluded_from_taste) VALUES (:ref, true)"""),
+                    {"ref": SYNTH_REFS[1]},
+                )
+            return [[0.98 if key == "electronic" else 0.50 for key, _ in EXAMPLES]]
+
+        today = night + timedelta(days=1)
+        analyze_due(sessions, today, predict=exclude_track)
+        stored = playlist_snapshot(sessions, who, proof)
+        assert set(stored) == {str(other)}
+        assert analyze_due(sessions, today, predict=_synth_scores) == 1
+        assert playlist_snapshot(sessions, who, proof) == stored
+        assert analyze_due(sessions, today, predict=_synth_scores) == 0
+    finally:
+        engine.dispose()
+
+
+def test_prediction_preserves_a_newer_projection_after_inputs_revert(database_url: str) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine)
+    night = datetime(2026, 12, 21, tzinfo=UTC)
+    proof = {SYNTH_LIST: sha256(SYNTH_TITLE.encode()).hexdigest()}
+    try:
+        who = _seed_synths(sessions)
+        _set_synth_genre(sessions, True)
+        assert playlist_snapshot(sessions, who, proof) == {}
+        assert analyze_due(sessions, night, predict=_synth_scores) == 1
+        _set_synth_genre(sessions, False)
+        today = night + timedelta(days=1)
+
+        def restore_and_confirm(titles: list[str]) -> list[list[float]]:
+            # A second transaction confirms the original result for the new night.
+            _set_synth_genre(sessions, True)
+            with sessions.begin() as s:
+                s.execute(text("SET LOCAL lock_timeout = '2s'"))
+                s.execute(
+                    text("""UPDATE playlist.wave_analysis SET checked_night=:night
+                            WHERE playlist_id=:id"""),
+                    {"night": today.date(), "id": SYNTH_LIST},
+                )
+            return _synth_scores(titles)
+
+        analyze_due(sessions, today, predict=restore_and_confirm)
+        stored = playlist_snapshot(sessions, who, proof).get(str(SYNTH_LIST))
+        assert isinstance(stored, dict) and stored["topics"] == {"electronic": 0.8}
+        assert analyze_due(sessions, today, predict=_synth_scores) == 0
+    finally:
+        engine.dispose()
 
 
 def test_populated_upgrade_genre_evidence_and_cache_rollback(

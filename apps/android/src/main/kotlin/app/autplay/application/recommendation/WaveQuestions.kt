@@ -25,7 +25,12 @@ internal data class AudibleWaveTrack(val profile: String, val snapshot: String, 
     }
 }
 
-internal data class WavePrompt(val slot: WaveQuestionEntity, val answer: WaveSuitabilityEntity?)
+// Compare the entire stored row in save(), even when the reference now points to another recording.
+internal data class WavePrompt(val slot: WaveQuestionEntity, private val storedAnswer: WaveSuitabilityEntity?) {
+    val answer = storedAnswer?.takeIf { it.recordingKey == slot.recordingKey }
+
+    override fun toString() = "WavePrompt(<redacted>)"
+}
 
 internal object WaveQuestions {
     val pilot = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in setOf("app.autplay.qa", "app.autplay.qa.musicshare")
@@ -110,8 +115,18 @@ internal object WaveQuestions {
         if (entry.localUserTrackRefId != track.ref || entry.sourceOrigin !in setOf("WAVE", "RECOMMENDED")) return null
         val item = dao.questionTracks(track.profile, listOf(track.ref)).singleOrNull() ?: return null
         if (!matches(slot, track, entry.position, PersonalWaveSession.genreOf(snapshot.sourceContextId), key(item))) return null
-        val answer = dao.waveAnswer(track.profile, track.ref, slot.theme)
-        if (answer != null && (answer.recordingKey != slot.recordingKey || answer.shownAtMs != slot.shownAtMs)) return null
+        return promptForSlot(slot, dao.waveAnswer(track.profile, track.ref, slot.theme))
+    }
+
+    internal fun promptForSlot(slot: WaveQuestionEntity, answer: WaveSuitabilityEntity?): WavePrompt? {
+        if (slot.dismissed || slot.recordingKey == null) return null
+        if (answer != null) {
+            // A pre-31 answer belongs to this reference. Never reinterpret it as a different recording.
+            if (answer.profile != slot.profile || answer.refId != slot.refId || answer.theme != slot.theme ||
+                answer.recordingKey == null) return null
+            if (answer.recordingKey == slot.recordingKey &&
+                (slot.shownAtMs == null || answer.shownAtMs != slot.shownAtMs)) return null
+        }
         return WavePrompt(slot, answer)
     }
 
@@ -159,8 +174,8 @@ internal object WaveQuestions {
             }
             val updated = change(prompt, choice, System.currentTimeMillis(), UUID.randomUUID().toString())
             if (updated != prompt) {
-                if (updated.answer == null) dao.clearWaveSuitability(track.profile, track.ref, prompt.slot.theme)
-                else dao.setWaveSuitability(updated.answer)
+                if (updated.answer != null) dao.setWaveSuitability(updated.answer)
+                else if (prompt.answer != null) dao.clearWaveSuitability(track.profile, track.ref, prompt.slot.theme)
                 dao.setWaveQuestion(updated.slot)
             }
             updated

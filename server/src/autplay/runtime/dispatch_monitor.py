@@ -136,7 +136,7 @@ class ByteRates:
         if before is None:
             return None, None
         then, old_first, old_second = before
-        if not 0 < at - then <= STALE_SECONDS or old_first > first or old_second > second:
+        if not 0 < at - then < STALE_SECONDS or old_first > first or old_second > second:
             return None, None
         return (first - old_first) / (at - then), (second - old_second) / (at - then)
 

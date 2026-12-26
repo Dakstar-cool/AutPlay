@@ -103,6 +103,54 @@ class WaveQuestionsTest {
         assertFalse(matches(slot = second().copy(dismissed = true)))
     }
 
+    @Test fun aReboundReferenceAllowsANewQuestionWithoutCarryingOverTheOldAnswer() {
+        val old = requireNotNull(WaveQuestions.change(shown(), WaveFit.NO, 110, "old").answer)
+        val next = second().copy(snapshot = "later", recordingKey = "s:replacement",
+            eligibleQueues = 4, shownCount = 1, answeredCount = 1)
+        val pending = requireNotNull(WaveQuestions.promptForSlot(next, old))
+        assertNull(pending.answer)
+        assertEquals(next, pending.slot)
+        val visible = requireNotNull(WaveQuestions.promptForSlot(next.copy(shownAtMs = 200, shownCount = 2), old))
+        assertEquals(visible, pending.copy(slot = visible.slot))
+        assertNull(visible.answer)
+        assertEquals("WavePrompt(<redacted>)", visible.toString())
+        assertSame(visible, WaveQuestions.change(visible, null, 201, "no-op"))
+        val fresh = WaveQuestions.change(visible, WaveFit.STRONG, 202, "new")
+        val answer = requireNotNull(fresh.answer)
+        assertEquals("s:replacement", answer.recordingKey)
+        assertEquals("new", answer.eventId)
+        assertEquals(2L, fresh.slot.answeredCount)
+        assertEquals(fresh, WaveQuestions.promptForSlot(fresh.slot, answer))
+        val cleared = WaveQuestions.change(fresh, null, 203, "undo")
+        assertNull(cleared.answer)
+        assertEquals(1L, cleared.slot.answeredCount)
+        assertEquals(cleared, WaveQuestions.promptForSlot(cleared.slot, null))
+    }
+
+    @Test fun aNewQuestionCannotReuseAnotherDisplayOrOverwriteALegacyDecision() {
+        val current = WaveQuestions.change(shown(), WaveFit.PARTIAL, 120, "current")
+        val answer = requireNotNull(current.answer)
+        assertEquals(current, WaveQuestions.promptForSlot(current.slot, answer))
+        assertNull(WaveQuestions.promptForSlot(second(), answer))
+        assertNull(WaveQuestions.promptForSlot(second(), answer.copy(shownAtMs = null)))
+        assertNull(WaveQuestions.promptForSlot(current.slot.copy(shownAtMs = 300), answer))
+        val legacy = WaveSuitabilityEntity("p", eighth, "running", WaveFit.NO)
+        assertNull(WaveQuestions.promptForSlot(second(), legacy))
+        assertNull(WaveQuestions.promptForSlot(current.slot, legacy))
+    }
+
+    @Test fun staleAnswerComparisonIsScopedToTheExactOwnerReferenceAndTheme() {
+        val old = requireNotNull(WaveQuestions.change(shown(), WaveFit.NO, 110, "old").answer)
+        val slot = shown().slot.copy(recordingKey = "s:replacement", shownAtMs = 200)
+        for (different in listOf(old.copy(profile = "other"), old.copy(theme = "workout"), old.copy(refId = "other"))) {
+            assertNull(WaveQuestions.promptForSlot(slot, different))
+        }
+        val expected = requireNotNull(WaveQuestions.promptForSlot(slot, old))
+        assertNotEquals(expected, WaveQuestions.promptForSlot(slot, old.copy(eventId = "changed")))
+        assertNotEquals(expected, WaveQuestions.promptForSlot(slot, old.copy(choice = WaveFit.PARTIAL)))
+        assertNotEquals(expected, WaveQuestions.promptForSlot(slot, null))
+    }
+
     @Test fun correctionsUndoAndReplaysKeepOneExplicitEvent() {
         val original = shown()
         val yes = WaveQuestions.change(original, WaveFit.STRONG, 200, "first")

@@ -155,7 +155,13 @@ def _operations(
 
 
 def verify(
-    environment: bytes, workload: bytes, resource: bytes, internal: bytes, trace: bytes
+    environment: bytes,
+    workload: bytes,
+    resource: bytes,
+    internal: bytes,
+    trace: bytes,
+    *,
+    fixed_load: bool = False,
 ) -> dict[str, object]:
     env, recipe, base, joint, records = map(
         _load, (environment, workload, resource, internal, trace)
@@ -199,8 +205,21 @@ def verify(
     measured = _operations(
         records["operations"], parsed.duration_seconds * 1000, dict(parsed.metrics), joint
     )
+    # A consistent report and trace can still describe a different load step.
+    # Never infer the predeclared targets from the observed result.
+    has_targets = "active_targets" in recipe
+    _check(has_targets or not fixed_load, "missing active targets")
+    if has_targets:
+        targets = recipe["active_targets"]
+        _check(
+            isinstance(targets, dict)
+            and targets.keys() == measured.keys()
+            and all(type(targets[k]) is int and targets[k] == measured[k] for k in _GROUPS),
+            "active targets mismatch",
+        )
     return {
         "sustained": measured,
+        "active_targets_verified": has_targets,
         "resource_sha256": parsed.report_sha256,
         "internal_sha256": combined.report_sha256,
         "trace_sha256": hashlib.sha256(trace).hexdigest(),
@@ -211,11 +230,21 @@ def verify(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--fixed-load", action="store_true", help="Require a predeclared joint load step."
+    )
     for name in ("environment", "workload", "resource", "internal", "trace"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args(argv)
     try:
-        result = verify(*(path.read_bytes() for path in vars(args).values()))
+        result = verify(
+            args.environment.read_bytes(),
+            args.workload.read_bytes(),
+            args.resource.read_bytes(),
+            args.internal.read_bytes(),
+            args.trace.read_bytes(),
+            fixed_load=args.fixed_load,
+        )
     except OSError, KeyError, TypeError, ArithmeticError, RecursionError, ResourceAdmissionError:
         print("Invalid or unavailable measurement input.", file=sys.stderr)
         return 2

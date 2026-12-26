@@ -3,6 +3,7 @@
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -10,7 +11,7 @@ import pytest
 from autplay.adapters.postgresql.readiness import EXPECTED_MIGRATION_HEAD
 from autplay.domain.internal_io import TRAINING_IO_PATHS
 from autplay.domain.resource_measurements import MEASUREMENT_PATHS
-from autplay.entrypoints.resource_evidence import sustained, verify
+from autplay.entrypoints.resource_evidence import main, sustained, verify
 
 
 def document(server: UUID) -> dict[str, Any]:
@@ -151,3 +152,51 @@ def test_report_pair_and_trace_must_match_the_frozen_inputs() -> None:
     resource["environment_sha256"] = hashlib.sha256(_raw(env)).hexdigest()
     with pytest.raises(ValueError, match="topology"):
         verify(_raw(env), _raw(workload), _raw(resource), _raw(joint), _raw(trace))
+
+
+def _fixed_inputs(targets: object) -> list[bytes]:
+    env, workload, resource, joint, trace = fixture()
+    workload["active_targets"] = targets
+    resource["workload_sha256"] = hashlib.sha256(_raw(workload)).hexdigest()
+    return [_raw(obj) for obj in (env, workload, resource, joint, trace)]
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [
+        {"playback": 4, "transfer": 4, "internal": 11},
+        {"playback": 1, "transfer": 5, "internal": 11},
+        {"playback": 1, "transfer": 4, "internal": 12},
+        {"playback": 1, "transfer": 3, "internal": 11},
+        {"playback": True, "transfer": 4, "internal": 11},
+        {"playback": 1, "transfer": 4.0, "internal": 11},
+        {"playback": 1, "transfer": 4},
+        {"playback": 1, "transfer": 4, "internal": 11, "other": 1},
+        None,
+    ],
+)
+def test_frozen_targets_must_match_each_sustained_group(targets: object) -> None:
+    # Both reports and all 17 successful paths agree on 1/4/11. The recipe is independent.
+    with pytest.raises(ValueError, match="active targets"):
+        verify(*_fixed_inputs(targets))
+
+
+def test_fixed_load_requires_targets_without_reclassifying_legacy_reports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = [tmp_path / f"{i}.json" for i in range(5)]
+    args = [str(p) for p in paths]
+    legacy = [_raw(obj) for obj in fixture()]
+    for path, content in zip(paths, legacy, strict=True):
+        path.write_bytes(content)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["active_targets_verified"] is False
+    assert main(["--fixed-load", *args]) == 2
+    assert "active targets" in capsys.readouterr().err
+    valid = _fixed_inputs({"transfer": 4, "internal": 11, "playback": 1})
+    for path, content in zip(paths, valid, strict=True):
+        path.write_bytes(content)
+    assert main(["--fixed-load", *args]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["active_targets_verified"] is True
+    assert result["sustained"] == {"playback": 1, "transfer": 4, "internal": 11}

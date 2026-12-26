@@ -692,6 +692,7 @@ def _approval_documents(
     scenarios: tuple[DirectionalScenarioEvidence, ...],
     safety: SonaSafetyEvidence,
     performance: SonaPerformanceEvidence,
+    approved_catalog_count: int = 4,
     case_bundle_override: str | None = None,
     test_request_set_override: tuple[str, ...] | None = None,
     candidate_root: Path | None = None,
@@ -722,7 +723,7 @@ def _approval_documents(
         "catalog_snapshot_sha256": "3" * 64,
         "owner_lineage_key_id": "r1b-test",
         "owner_count": 1,
-        "recording_count": 4,
+        "recording_count": approved_catalog_count,
         "request_count": len(cases),
         "request_set_sha256": "4" * 64,
         "recording_set_sha256": "5" * 64,
@@ -876,6 +877,8 @@ def _approval_documents(
 def _evaluate(
     cases: tuple[PairedRankingCaseEvidence, ...],
     *,
+    catalog_recording_count: int = 4,
+    approved_catalog_count: int = 4,
     scenarios: tuple[DirectionalScenarioEvidence, ...] | None = None,
     safety: SonaSafetyEvidence | None = None,
     performance: SonaPerformanceEvidence | None = None,
@@ -895,10 +898,11 @@ def _evaluate(
         scenarios=selected_scenarios,
         safety=selected_safety,
         performance=selected_performance,
+        approved_catalog_count=approved_catalog_count,
     )
     return evaluate_paired_rankings(
         cases,
-        catalog_recording_count=4,
+        catalog_recording_count=catalog_recording_count,
         source_approval_document=source_document,
         dataset_approval_document=dataset_document,
         evaluation_approval_document=evaluation_document,
@@ -955,6 +959,19 @@ def test_paired_report_passes_exact_quality_safety_and_latency_gates() -> None:
     assert report.sona.signal_metrics["skip"].exposure_at_10 == 0.25
     assert report.sona_latency_p95_ms == 120.0
     assert report.latency_ratio_p95 == 1.2
+
+
+@pytest.mark.parametrize("count", (5, 4.0))
+def test_paired_coverage_requires_the_approved_catalog_count(count: int) -> None:
+    with pytest.raises(ValueError, match="catalog count"):
+        _evaluate((_case(),), catalog_recording_count=count)
+
+
+def test_paired_coverage_allows_an_approved_catalog_larger_than_the_test_split() -> None:
+    report = _evaluate((_case(),), catalog_recording_count=8, approved_catalog_count=8)
+    assert report.baseline.coverage_at_10 == 0.5
+    assert report.sona.coverage_at_10 == 0.5
+    assert report.sona.decoder_coverage == 0.5
 
 
 def test_evaluator_parses_canonical_raw_safety_and_performance_artifacts() -> None:

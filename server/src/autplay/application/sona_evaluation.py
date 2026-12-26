@@ -23,6 +23,7 @@ from autplay.application.recommendations import (
     recommendation_input_snapshot_document,
     recommendation_policy_snapshot_document,
     request_document,
+    validate_evaluation_catalog,
 )
 from autplay.application.sona import sona_inference_request_document
 from autplay.application.sona_shadow import (
@@ -1522,9 +1523,11 @@ def evaluate_paired_rankings(
 ) -> PairedEvaluationReport:
     """Verify raw evidence, compute one report and apply every automatic R1B threshold."""
 
-    if catalog_recording_count <= 0:
-        raise ValueError("Sona paired evaluation dataset is empty")
     cases = _build_paired_ranking_cases(case_evidence)
+    validate_evaluation_catalog(
+        catalog_recording_count,
+        (track.recording_id for case in cases for track in case.tracks),
+    )
     safety = _safety_evidence_from_document(safety_evidence_document_rfc8785)
     performance = _performance_evidence_from_document(performance_evidence_document_rfc8785)
     trusted_reviewer_spki = load_deployment_sona_reviewer_trust_anchor().reviewer_spki
@@ -1533,6 +1536,8 @@ def evaluate_paired_rankings(
         trusted_reviewer_spki=trusted_reviewer_spki,
         at_ms=at_ms,
     )
+    if catalog_recording_count != source_approval.recording_count:
+        raise ValueError("Sona paired evaluation catalog count differs from the approved source")
     dataset_approval = verify_sona_dataset_approval(
         dataset_approval_document,
         trusted_reviewer_spki=trusted_reviewer_spki,
@@ -1574,8 +1579,6 @@ def evaluate_paired_rankings(
         != dataset_approval.test_request_set_sha256
     ):
         raise ValueError("Sona evaluation cases do not match the approved test request set")
-    if any(len(case.tracks) > catalog_recording_count for case in cases):
-        raise ValueError("Sona paired evaluation catalog count is inconsistent")
     if (
         len(directional_scenarios) != len(REQUIRED_DIRECTIONAL_SCENARIOS)
         or len({value.case_id for value in directional_scenarios}) != len(directional_scenarios)
@@ -2655,15 +2658,13 @@ def _ranking_metrics(
             tuple((signal, signal_metrics[signal]) for signal in ALL_SIGNALS)
         ),
         positive_ndcg_at_10=_mean(positive_ndcg_values) if positive_ndcg_values else 0.0,
-        coverage_at_10=round(min(1.0, len(covered) / catalog_recording_count), 8),
+        coverage_at_10=round(len(covered) / catalog_recording_count, 8),
         artist_diversity_at_10=_mean(diversity_values),
         novelty_at_10=_mean(novelty_values),
         repeat_rate_at_10=_mean(repeat_values),
         artist_concentration_hhi_at_10=_mean(artist_concentration_values),
         genre_concentration_hhi_at_10=_mean(genre_concentration_values),
-        decoder_coverage=(
-            min(1.0, len(generated_covered) / catalog_recording_count) if use_sona else None
-        ),
+        decoder_coverage=len(generated_covered) / catalog_recording_count if use_sona else None,
         decoder_positive_recall=(
             _mean(decoder_positive_recall_values)
             if use_sona and decoder_positive_recall_values

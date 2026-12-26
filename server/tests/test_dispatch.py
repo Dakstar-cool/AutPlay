@@ -6,7 +6,14 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from autplay.domain.dispatch import Capacity, Pressure, ingest_priority, observe
+from autplay.domain.dispatch import (
+    INTERVAL_SECONDS,
+    STALE_SECONDS,
+    Capacity,
+    Pressure,
+    ingest_priority,
+    observe,
+)
 from autplay.runtime import dispatch_monitor
 from autplay.runtime.dispatch_monitor import DispatchMonitor, audio_window, stall
 from autplay.runtime.worker_health import CgroupWorkerSampler, catalog_bulk_slots
@@ -117,6 +124,23 @@ def test_counter_reset_missing_data_and_local_traffic(tmp_path: Path) -> None:
     assert rates.read("block", path, 90) == (None, None)
     assert rates.read("block", path, 120) == (0, 0)
     assert rates.read("block", path, 220) == (None, None)
+
+
+@pytest.mark.parametrize("kind", ["network", "block"])
+def test_byte_rate_window_expires_at_the_same_boundary_as_audio(tmp_path: Path, kind: str) -> None:
+    from autplay.runtime.dispatch_monitor import ByteRates
+
+    rates = ByteRates()
+    path = tmp_path / kind
+    for elapsed in (0, STALE_SECONDS, STALE_SECONDS + INTERVAL_SECONDS):
+        fields = (
+            f"eth0: {elapsed} 0 0 0 0 0 0 0 {2 * elapsed}"
+            if kind == "network"
+            else f"8:0 rbytes={elapsed} wbytes={2 * elapsed}"
+        )
+        path.write_text(fields, encoding="ascii")
+        expected = (None, None) if elapsed <= STALE_SECONDS else (1, 2)
+        assert rates.read(kind, path, elapsed) == expected
 
 
 def test_catalogue_capacity_is_not_cpu_affinity(monkeypatch: pytest.MonkeyPatch) -> None:
