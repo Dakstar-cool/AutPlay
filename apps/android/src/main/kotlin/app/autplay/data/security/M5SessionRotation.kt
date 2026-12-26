@@ -1,6 +1,7 @@
 package app.autplay.data.security
 
 import app.autplay.domain.DeviceId
+import app.autplay.application.recommendation.WaveQuestions
 import app.autplay.domain.ServerProfileId
 import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.network.readCancellable
@@ -104,6 +105,9 @@ class M5SessionRotationClient(
                     accessToken = access, refreshToken = successor, generation = pending.generation + 1, refreshPending = false,
                     sessionId = root.string("session_id"), sessionFamilyId = root.string("family_id"),
                     sessionGeneration = generation, m5PreviousSessionId = parent,
+                    m5EarlierParents = if (WaveQuestions.pilot) {
+                        pending.m5EarlierParents + listOfNotNull(pending.m5PreviousSessionId)
+                    } else emptyList(),
                     m5PendingRotationId = null, m5PendingRotationRequest = null, m5PendingSuccessorRefreshToken = null,
                 )
             }

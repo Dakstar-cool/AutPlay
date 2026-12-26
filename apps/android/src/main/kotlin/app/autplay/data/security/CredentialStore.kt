@@ -14,6 +14,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -81,6 +83,8 @@ data class SessionCredentialEnvelope(
     val portableAccountLineage: String? = null,
     /** Direct parent from a verified M5 rotation. Never written to non-secret settings. */
     val m5PreviousSessionId: String? = null,
+    /** Oldest first, excluding the immediate parent. Pruned after a committed QA queue transition. */
+    val m5EarlierParents: List<String> = emptyList(),
 ) {
     init {
         if (portableAccountDocument != null) {
@@ -103,10 +107,13 @@ data class SessionCredentialEnvelope(
         val m5 = listOf(bindingCommitId, sessionId, sessionFamilyId, sessionGeneration)
         require(m5.all { it == null } || m5.all { it != null }) { "M5 credential lineage must be complete." }
         require(sessionGeneration == null || sessionGeneration >= 0)
+        require(m5EarlierParents.isEmpty() || m5PreviousSessionId != null)
         if (m5PreviousSessionId != null) {
             require(sessionGeneration != null && sessionGeneration > 0)
             require(sessionId != null && sessionId != m5PreviousSessionId)
-            require(listOf(sessionId, m5PreviousSessionId).all { SESSION_ID.matches(it) && it != NIL_ID })
+            require(m5EarlierParents.size.toLong() < sessionGeneration)
+            val ids = m5EarlierParents + listOf(sessionId, m5PreviousSessionId)
+            require(ids.all { SESSION_ID.matches(it) && it != NIL_ID } && ids.toSet().size == ids.size)
         }
         val pending = listOf(m5PendingRotationId, m5PendingRotationRequest, m5PendingSuccessorRefreshToken)
         require(pending.all { it == null } || pending.all { it != null }) { "M5 pending rotation must be complete." }
@@ -194,6 +201,10 @@ object SessionCredentialEnvelopeCodec {
             portableAccountPendingCommand = value["portable_account_pending_command"]?.jsonPrimitive?.content,
             portableAccountLineage = value["portable_account_lineage"]?.jsonPrimitive?.content,
             m5PreviousSessionId = value["m5_previous_session_id"]?.jsonPrimitive?.content,
+            m5EarlierParents = value["m5_earlier_parents"]?.jsonArray?.map {
+                require(it.jsonPrimitive.isString)
+                it.jsonPrimitive.content
+            }.orEmpty(),
         )
     }
 
@@ -226,6 +237,9 @@ object SessionCredentialEnvelopeCodec {
         value.portableAccountPendingCommand?.let { put("portable_account_pending_command", it) }
         value.portableAccountLineage?.let { put("portable_account_lineage", it) }
         value.m5PreviousSessionId?.let { put("m5_previous_session_id", it) }
+        if (value.m5EarlierParents.isNotEmpty()) {
+            put("m5_earlier_parents", JsonArray(value.m5EarlierParents.map { JsonPrimitive(it) }))
+        }
     }.toString().toByteArray(StandardCharsets.UTF_8)
 
     private fun JsonObject.requiredString(name: String): String =

@@ -68,9 +68,9 @@ internal class WaveAnswerQueue(
 
     private suspend fun store(
         key: WaveAnswerBinding, target: WaveAnswerTarget, previous: WaveAnswerQueueEntity?, state: WaveAnswerSync,
-    ) {
+    ): WaveAnswerQueueEntity {
         val bytes = checkNotNull(state.snapshot(key))
-        if (previous != null && previous.matches(key) && bytes.contentEquals(previous.snapshot)) return
+        if (previous != null && previous.matches(key) && bytes.contentEquals(previous.snapshot)) return previous
         val row = WaveAnswerQueueEntity(
             key.profileId.toString(), key.ownerId.toString(), key.sonaId.toString(), key.bindingId.toString(),
             key.deviceId.value, key.identityEpoch, key.sessionFamilyId, target.serverRecordingId, target.theme,
@@ -80,6 +80,7 @@ internal class WaveAnswerQueue(
         check(if (previous == null) dao.insert(row) != -1L else dao.replace(previous, row)) {
             "WAVE_ANSWER_QUEUE_CHANGED"
         }
+        return row
     }
 
     /** Called by WaveQuestions.save only, while it holds BindingAuthorityWriteGate. */
@@ -91,24 +92,24 @@ internal class WaveAnswerQueue(
     /** No backfill. Only a fresh explicit decision on this exact audible queue can create an event. */
     internal suspend fun recordInTransaction(
         active: WaveAnswerBinding, before: WavePrompt, after: WavePrompt, eventId: String, now: Long,
-    ) {
+    ): Boolean {
         val slot = before.slot
-        if (!WaveQuestions.pilot || slot.profile != active.profileId.toString()) return
-        val ref = slot.refId ?: return
-        val entry = slot.entry ?: return
-        val snapshot = db.queueDao().activeSnapshotForEntry(entry) ?: return
-        val client = owner(active) ?: return
-        val wave = PersonalWaveSession.restore(snapshot.sourceContextId, client) ?: return
+        if (!WaveQuestions.pilot || slot.profile != active.profileId.toString()) return false
+        val ref = slot.refId ?: return false
+        val entry = slot.entry ?: return false
+        val snapshot = db.queueDao().activeSnapshotForEntry(entry) ?: return false
+        val client = owner(active) ?: return false
+        val wave = PersonalWaveSession.restore(snapshot.sourceContextId, client) ?: return false
         if (wave.id.value != slot.snapshot || wave.genre != slot.theme || snapshot.serverProfileId != slot.profile ||
             snapshot.sourceContextId != wave.queueContext(client)
-        ) return
-        val track = db.libraryDao().questionTracks(slot.profile, listOf(ref)).singleOrNull() ?: return
-        val target = WaveAnswerTarget(track.serverRecordingId ?: return, slot.theme)
-        if (slot.recordingKey != "s:${target.serverRecordingId}" || !track.matchesWaveTarget(slot.profile, target)) return
+        ) return false
+        val track = db.libraryDao().questionTracks(slot.profile, listOf(ref)).singleOrNull() ?: return false
+        val target = WaveAnswerTarget(track.serverRecordingId ?: return false, slot.theme)
+        if (slot.recordingKey != "s:${target.serverRecordingId}" || !track.matchesWaveTarget(slot.profile, target)) return false
         val previous = find(active, target)
         val state = if (previous == null) {
             // Clearing a legacy, local-only choice must never delete an answer on another device.
-            if (after.answer == null) return
+            if (after.answer == null) return false
             WaveAnswerSync(active, target.serverRecordingId, target.theme)
         } else {
             checkNotNull(previous.restore(active)) { "WAVE_ANSWER_QUEUE_UNAVAILABLE" }
@@ -116,11 +117,12 @@ internal class WaveAnswerQueue(
         val old = state.current(active)
         if (old != null) {
             check(old.asSuitability(slot.profile, ref) == before.answer) { "WAVE_ANSWER_LOCAL_CHANGED" }
-        } else if (after.answer == null) return
+        } else if (after.answer == null) return false
         check(state.edit(active, eventId, after.answer?.choice, now, after.answer?.shownAtMs, after.answer?.queuePosition)) {
             "WAVE_ANSWER_RECONCILIATION_REQUIRED"
         }
         store(active, target, previous, state)
+        return true
     }
 
     /**
@@ -250,26 +252,35 @@ internal class WaveAnswerQueue(
         } == true
 
     /** Use only after M5 verified the exact predecessor. Never infer rotation from a queue row. */
-    suspend fun rotate(previous: WaveAnswerBinding, active: WaveAnswerBinding): Boolean {
-        if (!WaveQuestions.pilot || !previous.isNextSession(active)) return false
+    suspend fun rotate(previous: WaveAnswerBinding, active: WaveAnswerBinding): Boolean =
+        rotate(listOf(previous), active)
+
+    suspend fun rotate(parents: List<WaveAnswerBinding>, active: WaveAnswerBinding): Boolean {
+        if (!WaveQuestions.pilot || parents.isEmpty()) return false
+        val chain = parents + active
+        if (!chain.zipWithNext().all { (parent, child) -> parent.isNextSession(child) } ||
+            chain.map { it.sessionId }.toSet().size != chain.size
+        ) return false
         return BindingAuthorityWriteGate.serialized {
             if (current() != active) return@serialized false
             db.withWriteTransaction {
                 if (owner(active) == null) return@withWriteTransaction false
-                val replacements = rows(previous).mapNotNull { row ->
-                    // A foreground edit may already use the verified successor after a restart.
-                    if (row.matches(active)) {
-                        if (row.restore(active) == null) return@withWriteTransaction false
-                        return@mapNotNull null
-                    }
-                    val state = WaveAnswerSync.restoreAfterConfirmedRotation(
-                        previous, active, row.serverRecordingId, row.theme, row.snapshot,
-                    )
-                    if (!row.matches(previous) || state == null) return@withWriteTransaction false
-                    row to state
+                // Validate every row before writing. A restart may find different confirmed generations.
+                val replacements = rows(active).map { row ->
+                    val index = chain.indexOfFirst { row.matches(it) }
+                    if (index < 0 || row.restore(chain[index]) == null) return@withWriteTransaction false
+                    row to index
                 }
-                for ((row, state) in replacements) {
-                    store(active, WaveAnswerTarget(row.serverRecordingId, row.theme), row, state)
+                for ((original, start) in replacements) {
+                    var row = original
+                    val target = WaveAnswerTarget(row.serverRecordingId, row.theme)
+                    for (i in start until chain.lastIndex) {
+                        val next = chain[i + 1]
+                        val state = checkNotNull(WaveAnswerSync.restoreAfterConfirmedRotation(
+                            chain[i], next, row.serverRecordingId, row.theme, row.snapshot,
+                        ))
+                        row = store(next, target, row, state)
+                    }
                 }
                 true
             }

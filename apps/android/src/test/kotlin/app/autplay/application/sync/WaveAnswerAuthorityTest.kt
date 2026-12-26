@@ -59,7 +59,14 @@ class WaveAnswerAuthorityTest {
             return SessionCredentialEnvelopeCodec.encode(stored).also { issued.add(it) }
         }
 
-        override suspend fun write(profileId: ServerProfileId, material: ByteArray) = error("Unexpected write")
+        var pruneAllowed = false
+        override suspend fun write(profileId: ServerProfileId, material: ByteArray) {
+            check(pruneAllowed && profileId == profile)
+            val value = SessionCredentialEnvelopeCodec.decode(material)
+            check(value == secret?.copy(m5EarlierParents = emptyList()))
+            issued.add(material)
+            secret = value
+        }
         override suspend fun clear(profileId: ServerProfileId) = error("Unexpected clear")
     }
     private val authority = WaveAnswerAuthority(store, credentials, initial)
@@ -118,6 +125,37 @@ class WaveAnswerAuthorityTest {
         credentials.secret = envelope(checkpointAfter).copy(m5PreviousSessionId = parent.sessionId)
         store.update(latest.copy(accountSignedOut = true))
         assertNull(restarted.previous(active))
+    }
+
+    @Test fun twoBackgroundRotationsRetainExactParentsUntilTheCurrentQueueCommits() = runBlocking {
+        val before = requireNotNull(authority.current())
+        val middle = before.copy(sessionId = id(), sessionGeneration = 5)
+        val next = checkpoint.copy(sessionId = id(), sessionGeneration = 6)
+        val encrypted = envelope(next).copy(
+            m5PreviousSessionId = middle.sessionId, m5EarlierParents = listOf(before.sessionId),
+        )
+        credentials.secret = encrypted
+        val latest = initial.copy(m5Binding = next)
+        store.update(latest)
+        val resumed = WaveAnswerAuthority(store, credentials, latest)
+        val active = requireNotNull(resumed.current())
+        assertEquals(listOf(before, middle), resumed.parents(active))
+        assertNull(resumed.parents(before))
+        credentials.pruneAllowed = true
+        assertTrue(!resumed.queueCommitted(middle))
+        assertEquals(encrypted, credentials.secret)
+        assertTrue(resumed.queueCommitted(active))
+        assertEquals(listOf(middle), resumed.parents(active))
+        assertTrue(credentials.issued.all { bytes -> bytes.all { it.toInt() == 0 } })
+    }
+
+    @Test fun malformedEarlierSessionEvidenceCannotExtendAValidChain() {
+        val current = envelope(checkpoint).copy(m5PreviousSessionId = id())
+        for (invalid in listOf(
+            listOf(checkpoint.sessionId), listOf(requireNotNull(current.m5PreviousSessionId)),
+            listOf("invalid"), List(4) { id() }, id().let { listOf(it, it) },
+        )) assertTrue(runCatching { current.copy(m5EarlierParents = invalid) }.isFailure)
+        assertTrue(runCatching { envelope(checkpoint).copy(m5EarlierParents = listOf(id())) }.isFailure)
     }
 
     @Test fun rejectsChangedProfilePendingAndLegacyMaterialEvenWithAnActiveDevice() = runBlocking {

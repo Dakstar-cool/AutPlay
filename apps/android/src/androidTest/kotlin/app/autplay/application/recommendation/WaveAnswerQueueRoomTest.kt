@@ -135,6 +135,38 @@ class WaveAnswerQueueRoomTest {
         assertEquals(2, rows().size)
     }
 
+    @Test fun refreshFailureCannotDetachAnExistingProjectionAndTwoRotationsPreserveTheRequest(): Unit = runBlocking {
+        if (!WaveQuestions.pilot) return@runBlocking
+        val first = save(WaveFit.STRONG)
+        val sent = requireNotNull(queue.begin(session, target))
+        active = null
+        for (edit in listOf(WaveFit.NO, null)) {
+            val failure = runCatching {
+                WaveQuestions.save(db, track, first, edit, stillPlaying = { true }, queue = queue)
+            }.exceptionOrNull()
+            assertTrue(generateSequence(failure) { it.cause }.any { it.message == "WAVE_ANSWER_QUEUE_UNAVAILABLE" })
+            assertEquals(first.answer, answer())
+        }
+        val middle = owner.copy(sessionId = id(), sessionGeneration = 1)
+        val latest = owner.copy(sessionId = id(), sessionGeneration = 2)
+        db.close()
+        db = AutPlayDatabase.open(context, name)
+        active = latest
+        val resumed = WaveAnswerSession(latest, true)
+        assertFalse(queue.rotate(middle, latest))
+        assertFalse(queue.rotate(owner, latest))
+        assertEquals(owner.sessionId, rows().single().sessionId)
+        assertTrue(queue.rotate(listOf(owner, middle), latest))
+        assertTrue(queue.rotate(listOf(owner, middle), latest))
+        assertEquals(latest.sessionId, rows().single().sessionId)
+        assertFalse(queue.finish(resumed, sent, WaveAnswerStatus.APPLIED, state(sent)))
+        assertEquals(sent, queue.begin(resumed, target))
+        assertTrue(queue.finish(resumed, sent, WaveAnswerStatus.REPLAY, state(sent)))
+        save(null)
+        assertNull(answer())
+        assertNull(requireNotNull(queue.begin(resumed, target)).choice)
+    }
+
     @Test fun queueAndLocalAnswerRollbackTogetherWhenRoomRejectsTheProjection(): Unit = runBlocking {
         db.useWriterConnection { connection ->
             connection.usePrepared("""

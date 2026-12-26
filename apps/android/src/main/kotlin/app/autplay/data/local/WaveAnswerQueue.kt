@@ -55,6 +55,13 @@ abstract class WaveAnswerQueueDao {
     )
     abstract suspend fun tracks(profileId: String, serverRecordingId: String): List<UserTrackRefEntity>
 
+    /** A local edit must not detach a queued answer while its credentials are temporarily unavailable. */
+    @Query(
+        """SELECT EXISTS(SELECT 1 FROM wave_answer_queue WHERE server_profile_id=:profileId
+           AND server_recording_id=:recordingId AND theme=:theme)""",
+    )
+    abstract suspend fun containsTarget(profileId: String, recordingId: String, theme: String): Boolean
+
     /** Compare the returned session to the authenticated session before restoring a snapshot. */
     @Query("SELECT * FROM wave_answer_queue WHERE " + ANSWER_TARGET)
     abstract suspend fun find(

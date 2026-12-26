@@ -11,6 +11,7 @@ import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.data.security.isReservedCredentialProfile
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
+import app.autplay.domain.ServerProfileId
 import app.autplay.isSameRecommendationBinding
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -34,12 +35,32 @@ internal class WaveAnswerAuthority(
     }
 
     /** A family ID and a counter alone cannot prove which session preceded this one. */
-    suspend fun previous(active: WaveAnswerBinding): WaveAnswerBinding? = BindingAuthorityWriteGate.serialized {
+    suspend fun previous(active: WaveAnswerBinding): WaveAnswerBinding? = parents(active)?.lastOrNull()
+
+    suspend fun parents(active: WaveAnswerBinding): List<WaveAnswerBinding>? = BindingAuthorityWriteGate.serialized {
         verified { current, secret ->
-            val parent = secret.m5PreviousSessionId
-            if (current != active || parent == null || current.sessionGeneration < 1) null
-            else current.copy(sessionId = parent, sessionGeneration = current.sessionGeneration - 1)
+            if (current != active) return@verified null
+            val ids = secret.m5EarlierParents + listOfNotNull(secret.m5PreviousSessionId)
+            ids.mapIndexed { index, id ->
+                current.copy(sessionId = id, sessionGeneration = current.sessionGeneration - ids.size + index)
+            }
         }
+    }
+
+    /** A crash before this write only repeats an already committed, idempotent Room transition. */
+    suspend fun queueCommitted(active: WaveAnswerBinding) = BindingAuthorityWriteGate.serialized {
+        verified { current, secret ->
+            if (current != active) return@verified false
+            if (secret.m5EarlierParents.isNotEmpty()) {
+                val encoded = SessionCredentialEnvelopeCodec.encode(secret.copy(m5EarlierParents = emptyList()))
+                try {
+                    credentials.write(ServerProfileId(active.profileId.toString()), encoded)
+                } finally {
+                    encoded.fill(0)
+                }
+            }
+            true
+        } == true
     }
 
     /** The transport must close this short-lived copy, including on rejected requests. */
@@ -49,7 +70,7 @@ internal class WaveAnswerAuthority(
         }
     }
 
-    private suspend fun <T> verified(use: (WaveAnswerBinding, SessionCredentialEnvelope) -> T): T? {
+    private suspend fun <T> verified(use: suspend (WaveAnswerBinding, SessionCredentialEnvelope) -> T): T? {
         try {
             val live = settings.settings.first()
             val profile = live.activeServerProfileId ?: return null

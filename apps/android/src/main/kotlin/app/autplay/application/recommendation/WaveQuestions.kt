@@ -179,8 +179,14 @@ internal object WaveQuestions {
             val eventId = UUID.randomUUID().toString()
             val updated = change(prompt, choice, now, eventId)
             if (updated != prompt) {
-                if (active != null) {
+                val recorded = active != null &&
                     requireNotNull(queue).recordInTransaction(active, prompt, updated, eventId, now)
+                val recording = prompt.slot.recordingKey
+                if (!recorded && pilot && recording != null && recording.startsWith("s:") &&
+                    db.waveAnswerQueueDao().containsTarget(track.profile, recording.removePrefix("s:"), prompt.slot.theme)
+                ) {
+                    // A retryable credential or projection failure must leave both sides untouched.
+                    error("WAVE_ANSWER_QUEUE_UNAVAILABLE")
                 }
                 if (updated.answer != null) dao.setWaveSuitability(updated.answer)
                 else if (prompt.answer != null) dao.clearWaveSuitability(track.profile, track.ref, prompt.slot.theme)
