@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from autplay.application.authorization import require_same_owner
+from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.domain.auth import OwnedObjectNotFoundError, Principal
 from autplay.domain.library import (
     AppendListeningEvent,
@@ -23,6 +24,7 @@ from autplay.domain.library import (
 )
 from autplay.domain.music_search import MusicSearchKind, validate_music_search
 
+from .metadata_cancellation import cancel_removed_metadata
 from .models import (
     LibraryEntryRow,
     ListeningEventRow,
@@ -69,6 +71,7 @@ class LibraryRepository:
         availability_status: str,
         now: datetime,
     ) -> UUID:
+        _acquire_sync_owner_publish_lock(self._session, principal.user_id)
         self._owned_ref(principal, user_track_ref_id)
         if source not in {"LOCAL", "IMPORT", "SEARCH", "SHARE", "RESTORE"}:
             raise LibraryCommandError("library_source_invalid")
@@ -90,6 +93,7 @@ class LibraryRepository:
         )
         if existing is not None:
             return existing.library_entry_id
+        cancel_removed_metadata(self._session, principal.user_id, user_track_ref_id)
         row = LibraryEntryRow(
             library_entry_id=library_entry_id,
             user_id=principal.user_id,
@@ -107,7 +111,8 @@ class LibraryRepository:
     def remove_library_entry(
         self, principal: Principal, library_entry_id: UUID, *, base_version: int, now: datetime
     ) -> None:
-        result = self._session.execute(
+        _acquire_sync_owner_publish_lock(self._session, principal.user_id)
+        ref_id = self._session.scalar(
             update(LibraryEntryRow)
             .where(
                 LibraryEntryRow.library_entry_id == library_entry_id,
@@ -116,8 +121,9 @@ class LibraryRepository:
                 LibraryEntryRow.row_version == base_version,
             )
             .values(removed_at=now, updated_at=now, row_version=LibraryEntryRow.row_version + 1)
+            .returning(LibraryEntryRow.user_track_ref_id)
         )
-        if cast(int, result.rowcount) == 0:  # type: ignore[attr-defined]
+        if ref_id is None:
             self._raise_owned_or_stale(
                 LibraryEntryRow,
                 LibraryEntryRow.library_entry_id,
@@ -125,11 +131,14 @@ class LibraryRepository:
                 principal,
                 base_version,
             )
+            return
+        cancel_removed_metadata(self._session, principal.user_id, ref_id)
 
     def restore_library_entry(
         self, principal: Principal, library_entry_id: UUID, *, base_version: int, now: datetime
     ) -> None:
         """Restore a tombstoned intent without creating a duplicate active row."""
+        _acquire_sync_owner_publish_lock(self._session, principal.user_id)
         row = self._session.scalar(
             select(LibraryEntryRow).where(
                 LibraryEntryRow.library_entry_id == library_entry_id,
@@ -151,6 +160,7 @@ class LibraryRepository:
         )
         if conflict is not None:
             raise LibraryCommandError("library_restore_conflict")
+        cancel_removed_metadata(self._session, principal.user_id, row.user_track_ref_id)
         row.removed_at = None
         row.updated_at = now
         row.row_version += 1

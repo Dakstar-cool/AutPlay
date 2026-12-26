@@ -35,6 +35,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.device_platform_evidence import device_has_macos_evidence
+from autplay.adapters.postgresql.metadata_cancellation import cancel_removed_metadata
 from autplay.adapters.postgresql.models import (
     ArtistCreditNameRow,
     ArtistCreditRow,
@@ -844,6 +845,10 @@ class SyncService:
                 for related_entry in rebalanced_entries:
                     related_entry.updated_at = _now()
                 session.flush()
+                if (isinstance(row, LibraryEntryRow) and row.removed_at is not None) or (
+                    isinstance(row, UserTrackRefRow) and row.deleted_at is not None
+                ):
+                    cancel_removed_metadata(session, principal.user_id, row.user_track_ref_id)
                 # PostgreSQL owns row_version through BEFORE UPDATE triggers. A
                 # collision-free rebalance can require two physical updates, so
                 # refresh the final versions before constructing ACK/event facts.
@@ -1108,6 +1113,9 @@ class SyncService:
             row.updated_at, row.row_version = now, row.row_version + 1
             return row, "UPSERT", ()
         if kind == "LIBRARY_ENTRY_UPSERTED":
+            removed = payload.get("removed_at_ms")
+            if removed is not None and type(removed) is not int:
+                raise ValueError("removed")
             row = session.get(LibraryEntryRow, aggregate_id)
             ref_id = _uuid_optional_alias(payload, "user_track_ref_id", "local_user_track_ref_id")
             if row is None:
@@ -1116,10 +1124,12 @@ class SyncService:
                 if ref_id is None:
                     raise ValueError("missing ref")
                 ref = _owned_row(session, UserTrackRefRow, ref_id, principal)
+                cancel_removed_metadata(session, principal.user_id, ref.user_track_ref_id)
                 row = LibraryEntryRow(
                     library_entry_id=aggregate_id,
                     user_id=principal.user_id,
                     user_track_ref_id=ref.user_track_ref_id,
+                    removed_at=now if removed is not None else None,
                     source=_enum_default(
                         payload,
                         "source",
@@ -1140,10 +1150,9 @@ class SyncService:
             else:
                 _owner(row, principal)
                 _require_version(row, base)
-                removed = payload.get("removed_at_ms", _MISSING)
-                if removed is not _MISSING and removed is not None and not isinstance(removed, int):
-                    raise ValueError("removed")
-                row.removed_at = now if isinstance(removed, int) else None
+                if row.removed_at is not None and removed is None:
+                    cancel_removed_metadata(session, principal.user_id, row.user_track_ref_id)
+                row.removed_at = now if removed is not None else None
                 row.updated_at = now
                 row.row_version += 1
             return row, "UPSERT", ()

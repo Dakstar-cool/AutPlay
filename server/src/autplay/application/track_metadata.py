@@ -17,6 +17,11 @@ from autplay.adapters.postgresql.acquisition_authority import require_acquisitio
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.metadata_authority import lock_metadata_job
+from autplay.adapters.postgresql.metadata_cancellation import (
+    cancel_removed_metadata,
+    live_metadata_ref,
+    removed_metadata_targets,
+)
 from autplay.adapters.postgresql.metadata_execution import (
     MetadataStatus,
     require_metadata_execution,
@@ -616,7 +621,7 @@ class TrackMetadataService:
                 TrackMetadataRow,
                 TrackMetadataRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
             )
-            .where(UserTrackRefRow.user_id == owner_id, UserTrackRefRow.deleted_at.is_(None))
+            .where(UserTrackRefRow.user_id == owner_id, live_metadata_ref())
             .order_by(UserTrackRefRow.user_track_ref_id)
             .limit(limit + 1)
         )
@@ -771,7 +776,11 @@ class TrackMetadataService:
         return count
 
     def reconcile_finished(self, owner_id: UUID | None = None) -> None:
+        # Check before the batch limit so tombstones cannot starve the next live job.
+        # Repeat under the owner lock in case deletion raced with candidate selection.
+        live = live_metadata_ref()
         with self.sessions() as session:
+            removed = removed_metadata_targets(session, owner_id)
             refs = list(
                 session.execute(
                     select(UserTrackRefRow.user_track_ref_id, UserTrackRefRow.user_id)
@@ -783,21 +792,32 @@ class TrackMetadataService:
                     .where(
                         TrackMetadataRow.state.in_(("QUEUED", "RETRY")),
                         JobRow.state.in_(("FAILED", "CANCELLED", "COMPLETED")),
-                        UserTrackRefRow.deleted_at.is_(None),
+                        live,
                         true() if owner_id is None else UserTrackRefRow.user_id == owner_id,
                     )
                     .limit(100)
                 )
             )
+        for user_id, ref_id in removed:
+            with self.sessions.begin() as session:
+                _acquire_sync_owner_publish_lock(session, user_id)
+                cancel_removed_metadata(session, user_id, ref_id)
         for ref_id, user_id in refs:
             with self.sessions.begin() as session:
                 _acquire_sync_owner_publish_lock(session, user_id)
-                ref = session.get(UserTrackRefRow, ref_id)
+                ref = session.scalar(
+                    select(UserTrackRefRow).where(
+                        UserTrackRefRow.user_track_ref_id == ref_id,
+                        UserTrackRefRow.user_id == user_id,
+                        live,
+                    )
+                )
+                if ref is None:
+                    continue
                 row = session.get(TrackMetadataRow, ref_id)
                 job = session.get(JobRow, row.job_id) if row and row.job_id else None
                 if (
-                    ref is not None
-                    and row is not None
+                    row is not None
                     and job is not None
                     and row.state in {"QUEUED", "RETRY"}
                     and job.state in {"FAILED", "CANCELLED", "COMPLETED"}
