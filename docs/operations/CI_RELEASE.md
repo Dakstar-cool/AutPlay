@@ -192,8 +192,10 @@ signed client, images and target have passed their own checks.
    and workers. A 1.1.7 agent understands pause only. Keep cancelled queues isolated
    from legacy resume commands, including requests already in the spool.
 4. Check the previous client against the approved server contract before opening access.
-   Upgrade the matching Android package in place to build 57. Verify Room 28 → 29 → 30,
-   playlist ownership and eligibility for analysis, queue
+   Upgrade the matching Android package in place to build 57. Verify Room 28 → 29 → 30 → 31.
+   Also cover the [upgrade from a QA database at 30](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/ListeningHistoryRetentionTest.kt).
+   Check that prior wave choices survive without fabricated events or timestamps.
+   Verify playlist ownership and eligibility for analysis, queue
    identity and position, local bytes and permissions, manual edits, subscriptions,
    current consent and a new write. Keep automatic work paused on any mismatch.
 
