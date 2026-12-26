@@ -3,13 +3,16 @@ package app.autplay.application.recommendation
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.dao.PlaylistWaveMember
 import app.autplay.data.local.entity.WaveSuitabilityEntity
+import app.autplay.data.local.entity.WaveFit
 
 /** An ephemeral projection. Re-read inside the playback transaction instead of trusting an old wheel. */
 internal class PlaylistWaveWeights private constructor(
     val byTrack: Map<String, Map<String, Double>>,
     private val rejected: Map<String, Set<String>> = emptyMap(),
+    private val responses: Set<Pair<String, String>> = emptySet(),
 ) {
     fun rejects(ref: String, theme: String) = theme in rejected[ref].orEmpty()
+    fun answered(ref: String, theme: String) = (ref to theme) in responses
 
     fun forTheme(theme: String): Map<String, Double> = buildMap {
         for ((track, weights) in byTrack) weights[theme]?.let { put(track, it) }
@@ -53,17 +56,18 @@ internal class PlaylistWaveWeights private constructor(
                 }
             }
             val rejected = mutableMapOf<String, MutableSet<String>>()
-            for ((_, ref, theme, fits) in answers) {
+            for ((_, ref, theme, choice) in answers) {
                 if (!PlaylistThemes.supported(theme) && theme !in MueWheel.branches) continue
                 val current = tracks[ref].orEmpty()
-                if (fits) tracks[ref] = current + (theme to 1.25)
+                if (choice == WaveFit.UNSURE) continue
+                if (choice != WaveFit.NO) tracks[ref] = current + (theme to if (choice == WaveFit.STRONG) 1.25 else 1.125)
                 else {
                     rejected.getOrPut(ref) { mutableSetOf() }.add(theme)
                     val remaining = current - theme
                     if (remaining.isEmpty()) tracks.remove(ref) else tracks[ref] = remaining
                 }
             }
-            return PlaylistWaveWeights(tracks, rejected)
+            return PlaylistWaveWeights(tracks, rejected, answers.mapTo(mutableSetOf()) { it.refId to it.theme })
         }
     }
 }

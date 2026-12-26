@@ -1,0 +1,11 @@
+<resources>
+    <string name="wave_fit_question">Does this track fit “%1$s”?</string>
+    <string name="wave_fit_edit">%1$s · %2$s · Edit</string>
+    <string name="wave_fit_strong">Great fit</string>
+    <string name="wave_fit_partial">Partial fit</string>
+    <string name="wave_fit_no">Doesn’t fit</string>
+    <string name="wave_fit_unsure">Not sure</string>
+    <string name="wave_fit_clear">Remove answer</string>
+    <string name="wave_fit_close">Close</string>
+    <string name="wave_fit_error">Couldn’t save your answer. Try again.</string>
+</resources>

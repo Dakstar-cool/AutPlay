@@ -1,6 +1,7 @@
 package app.autplay.application.recommendation
 
 import app.autplay.data.local.entity.WaveSuitabilityEntity
+import app.autplay.data.local.entity.WaveFit
 import java.text.Normalizer
 import java.util.Locale
 
@@ -74,11 +75,13 @@ internal object PlaylistThemes {
     ) {
         // Only paired answers about the same song adjust a link. Never invent a link from feedback.
         private val affinity = buildMap<Pair<String, String>, Int> {
-            for (song in answers.groupBy { it.refId }.values) {
-                for (from in song) if (from.fits) for (to in song) {
+            for (song in answers.filterNot { it.choice == WaveFit.UNSURE }
+                .distinctBy { (it.recordingKey ?: it.refId) to it.theme }
+                .groupBy { it.recordingKey ?: it.refId }.values) {
+                for (from in song) if (from.choice != WaveFit.NO) for (to in song) {
                     if (from.theme == to.theme) continue
                     val pair = from.theme to to.theme
-                    put(pair, getOrDefault(pair, 0) + if (to.fits) 1 else -1)
+                    put(pair, getOrDefault(pair, 0) + if (to.choice == WaveFit.NO) -1 else 1)
                 }
             }
         }

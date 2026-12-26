@@ -101,6 +101,8 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                     it.copy(journalEpoch = LocalId(cursor.journalEpoch))
                 }
                 val now = System.currentTimeMillis()
+                val pilotWeights = if (mix != null && WaveQuestions.pilot)
+                    PlaylistWaveWeights.load(database, profile ?: "legacy-unscoped") else null
                 val remoteRanking = remote?.let(::remoteOrder)
                 val remoteEntries = if (binding != null && remoteRanking != null) {
                     rankedEntries(binding, wave, remoteRanking, online, now)
@@ -110,12 +112,12 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 } else null
                 val recommended = remoteEntries.ifEmpty {
                     if (binding != null && cached != null && (mix == null || cached.pack?.value == mix.packId)) {
-                        rankedEntries(binding, wave, cached, false, now, mix)
+                        rankedEntries(binding, wave, cached, false, now, mix, weights = pilotWeights)
                     } else emptyList()
                 }
                 val selected = if (mix != null && recommended.size < HomeWheelRanking.MIN_MIX_TRACKS) {
                     val available = if (mix.packId == null) mix.trackIds else mix.libraryFallbackIds
-                    libraryMixEntries(profile, binding, online, mix.genre, available, now)
+                    libraryMixEntries(profile, binding, online, mix.genre, available, now, pilotWeights)
                         .takeIf { it.size >= HomeWheelRanking.MIN_MIX_TRACKS } ?: return@withWriteTransaction null
                 } else recommended
                 val entries = selected.ifEmpty {
@@ -143,6 +145,10 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                     wave.id, entries, "USER", wave.queueContext(journalBinding), profile, wave.mode, now,
                     ordinaryReplacementGuard = replacement,
                 )
+                if (mix != null && pilotWeights != null) {
+                    WaveQuestions.schedule(database, profile ?: "legacy-unscoped", wave.id.value,
+                        mix.genre, entries, pilotWeights)
+                }
                 wave.id
             }
         }
@@ -150,7 +156,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
 
     private suspend fun libraryMixEntries(
         profileId: String?, binding: ClientEventBinding?, online: Boolean, genre: String,
-        trackIds: Set<String>, now: Long,
+        trackIds: Set<String>, now: Long, weights: PlaylistWaveWeights?,
     ): List<NewPlaybackQueueEntry> {
         if (trackIds.size < HomeWheelRanking.MIN_MIX_TRACKS) return emptyList()
         val profile = profileId ?: "legacy-unscoped"
@@ -159,7 +165,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
             profile, binding != null && online, trackIds.size, balanceArtists = true, requireWaveAudio = true,
             onlyTrackIds = trackIds.toList(), includePlaylist = true,
         )
-        val matching = database.wheelSelection(profile, genre, candidates)
+        val matching = database.wheelSelection(profile, genre, candidates, weights)
         val account = binding?.userId?.value ?: database.portableAccountDao().scope(profile)?.accountId ?: profile
         val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
         val ranked = database.rankActivityTracks(profile, genre, matching.order(preferred), now)
@@ -246,6 +252,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         mix: HomeWheelMix? = null,
         queued: List<WaveRecordingRow> = emptyList(),
         queueSize: Int = 0,
+        weights: PlaylistWaveWeights? = null,
     ): List<NewPlaybackQueueEntry> {
         require(order.items.all { it.rank in 1..100 && SECTION.matches(it.section) })
         require(order.items.distinctBy { it.recording }.size == order.items.size)
@@ -258,7 +265,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val genreRefs = wave.genre?.let { genre ->
             val refs = candidates.map { row -> row.localUserTrackRefId }
                 .filter { mix == null || it in mix.trackIds }
-            database.wheelSelection(binding.serverProfileId.value, genre, refs)
+            database.wheelSelection(binding.serverProfileId.value, genre, refs, weights)
         }
         val byRecording = candidates.filter { genreRefs == null || genreRefs.contains(it.localUserTrackRefId) }
             .groupBy { it.recordingId }

@@ -2,6 +2,7 @@ package app.autplay.application.recommendation
 
 import app.autplay.data.local.dao.PlaylistWaveMember
 import app.autplay.data.local.entity.WaveSuitabilityEntity
+import app.autplay.data.local.entity.WaveFit
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -79,7 +80,7 @@ class PlaylistThemesTest {
 
     @Test fun onlyPairedExplicitAnswersAdjustExistingConnections() {
         val answers = listOf("workout", "running", "sleep", "sport").map {
-            WaveSuitabilityEntity("owner", "song", it, it != "sport")
+            WaveSuitabilityEntity("owner", "song", it, if (it != "sport") WaveFit.STRONG else WaveFit.NO)
         }
         val base = index.weights("Тренировка")
         val adjusted = PlaylistThemes.Index(emptyMap(), answers).weights("Тренировка")
@@ -93,14 +94,14 @@ class PlaylistThemesTest {
 
     @Test fun explicitDecisionForOneIntersectionDoesNotChangeTheParentOrItsNeighbors() {
         val pair = "mue:aggressive+running"
-        val answer = WaveSuitabilityEntity("owner", "song", pair, false)
+        val answer = WaveSuitabilityEntity("owner", "song", pair, WaveFit.NO)
         val members = listOf(PlaylistWaveMember("gym", "song"))
         val lists = mapOf("gym" to index.weights("Тренировка"))
         val rejected = PlaylistWaveWeights.combine(lists, members, listOf(answer))
         assertTrue(rejected.rejects("song", pair))
         assertFalse(rejected.rejects("song", "running"))
         assertEquals(lists.getValue("gym"), rejected.byTrack.getValue("song"))
-        val corrected = PlaylistWaveWeights.combine(lists, members, listOf(answer.copy(fits = true)))
+        val corrected = PlaylistWaveWeights.combine(lists, members, listOf(answer.copy(choice = WaveFit.STRONG)))
         assertEquals(1.25, corrected.forTheme(pair).getValue("song"), 0.0)
         assertFalse(corrected.rejects("song", pair))
     }

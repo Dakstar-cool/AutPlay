@@ -217,7 +217,7 @@ class ProfileUpgradeCheckDeviceTest {
             }
             try {
                 db.useWriterConnection { c ->
-                    c.usePrepared("PRAGMA user_version") { row -> check(row.step() && row.getLong(0) == 30L) }
+                    c.usePrepared("PRAGMA user_version") { row -> check(row.step() && row.getLong(0) == 31L) }
                     c.usePrepared("PRAGMA foreign_key_check") { row -> check(!row.step()) }
                 }
                 check(callbacks == if (enabled) listOf("before", "after") else emptyList())

@@ -284,6 +284,7 @@ public fun HomeProductScreen(
     transferringOnlinePlayback: Boolean = false,
     onlinePlaybackError: String? = null,
     onTransferOnlinePlayback: () -> Unit = {},
+    waveQuestion: (@Composable () -> Unit)? = null,
 ) {
     val heroState = buildHomePlaybackHeroUiState(
         homeState = state,
@@ -413,6 +414,7 @@ public fun HomeProductScreen(
                         )
                     }
                 }
+                waveQuestion?.invoke()
             }
             item(key = "home:new-releases") {
                 HomeReleaseSection(releases = state.releases, onOpenRelease = onOpenRelease)

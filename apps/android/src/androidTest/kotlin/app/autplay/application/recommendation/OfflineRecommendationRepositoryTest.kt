@@ -36,6 +36,7 @@ import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.TrackMetadataEntity
 import app.autplay.data.local.entity.WaveSuitabilityEntity
+import app.autplay.data.local.entity.WaveFit
 import app.autplay.data.security.CredentialStore
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
@@ -1189,14 +1190,14 @@ class OfflineRecommendationRepositoryTest {
             LocalId(id), LocalId.random(), null, null, NOW)
         append(TRACK)
         assertTrue(HomeWheelRanking.suggestions(database, PROFILE, null).mixes.isEmpty())
-        val answer = WaveSuitabilityEntity(PROFILE, second, "running", false)
+        val answer = WaveSuitabilityEntity(PROFILE, second, "running", WaveFit.NO)
         database.libraryDao().setWaveSuitability(answer)
         append(second)
         val veto = HomeWheelRanking.suggestions(database, PROFILE, null)
         assertFalse("running" in veto.mixes)
         assertTrue(veto.mixes.keys.containsAll(setOf("workout", "sport")))
         assertFalse(database.wheelSelection(PROFILE, "running", listOf(second)).contains(second))
-        database.libraryDao().setWaveSuitability(answer.copy(fits = true))
+        database.libraryDao().setWaveSuitability(answer.copy(choice = WaveFit.STRONG))
         assertTrue(PlaylistWaveWeights.load(database, PROFILE).forTheme("running").getValue(second) > 1.0)
         database.libraryDao().clearWaveSuitability(PROFILE, second, "running")
         val offline = HomeWheelRanking.suggestions(database, PROFILE, null)
@@ -1288,7 +1289,7 @@ class OfflineRecommendationRepositoryTest {
         for (ref in listOf(TRACK, second)) {
             database.trackMetadataDao().upsert(TrackMetadataEntity(PROFILE, ref, 1, json, null, now))
         }
-        val manual = WaveSuitabilityEntity(PROFILE, TRACK, "sleep", false)
+        val manual = WaveSuitabilityEntity(PROFILE, TRACK, "sleep", WaveFit.NO)
         database.libraryDao().setWaveSuitability(manual)
         assertFalse("sleep" in HomeWheelRanking.suggestions(database, PROFILE, feed).mixes)
         assertFalse(database.wheelSelection(PROFILE, "sleep", listOf(TRACK)).contains(TRACK))

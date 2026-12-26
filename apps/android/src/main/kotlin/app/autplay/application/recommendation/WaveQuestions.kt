@@ -1,0 +1,163 @@
+package app.autplay.application.recommendation
+
+import androidx.room3.withReadTransaction
+import androidx.room3.withWriteTransaction
+import app.autplay.BuildConfig
+import app.autplay.application.playback.NewPlaybackQueueEntry
+import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.UserTrackRefEntity
+import app.autplay.data.local.entity.WaveFit
+import app.autplay.data.local.entity.WaveQuestionEntity
+import app.autplay.data.local.entity.WaveSuitabilityEntity
+import app.autplay.data.security.BindingAuthorityWriteGate
+import app.autplay.playback.PlaybackUiState
+import java.util.UUID
+import kotlin.random.Random
+
+internal data class AudibleWaveTrack(val profile: String, val snapshot: String, val entry: String, val ref: String) {
+    companion object {
+        fun from(profile: String, player: PlaybackUiState): AudibleWaveTrack? {
+            if (!player.isPlaying || !player.isPrepared || player.ended || player.unavailableReason != null ||
+                player.listenExcludedFromTaste || player.sessionExcludedFromTaste) return null
+            return AudibleWaveTrack(profile, player.queueSnapshotId ?: return null,
+                player.queueEntryId ?: return null, player.localUserTrackRefId ?: return null)
+        }
+    }
+}
+
+internal data class WavePrompt(val slot: WaveQuestionEntity, val answer: WaveSuitabilityEntity?)
+
+internal object WaveQuestions {
+    val pilot = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in setOf("app.autplay.qa", "app.autplay.qa.musicshare")
+    private const val VERSION = "playlist-indirect-v1"
+
+    // A weak playlist association without a matching tag is the pilot's uncertainty signal.
+    // Sample the finished queue, so no track, version, artist or play order is changed.
+    internal fun plan(
+        previous: WaveQuestionEntity?, profile: String, snapshot: String, theme: String,
+        entries: List<NewPlaybackQueueEntry>, keys: Map<String, String>, uncertain: Set<String>,
+        random: Random = Random.Default,
+    ): WaveQuestionEntity? {
+        if (entries.size < 10 || previous?.snapshot == snapshot || previous != null && previous.profile != profile) return null
+        val counts = entries.mapNotNull { keys[it.trackRefId.value] }.groupingBy { it }.eachCount()
+        val candidates = (7..9).filter { index ->
+            val entry = entries[index]
+            val ref = entry.trackRefId.value
+            val key = keys[ref] ?: return@filter false
+            entry.sourceOrigin in setOf("WAVE", "RECOMMENDED") && ref in uncertain &&
+                counts[key] == 1 && (previous?.shownAtMs == null || previous.recordingKey != key)
+        }
+        if (candidates.isEmpty()) return null
+        val count = (previous?.eligibleQueues ?: 0L) + 1
+        val index = if (count % 2L == 0L) candidates.random(random) else null
+        val selected = index?.let { entries[it] }
+        val ref = selected?.trackRefId?.value
+        return WaveQuestionEntity(profile, snapshot, count, previous?.shownCount ?: 0L,
+            previous?.answeredCount ?: 0L, selected?.queueEntryId?.value, ref, ref?.let(keys::get), theme,
+            index?.plus(1))
+    }
+
+    private fun key(track: UserTrackRefEntity): String =
+        track.serverRecordingId?.let { "s:$it" } ?: track.localRecordingId?.let { "l:$it" }
+        ?: "r:${track.localUserTrackRefId}"
+
+    /** Called once inside the transaction that activates a new tagged personal queue. */
+    suspend fun schedule(
+        db: AutPlayDatabase, profile: String, snapshot: String, theme: String,
+        entries: List<NewPlaybackQueueEntry>, weights: PlaylistWaveWeights,
+    ) {
+        if (!pilot || entries.size < 10 || theme !in MueWheel.axes && theme !in MueWheel.branches) return
+        val ids = entries.map { it.trackRefId.value }
+        val uncertain = ids.subList(7, 10).filterTo(mutableSetOf()) { ref ->
+            val weight = weights.byTrack[ref]?.get(theme) ?: return@filterTo false
+            weight > 0 && weight < 1 && !weights.answered(ref, theme)
+        }
+        if (uncertain.isEmpty()) return
+        for (row in db.trackMetadataDao().forTracks(profile, uncertain.toList())) {
+            if (theme in HomeWheelRanking.mixTags(row.payloadJson)) uncertain.remove(row.localUserTrackRefId)
+        }
+        if (uncertain.isEmpty()) return
+        val dao = db.libraryDao()
+        val keys = dao.questionTracks(profile, ids).associate { it.localUserTrackRefId to key(it) }
+        plan(dao.waveQuestion(profile), profile, snapshot, theme, entries, keys, uncertain)?.let {
+            dao.setWaveQuestion(it)
+        }
+    }
+
+    internal fun matches(slot: WaveQuestionEntity, track: AudibleWaveTrack, position: Long, theme: String?, key: String) =
+        !slot.dismissed && slot.profile == track.profile && slot.snapshot == track.snapshot &&
+            slot.entry == track.entry && slot.refId == track.ref && slot.theme == theme &&
+            slot.recordingKey == key && position in 7L..9L && slot.position == position.toInt() + 1
+
+    suspend fun current(db: AutPlayDatabase, track: AudibleWaveTrack): WavePrompt? =
+        db.withReadTransaction { readPrompt(db, track) }
+
+    private suspend fun readPrompt(db: AutPlayDatabase, track: AudibleWaveTrack): WavePrompt? {
+        val dao = db.libraryDao()
+        val slot = dao.waveQuestion(track.profile) ?: return null
+        if (slot.snapshot != track.snapshot || slot.entry != track.entry || slot.dismissed) return null
+        val snapshot = db.queueDao().activeSnapshotForEntry(track.entry) ?: return null
+        if (snapshot.queueSnapshotId != track.snapshot || snapshot.currentEntryId != track.entry ||
+            (snapshot.serverProfileId ?: "legacy-unscoped") != track.profile ||
+            snapshot.sessionExcludedFromTaste || snapshot.activeListenExcludedFromTaste) return null
+        val entry = db.queueDao().entry(track.entry) ?: return null
+        if (entry.localUserTrackRefId != track.ref || entry.sourceOrigin !in setOf("WAVE", "RECOMMENDED")) return null
+        val item = dao.questionTracks(track.profile, listOf(track.ref)).singleOrNull() ?: return null
+        if (!matches(slot, track, entry.position, PersonalWaveSession.genreOf(snapshot.sourceContextId), key(item))) return null
+        val answer = dao.waveAnswer(track.profile, track.ref, slot.theme)
+        if (answer != null && (answer.recordingKey != slot.recordingKey || answer.shownAtMs != slot.shownAtMs)) return null
+        return WavePrompt(slot, answer)
+    }
+
+    suspend fun show(db: AutPlayDatabase, track: AudibleWaveTrack, stillPlaying: () -> Boolean): WavePrompt? = BindingAuthorityWriteGate.serialized {
+        db.withWriteTransaction {
+            val prompt = readPrompt(db, track) ?: return@withWriteTransaction null
+            if (!stillPlaying()) return@withWriteTransaction null
+            if (prompt.slot.shownAtMs != null) return@withWriteTransaction prompt
+            val slot = prompt.slot.copy(shownAtMs = System.currentTimeMillis(), shownCount = prompt.slot.shownCount + 1)
+            db.libraryDao().setWaveQuestion(slot)
+            prompt.copy(slot = slot)
+        }
+    }
+
+    internal fun change(
+        prompt: WavePrompt, choice: WaveFit?, now: Long, eventId: String,
+    ): WavePrompt {
+        val slot = prompt.slot
+        require(slot.shownAtMs != null && !slot.dismissed)
+        if (choice == prompt.answer?.choice) return prompt
+        val answer = choice?.let {
+            WaveSuitabilityEntity(slot.profile, requireNotNull(slot.refId), slot.theme, it, slot.recordingKey,
+                eventId, now, slot.shownAtMs, VERSION, slot.position)
+        }
+        val delta = when {
+            answer == null -> -1
+            prompt.answer == null -> 1
+            else -> 0
+        }
+        return WavePrompt(slot.copy(answeredCount = slot.answeredCount + delta), answer)
+    }
+
+    /** Compare the displayed event with the current row before replacing it. No journal or upload. */
+    suspend fun save(
+        db: AutPlayDatabase, track: AudibleWaveTrack, expected: WavePrompt, choice: WaveFit?,
+        dismiss: Boolean = false, stillPlaying: () -> Boolean,
+    ): WavePrompt? = BindingAuthorityWriteGate.serialized {
+        db.withWriteTransaction {
+            val prompt = readPrompt(db, track) ?: return@withWriteTransaction null
+            if (prompt != expected || !stillPlaying()) return@withWriteTransaction null
+            val dao = db.libraryDao()
+            if (dismiss) {
+                dao.setWaveQuestion(prompt.slot.copy(dismissed = true))
+                return@withWriteTransaction null
+            }
+            val updated = change(prompt, choice, System.currentTimeMillis(), UUID.randomUUID().toString())
+            if (updated != prompt) {
+                if (updated.answer == null) dao.clearWaveSuitability(track.profile, track.ref, prompt.slot.theme)
+                else dao.setWaveSuitability(updated.answer)
+                dao.setWaveQuestion(updated.slot)
+            }
+            updated
+        }
+    }
+}

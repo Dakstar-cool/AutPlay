@@ -27,6 +27,30 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ListeningHistoryRetentionTest {
+    @Test fun v30KeepsBinaryAnswersWithoutInventingImpressions(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val name = "wave-question-${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(instrumentation, context.getDatabasePath(name), BundledSQLiteDriver(), AutPlayDatabase::class)
+        try {
+            helper.createDatabase(30).use { db ->
+                seedTrack(db, firstTrack, "One", "Artist", "Rock")
+                db.execSQL("""INSERT INTO wave_suitability VALUES
+                    ('legacy-unscoped', '$firstTrack', 'running', 0),
+                    ('legacy-unscoped', '$firstTrack', 'workout', 1)""")
+            }
+            helper.runMigrationsAndValidate(31, listOf(AutPlayDatabase.MIGRATION_30_31)).use { db ->
+                assertEquals(2L, db.number("""SELECT count(*) FROM wave_suitability
+                    WHERE local_user_track_ref_id='$firstTrack' AND server_profile_id='legacy-unscoped'
+                    AND event_id IS NULL AND shown_at_ms IS NULL AND answered_at_ms IS NULL
+                    AND ((theme='running' AND choice='NO') OR (theme='workout' AND choice='STRONG'))"""))
+                assertEquals(0L, db.number("SELECT count(*) FROM wave_question"))
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
     @Test fun v28RecoversOnlyTitlesChosenByTheOwner(): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

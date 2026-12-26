@@ -382,13 +382,48 @@ data class WaveListen(val refId: String, val startedAtMs: Long, val playedMs: Lo
 
 @Dao
 interface LibraryDao {
+    @Upsert suspend fun setWaveQuestion(question: WaveQuestionEntity)
+
+    @Query("SELECT * FROM wave_question WHERE server_profile_id = :profileId")
+    suspend fun waveQuestion(profileId: String): WaveQuestionEntity?
+
+    @Query("""SELECT u.* FROM user_track_ref u WHERE u.server_profile_id = :profileId
+        AND u.local_user_track_ref_id IN (:ids) AND u.deleted_at_ms IS NULL AND """ + WAVE_ALLOWED)
+    suspend fun questionTracks(profileId: String, ids: List<String>): List<UserTrackRefEntity>
+
+    @Query("""SELECT * FROM wave_suitability WHERE server_profile_id=:profile
+        AND local_user_track_ref_id=:ref AND theme=:theme""")
+    suspend fun waveAnswer(profile: String, ref: String, theme: String): WaveSuitabilityEntity?
+
     @Upsert suspend fun setWaveSuitability(answer: WaveSuitabilityEntity)
 
     @Query("DELETE FROM wave_suitability WHERE server_profile_id=:profile AND local_user_track_ref_id=:ref AND theme=:theme")
     suspend fun clearWaveSuitability(profile: String, ref: String, theme: String)
 
-    @Query("""SELECT a.* FROM wave_suitability a JOIN user_track_ref u USING(server_profile_id, local_user_track_ref_id)
-        WHERE a.server_profile_id=:profileId AND u.deleted_at_ms IS NULL AND """ + WAVE_ALLOWED)
+    // Reuse a pilot answer for aliases of the same recording only while the original still matches.
+    // Pre-31 decisions have no recording key and keep their original, reference-local scope.
+    @Query("""SELECT a.server_profile_id, u.local_user_track_ref_id, a.theme, a.choice, a.recording_key,
+            a.event_id, a.answered_at_ms, a.shown_at_ms, a.algorithm_version, a.queue_position
+        FROM wave_suitability a
+        JOIN user_track_ref origin ON origin.local_user_track_ref_id = a.local_user_track_ref_id
+            AND origin.server_profile_id = a.server_profile_id AND origin.deleted_at_ms IS NULL
+        JOIN user_track_ref u ON u.local_user_track_ref_id IN (
+            SELECT a.local_user_track_ref_id
+            UNION ALL
+            SELECT sibling.local_user_track_ref_id FROM user_track_ref sibling
+                INDEXED BY index_user_track_ref_server_recording_id
+            WHERE a.recording_key IS NOT NULL AND sibling.server_recording_id = origin.server_recording_id
+                AND sibling.server_profile_id = :profileId
+            UNION ALL
+            SELECT sibling.local_user_track_ref_id FROM user_track_ref sibling
+                INDEXED BY index_user_track_ref_local_recording_id
+            WHERE a.recording_key IS NOT NULL AND origin.server_recording_id IS NULL
+                AND sibling.server_recording_id IS NULL AND sibling.local_recording_id = origin.local_recording_id
+                AND sibling.server_profile_id = :profileId
+        )
+        WHERE a.server_profile_id=:profileId AND u.deleted_at_ms IS NULL
+          AND (a.recording_key IS NULL OR a.recording_key = coalesce('s:' || origin.server_recording_id,
+              'l:' || origin.local_recording_id, 'r:' || origin.local_user_track_ref_id)) AND """ + WAVE_ALLOWED)
     suspend fun waveSuitability(profileId: String): List<WaveSuitabilityEntity>
 
     @Query("""

@@ -1881,7 +1881,18 @@ private fun OfflineLibraryScreen(
                 artist.artistId, artist.name))
         }
     }
+    val waveQuestionTrack = if (app.autplay.application.recommendation.WaveQuestions.pilot &&
+        view == "Home" && !settings.accountSignedOut && myWaveAllowed() && playerState.isPlaying) {
+        app.autplay.application.recommendation.AudibleWaveTrack.from(coreBindingKey, playbackState)
+            ?.takeIf { it.entry == displayedQueueEntryId && it.ref == displayedTrackRefId }
+    } else null
+    val currentQuestionTrack by rememberUpdatedState(waveQuestionTrack)
     val coreRouteActions = CoreProductRouteActions(
+        waveQuestion = if (waveQuestionTrack == null) null else ({
+            app.autplay.ui.WaveQuestionRow(AutPlayRuntime.database(context), waveQuestionTrack) {
+                currentQuestionTrack == waveQuestionTrack && currentMyWaveBinding == binding
+            }
+        }),
         onlinePlaybackOwner = playbackOwner.takeIf { binding != null },
         seekHome = { target ->
             playerAdapter.beginSeek(target)
