@@ -1,5 +1,6 @@
 """Combine interactive track results without altering catalogue or enrichment policy."""
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 from statistics import median_low
 from typing import Any
@@ -52,9 +53,19 @@ def _reference(durations: _Durations, releases: set[int]) -> int | None:
 
 
 def ranked_tracks(
-    query: str, batches: dict[str, list[dict[str, Any]]], allowed: tuple[str, ...]
+    query: str,
+    batches: dict[str, list[dict[str, Any]]],
+    allowed: tuple[str, ...],
+    *,
+    for_display: bool = False,
 ) -> list[dict[str, Any]]:
     candidates = []
+    credits: dict[str, set[str]] = {}
+    spellings: dict[str, dict[str, set[str]]] = {}
+    hitmo_titles: dict[tuple[str, str], set[str]] = {}
+    recordings: dict[tuple[str, str], set[str]] = {}
+    songs: dict[str, set[str]] = {}
+    pictures: dict[_Edition, list[tuple[str, str, AgentRecording]]] = {}
     durations: dict[_Edition, _Durations] = {}
     releases: dict[_Edition, set[int]] = {}
     for source_index, source in enumerate(LABELS):
@@ -75,6 +86,39 @@ def ranked_tracks(
                 not text.strip() or "://" in text for text in (item.title, item.artist)
             ):
                 continue
+            by = normalized(item.artist)
+            if not by or not normalized(item.title):
+                continue
+            if for_display:
+                # Scrapers sometimes repeat the credit around the real song title.
+                title = item.title
+                prefix = re.match(r"^(.+?)\s+[-\u2013\u2014]\s+(.+)$", title)
+                if prefix and normalized(prefix[1].replace("_", " ")) == by:
+                    title = prefix[2].strip()
+                suffix = re.match(r"^(.+?)\s+-=\s*(.+)$", title)
+                if suffix and normalized(suffix[2]) == by:
+                    title = suffix[1].strip()
+                if title != item.title:
+                    corrected = AgentRecording.from_metadata(
+                        item.artist, title, item.duration_ms, album=item.album
+                    )
+                    if not corrected or not normalized(corrected.title):
+                        continue
+                    item = corrected
+            credits.setdefault(by, set()).add(source)
+            spellings.setdefault(item.artist.casefold(), {}).setdefault(item.artist, set()).add(
+                source
+            )
+            recordings.setdefault((by, normalized(item.title)), set()).add(source)
+            songs.setdefault(by, set()).add(normalized(item.title))
+            ref = row.get("cover_ref")
+            pattern = (
+                r"(?:yt3|lh3):[a-zA-Z0-9_-]{20,240}" if source == "yt_dlp" else r"[0-9a-f]{64}"
+            )
+            if isinstance(ref, str) and re.fullmatch(pattern, ref):
+                pictures.setdefault(_edition(item), []).append((source, ref, item))
+                if source == "hitmo":
+                    hitmo_titles.setdefault((by, ref), set()).add(normalized(item.title))
             preference = source_preference(query, item.title, item.artist)
             edition: _Edition | None = None
             # Artist-only browsing and explicit requests for a different edit retain their order.
@@ -105,6 +149,14 @@ def ranked_tracks(
     }
     ranked = []
     requested = normalized(query)
+    # "Kevin" / "MacLeod" is a common scraper split. Require independent
+    # whole-artist evidence and multiple titles before interpreting an artist query.
+    by_artist = len(credits.get(requested, ())) >= 2 and len(songs.get(requested, ())) >= 2
+    verified = {
+        (artist, title)
+        for (artist, title), sites in recordings.items()
+        if len(sites) >= 2 and artist + " " + title == requested
+    }
     for preference, edition, position, preferred, source_index, source, item in candidates:
         length = references.get(edition) if edition is not None else None
         # This is ranking evidence only. Keep the actual duration, ID and edition of each result.
@@ -115,7 +167,12 @@ def ranked_tracks(
         group = 0 if tier == 0 else position // 3
         # A cover can put the whole query in its title while crediting a different artist.
         credit_match = requested == normalized(f"{item.artist} {item.title}")
+        if by_artist and credit_match and normalized(item.artist) != requested:
+            continue
+        if for_display and _miscredited_copy(item, recordings, verified, requested):
+            continue
         rank = (
+            by_artist and normalized(item.artist) != requested,
             *preference,
             not credit_match,
             tier,
@@ -129,7 +186,11 @@ def ranked_tracks(
 
     results: list[dict[str, Any]] = []
     accepted: list[AgentRecording] = []
+    displayed: set[_Edition] = set()
     for _, source, item in sorted(ranked, key=lambda row: row[0]):
+        group_key = _edition(item)
+        if for_display and group_key in displayed:
+            continue
         # Same spelling and recording tolerance only. Never collapse distinct named edits.
         if any(
             old.matches(item.artist, item.title, item.duration_ms)
@@ -138,10 +199,57 @@ def ranked_tracks(
         ):
             continue
         accepted.append(item)
+        displayed.add(group_key)
         results.append({**item.candidate(), "_search_source": source})
+        if for_display:
+            # Only change casing when independent sites agree. The selection ID is case-insensitive.
+            variants = spellings[item.artist.casefold()]
+            if len(variants) > 1:
+                first, second = sorted(variants, key=lambda v: len(variants[v]), reverse=True)[:2]
+                if len(variants[first]) > len(variants[second]):
+                    results[-1]["artist"] = first
+            refs: dict[str, str] = {}
+            for site, handle, photo in sorted(
+                pictures.get(group_key, ()), key=lambda p: p[0] != source
+            ):
+                if abs(item.duration_ms - photo.duration_ms) <= _TOLERANCE_MS and (
+                    not item.album or not photo.album or item.album == photo.album
+                ):
+                    refs.setdefault(site, handle)
+            if refs or ("yt_dlp" in allowed and source != "yt_dlp"):
+                results[-1]["_search_art"] = refs
+                if "hitmo" in refs and len(hitmo_titles[group_key[0], refs["hitmo"]]) >= 3:
+                    results[-1]["_search_portrait"] = True
         if len(results) >= MAX_INTERNET_TRACKS:
             break
     return results
+
+
+def _edition(item: AgentRecording) -> _Edition:
+    base, markers = song_version(item.title)
+    # "X Remix" and "Y Remix" have the same generic marker but are different recordings.
+    return normalized(item.artist), normalized(item.title if markers else base), markers
+
+
+def _miscredited_copy(
+    item: AgentRecording,
+    recordings: dict[tuple[str, str], set[str]],
+    verified: set[tuple[str, str]],
+    requested: str,
+) -> bool:
+    """Keep labelled editions, suppress repeated full credits from uploader rows."""
+    title = normalized(item.title)
+    by = normalized(item.artist)
+    if title.startswith(by + " ") and (by, title[len(by) + 1 :]) in recordings:
+        return True
+    if not verified or cover_evidence(
+        {"artist": item.artist, "title": item.title, "album": item.album}
+    ):
+        return False
+    if title == requested:
+        return True
+    bare = re.fullmatch(r"(.+?)\s+\[[^\]]+\]", item.artist)
+    return bool(bare and (normalized(bare[1]), title) in verified)
 
 
 def search_tracks(
@@ -176,5 +284,8 @@ def search_tracks(
     if not current.shared_ready or not current.search_bar:
         return []
     return ranked_tracks(
-        query, batches, tuple(s for s in allowed if s in current.authorized_sources)
+        query,
+        batches,
+        tuple(s for s in allowed if s in current.authorized_sources),
+        for_display=True,
     )

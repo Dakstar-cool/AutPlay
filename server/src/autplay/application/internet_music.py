@@ -47,6 +47,7 @@ from autplay.adapters.postgresql.vault_track_match import (
     owned_match,
     same_track,
 )
+from autplay.adapters.search_artwork import SearchArtwork
 from autplay.application.acquisition_progress import (
     AcquisitionProgress,
     reconcile,
@@ -104,6 +105,7 @@ class InternetMusicService:
         self.provider = provider or InternetMusicProvider(release_details=True)
         self.release_lookup = release_lookup
         self.recording_lookup = recording_lookup
+        self.search_artwork = SearchArtwork()
         self.agent = agent
 
     def _agent_search(
@@ -406,7 +408,11 @@ class InternetMusicService:
             agent_selection = candidate.get("provider") == AGENT_PROVIDER
             if agent_selection and "_search_source" in candidate:
                 # A discovery label is not a storage provider or part of the selection identity.
-                candidate = {k: v for k, v in candidate.items() if k != "_search_source"}
+                candidate = {
+                    k: v
+                    for k, v in candidate.items()
+                    if k not in {"_search_source", "_search_art", "_search_portrait"}
+                }
             if agent_selection and (
                 self.agent is None
                 or principal.user_id != self.agent.owner
@@ -730,6 +736,37 @@ class InternetMusicService:
             result.pop("progress", None)
         return result
 
+    def search_cover(self, actor: Principal, search_id: UUID, candidate_id: str) -> bytes | None:
+        agent = self.agent
+        if agent is None or not agent.available(actor):
+            return None
+        with self.sessions() as session:
+            row = session.get(InternetSearchRow, search_id)
+            if row is None or row.user_id != actor.user_id or row.expires_at <= datetime.now(UTC):
+                return None
+            item = next(
+                (
+                    dict(c)
+                    for c in row.candidates
+                    if c.get("candidate_id") == candidate_id
+                    and c.get("provider") == AGENT_PROVIDER
+                    and c.get("policy") == SEARCH_POLICY
+                ),
+                None,
+            )
+        if item is None:
+            return None
+        state = agent.control.catalogue_status(agent.root)
+        if not state.search_bar or not state.shared_ready:
+            return None
+        return self.search_artwork.get(
+            actor.user_id,
+            item,
+            state.authorized_sources,
+            partial(agent.control.search_cover, actor),
+            self.provider,
+        )
+
     @staticmethod
     def _search_view(row: InternetSearchRow) -> dict[str, Any]:
         return {
@@ -741,8 +778,18 @@ class InternetMusicService:
                     if key == "provider" and value == AGENT_PROVIDER
                     else value
                     for key, value in item.items()
-                    if key not in {"policy", "_recording_mbid", "_album", "_search_source"}
+                    if key
+                    not in {
+                        "policy",
+                        "_recording_mbid",
+                        "_album",
+                        "_search_source",
+                        "_search_art",
+                        "_search_portrait",
+                        "cover_ref",
+                    }
                 }
+                | ({"has_cover": True} if "_search_art" in item else {})
                 for item in row.candidates
                 if item.get("policy") in ACQUISITION_POLICIES
                 and not has_non_track_label(item.get("title"))

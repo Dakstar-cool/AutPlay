@@ -94,12 +94,41 @@ class InternetMetadataDiscoveryUiTest {
             .filter { it in labels }
         compose.waitUntil(25_000) { providers().isNotEmpty() }
         val seen = providers()
-        assertTrue("Unexpected providers $seen", seen.first() in labels.take(5) && seen.distinct().size >= 2)
+        val verifyCovers = args.getString("verifySearchCovers") == "true"
+        assertTrue("Unexpected providers $seen", seen.distinct().size >= 2 && (verifyCovers || seen.first() in labels.take(5)))
+        fun coverNodes(state: String) = compose.onAllNodes(SemanticsMatcher("cover $state") {
+            (if (it.config.contains(SemanticsProperties.TestTag)) it.config[SemanticsProperties.TestTag] else "").startsWith("internet-cover-$state-") == true
+        }, useUnmergedTree = true)
+        if (verifyCovers) {
+            compose.waitUntil(22_000) {
+                coverNodes("ready").fetchSemanticsNodes().isNotEmpty() &&
+                    coverNodes("pending").fetchSemanticsNodes().none { it.boundsInRoot.height > 0f }
+            }
+        }
         assertTrue(work.requests.isEmpty())
-        compose.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
-            context.openFileOutput("qa-search-bar.png", android.content.Context.MODE_PRIVATE).use {
+        fun capture(file: String) = compose.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
+            context.openFileOutput(file, android.content.Context.MODE_PRIVATE).use {
                 check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
             }
+        }
+        capture("qa-search-bar.png")
+        if (verifyCovers && args.getString("scrollSearchCovers") == "true") {
+            val rows = compose.onAllNodes(SemanticsMatcher("internet track") {
+                it.config.contains(SemanticsProperties.TestTag) &&
+                    it.config[SemanticsProperties.TestTag].startsWith("internet-cover-")
+            }, useUnmergedTree = true)
+            for (position in (listOf(14, 21, seen.lastIndex).distinct().filter { it in seen.indices })) {
+                rows[position].performScrollTo()
+                compose.waitForIdle()
+                compose.waitUntil(22_000) {
+                    coverNodes("pending").fetchSemanticsNodes().none { it.boundsInRoot.height > 0f }
+                }
+                capture("qa-search-bar-$position.png")
+            }
+            val rendered = coverNodes("ready").fetchSemanticsNodes().size
+            InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
+                putString("stream", "Decoded covers $rendered")
+            })
         }
         InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
             putString("stream", "Search providers $seen")

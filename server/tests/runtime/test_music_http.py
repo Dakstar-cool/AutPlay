@@ -4,12 +4,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+from fastapi import FastAPI, Request
+from starlette.testclient import TestClient
+
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError
 from autplay.entrypoints.music_http import create_music_router
 from autplay.runtime.http import ApiError, install_error_handlers
-from fastapi import FastAPI, Request
-from starlette.testclient import TestClient
 
 
 def client(*, enabled: bool = True) -> TestClient:
@@ -36,12 +37,30 @@ def client(*, enabled: bool = True) -> TestClient:
     install_error_handlers(app)
     app.include_router(
         create_music_router(
-            cast(InternetMusicService, SimpleNamespace(search=search)),
+            cast(
+                InternetMusicService,
+                SimpleNamespace(search=search, search_cover=lambda *_: b"jpeg"),
+            ),
             authenticated=authenticate,
             internet_enabled=enabled,
         )
     )
     return TestClient(app)
+
+
+def test_search_cover_requires_authentication_and_an_opaque_candidate() -> None:
+    base = f"/music/internet/search/{uuid4()}/covers/"
+    path = base + "agent-" + "0" * 32
+    with client() as http:
+        assert http.get(path).status_code == 401
+        headers = {"Authorization": "Bearer owner"}
+        assert http.get(base + "unknown", headers=headers).status_code == 422
+        response = http.get(path, headers=headers)
+        assert response.status_code == 200 and response.content == b"jpeg"
+        assert response.headers["Content-Type"] == "image/jpeg"
+        assert "no-store" in response.headers["Cache-Control"]
+    with client(enabled=False) as http:
+        assert http.get(path, headers=headers).status_code == 404
 
 
 def test_music_search_auth_validation_error_and_success_are_private() -> None:

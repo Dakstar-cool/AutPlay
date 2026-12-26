@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -320,6 +321,55 @@ class AcquisitionControlService:
             request.unlink(missing_ok=True)
             reply.unlink(missing_ok=True)
         return {}
+
+    def search_cover(self, actor: Principal, source: str, ref: str) -> bytes | None:
+        self._require_catalogue_owner(actor)
+        status = self.catalogue_status(self._root)
+        directory = self._root / "search"
+        if (
+            not status.shared_ready
+            or not status.search_bar
+            or source not in status.authorized_sources
+            or source == "yt_dlp"
+            or not re.fullmatch("[0-9a-f]{64}", ref)
+            or directory.is_symlink()
+            or directory.is_junction()
+        ):
+            return None
+        request = directory / f"{uuid4()}.cover"
+        reply = request.with_suffix(".thumb")
+        deadline = time.monotonic() + 5.5
+        try:
+            self._write_new(
+                request,
+                json.dumps(
+                    {
+                        "version": 1,
+                        "source": source,
+                        "ref": ref,
+                        "expires": time.time() + 5.5,
+                    }
+                ).encode(),
+            )
+            while time.monotonic() < deadline and request.is_file():
+                if reply.is_file():
+                    doc = self._read(reply, max_bytes=720000)
+                    data = doc.get("data")
+                    if (
+                        doc.get("version") == 1
+                        and doc.get("ref") == ref
+                        and isinstance(data, str)
+                        and data
+                    ):
+                        return base64.b64decode(data, validate=True)
+                    break
+                time.sleep(0.06)
+        except OSError, ValueError, WebAdminError:
+            return None
+        finally:
+            request.unlink(missing_ok=True)
+            reply.unlink(missing_ok=True)
+        return None
 
     def catalogue_available(self, actor: Principal) -> bool:
         return (

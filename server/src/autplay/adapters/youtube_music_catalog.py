@@ -31,6 +31,7 @@ def song_candidates(
     include_explicit: bool = False,
     release_details: bool = False,
     favorites: bool = False,
+    search_artwork: bool = False,
 ) -> list[dict[str, Any]]:
     query = strip_source_site(query)
     if not query.strip() or track_review_reasons(
@@ -92,6 +93,19 @@ def song_candidates(
         )
         # Keep release metadata inside the source search. IDs indicate a structured
         # catalogue credit, never an identity match with another provider.
+        if search_artwork and isinstance(row.get("thumbnails"), list):
+            for entry in row["thumbnails"][:6]:
+                if not isinstance(entry, dict):
+                    continue
+                photo = entry.get("url")
+                if isinstance(photo, str) and (
+                    match := re.fullmatch(
+                        r"https://(yt3|lh3)\.googleusercontent\.com/([a-zA-Z0-9_-]{20,240})=w[0-9]+-h[0-9]+[-a-z0-9]*",
+                        photo,
+                    )
+                ):
+                    candidates[-1]["cover_ref"] = f"{match[1]}:{match[2]}"
+                    break
         album_id = album.get("id")
         linked = (
             isinstance(album_id, str)
@@ -160,6 +174,7 @@ if __name__ == "__main__":
                 include_explicit="--include-explicit" in sys.argv[2:],
                 release_details="--release-details" in sys.argv[2:],
                 favorites="--favorites-expansion" in sys.argv[2:],
+                search_artwork="--search-artwork" in sys.argv[2:],
             ),
             ensure_ascii=True,
             allow_nan=False,

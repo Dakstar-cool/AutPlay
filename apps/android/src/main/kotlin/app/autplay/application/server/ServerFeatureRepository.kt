@@ -364,6 +364,13 @@ class ServerFeatureRepository(
     override suspend fun searchInternetFromBar(query: String, operationId: String): InternetMusicSearch =
         internetSearch(query, operationId, null, fromBar = true)
 
+    override suspend fun internetSearchCover(searchId: String, candidateId: String): ByteArray? {
+        requireUuidLike(searchId)
+        require(Regex("agent-[0-9a-f]{32}").matches(candidateId))
+        val url = "$apiBaseUrl/music/internet/search/$searchId/covers/$candidateId"
+        return artwork(Request.Builder().url(url).get().build()).bytes
+    }
+
     private suspend fun internetSearch(query: String, operationId: String, catalogueContextId: String?, fromBar: Boolean): InternetMusicSearch {
         catalogueContextId?.let(::catalogueUuid)
         val scope = if (fromBar) "&search_bar=true" else ""
@@ -374,7 +381,8 @@ class ServerFeatureRepository(
         check(root.requiredString("contract_version", 40) == "internet-music-v1")
         return InternetMusicSearch(root.requiredString("search_id", UUID_TEXT_LENGTH), root.requiredArray("candidates", 25).map {
             InternetMusicCandidate(it.requiredString("candidate_id", 40), it.requiredString("title", 500),
-                it.requiredString("artist", 500), it.requiredString("provider", 40), it.requiredLong("duration_ms"))
+                  it.requiredString("artist", 500), it.requiredString("provider", 40), it.requiredLong("duration_ms"),
+                  fromBar && (it["has_cover"] as? JsonPrimitive)?.booleanOrNull == true)
         })
     }
 

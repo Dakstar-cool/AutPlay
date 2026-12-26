@@ -4,7 +4,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from autplay.application.internet_music import InternetMusicService
@@ -97,6 +97,26 @@ def create_music_router(
                 request.state.principal, body.query, body.operation_id, body.catalogue_context_id
             )
         return {**result, "candidates": result["candidates"][:limit]}
+
+    @router.get("/internet/search/{search_id}/covers/{candidate_id}")
+    def search_cover(
+        request: Request,
+        search_id: UUID,
+        candidate_id: str = Path(pattern=r"^agent-[0-9a-f]{32}$"),
+    ) -> Response:
+        data = (
+            service.search_cover(request.state.principal, search_id, candidate_id)
+            if internet_enabled
+            else None
+        )
+        headers = {
+            "Cache-Control": "private, no-store",
+            "Vary": "Authorization",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if not data:
+            return Response(status_code=404, headers=headers)
+        return Response(content=data, media_type="image/jpeg", headers=headers)
 
     @router.post("/internet/acquisitions")
     def select(body: SelectBody, request: Request) -> dict[str, Any]:

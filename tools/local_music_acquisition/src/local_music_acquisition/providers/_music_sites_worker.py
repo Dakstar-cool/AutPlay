@@ -97,6 +97,8 @@ class _SoundCloudSearchIE(SoundcloudSearchIE):  # type: ignore[misc]
 
     def _extract_info_dict(self, info: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         row = dict(super()._extract_info_dict(info, *args, **kwargs))
+        if isinstance(info.get("artwork_url"), str):
+            row["search_image"] = info["artwork_url"]
         publisher = info.get("publisher_metadata")
         if isinstance(publisher, dict):
             isrc = publisher.get("isrc")
@@ -353,6 +355,7 @@ def _bandcamp_search(
                 "id": str(row.get("id")),
                 "ie_key": "Bandcamp",
                 "artist": row.get("band_name"),
+                "search_image": row.get("img"),
                 "track": row.get("name"),
                 "duration": row.get("duration"),
                 "webpage_url": row.get("item_url_path"),

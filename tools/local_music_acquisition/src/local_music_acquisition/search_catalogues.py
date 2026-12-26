@@ -14,11 +14,12 @@ from pathlib import Path
 import requests
 
 from .providers.base import HTTP_SOURCES
+from .search_artwork import register
 from .source_catalog import track_url
 
 LIMIT = 25
 type Row = dict[str, str | int]
-type Raw = tuple[object, object, object]
+type Raw = tuple[object, object, object, object]
 
 
 def _hitmo(query: str, deadline: float) -> Iterator[Raw]:
@@ -36,7 +37,12 @@ def _hitmo(query: str, deadline: float) -> Iterator[Raw]:
             if status == "ok":
                 for row in rows:
                     if not row.get("version"):
-                        yield row.get("artist"), row.get("title"), row.get("duration_seconds")
+                        yield (
+                            row.get("artist"),
+                            row.get("title"),
+                            row.get("duration_seconds"),
+                            row.get("search_image"),
+                        )
                 return
 
 
@@ -92,7 +98,7 @@ def _bandcamp(query: str, deadline: float, proxy: str | None) -> Iterator[Raw]:
                             return
                     parser.feed(body.decode("utf-8"))
                     seconds = parser.seconds
-            yield row.get("artist"), row.get("track"), seconds
+            yield row.get("artist"), row.get("track"), seconds, row.get("search_image")
 
 
 def _soundcloud(
@@ -135,7 +141,7 @@ def _soundcloud(
                 title = row.get("track") or row.get("title")
                 if isinstance(title, str) and not row.get("track") and " - " in title:
                     artist, title = title.split(" - ", 1)
-                yield artist, title, row.get("duration")
+                yield artist, title, row.get("duration"), row.get("search_image")
 
 
 def _records(name: str, query: str, env: Mapping[str, str], deadline: float) -> Iterator[Raw]:
@@ -150,7 +156,7 @@ def _records(name: str, query: str, env: Mapping[str, str], deadline: float) -> 
             client.headers.update({"User-Agent": "AutPlay/1.1.8", "Accept-Encoding": "identity"})
             page = provider.search_page(client, query, deadline)
             for result in page.rows[:LIMIT]:
-                yield result.artist, result.title, result.seconds
+                yield result.artist, result.title, result.seconds, result.image
     elif name == "jamendo":
         from .providers.jamendo import SEARCH_PAGE_SIZE, CurlTransport, search_tracks
 
@@ -158,7 +164,14 @@ def _records(name: str, query: str, env: Mapping[str, str], deadline: float) -> 
             Path(env["ACQUISITION_JAMENDO_ID"]), timeout_seconds=5, search_deadline=deadline
         )
         for track in search_tracks(query, transport=transport, limit=SEARCH_PAGE_SIZE):
-            yield track.artist, track.title, track.duration_seconds
+            evidence = getattr(track, "source_metadata", None) or {}
+            images = evidence.get("artwork") or []
+            yield (
+                track.artist,
+                track.title,
+                track.duration_seconds,
+                images[0].get("url") if images else None,
+            )
     elif name == "yandex":
         from .providers.yandex_provider import YandexProvider, _artist_names
 
@@ -168,7 +181,7 @@ def _records(name: str, query: str, env: Mapping[str, str], deadline: float) -> 
             if title and track.version and track.version.casefold() not in title.casefold():
                 title = f"{title} ({track.version})"
             if type(track.duration_ms) is int:
-                yield _artist_names(track.artists), title, track.duration_ms / 1000
+                yield _artist_names(track.artists), title, track.duration_ms / 1000, None
     elif name in {"soundcloud", "bandcamp"}:
         proxy = None
         if name in env.get("ACQUISITION_PROXY_PROVIDERS", "").split(","):
@@ -191,7 +204,7 @@ def lookup(name: str, query: str, env: Mapping[str, str], deadline: float) -> li
         return rows
     # Keep a partial reply if a later record fails. Provider exceptions can contain URLs.
     with suppress(Exception):
-        for artist, title, seconds in _records(name, query, env, deadline):
+        for artist, title, seconds, image in _records(name, query, env, deadline):
             if time.monotonic() >= deadline or len(rows) >= LIMIT:
                 break
             if (
@@ -209,4 +222,6 @@ def lookup(name: str, query: str, env: Mapping[str, str], deadline: float) -> li
             ):
                 continue
             rows.append({"artist": artist, "title": title, "duration_ms": round(seconds * 1000)})
+            if ref := register(name, image):
+                rows[-1]["cover_ref"] = ref
     return rows

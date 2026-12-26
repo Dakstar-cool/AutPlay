@@ -74,6 +74,7 @@ internal fun AutPlayTrackRow(
     showPlayIcon: Boolean = true,
     artistLinks: (@Composable () -> Unit)? = null,
     artworkReleaseMbid: String? = null,
+    searchArtwork: androidx.compose.ui.graphics.painter.Painter? = null,
     containerColor: Color = if (selected) MaterialTheme.colorScheme.primaryContainer else AutPlayTokens.colors.raisedSurface,
     actions: (@Composable () -> Unit)? = null,
 ) {
@@ -93,7 +94,7 @@ internal fun AutPlayTrackRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = 48.dp,
-                trackId = trackId, catalogCoverId = artworkReleaseMbid)
+                trackId = trackId, catalogCoverId = artworkReleaseMbid, painter = searchArtwork)
             Column(Modifier.weight(1f)) {
                 Text(musicDisplayTitle(title), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     fontWeight = if (selected) FontWeight.Bold else null,
