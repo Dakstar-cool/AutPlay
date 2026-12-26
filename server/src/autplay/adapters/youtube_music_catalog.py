@@ -32,16 +32,23 @@ def song_candidates(
     release_details: bool = False,
     favorites: bool = False,
     search_artwork: bool = False,
+    artwork_only: bool = False,
 ) -> list[dict[str, Any]]:
     query = strip_source_site(query)
     if not query.strip() or track_review_reasons(
         1, query, released_performance=released_performance
     ):
         return []
-    rows = _catalog().search(query, filter="songs", limit=_PROVIDER_SCAN_LIMIT)
+    # The interactive page consumes at most 25 candidates. Background searches
+    # retain their deeper scan, including favorites and enrichment.
+    scan = MAX_INTERNET_TRACKS if search_artwork else _PROVIDER_SCAN_LIMIT
+    if search_artwork and artwork_only:
+        # Exact artist + track queries for visible artwork need only the first page.
+        scan = 15
+    rows = _catalog().search(query, filter="songs", limit=scan)
     candidates: list[dict[str, Any]] = []
     seen = set()
-    for row in rows[:_PROVIDER_SCAN_LIMIT]:
+    for row in rows[:scan]:
         identity, title = row.get("videoId"), row.get("title")
         if isinstance(title, str):
             title = strip_source_site(title).strip()
@@ -175,6 +182,7 @@ if __name__ == "__main__":
                 release_details="--release-details" in sys.argv[2:],
                 favorites="--favorites-expansion" in sys.argv[2:],
                 search_artwork="--search-artwork" in sys.argv[2:],
+                artwork_only="--thumbnail-match" in sys.argv[2:],
             ),
             ensure_ascii=True,
             allow_nan=False,

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
+from autplay.adapters.internet_music import InternetMusicProvider
 from autplay.adapters.search_artwork import SearchArtwork, _matching_release, _video_thumb
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.search_bar import ranked_tracks
@@ -43,7 +44,10 @@ def test_repeated_artist_picture_and_spelling_consensus_do_not_change_selection(
     assert (
         row["candidate_id"] == ranked_tracks("Song", {"hitmo": raw}, ("hitmo",))[0]["candidate_id"]
     )
-    assert row["_search_portrait"]
+    # Album images legitimately repeat. An old response carrying a known
+    # portrait must never fall back to that portrait, even without YouTube.
+    assert "_search_portrait" not in row
+    row["_search_portrait"] = True
     snapshot = Mock(search_id=uuid4(), candidates=page)
     assert "_search_portrait" not in str(InternetMusicService._search_view(snapshot))
     owner = uuid4()
@@ -53,7 +57,8 @@ def test_repeated_artist_picture_and_spelling_consensus_do_not_change_selection(
         assert service.get(owner, row, allowed, native, Mock()) == b"album"
         native.assert_not_called()
         with patch("autplay.adapters.search_artwork._jpeg", side_effect=lambda image: image):
-            assert service.get(owner, row, ("hitmo",), native, Mock()) == b"portrait"
+            assert service.get(owner, row, ("hitmo",), native, Mock()) is None
+            native.assert_not_called()
         release.assert_called_once()
 
 
@@ -70,6 +75,72 @@ def test_suppress_repeated_uploader_credits_only_with_strong_evidence() -> None:
         len(ranked_tracks("Some Artist Song", batch, ("hitmo", "soundcloud"), for_display=True))
         == 2
     )
+
+
+def test_album_hint_is_private_and_does_not_change_track_identity() -> None:
+    raw = dict(SONG, cover_ref="d" * 64, cover_album="New Album!")
+    page = ranked_tracks("Song", {"bandcamp": [raw]}, ("bandcamp", "yt_dlp"), for_display=True)
+    row = page[0]
+    assert row["_search_album"] == "New Album!"
+    assert (
+        row["candidate_id"]
+        == ranked_tracks("Song", {"bandcamp": [SONG]}, ("bandcamp",))[0]["candidate_id"]
+    )
+    assert "New Album" not in str(
+        InternetMusicService._search_view(Mock(search_id=uuid4(), candidates=page))
+    )
+    provider = Mock()
+    hit = dict(
+        SONG, _linked=True, cover_ref="yt3:" + "a" * 32, _album="New Album", duration_ms=293500
+    )
+    provider.search_interactive.return_value = [hit]
+    assert _matching_release(provider, row) == hit["cover_ref"]
+    for change in (
+        dict(_album="Other"),
+        dict(title="Song (Live)"),
+        dict(artist="Other"),
+        dict(duration_ms=290000),
+        dict(_linked=False),
+    ):
+        provider.search_interactive.return_value = [hit | change]
+        assert _matching_release(provider, row) is None
+
+
+def test_work_and_movement_require_work_number_and_same_full_movement() -> None:
+    row = dict(SONG, title="Piano Variations, BWV 123: Variatio 17 a 2 Clav.")
+    hit = dict(
+        SONG,
+        title="Variatio 17. a 2 Clav.",
+        _linked=True,
+        cover_ref="yt3:" + "b" * 32,
+        _album="Bach: Piano Variations BWV 123 (Edition)",
+    )
+    provider = Mock()
+    provider.search_interactive.return_value = [hit]
+    assert _matching_release(provider, row) == hit["cover_ref"]
+    for change in (
+        dict(_album="Piano Variations BWV 1234"),
+        dict(title="Variatio 18 a 2 Clav."),
+        dict(artist="Other"),
+    ):
+        provider.search_interactive.return_value = [hit | change]
+        assert _matching_release(provider, row) is None
+
+
+def test_interactive_cache_returns_copies_and_never_affects_enrichment() -> None:
+    provider = InternetMusicProvider()
+    with patch.object(
+        provider, "_search", side_effect=[[dict(SONG)], [], [], [dict(SONG)]]
+    ) as search:
+        provider.search_interactive("A")[0]["title"] = "Edited"
+        assert provider.search_interactive("A")[0]["title"] == "Song"
+        assert provider.search("A") == []
+        assert provider.search_interactive("B") == []
+        assert provider.search_interactive("B") == [SONG]
+        assert search.call_count == 4
+        search.side_effect = [[dict(SONG, title="Different")]]
+        assert provider.search_interactive("A", artwork_only=True)[0]["title"] == "Different"
+        assert provider.search_interactive("A")[0]["title"] == "Song"
 
 
 def test_bandcamp_artwork_outage_can_use_confirmed_release() -> None:

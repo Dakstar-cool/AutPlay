@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -30,12 +33,36 @@ class InternetMusicProviderError(RuntimeError):
 class InternetMusicProvider:
     def __init__(self, *, release_details: bool = False) -> None:
         self.release_details = release_details
+        self._interactive_lock = threading.Lock()
+        self._interactive_pages: OrderedDict[
+            tuple[str, bool], tuple[float, list[dict[str, Any]]]
+        ] = OrderedDict()
 
     def search(self, query: str) -> list[dict[str, Any]]:
         return self._search(query, released_performance=False)
 
-    def search_interactive(self, query: str) -> list[dict[str, Any]]:
-        return self._search(query, released_performance=False, timeout=5, interactive=True)
+    def search_interactive(self, query: str, *, artwork_only: bool = False) -> list[dict[str, Any]]:
+        # Cache only the public catalogue rows. Every operation still checks the
+        # owner and allowed sources and receives its own selection receipt.
+        key = query, artwork_only
+        with self._interactive_lock:
+            old = self._interactive_pages.get(key)
+            if old and time.monotonic() < old[0]:
+                return [dict(row) for row in old[1]]
+        rows = self._search(
+            query,
+            released_performance=False,
+            timeout=5,
+            interactive=True,
+            artwork_only=artwork_only,
+        )
+        if rows:
+            with self._interactive_lock:
+                self._interactive_pages[key] = time.monotonic() + 90, [dict(row) for row in rows]
+                self._interactive_pages.move_to_end(key)
+                if len(self._interactive_pages) > 64:
+                    self._interactive_pages.popitem(last=False)
+        return rows
 
     def search_favorites(self, query: str) -> list[dict[str, Any]]:
         return self._search(query, released_performance=False, favorites=True)
@@ -55,6 +82,7 @@ class InternetMusicProvider:
         favorites: bool = False,
         timeout: float = 35,
         interactive: bool = False,
+        artwork_only: bool = False,
     ) -> list[dict[str, Any]]:
         launcher, environment = provider_child_launch()
         result = subprocess.run(
@@ -69,6 +97,7 @@ class InternetMusicProvider:
                 *(["--release-details"] if self.release_details else []),
                 *(["--favorites-expansion"] if favorites else []),
                 *(["--search-artwork"] if interactive else []),
+                *(["--thumbnail-match"] if artwork_only else []),
             ],
             capture_output=True,
             timeout=timeout,

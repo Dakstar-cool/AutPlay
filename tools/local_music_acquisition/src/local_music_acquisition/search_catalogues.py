@@ -7,7 +7,9 @@ import re
 import tempfile
 import time
 from collections.abc import Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -46,16 +48,42 @@ def _hitmo(query: str, deadline: float) -> Iterator[Raw]:
                 return
 
 
+@dataclass(frozen=True)
+class _BandcampArt:
+    url: object
+    album: str | None
+
+
 class _TrackPage(HTMLParser):
-    """Bandcamp autocomplete may lack a duration. Match the same public track ID."""
+    """Only trust a release on the page containing this exact Bandcamp track."""
 
     def __init__(self, track: str) -> None:
         super().__init__()
         self.track = track
         self.seconds: object = None
+        self.album: str | None = None
+        self.image: str | None = None
+        self.art_id: str | None = None
+        self.embed_id: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        value = dict(attrs).get("data-tralbum")
+        fields = dict(attrs)
+        if tag == "meta" and fields.get("property") == "og:image":
+            self.image = fields.get("content")
+        if embed := fields.get("data-embed"):
+            with suppress(ValueError, RecursionError):
+                data = json.loads(embed)
+                if isinstance(data, dict):
+                    album = data.get("album_title")
+                    if (
+                        isinstance(album, str)
+                        and 1 <= len(album.strip()) <= 300
+                        and album.isprintable()
+                        and "://" not in album
+                    ):
+                        self.album = album.strip()
+                        self.embed_id = str(data.get("art_id"))
+        value = fields.get("data-tralbum")
         if not value:
             return
         document = json.loads(value)
@@ -63,42 +91,74 @@ class _TrackPage(HTMLParser):
             for row in document["trackinfo"]:
                 if isinstance(row, dict) and str(row.get("track_id")) == self.track:
                     self.seconds = row.get("duration")
+                    current = document.get("current")
+                    if isinstance(current, dict) and str(current.get("id")) == self.track:
+                        self.art_id = str(document.get("art_id"))
+                    break
+
+    def artwork(self, original: object) -> _BandcampArt:
+        image = re.fullmatch(r"https://f4\.bcbits\.com/img/a([0-9]{1,16})_5\.jpg", self.image or "")
+        if image and str(int(image[1])) == self.art_id and self.art_id != "0":
+            return _BandcampArt(self.image, self.album if self.embed_id == self.art_id else None)
+        return _BandcampArt(original, None)
+
+
+def _track_page(track: str, url: str, proxy: str | None, deadline: float) -> _TrackPage | None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    with requests.Session() as client:
+        client.trust_env = False
+        if proxy:
+            client.proxies["https"] = proxy
+        with client.get(url, timeout=remaining, stream=True, allow_redirects=False) as page:
+            if page.status_code != 200 or not page.headers.get("Content-Type", "").startswith(
+                "text/html"
+            ):
+                return None
+            body = bytearray()
+            for part in page.iter_content(64 * 1024):
+                body.extend(part)
+                if len(body) > 1024**2 or time.monotonic() > deadline:
+                    return None
+            parser = _TrackPage(track)
+            parser.feed(body.decode("utf-8"))
+            return parser
 
 
 def _bandcamp(query: str, deadline: float, proxy: str | None) -> Iterator[Raw]:
     from .providers._music_sites_worker import _bandcamp_search
 
-    with requests.Session() as client:
-        client.trust_env = False
-        if proxy:
-            client.proxies.update({"http": proxy, "https": proxy})
-        inspected = 0
-        for row in _bandcamp_search("", query, proxy, timeout=3):
-            seconds = row.get("duration")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    rows = _bandcamp_search("", query, proxy, timeout=min(3, remaining))
+    # Fetch the same three detail pages concurrently. Keep autocomplete order even
+    # when one page is slow. A failed page must not hide an unrelated track.
+    details: dict[str, Future[_TrackPage | None]] = {}
+    valid = []
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="bandcamp-page") as pool:
+        for row in rows:
+            key = str(row.get("id"))
             url = track_url(row.get("webpage_url"), "bandcamp")
-            if not url or not re.fullmatch(r"[0-9]{1,24}", str(row.get("id"))):
+            if not url or not re.fullmatch(r"[0-9]{1,24}", key):
                 continue
-            if not seconds:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or inspected >= 3:
+            if not row.get("duration") and key not in details:
+                if len(details) >= 3:
                     continue
-                inspected += 1
-                with client.get(url, timeout=remaining, stream=True, allow_redirects=False) as page:
-                    if page.status_code in {401, 403, 429}:
-                        return
-                    if page.status_code != 200 or not page.headers.get(
-                        "Content-Type", ""
-                    ).startswith("text/html"):
-                        continue
-                    parser = _TrackPage(str(row["id"]))
-                    body = bytearray()
-                    for part in page.iter_content(64 * 1024):
-                        body.extend(part)
-                        if len(body) > 1024**2 or time.monotonic() > deadline:
-                            return
-                    parser.feed(body.decode("utf-8"))
-                    seconds = parser.seconds
-            yield row.get("artist"), row.get("track"), seconds, row.get("search_image")
+                details[key] = pool.submit(_track_page, key, url, proxy, deadline - 0.18)
+            valid.append(row)
+        wait(details.values(), timeout=max(0, deadline - time.monotonic() - 0.12))
+        for row in valid:
+            seconds = row.get("duration")
+            image: object = row.get("search_image")
+            if not seconds:
+                task = details[str(row["id"])]
+                if not task.done() or task.exception() is not None or not (page := task.result()):
+                    continue
+                seconds = page.seconds
+                image = page.artwork(image)
+            yield row.get("artist"), row.get("track"), seconds, image
 
 
 def _soundcloud(
@@ -222,6 +282,10 @@ def lookup(name: str, query: str, env: Mapping[str, str], deadline: float) -> li
             ):
                 continue
             rows.append({"artist": artist, "title": title, "duration_ms": round(seconds * 1000)})
+            if name == "bandcamp" and isinstance(image, _BandcampArt):
+                if image.album:
+                    rows[-1]["cover_album"] = image.album
+                image = image.url
             if ref := register(name, image):
                 rows[-1]["cover_ref"] = ref
     return rows

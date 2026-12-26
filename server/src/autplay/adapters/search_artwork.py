@@ -115,24 +115,44 @@ def _jpeg(data: bytes | None) -> bytes | None:
 
 
 def _matching_release(provider: InternetMusicProvider, row: dict[str, Any]) -> str | None:
-    query = f"{row['artist']} {row['title']}"
+    title = row["title"]
+    # A work and movement may be split across the album and track fields.
+    # Require the work number in both places rather than accepting a similar title.
+    movement = re.fullmatch(
+        r"(.+?\b(?:BWV|RV|K|Op)\.?\s*\d+[a-z]?)\s*:\s*(.+)", title, re.IGNORECASE
+    )
+    query_title = movement[2] if movement else title
+    query = f"{row['artist']} {query_title}"
     if len(query) > 200:
         return None
 
-    def key(title: str) -> tuple[str, frozenset[str]]:
-        base, version = song_version(title)
-        return normalized(title if version else base), version
+    def key(value: str) -> tuple[str, frozenset[str]]:
+        base, version = song_version(value)
+        return normalized(value if version else base), version
 
-    for hit in provider.search_interactive(query):
-        if (
+    album = row.get("_search_album") if row.get("_search_source") == "bandcamp" else None
+    ordinary = None
+    for hit in provider.search_interactive(query, artwork_only=True):
+        if not (
             hit.get("_linked") is True
             and isinstance(hit.get("cover_ref"), str)
             and normalized(hit["artist"]) == normalized(row["artist"])
-            and key(hit["title"]) == key(row["title"])
-            and abs(hit["duration_ms"] - row["duration_ms"]) <= 2000
         ):
+            continue
+        hit_album = normalized(hit.get("_album") or "")
+        same = key(hit["title"]) == key(title)
+        same_movement = (
+            movement is not None
+            and key(hit["title"]) == key(query_title)
+            and f" {normalized(movement[1])} " in f" {hit_album} "
+        )
+        delta = abs(hit["duration_ms"] - row["duration_ms"])
+        if same and album and hit_album and normalized(album) == hit_album and delta <= 5000:
+            # Album art only. This never changes the track identity or duration tolerance.
             return str(hit["cover_ref"])
-    return None
+        if (same or same_movement) and delta <= 2000 and ordinary is None:
+            ordinary = str(hit["cover_ref"])
+    return ordinary
 
 
 class SearchArtwork:
@@ -143,11 +163,11 @@ class SearchArtwork:
         self.slots = threading.BoundedSemaphore(6)
         self.releases = threading.BoundedSemaphore(2)
         self.cache: OrderedDict[
-            tuple[UUID, str, tuple[tuple[str, str], ...], bool, bool], tuple[float, bytes | None]
+            tuple[UUID, str, tuple[tuple[str, str], ...], bool, str], tuple[float, bytes | None]
         ] = OrderedDict()
 
     def _release_image(self, provider: InternetMusicProvider, row: dict[str, Any]) -> bytes | None:
-        if not self.releases.acquire(timeout=4):
+        if not self.releases.acquire(timeout=7):
             return None
         try:
             ref = _matching_release(provider, row)
@@ -174,16 +194,16 @@ class SearchArtwork:
         choices = tuple(
             (name, refs[name])
             for name in dict.fromkeys(("yt_dlp", source, *allowed))
-            if name in allowed and name in refs and isinstance(refs[name], str)
+            if name in allowed
+            and name in refs
+            and isinstance(refs[name], str)
+            and not (name == "hitmo" and row.get("_search_portrait") is True)
         )
         fallback = "yt_dlp" in allowed and "yt_dlp" not in refs and source != "yt_dlp"
         if not choices and not fallback:
             return None
-        portrait = row.get("_search_portrait") is True
-        if portrait:
-            # A repeated artist picture is less specific than another site's track artwork.
-            choices = tuple(sorted(choices, key=lambda pair: pair[0] == "hitmo"))
-        key = owner, row["candidate_id"], choices, fallback, portrait
+        album = str(row.get("_search_album") or "") if source == "bandcamp" else ""
+        key = owner, row["candidate_id"], choices, fallback, album
         with self.lock:
             old = self.cache.get(key)
             if old and time.monotonic() < old[0]:
@@ -193,7 +213,7 @@ class SearchArtwork:
         try:
             image = None
             for site, handle in choices[:2]:
-                if portrait and site == "hitmo" and fallback:
+                if site == "bandcamp" and album and fallback:
                     image = self._release_image(provider, row)
                     fallback = False
                     if image:

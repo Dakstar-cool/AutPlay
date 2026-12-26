@@ -8,6 +8,7 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, suppress
@@ -38,6 +39,8 @@ class SearchInbox:
         self.env = env
         self.publish = publish
         self.busy: dict[str, Future[list[Row]]] = {}
+        self.cache_lock = threading.Lock()
+        self.pages: OrderedDict[tuple[str, str], tuple[float, list[Row]]] = OrderedDict()
         self.transport: XrayManager | None = None
         if env.get("ACQUISITION_MANAGED_SEARCH_PROXY") == "1":
             config = XrayConfig(
@@ -72,8 +75,22 @@ class SearchInbox:
             yield
 
     def _lookup(self, site: str, query: str, deadline: float) -> list[Row]:
+        # The inbox belongs to one operator profile. _answer intersects the current
+        # grants before dispatch. Failed lookups must not poison subsequent searches.
+        key = site, query
+        with self.cache_lock:
+            old = self.pages.get(key)
+            if old and time.monotonic() < old[0]:
+                return [dict(row) for row in old[1]]
         with self._transport(site):
-            return lookup(site, query, self.env, deadline)
+            rows = lookup(site, query, self.env, deadline)
+        if rows and time.monotonic() < deadline:
+            with self.cache_lock:
+                self.pages[key] = time.monotonic() + 90, [dict(row) for row in rows]
+                self.pages.move_to_end(key)
+                if len(self.pages) > 96:
+                    self.pages.popitem(last=False)
+        return rows
 
     def run(self, stop: threading.Event) -> None:
         covers = threading.Thread(target=self._covers, args=(stop,), name="search-covers")
@@ -144,7 +161,7 @@ class SearchInbox:
         with ThreadPoolExecutor(
             max_workers=max(1, len(self.sources)), thread_name_prefix="search"
         ) as pool:
-            while not stop.wait(0.1):
+            while not stop.wait(0.05):
                 with suppress(OSError):
                     self.poll(pool)
 

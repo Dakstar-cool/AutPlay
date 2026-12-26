@@ -411,7 +411,8 @@ class InternetMusicService:
                 candidate = {
                     k: v
                     for k, v in candidate.items()
-                    if k not in {"_search_source", "_search_art", "_search_portrait"}
+                    if k
+                    not in {"_search_source", "_search_art", "_search_portrait", "_search_album"}
                 }
             if agent_selection and (
                 self.agent is None
@@ -786,6 +787,7 @@ class InternetMusicService:
                         "_search_source",
                         "_search_art",
                         "_search_portrait",
+                        "_search_album",
                         "cover_ref",
                     }
                 }

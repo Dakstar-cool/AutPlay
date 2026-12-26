@@ -22,7 +22,7 @@ _PATHS = {
     "morsmusic": ("avatars.musmore.com", r"/get-music-content/[0-9]+/[\w.-]+/[0-9]+x[0-9]+"),
     "lightaudio": ("cover.lightaudio.ru", r"/[0-9a-f]{48,512}(?:\.jpg)?"),
     "soundcloud": ("i1.sndcdn.com", r"/artworks-[A-Za-z0-9_-]+\.jpg"),
-    "bandcamp": ("f4.bcbits.com", r"/img/a?[0-9]{1,16}_(?:3|7)\.jpg"),
+    "bandcamp": ("f4.bcbits.com", r"/img/a?[0-9]{1,16}_(?:3|5|7)\.jpg"),
     "jamendo": ("usercontent.jamendo.com", r"/?"),
 }
 _lock = threading.Lock()
@@ -38,6 +38,8 @@ def _allowed(source: str, url: str) -> bool:
         if (
             parts.scheme != "https"
             or parts.netloc != host
+            # Hitmo collection artwork represents the artist, even for a single result.
+            or (source == "hitmo" and parts.path.casefold().startswith("/collection/"))
             or parts.fragment
             or not re.fullmatch(pattern, parts.path)
         ):

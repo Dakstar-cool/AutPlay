@@ -62,7 +62,7 @@ def ranked_tracks(
     candidates = []
     credits: dict[str, set[str]] = {}
     spellings: dict[str, dict[str, set[str]]] = {}
-    hitmo_titles: dict[tuple[str, str], set[str]] = {}
+    cover_albums: dict[tuple[str, str], str] = {}
     recordings: dict[tuple[str, str], set[str]] = {}
     songs: dict[str, set[str]] = {}
     pictures: dict[_Edition, list[tuple[str, str, AgentRecording]]] = {}
@@ -117,8 +117,15 @@ def ranked_tracks(
             )
             if isinstance(ref, str) and re.fullmatch(pattern, ref):
                 pictures.setdefault(_edition(item), []).append((source, ref, item))
-                if source == "hitmo":
-                    hitmo_titles.setdefault((by, ref), set()).add(normalized(item.title))
+                album_hint = row.get("cover_album")
+                if (
+                    source == "bandcamp"
+                    and isinstance(album_hint, str)
+                    and 1 <= len(album_hint) <= 300
+                    and album_hint.isprintable()
+                    and "://" not in album_hint
+                ):
+                    cover_albums[(item.request_id.hex, ref)] = album_hint
             preference = source_preference(query, item.title, item.artist)
             edition: _Edition | None = None
             # Artist-only browsing and explicit requests for a different edit retain their order.
@@ -218,8 +225,10 @@ def ranked_tracks(
                     refs.setdefault(site, handle)
             if refs or ("yt_dlp" in allowed and source != "yt_dlp"):
                 results[-1]["_search_art"] = refs
-                if "hitmo" in refs and len(hitmo_titles[group_key[0], refs["hitmo"]]) >= 3:
-                    results[-1]["_search_portrait"] = True
+                if source == "bandcamp" and (
+                    album_hint := cover_albums.get((item.request_id.hex, refs.get("bandcamp", "")))
+                ):
+                    results[-1]["_search_album"] = album_hint
         if len(results) >= MAX_INTERNET_TRACKS:
             break
     return results
