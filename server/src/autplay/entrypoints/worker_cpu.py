@@ -30,6 +30,7 @@ from autplay.adapters.postgresql.controlled_discovery import PostgresControlledD
 from autplay.adapters.postgresql.discovery_automation_runtime import (
     SqlAlchemyDiscoveryAutomationRepository,
 )
+from autplay.adapters.postgresql.internal_io import internal_io_policy
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
 from autplay.adapters.postgresql.readiness import PostgreSQLReadinessProbe
 from autplay.adapters.postgresql.resource_limits import require_unmeasured_vault
@@ -328,6 +329,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
             with Session(engine) as preflight:
                 require_unmeasured_vault(preflight)
         if namespace.check_readiness:
+            if not runtime_settings.direct_vault_ingest_enabled:
+                # The probe runs outside the worker's private process tree. Verify
+                # the same database budget as startup without creating a runtime.
+                with Session(engine) as preflight:
+                    internal_io_policy(preflight)
             sys.stdout.write('{"status":"ready","service":"autplay-worker-cpu"}\n')
             return 0
 
