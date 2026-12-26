@@ -29,8 +29,16 @@ class SqlAlchemyResourceExecutionRepository:
         self._s = session
 
     def _find(self, ticket: ExecutionTicket) -> ResourceIoExecutionRow:
+        row = self._matching(ticket)
+        if row is None:
+            raise ResourceAdmissionError("resource_execution_stale")
+        return row
+
+    def _matching(self, ticket: ExecutionTicket) -> ResourceIoExecutionRow | None:
         row = self._s.get(ResourceIoExecutionRow, ticket.execution_id, populate_existing=True)
-        if row is None or (
+        if row is None:
+            return None
+        if (
             row.permit_id,
             row.operation_id,
             row.activation_id,
@@ -62,17 +70,21 @@ class SqlAlchemyResourceExecutionRepository:
         )
 
     def inspect(self, ticket: ExecutionTicket) -> ExecutionStatus:
-        if self._absent(ticket):
+        row = self._existing_or_absent(ticket)
+        if row is None:
             return ExecutionStatus(ticket, ExecutionState.ABSENT, None, None, None)
-        return self._status(self._find(ticket), ticket)
+        return self._status(row, ticket)
 
-    def _absent(self, ticket: ExecutionTicket) -> bool:
-        """No remaining accounting row; never infer child death or grant I/O authority."""
-        return (
-            self._s.get(ResourceIoExecutionRow, ticket.execution_id, populate_existing=True) is None
+    def _existing_or_absent(self, ticket: ExecutionTicket) -> ResourceIoExecutionRow | None:
+        """ABSENT requires both rows gone. Never infer child death or grant I/O authority."""
+        row = self._matching(ticket)
+        if (
+            row is None
             and self._s.get(ResourceIoPermitRow, ticket.permit.permit_id, populate_existing=True)
-            is None
-        )
+            is not None
+        ):
+            raise ResourceAdmissionError("resource_execution_stale")
+        return row
 
     def _live_permit(self, ticket: ExecutionTicket, now: datetime) -> None:
         row = self._s.get(ResourceIoPermitRow, ticket.permit.permit_id, populate_existing=True)
@@ -96,9 +108,10 @@ class SqlAlchemyResourceExecutionRepository:
 
     def prepare(self, ticket: ExecutionTicket, now: datetime) -> ExecutionStatus:
         self._live_permit(ticket, now)
-        if self._s.get(ResourceIoExecutionRow, ticket.execution_id) is not None:
-            require_provider_staging(self._s, self._find(ticket))
-            return self.inspect(ticket)
+        existing = self._matching(ticket)
+        if existing is not None:
+            require_provider_staging(self._s, existing)
+            return self._status(existing, ticket)
         if (
             self._s.scalar(
                 select(ResourceIoExecutionRow.execution_id).where(
@@ -192,9 +205,9 @@ class SqlAlchemyResourceExecutionRepository:
     def confirm_exit(
         self, ticket: ExecutionTicket, proof: ProcessExitEvidence, now: datetime
     ) -> ExecutionStatus:
-        if self._absent(ticket):
+        row = self._existing_or_absent(ticket)
+        if row is None:
             return ExecutionStatus(ticket, ExecutionState.ABSENT, None, None, None)
-        row = self._find(ticket)
         status = self._status(row, ticket)
         if proof.child != status.child:
             raise ResourceAdmissionError("resource_execution_stale")

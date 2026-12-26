@@ -380,20 +380,31 @@ class SqlAlchemyResourceAdmissionRepository:
         return ResourceUsage(int(result[0]), int(result[1]), int(result[2]))
 
     def advance(self, now: datetime, maximum: int = 64) -> int:
-        policy = self._policy()
+        # Under the admission lock, read the policy and both demand flags in one round trip.
+        # The queues can be large. Each EXISTS stops at the first eligible waiter.
+        def demand(kind: ResourceKind) -> ColumnElement[bool]:
+            return exists().where(ResourceAdmissionRow.kind == kind, self.waiting(now))
+
+        row = self._s.execute(
+            select(
+                ResourceQuotaPolicyRow,
+                demand(ResourceKind.PLAYBACK),
+                demand(ResourceKind.TRANSFER),
+            )
+            .where(ResourceQuotaPolicyRow.singleton_id == 1)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if row is None:
+            raise ResourceAdmissionError()
+        policy, playback_waiting, transfer_waiting = row
         if policy.global_playbacks is None or policy.global_transfers is None:
             return 0
-        # The admission lock excludes new waiters while this transaction advances the queue.
-        # Completing or renewing I/O often has no eligible demand to schedule.
-        waiting_kinds = set(
-            self._s.scalars(select(ResourceAdmissionRow.kind).where(self.waiting(now)).distinct())
-        )
         changed = 0
-        for kind, global_limit in (
-            (ResourceKind.PLAYBACK, policy.global_playbacks),
-            (ResourceKind.TRANSFER, policy.global_transfers),
+        for kind, global_limit, waiting in (
+            (ResourceKind.PLAYBACK, policy.global_playbacks, playback_waiting),
+            (ResourceKind.TRANSFER, policy.global_transfers, transfer_waiting),
         ):
-            if kind.value not in waiting_kinds:
+            if not waiting:
                 continue
             used = (
                 self._s.scalar(
