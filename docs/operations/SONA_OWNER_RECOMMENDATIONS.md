@@ -115,6 +115,12 @@ before each comparison. Never edit a stored capture to make it pass.
 - Compare `unique_listening_events`, `unique_listening_gaps` and `unique_excluded_listens`
   separately. They count distinct owner/event pairs in decoded captures only.
   One excluded outcome can invalidate several histories. Rejection reasons overlap.
+- For preference events with unproven provenance, `unique_preference_gaps` counts
+  distinct owner/event pairs and `preference_gap_captures` counts affected requests.
+  `preference_gap_occurrences` counts each appearance in a decoded snapshot.
+  `preference_gap_occurrences_without_binding` is the subset with no frozen
+  binding object. Its presence alone cannot establish validity. Never fill gaps
+  from a current library. Treat fields missing in older reports as unknown.
 - Record changes in the cohort, retention and exclusions alongside the count differences.
   An aggregate change cannot prove an individual repair. Check original events within
   the authorized environment. The audit never starts training.

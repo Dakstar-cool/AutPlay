@@ -540,7 +540,64 @@ def test_provenance_gaps_count_once_and_quarantine_entire_history() -> None:
     )
     assert not cases
     assert report["unique_provenance_gaps"] == 1
+    assert report["unique_preference_gaps"] == 0
+    assert report["preference_gap_captures"] == 0
     assert report["rejection_counts"] == {"SOURCE_PROVENANCE_GAP": 2}
+
+
+def test_preference_gaps_keep_event_capture_and_frozen_binding_counts_separate() -> None:
+    # Synthetic distribution with the historical totals. A later binding must
+    # not fill an earlier snapshot or turn any rejected fact into a case.
+    template = facts_for(capture([]))[0]
+    facts: list[dict[str, Any]] = [
+        {
+            **template,
+            "event_id": str(UUID(int=1000 + seq)),
+            "server_sequence": seq,
+            "device_sequence": seq,
+            "event_type": "USER_TRACK_PREFERENCE_SET",
+            "aggregate_type": "USER_TRACK_PREFERENCE",
+            "aggregate_id": str(UUID(int=2000 + seq)),
+            "interaction_projection": None,
+            "payload": {
+                "local_user_track_ref_id": str(UUID(int=2000 + seq)),
+                "preference": "LIKED",
+                "rating": None,
+                "updated_at_ms": 1,
+            },
+            "provenance_matches": False,
+        }
+        for seq in range(1, 38)
+    ]
+    captures = [decode(capture([], number=100 + i)) for i in range(13)]
+    for i, count in enumerate([23] * 20 + [29, 37]):
+        window = facts[:count]
+        if i == 21:
+            window[0] = {
+                **window[0],
+                "preference_binding": {
+                    "user_track_ref_id": window[0]["aggregate_id"],
+                    "recording_id": str(RECORDING),
+                    "deleted_at": None,
+                },
+            }
+        captures.append(
+            decode(capture(window, number=200 + i, days=i + 1, status="SOURCE_PROVENANCE_GAP"))
+        )
+    cases, report = build_native_training_cases(
+        captures, train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+    )
+    assert not cases
+    assert report["capture_count"] == 35
+    assert report["unique_provenance_gaps"] == report["unique_preference_gaps"] == 37
+    assert report["preference_gap_captures"] == 22
+    assert report["preference_gap_occurrences"] == 526
+    assert report["preference_gap_occurrences_without_binding"] == 525
+    assert report["unique_listening_gaps"] == 0
+    reasons = report["rejection_counts"]
+    assert isinstance(reasons, dict) and reasons["SOURCE_PROVENANCE_GAP"] == 22
+    assert report["quality_eligible"] is report["training_started"] is False
+    assert str(UUID(int=1001)) not in str(report)
 
 
 def test_purge_entire_label_window_and_require_complete_tokenizer() -> None:

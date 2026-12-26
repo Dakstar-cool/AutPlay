@@ -679,6 +679,10 @@ def build_native_training_cases(
     counters: Counter[str] = Counter()
     cases: list[NativeTrainingCase] = []
     gaps: set[tuple[UUID, str]] = set()
+    preference_gaps: set[tuple[UUID, str]] = set()
+    preference_gap_captures: set[UUID] = set()
+    preference_gap_occurrences = 0
+    missing_preference_bindings = 0
     # Compare immutable source identity across repeated captures; catalog bindings
     # may legitimately change, so history always uses its own frozen binding.
     seen: dict[tuple[UUID, str], str] = {}
@@ -699,6 +703,15 @@ def build_native_training_cases(
             seen[key] = identity
             if fact["provenance_matches"] is not True:
                 gaps.add(key)
+                if fact["event_type"] == "USER_TRACK_PREFERENCE_SET":
+                    # A repeated fact can lose or gain a binding across snapshots.
+                    # Count the missing entries in the original documents, never
+                    # resolve them from a current library or infer eligibility.
+                    preference_gaps.add(key)
+                    preference_gap_captures.add(capture.row.request_id)
+                    preference_gap_occurrences += 1
+                    if fact.get("preference_binding") is None:
+                        missing_preference_bindings += 1
     for capture in sorted(captures, key=lambda c: (c.row.created_at, c.row.request_id.hex)):
         blockers = set(capture.blockers)
         if capture.row.owner_user_id in conflict_owners:
@@ -809,6 +822,10 @@ def build_native_training_cases(
         "unique_sync_events": len(seen),
         "unique_listening_events": len(listening),
         "unique_listening_gaps": len(listening & gaps),
+        "unique_preference_gaps": len(preference_gaps),
+        "preference_gap_captures": len(preference_gap_captures),
+        "preference_gap_occurrences": preference_gap_occurrences,
+        "preference_gap_occurrences_without_binding": missing_preference_bindings,
         "unique_excluded_listens": sum(event_id in excluded for _, event_id in listening),
         "structurally_valid_cases": len(cases),
         "split_counts": {
