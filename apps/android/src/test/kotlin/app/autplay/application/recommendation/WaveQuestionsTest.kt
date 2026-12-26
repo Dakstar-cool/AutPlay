@@ -39,6 +39,33 @@ class WaveQuestionsTest {
         assertNull(plan(first.copy(profile = "other"), "two"))
     }
 
+    @Test fun interveningQuietQueueDoesNotForgetTheLastShownRecording() {
+        val last = shown().slot.copy(dismissed = true)
+        val ninth = entries[8].trackRefId.value
+        val quiet = requireNotNull(plan(last, "three", setOf(ninth)))
+        assertNull(quiet.entry)
+        assertNull(quiet.shownAtMs)
+        assertNull(quiet.position)
+        assertEquals(1L, quiet.shownCount)
+        assertEquals(0L, quiet.answeredCount)
+        assertNull(plan(quiet, "repeat"))
+        val other = requireNotNull(plan(quiet, "next", setOf(eighth, ninth)))
+        assertEquals(4L, other.eligibleQueues)
+        assertEquals(ninth, other.refId)
+        assertEquals(9, other.position)
+        assertNull(other.shownAtMs)
+        assertFalse(other.dismissed)
+    }
+
+    @Test fun anAliasCannotRepeatAShownQuestionButAnUnseenSlotIsNotAVote() {
+        val ninth = entries[8].trackRefId.value
+        val quiet = requireNotNull(plan(shown().slot, "three", setOf(ninth)))
+        val nextKeys = keys + (ninth to keys.getValue(eighth)) + (eighth to "s:other")
+        assertNull(WaveQuestions.plan(quiet, "p", "four", "running", entries, nextKeys, setOf(ninth)))
+        val unshown = requireNotNull(plan(second(), "three", setOf(ninth)))
+        assertEquals(eighth, requireNotNull(plan(unshown, "four")).refId)
+    }
+
     @Test fun selectionDoesNotReorderAndCoversOnlyEightNineAndTen() {
         val before = entries.toList()
         val positions = (1..80).map { seed -> plan(plan(), "next", keys.keys, seed)?.position }.toSet()

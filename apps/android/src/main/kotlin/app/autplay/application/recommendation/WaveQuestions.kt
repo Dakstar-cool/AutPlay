@@ -39,21 +39,27 @@ internal object WaveQuestions {
         random: Random = Random.Default,
     ): WaveQuestionEntity? {
         if (entries.size < 10 || previous?.snapshot == snapshot || previous != null && previous.profile != profile) return null
+        // A queue without a prompt carries the last displayed recording across the cadence gap.
+        // A scheduled slot that never became visible must not suppress a future question.
+        val lastShown = previous?.takeIf { it.shownAtMs != null || it.entry == null }
         val counts = entries.mapNotNull { keys[it.trackRefId.value] }.groupingBy { it }.eachCount()
         val candidates = (7..9).filter { index ->
             val entry = entries[index]
             val ref = entry.trackRefId.value
             val key = keys[ref] ?: return@filter false
             entry.sourceOrigin in setOf("WAVE", "RECOMMENDED") && ref in uncertain &&
-                counts[key] == 1 && (previous?.shownAtMs == null || previous.recordingKey != key)
+                counts[key] == 1 && lastShown?.recordingKey != key
         }
         if (candidates.isEmpty()) return null
         val count = (previous?.eligibleQueues ?: 0L) + 1
         val index = if (count % 2L == 0L) candidates.random(random) else null
         val selected = index?.let { entries[it] }
         val ref = selected?.trackRefId?.value
+        // Keep the foreign key for deletion, without copying an entry, position or impression.
+        val carry = lastShown?.takeIf { selected == null }
         return WaveQuestionEntity(profile, snapshot, count, previous?.shownCount ?: 0L,
-            previous?.answeredCount ?: 0L, selected?.queueEntryId?.value, ref, ref?.let(keys::get), theme,
+            previous?.answeredCount ?: 0L, selected?.queueEntryId?.value,
+            ref ?: carry?.refId, ref?.let(keys::get) ?: carry?.recordingKey, theme,
             index?.plus(1))
     }
 
