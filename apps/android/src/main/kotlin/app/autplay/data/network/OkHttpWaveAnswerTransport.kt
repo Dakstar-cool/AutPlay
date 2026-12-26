@@ -17,12 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Authenticator
 import okhttp3.CookieJar
@@ -31,7 +29,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import org.erdtman.jcs.JsonCanonicalizer
 
 internal data class WaveAnswerPage(val states: List<WaveAnswerState>, val next: Int?) {
     override fun toString() = "WaveAnswerPage(<redacted>)"
@@ -97,23 +94,7 @@ internal class OkHttpWaveAnswerTransport(
         val body = buildJsonObject { put("offset", offset) }.toString().encodeToByteArray()
         return exchange(session.binding, "/page", body) { response, bytes ->
             require(response.code == 200 && response.headers(RESULT).isEmpty())
-            val raw = bytes.decodeToString(throwOnInvalidSequence = true)
-            // Bound the page, states array, individual state and mutation before recursive parsing.
-            var depth = 0
-            var quoted = false
-            var escaped = false
-            for (c in raw) {
-                if (escaped) escaped = false
-                else if (quoted && c == '\\') escaped = true
-                else if (c == '"') quoted = !quoted
-                else if (!quoted) when (c) {
-                    '{', '[' -> require(++depth <= 4)
-                    '}', ']' -> require(--depth >= 0)
-                }
-            }
-            require(!quoted && depth == 0)
-            JsonCanonicalizer(raw) // Reject duplicate keys. Parse the original lexical integers below.
-            val root = Json.parseToJsonElement(raw).jsonObject
+            val root = SelfPairingJson.parsePage(bytes)
             require(root.keys == setOf("states", "next"))
             val items = root.getValue("states").jsonArray
             require(items.size <= 8)

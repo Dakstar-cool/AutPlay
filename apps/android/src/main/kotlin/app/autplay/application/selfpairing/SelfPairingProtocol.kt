@@ -11,6 +11,7 @@ import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -97,32 +98,49 @@ class SelfPairingQr(
     }
 }
 
-/** A bounded flat object parser rejects duplicates before kotlinx serialization can discard them. */
+/** Bounded object parsing with distinct decoded member names at every nesting level. */
 internal object SelfPairingJson {
     fun parse(bytes: ByteArray, maxBytes: Int = 8192, maxDepth: Int = 1): JsonObject {
         require(maxDepth in 1..2)
+        return document(bytes, maxBytes, maxDepth, arrays = false)
+    }
+
+    fun parsePage(bytes: ByteArray): JsonObject = document(bytes, 8192, 4, arrays = true)
+
+    private fun members(element: JsonElement): Int = when (element) {
+        is JsonObject -> element.size + element.values.sumOf(::members)
+        is JsonArray -> element.sumOf(::members)
+        else -> 0
+    }
+
+    private fun document(bytes: ByteArray, maxBytes: Int, maxDepth: Int, arrays: Boolean): JsonObject {
         require(bytes.size in 2..maxBytes) { "SELF_PAIRING_DOCUMENT_INVALID" }
         val raw = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
         var quoted = false
         var escaped = false
         var depth = 0
+        var separators = 0
         for (char in raw) {
             if (quoted) {
                 if (escaped) escaped = false else if (char == '\\') escaped = true else if (char == '"') quoted = false
             } else when (char) {
                 '"' -> quoted = true
-                '{' -> { depth++; require(depth <= maxDepth) { "SELF_PAIRING_DOCUMENT_INVALID" } }
-                '}' -> { depth--; require(depth >= 0) { "SELF_PAIRING_DOCUMENT_INVALID" } }
-                '[', ']' -> throw IllegalArgumentException("SELF_PAIRING_DOCUMENT_INVALID")
+                '{', '[' -> require((arrays || char == '{') && ++depth <= maxDepth) { "SELF_PAIRING_DOCUMENT_INVALID" }
+                '}', ']' -> require((arrays || char == '}') && --depth >= 0) { "SELF_PAIRING_DOCUMENT_INVALID" }
+                ':' -> separators++
             }
         }
         require(!quoted && depth == 0)
-        // The JCS decoder rejects duplicate decoded property names and invalid Unicode.
+        // JCS 1.1 cannot distinguish a previous JSON null from an absent map entry.
+        // In valid JSON each colon outside a string introduces exactly one object member.
+        // Any overwritten name, including an escaped alias, reduces the decoded count.
         try { JsonCanonicalizer(raw) } catch (_: Exception) {
             throw IllegalArgumentException("SELF_PAIRING_DOCUMENT_INVALID")
         }
-        return Json.parseToJsonElement(raw) as? JsonObject
+        val parsed = Json.parseToJsonElement(raw) as? JsonObject
             ?: error("SELF_PAIRING_DOCUMENT_INVALID")
+        require(members(parsed) == separators) { "SELF_PAIRING_DOCUMENT_INVALID" }
+        return parsed
     }
 
     fun canonical(value: JsonObject): ByteArray = JsonCanonicalizer(value.toString()).encodedString.toByteArray(Charsets.UTF_8)

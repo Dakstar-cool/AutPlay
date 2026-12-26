@@ -208,11 +208,13 @@ class OkHttpWaveAnswerTransportTest {
             """{"states":[$rows],"next":8}""", """{"states":[$rows],"next":"16"}""",
             """{"states":[$rows],"next":16.0}""", """{"states":[],"next":9}""",
             """{"states":[null],"next":null}""", """{"states":[],"next":null,"next":null}""",
+            """{"states":[],"next":null,"\u006eext":16}""",
+            """{"states":null,"\u0073tates":[],"next":null}""",
             """{"states":[],"next":null,"extra":false}""", """{"states":[]}""",
             "[".repeat(4000) + "]".repeat(4000), """{"states":[],"next":null}""".padEnd(8193),
         )) {
             fake.raw = invalid.encodeToByteArray()
-            assertNull(transport.page(session, 8))
+            assertNull("invalid page case of length " + invalid.length, transport.page(session, 8))
         }
         fake.raw = """{"states":[$rows],"next":-2147483641}""".encodeToByteArray()
         assertNull(transport.page(session, Int.MAX_VALUE))
