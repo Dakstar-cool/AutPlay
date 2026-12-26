@@ -213,6 +213,7 @@ def test_v6_native_capture_replays_with_the_frozen_v5_pipeline() -> None:
         ("pipeline", "REQUEST_HASH_OR_PIPELINE_MISMATCH"),
         ("bound", "CAPTURE_BOUND_MISMATCH"),
         ("ranking", "RANKING_REPLAY_MISMATCH"),
+        ("boolean_rank", "RANKING_REPLAY_MISMATCH"),
     ],
 )
 def test_v6_native_capture_rejects_rehashed_substitutions(mutation: str, reason: str) -> None:
@@ -229,6 +230,9 @@ def test_v6_native_capture_rejects_rehashed_substitutions(mutation: str, reason:
         doc["candidate_policy_cap"] = 1023
     elif mutation == "ranking":
         doc["ranking"]["items"][0]["source_rank"] = 99
+    elif mutation == "boolean_rank":
+        assert doc["ranking"]["items"][0]["source_rank"] == 1
+        doc["ranking"]["items"][0]["source_rank"] = True
     payload = rfc8785.dumps(doc)
     with pytest.raises(NativeDatasetRejected, match=reason):
         decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
@@ -423,6 +427,62 @@ def test_noncausal_or_operator_outcomes_never_become_labels(mutation: str, reaso
     assert isinstance(count, int) and count >= 1
     if mutation == "excluded":
         assert rejections["EXCLUDED_TEST_EVENT_IN_HISTORY"] == 1
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "projection_rank",
+        "attribution_rank",
+        "nested_rank",
+        "presentation_id",
+        "response_presentation_id",
+        "display_position",
+    ],
+)
+def test_impression_type_substitutions_cannot_supply_history_or_labels(mutation: str) -> None:
+    first = capture([], policy_version="6", pipeline_version="5")
+    facts = facts_for(first)
+    projection = facts[0]["interaction_projection"]
+    attribution = facts[0]["payload"]["recommendation"]
+    assert projection["source_rank"] == attribution["source_rank"] == 1
+    if mutation == "projection_rank":
+        projection["source_rank"] = True
+    elif mutation == "attribution_rank":
+        attribution["source_rank"] = True
+        projection["payload"]["recommendation"]["source_rank"] = True
+    elif mutation == "nested_rank":
+        projection["payload"]["recommendation"]["source_rank"] = True
+    elif mutation == "presentation_id":
+        projection["presentation_id"] = 1
+        attribution["presentation_id"] = True
+        projection["payload"]["recommendation"]["presentation_id"] = True
+    elif mutation == "response_presentation_id":
+        facts[1]["payload"]["recommendation"]["presentation_id"] = True
+    elif mutation == "display_position":
+        attribution["display_position"] = True
+        projection["payload"]["recommendation"]["display_position"] = True
+    later = capture(facts, number=10, days=1, policy_version="6", pipeline_version="5")
+    cases, report = build_native_training_cases(
+        [decode(first), decode(later)], train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+    )
+    assert not cases
+    reasons = report["rejection_counts"]
+    assert isinstance(reasons, dict) and reasons["IMPRESSION_CAUSALITY_MISMATCH"] == 2
+
+
+def test_impression_keeps_integer_display_position_and_legacy_response() -> None:
+    first = capture([])
+    facts = facts_for(first)
+    facts[0]["payload"]["recommendation"]["display_position"] = 1
+    facts[0]["interaction_projection"]["payload"] = deepcopy(facts[0]["payload"])
+    del facts[1]["payload"]["recommendation"]["presentation_id"]
+    cases, _ = build_native_training_cases(
+        [decode(first), decode(capture(facts, number=10, days=1))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    assert len(cases) == 1
 
 
 @pytest.mark.parametrize(("delta_ms", "legacy"), [(0, False), (60_000, False), (60_000, True)])
@@ -766,8 +826,14 @@ def test_private_listen_is_neither_a_label_nor_a_later_history_token() -> None:
             "request/exclude_recording_ids/INVALID_CAPTURE_DOCUMENT",
         ),
         ("input_snapshot.tracks", [None], "snapshot/tracks/INVALID_CAPTURE_DOCUMENT"),
+        (
+            "input_snapshot.interaction_watermark",
+            False,
+            "snapshot/input_snapshot/SNAPSHOT_HASH_MISMATCH",
+        ),
         ("cutoff_at", "do not log", "contract/cutoff_at/INVALID_CAPTURE_DOCUMENT"),
         ("ranking", {}, "replay/ranking/RANKING_REPLAY_MISMATCH"),
+        ("ranking.schema_version", True, "replay/ranking/RANKING_REPLAY_MISMATCH"),
     ],
 )
 def test_safe_capture_diagnostic(path: str, invalid: object, location: str) -> None:

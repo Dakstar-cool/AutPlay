@@ -318,9 +318,11 @@ def _decode_capture(
         tracks=baseline.tracks,
         policy_version=baseline.policy_version,
     )
+    # Python equates True with 1 and False with 0, even inside nested documents.
+    # Bind the actual snapshot as well as the replay to the canonical JSON digest.
     _require(
-        expected_snapshot == position.read(doc, "input_snapshot")
-        and canonical_sha256(expected_snapshot)
+        canonical_sha256(position.read(doc, "input_snapshot"))
+        == canonical_sha256(expected_snapshot)
         == position.read(doc, "input_snapshot_sha256")
         == baseline.reference.input_snapshot_sha256,
         "SNAPSHOT_HASH_MISMATCH",
@@ -384,7 +386,10 @@ def _decode_capture(
     position.stage, position.field = "replay", "ranking"
     authority = RecommendationPipelineRunner()
     ranking = recommendation_ranking_document(authority.run(query, baseline, pipeline))
-    _require(ranking == position.read(doc, "ranking"), "RANKING_REPLAY_MISMATCH")
+    _require(
+        rfc8785.dumps(ranking) == rfc8785.dumps(position.read(doc, "ranking")),
+        "RANKING_REPLAY_MISMATCH",
+    )
     count = len(authority.filter_snapshot_tracks(query, baseline))
     if not ranking["items"]:
         blockers.add("EMPTY_RANKING")
@@ -627,6 +632,8 @@ def _verify_impression(
     _validate_fact(event_capture, impression)
     projection = impression["interaction_projection"]
     attribution = impression["payload"]["recommendation"]
+    presentation_id = projection["presentation_id"]
+    response_presentation = fact["payload"]["recommendation"].get("presentation_id")
     # A later playback close cannot turn an earlier start into a response to this impression.
     response_ms = (
         _playback_start_ms(fact)
@@ -637,18 +644,22 @@ def _verify_impression(
         impression["event_type"] == "RECOMMENDATION_IMPRESSION_RECORDED"
         and projection["interaction_id"] == impression["event_id"]
         and projection["event_type"] == impression["event_type"]
-        and projection["payload"] == impression["payload"]
+        and rfc8785.dumps(projection["payload"]) == rfc8785.dumps(impression["payload"])
         and projection["user_id"] == str(event.owner_user_id)
         and projection["device_id"] == impression["device_id"] == str(event.device_id)
         and projection["recommendation_request_id"]
         == attribution["recommendation_request_id"]
         == str(event.recommendation_request_id)
         and projection["recording_id"] == attribution["recording_id"] == str(event.recording_id)
+        and type(projection["source_rank"]) is int
+        and type(attribution["source_rank"]) is int
         and projection["source_rank"]
         == attribution["source_rank"]
         == event.recommendation_source_rank
-        and projection["presentation_id"] is not None
-        and projection["presentation_id"] == attribution["presentation_id"]
+        and ("display_position" not in attribution or type(attribution["display_position"]) is int)
+        and isinstance(presentation_id, str)
+        and presentation_id == attribution["presentation_id"]
+        and (response_presentation is None or response_presentation == presentation_id)
         and cutoff <= _ms(impression["occurred_at"]) <= response_ms
         and _ms(impression["received_at"]) <= event.received_at_ms
         and watermark < impression["server_sequence"] < event.server_sequence
