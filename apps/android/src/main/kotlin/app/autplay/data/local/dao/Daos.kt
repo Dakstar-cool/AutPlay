@@ -60,7 +60,7 @@ data class LibraryBrowseRow(
 
 // The source of a candidate never changes the owner's recording-level veto.
 // Match only the ref itself or a confirmed recording, never a title or a work.
-private const val WAVE_ALLOWED = """
+internal const val WAVE_ALLOWED = """
     NOT EXISTS (
         SELECT 1 FROM (
             SELECT u.local_user_track_ref_id AS ref

@@ -365,6 +365,7 @@ class OfflineRecommendationRepository(
             dao.deletePresentationsForProfile(profileId)
             dao.deleteDeltasForProfile(profileId)
             dao.deletePacksForProfile(profileId)
+            database.waveAnswerQueueDao().clearProfile(profileId)
         }
     }
 

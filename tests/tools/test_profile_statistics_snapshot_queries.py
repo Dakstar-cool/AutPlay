@@ -16,11 +16,33 @@ SCHEMAS = ROOT / "apps/android/schemas/app.autplay.data.local.AutPlayDatabase"
 def query(name: str) -> str:
     source = DAO.read_text(encoding="utf-8")
     end = source.index(f"suspend fun {name}(")
-    annotation = source[source.rfind("@Query(", 0, end) : end]
-    multiline = re.search(r'"""(.*?)"""', annotation, re.S)
-    if multiline:
-        return multiline.group(1)
-    return re.search(r'@Query\("(.*?)"\)', annotation, re.S).group(1)
+    annotation = source[source.rindex("@Query(", 0, end) : end].strip()
+    # Room composes its CTEs with Kotlin constants. Execute the whole expression.
+    constants = {}
+    for symbol in ("OWNER_LISTENS", "ARTIST_LISTEN_TOTALS", "OWNER_TOP_ARTISTS"):
+        start = source.index(f"const val {symbol} = ") + len(f"const val {symbol} = ")
+        finish = source.index('"""', source.index('"""', start) + 3) + 3
+        constants[symbol] = expression(source[start:finish], constants)
+    return expression(
+        annotation.removeprefix("@Query(").removesuffix(")").strip().rstrip(","), constants
+    )
+
+
+def expression(value: str, constants: dict[str, str]) -> str:
+    parts = []
+    while value:
+        token = re.match(r'"""(.*?)"""|"([^"\\]*)"|([A-Z_]+)', value, re.S)
+        if token is None:
+            raise ValueError(f"Unsupported DAO query term {value[:40]}")
+        literal, line, symbol = token.groups()
+        parts.append(constants[symbol] if symbol else literal or line or "")
+        value = value[token.end() :].strip()
+        if not value:
+            break
+        if not value.startswith("+"):
+            raise ValueError("Unexpected operator in DAO query")
+        value = value[1:].strip()
+    return "".join(parts)
 
 
 class ProfileStatisticsSnapshotQueriesTest(unittest.TestCase):
@@ -32,6 +54,7 @@ class ProfileStatisticsSnapshotQueriesTest(unittest.TestCase):
         for entity in schema["database"]["entities"]:
             if entity["tableName"] in {
                 "listening_event",
+                "listening_track_totals",
                 "user_track_ref",
                 "track_metadata_projection",
             }:
@@ -80,7 +103,7 @@ class ProfileStatisticsSnapshotQueriesTest(unittest.TestCase):
             query(name), dict(profileId="a", throughInclusiveMs=1000, limit=5, **extra)
         ).fetchall()
 
-    def test_all_time_profile_scope_actual_time_rank_and_recording_deduplication(self) -> None:
+    def test_all_time_profile_scope_session_rank_and_recording_deduplication(self) -> None:
         self.track("one", recording="recording")
         self.track("alias", recording="recording")
         self.track("short", artist="Frequent")
@@ -99,9 +122,38 @@ class ProfileStatisticsSnapshotQueriesTest(unittest.TestCase):
         self.assertEqual(103_000, self.read("ownerListenedMs")[0][0])
         tracks = self.read("ownerTopTracksSnapshot")
         self.assertEqual(2, len(tracks))
-        self.assertEqual("server:recording", tracks[0]["identity_key"])
-        self.assertEqual(100_000, tracks[0]["listened_ms"])
-        self.assertEqual("Artist", self.read("ownerTopArtistsSnapshot")[0]["artist_name"])
+        self.assertEqual(["track:short", "server:recording"], [r["identity_key"] for r in tracks])
+        self.assertEqual([3, 2], [r["play_session_count"] for r in tracks])
+        self.assertEqual([3000, 100_000], [r["listened_ms"] for r in tracks])
+        artists = self.read("ownerTopArtistsSnapshot")
+        self.assertEqual(["Frequent", "Artist"], [r["artist_name"] for r in artists])
+        self.assertEqual([3000, 100_000], [r["listened_ms"] for r in artists])
+
+    def test_retained_totals_break_ties_by_time_and_exclude_foreign_and_future_rows(self) -> None:
+        for track in ("alpha", "beta"):
+            self.track(track, artist=track)
+            self.event(track, track, 500)
+        for profile, track, key, time, started in (
+            ("a", "alpha", "", 1000, 900),
+            ("a", "beta", "", 2000, 900),
+            ("b", "alpha", "", 3000, 900),
+            ("a", "beta", "future", 4000, 1001),
+        ):
+            self.insert(
+                "listening_track_totals",
+                server_profile_id=profile,
+                local_user_track_ref_id=track,
+                server_recording_key=key,
+                play_session_count=2,
+                listened_ms=time,
+                last_started_at_ms=started,
+            )
+        self.assertEqual(4000, self.read("ownerListenedMs")[0][0])
+        for name in ("ownerTopTracksSnapshot", "ownerTopArtistsSnapshot"):
+            rows = self.read(name)
+            self.assertEqual(["beta", "alpha"], [r["artist_name"] for r in rows])
+            self.assertEqual([3, 3], [r["play_session_count"] for r in rows])
+            self.assertEqual([2500, 1500], [r["listened_ms"] for r in rows])
 
     def test_top_five_stable_ties_and_unknown_artists_omitted(self) -> None:
         for index in range(8):

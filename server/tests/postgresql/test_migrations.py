@@ -78,10 +78,10 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
     scripts = ScriptDirectory.from_config(config)
     heads = scripts.get_heads()
 
-    assert heads == ["0096_playlist_themes"]
+    assert heads == ["0097_wave_answers"]
     assert heads == [EXPECTED_MIGRATION_HEAD]
-    # 0096 adds the derived playlist.wave_analysis cache.
-    expected_tables = 201 + 1
+    # 0096 adds the playlist cache, 0097 adds private answers and receipts.
+    expected_tables = 201 + 1 + 2
 
     database_harness.upgrade(empty_database_name)
     assert _current_revision(database_harness, empty_database_name) == heads[0]
@@ -287,6 +287,7 @@ def test_every_revision_has_one_linear_predecessor(database_harness: DatabaseHar
         "0094_dispatch_pending",
         "0095_artist_subscription",
         "0096_playlist_themes",
+        "0097_wave_answers",
     ]
     assert all(not isinstance(revision.down_revision, tuple) for revision in revisions)
 

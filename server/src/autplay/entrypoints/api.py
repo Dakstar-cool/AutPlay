@@ -31,6 +31,7 @@ from autplay.adapters.postgresql.readiness import (
 from autplay.adapters.postgresql.resource_policy import SqlAlchemyResourcePolicyUnitOfWorkFactory
 from autplay.adapters.postgresql.runtime_database import create_runtime_engine
 from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime
+from autplay.adapters.postgresql.wave_answers import WaveAnswers
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
 from autplay.application.acquisition_control import AcquisitionControlService
 from autplay.application.artist_subscriptions import ArtistSubscriptions
@@ -174,6 +175,7 @@ from autplay.entrypoints.sync_binding_v2_http import (
 from autplay.entrypoints.sync_http import create_sync_router
 from autplay.entrypoints.training_consent_http import create_training_consent_router
 from autplay.entrypoints.vault_http import AdmittedUploadService, UploadService, create_vault_router
+from autplay.entrypoints.wave_answers_http import wave_answers_router
 from autplay.entrypoints.wave_http import WaveBroadcaster, create_wave_router
 from autplay.entrypoints.wave_share_http import create_wave_share_router
 from autplay.entrypoints.web_passkey_http import create_web_passkey_router
@@ -439,6 +441,11 @@ def create_app(
         create_music_account_reset_router(
             MusicAccountReset(sessionmaker(engine)),
             bearer_authentication(authentication, allow_music_reset=True),
+        )
+    )
+    api_router.include_router(
+        wave_answers_router(
+            WaveAnswers(sessionmaker(engine)), bearer_authentication(authentication)
         )
     )
     api_router.include_router(

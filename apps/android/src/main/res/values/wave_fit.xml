@@ -8,4 +8,11 @@
     <string name="wave_fit_clear">Remove answer</string>
     <string name="wave_fit_close">Close</string>
     <string name="wave_fit_error">Couldn’t save your answer. Try again.</string>
+    <string name="wave_fit_conflict_title">Which answer should “%1$s” use?</string>
+    <string name="wave_fit_this_device">On this phone · %1$s</string>
+    <string name="wave_fit_other_device">On Sona · %1$s</string>
+    <string name="wave_fit_removed">Answer removed</string>
+    <string name="wave_fit_keep_this">Keep phone answer</string>
+    <string name="wave_fit_use_other">Use Sona answer</string>
+    <string name="wave_fit_later">Decide later</string>
 </resources>

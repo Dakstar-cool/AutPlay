@@ -79,6 +79,8 @@ data class SessionCredentialEnvelope(
     val portableAccountPendingCommand: String? = null,
     /** Bounded recovery ancestry and conservative enrollment history, encrypted with the root. */
     val portableAccountLineage: String? = null,
+    /** Direct parent from a verified M5 rotation. Never written to non-secret settings. */
+    val m5PreviousSessionId: String? = null,
 ) {
     init {
         if (portableAccountDocument != null) {
@@ -101,6 +103,11 @@ data class SessionCredentialEnvelope(
         val m5 = listOf(bindingCommitId, sessionId, sessionFamilyId, sessionGeneration)
         require(m5.all { it == null } || m5.all { it != null }) { "M5 credential lineage must be complete." }
         require(sessionGeneration == null || sessionGeneration >= 0)
+        if (m5PreviousSessionId != null) {
+            require(sessionGeneration != null && sessionGeneration > 0)
+            require(sessionId != null && sessionId != m5PreviousSessionId)
+            require(listOf(sessionId, m5PreviousSessionId).all { SESSION_ID.matches(it) && it != NIL_ID })
+        }
         val pending = listOf(m5PendingRotationId, m5PendingRotationRequest, m5PendingSuccessorRefreshToken)
         require(pending.all { it == null } || pending.all { it != null }) { "M5 pending rotation must be complete." }
         require(m5PendingRotationId == null || refreshPending) { "M5 pending rotation requires durable pending state." }
@@ -137,6 +144,8 @@ data class SessionCredentialEnvelope(
     }
 
     private companion object {
+        val SESSION_ID = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        const val NIL_ID = "00000000-0000-0000-0000-000000000000"
         const val MAX_TOKEN_CHARS = 4_096
         const val MAX_MATERIALIZATION_CHARS = 8_192
         fun boundedUtf8(value: String, maximum: Int): Boolean {
@@ -184,6 +193,7 @@ object SessionCredentialEnvelopeCodec {
             portableAccountStandaloneSinceMs = value["portable_account_standalone_since_ms"]?.jsonPrimitive?.content?.toLongOrNull(),
             portableAccountPendingCommand = value["portable_account_pending_command"]?.jsonPrimitive?.content,
             portableAccountLineage = value["portable_account_lineage"]?.jsonPrimitive?.content,
+            m5PreviousSessionId = value["m5_previous_session_id"]?.jsonPrimitive?.content,
         )
     }
 
@@ -215,6 +225,7 @@ object SessionCredentialEnvelopeCodec {
         value.portableAccountStandaloneSinceMs?.let { put("portable_account_standalone_since_ms", it) }
         value.portableAccountPendingCommand?.let { put("portable_account_pending_command", it) }
         value.portableAccountLineage?.let { put("portable_account_lineage", it) }
+        value.m5PreviousSessionId?.let { put("m5_previous_session_id", it) }
     }.toString().toByteArray(StandardCharsets.UTF_8)
 
     private fun JsonObject.requiredString(name: String): String =

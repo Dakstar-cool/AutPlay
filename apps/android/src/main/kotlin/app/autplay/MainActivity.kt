@@ -115,6 +115,8 @@ import app.autplay.application.recommendation.HomeFeed
 import app.autplay.application.recommendation.HomeRecommendationItem
 import app.autplay.application.recommendation.OfflineRecommendationRepository
 import app.autplay.application.recommendation.RecommendationPresentationResult
+import app.autplay.application.recommendation.WaveAnswerQueue
+import app.autplay.application.sync.WaveAnswerAuthority
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.ServerFeatureStateRepository
 import app.autplay.application.wave.WaveCoordinator
@@ -1881,6 +1883,7 @@ private fun OfflineLibraryScreen(
                 artist.artistId, artist.name))
         }
     }
+    val waveAnswerQueue = rememberWaveAnswerQueue(binding, settings, settingsStore)
     val waveQuestionTrack = if (app.autplay.application.recommendation.WaveQuestions.pilot &&
         view == "Home" && !settings.accountSignedOut && myWaveAllowed() && playerState.isPlaying) {
         app.autplay.application.recommendation.AudibleWaveTrack.from(coreBindingKey, playbackState)
@@ -1889,7 +1892,7 @@ private fun OfflineLibraryScreen(
     val currentQuestionTrack by rememberUpdatedState(waveQuestionTrack)
     val coreRouteActions = CoreProductRouteActions(
         waveQuestion = if (waveQuestionTrack == null) null else ({
-            app.autplay.ui.WaveQuestionRow(AutPlayRuntime.database(context), waveQuestionTrack) {
+            app.autplay.ui.WaveQuestionRow(AutPlayRuntime.database(context), waveQuestionTrack, waveAnswerQueue) {
                 currentQuestionTrack == waveQuestionTrack && currentMyWaveBinding == binding
             }
         }),
@@ -2425,6 +2428,30 @@ private fun OfflineLibraryScreen(
             openCoreDetail(DetailTarget(DetailKind.Artist, id))
         }
     }
+}
+
+@Composable
+private fun rememberWaveAnswerQueue(
+    binding: ClientEventBinding?,
+    settings: NonSecretSettings,
+    store: NonSecretSettingsStore,
+): WaveAnswerQueue? {
+    val checkpoint = settings.m5Binding ?: return null
+    if (!app.autplay.application.recommendation.WaveQuestions.pilot ||
+        binding == null || settings.accountSignedOut || !isSameRecommendationBinding(settings, settings, binding)
+    ) return null
+    val context = LocalContext.current.applicationContext
+    val db = AutPlayRuntime.database(context)
+    // Keep the queue across token rotations, but replace it on unbind or a new session family.
+    val authority = remember(
+        db, store, binding, settings.serverBaseUrl, checkpoint.bindingCommitId, checkpoint.sessionFamilyId,
+        checkpoint.serverInstanceId, checkpoint.identityEpoch, checkpoint.identityThumbprintSha256, checkpoint.deviceKeyAlias,
+    ) {
+        WaveAnswerAuthority(store, AndroidKeystoreCredentialStore(context), settings)
+    }
+    val queue = remember(db, authority) { WaveAnswerQueue(db, authority::currentLocked) }
+    app.autplay.ui.WaveAnswerDelivery(db, authority, queue, settings)
+    return queue
 }
 
 @Composable

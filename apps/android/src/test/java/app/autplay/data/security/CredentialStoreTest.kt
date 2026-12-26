@@ -5,6 +5,9 @@ import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CredentialStoreTest {
@@ -45,9 +48,30 @@ class CredentialStoreTest {
         val decoded = SessionCredentialEnvelopeCodec.decode(encoded)
 
         assertEquals("access-value", decoded.accessToken)
+        assertNull(decoded.m5PreviousSessionId)
+        assertFalse(encoded.toString(Charsets.UTF_8).contains("m5_previous_session_id"))
         assertEquals(3, decoded.generation)
         assertEquals("10000000-0000-4000-8000-000000000001", decoded.bindingCommitId)
         assertEquals(4L, decoded.sessionGeneration)
+    }
+
+    @Test fun onlyDistinctM5ParentsAtAPositiveGenerationSurviveEncryptedEnvelopeRoundTrip() {
+        val parent = "10000000-0000-4000-8000-000000000004"
+        val current = SessionCredentialEnvelope(
+            accessToken = "synthetic", refreshToken = "synthetic-refresh", generation = 3,
+            bindingCommitId = "10000000-0000-4000-8000-000000000001",
+            sessionId = "10000000-0000-4000-8000-000000000002",
+            sessionFamilyId = "10000000-0000-4000-8000-000000000003",
+            sessionGeneration = 4, m5PreviousSessionId = parent,
+        )
+        val encoded = SessionCredentialEnvelopeCodec.encode(current)
+        assertEquals(current, SessionCredentialEnvelopeCodec.decode(encoded))
+        assertFalse(current.toString().contains(parent))
+        for (invalid in listOf("", "not-an-id", requireNotNull(current.sessionId), "00000000-0000-0000-0000-000000000000")) {
+            assertTrue(runCatching { current.copy(m5PreviousSessionId = invalid) }.isFailure)
+        }
+        assertTrue(runCatching { current.copy(sessionGeneration = 0) }.isFailure)
+        assertTrue(runCatching { SessionCredentialEnvelope("legacy", null, 0, m5PreviousSessionId = parent) }.isFailure)
     }
 
     @Test fun m5PendingRotationRoundTripsOnlyAsCompleteEncryptedEnvelopeState() {

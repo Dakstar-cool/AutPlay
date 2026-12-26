@@ -72,6 +72,7 @@ class M5SessionRotationTest {
             val first = server.takeRequest().body.readUtf8()
             val pending = store.decoded()
             assertTrue(pending.refreshPending)
+            assertNull(pending.m5PreviousSessionId)
             assertEquals(first, pending.m5PendingRotationRequest)
             val rotationId = Json.parseToJsonElement(first).jsonObject
                 .getValue("rotation_id").jsonPrimitive.content
@@ -98,6 +99,7 @@ class M5SessionRotationTest {
             val successor = store.decoded()
             assertFalse(successor.refreshPending)
             assertEquals(SUCCESSOR_SESSION_ID, successor.sessionId)
+            assertEquals(PARENT_SESSION_ID, successor.m5PreviousSessionId)
             assertEquals(1L, successor.sessionGeneration)
             assertEquals(43, successor.refreshToken?.length)
             assertNotEquals(CURRENT_REFRESH, successor.refreshToken)

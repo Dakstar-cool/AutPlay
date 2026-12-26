@@ -65,7 +65,7 @@ It reads synchronized playlist names and aggregate track tags for the owner. It 
 audio mount or training corpus. The mobile app registers owner-named lists with an
 authenticated digest of the title. Playlist identifiers and names stay out of worker logs.
 
-Use the GPU image built from this revision and PostgreSQL migration `0096_playlist_themes`.
+Use the GPU image built from this revision and PostgreSQL migration `0097_wave_answers`.
 On the GPU server, provision only `model.onnx` and `tokenizer.json` from the pinned
 [multilingual E5 small revision](https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx).
 The [worker](src/autplay_gpu/playlist_themes.py) checks file sizes and SHA-256 before loading.

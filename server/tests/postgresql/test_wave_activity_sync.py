@@ -285,7 +285,7 @@ def test_downgrade_protects_portable_wave(
         database_harness.downgrade(database_name, previous)
     with database_harness.connect(database_name) as connection:
         head = connection.execute("SELECT version_num FROM public.alembic_version").fetchone()
-        assert head == (("0096_playlist_themes" if with_activity else previous),)
+        assert head == (("0097_wave_answers" if with_activity else previous),)
         saved = connection.execute(
             "SELECT document,content_hash FROM account.portable_record "
             "WHERE user_id=%s AND record_id=%s",

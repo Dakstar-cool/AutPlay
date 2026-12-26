@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
-from typing import Never
+from typing import Any, Never
 from uuid import UUID
 
 _LIMIT = 2**63 - 1
@@ -54,6 +54,57 @@ def _uuid(value: str) -> bool:
     return parsed.int != 0 and str(parsed) == value
 
 
+def _document(raw: bytes) -> dict[str, Any]:
+    if len(raw) > 8192:
+        _reject()
+    try:
+        obj = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_int=_number,
+            parse_constant=_reject,
+            parse_float=_reject,
+        )
+        if isinstance(obj, dict):
+            return obj
+    except ValueError, RecursionError, TypeError:
+        pass
+    # Do not keep a parser traceback carrying the submitted JSON.
+    _reject()
+
+
+def wave_answer_offset(raw: bytes) -> int:
+    obj = _document(raw)
+    offset = obj.get("offset")
+    if set(obj) != {"offset"} or type(offset) is not int or not 0 <= offset < 2**31 - 8:
+        _reject()
+    return offset
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class WaveAnswerTarget:
+    recording_id: str
+    theme: str
+
+    def __post_init__(self) -> None:
+        if (
+            not _uuid(self.recording_id)
+            or not isinstance(self.theme, str)
+            or self.theme not in WAVE_ANSWER_THEMES
+        ):
+            _reject()
+
+    @classmethod
+    def decode(cls, raw: bytes) -> WaveAnswerTarget:
+        obj = _document(raw)
+        if set(obj) != {"recording_id", "theme"}:
+            _reject()
+        recording, theme = obj["recording_id"], obj["theme"]
+        if not isinstance(recording, str) or not isinstance(theme, str):
+            _reject()
+        return cls(recording, theme)
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class WaveAnswer:
     event_id: str
@@ -67,11 +118,9 @@ class WaveAnswer:
     position: int | None
 
     def __post_init__(self) -> None:
+        WaveAnswerTarget(self.recording_id, self.theme)
         if (
             not _uuid(self.event_id)
-            or not _uuid(self.recording_id)
-            or not isinstance(self.theme, str)
-            or self.theme not in WAVE_ANSWER_THEMES
             or type(self.base_revision) is not int
             or not 0 <= self.base_revision <= _LIMIT
             or not _positive(self.answered_at_ms)
@@ -96,23 +145,10 @@ class WaveAnswer:
     @classmethod
     def decode(cls, raw: bytes) -> WaveAnswer:
         """Reject ambiguous JSON before any adapter can collapse duplicate fields."""
-        if len(raw) > 8192:
+        obj = _document(raw)
+        if set(obj) != {f.name for f in fields(cls)}:
             _reject()
-        try:
-            obj = json.loads(
-                raw.decode("utf-8"),
-                object_pairs_hook=_unique,
-                parse_int=_number,
-                parse_constant=_reject,
-                parse_float=_reject,
-            )
-            if not isinstance(obj, dict) or set(obj) != {f.name for f in fields(cls)}:
-                _reject()
-            return cls(**obj)
-        except ValueError, RecursionError, TypeError:
-            pass
-        # Do not keep a parser traceback carrying the submitted JSON.
-        _reject()
+        return cls(**obj)
 
     def receipt(self) -> bytes:
         """Store only an idempotency digest alongside the owner's event ID."""

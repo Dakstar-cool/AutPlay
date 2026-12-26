@@ -159,11 +159,14 @@ internal object WaveQuestions {
         return WavePrompt(slot.copy(answeredCount = slot.answeredCount + delta), answer)
     }
 
-    /** Compare the displayed event with the current row before replacing it. No journal or upload. */
+    /** Compare the displayed event with the current row. A QA outbox update shares this transaction. */
     suspend fun save(
         db: AutPlayDatabase, track: AudibleWaveTrack, expected: WavePrompt, choice: WaveFit?,
-        dismiss: Boolean = false, stillPlaying: () -> Boolean,
+        dismiss: Boolean = false, stillPlaying: () -> Boolean, queue: WaveAnswerQueue? = null,
     ): WavePrompt? = BindingAuthorityWriteGate.serialized {
+        val active = if (!dismiss && pilot && expected.slot.recordingKey?.startsWith("s:") == true) {
+            queue?.activeForSave(db)
+        } else null
         db.withWriteTransaction {
             val prompt = readPrompt(db, track) ?: return@withWriteTransaction null
             if (prompt != expected || !stillPlaying()) return@withWriteTransaction null
@@ -172,8 +175,13 @@ internal object WaveQuestions {
                 dao.setWaveQuestion(prompt.slot.copy(dismissed = true))
                 return@withWriteTransaction null
             }
-            val updated = change(prompt, choice, System.currentTimeMillis(), UUID.randomUUID().toString())
+            val now = System.currentTimeMillis()
+            val eventId = UUID.randomUUID().toString()
+            val updated = change(prompt, choice, now, eventId)
             if (updated != prompt) {
+                if (active != null) {
+                    requireNotNull(queue).recordInTransaction(active, prompt, updated, eventId, now)
+                }
                 if (updated.answer != null) dao.setWaveSuitability(updated.answer)
                 else if (prompt.answer != null) dao.clearWaveSuitability(track.profile, track.ref, prompt.slot.theme)
                 dao.setWaveQuestion(updated.slot)

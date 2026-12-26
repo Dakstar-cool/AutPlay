@@ -58,6 +58,7 @@ internal class MusicAccountReset(
         check(currentOwner == null || currentOwner.accountId == account) { "ACCOUNT_SCOPE_IDENTITY_CONFLICT" }
         val profiles = (scopes.map { it.profileId } + profile).distinct()
         check(profiles.size <= 32)
+        database.waveAnswerQueueDao().clearOwner(account)
         database.useWriterConnection { tx ->
             suspend fun delete(sql: String, value: String) {
                 tx.usePrepared(sql) { query ->
