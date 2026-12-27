@@ -52,18 +52,23 @@ internal fun likedReleaseArtists(owner: String, favorites: List<CollectionPrefer
         LikedReleaseArtist(target, name)
     }.distinctBy { it.target }.toList()
 
+// A completed lookup without a unique match is different from a timeout.
+private data class ArtistMatch(val mbid: String?)
+
 /** Read owner-scoped public pages first. A failed refresh must not erase a valid cached card. */
 internal suspend fun loadLikedArtistReleases(
     artists: List<LikedReleaseArtist>, owner: String, profile: String, today: LocalDate,
     read: suspend (String) -> CatalogPage?, save: suspend (CatalogPage) -> Unit,
+    discard: suspend (CatalogPage) -> Unit,
     server: suspend () -> ServerFeatureRepository?, publish: (List<CoreReleaseSummary>) -> Unit,
 ): Boolean {
     val cards = linkedMapOf<String, List<CoreReleaseSummary>>()
     val due = mutableListOf<LikedReleaseArtist>()
+    val stale = mutableMapOf<String, Pair<String, CatalogPage>>()
     var pending = false
     fun snapshot() = publish(cards.values.flatten().distinctBy { it.mbid })
-    fun accept(id: String, doc: JsonObject): Boolean {
-        cards[id] = homeCatalogueReleaseCards(doc, emptySet(), today, likedArtist = id)
+    fun accept(target: String, id: String, doc: JsonObject): Boolean {
+        cards[target] = homeCatalogueReleaseCards(doc, emptySet(), today, likedArtist = id)
         return doc["refreshing"]?.jsonPrimitive?.contentOrNull == "true"
     }
     for (artist in artists) {
@@ -71,10 +76,11 @@ internal suspend fun loadLikedArtistReleases(
         val fresh = page != null && runCatching {
             val doc = Json.parseToJsonElement(page.document).jsonObject
             val id = artist.mbid ?: catalogueUuid(doc.getValue("artist_mbid").jsonPrimitive.content)
-            val refreshing = accept(id, doc)
+            val refreshing = accept(artist.target, id, doc)
             val ttl = if (refreshing) HOME_PENDING_RELEASE_REFRESH_MS else HOME_RELEASE_REFRESH_MS
             val valid = System.currentTimeMillis() - page.observedAtMs in 0 until ttl
             if (valid && refreshing) pending = true
+            if (!valid && artist.mbid == null) stale[artist.target] = id to page
             valid
         }.getOrDefault(false)
         if (!fresh) due += artist
@@ -85,13 +91,21 @@ internal suspend fun loadLikedArtistReleases(
     // Keep at most one optional request in flight, behind playback. Publish incrementally.
     for (artist in due) {
         try {
-            val id = PlaybackNetworkPriority.current.afterAudio {
-                withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { artist.resolve(api) }
+            val match = PlaybackNetworkPriority.current.afterAudio {
+                withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { ArtistMatch(artist.resolve(api)) }
             } ?: continue
+            val previous = stale[artist.target]
+            if (previous != null && previous.first != match.mbid) {
+                // Revoke only this alias, even if an explicit like names the same artist.
+                cards[artist.target] = emptyList()
+                snapshot()
+                discard(previous.second)
+            }
+            val id = match.mbid ?: continue
             val doc = PlaybackNetworkPriority.current.afterAudio {
                 withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { api.artistOverview(id, null) }
             } ?: continue
-            if (accept(id, doc)) pending = true
+            if (accept(artist.target, id, doc)) pending = true
             snapshot()
             save(CatalogPage(profile, artist.cacheKey(owner), doc.toString(), System.currentTimeMillis()))
         } catch (cancelled: CancellationException) {
@@ -125,6 +139,9 @@ internal fun rememberLikedArtistReleases(
                         artists, owner, profile, LocalDate.now(ZoneOffset.UTC),
                         read = { tryCatalogCache { dao.catalogPage(profile, it) } },
                         save = { page -> tryCatalogCache { dao.putCatalogPage(page) }; written = true },
+                        discard = { page -> tryCatalogCache {
+                            dao.discardUnchangedCatalogPage(profile, page.pageKey, page.observedAtMs, page.document)
+                        } },
                         server = {
                             try {
                                 if (myWaveNetworkAvailable(context)) AutPlayRuntime.serverFeatures(context, binding) else null

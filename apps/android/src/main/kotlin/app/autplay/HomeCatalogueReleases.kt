@@ -91,6 +91,9 @@ private fun rememberHomeArtistPages(
                     artists, recommendations == null, binding.userId.value, profile, { LocalDate.now() },
                     read = { tryCatalogCache { dao.catalogPage(profile, it) } },
                     save = { page -> tryCatalogCache { dao.putCatalogPage(page) } },
+                    discard = { page -> tryCatalogCache {
+                        dao.discardUnchangedCatalogPage(profile, page.pageKey, page.observedAtMs, page.document)
+                    } },
                     server = { server() },
                     publish = { value = it },
                     trim = { tryCatalogCache { dao.trimCatalogPages(profile) } },
@@ -105,10 +108,12 @@ private data class HomeReleasePage(
     val artist: HomeReleaseArtist, val cards: List<CoreReleaseSummary>, val refreshing: Boolean,
     val page: CatalogPage,
 )
+private data class HomeReleaseRefresh(val revoked: HomeReleasePage?, val result: Result<HomeReleasePage?>)
 
 internal suspend fun loadHomeCatalogueReleases(
     artists: Collection<String>, followed: Boolean, owner: String, profile: String,
     today: () -> LocalDate, read: suspend (String) -> CatalogPage?, save: suspend (CatalogPage) -> Unit,
+    discard: suspend (CatalogPage) -> Unit,
     server: suspend () -> ServerFeatureRepository?, publish: (List<CoreReleaseSummary>) -> Unit,
     waitForRefresh: suspend (Long) -> Unit = { delay(it) }, now: () -> Long = System::currentTimeMillis,
     trim: suspend () -> Unit = {},
@@ -126,6 +131,7 @@ internal suspend fun loadHomeCatalogueReleases(
     }
 
     val due = mutableListOf<HomeReleaseArtist>()
+    val stale = mutableMapOf<String, HomeReleasePage>()
     val pending = mutableListOf<HomeReleaseArtist>()
     var lastPendingMs = 0L
     fun rememberPending(page: HomeReleasePage) {
@@ -143,22 +149,40 @@ internal suspend fun loadHomeCatalogueReleases(
         }
         results[source] = cached?.cards.orEmpty()
         val ttl = if (cached?.refreshing == true) HOME_PENDING_RELEASE_REFRESH_MS else HOME_RELEASE_REFRESH_MS
-        if (cached == null || now() - cached.page.observedAtMs !in 0 until ttl) {
-            due += cached?.artist ?: artist
-        } else {
-            rememberPending(cached)
+        val age = cached?.let { now() - it.page.observedAtMs }
+        when {
+            cached == null || age == null -> due += artist
+            age in 0 until ttl -> rememberPending(cached)
+            // Retry an unfinished overview by ID. Refresh a name-based match once its hour expires.
+            followed || age in 0 until HOME_RELEASE_REFRESH_MS -> due += cached.artist
+            else -> {
+                stale[source] = cached
+                due += artist
+            }
         }
     }
     snapshot()
 
-    suspend fun fetch(artist: HomeReleaseArtist, api: ServerFeatureRepository): HomeReleasePage? =
-        PlaybackNetworkPriority.current.afterAudio {
-            withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
-                val id = artist.mbid ?: api.discoveryArtistIdentity(artist.source) ?: return@withTimeoutOrNull null
-                val doc = api.artistOverview(id, null)
-                decode(artist.copy(mbid = id), doc, CatalogPage(profile, artist.key, doc.toString(), now()))
+    suspend fun fetch(artist: HomeReleaseArtist, api: ServerFeatureRepository): HomeReleaseRefresh {
+        var revoked: HomeReleasePage? = null
+        val result = try {
+            val fresh = PlaybackNetworkPriority.current.afterAudio {
+                withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                    val id = artist.mbid ?: api.discoveryArtistIdentity(artist.source).also { resolved ->
+                        revoked = stale[artist.source]?.takeIf { it.artist.mbid != resolved }
+                    } ?: return@withTimeoutOrNull null
+                    val doc = api.artistOverview(id, null)
+                    decode(artist.copy(mbid = id), doc, CatalogPage(profile, artist.key, doc.toString(), now()))
+                }
             }
+            Result.success(fresh)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure(error)
         }
+        return HomeReleaseRefresh(revoked, result)
+    }
 
     suspend fun refresh(batch: List<HomeReleaseArtist>): Boolean {
         if (batch.isEmpty()) return true
@@ -167,20 +191,15 @@ internal suspend fun loadHomeCatalogueReleases(
         // At most one request for subscriptions, or two for the ten recommended artists.
         for (group in batch.chunked(if (followed) 1 else 2)) {
             val pages = coroutineScope {
-                group.map { artist ->
-                    async {
-                        try {
-                            Result.success(fetch(artist, api))
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            Result.failure(error)
-                        }
-                    }
-                }.awaitAll()
+                group.map { artist -> async { fetch(artist, api) } }.awaitAll()
             }
             var stop = false
-            for (result in pages) {
+            for ((revoked, result) in pages) {
+                if (revoked != null) {
+                    results[revoked.artist.source] = emptyList()
+                    snapshot()
+                    discard(revoked.page)
+                }
                 if (stopsHomeReleaseRefresh(result.exceptionOrNull())) stop = true
                 val fresh = result.getOrNull() ?: continue
                 results[fresh.artist.source] = fresh.cards

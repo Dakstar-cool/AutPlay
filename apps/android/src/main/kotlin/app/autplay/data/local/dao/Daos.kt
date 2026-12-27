@@ -223,6 +223,10 @@ interface CatalogProjectionDao {
     @Query("DELETE FROM catalog_page WHERE profile=:profile AND pageKey=:key")
     suspend fun deleteCatalogPage(profile: String, key: String)
 
+    @Query("""DELETE FROM catalog_page WHERE profile=:profile AND pageKey=:key
+        AND observedAtMs=:observedAt AND document=:document""")
+    suspend fun discardUnchangedCatalogPage(profile: String, key: String, observedAt: Long, document: String)
+
     @Upsert suspend fun putCatalogPage(row: CatalogPage)
     @Query("SELECT * FROM catalog_page WHERE profile=:profile AND pageKey=:key")
     suspend fun catalogPage(profile: String, key: String): CatalogPage?

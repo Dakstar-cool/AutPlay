@@ -604,8 +604,9 @@ class ServerFeatureRepository(
     internal suspend fun discoveryArtistIdentity(name: String): String? {
         val url = "$apiBaseUrl/music/discovery/artist-identity".toHttpUrl().newBuilder()
             .addQueryParameter("name", name.take(500)).build()
-        return authorized(Request.Builder().url(url).get().build()).jsonObject
-            .optionalString("artist_mbid", UUID_TEXT_LENGTH)?.let(::catalogueUuid)
+        val response = authorized(Request.Builder().url(url).get().build()).jsonObject
+        check("artist_mbid" in response) { "SERVER_RESPONSE_INVALID" }
+        return response.optionalString("artist_mbid", UUID_TEXT_LENGTH)?.let(::catalogueUuid)
     }
 
     override suspend fun discoveryArtistReleases(id: String, limit: Int, offset: Int): InternetMetadataDiscoveryPage =

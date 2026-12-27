@@ -214,6 +214,7 @@ class InternetMetadataTransportTest {
             var cards = emptyList<CoreReleaseSummary>()
             suspend fun load(day: LocalDate, online: Boolean = true) = loadLikedArtistReleases(
                 artists, "owner", "profile", day, read = { cache[it] }, save = { cache[it.pageKey] = it },
+                discard = { cache.remove(it.pageKey, it) },
                 server = { if (online) repository else null }, publish = { cards = it },
             )
             server.enqueue(success(overview("2026-10-01", refreshing = true).toString()))
@@ -269,6 +270,7 @@ class InternetMetadataTransportTest {
             loadHomeCatalogueReleases(
                 artists, followed, "owner", "profile", { LocalDate.parse("2026-12-09") },
                 read = { cache[it] }, save = { cache[it.pageKey] = it }, server = { repository },
+                discard = { cache.remove(it.pageKey, it) },
                 publish = { cards = it },
                 waitForRefresh = { ms ->
                     check(waits.size < 3)
@@ -288,6 +290,7 @@ class InternetMetadataTransportTest {
             if (!followed) server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
             server.enqueue(success(homeOverview(pending = true, release = null)))
             server.enqueue(success(homeOverview(pending = false)))
+            if (!followed) server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
             server.enqueue(success(homeOverview(pending = false, release = OTHER_RELEASE)))
             pages.load(repository, followed) {
                 assertTrue(pages.cards.isEmpty())
@@ -311,7 +314,8 @@ class InternetMetadataTransportTest {
             assertEquals(RELEASE, pages.cards.single().mbid)
             pages.clock++
             pages.load(repository, followed)
-            assertEquals(count + 1, server.requestCount)
+            assertEquals(count + if (followed) 1 else 2, server.requestCount)
+            if (!followed) assertGet(take(server), "/api/v1/music/discovery/artist-identity")
             assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
             assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
             assertEquals(listOf(30_000L), pages.waits)
@@ -402,6 +406,7 @@ class InternetMetadataTransportTest {
                     val retry = loadLikedArtistReleases(
                         liked, "owner", "profile", LocalDate.parse("2026-12-09"),
                         read = { pages.cache[it] }, save = { pages.cache[it.pageKey] = it },
+                        discard = { pages.cache.remove(it.pageKey, it) },
                         server = { repository }, publish = { pages.cards = it },
                     )
                     assertFalse(retry)
@@ -428,6 +433,169 @@ class InternetMetadataTransportTest {
             server.enqueue(success("""{"source":"ListenBrainz","artist_mbid":"$ARTIST"}"""))
             assertEquals(ARTIST, artists.last().resolve(repository))
             assertGet(take(server), "/api/v1/music/discovery/library-artists/$OTHER_OPERATION/ranking")
+        }
+    }
+
+    @Test
+    fun ambiguousLikedTagStopsShowingTheLastResolvedNamesake() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist")
+            server.enqueue(success("""{"artist_mbid":null}"""))
+            pages.reload(repository)
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            assertEquals(1, server.requestCount)
+            assertTrue(pages.cards.isEmpty())
+            assertTrue(pages.cache.isEmpty())
+            pages.reload(null)
+            assertTrue(pages.cards.isEmpty())
+        }
+    }
+
+    @Test
+    fun changedLibraryIdentityReplacesItsEarlierReleasesAndPersistsTheNewPage() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes(OPERATION)
+            server.enqueue(success("""{"source":"ListenBrainz","artist_mbid":"$OTHER_OPERATION"}"""))
+            val updated = homeOverview(false, OTHER_RELEASE, OTHER_OPERATION)
+            server.enqueue(success(updated))
+            pages.reload(repository)
+            assertGet(take(server), "/api/v1/music/discovery/library-artists/$OPERATION/ranking")
+            assertGet(take(server), "/api/v1/music/discovery/artists/$OTHER_OPERATION/overview")
+            assertEquals(listOf(OTHER_RELEASE), pages.cards.map { it.mbid })
+            assertEquals(updated, pages.cache.values.single().document)
+            pages.reload(null)
+            assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
+        }
+    }
+
+    @Test
+    fun changedLikedTagCannotRestoreTheOldArtistWhenTheNewOverviewFails() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist")
+            server.enqueue(success("""{"artist_mbid":"$OTHER_OPERATION"}"""))
+            server.enqueue(errorResponse(503, "music_discovery_unavailable", true))
+            pages.reload(repository)
+            assertEquals(2, server.requestCount)
+            assertTrue(pages.cards.isEmpty())
+            assertTrue(pages.cache.isEmpty())
+            pages.reload(null)
+            assertTrue(pages.cards.isEmpty())
+        }
+    }
+
+    @Test
+    fun resolvingOneLikedTagNeverRevokesASeparateExplicitArtistLike() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist", "mb:$ARTIST")
+            val explicitKey = pages.artists.last().cacheKey("owner")
+            val saved = pages.cache.getValue(explicitKey)
+            server.enqueue(success("""{"artist_mbid":null}"""))
+            pages.reload(repository)
+            assertEquals(1, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(mapOf(explicitKey to saved), pages.cache)
+        }
+    }
+
+    @Test
+    fun unavailableArtistLookupDoesNotEraseAPreviouslyResolvedLikedTag() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist")
+            val old = pages.cache.toMap()
+            server.enqueue(errorResponse(503, "music_discovery_unavailable", true))
+            pages.reload(repository)
+            assertEquals(1, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(old, pages.cache)
+            pages.reload(null)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+        }
+    }
+
+    private fun cachedLikes(vararg targets: String) = CachedLikes(targets.toList())
+
+    private inner class CachedLikes(targets: List<String>) {
+        val artists = likedReleaseArtists("owner", targets.map {
+            CollectionPreferenceEvent(owner = "owner", kind = "artist", target = it, liked = true, label = "Example Artist")
+        })
+        val cache = artists.associate { artist ->
+            val key = artist.cacheKey("owner")
+            val observed = if (artist.mbid == null) 0L else System.currentTimeMillis()
+            key to CatalogPage("profile", key, homeOverview(false), observed)
+        }.toMutableMap()
+        var cards = emptyList<CoreReleaseSummary>()
+
+        suspend fun reload(repository: ServerFeatureRepository?) {
+            val pending = loadLikedArtistReleases(
+                artists, "owner", "profile", LocalDate.parse("2026-12-09"),
+                read = { cache[it] }, save = { cache[it.pageKey] = it },
+                discard = { cache.remove(it.pageKey, it) },
+                server = { repository }, publish = { cards = it },
+            )
+            assertFalse(pending)
+        }
+    }
+
+    @Test
+    fun incompleteArtistResponseCannotInvalidateACachedLike() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist")
+            val prior = pages.cache.toMap()
+            server.enqueue(success("{}"))
+            pages.reload(repository)
+            assertEquals(1, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(prior, pages.cache)
+        }
+    }
+
+    @Test
+    fun expiredRecommendationStopsUsingAnAmbiguousNameButRetainsTheCardOnOutage() = runBlocking {
+        for (outage in listOf(false, true)) withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
+            server.enqueue(success(homeOverview(false)))
+            pages.load(repository, followed = false)
+            assertEquals(2, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            val before = pages.cache.toMap()
+            pages.clock += 3_600_000L
+            server.enqueue(if (outage) errorResponse(503, "music_discovery_unavailable", true)
+                else success("""{"artist_mbid":null}"""))
+            pages.load(repository, followed = false)
+            assertEquals(3, server.requestCount)
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            if (outage) {
+                assertEquals(RELEASE, pages.cards.single().mbid)
+                assertEquals(before, pages.cache)
+            } else {
+                assertTrue(pages.cards.isEmpty())
+                assertTrue(pages.cache.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun expiredRecommendationRevokesTheOldIdentityBeforeRetryingANewPendingOverview() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
+            server.enqueue(success(homeOverview(false)))
+            pages.load(repository, followed = false)
+            pages.clock += 3_600_000L
+            server.enqueue(success("""{"artist_mbid":"$OTHER_OPERATION"}"""))
+            server.enqueue(success(homeOverview(true, null, OTHER_OPERATION)))
+            server.enqueue(success(homeOverview(false, OTHER_RELEASE, OTHER_OPERATION)))
+            pages.load(repository, followed = false) { assertTrue(pages.cards.isEmpty()) }
+            assertEquals(5, server.requestCount)
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
+            assertEquals(homeOverview(false, OTHER_RELEASE, OTHER_OPERATION), pages.cache.values.single().document)
+            repeat(2) { take(server) }
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            repeat(2) { assertGet(take(server), "/api/v1/music/discovery/artists/$OTHER_OPERATION/overview") }
         }
     }
 
