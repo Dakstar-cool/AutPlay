@@ -221,7 +221,8 @@ class LibrarySearchRefreshTest {
                     }
                 }
                 val request = requireNotNull(server.takeRequest(12, TimeUnit.SECONDS))
-                assertEquals("/api/v1/music/internet/search?limit=25", request.path)
+                assertEquals("POST", request.method)
+                assertEquals("/api/v1/music/internet/search?limit=25&search_bar=true", request.path)
                 assertTrue(request.body.readUtf8().contains("\"query\":\"music\""))
                 if (emptyVault) {
                     for (error in listOf(R.string.music_need_server, R.string.music_internet_error)) {

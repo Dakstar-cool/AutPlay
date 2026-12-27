@@ -148,15 +148,27 @@ class HomePlaybackHeroTest {
         var signs = emptyMap<String, PulseSign>()
         composeRule.setContent { signs = rememberPulseSigns() }
         composeRule.waitUntil(5000) { signs.isNotEmpty() }
-        assertEquals(77, signs.keys.count { '+' !in it })
+        assertEquals(342, signs.size)
+        assertEquals(82, signs.keys.count { '+' !in it })
         assertEquals(161, signs.keys.count { it.count { c -> c == '+' } == 2 })
-        assertEquals(97, signs.keys.count { it.count { c -> c == '+' } == 1 })
-        assertEquals(128, signs.values.count { it.accent != null && it.detail != null })
+        assertEquals(99, signs.keys.count { it.count { c -> c == '+' } == 1 })
+        val twoTone = signs.values.filter { it.accent != null && it.detail != null }
+        val electronicPairs = setOf("aggressive+genre:electronic", "calm+genre:electronic")
+        assertEquals(130, twoTone.size)
+        assertEquals(128, twoTone.count { it.key.count { c -> c == '+' } == 2 })
+        assertEquals(electronicPairs, twoTone.filter { it.key.count { c -> c == '+' } == 1 }.map { it.key }.toSet())
+        val otherGenres = setOf("other:ambient", "other:country", "other:latin", "other:metal", "other:reggae")
+        assertEquals(otherGenres, signs.keys.filter { it.startsWith("other:") && '+' !in it }.toSet())
         for (sign in signs.values) for (path in listOfNotNull(sign.path, sign.detail)) {
             assertFalse(androidx.compose.ui.graphics.vector.PathParser().parsePathString(path).toPath().isEmpty)
         }
         val mix = app.autplay.application.recommendation.HomeWheelMix("hip_hop", null, setOf("a", "b"))
         assertEquals("genre:hip_hop", signs.signFor("hip_hop", mix)?.key)
+        val electronic = mix.copy(genre = "electronic", pulseKeys = electronicPairs)
+        assertEquals("genre:electronic", signs.signFor("electronic", electronic)?.key)
+        for (pair in electronicPairs) {
+            assertEquals(pair, signs.signFor("electronic", electronic.copy(pulseKeys = setOf(pair)))?.key)
+        }
         val cards = listOf("energy", "running", "rock")
         val evidence = setOf("energy+running+genre:rock")
         val symbols = signs.wheelSymbols(cards, cards.associateWith { mix.copy(genre = it, pulseKeys = evidence) })
