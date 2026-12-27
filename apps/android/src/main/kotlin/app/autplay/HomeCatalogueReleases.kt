@@ -8,12 +8,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.application.library.CoreReleaseSummary
+import app.autplay.application.library.editionTargetId
 import app.autplay.application.library.ownedReleaseIds
 import app.autplay.application.recommendation.isWeeklyArtistRelease
 import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.catalogueUuid
 import app.autplay.application.sync.ClientEventBinding
+import app.autplay.data.local.dao.RecentRelevantReleaseRow
 import app.autplay.data.local.entity.CatalogPage
 import app.autplay.data.security.SessionRequiredException
 import app.autplay.playback.PlaybackNetworkPriority
@@ -241,16 +243,30 @@ internal fun mergeHomeWeeklyReleases(
     library: List<CoreReleaseSummary> = emptyList(),
     liked: List<CoreReleaseSummary> = emptyList(),
     ownedIds: Map<String, String> = ownedReleaseIds(library + local),
+    weekly: List<RecentRelevantReleaseRow> = emptyList(),
 ): List<CoreReleaseSummary> {
     val cards = (followed + liked + local + catalogue).distinctBy { it.mbid ?: it.stableId }
-    if (ownedIds.isEmpty() || cards.none { it.catalogueOnly }) return cards.sortedByDescending { it.releaseDateText }
-    val visible = (library + local).associateBy { it.stableId }
+    // The Room query for the weekly feed can see releases outside the bounded library list.
+    // release_projection uniquely maps a server edition to its local navigation key.
+    val aliases = buildMap {
+        for (row in weekly) row.serverReleaseId?.takeIf { it.isNotBlank() }?.let {
+            put(editionTargetId(it), row.localReleaseId)
+        }
+    }
+    val visible = if (ownedIds.isEmpty() || cards.none { it.catalogueOnly }) emptyMap()
+        else (library + local).associateBy { it.stableId }
     return cards.map { card ->
-        if (!card.catalogueOnly) return@map card
-        val id = ownedIds[card.mbid] ?: return@map card
+        if (!card.catalogueOnly) {
+            return@map aliases[card.stableId]?.let { card.copy(stableId = it) } ?: card
+        }
+        val target = ownedIds[card.mbid] ?: return@map card
+        val id = aliases[target] ?: target
         // The catalogue supplies the qualifying date. Ownership changes only the destination.
-        val album = visible[id]?.takeIf { !it.catalogueOnly && it.mbid == card.mbid }
-        album?.copy(fromSubscription = card.fromSubscription, releaseDateText = card.releaseDateText)
+        val album = (visible[target] ?: visible[id])?.takeIf {
+            !it.catalogueOnly && (it.mbid == null || it.mbid == card.mbid)
+        }
+        album?.copy(stableId = id, mbid = card.mbid, fromSubscription = card.fromSubscription,
+            releaseDateText = card.releaseDateText)
             ?: card.copy(stableId = id, catalogueOnly = false)
-    }.sortedByDescending { it.releaseDateText }
+    }.distinctBy { it.stableId }.sortedByDescending { it.releaseDateText }
 }

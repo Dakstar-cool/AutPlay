@@ -4,12 +4,14 @@ import app.autplay.decodeArtistOverview
 import app.autplay.application.recommendation.HomeRecommendationItem
 import app.autplay.application.recommendation.recommendedReleaseArtists
 import app.autplay.data.local.dao.ReleaseArtistActivity
+import app.autplay.data.local.dao.RecentRelevantReleaseRow
 import app.autplay.data.local.CollectionPreferenceEvent
 import app.autplay.data.local.entity.CatalogPage
 import app.autplay.likedReleaseArtists
 import app.autplay.loadHomeCatalogueReleases
 import app.autplay.loadLikedArtistReleases
 import app.autplay.application.library.CoreReleaseSummary
+import app.autplay.application.library.editionTargetId
 import app.autplay.application.library.homeReleaseWindowOf
 import app.autplay.homeCatalogueReleaseCards
 import app.autplay.mergeHomeWeeklyReleases
@@ -531,6 +533,36 @@ class InternetMetadataTransportTest {
             emptyList(), listOf(card), library = conflict.visible, ownedIds = conflict.ownedIds,
         ))
         assertTrue(homeReleaseWindowOf(first).ownedIds.isEmpty())
+    }
+
+    @Test
+    fun hiddenWeeklyEditionHasOneNavigationKeyAfterResolvingACatalogueCard() {
+        val local = CoreReleaseSummary(OPERATION, "Local", "Name", "2026-12-05")
+        val card = CoreReleaseSummary(RELEASE, "New", "Name", "2026-12-06", mbid = RELEASE, catalogueOnly = true)
+        val weekly = RecentRelevantReleaseRow("profile", OPERATION, "Local", "Name", "2026-12-05", null, 1L, OTHER_RELEASE)
+        for (target in listOf(OPERATION, editionTargetId(OTHER_RELEASE))) {
+            val owned = mapOf(RELEASE to target)
+            val results = mergeHomeWeeklyReleases(listOf(local), listOf(card), ownedIds = owned, weekly = listOf(weekly))
+            assertEquals(listOf(local), results)
+            val followed = mergeHomeWeeklyReleases(
+                listOf(local), listOf(card), listOf(card.copy(fromSubscription = true)),
+                liked = listOf(card), ownedIds = owned, weekly = listOf(weekly),
+            )
+            assertEquals(listOf(local.copy(mbid = RELEASE, releaseDateText = card.releaseDateText, fromSubscription = true)), followed)
+        }
+    }
+
+    @Test
+    fun onlyAServerEditionLinkCanJoinTwoLocalReleaseKeys() {
+        val local = CoreReleaseSummary(OPERATION, "Same", "Same", "2026-12-06")
+        val edition = local.copy(stableId = editionTargetId(OTHER_RELEASE), mbid = RELEASE)
+        val weekly = RecentRelevantReleaseRow("profile", OPERATION, "Same", "Same", "2026-12-06", null, 1L)
+        val both = listOf(local, edition)
+        for (id in listOf(null, "", OTHER_OPERATION)) {
+            assertEquals(both, mergeHomeWeeklyReleases(both, emptyList(), weekly = listOf(weekly.copy(serverReleaseId = id))))
+        }
+        val same = weekly.copy(serverReleaseId = OTHER_RELEASE)
+        assertEquals(listOf(local), mergeHomeWeeklyReleases(both, emptyList(), weekly = listOf(same)))
     }
 
     @Test

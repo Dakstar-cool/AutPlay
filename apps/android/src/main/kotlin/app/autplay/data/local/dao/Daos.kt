@@ -1847,6 +1847,7 @@ data class RecentRelevantReleaseRow(
     val releaseDateText: String?,
     val artworkRef: String?,
     val projectionUpdatedAtMs: Long,
+    val serverReleaseId: String? = null,
 )
 
 /** Bounded raw source row used only to derive one immutable device-local R1B delta. */
@@ -2042,6 +2043,7 @@ interface RecommendationPackDao {
         SELECT DISTINCT
             sc.server_profile_id AS profileId,
             rel.local_release_id AS localReleaseId,
+            rel.server_release_id AS serverReleaseId,
             rel.title AS title,
             rel.display_artist AS artist,
             rel.release_date_text AS releaseDateText,

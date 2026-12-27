@@ -3176,9 +3176,9 @@ private fun homeFeedContent(
             app.autplay.application.recommendation.isWeeklyArtistRelease(it.artistName, it.releaseDateText, artists, releaseDay)
         }.distinctBy(CoreReleaseSummary::stableId).sortedByDescending { it.releaseDateText }
     }
-    val releases = remember(homeReleases, catalogueReleases, followedReleases, likedReleases, releaseWindow) {
+    val releases = remember(homeReleases, catalogueReleases, followedReleases, likedReleases, releaseWindow, relevantReleases) {
         mergeHomeWeeklyReleases(homeReleases, catalogueReleases, followedReleases,
-            libraryReleases, likedReleases, releaseWindow.ownedIds)
+            libraryReleases, likedReleases, releaseWindow.ownedIds, relevantReleases)
     }
     return HomeFeedContent(visit, releases, homeRecommendations, wheelOrder, wheelSuggestions)
 }
