@@ -69,7 +69,7 @@ def _raw(data: object) -> bytes:
 def fixture() -> tuple[dict[str, Any], ...]:
     base = document(uuid4())
     base["metrics"].update(
-        successful_operations=17, playback_mib_per_second=2, transfer_mib_per_second=4
+        successful_operations=22, playback_mib_per_second=2, transfer_mib_per_second=4
     )
     env = dict(
         server_instance_id=base["server_instance_id"],
@@ -99,7 +99,7 @@ def fixture() -> tuple[dict[str, Any], ...]:
         simultaneous_internal_io=11,
         workload_paths=sorted(TRAINING_IO_PATHS),
         internal_mib_per_second=11,
-        successful_internal_operations=11,
+        successful_internal_operations=16,
         worst_permitted_mix=True,
         **minima,
     )
@@ -118,6 +118,23 @@ def fixture() -> tuple[dict[str, Any], ...]:
         )
         for i, path in enumerate(paths)
     ]
+    # Six sequential maintenance tickets occupy one place. Five independent ingest
+    # executions keep the declared 11 internal places and 11 MiB/s throughout.
+    by_path = {r["path"]: r for r in trace["operations"]}
+    for i, path in enumerate(
+        (
+            "PROVIDER_STAGING_CLEANUP",
+            "PROVIDER_SCRATCH_RETIREMENT",
+            "ORPHAN_RETIREMENT",
+            "ORPHAN_MISSING_CHECK",
+            "VAULT_INVENTORY",
+            "DEVICE_UPLOAD_CLEANUP",
+        )
+    ):
+        by_path[path].update(start_ms=20000 * i, end_ms=20000 * (i + 1), useful_bytes=20 * 1048576)
+    for i in range(5):
+        extra = dict(by_path["INGEST_ANALYSIS_PUBLICATION"], id=f"bg{i}", slot=f"bg{i}")
+        trace["operations"].append(extra)
     return env, recipe, base, joint, trace
 
 
@@ -216,7 +233,7 @@ def test_declared_step_rejects_an_extra_listener_even_with_the_same_floor(
 
 
 @pytest.mark.parametrize(
-    ("path", "group"), [("DOWNLOAD", "transfer"), ("VAULT_INVENTORY", "internal")]
+    ("path", "group"), [("DOWNLOAD", "transfer"), ("METADATA_ENRICHMENT", "internal")]
 )
 def test_right_replacement_is_atomic_but_one_millisecond_of_overlap_changes_the_step(
     path: str, group: str
@@ -257,10 +274,11 @@ def _extra_interval(
     env, workload, resource, joint, trace = fixture()
     workload["active_targets"] = {"playback": 1, "transfer": 4, "internal": 11}
     resource["workload_sha256"] = hashlib.sha256(_raw(workload)).hexdigest()
-    paths = {row["path"]: row for row in trace["operations"]}
+    paths = {row["path"]: row for row in reversed(trace["operations"])}
     first = paths[owner]
     paths[other]["useful_bytes"] -= 1
-    extra = dict(first, id="extra", path=other, start_ms=10, end_ms=11, useful_bytes=1)
+    start = max(first["start_ms"], 0) + 10
+    extra = dict(first, id="extra", path=other, start_ms=start, end_ms=start + 1, useful_bytes=1)
     trace["operations"].insert(0, extra)
     resource["metrics"]["successful_operations"] += 1
     if other in TRAINING_IO_PATHS:
@@ -287,8 +305,8 @@ def test_reused_slot_cannot_hide_a_distinct_right(owner: str, other: str, group:
         verify(*inputs, _raw(trace), fixed_load=True)
 
     # The same label can pass to a different right at an exact half-open boundary.
-    first["end_ms"] = extra["start_ms"] = 60000
-    extra["end_ms"] = 120000
+    extra["end_ms"] = first["end_ms"]
+    first["end_ms"] = extra["start_ms"] = (first["start_ms"] + first["end_ms"]) // 2
     assert verify(*inputs, _raw(trace), fixed_load=True)["active_targets_verified"] is True
     extra["start_ms"] += 1
     with pytest.raises(ValueError, match=f"unverified {group} concurrency"):
@@ -307,3 +325,38 @@ def test_reused_slot_cannot_hide_a_distinct_right(owner: str, other: str, group:
 def test_multiple_intervals_of_one_right_still_count_once(owner: str, path: str) -> None:
     inputs, trace, _, _ = _extra_interval(owner, path)
     assert verify(*inputs, _raw(trace), fixed_load=True)["active_targets_verified"] is True
+
+
+@pytest.mark.parametrize(
+    ("path", "same_slot"),
+    [
+        ("DEVICE_UPLOAD_CLEANUP", False),
+        ("DEVICE_UPLOAD_CLEANUP", True),
+        ("VAULT_INVENTORY", False),
+    ],
+)
+def test_fixed_step_rejects_two_maintenance_rights_at_constant_total(
+    path: str, same_slot: bool
+) -> None:
+    env, workload, resource, joint, trace = fixture()
+    paths = {row["path"]: row for row in trace["operations"]}
+    inventory = paths["VAULT_INVENTORY"]
+    donor = paths["METADATA_ENRICHMENT"]
+    # Replace one millisecond of metadata work with a second active ticket.
+    start = inventory["start_ms"]
+    slot = inventory["slot"] if same_slot else "another"
+    overlap = dict(inventory, id="overlap", path=path, slot=slot, end_ms=start + 1, useful_bytes=1)
+    tail = dict(donor, id="tail", start_ms=start + 1, useful_bytes=40 * 1048576 - 1)
+    donor.update(end_ms=start, useful_bytes=80 * 1048576)
+    trace["operations"].extend([tail, overlap])
+    resource["metrics"]["successful_operations"] += 2
+    joint["successful_internal_operations"] += 2
+    legacy = [_raw(obj) for obj in (env, workload, resource, joint, trace)]
+    assert verify(*legacy)["active_targets_verified"] is False
+    workload["active_targets"] = {"playback": 1, "transfer": 4, "internal": 11}
+    resource["workload_sha256"] = hashlib.sha256(_raw(workload)).hexdigest()
+    fixed = [_raw(obj) for obj in (env, workload, resource, joint, trace)]
+    with pytest.raises(ValueError, match="overlapping maintenance rights"):
+        verify(*fixed)
+    with pytest.raises(ValueError, match="overlapping maintenance rights"):
+        verify(*fixed, fixed_load=True)

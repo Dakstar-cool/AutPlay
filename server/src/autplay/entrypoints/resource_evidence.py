@@ -21,6 +21,14 @@ _SHARED_HOLDER = {
     "RANGE_SEEK": "PLAYBACK_CURRENT_NEXT",
     "TRAINING_ROOT_CLEANUP": "TRAINING_DATASET_CHECKPOINT",
 }
+_PROVIDER_MAINTENANCE = {
+    "PROVIDER_STAGING_CLEANUP",
+    "PROVIDER_SCRATCH_RETIREMENT",
+    "ORPHAN_RETIREMENT",
+    "ORPHAN_MISSING_CHECK",
+    "VAULT_INVENTORY",
+    "DEVICE_UPLOAD_CLEANUP",
+}
 _ALL = MEASUREMENT_PATHS | TRAINING_IO_PATHS
 _GROUPS = ("playback", "transfer", "internal")
 _OUTCOMES = ("successful", "failed", "timed_out")
@@ -174,6 +182,11 @@ def _operations(
         asserted = (joint if group == "internal" else metrics)[group + "_mib_per_second"]
         _check(math.isclose(rate, asserted, rel_tol=1e-9, abs_tol=1e-12), f"incorrect {group} rate")
         counts_by_group[group] = observed
+    if constant_step:
+        # uq_provider_maintenance_active allows only one open ticket across all six actions.
+        maintenance = [r for r in intervals["internal"] if r[2][0] in _PROVIDER_MAINTENANCE]
+        _, peak = _concurrency_range(maintenance, duration)
+        _check(peak <= 1, "overlapping maintenance rights")
     return counts_by_group
 
 
