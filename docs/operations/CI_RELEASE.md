@@ -51,6 +51,14 @@ GitHub Release, push an image, read a signing/deployment secret or deploy.
 
 ## Release-audit gate
 
+For a separately authorized local development RC, `scripts/build-p14-rc.ps1` uses
+`uv run --frozen --offline --no-sync` with the project Python environment to run the same
+Android device checks as the audit. Prepare the interpreter and environment before building.
+The checks bind the development APK hash to installation, foreground and background
+observations, package permissions, process termination and a fresh launch. Missing device
+observations cannot establish a physical A55 pass. The signed release still needs clean
+installation, an upgrade, and the full playback scenarios on both target phones.
+
 `scripts/release_audit_gate.py` turns the credential-free collectors in
 `scripts/p14_release_audit.py` into a fresh, independently verifiable evidence package. Generation
 creates CycloneDX 1.5 SBOMs, clean `uv audit` results, the complete Python/Android license

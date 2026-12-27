@@ -120,6 +120,9 @@ print(json.dumps(rows, separators=(",", ":")))
 """
 
 
+_INSTALL_ERROR = re.compile(r"\b(?:failure|failed|error)\b|INSTALL_FAILED_", re.IGNORECASE)
+
+
 def _run(arguments: list[str], *, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
         arguments,
@@ -129,6 +132,12 @@ def _run(arguments: list[str], *, env: dict[str, str] | None = None) -> str:
         capture_output=True,
         text=True,
     )
+    if (
+        arguments[1:2] == ["-s"]
+        and arguments[3:4] == ["install"]
+        and _INSTALL_ERROR.search(result.stderr or "")
+    ):
+        raise RuntimeError("Android RC installation returned an error")
     return result.stdout
 
 
@@ -152,6 +161,37 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _is_samsung_a55(device: dict[str, Any]) -> bool:
+    manufacturer, model = device.get("manufacturer"), device.get("model")
+    return (
+        isinstance(manufacturer, str)
+        and manufacturer.casefold() == "samsung"
+        and isinstance(model, str)
+        and re.fullmatch(
+            r"SM-A556[A-Z0-9]?(?:/DSN?)?|(?:Samsung )?Galaxy A55(?: 5G)?",
+            model,
+            flags=re.IGNORECASE | re.ASCII,
+        )
+        is not None
+    )
+
+
+def _physical_smoke_passed(device: dict[str, Any], *, build: bool) -> bool:
+    # The PowerShell build record and the audit record use different field names.
+    return (
+        _is_samsung_a55(device)
+        and device.get("physical_samsung_a55") is True
+        and device.get("emulator" if build else "is_emulator") is False
+        and device.get("disposable_emulator_package_reinstalled") is False
+        and device.get("battery_optimization_bypass_requested") is False
+        and device.get("status") == "PASS"
+        and device.get("install") == "PASS"
+        and device.get("process_restart" if build else "launch_restart_smoke") == "PASS"
+        and device.get("background_transition") == "PASS"
+        and device.get("process_death_observed") == "PASS"
+    )
+
+
 def _android_smoke_apk(output_directory: Path, apksigner: Path) -> Path:
     """Return the build-bound, v2/v3-verified RC artifact for physical-device smoke."""
     apk = REPOSITORY_ROOT / "docs" / "release" / "artifacts" / "autplay-rc1-dev-signed.apk"
@@ -169,7 +209,7 @@ def _android_smoke_apk(output_directory: Path, apksigner: Path) -> Path:
         build_evidence.get("status") != "PASS"
         or not isinstance(android, dict)
         or not isinstance(device, dict)
-        or device.get("physical_samsung_a55") is not True
+        or not _physical_smoke_passed(device, build=True)
     ):
         raise RuntimeError("P14 release-build evidence does not contain a physical A55 PASS")
     expected_hash = android.get("dev_signed_rc_sha256")
@@ -191,7 +231,7 @@ def _android_smoke_apk(output_directory: Path, apksigner: Path) -> Path:
 
 
 def _release_status(android_device: dict[str, Any]) -> str:
-    if android_device.get("physical_samsung_a55") is True:
+    if _physical_smoke_passed(android_device, build=False):
         return "PASS"
     return "PASS_WITH_PHYSICAL_DEVICE_GATE_REPORTED_SEPARATELY"
 
@@ -597,6 +637,78 @@ def _android_performance_evidence(output: Path) -> dict[str, Any]:
     }
 
 
+def _resumed_packages(activity_state: str) -> set[str]:
+    # Older stacks use mResumedActivity. Newer devices can report a resumed
+    # activity per display as well as a top-resumed activity.
+    packages: set[str] = set()
+    for line in activity_state.splitlines():
+        field = re.fullmatch(
+            r"\s*(?:\*\s*)?(?:mResumedActivity|ResumedActivity|topResumedActivity|"
+            r"mTopResumedActivity|Resumed)\s*[:=]\s*(.*?)\s*",
+            line,
+        )
+        if not field or field[1] == "null":
+            continue
+        record = re.fullmatch(
+            r"ActivityRecord\{\S+\s+u[0-9]+\s+([A-Za-z][\w.]*)/[^}\s]+(?:\s+[^}]*)?\}",
+            field[1],
+        )
+        if not record:
+            raise RuntimeError("Android RC resumed activity is unreadable")
+        packages.add(record[1])
+    if not packages:
+        raise RuntimeError("Android RC has no observed resumed activity")
+    return packages
+
+
+def _android_smoke_observations(adb: Path, serial: str, install_output: str) -> None:
+    if not re.search(r"(?m)^\s*Success\s*$", install_output) or _INSTALL_ERROR.search(
+        install_output
+    ):
+        raise RuntimeError("Android RC installation was not confirmed")
+    shell = [str(adb), "-s", serial, "shell"]
+    pidof = [*shell, "pidof", "app.autplay"]
+
+    def observe(*arguments: str, foreground: bool) -> str:
+        started = _run([*shell, "am", "start", "-W", *arguments])
+        if re.findall(r"(?m)^\s*Status:\s*(\S+)", started) != ["ok"]:
+            raise RuntimeError("Android RC activity start was not confirmed")
+        state = _run([*shell, "dumpsys", "activity", "activities"])
+        if ("app.autplay" in _resumed_packages(state)) != foreground:
+            raise RuntimeError("Android RC activity transition was not observed")
+        pid = _run(pidof).strip()
+        if not re.fullmatch(r"[1-9][0-9]*", pid):
+            raise RuntimeError("Android RC process was not observed unambiguously")
+        return pid
+
+    launch = ("-n", "app.autplay/.MainActivity")
+    first_pid = observe(*launch, foreground=True)
+    background_pid = observe(
+        "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME", foreground=False
+    )
+    if background_pid != first_pid:
+        raise RuntimeError("Android RC process changed before force-stop")
+    package = _run([*shell, "dumpsys", "package", "app.autplay"])
+    if not re.search(r"(?m)^\s*Package \[app\.autplay\] \(\w+\):\s*$", package):
+        raise RuntimeError("Android RC package was not observed")
+    if not re.search(
+        r"(?m)^[ \t]*requested permissions:[ \t]*\r?\n"
+        r"(?:[ \t]+[\w.]+[ \t]*\r?\n)+[ \t]+\S[^\n]*:",
+        package,
+    ):
+        raise RuntimeError("Android RC requested permissions are missing or incomplete")
+    if "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" in package:
+        raise RuntimeError("Android RC requests a battery-optimization bypass")
+    _run([*shell, "am", "force-stop", "app.autplay"])
+    stopped = subprocess.run(pidof, check=False, capture_output=True, text=True)
+    # pidof reports no matches with exit 1. ADB transport errors can also
+    # return 1, but write a diagnostic rather than an empty result.
+    if stopped.returncode != 1 or stopped.stdout.strip() or stopped.stderr.strip():
+        raise RuntimeError("Android RC process death was not confirmed")
+    if observe(*launch, foreground=True) == first_pid:
+        raise RuntimeError("Android RC restart was not confirmed by a new process")
+
+
 def _android_device_evidence(
     adb: Path,
     apk: Path,
@@ -606,10 +718,12 @@ def _android_device_evidence(
 ) -> dict[str, Any]:
     if not adb.is_file():
         return {"status": "UNAVAILABLE", "reason": "adb_missing"}
+    if not apk.is_file():
+        return {"status": "UNAVAILABLE", "reason": "apk_missing"}
     devices = [
         line.split()[0]
         for line in _run([str(adb), "devices"]).splitlines()[1:]
-        if line.strip().endswith("device")
+        if line.split()[1:] == ["device"]
     ]
     if not devices:
         return {"status": "UNAVAILABLE", "reason": "no_connected_device"}
@@ -635,105 +749,41 @@ def _android_device_evidence(
         "hardware": prop("ro.hardware"),
         "is_emulator": prop("ro.kernel.qemu") == "1",
     }
-    if apk.is_file():
-        disposable_emulator_package_reinstalled = False
-        try:
-            install_output = _run([str(adb), "-s", serial, "install", "-r", "-t", str(apk)])
-        except subprocess.CalledProcessError as error:
-            failure_output = f"{error.stdout or ''}\n{error.stderr or ''}"
-            if (
-                inventory["is_emulator"]
-                and allow_disposable_emulator_reinstall
-                and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in failure_output
-            ):
-                _run([str(adb), "-s", serial, "uninstall", "app.autplay"])
-                disposable_emulator_package_reinstalled = True
-                install_output = _run([str(adb), "-s", serial, "install", "-t", str(apk)])
-            else:
-                raise
-        _run(
-            [
-                str(adb),
-                "-s",
-                serial,
-                "shell",
-                "am",
-                "start",
-                "-W",
-                "-n",
-                "app.autplay/.MainActivity",
-            ]
-        )
-        first_pid = _run([str(adb), "-s", serial, "shell", "pidof", "app.autplay"]).strip()
-        if not first_pid:
-            raise RuntimeError("installed Android RC process did not start")
-        _run(
-            [
-                str(adb),
-                "-s",
-                serial,
-                "shell",
-                "am",
-                "start",
-                "-W",
-                "-a",
-                "android.intent.action.MAIN",
-                "-c",
-                "android.intent.category.HOME",
-            ]
-        )
-        activity_state = _run(
-            [str(adb), "-s", serial, "shell", "dumpsys", "activity", "activities"]
-        )
-        if re.search(r"mResumedActivity[^\n]*app\.autplay", activity_state):
-            raise RuntimeError("Android RC failed to transition to background")
-        package_state = _run([str(adb), "-s", serial, "shell", "dumpsys", "package", "app.autplay"])
-        if "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" in package_state:
-            raise RuntimeError("Android RC requests a battery-optimization bypass")
-        _run([str(adb), "-s", serial, "shell", "am", "force-stop", "app.autplay"])
-        stopped = subprocess.run(
-            [str(adb), "-s", serial, "shell", "pidof", "app.autplay"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if stopped.stdout.strip():
-            raise RuntimeError("Android RC process survived force-stop unexpectedly")
-        _run(
-            [
-                str(adb),
-                "-s",
-                serial,
-                "shell",
-                "am",
-                "start",
-                "-W",
-                "-n",
-                "app.autplay/.MainActivity",
-            ]
-        )
-        restarted_pid = _run([str(adb), "-s", serial, "shell", "pidof", "app.autplay"]).strip()
-        if not restarted_pid:
-            raise RuntimeError("Android RC did not restart after process death")
-        inventory.update(
-            {
-                "tested_apk_path": apk.relative_to(REPOSITORY_ROOT).as_posix(),
-                "tested_apk_sha256": _sha256(apk),
-                "install_result": install_output.strip(),
-                "launch_restart_smoke": "PASS",
-                "background_transition": "PASS",
-                "battery_optimization_bypass_requested": False,
-                "process_death_observed": "PASS",
-                "disposable_emulator_package_reinstalled": (
-                    disposable_emulator_package_reinstalled
-                ),
-            }
-        )
-    physical_a55 = (
-        inventory["manufacturer"].casefold() == "samsung"
-        and "a55" in inventory["model"].casefold()
-        and not inventory["is_emulator"]
+    if not inventory["manufacturer"] or not inventory["model"]:
+        return {"status": "UNAVAILABLE", "reason": "device_identity_missing"}
+    apk_hash = _sha256(apk)
+    disposable_emulator_package_reinstalled = False
+    try:
+        install_output = _run([str(adb), "-s", serial, "install", "-r", "-t", str(apk)])
+    except subprocess.CalledProcessError as error:
+        failure_output = f"{error.stdout or ''}\n{error.stderr or ''}"
+        if (
+            inventory["is_emulator"]
+            and allow_disposable_emulator_reinstall
+            and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in failure_output
+        ):
+            _run([str(adb), "-s", serial, "uninstall", "app.autplay"])
+            disposable_emulator_package_reinstalled = True
+            install_output = _run([str(adb), "-s", serial, "install", "-t", str(apk)])
+        else:
+            raise
+    _android_smoke_observations(adb, serial, install_output)
+    if _sha256(apk) != apk_hash:
+        raise RuntimeError("Android RC APK changed during smoke verification")
+    inventory.update(
+        {
+            "tested_apk_path": apk.relative_to(REPOSITORY_ROOT).as_posix(),
+            "tested_apk_sha256": apk_hash,
+            "install_result": install_output.strip(),
+            "install": "PASS",
+            "launch_restart_smoke": "PASS",
+            "background_transition": "PASS",
+            "battery_optimization_bypass_requested": False,
+            "process_death_observed": "PASS",
+            "disposable_emulator_package_reinstalled": disposable_emulator_package_reinstalled,
+        }
     )
+    physical_a55 = _is_samsung_a55(inventory) and not inventory["is_emulator"]
     inventory["physical_samsung_a55"] = physical_a55
     inventory["status"] = "PASS" if physical_a55 else "EMULATOR_OR_NON_A55_PASS"
     return inventory

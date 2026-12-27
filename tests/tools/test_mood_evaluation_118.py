@@ -5,6 +5,7 @@ import json
 import unittest
 from itertools import combinations
 from typing import Any
+from unittest.mock import patch
 
 from scripts import mood_evaluation_118 as evaluation
 
@@ -109,6 +110,94 @@ class Compare118(unittest.TestCase):
         self.assertGreater(result["current"]["undefined_resamples"]["recall"], 10)
         self.assertIsNone(result["current"]["ci95"]["recall"])
         self.assertIsNotNone(result["current"]["ci95"]["tp"])
+
+    def test_equal_totals_do_not_hide_disjoint_false_positives(self) -> None:
+        docs = inputs(80)
+        _, current, ratings, prior = docs
+        # Both find the same 40 positives. Each assigns a different 20 negatives.
+        for i, (key, row) in enumerate(ratings["ratings"].items()):
+            for kind in ("tags", "waves"):
+                row[kind] = {"calm": i < 40}
+                prior["predictions"][key][kind] = ["calm"] if i < 60 else []
+                current["predictions"][key][kind] = ["calm"] if i < 40 or i >= 60 else []
+        report = compare(docs)
+        for kind in ("tags", "waves"):
+            pair = report[kind]["categories"]["calm"]["paired"]
+            self.assertEqual((pair["fixed_fp"], pair["new_fp"]), (20, 20))
+            delta = pair["difference"]
+            for metric in evaluation.METRICS:
+                self.assertEqual(delta[metric], 0)
+            for metric in ("tp", "fn", "recall"):
+                self.assertEqual(delta["ci95"][metric], [0, 0])
+            # The TP count varies, but it varies identically in each paired draw.
+            low, high = pair["baseline"]["ci95"]["tp"]
+            self.assertLess(low, 40)
+            self.assertGreater(high, 40)
+            for metric in ("fp", "precision", "f1"):
+                low, high = delta["ci95"][metric]
+                self.assertLess(low, 0)
+                self.assertGreater(high, 0)
+
+    def test_outer_percentiles_use_the_sorted_paired_differences(self) -> None:
+        # Fix only the draws. In each, 20 negatives and one positive are assigned by
+        # both versions. The other 99 positives go to just one version, giving a TP
+        # difference of 2*i - 99. The outer bounds of 100 draws use i = 2 and 97.
+        draws = [(0, 0, 0, 20, 0, i, 99 - i, 1) for i in range(100)]
+        with patch.object(evaluation, "_resample", side_effect=draws[::2] + draws[1::2]):
+            _, _, pair = evaluation._summaries(draws[49], minimum=4, seed=118, repeats=100)
+        delta: Json = pair["difference"]
+        self.assertEqual(delta["resampled"], 100)
+        self.assertEqual(delta["tp"], -1)
+        self.assertEqual(delta["ci95"]["tp"], [-95, 95])
+        self.assertEqual(delta["ci95"]["fn"], [-95, 95])
+        self.assertEqual(delta["ci95"]["fp"], [0, 0])
+        self.assertEqual(delta["ci95"]["precision"], [3 / 23 - 98 / 118, 98 / 118 - 3 / 23])
+
+    def test_undefined_paired_precision_counts_the_union_of_missing_denominators(self) -> None:
+        # Four negatives and eight positives. Assignments split evenly between versions.
+        full = (4, 0, 0, 0, 0, 4, 4, 0)
+        no_old = (4, 0, 0, 0, 0, 8, 0, 0)
+        no_new = (4, 0, 0, 0, 0, 0, 8, 0)
+        neither = (12, 0, 0, 0, 0, 0, 0, 0)
+        for valid in (95, 94):
+            draws = [full] * valid + [neither, no_old, no_old] + [no_new] * (97 - valid)
+            with (
+                self.subTest(valid=valid),
+                patch.object(evaluation, "_resample", side_effect=draws),
+            ):
+                old, new, pair = evaluation._summaries(full, minimum=4, seed=118, repeats=100)
+                delta: Json = pair["difference"]
+                for stats, missing in ((old, 3), (new, 98 - valid), (delta, 100 - valid)):
+                    self.assertEqual(
+                        stats["undefined_resamples"],
+                        dict(tp=0, fp=0, fn=0, precision=missing, recall=1, f1=1),
+                    )
+                for version in (old, new):
+                    intervals = version["ci95"]
+                    assert isinstance(intervals, dict)
+                    self.assertEqual(intervals["precision"], [1, 1])
+                self.assertEqual(delta["ci95"]["precision"], [0, 0] if valid == 95 else None)
+                self.assertEqual(
+                    pair["insufficient"], [] if valid == 95 else ["unstable_denominator"]
+                )
+
+    def test_minimum_support_is_checked_on_the_paired_intersection(self) -> None:
+        docs = inputs(8)
+        # Exactly four positives, negatives and assignments per version.
+        raw = tuple(encode(doc) for doc in docs)
+        with self.assertRaisesRegex(ValueError, "at least 100"):
+            evaluation.compare(*raw, resamples=99)
+        report: Json = evaluation.compare(*raw, resamples=100)
+        pair = report["tags"]["categories"]["calm"]["paired"]
+        self.assertEqual(pair["difference"]["resampled"], 100)
+        # A missing analysis for a true negative removes only that observation.
+        docs[1]["predictions"]["opaque-7"]["tags"] = None
+        row = compare(docs)["tags"]["categories"]["calm"]
+        self.assertEqual(row["baseline"]["resampled"], 200)
+        self.assertEqual(row["paired"]["negative"], 3)
+        self.assertEqual(row["paired"]["insufficient"], ["too_few_negative"])
+        self.assertEqual(row["paired"]["difference"]["resampled"], 0)
+        self.assertIsNone(row["paired"]["difference"]["ci95"]["fp"])
 
     def test_exact_metrics_and_direction_of_paired_changes(self) -> None:
         docs = inputs()

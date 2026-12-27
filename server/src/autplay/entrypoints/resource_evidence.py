@@ -56,8 +56,8 @@ def _identity(value: object) -> bool:
     )
 
 
-def sustained(intervals: list[tuple[int, int, str]], duration: int) -> int:
-    """Minimum distinct active rights, grouping equal boundaries before the next span."""
+def _concurrency_range(intervals: list[tuple[int, int, str]], duration: int) -> tuple[int, int]:
+    """Count distinct active rights on each positive-length span of the window."""
     changes: dict[int, Counter[str]] = defaultdict(Counter)
     changes[0] = Counter()
     changes[duration] = Counter()
@@ -69,6 +69,7 @@ def sustained(intervals: list[tuple[int, int, str]], duration: int) -> int:
         changes[stop][slot] -= 1
     active: Counter[str] = Counter()
     floor = len(intervals)
+    peak = 0
     for at in sorted(changes):
         if at == duration:
             break
@@ -76,12 +77,24 @@ def sustained(intervals: list[tuple[int, int, str]], duration: int) -> int:
             active[slot] += delta
             if not active[slot]:
                 del active[slot]
+        # A right may be handed over at exactly the same instant, in either input order.
         floor = min(floor, len(active))
-    return floor
+        peak = max(peak, len(active))
+    return floor, peak
+
+
+def sustained(intervals: list[tuple[int, int, str]], duration: int) -> int:
+    """Minimum number of distinct active rights, including variable-load traces."""
+    return _concurrency_range(intervals, duration)[0]
 
 
 def _operations(
-    rows: object, duration: int, metrics: dict[str, float], joint: dict[str, Any]
+    rows: object,
+    duration: int,
+    metrics: dict[str, float],
+    joint: dict[str, Any],
+    *,
+    constant_step: bool,
 ) -> dict[str, int]:
     _check(isinstance(rows, list) and bool(rows), "operations required")
     assert isinstance(rows, list)
@@ -145,8 +158,10 @@ def _operations(
         joint["simultaneous_internal_io"],
     ]
     for group, target in zip(_GROUPS, claimed, strict=True):
-        observed = sustained(intervals[group], duration)
+        observed, peak = _concurrency_range(intervals[group], duration)
         _check(observed == target, f"unverified {group} concurrency")
+        if constant_step:
+            _check(peak == target, f"variable {group} concurrency during fixed load")
         rate = useful[group] * 1000 / (duration * 1048576)
         asserted = (joint if group == "internal" else metrics)[group + "_mib_per_second"]
         _check(math.isclose(rate, asserted, rel_tol=1e-9, abs_tol=1e-12), f"incorrect {group} rate")
@@ -202,13 +217,17 @@ def verify(
         and records["sample_count"] == parsed.sample_count,
         "window mismatch",
     )
-    measured = _operations(
-        records["operations"], parsed.duration_seconds * 1000, dict(parsed.metrics), joint
-    )
     # A consistent report and trace can still describe a different load step.
     # Never infer the predeclared targets from the observed result.
     has_targets = "active_targets" in recipe
     _check(has_targets or not fixed_load, "missing active targets")
+    measured = _operations(
+        records["operations"],
+        parsed.duration_seconds * 1000,
+        dict(parsed.metrics),
+        joint,
+        constant_step=has_targets,
+    )
     if has_targets:
         targets = recipe["active_targets"]
         _check(

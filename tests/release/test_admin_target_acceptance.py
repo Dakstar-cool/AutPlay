@@ -127,7 +127,7 @@ def _internal_document(resource: dict[str, Any], *, version: int = 3) -> dict[st
         "worst_permitted_mix": True,
         "internal_mib_per_second": 2,
         "minimum_internal_mib_per_second": 1,
-        "successful_internal_operations": 10,
+        "successful_internal_operations": len(paths),
         "minimum_successful_internal_operations": 5,
     }
 
@@ -178,7 +178,7 @@ def _live_pid_abort_document(targets: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _complete_bundle(root: Path, *, internal_version: int = 3) -> dict[str, Any]:
+def _complete_bundle(root: Path, *, internal: dict[str, Any] | None = None) -> dict[str, Any]:
     tool.scaffold(root, branch="codex/readme-current-state", head=HEAD, dirty_worktree=True)
     manifest = _read_manifest(root)
     manifest["status"] = "PASS"
@@ -191,11 +191,13 @@ def _complete_bundle(root: Path, *, internal_version: int = 3) -> dict[str, Any]
             "android_application_id": "app.autplay",
             "android_version_code": 11,
             "android_version_name": "0.3.7-metadata",
-            "started_at": NOW,
+            "started_at": "2026-09-19T09:58:00Z",
             "ended_at": NOW,
         }
     )
-    resource = _resource_document()
+    if internal is None:
+        internal = _internal_document(_resource_document())
+    resource = internal["resource_measurement"]
     identity = json.dumps(
         {
             "identity_epoch": resource["identity_epoch"],
@@ -217,9 +219,7 @@ def _complete_bundle(root: Path, *, internal_version: int = 3) -> dict[str, Any]
             if (gate_name, control_name) == ("C", "resource_report_v1"):
                 payload = json.dumps(resource, sort_keys=True).encode()
             elif (gate_name, control_name) == ("C", "internal_report_v3"):
-                payload = json.dumps(
-                    _internal_document(resource, version=internal_version), sort_keys=True
-                ).encode()
+                payload = json.dumps(internal, sort_keys=True).encode()
             elif (gate_name, control_name) == ("D", "restored_state_assertions"):
                 payload = json.dumps(
                     _restored_state_document(manifest["targets"]), sort_keys=True
@@ -297,15 +297,80 @@ def test_complete_closed_bundle_uses_production_report_parsers(tmp_path: Path) -
         assert gate["artifact_count"] > 0
 
 
+@pytest.mark.parametrize(
+    ("playbacks", "transfers", "internal_slots", "internal_successes", "total"),
+    (
+        pytest.param(4, 4, 4, 10, 20, id="missing-internal-path"),
+        pytest.param(4, 4, 12, 11, 20, id="missing-internal-slot"),
+        pytest.param(1, 1, 4, 11, 16, id="missing-audio-path"),
+        pytest.param(4, 4, 4, 11, 18, id="missing-audio-slot"),
+        pytest.param(1, 6, 4, 11, 18, id="missing-playback-path"),
+        pytest.param(5, 1, 4, 11, 19, id="missing-transfer-path"),
+    ),
+)
+def test_gate_c_rejects_impossible_success_counts(
+    tmp_path: Path,
+    playbacks: int,
+    transfers: int,
+    internal_slots: int,
+    internal_successes: int,
+    total: int,
+) -> None:
+    resource = _resource_document()
+    resource["simultaneous_playbacks"] = playbacks
+    resource["simultaneous_transfers"] = transfers
+    resource["metrics"]["successful_operations"] = total
+    internal = _internal_document(resource)
+    internal["simultaneous_internal_io"] = internal_slots
+    internal["successful_internal_operations"] = internal_successes
+    _complete_bundle(tmp_path, internal=internal)
+
+    with pytest.raises(tool.AcceptanceError, match="gate_c_operation_count_invalid"):
+        tool.inspect_bundle(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("measured_at", "duration"),
+    (
+        ("2026-09-19T09:57:59.999999Z", 120),
+        ("2026-09-19T10:00:00.000001Z", 120),
+        (NOW, 121),
+    ),
+)
+def test_gate_c_rejects_measurement_outside_window(
+    tmp_path: Path, measured_at: str, duration: int
+) -> None:
+    resource = _resource_document()
+    resource.update(measured_at=measured_at, duration_seconds=duration)
+    _complete_bundle(tmp_path, internal=_internal_document(resource))
+
+    with pytest.raises(tool.AcceptanceError, match="gate_c_measurement_outside_window"):
+        tool.validate_bundle(tmp_path)
+
+
+@pytest.mark.parametrize("measured_at", ("2026-09-19T09:58:00Z", "2026-09-19T09:59:00Z", NOW))
+def test_gate_c_accepts_exact_group_counts_and_window(tmp_path: Path, measured_at: str) -> None:
+    resource = _resource_document()
+    resource.update(measured_at=measured_at, simultaneous_playbacks=1, simultaneous_transfers=6)
+    resource["metrics"]["successful_operations"] = 20
+    internal = _internal_document(resource)
+    internal.update(simultaneous_internal_io=12, successful_internal_operations=12)
+    _complete_bundle(tmp_path, internal=internal)
+
+    assert tool.inspect_bundle(tmp_path)["ready"] is True
+
+
 def test_report_v2_cannot_satisfy_retained_training_gate(tmp_path: Path) -> None:
-    _complete_bundle(tmp_path, internal_version=2)
+    _complete_bundle(tmp_path, internal=_internal_document(_resource_document(), version=2))
 
     with pytest.raises(tool.AcceptanceError, match="gate_c_report_mismatch"):
         tool.validate_bundle(tmp_path)
 
 
 def test_partial_bundle_cannot_mark_gate_c_pass_with_invalid_reports(tmp_path: Path) -> None:
-    manifest = _complete_bundle(tmp_path, internal_version=2)
+    manifest = _complete_bundle(
+        tmp_path, internal=_internal_document(_resource_document(), version=2)
+    )
     manifest["status"] = "PENDING"
     for gate_name in ("A", "B", "D"):
         gate = manifest["gates"][gate_name]
@@ -565,7 +630,6 @@ def test_operator_signoff_binds_exact_gate_targets(tmp_path: Path) -> None:
 
 def test_operator_signoff_must_follow_all_gate_evidence(tmp_path: Path) -> None:
     manifest = _complete_bundle(tmp_path)
-    manifest["targets"]["started_at"] = "2026-09-19T09:59:00Z"
     evidence = manifest["gates"]["A"]["controls"]["operator_signoff"]["evidence"][0]
     path = tmp_path / evidence["path"]
     signoff = cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))

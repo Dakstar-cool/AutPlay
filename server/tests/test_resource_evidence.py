@@ -200,3 +200,49 @@ def test_fixed_load_requires_targets_without_reclassifying_legacy_reports(
     result = json.loads(capsys.readouterr().out)
     assert result["active_targets_verified"] is True
     assert result["sustained"] == {"playback": 1, "transfer": 4, "internal": 11}
+
+
+@pytest.mark.parametrize("require_flag", [True, False])
+def test_declared_step_rejects_an_extra_listener_even_with_the_same_floor(
+    require_flag: bool,
+) -> None:
+    targets = {"playback": 1, "transfer": 4, "internal": 11}
+    env, workload, resource, joint, raw_trace = _fixed_inputs(targets)
+    trace = json.loads(raw_trace)
+    seek = next(row for row in trace["operations"] if row["path"] == "RANGE_SEEK")
+    seek.update(slot="another-listener", start_ms=60000)
+    with pytest.raises(ValueError, match="playback concurrency"):
+        verify(env, workload, resource, joint, _raw(trace), fixed_load=require_flag)
+
+
+@pytest.mark.parametrize(
+    ("path", "group"), [("DOWNLOAD", "transfer"), ("VAULT_INVENTORY", "internal")]
+)
+def test_right_replacement_is_atomic_but_one_millisecond_of_overlap_changes_the_step(
+    path: str, group: str
+) -> None:
+    env, workload, resource, joint, trace = fixture()
+    targets = {"playback": 1, "transfer": 4, "internal": 11}
+    workload["active_targets"] = targets
+    resource["workload_sha256"] = hashlib.sha256(_raw(workload)).hexdigest()
+    first = next(row for row in trace["operations"] if row["path"] == path)
+    first.update(end_ms=60000, useful_bytes=60 * 1048576)
+    second = dict(first, id="replacement", slot="new-right", start_ms=60000, end_ms=120000)
+    trace["operations"].insert(0, second)
+    resource["metrics"]["successful_operations"] += 1
+    if group == "internal":
+        joint["successful_internal_operations"] += 1
+    inputs = (_raw(env), _raw(workload), _raw(resource), _raw(joint))
+    assert verify(*inputs, _raw(trace), fixed_load=True)["sustained"] == targets
+    second["start_ms"] -= 1
+    with pytest.raises(ValueError, match=f"{group} concurrency"):
+        verify(*inputs, _raw(trace), fixed_load=True)
+
+
+def test_legacy_trace_still_reports_the_floor_of_a_varying_load() -> None:
+    env, workload, resource, joint, trace = fixture()
+    seek = next(row for row in trace["operations"] if row["path"] == "RANGE_SEEK")
+    seek.update(slot="another-listener", start_ms=60000)
+    output = verify(*[_raw(obj) for obj in (env, workload, resource, joint, trace)])
+    assert output["active_targets_verified"] is False
+    assert output["sustained"] == {"playback": 1, "transfer": 4, "internal": 11}
