@@ -92,19 +92,25 @@ class PostgresIngestCleanupRepository:
 
     @staticmethod
     def _lock_target(
-        session: Session, claim_id: UUID
+        session: Session, claim_id: UUID, *, skip_busy: bool = False
     ) -> tuple[UploadSessionRow, IngestCleanupClaimRow]:
         # Always refresh both rows in upload -> claim order. PostgreSQL holds these
         # locks until transaction end, including while complete checks the receipt.
-        upload = session.get(
-            UploadSessionRow, claim_id, with_for_update=True, populate_existing=True
-        )
-        claim = session.get(
-            IngestCleanupClaimRow, claim_id, with_for_update=True, populate_existing=True
-        )
-        if upload is None or claim is None:
+        def lock[T: (UploadSessionRow, IngestCleanupClaimRow)](model: type[T]) -> T:
+            row = session.get(
+                model,
+                claim_id,
+                with_for_update={"skip_locked": skip_busy},
+                populate_existing=True,
+            )
+            if row is not None:
+                return row
+            # A nonlocking read can classify a miss, never authorize cleanup.
+            if skip_busy and session.get(model, claim_id, populate_existing=True) is not None:
+                raise ResourceAdmissionError("ingest_cleanup_busy")
             raise ResourceAdmissionError("ingest_cleanup_stale")
-        return upload, claim
+
+        return lock(UploadSessionRow), lock(IngestCleanupClaimRow)
 
     def _target(self, session: Session, ticket: IngestCleanupTicket) -> IngestCleanupClaimRow:
         upload, claim = self._lock_target(session, ticket.claim_id)
@@ -196,7 +202,10 @@ class PostgresIngestCleanupRepository:
                 if current.ticket != ticket:
                     raise ResourceAdmissionError("ingest_cleanup_stale")
                 return current
-            self._target(session, ticket)
+            # Do not park unrelated playback renewals behind a busy staging row
+            # while holding global admission. The durable intent stays pending.
+            upload, claim = self._lock_target(session, ticket.claim_id, skip_busy=True)
+            self._check_locked_target(session, ticket, upload, claim)
             require_internal_io_capacity(session, check=check)
             row = IngestCleanupExecutionRow(
                 execution_id=ticket.execution_id,
