@@ -271,6 +271,7 @@ public fun NowPlayingScreen(
     onOpenSettings: (() -> Unit)? = null,
     onOpenFallbackArtist: (() -> Unit)? = null,
     onOpenAlbum: (() -> Unit)? = null,
+    onSeekCancel: () -> Unit = {},
 ) {
     DisposableEffect(Unit) {
         onObservingChanged(true)
@@ -472,7 +473,7 @@ public fun NowPlayingScreen(
                                     }
                                 }),
                             )
-                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate, accent) { onSeekCommit() }
+                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate, accent, onSeekCancel) { onSeekCommit() }
                             DirectControlMessage(state)
                             if (state.audioMissing && onRecoverAudio != null) {
                                 val pending = pendingDownloadLabel(downloadState)

@@ -5,6 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.interaction.Interaction
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.LifecycleStartEffect
 import app.autplay.R
 import app.autplay.application.artist.ArtistSummary
 import app.autplay.playback.presentation.PlaybackPresentationState
@@ -166,6 +170,7 @@ internal fun PlaybackTimeline(
     onSeekBegin: (Long) -> Unit = {},
     onSeekUpdate: (Long) -> Unit = {},
     accent: Color = MaterialTheme.colorScheme.primary,
+    onSeekCancel: () -> Unit = {},
     onSeekCommit: (Long) -> Unit,
 ) {
     if (state.audioMissing) return
@@ -183,8 +188,11 @@ internal fun PlaybackTimeline(
         return
     }
     val canSeek = state.canSeek
-    var preview by remember(state.mediaId, duration, canSeek) { mutableStateOf<Long?>(null) }
-    val displayed = (preview ?: state.seekPreviewPositionMs ?: state.positionMs).coerceIn(0, duration)
+    val input = remember(state.mediaId, duration, canSeek, onSeekCancel) { TimelineSlider(onCancel = onSeekCancel) }
+    LifecycleStartEffect(input) {
+        onStopOrDispose { input.cancel() }
+    }
+    val displayed = (input.preview ?: state.seekPreviewPositionMs ?: state.positionMs).coerceIn(0, duration)
     val accessibilityState = stringResource(
         R.string.player_progress_description,
         formatDuration(displayed),
@@ -196,56 +204,100 @@ internal fun PlaybackTimeline(
     val remaining = colors.outline.copy(alpha = .55f)
     val thumbDiameter = 12.dp
     Column(Modifier.fillMaxWidth()) {
-        Slider(
-            value = displayed.toFloat(),
-            onValueChange = { value ->
-                if (canSeek) {
-                    val target = value.toLong().coerceIn(0, duration)
-                    val wasDragging = preview != null
-                    preview = target
-                    if (wasDragging) onSeekUpdate(target) else onSeekBegin(target)
-                }
-            },
-            onValueChangeFinished = {
-                if (canSeek) preview?.let(onSeekCommit)
-                preview = null
-            },
-            valueRange = 0f..duration.toFloat(),
-            enabled = canSeek,
-            // Slider reserves the thumb width for its drag geometry. Draw the visible thumb
-            // inside the rail layout so their vertical centers use the same coordinates.
-            thumb = { Spacer(Modifier.size(thumbDiameter)) },
-            track = { slider ->
-                val fraction = (slider.value / duration).coerceIn(0f, 1f)
-                Layout(
-                    content = {
-                        Box(Modifier.size(thumbDiameter).background(played, CircleShape).testTag("player-seek-thumb"))
-                    },
-                    modifier = Modifier.fillMaxWidth().height(thumbDiameter).testTag("player-seek-track").drawBehind {
-                        val start = if (layoutDirection == LayoutDirection.Rtl) size.width else 0f
-                        val end = size.width - start
-                        val current = start + (end - start) * fraction
-                        val origin = Offset(start, center.y)
-                        val stroke = 3.dp.toPx()
-                        drawLine(remaining, origin, Offset(end, center.y), stroke, StrokeCap.Round)
-                        if (current != start) drawLine(played, origin, Offset(current, center.y), stroke, StrokeCap.Round)
-                    },
-                ) { children, constraints ->
-                    val thumb = children.single().measure(constraints.copy(minWidth = 0, minHeight = 0))
-                    layout(constraints.minWidth, constraints.minHeight) {
-                        val x = (constraints.minWidth * fraction - thumb.width / 2f).roundToInt()
-                        thumb.placeRelative(x, (constraints.minHeight - thumb.height) / 2)
+        // Remove the old pointer target even when the next track has the same duration.
+        key(input) {
+            Slider(
+                value = displayed.toFloat(),
+                interactionSource = input,
+                onValueChange = { value ->
+                    if (canSeek) input.move(value.toLong().coerceIn(0, duration), onSeekBegin, onSeekUpdate)
+                },
+                onValueChangeFinished = { if (canSeek) input.finish(onSeekCommit) },
+                valueRange = 0f..duration.toFloat(),
+                enabled = canSeek,
+                // Slider reserves the thumb width for its drag geometry. Draw the visible thumb
+                // inside the rail layout so their vertical centers use the same coordinates.
+                thumb = { Spacer(Modifier.size(thumbDiameter)) },
+                track = { slider ->
+                    val fraction = (slider.value / duration).coerceIn(0f, 1f)
+                    Layout(
+                        content = {
+                            Box(Modifier.size(thumbDiameter).background(played, CircleShape).testTag("player-seek-thumb"))
+                        },
+                        modifier = Modifier.fillMaxWidth().height(thumbDiameter).testTag("player-seek-track").drawBehind {
+                            val start = if (layoutDirection == LayoutDirection.Rtl) size.width else 0f
+                            val end = size.width - start
+                            val current = start + (end - start) * fraction
+                            val origin = Offset(start, center.y)
+                            val stroke = 3.dp.toPx()
+                            drawLine(remaining, origin, Offset(end, center.y), stroke, StrokeCap.Round)
+                            if (current != start) drawLine(played, origin, Offset(current, center.y), stroke, StrokeCap.Round)
+                        },
+                    ) { children, constraints ->
+                        val thumb = children.single().measure(constraints.copy(minWidth = 0, minHeight = 0))
+                        layout(constraints.minWidth, constraints.minHeight) {
+                            val x = (constraints.minWidth * fraction - thumb.width / 2f).roundToInt()
+                            thumb.placeRelative(x, (constraints.minHeight - thumb.height) / 2)
+                        }
                     }
-                }
-            },
-            modifier = Modifier.fillMaxWidth().semantics {
-                contentDescription = accessibilityLabel
-                stateDescription = accessibilityState
-            },
-        )
+                },
+                modifier = Modifier.fillMaxWidth().semantics {
+                    contentDescription = accessibilityLabel
+                    stateDescription = accessibilityState
+                },
+            )
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(formatDuration(displayed), style = MaterialTheme.typography.labelMedium, color = colors.onSurface)
             Text(formatDuration(duration), style = MaterialTheme.typography.labelMedium, color = AutPlayTokens.colors.mutedText)
+        }
+    }
+}
+
+internal class TimelineSlider(
+    private val source: MutableInteractionSource = MutableInteractionSource(),
+    private val onCancel: () -> Unit = {},
+) : MutableInteractionSource by source {
+    private var drag: DragInteraction.Start? = null
+    var preview by mutableStateOf<Long?>(null)
+        private set
+
+    fun move(target: Long, begin: (Long) -> Unit, update: (Long) -> Unit) {
+        val wasDragging = preview != null
+        preview = target
+        if (wasDragging) update(target) else begin(target)
+    }
+
+    fun finish(commit: (Long) -> Unit) {
+        val target = preview ?: return
+        preview = null
+        commit(target)
+    }
+
+    fun cancel() {
+        drag = null
+        if (preview == null) return
+        preview = null
+        onCancel()
+    }
+
+    // Slider may call onValueChangeFinished on the same turn as a cancelled drag.
+    // Receive cancellation synchronously, including tryEmit during detachment.
+    override suspend fun emit(interaction: Interaction) {
+        observe(interaction)
+        source.emit(interaction)
+    }
+
+    override fun tryEmit(interaction: Interaction): Boolean {
+        observe(interaction)
+        return source.tryEmit(interaction)
+    }
+
+    private fun observe(interaction: Interaction) {
+        when (interaction) {
+            is DragInteraction.Start -> drag = interaction
+            is DragInteraction.Stop -> if (interaction.start === drag) drag = null
+            is DragInteraction.Cancel -> if (interaction.start === drag) cancel()
         }
     }
 }

@@ -152,6 +152,12 @@ class PlaybackPresentationAdapter(
         publishFromController()
     }
 
+    /** Only the slider owning a preview can cancel it. Other surfaces may detach during a drag. */
+    fun cancelSeek() {
+        gesture = TimelineSeekGesture.Idle
+        _state.value = _state.value.copy(seekPreviewPositionMs = null)
+    }
+
     /** Sends one seek only after the authoritative state and gate are rechecked. */
     fun commitSeek() {
         val result = TimelineSeekGesture.commit(gesture, _state.value)

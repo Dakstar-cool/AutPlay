@@ -170,6 +170,7 @@ internal fun buildNowPlayingRouteActions(
     seekBegin = playerAdapter::beginSeek,
     seekUpdate = playerAdapter::updateSeek,
     seekCommit = playbackActions::commitDirectSeek,
+    seekCancel = playerAdapter::cancelSeek,
     like = { recordPlaybackPreference(currentTrackRefId, scope, sliceRepository, binding, "LIKED", reportError) },
     dislike = dislike@{
         val trackRefId = currentTrackRefId() ?: return@dislike
