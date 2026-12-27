@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -77,18 +77,32 @@ class PostgresIngestCleanupRepository:
             row = session.get(IngestCleanupClaimRow, claim_id)
             return None if row is None else cleanup_claim(row)
 
-    def pending(self, *, maximum: int = 100, after: UUID | None = None) -> tuple[UUID, ...]:
-        if type(maximum) is not int or not 1 <= maximum <= 100:
-            raise ValueError("ingest_cleanup_limit_invalid")
+    @staticmethod
+    def _pending(after: UUID | None) -> Select[tuple[UUID]]:
         statement = select(IngestCleanupClaimRow.claim_id).where(
             IngestCleanupClaimRow.completed_at.is_(None)
         )
         if after is not None:
             statement = statement.where(IngestCleanupClaimRow.claim_id > after)
+        return statement.order_by(IngestCleanupClaimRow.claim_id)
+
+    def pending(self, *, maximum: int = 100, after: UUID | None = None) -> tuple[UUID, ...]:
+        if type(maximum) is not int or not 1 <= maximum <= 100:
+            raise ValueError("ingest_cleanup_limit_invalid")
         with self._sessions() as session:
-            return tuple(
-                session.scalars(statement.order_by(IngestCleanupClaimRow.claim_id).limit(maximum))
-            )
+            return tuple(session.scalars(self._pending(after).limit(maximum)))
+
+    def next_pending(
+        self, *, after: UUID | None, created_by: datetime | None
+    ) -> tuple[UUID, datetime] | None:
+        # Use the same database clock as the finalization trigger. IDs are a
+        # keyset cursor, not a clock: device and Internet uploads use different UUIDs.
+        statement = self._pending(after).add_columns(func.statement_timestamp())
+        if created_by is not None:
+            statement = statement.where(IngestCleanupClaimRow.created_at <= created_by)
+        with self._sessions() as session:
+            row = session.execute(statement.limit(1)).one_or_none()
+            return None if row is None else (row[0], row[1])
 
     @staticmethod
     def _lock_target(

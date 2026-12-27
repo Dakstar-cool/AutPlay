@@ -586,6 +586,49 @@ def test_artist_overview_keeps_fourteen_day_boundary_even_with_a_newer_edition()
         ]
 
 
+@pytest.mark.parametrize("incremental", [False, True])
+@pytest.mark.parametrize("today", [date(2026, 12, 14), date(2026, 12, 6)])
+def test_artist_overview_keeps_exact_boundary_when_an_edition_has_only_a_month(
+    today: date, incremental: bool
+) -> None:
+    artist, group = uuid4(), uuid4()
+
+    def card(day: str, family: UUID | None = None) -> MusicDiscoveryCard:
+        identity = uuid4()
+        return MusicDiscoveryCard(
+            MusicDiscoveryEntity.RELEASE,
+            identity,
+            "Album",
+            release_id=identity,
+            release_group_id=family,
+            release_date=day,
+        )
+
+    boundary = card("2026-11-30", group)  # D-14 for likes, D-6 for subscriptions.
+    incomplete = card("2026-12", group)
+    newest, other_month, older = card(today.isoformat()), card("2026-12"), card("2026-11-29")
+
+    class Editions(Provider):
+        def artist_releases(
+            self, artist_id: object, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            rows: tuple[MusicDiscoveryCard, ...] = (older, other_month, boundary, newest)
+            if not incremental:
+                rows += (incomplete,)
+            return MusicDiscoveryPage(rows, limit, offset, len(rows), len(rows))
+
+        def recent_artist_releases(
+            self, artist_id: UUID, start: date, end: date, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            return MusicDiscoveryPage((incomplete,), limit, offset, 1, 1)
+
+    provider = Editions()
+    data = build_artist_overview(provider, artist, None, today)
+    if incremental:
+        data = build_artist_overview(provider, artist, data, today)
+    assert data["latest"] == [row.view() for row in (newest, other_month, boundary, older)]
+
+
 def test_recent_release_index_failure_resumes_from_edition_browse() -> None:
     artist = uuid4()
 

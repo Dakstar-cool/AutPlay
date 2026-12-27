@@ -3,6 +3,7 @@
 import os
 import threading
 from collections.abc import Callable
+from datetime import datetime
 from time import monotonic
 from uuid import UUID
 
@@ -64,6 +65,8 @@ class IngestWorkerRuntime:
         self._lock, self._closing, self._disposed = threading.Lock(), False, False
         self._on_drained = on_drained
         self._after: UUID | None = None
+        self._pass_cutoff: datetime | None = None
+        self._deferred = False
         child_settings = IngestChildSettings(
             settings.vault_root,
             limits=VaultLimits(
@@ -102,14 +105,30 @@ class IngestWorkerRuntime:
 
     def drain_cleanup(self) -> int:
         """Try one canonical intent per tick; keyset rotation avoids a blocked head."""
-        pending = self.cleanup_repository.pending(maximum=1, after=self._after)
-        if not pending:
+        pending = self.cleanup_repository.next_pending(
+            after=self._after, created_by=self._pass_cutoff
+        )
+        if pending is None:
+            # Keep an idle tick before retrying a blocked intent. After a
+            # successful pass, pick up new arrivals without an extra poll delay.
+            restart = self._after is not None and not self._deferred
             self._after = None
-            return 0
-        self._after = pending[0]
+            self._pass_cutoff = None
+            self._deferred = False
+            if not restart:
+                return 0
+            pending = self.cleanup_repository.next_pending(after=None, created_by=None)
+            if pending is None:
+                return 0
+        self._after, observed_at = pending
+        # Bound every pass, including the one following a deferral. Otherwise
+        # fresh device IDs can indefinitely overtake a pending Internet upload.
+        if self._pass_cutoff is None:
+            self._pass_cutoff = observed_at
         try:
-            return int(self.service.clean(pending[0]))
+            return int(self.service.clean(self._after))
         except ResourceAdmissionError, SQLAlchemyError, VaultError, ChildProtocolError:
+            self._deferred = True
             return 0
 
     def request_stop(self) -> None:
