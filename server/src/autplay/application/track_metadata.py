@@ -9,7 +9,7 @@ from typing import Any
 from uuid import UUID
 
 import rfc8785
-from sqlalchemy import String, cast, exists, func, select, true, update
+from sqlalchemy import String, case, cast, exists, func, select, true, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -659,63 +659,76 @@ class TrackMetadataService:
     def enqueue_missing(self, owner_id: UUID | None = None, *, limit: int = 30) -> int:
         # Repeated bounded sweep also observes imports from older acquisition workers.
         self.reconcile_finished(owner_id)
+        document = TrackMetadataRow.document
+        variant = RecordingCanonicalVariantRow.audio_variant_id
+        staged = exists().where(
+            cast(InternetAcquisitionRow.acquisition_id, String)
+            == document["pending_acquisition_id"].astext,
+            InternetAcquisitionRow.user_id == UserTrackRefRow.user_id,
+            InternetAcquisitionRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
+            InternetAcquisitionRow.state == "READY",
+            InternetAcquisitionRow.audio_variant_id == variant,
+        )
+        new_version = (
+            document["enrichment_version"]
+            .as_integer()
+            .is_distinct_from(METADATA_ENRICHMENT_VERSION)
+        )
+        pending = document["acquisition_refresh_pending"].as_boolean().is_(True)
+        # No worker output does not imply a new input. A missing key marks a legacy job,
+        # whereas JSON null records a track that was still local when the job was queued.
+        requested = JobRow.payload["requested_audio_variant_id"]
+        changed_audio = case(
+            (
+                requested.is_(None),
+                RecordingCanonicalVariantRow.selected_at
+                > func.coalesce(JobRow.completed_at, JobRow.updated_at),
+            ),
+            else_=requested.astext.is_distinct_from(cast(variant, String)),
+        )
+        # A later publication can have identical native tags.
+        published_again = pending & (
+            document["mood_analysis_generation"].as_integer() == TrackMetadataRow.generation + 1
+        )
+        unfinished = pending | document["audio_variant_id"].astext.is_distinct_from(
+            cast(variant, String)
+        )
+        can_retry = JobRow.error_code.is_distinct_from("job.retry_exhausted") | changed_audio
+        refresh = (
+            variant.is_not(None)
+            & (LibraryEntryRow.availability_status == "VAULT")
+            & (JobRow.job_id.is_(None) | JobRow.state.in_(("COMPLETED", "FAILED", "CANCELLED")))
+            & (staged | new_version | published_again | (unfinished & can_retry))
+        )
+        targets = (
+            select(UserTrackRefRow, TrackMetadataRow, staged)
+            .join(
+                LibraryEntryRow,
+                LibraryEntryRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
+            )
+            .outerjoin(
+                TrackMetadataRow,
+                TrackMetadataRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
+            )
+            .outerjoin(
+                RecordingCanonicalVariantRow,
+                RecordingCanonicalVariantRow.recording_id == UserTrackRefRow.recording_id,
+            )
+            .outerjoin(JobRow, JobRow.job_id == TrackMetadataRow.job_id)
+            .where(
+                UserTrackRefRow.deleted_at.is_(None),
+                LibraryEntryRow.removed_at.is_(None),
+                LibraryEntryRow.user_id == UserTrackRefRow.user_id,
+                true() if owner_id is None else UserTrackRefRow.user_id == owner_id,
+                TrackMetadataRow.user_track_ref_id.is_(None) | refresh,
+            )
+        )
+        # Apply the same eligibility check before LIMIT and again under the owner lock.
         with self.sessions() as session:
             refs = list(
                 session.execute(
-                    select(UserTrackRefRow.user_track_ref_id, UserTrackRefRow.user_id)
-                    .join(
-                        LibraryEntryRow,
-                        LibraryEntryRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
-                    )
-                    .outerjoin(
-                        TrackMetadataRow,
-                        TrackMetadataRow.user_track_ref_id == UserTrackRefRow.user_track_ref_id,
-                    )
-                    .outerjoin(
-                        RecordingCanonicalVariantRow,
-                        RecordingCanonicalVariantRow.recording_id == UserTrackRefRow.recording_id,
-                    )
-                    .outerjoin(JobRow, JobRow.job_id == TrackMetadataRow.job_id)
-                    .where(
-                        UserTrackRefRow.deleted_at.is_(None),
-                        LibraryEntryRow.removed_at.is_(None),
-                        LibraryEntryRow.user_id == UserTrackRefRow.user_id,
-                        true() if owner_id is None else UserTrackRefRow.user_id == owner_id,
-                        (TrackMetadataRow.user_track_ref_id.is_(None))
-                        | (
-                            RecordingCanonicalVariantRow.audio_variant_id.is_not(None)
-                            & (LibraryEntryRow.availability_status == "VAULT")
-                            & (
-                                TrackMetadataRow.document[
-                                    "audio_variant_id"
-                                ].astext.is_distinct_from(
-                                    cast(RecordingCanonicalVariantRow.audio_variant_id, String)
-                                )
-                                | (
-                                    TrackMetadataRow.document[
-                                        "acquisition_refresh_pending"
-                                    ].as_boolean()
-                                    == true()
-                                )
-                                | TrackMetadataRow.document["enrichment_version"]
-                                .as_integer()
-                                .is_distinct_from(METADATA_ENRICHMENT_VERSION)
-                                | exists().where(
-                                    cast(InternetAcquisitionRow.acquisition_id, String)
-                                    == TrackMetadataRow.document["pending_acquisition_id"].astext,
-                                    InternetAcquisitionRow.user_id == UserTrackRefRow.user_id,
-                                    InternetAcquisitionRow.user_track_ref_id
-                                    == UserTrackRefRow.user_track_ref_id,
-                                    InternetAcquisitionRow.state == "READY",
-                                    InternetAcquisitionRow.audio_variant_id
-                                    == RecordingCanonicalVariantRow.audio_variant_id,
-                                )
-                            )
-                            & (
-                                JobRow.job_id.is_(None)
-                                | JobRow.state.in_(("COMPLETED", "FAILED", "CANCELLED"))
-                            )
-                        ),
+                    targets.with_only_columns(
+                        UserTrackRefRow.user_track_ref_id, UserTrackRefRow.user_id
                     )
                     .order_by(UserTrackRefRow.created_at.desc())
                     .limit(max(1, min(limit, 100)))
@@ -725,41 +738,21 @@ class TrackMetadataService:
         for ref_id, user_id in refs:
             with self.sessions.begin() as session:
                 _acquire_sync_owner_publish_lock(session, user_id)
-                ref = session.get(UserTrackRefRow, ref_id)
-                row = session.get(TrackMetadataRow, ref_id)
-                if ref is None or ref.deleted_at is not None:
-                    continue
-                entry = session.scalar(
-                    select(LibraryEntryRow).where(
-                        LibraryEntryRow.user_track_ref_id == ref_id,
-                        LibraryEntryRow.user_id == user_id,
-                        LibraryEntryRow.removed_at.is_(None),
+                target = session.execute(
+                    targets.where(
+                        UserTrackRefRow.user_track_ref_id == ref_id,
+                        UserTrackRefRow.user_id == user_id,
                     )
-                )
-                if entry is None:
+                ).first()
+                if target is None:
                     continue
-                if row is not None:
-                    job = session.get(JobRow, row.job_id) if row.job_id else None
-                    variant = (
-                        session.get(RecordingCanonicalVariantRow, ref.recording_id)
-                        if ref.recording_id
-                        else None
-                    )
-                    if job is not None and job.state not in {"COMPLETED", "FAILED", "CANCELLED"}:
-                        continue
+                ref, row, needs_activation = target
+                if row is not None and needs_activation:
+                    # READY alone cannot authorize an unavailable or unverified stream.
                     self._activate_staged_acquisition(session, ref, row)
-                    if (
-                        variant is None
-                        or entry.availability_status != "VAULT"
-                        or (
-                            row.document.get("audio_variant_id") == str(variant.audio_variant_id)
-                            and not row.document.get("acquisition_refresh_pending")
-                            and row.document.get("enrichment_version")
-                            == METADATA_ENRICHMENT_VERSION
-                        )
-                    ):
+                    if row.document.get("pending_acquisition_id"):
                         continue
-                else:
+                if row is None:
                     row = TrackMetadataRow(
                         user_track_ref_id=ref_id,
                         revision=0,
@@ -857,6 +850,18 @@ class TrackMetadataService:
             "selection": selection,
             "enrichment_version": METADATA_ENRICHMENT_VERSION,
         }
+        # Keep the requested variant separate from the result published by the worker.
+        requested = session.scalar(
+            select(RecordingCanonicalVariantRow.audio_variant_id).where(
+                RecordingCanonicalVariantRow.recording_id == ref.recording_id,
+                exists().where(
+                    LibraryEntryRow.user_id == ref.user_id,
+                    LibraryEntryRow.user_track_ref_id == ref.user_track_ref_id,
+                    LibraryEntryRow.removed_at.is_(None),
+                    LibraryEntryRow.availability_status == "VAULT",
+                ),
+            )
+        )
         row.job_id = (
             PostgresJobRepository(session)
             .enqueue(
@@ -865,6 +870,7 @@ class TrackMetadataService:
                     user_id=ref.user_id,
                     payload={
                         "user_track_ref_id": str(ref.user_track_ref_id),
+                        "requested_audio_variant_id": str(requested) if requested else None,
                         "generation": row.generation,
                         "authority_generation": session.scalar(
                             select(UserAccountRow.authority_generation).where(
