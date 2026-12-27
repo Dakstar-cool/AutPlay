@@ -92,7 +92,11 @@ class InternetMetadataDiscoveryUiTest {
         fun providers() = compose.onAllNodes(details, useUnmergedTree = true).fetchSemanticsNodes()
             .flatMap { it.config[SemanticsProperties.Text] }.map { it.text.substringBefore(" · ") }
             .filter { it in labels }
-        compose.waitUntil(25_000) { providers().isNotEmpty() }
+        // A valid first preview can contain just one provider. Check the finished list.
+        compose.waitUntil(25_000) {
+            providers().isNotEmpty() &&
+                compose.onAllNodesWithTag("internet-search-pending").fetchSemanticsNodes().isEmpty()
+        }
         val seen = providers()
         val verifyCovers = args.getString("verifySearchCovers") == "true"
         assertTrue("Unexpected providers $seen", seen.distinct().size >= 2 && (verifyCovers || seen.first() in labels.take(5)))

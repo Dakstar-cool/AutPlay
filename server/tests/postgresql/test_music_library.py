@@ -1,6 +1,7 @@
 """Real database proof for owner identity preservation and immutable Internet choices."""
 
 import hashlib
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -270,6 +271,154 @@ def test_search_snapshot_membership_replay_expiry_and_owner(database_url: str) -
         service.select(principal, old_search.search_id, "candidate02")
     assert denied.value.code == "music_search_expired"
     engine.dispose()
+
+
+@pytest.mark.parametrize("check_binding", [False, True])
+def test_search_retry_at_limit_reuses_only_own_matching_preview(
+    database_url: str, tmp_path: Path, check_binding: bool
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    actor = replace(owner(sessions), role=AccountRole.OWNER)
+    other = owner(sessions)
+    control = Mock()
+    allowed = ("hitmo",)
+    control.catalogue_status.return_value = Mock(
+        shared_ready=True, search_bar=True, authorized_sources=allowed
+    )
+    agent = SharedAcquisition(tmp_path, actor.user_id, sessions, control=control)
+    service = InternetMusicService(sessions, object(), Provider(), agent=agent)
+    song = {"artist": "Fixture", "title": "Original", "duration_ms": 180000}
+    rows = ranked_tracks("Fixture", {"hitmo": [song]}, allowed, for_display=True)
+    control.search_sources.return_value = {"hitmo": [song]}
+    operation = uuid4()
+    try:
+        with sessions.begin() as session:
+            session.get_one(UserAccountRow, actor.user_id).role = "OWNER"
+            for who, used in ((actor, 14), (other, 15)):
+                for _ in range(used):
+                    session.add(service._snapshot(who, uuid4(), "Earlier", []))
+        # The transport ended after two early receipts but before the final write.
+        receipt = service.save_search_page(actor, operation, "  Fixture ", 1, rows)
+        assert isinstance(receipt, UUID) and receipt != operation
+        more = ranked_tracks("Fixture", {"hitmo": [dict(song, title="Two")]}, allowed)
+        assert service.save_search_page(actor, operation, "Fixture", 2, more) is not None
+        replica = InternetMusicService(sessions, object(), Provider(), agent=agent)
+        if check_binding:
+            with pytest.raises(ApiError) as foreign:
+                replica.search(other, "Fixture", operation, search_bar=True)
+            assert foreign.value.status_code == 429
+            for key, query, bar in (
+                (operation, "Replacement", True),
+                (operation, "Fixture", False),
+                (receipt, "Fixture", True),
+            ):
+                with pytest.raises(ApiError) as conflict:
+                    replica.search(actor, query, key, search_bar=bar)
+                assert conflict.value.code == "music_operation_conflict"
+            with pytest.raises(ApiError) as changed:
+                replica.save_search_page(actor, operation, "Replacement", 3, more)
+            assert changed.value.status_code == 409
+            control.search_sources.assert_not_called()
+        result = replica.search(actor, "Fixture", operation, search_bar=True)
+        assert result["search_id"] == str(operation)
+        assert result["candidates"][0]["candidate_id"] == rows[0]["candidate_id"]
+        assert service.search(actor, "Fixture", operation, search_bar=True) == result
+        with pytest.raises(ApiError) as exhausted:
+            replica.search(actor, "Fixture", uuid4(), search_bar=True)
+        assert exhausted.value.status_code == 429
+        control.search_sources.assert_called_once()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("duration", [180000, 182000])
+def test_search_retry_pins_available_cut_before_collapsing_editions(
+    database_url: str, tmp_path: Path, duration: int
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    actor = replace(owner(sessions), role=AccountRole.OWNER)
+    control = Mock()
+    allowed = ("hitmo", "jamendo")
+    control.catalogue_status.return_value = Mock(
+        shared_ready=True, search_bar=True, authorized_sources=allowed
+    )
+    agent = SharedAcquisition(tmp_path, actor.user_id, sessions, control=control)
+    service = InternetMusicService(sessions, object(), Provider(), agent=agent)
+    song = {"artist": "Fixture", "title": "Original", "duration_ms": 180000}
+    query = "Fixture Original"
+    rows = ranked_tracks(query, {"hitmo": [song]}, allowed, for_display=True)
+    identity = rows[0]["candidate_id"]
+    operation = uuid4()
+    try:
+        with sessions.begin() as session:
+            session.get_one(UserAccountRow, actor.user_id).role = "OWNER"
+        receipt = service.save_search_page(actor, operation, query, 1, rows)
+        assert receipt is not None
+        # New API process, one complete reply, no local progressive history.
+        control.search_sources.return_value = {
+            "hitmo": [dict(song, duration_ms=duration)],
+            "jamendo": [dict(song, duration_ms=458000)],
+        }
+        replica = InternetMusicService(sessions, object(), Provider(), agent=agent)
+        result = replica.search(actor, query, operation, search_bar=True, progress=Mock())
+        (chosen,) = result["candidates"]
+        assert chosen["candidate_id"] == identity and chosen["duration_ms"] == duration
+        assert chosen["provider"] == "Hitmo"
+        selected = replica.select(actor, operation, identity)
+        assert service.select(actor, receipt, identity) == selected
+        # A different operation still ranks by corroboration, without inherited pins.
+        fresh = replica.search(actor, query, uuid4(), search_bar=True)
+        assert fresh["candidates"][0]["duration_ms"] == 458000
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("revoked", ["soundcloud", "hitmo"])
+def test_stream_only_drops_choices_from_revoked_sources(
+    database_url: str, tmp_path: Path, revoked: str
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    actor = replace(owner(sessions), role=AccountRole.OWNER)
+    control = Mock()
+    allowed = ("hitmo", "jamendo", "soundcloud")
+    status = Mock(shared_ready=True, search_bar=True, authorized_sources=allowed)
+    control.catalogue_status.return_value = status
+    agent = SharedAcquisition(tmp_path, actor.user_id, sessions, control=control)
+    service = InternetMusicService(sessions, object(), Provider(), agent=agent)
+    song = {"artist": "Fixture", "title": "Original", "duration_ms": 180000}
+    query = "Fixture Original"
+    operation = uuid4()
+    initial = ranked_tracks(query, {"hitmo": [song]}, allowed, for_display=True)
+    identity = initial[0]["candidate_id"]
+
+    def lookup(*args: object, progress: Callable[..., None]) -> dict[str, list[dict[str, Any]]]:
+        progress({"hitmo": [song]})
+        status.authorized_sources = tuple(name for name in allowed if name != revoked)
+        return {"hitmo": [song], "jamendo": [dict(song, duration_ms=458000)]}
+
+    def save(rows: list[dict[str, Any]]) -> None:
+        assert rows == initial
+        assert service.save_search_page(actor, operation, query, 1, rows) is not None
+
+    control.search_sources.side_effect = lookup
+    try:
+        with sessions.begin() as session:
+            session.get_one(UserAccountRow, actor.user_id).role = "OWNER"
+        publish = Mock(side_effect=save)
+        result = service.search(actor, query, operation, search_bar=True, progress=publish)
+        publish.assert_called_once_with(initial)
+        (chosen,) = result["candidates"]
+        if revoked == "hitmo":
+            assert chosen["candidate_id"] != identity
+            assert chosen["duration_ms"] == 458000 and chosen["provider"] == "Jamendo"
+        else:
+            assert chosen["candidate_id"] == identity
+            assert chosen["duration_ms"] == 180000 and chosen["provider"] == "Hitmo"
+    finally:
+        engine.dispose()
 
 
 def test_early_search_cover_and_selection_survive_final_search(
