@@ -166,16 +166,18 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                     val vaultTrack = remember(candidate, vaultTracks) { matchingVaultTrack(candidate, vaultTracks) }
                     val local = rememberTrackArtwork(vaultTrack?.localTrackId)
                     var visible by remember { mutableStateOf(false) }
+                    var fetching by remember { mutableStateOf(false) }
                     var image by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
                     var missed by remember { mutableStateOf<String?>(null) }
                     val finished = image != null || missed == receipt
                     val wantsCover = local == null && key.fromSearchBar && candidate.hasCover && client != null
-                    // Let an in-flight thumbnail finish. A missed preview can try the richer
-                    // final receipt once, without fetching a successful cover a second time.
-                    LaunchedEffect(visible, wantsCover, if (missed != null) receipt else null) {
+                    // Leaving the viewport can cancel a queued slot. Once admitted, keep the
+                    // same fetch through decoding unless this row or its search is disposed.
+                    LaunchedEffect(visible || fetching, wantsCover, if (missed != null) receipt else null) {
                         if (!visible || !wantsCover || finished) return@LaunchedEffect
                         try {
                             image = coverSlots.withPermit {
+                                fetching = true
                                 val bytes = client.internetSearchCover(receipt, candidate.id)
                                 withContext(Dispatchers.Default) { bytes?.let { decodeCover(it, 262_144) } }
                             }
@@ -183,6 +185,8 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                             throw cancel
                         } catch (_: Exception) {
                             // Missing artwork must never fail the search itself.
+                        } finally {
+                            fetching = false
                         }
                         if (image == null) missed = receipt
                     }

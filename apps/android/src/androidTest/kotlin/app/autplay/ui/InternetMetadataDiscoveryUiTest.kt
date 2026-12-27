@@ -2,7 +2,9 @@ package app.autplay.ui
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.rememberScrollState
@@ -13,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
@@ -337,6 +340,30 @@ class InternetMetadataDiscoveryUiTest {
         assertEquals(listOf(CONTEXT_TWO to AGENT), port.covers.toList())
     }
 
+    @Test fun scrollingAwayAndBackKeepsTheAdmittedCoverRequest() {
+        val release = CompletableDeferred<Unit>()
+        val port = SearchPagesPort(early = false, releaseCover = release)
+        val session = InternetMusicUiSession(BINDING, port, FakeWork())
+        compose.setContent { AutPlayTheme {
+            Column(Modifier.height(260.dp).verticalScroll(rememberScrollState())) {
+                InternetMusicSearchSection("Song", 1, session = session, fromSearchBar = true)
+                Spacer(Modifier.height(520.dp))
+                Spacer(Modifier.fillMaxWidth().height(8.dp).testTag("cover-scroll-end"))
+            }
+        } }
+        waitTag("internet-preview-$AGENT")
+        port.finish()
+        compose.waitUntil(5_000) { port.covers.isNotEmpty() }
+        val pending = compose.onNodeWithTag("internet-cover-pending-$AGENT")
+        pending.assertIsDisplayed()
+        compose.onNodeWithTag("cover-scroll-end").performScrollTo().assertIsDisplayed()
+        pending.assertExists().assertIsNotDisplayed()
+        pending.performScrollTo().assertIsDisplayed()
+        release.complete(Unit)
+        waitTag("internet-cover-ready-$AGENT")
+        assertEquals(listOf(CONTEXT_TWO to AGENT), port.covers.toList())
+    }
+
     @Test fun changingTheCandidateDismissesEarlySelectionWithoutEnqueueing() {
         val port = SearchPagesPort()
         val work = FakeWork()
@@ -513,7 +540,8 @@ class InternetMetadataDiscoveryUiTest {
         } }
     }
 
-    private class SearchPagesPort(early: Boolean = true, private val missFirst: Boolean = false) :
+    private class SearchPagesPort(early: Boolean = true, private val missFirst: Boolean = false,
+        private val releaseCover: CompletableDeferred<Unit>? = null) :
         InternetMetadataDiscoveryPort by FakePort() {
         private val row = InternetMusicCandidate(AGENT, "Song", "Artist", "Hitmo", 180000,
             hasCover = true, actionSearchId = CONTEXT_ONE.takeIf { early })
@@ -529,6 +557,7 @@ class InternetMetadataDiscoveryUiTest {
         }
         override suspend fun internetSearchCover(searchId: String, candidateId: String): ByteArray? {
             covers += searchId to candidateId
+            releaseCover?.await()
             if (missFirst && searchId == CONTEXT_ONE) return null
             val bitmap = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888)
             return java.io.ByteArrayOutputStream().use { output ->
