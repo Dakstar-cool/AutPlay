@@ -498,8 +498,60 @@ def test_listening_projection_distinguishes_numbers_and_booleans(
     assert report["rejection_counts"] == {"LISTENING_PROJECTION_MISMATCH": 2}
 
 
-@pytest.mark.parametrize("mutate", [False, True])
-def test_feedback_projection_requires_identical_nested_json(mutate: bool) -> None:
+@pytest.mark.parametrize("field", ["impression_event_server_id", "impression_event_local_id"])
+@pytest.mark.parametrize("invalid", [False, 0, "", [], {}, "not-a-uuid"])
+def test_invalid_impression_reference_cannot_hide_behind_an_alias(
+    field: str, invalid: object
+) -> None:
+    first = capture([], policy_version="6", pipeline_version="5")
+    facts = facts_for(first)
+    attribution = facts[1]["payload"]["recommendation"]
+    attribution["impression_event_server_id"] = str(IMPRESSION)
+    attribution[field] = invalid
+    later = capture(facts, number=10, days=1, policy_version="6", pipeline_version="5")
+    cases, report = build_native_training_cases(
+        [decode(first), decode(later)], train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+    )
+    assert not cases
+    assert report["rejection_counts"] == {"INVALID_IMPRESSION_REFERENCE": 2}
+
+
+@pytest.mark.parametrize(
+    ("aliases", "reason"),
+    [
+        ({"local": str(IMPRESSION)}, None),
+        ({"local": str(IMPRESSION), "server": None}, None),
+        ({"server": str(IMPRESSION)}, None),
+        ({"server": str(IMPRESSION), "local": None}, None),
+        ({"server": str(IMPRESSION), "local": str(IMPRESSION)}, None),
+        ({"server": str(LISTEN), "local": str(IMPRESSION)}, "IMPRESSION_ALIAS_CONFLICT"),
+        ({}, "INVALID_IMPRESSION_REFERENCE"),
+        ({"server": None, "local": None}, "INVALID_IMPRESSION_REFERENCE"),
+    ],
+)
+def test_impression_aliases_require_one_unambiguous_identity(
+    aliases: dict[str, str | None], reason: str | None
+) -> None:
+    first = capture([])
+    facts = facts_for(first)
+    attribution = facts[1]["payload"]["recommendation"]
+    del attribution["impression_event_local_id"]
+    for key, value in aliases.items():
+        attribution[f"impression_event_{key}_id"] = value
+    cases, report = build_native_training_cases(
+        [decode(first), decode(capture(facts, number=10, days=1))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    if reason is None:
+        assert len(cases) == 1
+        assert cases[0].outcome_event.impression_event_id == IMPRESSION
+    else:
+        assert not cases
+        assert report["rejection_counts"] == {reason: 2}
+
+
+def _feedback_facts() -> list[dict[str, Any]]:
     first = capture([], policy_version="6", pipeline_version="5")
     facts = facts_for(first)
     response = facts[1]
@@ -513,9 +565,6 @@ def test_feedback_projection_requires_identical_nested_json(mutate: bool) -> Non
     projection.update(
         interaction_id=response["event_id"], event_type=kind, payload=deepcopy(payload)
     )
-    assert payload["recommendation"]["source_rank"] == 1
-    if mutate:
-        projection["payload"]["recommendation"]["source_rank"] = True
     response.update(
         aggregate_type="USER_INTERACTION_EVENT",
         event_type=kind,
@@ -523,14 +572,64 @@ def test_feedback_projection_requires_identical_nested_json(mutate: bool) -> Non
         listening_projection=None,
         interaction_projection=projection,
     )
+    return facts
+
+
+def _assert_feedback_history(facts: list[dict[str, Any]], reason: str) -> None:
     cases, report = build_native_training_cases(
         [decode(capture(facts, number=10, days=1, policy_version="6", pipeline_version="5"))],
         train_end_ms=TRAIN_END,
         validation_end_ms=VALIDATION_END,
     )
     assert not cases
-    reason = "FEEDBACK_PROJECTION_MISMATCH" if mutate else "NO_ATTRIBUTED_OUTCOME"
     assert report["rejection_counts"] == {reason: 1}
+
+
+@pytest.mark.parametrize("mutate", [False, True])
+def test_feedback_projection_requires_identical_nested_json(mutate: bool) -> None:
+    facts = _feedback_facts()
+    assert facts[1]["payload"]["recommendation"]["source_rank"] == 1
+    if mutate:
+        facts[1]["interaction_projection"]["payload"]["recommendation"]["source_rank"] = True
+    reason = "FEEDBACK_PROJECTION_MISMATCH" if mutate else "NO_ATTRIBUTED_OUTCOME"
+    _assert_feedback_history(facts, reason)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("event_type", "RECOMMENDATION_IMPRESSION_RECORDED"),
+        ("recommendation_request_id", str(UUID(int=999))),
+        ("source_rank", 2),
+        ("source_rank", True),
+        ("presentation_id", str(UUID(int=999))),
+        ("presentation_id", None),
+        ("impression_interaction_id", str(LISTEN)),
+        ("impression_interaction_id", None),
+    ],
+)
+def test_feedback_rejects_contradictory_projection_columns(field: str, value: object) -> None:
+    facts = _feedback_facts()
+    projection = facts[1]["interaction_projection"]
+    projection["impression_interaction_id"] = str(IMPRESSION)
+    projection[field] = value
+    _assert_feedback_history(facts, "FEEDBACK_PROJECTION_MISMATCH")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_feedback_accepts_confirmed_and_legacy_projections(legacy: bool) -> None:
+    facts = _feedback_facts()
+    response = facts[1]
+    attribution = response["payload"]["recommendation"]
+    projection = response["interaction_projection"]
+    if legacy:
+        del attribution["presentation_id"]
+        projection["presentation_id"] = None
+    else:
+        attribution["impression_event_server_id"] = str(IMPRESSION)
+        projection["impression_interaction_id"] = str(IMPRESSION)
+    projection["payload"] = deepcopy(response["payload"])
+    _assert_feedback_history(facts, "NO_ATTRIBUTED_OUTCOME")
 
 
 def test_impression_keeps_integer_display_position_and_legacy_response() -> None:

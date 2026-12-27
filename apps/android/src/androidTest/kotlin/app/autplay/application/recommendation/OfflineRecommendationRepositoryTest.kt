@@ -23,6 +23,7 @@ import app.autplay.data.local.CollectionPreferenceEvent
 import app.autplay.data.local.entity.CatalogPage
 import app.autplay.data.local.observeCollectionFavorites
 import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.LikedReleaseWindow
 import app.autplay.likedReleaseArtists
 import app.autplay.loadLikedArtistReleases
 import app.autplay.data.local.entity.LibraryEntryEntity
@@ -352,10 +353,10 @@ class OfflineRecommendationRepositoryTest {
         suspend fun releases(day: String, owner: String = USER, profile: String = PROFILE): List<String> {
             val saved = database.observeCollectionFavorites(owner, profile).first()
             var ids = emptyList<String>()
-            loadLikedArtistReleases(likedReleaseArtists(owner, saved), owner, profile, java.time.LocalDate.parse(day),
+            loadLikedArtistReleases(likedReleaseArtists(owner, saved), owner, profile,
                 read = { dao.catalogPage(profile, it) }, save = { error("Offline") }, server = { null },
                 discard = { error("An offline read cannot invalidate an artist page") },
-                publish = { rows ->
+                window = LikedReleaseWindow({ java.time.Instant.parse("${day}T00:00:00Z") }) { rows ->
                     assertTrue(rows.all { it.catalogueOnly && !it.fromSubscription })
                     ids = rows.map { it.stableId }
                 })

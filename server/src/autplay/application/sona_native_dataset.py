@@ -443,6 +443,29 @@ def _playback_start_ms(fact: dict[str, Any]) -> int:
     return started_ms
 
 
+def _impression_reference(attribution: dict[str, Any]) -> UUID:
+    # Sync prefers the server reference and falls back only on null or absence.
+    # The interaction primary key is the original impression event ID.
+    selected: UUID | None = None
+    for key in ("impression_event_server_id", "impression_event_local_id"):
+        value = attribution.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise NativeDatasetRejected("INVALID_IMPRESSION_REFERENCE")
+        try:
+            reference = UUID(value)
+        except ValueError:
+            raise NativeDatasetRejected("INVALID_IMPRESSION_REFERENCE") from None
+        if selected is None:
+            selected = reference
+        else:
+            _require(selected == reference, "IMPRESSION_ALIAS_CONFLICT")
+    if selected is None:
+        raise NativeDatasetRejected("INVALID_IMPRESSION_REFERENCE")
+    return selected
+
+
 def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyncEvent:
     _validate_fact(capture, fact)
     payload = fact["payload"]
@@ -461,17 +484,10 @@ def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyn
     fields: dict[str, Any] = {}
     causal = payload.get("recommendation")
     if causal is not None:
-        aliases = (
-            causal.get("impression_event_server_id"),
-            causal.get("impression_event_local_id"),
-        )
-        _require(not all(aliases) or aliases[0] == aliases[1], "IMPRESSION_ALIAS_CONFLICT")
         _require(causal["recording_id"] == str(recording), "ATTRIBUTION_RECORDING_MISMATCH")
         fields.update(
             recommendation_request_id=UUID(causal["recommendation_request_id"]),
-            impression_event_id=UUID(
-                causal.get("impression_event_server_id") or causal["impression_event_local_id"]
-            ),
+            impression_event_id=_impression_reference(causal),
             recommendation_source_rank=_integer(causal["source_rank"]),
         )
     if kind == "USER_TRACK_PREFERENCE_SET":
@@ -523,8 +539,23 @@ def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyn
                 )
                 fields[key] = payload[key]
         elif kind == "RECOMMENDATION_FEEDBACK_RECORDED":
+            # SQL freezes the interaction columns separately from its JSON payload.
+            # Older projections can omit a column, but a present value must agree.
+            _require(causal is not None, "FEEDBACK_PROJECTION_MISMATCH")
+            columns = {
+                "event_type": kind,
+                "recommendation_request_id": str(fields["recommendation_request_id"]),
+                "source_rank": fields["recommendation_source_rank"],
+                "presentation_id": causal.get("presentation_id"),
+                "impression_interaction_id": str(fields["impression_event_id"]),
+            }
             _require(
                 projection["interaction_id"] == fact["event_id"]
+                and all(
+                    key not in projection
+                    or (type(projection[key]) is type(value) and projection[key] == value)
+                    for key, value in columns.items()
+                )
                 and rfc8785.dumps(projection["payload"]) == rfc8785.dumps(payload),
                 "FEEDBACK_PROJECTION_MISMATCH",
             )

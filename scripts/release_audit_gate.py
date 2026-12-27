@@ -10,12 +10,12 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-try:
+if TYPE_CHECKING or __package__:
     from scripts import p14_release_audit
-except ModuleNotFoundError:  # Direct script execution from the repository root.
-    import p14_release_audit  # type: ignore[no-redef]
+else:  # Direct script execution from the repository root.
+    import p14_release_audit
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -186,13 +186,38 @@ def _category_files(
     return paths
 
 
-def _validate_sboms(paths: dict[str, Path]) -> None:
+def _text_field(row: dict[str, Any], key: str, context: str) -> str:
+    value = row.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ReleaseAuditError(f"{context} has no {key}")
+    return value.strip()
+
+
+def _package_key(row: dict[str, Any], context: str) -> tuple[str, str]:
+    name = _text_field(row, "name", context)
+    return re.sub(r"[-_.]+", "-", name).lower(), _text_field(row, "version", context)
+
+
+def _validate_sboms(paths: dict[str, Path]) -> dict[str, set[tuple[str, str]]]:
+    inventory: dict[str, set[tuple[str, str]]] = {}
     for name, path in paths.items():
         document = _load_json(path)
         if document.get("bomFormat") != "CycloneDX" or document.get("specVersion") != "1.5":
             raise ReleaseAuditError(f"SBOM {name} is not CycloneDX 1.5")
-        if not isinstance(document.get("components"), list):
+        components = document.get("components")
+        if not isinstance(components, list) or not components:
             raise ReleaseAuditError(f"SBOM {name} has no component inventory")
+        metadata = document.get("metadata")
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("component"), dict):
+            raise ReleaseAuditError(f"SBOM {name} has no project component")
+        # uv lists the project itself outside the dependency array.
+        packages = {_package_key(metadata["component"], f"SBOM {name} project")}
+        for component in components:
+            if not isinstance(component, dict):
+                raise ReleaseAuditError(f"SBOM {name} has an invalid component")
+            packages.add(_package_key(component, f"SBOM {name} component"))
+        inventory[name] = packages
+    return inventory
 
 
 def _validate_vulnerability_audits(paths: dict[str, Path]) -> None:
@@ -212,9 +237,13 @@ def _validate_vulnerability_audits(paths: dict[str, Path]) -> None:
                 f"vulnerability audit {name} is not clean: "
                 f"vulnerabilities={vulnerabilities}, adverse_statuses={adverse_statuses}"
             )
+        if not _positive_int(summary.get("audited_packages"), f"{name}.audited_packages"):
+            raise ReleaseAuditError(f"vulnerability audit {name} covered no packages")
+        if document.get("vulnerabilities") != [] or document.get("adverse_statuses") != []:
+            raise ReleaseAuditError(f"vulnerability audit {name} has missing or unclean details")
 
 
-def _validate_license_evidence(path: Path) -> None:
+def _validate_license_evidence(path: Path) -> dict[str, set[tuple[str, str]]]:
     document = _load_json(path)
     if document.get("status") not in {"PASS", "PASS_WITH_DECLARED_PUBLICATION_REVIEW"}:
         raise ReleaseAuditError("license evidence does not have an accepted status")
@@ -224,12 +253,56 @@ def _validate_license_evidence(path: Path) -> None:
     expected = {"root", "server", "gpu", "training", "acquisition", "android_release_runtime"}
     if not isinstance(environments, dict) or set(environments) != expected:
         raise ReleaseAuditError("license evidence does not cover every release dependency set")
+    counts = document.get("environment_counts")
+    if not isinstance(counts, dict) or set(counts) != expected:
+        raise ReleaseAuditError("license evidence has incomplete environment counts")
+    inventory: dict[str, set[tuple[str, str]]] = {}
+    for group, rows in environments.items():
+        if not isinstance(rows, list) or not rows:
+            raise ReleaseAuditError(f"empty license inventory for {group}")
+        if _positive_int(counts[group], f"environment_counts.{group}") != len(rows):
+            raise ReleaseAuditError(f"license count does not match {group}")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ReleaseAuditError(f"invalid license row for {group}")
+            if group == "android_release_runtime":
+                coordinate = _text_field(row, "coordinate", group).split(":")
+                if len(coordinate) != 3 or not all(part.strip() for part in coordinate):
+                    raise ReleaseAuditError("invalid Android dependency coordinate")
+            else:
+                inventory.setdefault(group, set()).add(_package_key(row, group))
+            evidence = row.get("license_evidence")
+            if (
+                not isinstance(evidence, list)
+                or not evidence
+                or not all(isinstance(item, str) and item.strip() for item in evidence)
+            ):
+                raise ReleaseAuditError(f"missing license evidence for {group}")
+            if row.get("review") != p14_release_audit._license_review(evidence):
+                raise ReleaseAuditError(f"inconsistent license review for {group}")
+    if document.get("obligations") != p14_release_audit.license_obligations(environments):
+        raise ReleaseAuditError("license obligations do not match the inventory")
+    return inventory
 
 
 def _validate_secret_scan(path: Path) -> None:
     document = _load_json(path)
     if document.get("status") != "PASS" or document.get("findings") != []:
         raise ReleaseAuditError("secret-scan evidence is not clean")
+    for key in ("scanned_files", "scanned_bytes"):
+        if not _positive_int(document.get(key), key):
+            raise ReleaseAuditError(f"empty repository scan: {key}")
+
+
+def _validate_supply_chain(paths: dict[str, dict[str, Path]]) -> None:
+    locked = _validate_sboms(paths["sbom"])
+    _validate_vulnerability_audits(paths["vulnerability"])
+    licensed = _validate_license_evidence(paths["license"]["dependency_licenses"])
+    # Platform markers can leave packages from the lock uninstalled on the audit host.
+    for group, packages in licensed.items():
+        if not packages <= locked[group]:
+            raise ReleaseAuditError(f"licensed package missing from {group} SBOM")
+    _validate_secret_scan(paths["secret_scan"]["repository_secret_scan"])
 
 
 def _artifact_records(artifacts: dict[str, Path]) -> list[dict[str, Any]]:
@@ -407,10 +480,7 @@ def verify_package(
     category_paths = {
         category: _category_files(root, evidence, category) for category in EVIDENCE_NAMES
     }
-    _validate_sboms(category_paths["sbom"])
-    _validate_vulnerability_audits(category_paths["vulnerability"])
-    _validate_license_evidence(category_paths["license"]["dependency_licenses"])
-    _validate_secret_scan(category_paths["secret_scan"]["repository_secret_scan"])
+    _validate_supply_chain(category_paths)
     _validate_provenance(
         category_paths["provenance"]["release_provenance"],
         generated_at=index["generated_at"],
@@ -481,6 +551,7 @@ def generate_package(
         output,
         dependency_report,
     )
+    _validate_supply_chain(collected)
     generated_at = datetime.now(UTC)
     generated_text = generated_at.isoformat()
     release_boundary = {

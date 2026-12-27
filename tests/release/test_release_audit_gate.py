@@ -81,38 +81,55 @@ def _build_package(
         sbom = root / "sbom" / f"{name}.json"
         _write_json(
             sbom,
-            {"bomFormat": "CycloneDX", "specVersion": "1.5", "components": []},
+            {
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.5",
+                "metadata": {"component": {"type": "library", "name": name, "version": "1"}},
+                "components": [{"type": "library", "name": "sample-lib", "version": "2"}],
+            },
         )
         evidence_paths["sbom"][name] = sbom
         vulnerability = root / "vulnerability" / f"{name}.json"
         _write_json(
             vulnerability,
-            {"summary": {"vulnerabilities": 0, "adverse_statuses": 0}},
+            {
+                "summary": {"audited_packages": 1, "vulnerabilities": 0, "adverse_statuses": 0},
+                "vulnerabilities": [],
+                "adverse_statuses": [],
+            },
         )
         evidence_paths["vulnerability"][name] = vulnerability
 
     license_path = root / "license" / "inventory.json"
+    python_row = {
+        "name": "sample_lib",
+        "version": "2",
+        "license_evidence": ["MIT"],
+        "review": "PERMISSIVE_OR_STANDARD_NOTICE",
+    }
+    android_row = {
+        "coordinate": "org.example:module:1",
+        "metadata_source": "pom",
+        "license_evidence": ["MIT"],
+        "review": "PERMISSIVE_OR_STANDARD_NOTICE",
+    }
+    groups = {key: [python_row] for key in evidence_paths["sbom"]}
+    groups["android_release_runtime"] = [android_row]
     _write_json(
         license_path,
         {
             "status": "PASS_WITH_DECLARED_PUBLICATION_REVIEW",
             "unresolved_license_count": 0,
-            "environments": {
-                name: []
-                for name in (
-                    "root",
-                    "server",
-                    "gpu",
-                    "training",
-                    "acquisition",
-                    "android_release_runtime",
-                )
-            },
+            "environment_counts": {key: len(rows) for key, rows in groups.items()},
+            "environments": groups,
+            "obligations": {},
         },
     )
     evidence_paths["license"]["dependency_licenses"] = license_path
     secret_path = root / "secret" / "scan.json"
-    _write_json(secret_path, {"status": "PASS", "findings": []})
+    _write_json(
+        secret_path, {"status": "PASS", "findings": [], "scanned_files": 2, "scanned_bytes": 42}
+    )
     evidence_paths["secret_scan"]["repository_secret_scan"] = secret_path
 
     generated_text = generated_at.isoformat()
@@ -312,6 +329,104 @@ def test_nonclean_vulnerability_evidence_fails_even_with_a_matching_index_hash(
             max_age_hours=24,
             now=NOW,
         )
+
+
+@pytest.mark.parametrize(
+    ("category", "field", "value"),
+    [
+        ("sbom", "components", []),
+        ("sbom", "components", [{}]),
+        ("sbom", "components.0.version", ""),
+        ("sbom", "metadata.component.name", None),
+        ("vulnerability", "summary.audited_packages", 0),
+        ("vulnerability", "summary.audited_packages", True),
+        ("vulnerability", "vulnerabilities", [{"id": "test"}]),
+        ("vulnerability", "adverse_statuses", [{"name": "sample"}]),
+        ("license", "environments.root", []),
+        ("license", "environments.server.0.name", "unlisted-package"),
+        ("license", "environments.android_release_runtime.0.coordinate", ""),
+        ("license", "environments.android_release_runtime.0.license_evidence", [" "]),
+        ("license", "environments.training.0.license_evidence", []),
+        ("license", "environments.acquisition.0.review", "INTERNAL_NOT_PUBLISHED"),
+        ("license", "environment_counts.gpu", 2),
+        ("license", "environment_counts.root", True),
+        ("license", "obligations", {"INTERNAL_NOT_PUBLISHED": ["root:unrelated==1"]}),
+        ("secret_scan", "scanned_files", 0),
+        ("secret_scan", "scanned_bytes", 0),
+        ("secret_scan", "scanned_files", True),
+    ],
+)
+def test_incomplete_or_contradictory_evidence_fails_with_matching_hashes(
+    tmp_path: Path, category: str, field: str, value: Any
+) -> None:
+    root, artifact = _build_package(tmp_path)
+    index_path = root / "release-audit.json"
+    index = json.loads(index_path.read_bytes())
+    record = index["evidence"][category]["files"][0]
+    path = root / record["path"]
+    document = json.loads(path.read_bytes())
+    target = document
+    *parents, key = field.split(".")
+    for parent in parents:
+        target = target[int(parent)] if isinstance(target, list) else target[parent]
+    target[key] = value
+    _write_json(path, document)
+    record.update(_record(root, record["name"], path))
+    _write_json(index_path, index)
+    with pytest.raises(release_audit_gate.ReleaseAuditError):
+        release_audit_gate.verify_package(
+            root, SOURCE_COMMIT, {"android_unsigned": artifact}, max_age_hours=24, now=NOW
+        )
+
+
+def test_generation_rejects_empty_scan_before_writing_pass_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, artifact = _build_package(tmp_path)
+    output = tmp_path / "candidate"
+    report = tmp_path / "android.txt"
+    report.write_text("test-only", encoding="utf-8")
+    metadata = json.loads((source / "release-audit.json").read_bytes())
+
+    def collect(folder: Path, dependency_report: Path) -> dict[str, dict[str, Path]]:
+        assert dependency_report == report
+        paths: dict[str, dict[str, Path]] = {}
+        for category, data in metadata["evidence"].items():
+            if category == "provenance":
+                continue
+            paths[category] = {}
+            for record in data["files"]:
+                path = folder / record["path"]
+                document = json.loads((source / record["path"]).read_bytes())
+                if category == "secret_scan":
+                    document["scanned_files"] = 0
+                _write_json(path, document)
+                paths[category][record["name"]] = path
+        return paths
+
+    def git(args: list[str]) -> str:
+        return {
+            "HEAD": SOURCE_COMMIT,
+            f"{SOURCE_COMMIT}^{{tree}}": SOURCE_TREE,
+            "--untracked-files=no": "",
+        }[args[-1]]
+
+    monkeypatch.setattr(release_audit_gate, "_git", git)
+    monkeypatch.setattr(release_audit_gate, "REPOSITORY_ROOT", tmp_path)
+    monkeypatch.setattr(
+        release_audit_gate.p14_release_audit, "generate_release_supply_chain_evidence", collect
+    )
+    with pytest.raises(release_audit_gate.ReleaseAuditError, match="scanned_files"):
+        release_audit_gate.generate_package(
+            output,
+            report,
+            SOURCE_COMMIT,
+            {"android_unsigned": artifact},
+            distribution_class="DEVELOPMENT_RELEASE",
+            valid_for_hours=24,
+        )
+    assert not (output / "release-audit.json").exists()
+    assert not (output / "provenance.json").exists()
 
 
 def test_release_paths_invoke_the_gate_without_production_claims() -> None:

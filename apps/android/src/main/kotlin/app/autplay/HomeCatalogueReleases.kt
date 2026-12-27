@@ -240,20 +240,33 @@ internal fun homeCatalogueReleaseCards(
 ): List<CoreReleaseSummary> {
     require(followedArtist == null || likedArtist == null)
     val mbid = followedArtist ?: likedArtist ?: document.getValue("artist_mbid").jsonPrimitive.content
-    return decodeArtistOverview(mbid, document).latest.items.mapNotNull { item ->
-        val target = item.browseTarget ?: return@mapNotNull null
-        if (followedArtist != null || likedArtist != null) {
-            // decodeArtistOverview checks the requested MBID, including joint releases.
-            val day = item.releaseDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-            val maxAge = if (likedArtist != null) 14L else 6L
-            if (day == null || day !in today.minusDays(maxAge)..today) return@mapNotNull null
-        } else if (!isWeeklyArtistRelease(item.artist, item.releaseDate, artists, today)) return@mapNotNull null
-        CoreReleaseSummary(
-            target.entityId, item.title, item.artist, item.releaseDate, mbid = target.entityId, catalogueOnly = true,
-            fromSubscription = followedArtist != null,
-        )
+    val candidates = homeReleaseCandidates(mbid, document, followedArtist != null)
+    if (followedArtist != null || likedArtist != null) return candidates.cardsOn(today)
+    return candidates.map { it.card }.filter { isWeeklyArtistRelease(it.artistName, it.releaseDateText, artists, today) }
+}
+
+/** Retain only navigable cards and their exact dates, never the artist's whole overview. */
+internal class HomeReleaseCandidate(val card: CoreReleaseSummary, val date: LocalDate)
+
+internal fun List<HomeReleaseCandidate>.cardsOn(today: LocalDate): List<CoreReleaseSummary> {
+    val likedSince = today.minusDays(14)
+    val followedSince = today.minusDays(6)
+    return mapNotNull { candidate ->
+        val since = if (candidate.card.fromSubscription) followedSince else likedSince
+        candidate.card.takeIf { candidate.date in since..today }
     }
 }
+
+internal fun homeReleaseCandidates(mbid: String, document: JsonObject, followed: Boolean): List<HomeReleaseCandidate> =
+    decodeArtistOverview(mbid, document).latest.items.mapNotNull { item ->
+        val target = item.browseTarget ?: return@mapNotNull null
+        val day = item.releaseDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: return@mapNotNull null
+        val card = CoreReleaseSummary(
+            target.entityId, item.title, item.artist, item.releaseDate, mbid = target.entityId, catalogueOnly = true,
+            fromSubscription = followed,
+        )
+        HomeReleaseCandidate(card, day)
+    }
 
 internal fun mergeHomeWeeklyReleases(
     local: List<CoreReleaseSummary>,

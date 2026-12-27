@@ -246,3 +246,64 @@ def test_legacy_trace_still_reports_the_floor_of_a_varying_load() -> None:
     output = verify(*[_raw(obj) for obj in (env, workload, resource, joint, trace)])
     assert output["active_targets_verified"] is False
     assert output["sustained"] == {"playback": 1, "transfer": 4, "internal": 11}
+
+
+type _ReportInputs = tuple[bytes, bytes, bytes, bytes]
+
+
+def _extra_interval(
+    owner: str, other: str
+) -> tuple[_ReportInputs, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    env, workload, resource, joint, trace = fixture()
+    workload["active_targets"] = {"playback": 1, "transfer": 4, "internal": 11}
+    resource["workload_sha256"] = hashlib.sha256(_raw(workload)).hexdigest()
+    paths = {row["path"]: row for row in trace["operations"]}
+    first = paths[owner]
+    paths[other]["useful_bytes"] -= 1
+    extra = dict(first, id="extra", path=other, start_ms=10, end_ms=11, useful_bytes=1)
+    trace["operations"].insert(0, extra)
+    resource["metrics"]["successful_operations"] += 1
+    if other in TRAINING_IO_PATHS:
+        joint["successful_internal_operations"] += 1
+    inputs = (_raw(env), _raw(workload), _raw(resource), _raw(joint))
+    return inputs, trace, first, extra
+
+
+@pytest.mark.parametrize(
+    ("owner", "other", "group"),
+    [
+        ("DOWNLOAD", "UPLOAD", "transfer"),
+        ("INTERNET_ACQUISITION", "A1_ACQUISITION", "transfer"),
+        ("INGEST_ANALYSIS_PUBLICATION", "FINALIZED_STAGING_CLEANUP", "internal"),
+        ("PROVIDER_STAGING_CLEANUP", "PROVIDER_SCRATCH_RETIREMENT", "internal"),
+        ("ORPHAN_RETIREMENT", "ORPHAN_MISSING_CHECK", "internal"),
+        ("VAULT_INVENTORY", "DEVICE_UPLOAD_CLEANUP", "internal"),
+        ("METADATA_ENRICHMENT", "TRAINING_ROOT_CLEANUP", "internal"),
+    ],
+)
+def test_reused_slot_cannot_hide_a_distinct_right(owner: str, other: str, group: str) -> None:
+    inputs, trace, first, extra = _extra_interval(owner, other)
+    with pytest.raises(ValueError, match=f"variable {group} concurrency"):
+        verify(*inputs, _raw(trace), fixed_load=True)
+
+    # The same label can pass to a different right at an exact half-open boundary.
+    first["end_ms"] = extra["start_ms"] = 60000
+    extra["end_ms"] = 120000
+    assert verify(*inputs, _raw(trace), fixed_load=True)["active_targets_verified"] is True
+    extra["start_ms"] += 1
+    with pytest.raises(ValueError, match=f"unverified {group} concurrency"):
+        verify(*inputs, _raw(trace), fixed_load=True)
+
+
+@pytest.mark.parametrize(
+    ("owner", "path"),
+    [
+        ("PLAYBACK_CURRENT_NEXT", "RANGE_SEEK"),
+        ("UPLOAD", "UPLOAD"),
+        ("VAULT_INVENTORY", "VAULT_INVENTORY"),
+        ("TRAINING_DATASET_CHECKPOINT", "TRAINING_ROOT_CLEANUP"),
+    ],
+)
+def test_multiple_intervals_of_one_right_still_count_once(owner: str, path: str) -> None:
+    inputs, trace, _, _ = _extra_interval(owner, path)
+    assert verify(*inputs, _raw(trace), fixed_load=True)["active_targets_verified"] is True

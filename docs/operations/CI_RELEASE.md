@@ -74,6 +74,14 @@ validates the semantic PASS conditions, and rejects future-dated, expired, malfo
 path-escaping evidence. Generation and verification need dependency metadata/network access for
 the audits, but no signing key, production credential, live deployment or physical device.
 
+Generation and independent verification both reject empty component inventories, audits
+covering zero packages, findings that contradict a clean summary and scans with zero files
+or bytes. Each of the six license inventories must contain identified dependencies with
+license evidence. The reported counts and publication review obligations must match those
+entries. Each installed Python package must appear in its project's CycloneDX inventory,
+including the project component. A platform-specific package may be in the lock without
+being installed on the audit host.
+
 Both supported release paths invoke `generate` and then `verify` before writing their outer
 manifest/checksum. `package-release.ps1` binds the unsigned, development-signed and trusted-LAN
 APKs, development certificate, CPU server archive and installer ZIP. `release-candidate.yml` binds

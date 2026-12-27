@@ -7,6 +7,7 @@ import app.autplay.data.local.dao.ReleaseArtistActivity
 import app.autplay.data.local.dao.RecentRelevantReleaseRow
 import app.autplay.data.local.CollectionPreferenceEvent
 import app.autplay.data.local.entity.CatalogPage
+import app.autplay.LikedReleaseWindow
 import app.autplay.likedReleaseArtists
 import app.autplay.loadHomeCatalogueReleases
 import app.autplay.loadLikedArtistReleases
@@ -15,7 +16,9 @@ import app.autplay.application.library.editionTargetId
 import app.autplay.application.library.homeReleaseWindowOf
 import app.autplay.homeCatalogueReleaseCards
 import app.autplay.mergeHomeWeeklyReleases
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 import app.autplay.application.search.LibrarySearchKind
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
@@ -25,6 +28,7 @@ import app.autplay.domain.ServerProfileId
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -213,9 +217,10 @@ class InternetMetadataTransportTest {
             val cache = mutableMapOf<String, CatalogPage>()
             var cards = emptyList<CoreReleaseSummary>()
             suspend fun load(day: LocalDate, online: Boolean = true) = loadLikedArtistReleases(
-                artists, "owner", "profile", day, read = { cache[it] }, save = { cache[it.pageKey] = it },
+                artists, "owner", "profile", read = { cache[it] }, save = { cache[it.pageKey] = it },
                 discard = { cache.remove(it.pageKey, it) },
-                server = { if (online) repository else null }, publish = { cards = it },
+                server = { if (online) repository else null },
+                window = LikedReleaseWindow({ day.atStartOfDay().toInstant(ZoneOffset.UTC) }) { cards = it },
             )
             server.enqueue(success(overview("2026-10-01", refreshing = true).toString()))
             assertTrue(load(today))
@@ -234,6 +239,66 @@ class InternetMetadataTransportTest {
             assertTrue(cards.isEmpty())
             assertEquals(2, server.requestCount)
         }
+    }
+
+    @Test
+    fun lateLikedOverviewUsesPublicationDayAndExpiresEarlierCards() = runBlocking {
+        for (day in listOf("2026-12-06", "2026-12-21")) withRepository { server, repository ->
+            val pages = cachedLikes("mb:$ARTIST", "mb:$OTHER_OPERATION")
+            val second = pages.artists.last().cacheKey("owner")
+            pages.cache.remove(second)
+            var now = Instant.parse("2026-12-20T23:59:59Z")
+            val snapshots = mutableListOf<List<String>>()
+            val window = LikedReleaseWindow({ now }) { rows -> snapshots += rows.map { it.stableId } }
+            val fresh = homeOverview(false, OTHER_RELEASE, OTHER_OPERATION).replace("2026-12-06", day)
+            server.enqueue(success(fresh))
+            val pending = loadLikedArtistReleases(
+                pages.artists, "owner", "profile", read = { pages.cache[it] },
+                save = { pages.cache[it.pageKey] = it }, discard = { error("No alias") },
+                server = { now = now.plusSeconds(1); repository }, window = window,
+            )
+            assertFalse(pending)
+            val expected = if (day == "2026-12-06") emptyList() else listOf(OTHER_RELEASE)
+            assertEquals(listOf(listOf(RELEASE), expected), snapshots)
+            assertEquals(1, server.requestCount)
+            assertGet(take(server), "/api/v1/music/discovery/artists/$OTHER_OPERATION/overview")
+            assertEquals(fresh, pages.cache.getValue(second).document)
+        }
+    }
+
+    @Test
+    fun openLikedWindowRollsOverAtUtcMidnightWithoutReloadingOrSurvivingCancellation() = runBlocking {
+        val pages = cachedLikes("mb:$ARTIST", "mb:$OTHER_OPERATION")
+        val key = pages.artists.last().cacheKey("owner")
+        pages.cache[key] = pages.cache.getValue(key).copy(document =
+            homeOverview(false, OTHER_RELEASE, OTHER_OPERATION).replace("2026-12-06", "2026-12-07"))
+        var now = Instant.parse("2026-12-20T23:59:59.875Z")
+        val snapshots = mutableListOf<List<String>>()
+        val window = LikedReleaseWindow({ now }) { rows -> snapshots += rows.map { it.stableId } }
+        var reads = 0
+        val pending = loadLikedArtistReleases(
+            pages.artists, "owner", "profile", read = { reads++; pages.cache[it] },
+            save = { error("Fresh cache") }, discard = { error("No alias") },
+            server = { error("No network") }, window = window,
+        )
+        assertFalse(pending)
+        val nextWait = CompletableDeferred<Long>()
+        val ticker = async {
+            window.watchUtcDay { ms ->
+                if (now == Instant.parse("2026-12-20T23:59:59.875Z")) {
+                    assertEquals(125L, ms)
+                    now = now.plusMillis(ms)
+                } else {
+                    nextWait.complete(ms)
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            }
+        }
+        assertEquals(86_400_000L, withTimeout(5_000) { nextWait.await() })
+        ticker.cancelAndJoin()
+        assertTrue(ticker.isCancelled)
+        assertEquals(listOf(listOf(RELEASE, OTHER_RELEASE), listOf(OTHER_RELEASE)), snapshots)
+        assertEquals(2, reads)
     }
 
     private fun homeOverview(
@@ -404,10 +469,11 @@ class InternetMetadataTransportTest {
                 server.enqueue(success(homeOverview(false, OTHER_RELEASE, OTHER_OPERATION)))
                 if (likes) {
                     val retry = loadLikedArtistReleases(
-                        liked, "owner", "profile", LocalDate.parse("2026-12-09"),
+                        liked, "owner", "profile",
                         read = { pages.cache[it] }, save = { pages.cache[it.pageKey] = it },
                         discard = { pages.cache.remove(it.pageKey, it) },
-                        server = { repository }, publish = { pages.cards = it },
+                        server = { repository },
+                        window = LikedReleaseWindow({ Instant.parse("2026-12-09T00:00:00Z") }) { pages.cards = it },
                     )
                     assertFalse(retry)
                 } else {
@@ -527,10 +593,11 @@ class InternetMetadataTransportTest {
 
         suspend fun reload(repository: ServerFeatureRepository?) {
             val pending = loadLikedArtistReleases(
-                artists, "owner", "profile", LocalDate.parse("2026-12-09"),
+                artists, "owner", "profile",
                 read = { cache[it] }, save = { cache[it.pageKey] = it },
                 discard = { cache.remove(it.pageKey, it) },
-                server = { repository }, publish = { cards = it },
+                server = { repository },
+                window = LikedReleaseWindow({ Instant.parse("2026-12-09T00:00:00Z") }) { cards = it },
             )
             assertFalse(pending)
         }

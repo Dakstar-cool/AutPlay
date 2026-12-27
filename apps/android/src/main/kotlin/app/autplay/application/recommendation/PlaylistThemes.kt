@@ -47,7 +47,8 @@ internal object PlaylistThemes {
     private val separators = Regex("""[^\p{L}\p{N}&]+""")
     private val negations = setOf("не", "без", "кроме", "нет", "no", "not", "without", "except")
     private fun normalize(raw: String) = Normalizer.normalize(raw, Normalizer.Form.NFKC)
-        .lowercase(Locale.ROOT).replace('ё', 'е').replace(separators, " ").trim()
+        // Keep "&" as a word in named genres, without joining a theme to a negation.
+        .lowercase(Locale.ROOT).replace('ё', 'е').replace("&", " & ").replace(separators, " ").trim()
 
     private val fixed = buildMap<String, MutableSet<String>> {
         fun register(name: String, id: String) {

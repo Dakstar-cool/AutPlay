@@ -6,7 +6,7 @@ import json
 import math
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +16,11 @@ from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.domain.resource_measurements import MEASUREMENT_PATHS, ResourceMeasurement
 
 _PLAYBACK = {"PLAYBACK_CURRENT_NEXT", "RANGE_SEEK"}
+# Only these paths can share a PLAY_INSTANCE or a retained training execution.
+_SHARED_HOLDER = {
+    "RANGE_SEEK": "PLAYBACK_CURRENT_NEXT",
+    "TRAINING_ROOT_CLEANUP": "TRAINING_DATASET_CHECKPOINT",
+}
 _ALL = MEASUREMENT_PATHS | TRAINING_IO_PATHS
 _GROUPS = ("playback", "transfer", "internal")
 _OUTCOMES = ("successful", "failed", "timed_out")
@@ -56,9 +61,11 @@ def _identity(value: object) -> bool:
     )
 
 
-def _concurrency_range(intervals: list[tuple[int, int, str]], duration: int) -> tuple[int, int]:
+def _concurrency_range[T: Hashable](
+    intervals: list[tuple[int, int, T]], duration: int
+) -> tuple[int, int]:
     """Count distinct active rights on each positive-length span of the window."""
-    changes: dict[int, Counter[str]] = defaultdict(Counter)
+    changes: dict[int, Counter[T]] = defaultdict(Counter)
     changes[0] = Counter()
     changes[duration] = Counter()
     for start, stop, slot in intervals:
@@ -67,7 +74,7 @@ def _concurrency_range(intervals: list[tuple[int, int, str]], duration: int) -> 
             raise ValueError("operation outside measured interval")
         changes[start][slot] += 1
         changes[stop][slot] -= 1
-    active: Counter[str] = Counter()
+    active: Counter[T] = Counter()
     floor = len(intervals)
     peak = 0
     for at in sorted(changes):
@@ -98,7 +105,7 @@ def _operations(
 ) -> dict[str, int]:
     _check(isinstance(rows, list) and bool(rows), "operations required")
     assert isinstance(rows, list)
-    intervals: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+    intervals: dict[str, list[tuple[int, int, tuple[str, str]]]] = defaultdict(list)
     counts: Counter[str] = Counter()
     useful: Counter[str] = Counter()
     seen: set[str] = set()
@@ -144,7 +151,8 @@ def _operations(
             if path in MEASUREMENT_PATHS
             else "internal"
         )
-        intervals[group].append((start, stop, slot))
+        right = (_SHARED_HOLDER.get(path, path), slot)
+        intervals[group].append((start, stop, right))
         useful[group] += size
     _check(paths == _ALL, "missing successful workload path")
     for result in _OUTCOMES:

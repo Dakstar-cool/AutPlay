@@ -496,15 +496,9 @@ def _license_review(evidence: list[str]) -> str:
     return "PERMISSIVE_OR_STANDARD_NOTICE"
 
 
-def _license_inventory(android_report: Path, output: Path) -> dict[str, Any]:
-    environments = {
-        "root": _python_licenses(None),
-        "server": _python_licenses("server"),
-        "gpu": _python_licenses("gpu"),
-        "training": _python_licenses("gpu/training"),
-        "acquisition": _python_licenses("tools/local_music_acquisition"),
-        "android_release_runtime": _android_licenses(android_report),
-    }
+def license_obligations(
+    environments: dict[str, list[dict[str, Any]]],
+) -> dict[str, list[str]]:
     obligations: dict[str, list[str]] = {}
     for environment, entries in environments.items():
         for entry in entries:
@@ -515,6 +509,18 @@ def _license_inventory(android_report: Path, output: Path) -> dict[str, Any]:
                 entry.get("coordinate") or f"{entry.get('name')}=={entry.get('version')}"
             )
             obligations.setdefault(review, []).append(f"{environment}:{identity}")
+    return {key: sorted(value) for key, value in sorted(obligations.items())}
+
+
+def _license_inventory(android_report: Path, output: Path) -> dict[str, Any]:
+    environments = {
+        "root": _python_licenses(None),
+        "server": _python_licenses("server"),
+        "gpu": _python_licenses("gpu"),
+        "training": _python_licenses("gpu/training"),
+        "acquisition": _python_licenses("tools/local_music_acquisition"),
+        "android_release_runtime": _android_licenses(android_report),
+    }
     document = {
         "schema_version": 1,
         "status": "PASS_WITH_DECLARED_PUBLICATION_REVIEW",
@@ -525,7 +531,7 @@ def _license_inventory(android_report: Path, output: Path) -> dict[str, Any]:
         ),
         "environment_counts": {key: len(value) for key, value in environments.items()},
         "unresolved_license_count": 0,
-        "obligations": {key: sorted(value) for key, value in sorted(obligations.items())},
+        "obligations": license_obligations(environments),
         "publication_boundary": (
             "This is a metadata inventory, not legal advice. Complete notice/source/relinking and "
             "NVIDIA redistribution review before any publication; P14 publishes nothing."
