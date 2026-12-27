@@ -301,6 +301,31 @@ class HomeMyWaveTest {
         compose.runOnIdle { assertEquals(1, played.size) }
     }
 
+    @Test fun wheelExplainsOnlyTheCurrentMissingMixAndClearsTheMessageWhenItReturns() {
+        val rock = app.autplay.application.recommendation.HomeWheelMix("rock", "pack", setOf("a", "b"))
+        val mixes = mutableStateOf(mapOf("rock" to rock))
+        val played = mutableListOf<app.autplay.application.recommendation.HomeWheelMix>()
+        compose.setContent {
+            AutPlayTheme {
+                HomeWaveWheel(listOf("rock", "focus", "sleep"), mixes.value, true, false) { played.add(it) }
+            }
+        }
+        val label = context.getString(R.string.home_wheel_rock)
+        val unavailable = context.getString(R.string.home_wheel_unavailable)
+        compose.onNodeWithText(label).assertIsSelected()
+        compose.onNodeWithText(unavailable).assertDoesNotExist()
+        compose.runOnIdle { mixes.value = emptyMap() }
+        compose.onNodeWithText(unavailable).assertIsDisplayed()
+        compose.onNodeWithText(label).performClick()
+        compose.runOnIdle {
+            assertTrue(played.isEmpty())
+            mixes.value = mapOf("rock" to rock)
+        }
+        compose.onNodeWithText(unavailable).assertDoesNotExist()
+        compose.onNodeWithText(label).performClick()
+        compose.runOnIdle { assertEquals(listOf(rock), played) }
+    }
+
     private fun render(allowed: Boolean, start: () -> Unit) {
         compose.setContent {
             AutPlayTheme {
