@@ -75,6 +75,119 @@ def test_pressure_yields_in_order() -> None:
         assert caps.transfer == 1 + int(remaining >= 1)
 
 
+def _tick(state: Control, sample: Pressure, now: float) -> Control:
+    # publish() refreshes the host and calls target() first. A 60-second gap
+    # between evaluations has already consumed the 10-second return margin.
+    state = replace(state, checked=now).target("C", now, "epoch")
+    return state.evaluate(sample, now, reconciled=True)
+
+
+def _confirmed_c() -> Control:
+    state = Control(budget="epoch", applied="B")
+    for now in (100, 130, 160):
+        state = _tick(state, good(now), now)
+        assert state.requested == ("C" if now == 160 else "B")
+    assert state.envelope("C", 160, "epoch").mode == "partial"
+    return replace(state, applied="C")
+
+
+def test_drain_keeps_reducing_but_cannot_earn_recovery_or_override_a_stop() -> None:
+    state = _confirmed_c()
+    for now in (190, 220):
+        state = _tick(state, replace(good(now), underruns=1), now)
+    assert state.level == 3
+    for now in (250, 280, 310):
+        state = replace(state, checked=now).evaluate(good(now), now, reconciled=True, draining=True)
+        assert state.level == 3 and state.reason == "draining" and state.stable == 0
+    state = replace(state, checked=340).evaluate(
+        replace(good(340), underruns=1), 340, reconciled=True, draining=True
+    )
+    assert state.level == 2 and state.reason == "pressure"
+    fresh = replace(state, checked=370)
+    assert fresh.evaluate(good(370), 370, reconciled=False, draining=True).requested == "B"
+    missing = replace(good(370), db_ms=None)
+    assert fresh.evaluate(missing, 370, reconciled=True, draining=True).requested == "B"
+    for now, expected in ((370, 2), (400, 2), (430, 3)):
+        state = _tick(state, good(now), now)
+        assert state.level == expected
+
+
+def test_confirmed_host_sheds_and_restores_all_classes_on_fresh_windows() -> None:
+    state = _confirmed_c()
+    limits = {
+        4: (2, 2, (1, 1, 1, 1)),
+        3: (2, 1, (1, 1, 1, 0)),
+        2: (2, 1, (1, 1, 0, 0)),
+        1: (2, 1, (1, 0, 0, 0)),
+        0: (1, 1, (1, 0, 0, 0)),
+    }
+    now = 160
+    for level in (4, 3, 3, 2, 2, 1, 1, 0):
+        now += 30
+        state = _tick(state, replace(good(now), underruns=1), now)
+        caps = state.envelope("C", now, "epoch")
+        assert state.level == level and state.stable == 0 and caps.mode == "C"
+        assert (caps.transfer, caps.internal, caps.jobs) == limits[level]
+    for target in (1, 2, 3, 4):
+        for streak in (1, 2, 3):
+            now += 30
+            state = _tick(state, good(now), now)
+            level = target if streak == 3 else target - 1
+            assert state.stable == streak % 3 and state.level == level
+            caps = state.envelope("C", now, "epoch")
+            assert caps.mode == "C"
+            assert (caps.transfer, caps.internal, caps.jobs) == limits[level]
+
+
+@pytest.mark.parametrize(
+    ("low", "middle", "high", "absent"),
+    [
+        tuple(replace(good(220), cpu_percent=x) for x in (65, 66, 85, None)),
+        tuple(replace(good(220), memory_percent=x) for x in (70, 71, 85, None)),
+        tuple(replace(good(220), io_stall_percent=x) for x in (3, 4, 10, None)),
+        tuple(replace(good(220), db_ms=x) for x in (60, 61, 150, None)),
+        tuple(replace(good(220), seek_ms=x) for x in (400, 401, 800, None)),
+        tuple(replace(good(220), connections_free=x) for x in (4, 3, 1, None)),
+        tuple(replace(good(220), first_audio_ms=x) for x in (800, 801, 1500, None)),
+        tuple(
+            replace(good(220), first_audio_ms=x, cold_start=True) for x in (800, 801, 2000, None)
+        ),
+    ],
+    ids=("cpu", "memory", "io", "database", "seek", "connections", "warm", "cold"),
+)
+def test_enforcement_at_pressure_boundaries(
+    low: Pressure, middle: Pressure, high: Pressure, absent: Pressure
+) -> None:
+    state = _tick(_confirmed_c(), good(190), 190)
+    assert state.stable == 1
+    headroom = _tick(state, low, 220)
+    assert headroom.stable == 2 and headroom.level == 4 and headroom.reason == "headroom"
+    hold = _tick(state, middle, 220)
+    assert hold.stable == 0 and hold.level == 4 and hold.reason == "hold"
+    overload = _tick(state, high, 220)
+    assert overload.stable == 0 and overload.level == 3 and overload.reason == "pressure"
+    missing = _tick(state, absent, 220)
+    assert missing.requested == "B" and missing.reason == "missing" and not missing.stable
+    caps = missing.envelope("C", 220, "epoch")
+    assert caps.mode == "partial" and caps.jobs == (1, 0, 0, 0)
+    assert (caps.transfer, caps.internal) == (1, 1)
+
+
+def test_expired_decision_cannot_be_renewed_before_return_to_static() -> None:
+    state = _confirmed_c()
+    assert _tick(state, replace(good(190), connections_free=2), 190).reason == "hold"
+    assert _tick(state, replace(good(190), underruns=None), 190).requested == "B"
+    assert replace(state, checked=209).target("C", 209, "epoch").requested == "C"
+    expired = replace(state, checked=210).target("C", 210, "epoch")
+    assert expired.requested == "B" and expired.reason == "expired"
+    current = expired.evaluate(good(210), 210, reconciled=True)
+    assert current.requested == "B" and current.reason == "unreconciled"
+    state = replace(current, applied="B")
+    for now in (240, 270, 300):
+        state = _tick(state, good(now), now)
+        assert state.requested == ("C" if now == 300 else "B")
+
+
 def test_controlled_profile_fails_closed_on_missing_or_duplicate_descriptor(tmp_path: Path) -> None:
     from autplay.runtime.dispatch_host import PROFILE, DelegatedGroups
 

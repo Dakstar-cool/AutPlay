@@ -29,6 +29,8 @@ class RoomSchemaExportTest {
                 29, 30 -> V24_TABLES + setOf("recommendation_listen", "wave_suitability")
                 31 -> V24_TABLES + setOf("recommendation_listen", "wave_suitability", "wave_question")
                 32 -> V24_TABLES + setOf("recommendation_listen", "wave_suitability", "wave_question", "wave_answer_queue")
+                33 -> V24_TABLES + setOf("recommendation_listen", "wave_suitability", "wave_question",
+                    "wave_answer_queue", "wave_question_display")
                 else -> APPROVED_TABLES
             }
             assertEquals(expectedTables, tableNames)
@@ -67,6 +69,7 @@ class RoomSchemaExportTest {
             30 to "ef83f063ab43359836ddd66a04aa649eb5ce027ba12a030c583678d20a2523d5",
             31 to "9579fd207cbdaf0757d763f148f17afd6a608f1bb26b56dd38decaac49130f9d",
             32 to "dce7ef7d4679e4cf9ca140c86eb2eff8a644f84dad1b54ffeaf6ccedace6aa3d",
+            33 to "b6e9eb042ba2825642775f4834a00057160c7a2ac55bf16dcd267c45a235f769",
         )
 
         val APPROVED_TABLES = setOf(

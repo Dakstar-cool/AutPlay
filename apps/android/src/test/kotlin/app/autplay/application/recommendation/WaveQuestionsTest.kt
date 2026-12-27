@@ -3,6 +3,7 @@ package app.autplay.application.recommendation
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.data.local.dao.PlaylistWaveMember
 import app.autplay.data.local.entity.WaveFit
+import app.autplay.data.local.entity.WaveQuestionDisplayEntity
 import app.autplay.data.local.entity.WaveQuestionEntity
 import app.autplay.data.local.entity.WaveSuitabilityEntity
 import app.autplay.domain.LocalId
@@ -18,8 +19,9 @@ class WaveQuestionsTest {
     private val keys = entries.associate { it.trackRefId.value to "s:${it.trackRefId.value}" }
     private val eighth = entries[7].trackRefId.value
     private fun plan(previous: WaveQuestionEntity? = null, snapshot: String = "one",
-                     candidates: Set<String> = setOf(eighth), seed: Int = 0) =
-        WaveQuestions.plan(previous, "p", snapshot, "running", entries, keys, candidates, Random(seed))
+                     candidates: Set<String> = setOf(eighth), seed: Int = 0,
+                     lastShown: WaveQuestionDisplayEntity? = previous?.let(WaveQuestions::displayed)) =
+        WaveQuestions.plan(previous, "p", snapshot, "running", entries, keys, candidates, Random(seed), lastShown)
     private fun second() = requireNotNull(plan(plan(), "two"))
     private fun shown() = WavePrompt(second().copy(shownAtMs = 100L, shownCount = 1L), null)
 
@@ -48,8 +50,11 @@ class WaveQuestionsTest {
         assertNull(quiet.position)
         assertEquals(1L, quiet.shownCount)
         assertEquals(0L, quiet.answeredCount)
-        assertNull(plan(quiet, "repeat"))
-        val other = requireNotNull(plan(quiet, "next", setOf(eighth, ninth)))
+        assertNull(quiet.refId)
+        assertNull(quiet.recordingKey)
+        val marker = requireNotNull(WaveQuestions.displayed(last))
+        assertNull(plan(quiet, "repeat", lastShown = marker))
+        val other = requireNotNull(plan(quiet, "next", setOf(eighth, ninth), lastShown = marker))
         assertEquals(4L, other.eligibleQueues)
         assertEquals(ninth, other.refId)
         assertEquals(9, other.position)
@@ -61,9 +66,34 @@ class WaveQuestionsTest {
         val ninth = entries[8].trackRefId.value
         val quiet = requireNotNull(plan(shown().slot, "three", setOf(ninth)))
         val nextKeys = keys + (ninth to keys.getValue(eighth)) + (eighth to "s:other")
-        assertNull(WaveQuestions.plan(quiet, "p", "four", "running", entries, nextKeys, setOf(ninth)))
+        assertNull(WaveQuestions.plan(quiet, "p", "four", "running", entries, nextKeys, setOf(ninth),
+            lastShown = WaveQuestions.displayed(shown().slot)))
         val unshown = requireNotNull(plan(second(), "three", setOf(ninth)))
         assertEquals(eighth, requireNotNull(plan(unshown, "four")).refId)
+    }
+
+    @Test fun anUnseenScheduledQuestionCannotEraseTheLastRealDisplay() {
+        val displayed = shown().slot.copy(dismissed = true)
+        val a = requireNotNull(WaveQuestions.displayed(displayed))
+        assertEquals(WaveQuestionDisplayEntity("p", eighth, keys.getValue(eighth)), a)
+        assertEquals("WaveQuestionDisplayEntity(<redacted>)", a.toString())
+        val ninth = entries[8].trackRefId.value
+        val quiet = requireNotNull(plan(displayed, "three", setOf(ninth)))
+        val unshown = requireNotNull(plan(quiet, "four", setOf(ninth), lastShown = a))
+        assertEquals(ninth, unshown.refId)
+        assertNull(WaveQuestions.displayed(unshown))
+        assertNull(plan(unshown, "five", lastShown = a))
+        val aliasKeys = keys + (ninth to keys.getValue(eighth)) + (eighth to "s:other")
+        assertNull(WaveQuestions.plan(unshown, "p", "five", "running", entries, aliasKeys,
+            setOf(ninth), lastShown = a))
+        val fifth = requireNotNull(plan(unshown, "five", setOf(ninth), lastShown = a))
+        assertEquals(5L, fifth.eligibleQueues)
+        assertEquals(1L, fifth.shownCount)
+        assertNull(plan(fifth, "six", lastShown = a))
+        assertEquals(ninth, requireNotNull(plan(fifth, "six", setOf(eighth, ninth), lastShown = a)).refId)
+        val b = requireNotNull(WaveQuestions.displayed(unshown.copy(shownAtMs = 200L, shownCount = 2L)))
+        assertEquals(eighth, requireNotNull(plan(fifth, "six", lastShown = b)).refId)
+        assertNull(plan(fifth, "six", lastShown = a.copy(profile = "other")))
     }
 
     @Test fun selectionDoesNotReorderAndCoversOnlyEightNineAndTen() {

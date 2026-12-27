@@ -1,14 +1,17 @@
 package app.autplay.application.recommendation
 
 import androidx.room3.useWriterConnection
+import androidx.room3.withWriteTransaction
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.PlaybackPersistenceRepository
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.dao.PlaylistWaveMember
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.WaveFit
+import app.autplay.data.local.entity.WaveQuestionDisplayEntity
 import app.autplay.data.local.entity.WaveQuestionEntity
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
@@ -79,6 +82,85 @@ class WaveAnswerQueueRoomTest {
     private suspend fun answer() = db.libraryDao().waveAnswer(profile, ref, target.theme)
 
     private fun state(m: WaveAnswerMutation) = WaveAnswerWire.encodeState(WaveAnswerState(m.baseRevision + 1, m))
+
+    @Test fun onlyARealDisplayMovesTheMarkerAcrossRestartAndUnbinding(): Unit = runBlocking {
+        val unseen = requireNotNull(db.libraryDao().waveQuestion(profile)).copy(shownCount = 0, shownAtMs = null)
+        db.libraryDao().setWaveQuestion(unseen)
+        assertNull(WaveQuestions.show(db, track) { false })
+        assertNull(db.libraryDao().waveQuestionDisplay(profile))
+        val prompt = requireNotNull(WaveQuestions.show(db, track) { true })
+        val marker = WaveQuestionDisplayEntity(profile, ref, "s:${target.serverRecordingId}")
+        assertEquals(marker, db.libraryDao().waveQuestionDisplay(profile))
+        assertEquals(prompt, WaveQuestions.show(db, track) { true })
+        assertEquals(1L, prompt.slot.shownCount)
+        WaveQuestions.save(db, track, prompt, null, dismiss = true, stillPlaying = { true })
+        val next = entries[8].trackRefId.value
+        suspend fun schedule(snapshot: String, candidate: String) {
+            val weights = PlaylistWaveWeights.combine(mapOf("gym" to mapOf(target.theme to .55)),
+                listOf(PlaylistWaveMember("gym", candidate)))
+            db.withWriteTransaction {
+                WaveQuestions.schedule(db, profile, snapshot, target.theme, entries, weights)
+            }
+        }
+        schedule("third", next)
+        schedule("fourth", next)
+        db.close()
+        db = AutPlayDatabase.open(context, name)
+        assertEquals(marker, db.libraryDao().waveQuestionDisplay(profile))
+        val pending = requireNotNull(db.libraryDao().waveQuestion(profile))
+        if (WaveQuestions.pilot) {
+            assertEquals(next, pending.refId)
+            assertNull(pending.shownAtMs)
+            schedule("fifth", ref)
+            assertEquals(pending, db.libraryDao().waveQuestion(profile))
+        } else {
+            assertTrue(pending.dismissed)
+            assertEquals(prompt.slot.snapshot, pending.snapshot)
+        }
+        assertTrue(rows().isEmpty())
+        assertNull(answer())
+        OfflineRecommendationRepository(db).purgeLocalRecommendationContext(profile)
+        assertNull(db.libraryDao().waveQuestionDisplay(profile))
+        assertNull(db.libraryDao().waveQuestion(profile))
+        assertNotNull(db.libraryDao().trackRef(ref))
+    }
+
+    @Test fun displayAndCounterRollBackTogetherIfTheMarkerWriteFails(): Unit = runBlocking {
+        val unseen = requireNotNull(db.libraryDao().waveQuestion(profile)).copy(shownCount = 0, shownAtMs = null)
+        db.libraryDao().setWaveQuestion(unseen)
+        db.useWriterConnection { connection ->
+            connection.usePrepared("""
+                CREATE TRIGGER reject_test_display BEFORE INSERT ON wave_question_display
+                BEGIN SELECT RAISE(ABORT, 'qa_display_abort'); END
+            """.trimIndent()) { it.step() }
+        }
+        val failure = runCatching { WaveQuestions.show(db, track) { true } }.exceptionOrNull()
+        assertTrue(generateSequence(failure) { it.cause }.any { it.message?.contains("qa_display_abort") == true })
+        assertEquals(unseen, db.libraryDao().waveQuestion(profile))
+        assertNull(db.libraryDao().waveQuestionDisplay(profile))
+        assertTrue(rows().isEmpty())
+        assertNull(answer())
+    }
+
+    @Test fun aDeletedOrReassignedReferenceCannotCarryItsOldMarkerForward(): Unit = runBlocking {
+        val dao = db.libraryDao()
+        val original = requireNotNull(dao.trackRef(ref))
+        val marker = WaveQuestionDisplayEntity(profile, ref, original.waveRecordingKey())
+        val weights = PlaylistWaveWeights.combine(mapOf("gym" to mapOf(target.theme to .55)),
+            listOf(PlaylistWaveMember("gym", entries[8].trackRefId.value)))
+        for (replacement in listOf(original.copy(deletedAtMs = 2L), original.copy(serverRecordingId = id()))) {
+            dao.upsertTrackRef(original)
+            dao.setWaveQuestionDisplay(marker)
+            dao.upsertTrackRef(replacement)
+            db.withWriteTransaction {
+                WaveQuestions.schedule(db, profile, id(), target.theme, entries, weights)
+            }
+            if (WaveQuestions.pilot) assertNull(dao.waveQuestionDisplay(profile))
+            else assertEquals(marker, dao.waveQuestionDisplay(profile))
+        }
+        assertTrue(rows().isEmpty())
+        assertNull(answer())
+    }
 
     @Test fun correctionsAndUndoSurviveRestartAndAnExplicitM5Rotation(): Unit = runBlocking {
         val first = save(WaveFit.NO)

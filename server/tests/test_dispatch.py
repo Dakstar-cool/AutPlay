@@ -143,6 +143,102 @@ def test_byte_rate_window_expires_at_the_same_boundary_as_audio(tmp_path: Path, 
         assert rates.read(kind, path, elapsed) == expected
 
 
+def _counter_row(kind: str, device: int, read: int, write: int) -> str:
+    if kind == "network":
+        return f"  vlan.{device}: {read} 0 0 0 0 0 0 0 {write}"
+    return f"8:{device} wbytes={write} rios=0 rbytes={read}"
+
+
+@pytest.mark.parametrize("kind", ["network", "block"])
+@pytest.mark.parametrize("direction", ["read", "write"])
+def test_byte_rate_detects_reset_hidden_by_another_device(
+    tmp_path: Path, kind: str, direction: str
+) -> None:
+    rates = dispatch_monitor.ByteRates()
+    path = tmp_path / kind
+    initial = [_counter_row(kind, n, 100, 100) for n in (0, 1)]
+    path.write_text("\n".join(initial), encoding="ascii")
+    assert rates.read(kind, path, 0) == (None, None)
+    remaining = (0, 100) if direction == "read" else (100, 0)
+    # Totals stay constant despite the loss of continuity on device 0.
+    reset = [
+        _counter_row(kind, 0, *remaining),
+        _counter_row(kind, 1, 200 - remaining[0], 200 - remaining[1]),
+    ]
+    path.write_text("\n".join(reset), encoding="ascii")
+    assert rates.read(kind, path, 30) == (None, None)
+    assert rates.read(kind, path, 60) == (0, 0)
+
+
+@pytest.mark.parametrize("kind", ["network", "block"])
+def test_byte_rate_requires_same_devices_but_not_row_order(tmp_path: Path, kind: str) -> None:
+    rates = dispatch_monitor.ByteRates()
+    path = tmp_path / kind
+
+    def sample(at: int, *rows: tuple[int, int, int]) -> tuple[float | None, float | None]:
+        path.write_text("\n".join(_counter_row(kind, *r) for r in rows), encoding="ascii")
+        return rates.read(kind, path, at)
+
+    assert sample(0, (0, 800, 900), (1, 0, 0)) == (None, None)
+    assert sample(30, (1, 60, 30), (0, 830, 900)) == (3, 1)
+    assert sample(60, (2, 60, 30), (0, 830, 900)) == (None, None)
+    assert sample(90, (2, 60, 30), (0, 890, 900)) == (2, 0)
+    assert sample(120, (2, 60, 30), (0, 890, 900), (3, 0, 0)) == (None, None)
+    assert sample(150, (2, 60, 30), (0, 890, 900)) == (None, None)
+    assert sample(180, (2, 60, 30), (0, 890, 930)) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    ("kind", "invalid"),
+    [
+        ("network", _counter_row("network", 0, 100, 100)),
+        ("network", ": 10 0 0 0 0 0 0 0 100"),
+        ("network", "bad name: 10 0 0 0 0 0 0 0 100"),
+        ("network", "eth0 10 0 0 0 0 0 0 0 100"),
+        ("network", "eth0: 10"),
+        ("network", "eth0: 10 0 0 0 0 0 0 0 1_000"),
+        ("network", _counter_row("network", 1, 2**64, 0)),
+        ("block", _counter_row("block", 0, 100, 100)),
+        ("block", "bad rbytes=1 wbytes=2"),
+        ("block", "8:1 rbytes=0 rbytes=1 wbytes=2"),
+        ("block", "8:1 wbytes=1"),
+        ("block", "8:1 rbytes=1 wbytes=-1"),
+        ("block", "8:1 rbytes=+1 wbytes=2"),
+        ("block", _counter_row("block", 1, 0, 2**64)),
+    ],
+)
+def test_invalid_byte_counter_breaks_both_rates_until_two_valid_samples(
+    tmp_path: Path, kind: str, invalid: str
+) -> None:
+    rates = dispatch_monitor.ByteRates()
+    path = tmp_path / kind
+    valid = _counter_row(kind, 0, 100, 100)
+    path.write_text(valid, encoding="ascii")
+    assert rates.read(kind, path, 0) == (None, None)
+    path.write_text(valid + "\n" + invalid, encoding="ascii")
+    assert rates.read(kind, path, 30) == (None, None)
+    path.write_text(valid, encoding="ascii")
+    assert rates.read(kind, path, 60) == (None, None)
+    assert rates.read(kind, path, 90) == (0, 0)
+
+
+def test_byte_rates_ignore_network_headers_and_keep_independent_baselines(tmp_path: Path) -> None:
+    rates = dispatch_monitor.ByteRates()
+    block, net = tmp_path / "io.stat", tmp_path / "dev"
+    top = 2**64 - 1
+    block.write_text(_counter_row("block", 0, top, top), encoding="ascii")
+    headers = "Inter-|   Receive |  Transmit\n face |bytes packets |bytes packets\n"
+    normal = "lo: 0 0 0 0 0 0 0 0 0\n" + _counter_row("network", 0, top, top)
+    net.write_text(headers + normal, encoding="ascii")
+    assert rates.read("network", net, 0) == (None, None)
+    assert rates.read("block", block, 0) == (None, None)
+    net.write_text(normal.splitlines()[1], encoding="ascii")
+    assert rates.read("network", net, 30) == (0, 0)
+    net.write_text(headers, encoding="ascii")
+    assert rates.read("network", net, 31) == (None, None)
+    assert rates.read("block", block, 31) == (0, 0)
+
+
 def test_catalogue_capacity_is_not_cpu_affinity(monkeypatch: pytest.MonkeyPatch) -> None:
     for quota in (None, 1.0, 6.0, 32.0):
         monkeypatch.setattr(CgroupWorkerSampler, "cpu_limit", lambda self, value=quota: value)

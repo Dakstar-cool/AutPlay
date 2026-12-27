@@ -14,6 +14,8 @@ import app.autplay.data.local.entity.OfflineJournalEventEntity
 import app.autplay.data.local.entity.PlaylistEntity
 import app.autplay.data.local.entity.TrackSearchContentEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
+import app.autplay.data.local.entity.WaveQuestionDisplayEntity
+import app.autplay.data.local.entity.WaveQuestionEntity
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionRequiredException
 import app.autplay.application.library.AddLocalTrackCommand
@@ -226,6 +228,12 @@ class SyncCoordinatorAcceptanceTest {
             null, "LOCAL_ONLY", null, 0, 1, 1, null, profile.value)
         db.libraryDao().upsertTrackRef(own)
         db.libraryDao().upsertTrackRef(own.copy(localUserTrackRefId = "other", serverProfileId = otherProfile.value))
+        for ((scope, ref) in listOf(profile.value to "owned", otherProfile.value to "other")) {
+            db.libraryDao().setWaveQuestionDisplay(WaveQuestionDisplayEntity(scope, ref, "r:$ref"))
+            // A quiet queue has no track FK, so deleting user_track_ref alone is insufficient.
+            db.libraryDao().setWaveQuestion(WaveQuestionEntity(
+                scope, "quiet", 3, 1, 0, null, null, null, "running", null))
+        }
         db.useWriterConnection { connection ->
             connection.usePrepared("""
                 INSERT INTO recommendation_listen (server_profile_id,listening_event_id,local_user_track_ref_id,
@@ -256,6 +264,10 @@ class SyncCoordinatorAcceptanceTest {
         assertNull(db.journalDao().event(pending.eventId))
         assertNull(db.libraryDao().trackRef("owned"))
         assertNotNull(db.libraryDao().trackRef("other"))
+        assertNull(db.libraryDao().waveQuestionDisplay(profile.value))
+        assertNull(db.libraryDao().waveQuestion(profile.value))
+        assertEquals("other", db.libraryDao().waveQuestionDisplay(otherProfile.value)?.refId)
+        assertEquals("quiet", db.libraryDao().waveQuestion(otherProfile.value)?.snapshot)
         db.useWriterConnection { connection ->
             connection.usePrepared("SELECT server_profile_id FROM recommendation_listen") { rows ->
                 assertTrue(rows.step())

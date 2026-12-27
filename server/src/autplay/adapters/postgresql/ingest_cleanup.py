@@ -90,16 +90,35 @@ class PostgresIngestCleanupRepository:
                 session.scalars(statement.order_by(IngestCleanupClaimRow.claim_id).limit(maximum))
             )
 
-    def _target(self, session: Session, ticket: IngestCleanupTicket) -> IngestCleanupClaimRow:
+    @staticmethod
+    def _lock_target(
+        session: Session, claim_id: UUID
+    ) -> tuple[UploadSessionRow, IngestCleanupClaimRow]:
+        # Always refresh both rows in upload -> claim order. PostgreSQL holds these
+        # locks until transaction end, including while complete checks the receipt.
         upload = session.get(
-            UploadSessionRow, ticket.claim_id, with_for_update=True, populate_existing=True
+            UploadSessionRow, claim_id, with_for_update=True, populate_existing=True
         )
         claim = session.get(
-            IngestCleanupClaimRow, ticket.claim_id, with_for_update=True, populate_existing=True
+            IngestCleanupClaimRow, claim_id, with_for_update=True, populate_existing=True
         )
+        if upload is None or claim is None:
+            raise ResourceAdmissionError("ingest_cleanup_stale")
+        return upload, claim
+
+    def _target(self, session: Session, ticket: IngestCleanupTicket) -> IngestCleanupClaimRow:
+        upload, claim = self._lock_target(session, ticket.claim_id)
+        return self._check_locked_target(session, ticket, upload, claim)
+
+    @staticmethod
+    def _check_locked_target(
+        session: Session,
+        ticket: IngestCleanupTicket,
+        upload: UploadSessionRow,
+        claim: IngestCleanupClaimRow,
+    ) -> IngestCleanupClaimRow:
         if (
-            upload is None
-            or claim is None
+            upload.upload_session_id != ticket.claim_id
             or claim.completed_at is not None
             or cleanup_claim(claim)
             != IngestCleanupClaim(ticket.claim_id, ticket.staging_key, ticket.expected)
@@ -281,10 +300,7 @@ class PostgresIngestCleanupRepository:
     def complete(self, claim: IngestCleanupClaim, execution_id: UUID) -> None:
         with self._sessions.begin() as session:
             lock_resource_admission(session)
-            session.get(UploadSessionRow, claim.claim_id, with_for_update=True)
-            row = session.get(IngestCleanupClaimRow, claim.claim_id, with_for_update=True)
-            if row is None:
-                raise ResourceAdmissionError("ingest_cleanup_stale")
+            upload, row = self._lock_target(session, claim.claim_id)
             expected = IngestCleanupClaim(
                 claim.claim_id, claim.staging_key, claim.expected, row.completed_execution_id
             )
@@ -303,5 +319,5 @@ class PostgresIngestCleanupRepository:
                 or run.exit_code != 0
             ):
                 raise ResourceAdmissionError("ingest_cleanup_unconfirmed")
-            self._target(session, self._status(session, run).ticket)
+            self._check_locked_target(session, self._status(session, run).ticket, upload, row)
             row.completed_at, row.completed_execution_id = self._now(session), execution_id

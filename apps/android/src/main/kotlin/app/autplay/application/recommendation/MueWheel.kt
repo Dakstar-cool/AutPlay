@@ -38,8 +38,8 @@ internal object MueWheel {
         if (terms.size >= 3) return emptyList()
         return branches.filter { (id, child) ->
             child.size == terms.size + 1 && child.containsAll(terms) &&
-                (mixes[id]?.trackIds?.size ?: 0) >= HomeWheelRanking.MIN_MIX_TRACKS
-        }.keys.sortedWith(compareByDescending<String> { mixes.getValue(it).trackIds.size }.thenBy { it })
+                (mixes[id]?.recordingCount ?: 0) >= HomeWheelRanking.MIN_MIX_TRACKS
+        }.keys.sortedWith(compareByDescending<String> { mixes.getValue(it).recordingCount }.thenBy { it })
     }
 
     /** Keep the current chip in the centre and the next two choices on opposite sides. */
@@ -67,7 +67,7 @@ internal object MueWheel {
 
     /** Keep a frequent choice next to the time suggestion, even on a large library. */
     fun roots(hour: Int, suggestions: HomeWheelSuggestions): List<String> {
-        val playable = suggestions.mixes.filterValues { it.trackIds.size >= HomeWheelRanking.MIN_MIX_TRACKS }
+        val playable = suggestions.mixes.filterValues { it.recordingCount >= HomeWheelRanking.MIN_MIX_TRACKS }
         val roots = playable.keys.filter { it in axes }
         if (roots.isEmpty()) return emptyList()
         val now = moments(hour)
@@ -79,7 +79,7 @@ internal object MueWheel {
             val index = now.indexOf(key)
             val context = if (index < 0) 0.0 else .45 - index * .15
             return context + history(key) + .20 * ln(1.0 + (suggestions.weights[key] ?: 0.0)) +
-                .10 * ln(1.0 + playable.getValue(key).trackIds.size)
+                .10 * ln(1.0 + playable.getValue(key).recordingCount)
         }
         val ranked = roots.sortedWith(compareByDescending<String>(::score).thenBy { it })
         val frequent = ranked.maxByOrNull(::history)?.takeIf { history(it) > 0 }

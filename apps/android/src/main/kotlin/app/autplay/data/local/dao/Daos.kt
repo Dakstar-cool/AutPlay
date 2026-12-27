@@ -387,6 +387,17 @@ interface LibraryDao {
     @Query("SELECT * FROM wave_question WHERE server_profile_id = :profileId")
     suspend fun waveQuestion(profileId: String): WaveQuestionEntity?
 
+    @Query("DELETE FROM wave_question WHERE server_profile_id = :profileId")
+    suspend fun clearWaveQuestion(profileId: String)
+
+    @Upsert suspend fun setWaveQuestionDisplay(display: WaveQuestionDisplayEntity)
+
+    @Query("SELECT * FROM wave_question_display WHERE server_profile_id = :profileId")
+    suspend fun waveQuestionDisplay(profileId: String): WaveQuestionDisplayEntity?
+
+    @Query("DELETE FROM wave_question_display WHERE server_profile_id = :profileId")
+    suspend fun clearWaveQuestionDisplay(profileId: String)
+
     @Query("""SELECT u.* FROM user_track_ref u WHERE u.server_profile_id = :profileId
         AND u.local_user_track_ref_id IN (:ids) AND u.deleted_at_ms IS NULL AND """ + WAVE_ALLOWED)
     suspend fun questionTracks(profileId: String, ids: List<String>): List<UserTrackRefEntity>

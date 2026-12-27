@@ -195,13 +195,18 @@ signed client, images and target have passed their own checks.
    and workers. A 1.1.7 agent understands pause only. Keep cancelled queues isolated
    from legacy resume commands, including requests already in the spool.
 4. Check the previous client against the approved server contract before opening access.
-   Upgrade the matching Android package in place to build 57. Verify Room 28 → 29 → 30 → 31 → 32.
+   Upgrade the matching Android package in place to build 57. Verify Room 28 → 29 → 30 → 31 → 32 → 33.
    Also cover the [upgrade from a QA database at 30](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/ListeningHistoryRetentionTest.kt).
    Check that prior wave choices survive without fabricated events or timestamps.
    Verify the [31 → 32 migration](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/WaveAnswerQueueTest.kt)
    and confirm the private outbox starts empty. In the QA pilot, verify that a lost
    acknowledgement survives restart, an edit on another phone requires a decision
    and music reset removes both decisions and pending receipts.
+   Verify [32 → 33](../../apps/android/src/main/kotlin/app/autplay/data/local/WaveQuestionDisplayMigration.kt)
+   from a displayed question, a quiet queue and an unseen slot. Check the last
+   displayed recording across a restart and an intervening unseen question.
+   Confirm that deleting the recording, resetting music or unlinking the account
+   clears the local marker and that it never enters the outbox.
    Verify playlist ownership and eligibility for analysis, queue
    identity and position, local bytes and permissions, manual edits, subscriptions,
    current consent and a new write. Keep automatic work paused on any mismatch.

@@ -10,6 +10,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.recommendation.WaveAnswerTarget
 import app.autplay.application.recommendation.matchesWaveTarget
 import app.autplay.data.local.entity.WaveFit
+import app.autplay.data.local.entity.WaveQuestionDisplayEntity
 import app.autplay.data.local.entity.WaveQuestionEntity
 import app.autplay.data.local.entity.WaveSuitabilityEntity
 import kotlinx.coroutines.runBlocking
@@ -36,6 +37,58 @@ class WaveAnswerUpgradePathTest {
     @Test fun v29PreservesBothBinaryDecisionsWithoutInventingAnalysis() = upgrade(29)
     @Test fun v30PreservesBinaryDecisionsAndExistingAnalysis() = upgrade(30)
     @Test fun v31PreservesTheCurrentPromptAndLocalEventWithoutUploadingIt() = upgrade(31)
+    @Test fun v32PreservesTheQuietQueueAndTheExistingOutboxBytes() = upgrade(32)
+
+    @Test fun v32DoesNotInferADisplayFromAnUnseenOrReassignedSlot(): Unit = runBlocking {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val name = "wave-question-display-${System.nanoTime()}.db"
+        val helper = MigrationTestHelper(
+            instrumentation, context.getDatabasePath(name), BundledSQLiteDriver(), AutPlayDatabase::class,
+        )
+        try {
+            helper.createDatabase(32).use { db ->
+                for (id in listOf("seen", "unseen", "deleted", "changed", "foreign", "quiet", "unknown")) {
+                    val owner = if (id == "foreign") "other" else id
+                    db.execSQL("""INSERT INTO user_track_ref
+                        (local_user_track_ref_id,resolution_status,sync_state,last_local_sequence,
+                         created_at_ms,updated_at_ms,server_profile_id)
+                        VALUES ('$id','UNRESOLVED','LOCAL_ONLY',0,1,1,'$owner')""")
+                    db.execSQL("""INSERT INTO wave_question
+                        (server_profile_id,queue_snapshot_id,eligible_queues,shown_count,answered_count,
+                         queue_entry_id,local_user_track_ref_id,recording_key,theme,queue_position,shown_at_ms,dismissed)
+                        VALUES ('$id','snapshot',4,2,0,'entry','$id','r:$id','running',8,1000,1)""")
+                }
+                db.execSQL("UPDATE user_track_ref SET deleted_at_ms=5 WHERE local_user_track_ref_id='deleted'")
+                db.execSQL("UPDATE user_track_ref SET server_recording_id='$recording' WHERE local_user_track_ref_id='changed'")
+                db.execSQL("UPDATE wave_question SET shown_at_ms=NULL, dismissed=0 WHERE server_profile_id='unseen'")
+                db.execSQL("""UPDATE wave_question SET queue_entry_id=NULL, queue_position=NULL, shown_at_ms=NULL,
+                    eligible_queues=5, dismissed=0 WHERE server_profile_id IN ('quiet','unknown')""")
+                db.execSQL("UPDATE wave_question SET shown_count=0 WHERE server_profile_id='unknown'")
+            }
+            helper.runMigrationsAndValidate(33, listOf(AutPlayDatabase.MIGRATION_32_33)).use { db ->
+                db.execSQL("PRAGMA foreign_keys=ON")
+                fun displays() = db.prepare("""SELECT server_profile_id, recording_key
+                    FROM wave_question_display ORDER BY server_profile_id""").use { rows ->
+                    buildList { while (rows.step()) add(rows.getText(0) to rows.getText(1)) }
+                }
+                assertEquals(listOf("quiet" to "r:quiet", "seen" to "r:seen"), displays())
+                // Removing the next candidate must not erase the last real display.
+                db.execSQL("""INSERT INTO user_track_ref (local_user_track_ref_id,resolution_status,sync_state,
+                    last_local_sequence,created_at_ms,updated_at_ms,server_profile_id)
+                    VALUES ('next','UNRESOLVED','LOCAL_ONLY',0,1,1,'seen')""")
+                db.execSQL("""UPDATE wave_question SET local_user_track_ref_id='next', recording_key='r:next',
+                    shown_at_ms=NULL, dismissed=0 WHERE server_profile_id='seen'""")
+                db.execSQL("DELETE FROM user_track_ref WHERE local_user_track_ref_id='next'")
+                assertEquals(listOf("quiet" to "r:quiet", "seen" to "r:seen"), displays())
+                db.execSQL("DELETE FROM user_track_ref WHERE local_user_track_ref_id='seen'")
+                assertEquals(listOf("quiet" to "r:quiet"), displays())
+                db.prepare("PRAGMA foreign_key_check").use { assertFalse(it.step()) }
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
 
     private fun upgrade(version: Int): Unit = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -86,7 +139,7 @@ class WaveAnswerUpgradePathTest {
                 (server_profile_id,local_user_track_ref_id,theme,fits)
                 VALUES ('$profile','$ref','running',1),('$profile','$other','running',0)""")
         }
-        if (version == 31) {
+        if (version >= 31) {
             db.execSQL("""INSERT INTO wave_suitability
                 (server_profile_id,local_user_track_ref_id,theme,choice,recording_key,event_id,
                  answered_at_ms,shown_at_ms,algorithm_version,queue_position)
@@ -99,6 +152,14 @@ class WaveAnswerUpgradePathTest {
                 (server_profile_id,queue_snapshot_id,eligible_queues,shown_count,answered_count,
                  queue_entry_id,local_user_track_ref_id,recording_key,theme,queue_position,shown_at_ms,dismissed)
                 VALUES ('$profile','snapshot',4,2,1,'entry','$ref','s:$recording','running',8,1000,0)""")
+        }
+        if (version == 32) {
+            db.execSQL("""UPDATE wave_question SET eligible_queues=5, queue_entry_id=NULL,
+                queue_position=NULL, shown_at_ms=NULL WHERE server_profile_id='$profile'""")
+            db.execSQL("""INSERT INTO wave_answer_queue
+                (server_profile_id,owner_id,sona_id,binding_id,device_id,identity_epoch,session_family_id,
+                server_recording_id,theme,session_id,session_generation,snapshot)
+                VALUES ('$profile','owner','sona','binding','device',1,'family','$recording','running','session',1,X'0102')""")
         }
     }
 
@@ -125,22 +186,28 @@ class WaveAnswerUpgradePathTest {
         assertEquals(expected, library.waveAnswer(profile, ref, "running"))
         val negative = if (version == 28) null else WaveSuitabilityEntity(profile, other, "running", WaveFit.NO)
         assertEquals(negative, library.waveAnswer(profile, other, "running"))
-        val unverified = if (version == 31) WaveSuitabilityEntity(profile, ref, "workout", WaveFit.UNSURE,
+        val unverified = if (version >= 31) WaveSuitabilityEntity(profile, ref, "workout", WaveFit.UNSURE,
             "s:$recording", invalid, 3000, 2500, "playlist-indirect-v1", 10) else null
         assertEquals(unverified, library.waveAnswer(profile, ref, "workout"))
-        val prompt = if (version == 31) WaveQuestionEntity(profile, "snapshot", 4, 2, 1, "entry",
-            ref, "s:$recording", "running", 8, 1000) else null
+        val prompt = when (version) {
+            31 -> WaveQuestionEntity(profile, "snapshot", 4, 2, 1, "entry", ref, "s:$recording", "running", 8, 1000)
+            32 -> WaveQuestionEntity(profile, "snapshot", 5, 2, 1, null, ref, "s:$recording", "running", null)
+            else -> null
+        }
         assertEquals(prompt, library.waveQuestion(profile))
+        val marker = if (version >= 31) WaveQuestionDisplayEntity(profile, ref, "s:$recording") else null
+        assertEquals(marker, library.waveQuestionDisplay(profile))
         db.useWriterConnection { connection ->
             connection.usePrepared("PRAGMA user_version") {
                 assertTrue(it.step())
-                assertEquals(32L, it.getLong(0))
+                assertEquals(33L, it.getLong(0))
             }
             connection.usePrepared("PRAGMA foreign_key_check") { assertFalse(it.step()) }
             for ((table, count) in mapOf(
-                "wave_suitability" to when (version) { 28 -> 0L; 31 -> 3L; else -> 2L },
-                "wave_question" to if (version == 31) 1L else 0L,
-                "wave_answer_queue" to 0L,
+                "wave_suitability" to when (version) { 28 -> 0L; 31, 32 -> 3L; else -> 2L },
+                "wave_question" to if (version >= 31) 1L else 0L,
+                "wave_question_display" to if (version >= 31) 1L else 0L,
+                "wave_answer_queue" to if (version == 32) 1L else 0L,
                 "local_mutation_outbox" to 2L,
                 "offline_journal_event" to 0L,
                 "portable_account_record" to 0L,
@@ -148,6 +215,12 @@ class WaveAnswerUpgradePathTest {
                 connection.usePrepared("SELECT count(*) FROM $table") {
                     assertTrue(it.step())
                     assertEquals(table, count, it.getLong(0))
+                }
+            }
+            if (version == 32) {
+                connection.usePrepared("SELECT hex(snapshot) FROM wave_answer_queue") {
+                    assertTrue(it.step())
+                    assertEquals("0102", it.getText(0))
                 }
             }
         }

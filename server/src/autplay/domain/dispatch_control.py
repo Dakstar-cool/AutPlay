@@ -129,7 +129,9 @@ class Control:
             current.reason,
         )
 
-    def evaluate(self, sample: Pressure, now: float, *, reconciled: bool) -> Control:
+    def evaluate(
+        self, sample: Pressure, now: float, *, reconciled: bool, draining: bool = False
+    ) -> Control:
         """Caller rechecks selection, budget epoch, host and live charges under lock."""
         band = sample.band(now)
         if band in ("missing", "expired") or not isfinite(now):
@@ -144,6 +146,10 @@ class Control:
             return self.stop(now, "expired")
         if not reconciled or not self.confirmed(now) or self.applied != self.requested:
             return replace(self.stop(now, "unreconciled"), sample=sample.sampled_at, evaluated=now)
+        # A pre-existing grant above the new limit can finish. Do not earn
+        # recovery windows until it drains, or reopen background classes via B.
+        if draining and band == "headroom":
+            band = "draining"
         if band == "headroom" and self.deadline and now - self.evaluated < INTERVAL_SECONDS:
             return self
         count = self.stable + 1 if band == "headroom" else 0
