@@ -16,6 +16,8 @@ from copy import copy
 from pathlib import Path
 from uuid import UUID
 
+from requests.adapters import HTTPAdapter
+
 from .orchestrator import PlaylistDownloadError
 from .providers.base import HTTP_PRIORITY
 from .queue_store import read_json
@@ -40,6 +42,12 @@ class SearchInbox:
         self.env = env
         self.publish = publish
         self.busy: dict[str, Future[list[Row]]] = {}
+        # One outstanding lookup per site, with a second origin for Hitmo.
+        self._https = {
+            site: HTTPAdapter(pool_connections=2, pool_maxsize=1)
+            for site in self.sources
+            if site in HTTP_PRIORITY
+        }
         self.soundcloud = SoundCloudSearchClient()
         self.bandcamp = BandcampDetails()
         self._soundcloud_started = False
@@ -124,6 +132,8 @@ class SearchInbox:
                         self.cover_lookup.release()
             elif site == "bandcamp":
                 rows = lookup(site, query, self.env, deadline, bandcamp=self.bandcamp)
+            elif site in self._https:
+                rows = lookup(site, query, self.env, deadline, None, None, self._https[site])
             else:
                 rows = lookup(site, query, self.env, deadline)
         if rows and time.monotonic() < deadline:
@@ -145,6 +155,9 @@ class SearchInbox:
             self._queries(stop)
         finally:
             stop.set()
+            # The query executor has joined. Cover workers have their own sessions.
+            for adapter in self._https.values():
+                adapter.close()
             covers.join()
             bootstrap.join(timeout=0.25)
             if self.transport is not None:

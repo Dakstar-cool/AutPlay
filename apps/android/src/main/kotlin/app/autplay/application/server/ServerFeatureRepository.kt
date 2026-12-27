@@ -420,7 +420,8 @@ class ServerFeatureRepository(
     private fun decodeInternetSearch(root: JsonObject, fromBar: Boolean, complete: Boolean = true): InternetMusicSearch {
         check(root.requiredString("contract_version", 40) == "internet-music-v1")
         val searchId = root.requiredString("search_id", UUID_TEXT_LENGTH)
-        val candidates = root.requiredArray("candidates", 25).map {
+        val rows = root.requiredArray("candidates", 25)
+        val candidates = rows.map {
             val id = it.requiredString("candidate_id", 40)
             // Until the final page, only a separate committed receipt enables a selection.
             val actionId = if (fromBar && !complete && AGENT_CANDIDATE.matches(id)) {
@@ -433,7 +434,28 @@ class ServerFeatureRepository(
                   it.requiredString("artist", 500), it.requiredString("provider", 40), it.requiredLong("duration_ms"),
                   fromBar && (it["has_cover"] as? JsonPrimitive)?.booleanOrNull == true, actionId)
         }
-        return InternetMusicSearch(searchId, candidates, complete)
+        if (!fromBar || !complete) return InternetMusicSearch(searchId, candidates, complete)
+
+        // A cover hint is local to this final page. Never follow it through another hint.
+        val idCounts = candidates.groupingBy { it.id }.eachCount()
+        val eligible = candidates.mapIndexedNotNull { index, candidate ->
+            candidate.id.takeIf { id ->
+                idCounts[id] == 1 && AGENT_CANDIDATE.matches(id) && rows[index]["has_cover"] == JsonPrimitive(true)
+            }
+        }.toSet()
+        val links = candidates.mapIndexedNotNull { index, candidate ->
+            val hint = rows[index]["original_cover_candidate_id"] as? JsonPrimitive
+            if (candidate.id in eligible && hint?.isString == true && hint.content in eligible) {
+                candidate.id to hint.content
+            } else null
+        }.toMap()
+        val linked = candidates.map { candidate ->
+            val original = links[candidate.id]
+            if (original != null && original !in links && candidate.id !in links.values) {
+                candidate.copy(originalCoverCandidateId = original)
+            } else candidate
+        }
+        return InternetMusicSearch(searchId, linked, complete)
     }
 
     suspend fun selectInternetMusic(searchId: String, candidateId: String): InternetMusicAcquisition = decodeMusicAcquisition(

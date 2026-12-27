@@ -15,11 +15,86 @@ import pytest
 from autplay.adapters import youtube_music_catalog
 from autplay.adapters.internet_music import InternetMusicProvider, _InteractivePool
 from autplay.adapters.search_artwork import SearchArtwork, _matching_release, _video_thumb
-from autplay.application.internet_music import InternetMusicService
+from autplay.application.internet_music import InternetMusicService, _preserve_choices, _selection
 from autplay.application.search_bar import ranked_tracks
 from autplay.domain.auth import AccountRole, Principal
 
 SONG = {"artist": "Some Artist", "title": "Song", "duration_ms": 298000}
+
+
+def test_original_cover_points_to_confirmed_public_row_after_receipts_settle() -> None:
+    allowed = ("hitmo", "zvyki", "yt_dlp")
+    release = dict(SONG, _linked=True, _album="Studio", cover_ref="lh3:" + "x" * 36)
+    versions = [
+        ("Some Artist", "Song (piano)"),
+        ("Some Artist", "Song(my cover)"),
+        ("Some Artist", "Song (X Mix) (Europa Plus)"),
+        ("Some Artist", "Song Demo"),
+        ("Some Artist", "Song (Extended outro)"),
+        ("Some Artist", "Song (Live Festival 2006)"),
+        ("New Artist", "Some Artist Song (fingerstyle guitar cover)"),
+        ("New Artist", "Some Artist Song instrumental"),
+        ("New Artist", "Some Artist Song Pt. 2"),
+        ("Song Some Artist Tribute", "Song"),
+    ]
+    unrelated = [
+        ("New Artist", "Song (piano)"),
+        ("Some Artist", "Songwriter (Remix)"),
+        ("New Artist", "Some Artist Song"),
+        ("Some Artist", "Song (A vs B Remix)"),
+        ("Some Artist", "Song (Another Album)"),
+    ]
+    batches = {
+        "hitmo": [SONG],
+        "yt_dlp": [release],
+        "zvyki": [
+            dict(SONG, artist=by, title=name, duration_ms=150000 + i * 1000)
+            for i, (by, name) in enumerate(versions + unrelated)
+        ],
+    }
+    query = "Some Artist Song"
+    rows = ranked_tracks(query, batches, allowed, for_display=True)
+    early = ranked_tracks(
+        query, {"hitmo": [dict(SONG, duration_ms=297000)]}, allowed, for_display=True
+    )
+    assert rows[0]["candidate_id"] != early[0]["candidate_id"]
+    rows = _preserve_choices(rows, early, allowed)
+    base = early[0]["candidate_id"]
+    assert rows[0]["candidate_id"] == base
+    view = InternetMusicService._search_view(Mock(candidates=rows, search_id=uuid4()))
+    assert "_search_" not in json.dumps(view) and "lh3:" not in json.dumps(view)
+    linked = []
+    for raw, item in zip(rows, view["candidates"], strict=True):
+        assert "_search_original" not in _selection(raw)
+        if "original_cover_candidate_id" in item:
+            assert item["original_cover_candidate_id"] == base != item["candidate_id"]
+            assert raw["_search_art"] == {}
+            linked.append((item["artist"], item["title"]))
+    assert sorted(linked) == sorted(versions)
+
+
+def test_original_cover_needs_exact_release_and_independent_duration_evidence() -> None:
+    release = dict(SONG, _linked=True, _album="Studio", cover_ref="lh3:" + "x" * 36)
+    allowed = ("hitmo", "yt_dlp")
+    for changes in (
+        {"_linked": False},
+        {"_album": None},
+        {"duration_ms": 300001},
+        {"title": "Song (Live)"},
+        {"cover_ref": None},
+        {"artist": "Someone Else"},
+    ):
+        batches = {"hitmo": [SONG], "yt_dlp": [{**release, **changes}]}
+        rows = ranked_tracks("Some Artist Song", batches, allowed, for_display=True)
+        assert not any(row.get("_search_original") for row in rows)
+    batches = {"hitmo": [SONG], "yt_dlp": [release]}
+    for preview in (True, False):
+        rows = ranked_tracks(
+            "Some Artist Song", batches, allowed, for_display=preview, preview=preview
+        )
+        assert not any(row.get("_search_original") for row in rows)
+    rows = ranked_tracks("Some Artist Song", batches, ("yt_dlp",), for_display=True)
+    assert not any(row.get("_search_original") for row in rows)
 
 
 def test_catalogue_reuses_one_reader_and_replaces_it_after_a_broken_frame() -> None:

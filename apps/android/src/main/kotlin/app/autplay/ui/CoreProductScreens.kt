@@ -459,10 +459,12 @@ public fun SearchProductScreen(
     var internetQuery by rememberSaveable(state.kind, state.query) { mutableStateOf("") }
     val submitted = state.searched || state.vaultSearched
     // A submitted track search can start all three lookups together. Typing alone is not a submission.
-    val fetchingTracks = (state.kind == LibrarySearchKind.Track || state.kind == LibrarySearchKind.All) &&
-        (state.loading || state.vaultLoading)
-    val automaticRequest = automaticInternet && state.vaultAvailable && state.query.isNotBlank() &&
-        (submitted || fetchingTracks)
+    val tracks = state.kind == LibrarySearchKind.Track || state.kind == LibrarySearchKind.All
+    val canSearch = automaticInternet && state.vaultAvailable && state.query.isNotBlank()
+    val automaticRequest = canSearch && (submitted || tracks && (state.loading || state.vaultLoading))
+    val searchBarClient = if (canSearch && tracks && LocalInternetMusicSession.current == null) {
+        rememberSearchBarClient()
+    } else null
     val internetActive = automaticRequest || internetRequest > 0 && internetQuery == state.query
     val listContextKey = "search:${state.kind.wireValue}:${state.query.trim().replace(Regex("\\s+"), " ")}:${state.vaultAvailable}"
     val albums = personalAlbums.takeIf { state.kind in setOf(LibrarySearchKind.All, LibrarySearchKind.Album) }.orEmpty()
@@ -518,7 +520,7 @@ public fun SearchProductScreen(
         if (showQueryField) item(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
         if (automaticRequest && state.kind != LibrarySearchKind.Artist) {
             item(key = "search:internet") { InternetMusicSearchSection(state.query, 1, state.kind,
-                fromSearchBar = true,
+                fromSearchBar = true, searchBarClient = searchBarClient,
                 vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
                 onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog) }
         }

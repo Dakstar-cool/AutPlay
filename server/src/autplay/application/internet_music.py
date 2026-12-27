@@ -55,7 +55,7 @@ from autplay.application.acquisition_progress import (
 )
 from autplay.application.job_worker import JobExecutionContext, JobLeaseLost, JobResourceWait
 from autplay.application.music_library import MusicError, MusicLibraryService
-from autplay.application.search_bar import LABELS, Preview, search_tracks
+from autplay.application.search_bar import LABELS, Preview, original_cover_links, search_tracks
 from autplay.application.shared_acquisition import AGENT_PROVIDER, AgentRecording, SharedAcquisition
 from autplay.application.source_selection import ReleaseLookup, ranked_sources
 from autplay.application.subscription_release import ApprovedReleaseTrack
@@ -90,6 +90,7 @@ _DISCOVERY_FIELDS = frozenset(
     {
         "_search_source",
         "_search_art",
+        "_search_original",
         "_search_portrait",
         "_search_album",
         "_preview_of",
@@ -980,6 +981,13 @@ class InternetMusicService:
 
     @staticmethod
     def _search_view(row: InternetSearchRow) -> dict[str, Any]:
+        items = [
+            _display(item)
+            for item in row.candidates
+            if item.get("policy") in ACQUISITION_POLICIES
+            and not has_non_track_label(item.get("title"))
+        ]
+        links = original_cover_links(items)
         return {
             "contract_version": "internet-music-v1",
             "search_id": str(row.search_id),
@@ -988,14 +996,17 @@ class InternetMusicService:
                     key: LABELS.get(item.get("_search_source", ""), value)
                     if key == "provider" and value == AGENT_PROVIDER
                     else value
-                    for key, value in _display(item).items()
+                    for key, value in item.items()
                     if key not in _DISCOVERY_FIELDS
                     and key not in {"policy", "_recording_mbid", "_album", "cover_ref"}
                 }
                 | ({"has_cover": True} if "_search_art" in item else {})
-                for item in row.candidates
-                if item.get("policy") in ACQUISITION_POLICIES
-                and not has_non_track_label(item.get("title"))
+                | (
+                    {"original_cover_candidate_id": links[item["candidate_id"]]}
+                    if item["candidate_id"] in links
+                    else {}
+                )
+                for item in items
             ],
         }
 

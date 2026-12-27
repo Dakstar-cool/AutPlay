@@ -21,6 +21,7 @@ import app.autplay.application.recommendation.DecodedOfflinePack
 import app.autplay.application.recommendation.OfflineRecommendationRepository
 import app.autplay.application.recommendation.OkHttpRecommendationPackTransport
 import app.autplay.application.library.CoreProductRepository
+import app.autplay.application.server.InternetMetadataDiscoveryPort
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.social.OkHttpSocialPort
 import app.autplay.application.social.SocialRuntime
@@ -239,6 +240,14 @@ object AutPlayRuntime {
     /** Creates the bounded server-surface adapter for the active profile only. */
     suspend fun serverFeatures(context: Context, binding: ClientEventBinding): ServerFeatureRepository =
         serverFeatures(context, binding, applicationNonSecretSettingsStore(context.applicationContext).settings.first())
+
+    /** Construct only the local adapter. The transport still checks the binding before every request. */
+    internal suspend fun prepareSearchClient(
+        context: Context, binding: ClientEventBinding, settings: NonSecretSettings,
+    ): InternetMetadataDiscoveryPort {
+        checkActiveRequestBinding(context, binding, settings, "SERVER_PROFILE_NOT_ACTIVE")
+        return serverFeatures(context, binding, settings)
+    }
 
     suspend fun reconcileListeningSync(context: Context, binding: ClientEventBinding) {
         val settings = applicationNonSecretSettingsStore(context.applicationContext).settings.first()

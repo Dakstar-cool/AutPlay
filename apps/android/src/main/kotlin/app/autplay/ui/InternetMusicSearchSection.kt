@@ -1,5 +1,6 @@
 package app.autplay.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -30,19 +31,62 @@ import app.autplay.ui.downloads.progressPercent
 import app.autplay.ui.downloads.transferredSize
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 
 private data class InternetSourceRequestKey(val query: String, val request: Int, val kind: LibrarySearchKind,
-    val profile: String?, val user: String?, val device: String?, val contextId: String?, val fromSearchBar: Boolean)
+    val profile: String?, val user: String?, val device: String?, val contextId: String?, val fromSearchBar: Boolean,
+    val searchBarClient: SearchBarClient?)
+
+/** One remote image per candidate in this search. Never cache another row's fallback as its own art. */
+private class SearchCover(val candidateId: String) {
+    private val lock = Mutex()
+    var image by mutableStateOf<Bitmap?>(null)
+        private set
+    var missed by mutableStateOf<String?>(null)
+        private set
+
+    suspend fun load(
+        client: InternetMetadataDiscoveryPort,
+        slots: Semaphore,
+        visible: () -> Boolean,
+        receipt: () -> String,
+    ) {
+        while (image == null) {
+            // Gate admission on visibility. Scrolling cannot cancel a fetch already in progress.
+            snapshotFlow { visible() && missed != receipt() }.first { it }
+            lock.withLock {
+                // Both the original row and a version may be awaiting this same image.
+                if (image != null || missed == receipt() || !visible()) return@withLock
+                slots.withPermit {
+                    if (!visible()) return@withPermit
+                    val requested = receipt()
+                    image = try {
+                        val bytes = client.internetSearchCover(requested, candidateId)
+                        withContext(Dispatchers.Default) { bytes?.let { decodeCover(it, 262_144) } }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        null
+                    }
+                    // A missed preview can try once more when the final receipt arrives.
+                    if (image == null) missed = requested
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun InternetMusicSearchSection(query: String, request: Int, kind: LibrarySearchKind = LibrarySearchKind.All,
     catalogueContextId: String? = null, session: InternetMusicUiSession? = LocalInternetMusicSession.current,
     fromSearchBar: Boolean = false,
+    searchBarClient: SearchBarClient? = null,
     onCatalogueContextExpired: (() -> Unit)? = null,
     vaultTracks: List<VaultSearchUiItem> = emptyList(),
     onPlayVault: ((String) -> Unit)? = null,
@@ -54,12 +98,15 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         return
     }
     val context = LocalContext.current
-    val settings by remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
-    val profile = if (session != null) session.binding?.serverProfileId else settings?.activeServerProfileId
-    val user = if (session != null) session.binding?.userId else settings?.activeUserId
-    val device = if (session != null) session.binding?.deviceId else settings?.deviceId
+    val settings = if (session == null && searchBarClient == null) {
+        remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null).value
+    } else null
+    val binding = if (session != null) session.binding else searchBarClient?.binding
+    val profile = binding?.serverProfileId ?: settings?.activeServerProfileId
+    val user = binding?.userId ?: settings?.activeUserId
+    val device = binding?.deviceId ?: settings?.deviceId
     val key = InternetSourceRequestKey(query.trim().take(200), request, kind, profile?.value, user?.value, device?.value,
-        catalogueContextId, fromSearchBar && catalogueContextId == null)
+        catalogueContextId, fromSearchBar && catalogueContextId == null, searchBarClient)
     val currentKey by rememberUpdatedState(key)
     val searchSession = remember(key) { InternetSourceSearchSession(key.query, catalogueContextId) }
     var attempt by remember(key) { mutableStateOf(searchSession.current) }
@@ -82,7 +129,8 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         if (profile == null || user == null || device == null || request == 0 || key.query.isBlank()) return@LaunchedEffect
         loading = true
         try {
-            val client = session?.client ?: AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
+            val client = session?.client ?: searchBarClient?.get()
+                ?: AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
             fun accept(page: InternetMusicSearch) {
                 if (currentKey == key && searchSession.accepts(expectedAttempt)) {
                     coverClient = client
@@ -122,6 +170,8 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         }
         result?.let { search ->
             val coverSlots = remember(key, search.id) { Semaphore(4) }
+            // Rows in one search share artwork. Changing the owner or search drops this map.
+            val covers = remember(key, search.id) { mutableMapOf<String, SearchCover>() }
             val client = coverClient
             search.candidates.forEach { candidate ->
                 if (!search.complete && candidate.actionSearchId == null) {
@@ -168,36 +218,32 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                     val local = rememberTrackArtwork(vaultTrack?.localTrackId)
                     var visible by remember { mutableStateOf(false) }
                     val latestReceipt by rememberUpdatedState(receipt)
-                    var image by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-                    var missed by remember { mutableStateOf<String?>(null) }
-                    val finished = image != null || missed == receipt
-                    val wantsCover = local == null && key.fromSearchBar && candidate.hasCover && client != null
-                    // Visibility controls admission, never the lifetime of an admitted fetch.
-                    // The surrounding row key still cancels work on candidate or owner changes.
-                    LaunchedEffect(client, wantsCover) {
-                        if (!wantsCover || client == null) return@LaunchedEffect
-                        while (image == null) {
-                            snapshotFlow { visible && missed != latestReceipt }.first { it }
-                            coverSlots.withPermit {
-                                if (!visible) return@withPermit
-                                val requested = latestReceipt
-                                try {
-                                    val bytes = client.internetSearchCover(requested, candidate.id)
-                                    image = withContext(Dispatchers.Default) { bytes?.let { decodeCover(it, 262_144) } }
-                                } catch (cancel: CancellationException) {
-                                    throw cancel
-                                } catch (_: Exception) {
-                                    // Missing artwork must never fail the search itself.
-                                }
-                                // A missed preview can try once more when the final receipt arrives.
-                                if (image == null) missed = requested
-                            }
+                    val own = covers.getOrPut(candidate.id) { SearchCover(candidate.id) }
+                    val canLoad = local == null && key.fromSearchBar && client != null
+                    val wantsCover = canLoad && candidate.hasCover
+                    if (client != null && wantsCover) {
+                        LaunchedEffect(client, own) {
+                            own.load(client, coverSlots, { visible }) { latestReceipt }
                         }
                     }
+                    // Only the final page can attest a relationship. A reference supplies artwork
+                    // only, never the displayed track, download receipt or Vault match.
+                    val original = candidate.originalCoverCandidateId?.takeIf { id ->
+                        search.complete && canLoad && own.image == null && (!wantsCover || own.missed == receipt) &&
+                            id != candidate.id && search.candidates.any { it.id == id && it.hasCover }
+                    }?.let { id -> covers.getOrPut(id) { SearchCover(id) } }
+                    if (original != null && client != null) {
+                        LaunchedEffect(client, original) {
+                            original.load(client, coverSlots, { visible }) { search.id }
+                        }
+                    }
+                    val originalImage = original?.image
                     val coverState = when {
-                        local != null || image != null -> "ready"
-                        !wantsCover || finished -> "missing"
-                        else -> "pending"
+                        local != null || own.image != null -> "ready"
+                        originalImage != null -> "original"
+                        original != null && original.missed != search.id -> "pending"
+                        wantsCover && own.missed != receipt -> "pending"
+                        else -> "missing"
                     }
                     val acquiredId = work.localTrackId
                     fun acquire(download: Boolean) {
@@ -221,7 +267,8 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                         title = candidate.title,
                         artist = candidate.artist,
                         trackId = null,
-                        searchArtwork = local ?: rememberArtworkPainter(image),
+                        searchArtwork = local ?: rememberArtworkPainter(own.image ?: originalImage),
+                        usesOriginalCover = originalImage != null,
                         onPlay = play,
                         detail = listOfNotNull(candidate.provider, duration, status,
                             transfer?.let { it.fraction?.let { fraction -> progressPercent(fraction) } ?: transferredSize(it) }

@@ -12,12 +12,13 @@ import time
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from .providers.base import HTTP_SOURCES
 from .search_artwork import register
@@ -28,11 +29,26 @@ type Row = dict[str, str | int]
 type Raw = tuple[object, object, object, object]
 
 
-def _hitmo(query: str, deadline: float) -> Iterator[Raw]:
+@contextmanager
+def _borrow_https(session: requests.Session, adapter: HTTPAdapter | None) -> Iterator[None]:
+    """Keep cookies and request state local. The inbox owns only the connection pool."""
+    if adapter is None:
+        yield
+        return
+    original = session.adapters["https://"]
+    session.mount("https://", adapter)
+    try:
+        yield
+    finally:
+        # Session.close() must release its own adapters, never the borrowed one.
+        session.mount("https://", original)
+
+
+def _hitmo(query: str, deadline: float, adapter: HTTPAdapter | None) -> Iterator[Raw]:
     from .providers._hitmo_search import SearchClient
     from .providers.hitmo import _MODERN_SITES
 
-    with closing(SearchClient()) as client:
+    with closing(SearchClient()) as client, _borrow_https(client.session, adapter):
         for site in _MODERN_SITES:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -351,14 +367,15 @@ def _records(
     deadline: float,
     soundcloud: SoundCloudSearchClient | None = None,
     bandcamp: BandcampDetails | None = None,
+    adapter: HTTPAdapter | None = None,
 ) -> Iterator[Raw]:
     if name == "hitmo":
-        yield from _hitmo(query, deadline)
+        yield from _hitmo(query, deadline, adapter)
     elif name in HTTP_SOURCES:
         from .providers.direct_http import DirectHttpProvider
 
         provider = DirectHttpProvider(name, rights_confirmed=True)
-        with requests.Session() as client:
+        with requests.Session() as client, _borrow_https(client, adapter):
             client.trust_env = False
             client.headers.update({"User-Agent": "AutPlay/1.1.8", "Accept-Encoding": "identity"})
             page = provider.search_page(client, query, deadline)
@@ -411,6 +428,7 @@ def lookup(
     deadline: float,
     soundcloud: SoundCloudSearchClient | None = None,
     bandcamp: BandcampDetails | None = None,
+    adapter: HTTPAdapter | None = None,
 ) -> list[Row]:
     """The inbox checks the current operator grant before dispatching each source."""
     rows: list[Row] = []
@@ -419,7 +437,7 @@ def lookup(
     # Keep a partial reply if a later record fails. Provider exceptions can contain URLs.
     with suppress(Exception):
         for artist, title, seconds, image in _records(
-            name, query, env, deadline, soundcloud, bandcamp
+            name, query, env, deadline, soundcloud, bandcamp, adapter
         ):
             if time.monotonic() >= deadline or len(rows) >= LIMIT:
                 break

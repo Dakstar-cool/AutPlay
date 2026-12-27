@@ -46,6 +46,63 @@ def _display_title(title: str) -> str:
     return title
 
 
+def _credit(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def _derived_from(artist: str, title: str, original: dict[str, Any]) -> bool:
+    """Only explicit version captions. Never infer a work from the query or duration."""
+    by, song = _credit(original["artist"]), _credit(original["title"])
+    if artist in {f"{by} tribute", f"{song} {by} tribute", f"tribute to {by}"}:
+        return title == song
+    # Another performer must credit the original artist *and* song in full.
+    credit = song if artist == by else f"{by} {song}"
+    if not title.startswith(credit):
+        return False
+    tail = title[len(credit) :]
+    if not tail.startswith((" ", "(")):
+        return False
+    label = tail.strip().removesuffix(" (europa plus)")
+    bracketed = re.fullmatch(r"\(([^()]{1,96})\)", label)
+    if bracketed:
+        label = bracketed[1].strip()
+    if re.search(r"\b(?:vs|mashup|medley|feat|ft)\b|[+|/]", label):
+        return False
+    if re.fullmatch(
+        r"demo|piano|instrumental|acoustic|karaoke|extended outro|(?:pt\.?|part) [0-9]{1,2}",
+        label,
+    ):
+        return True
+    return bool(
+        bracketed
+        and re.fullmatch(
+            r"(?:.+ )?(?:remix|mix|ремикс|cover|кавер)|(?:.+ )?cover by .+|live(?: .+)?",
+            label,
+        )
+    )
+
+
+def original_cover_links(items: list[dict[str, Any]]) -> dict[str, str]:
+    """Link to an earlier, confirmed result on this page, after receipt IDs settle."""
+    originals = [row for row in items if row.get("_search_original") is True]
+    if not originals:
+        return {}
+    links = {}
+    seen: set[str] = set()
+    for item in items:
+        identity = item["candidate_id"]
+        if item.get("_search_original") is True:
+            seen.add(identity)
+        elif "_search_art" in item and item["duration_ms"] > _FRAGMENT_MAX_MS:
+            artist, title = _credit(item["artist"]), _credit(item["title"])
+            matches = [
+                row["candidate_id"] for row in originals if _derived_from(artist, title, row)
+            ]
+            if len(matches) == 1 and matches[0] in seen and identity != matches[0]:
+                links[identity] = matches[0]
+    return links
+
+
 def _reference(durations: _Durations, releases: set[int]) -> int | None:
     """Prefer a structured release. Break ambiguity only with independent catalogues."""
     options = releases or set().union(*durations.values())
@@ -110,6 +167,7 @@ def ranked_tracks(
     versions: dict[_Edition, _Durations] = {}
     songs: dict[str, set[str]] = {}
     pictures: dict[_Edition, list[tuple[str, str, AgentRecording]]] = {}
+    linked: set[tuple[str, str, int, str]] = set()
     durations: dict[_Edition, _Durations] = {}
     releases: dict[_Edition, set[int]] = {}
     for source_index, source in enumerate(LABELS):
@@ -168,6 +226,8 @@ def ranked_tracks(
                 pictures.setdefault(parsed.edition(item.artist, item.title), []).append(
                     (source, ref, item)
                 )
+                if source == "yt_dlp" and row.get("_linked") is True and item.album:
+                    linked.add((_credit(item.artist), _credit(item.title), item.duration_ms, ref))
                 album_hint = row.get("cover_album")
                 if (
                     source == "bandcamp"
@@ -376,6 +436,22 @@ def ranked_tracks(
                 )
             ):
                 results[-1]["_search_art"] = refs
+                # Only a plain release corroborated by another permitted catalogue.
+                # Its picture stays on this row, never in the cover refs of a version.
+                if (
+                    not preview
+                    and not group_key[2]
+                    and item.duration_ms > _FRAGMENT_MAX_MS
+                    and (length := references.get(group_key)) is not None
+                    and (_credit(item.artist), _credit(item.title), length, refs.get("yt_dlp", ""))
+                    in linked
+                    and abs(length - item.duration_ms) <= _TOLERANCE_MS
+                    and any(
+                        site != "yt_dlp" and any(abs(ms - length) <= _TOLERANCE_MS for ms in times)
+                        for site, times in durations[group_key].items()
+                    )
+                ):
+                    results[-1]["_search_original"] = True
                 if source == "bandcamp" and (
                     album_hint := cover_albums.get((item.request_id.hex, refs.get("bandcamp", "")))
                 ):

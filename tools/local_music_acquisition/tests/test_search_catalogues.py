@@ -44,6 +44,48 @@ def test_hitmo_metadata_excludes_unidentified_versions(monkeypatch: pytest.Monke
     search.assert_called_once()
 
 
+def test_inbox_reuses_only_https_connections_between_different_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from local_music_acquisition.providers.base import HTTP_PRIORITY
+
+    visits: list[tuple[requests.Session, object, bool]] = []
+
+    def request(
+        session: requests.Session, method: str, url: str, **kwargs: object
+    ) -> requests.Response:
+        visits.append((session, session.get_adapter(url), bool(session.cookies)))
+        session.cookies.set("fixture", "private")
+        # A refusal must stop the lookup, including Hitmo's alternate origin.
+        response = MagicMock(spec=requests.Response)
+        response.__enter__.return_value = response
+        response.status_code = 403 if len(visits) % 2 else 429
+        return response
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    inbox = SearchInbox(tmp_path, [*HTTP_PRIORITY, "soundcloud"], {}, write_json)
+    assert set(inbox._https) == set(HTTP_PRIORITY)
+    closed = []
+    for site, adapter in inbox._https.items():
+        close = Mock(wraps=adapter.close)
+        monkeypatch.setattr(adapter, "close", close)
+        closed.append(close)
+        for query in ("Original", "Second"):
+            assert inbox._lookup(site, query, time.monotonic() + 4) == []
+        assert [pool for _, pool, _ in visits[-2:]] == [adapter, adapter]
+        close.assert_not_called()
+    assert len(visits) == 2 * len(HTTP_PRIORITY)
+    assert len({pool for _, pool, _ in visits}) == len(HTTP_PRIORITY)
+    assert len({session for session, _, _ in visits}) == len(visits)
+    assert all(not cookies and not session.trust_env for session, _, cookies in visits)
+    assert all(session.adapters["https://"] is not pool for session, pool, _ in visits)
+    stop = threading.Event()
+    stop.set()
+    inbox.run(stop)
+    for close in closed:
+        close.assert_called_once_with()
+
+
 def test_jamendo_and_yandex_metadata(monkeypatch: pytest.MonkeyPatch, network: Mock) -> None:
     from local_music_acquisition.providers import jamendo, yandex_provider
 
