@@ -72,6 +72,7 @@ from autplay.ports.jobs import EnqueueJob
 from autplay.ports.track_metadata import PlaybackWindow, TrackLoudness
 
 METADATA_JOB = JobKey("music.metadata.enrich", 1)
+METADATA_DISCOVERY_BATCH = 10
 # Independent of AUDIO_MOOD_VERSION. Updating mood analysis must not trigger a library sweep.
 METADATA_ENRICHMENT_VERSION = 3
 
@@ -656,7 +657,9 @@ class TrackMetadataService:
             "next_cursor": str(rows[limit - 1][0].user_track_ref_id) if len(rows) > limit else None,
         }
 
-    def enqueue_missing(self, owner_id: UUID | None = None, *, limit: int = 30) -> int:
+    def enqueue_missing(
+        self, owner_id: UUID | None = None, *, limit: int = METADATA_DISCOVERY_BATCH
+    ) -> int:
         # Repeated bounded sweep also observes imports from older acquisition workers.
         self.reconcile_finished(owner_id)
         document = TrackMetadataRow.document
@@ -731,7 +734,7 @@ class TrackMetadataService:
                         UserTrackRefRow.user_track_ref_id, UserTrackRefRow.user_id
                     )
                     .order_by(UserTrackRefRow.created_at.desc())
-                    .limit(max(1, min(limit, 100)))
+                    .limit(max(1, min(limit, METADATA_DISCOVERY_BATCH)))
                 )
             )
         count = 0

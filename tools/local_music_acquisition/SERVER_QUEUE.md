@@ -97,9 +97,10 @@ artist/title/album, размером, полным SHA-256 и источнико
 
 ## Проверка зависимостей
 
-Добавьте `--check-runtime` к команде запуска: она выведет наличие ffmpeg/ffprobe, версию Node,
-состояние файлов настройки и включённые источники, без скачивания и вывода секретов. Это
-локальная проверка, не доказательство доступности внешнего сервиса.
+Добавьте `--check-runtime` к команде очереди. Проверьте в JSON поле `runtime` для ffmpeg,
+ffprobe, Node, файлов доступа и Xray, а также `queue_sources` и `source_order`.
+Код выхода 0 возможен при отсутствии зависимости. Доступность сервисов по сети и права
+на конкретные записи проверяются отдельно.
 
 В Docker закреплён Node.js 22: [yt-dlp требует поддерживаемый JavaScript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
 В прежнем серверном окружении Node 20 не подходил. Шаблон службы пока сохраняет `--disable-yt-dlp`,
@@ -160,9 +161,49 @@ SoundCloud сравнивает доступные форматы подходя
 проверенного каталога длительностей. Задания дискографии уже содержат длительность.
 Допуск — две секунды. Подробнее в [описании проверки записей](README.md#hitmo-с-резервным-soundcloud).
 
+## Агент общей очереди
+
+На хосте агента используйте Python 3.12–3.14 и uv 0.12.3. В архиве оператора есть
+[pyproject.toml](pyproject.toml), [uv.lock](uv.lock), исходники и [сценарий запуска](docker/run-queue.sh).
+Подготовьте окружение по `uv.lock` на целевом хосте. Не копируйте `.venv` или
+`site-packages` из образа либо с другой машины. Для поиска Jamendo нужен curl.
+Из корня распакованного архива перейдите в каталог модуля и проверьте импорты.
+
+```sh
+cd tools/local_music_acquisition
+uv run --frozen python - <<'PY'
+import mutagen, requests, socks, yt_dlp
+from local_music_acquisition import admin_agent, search_artwork, search_catalogues, search_inbox
+PY
+```
+
+Для внешней обёртки повторите проверку её интерпретатором с теми же путями импорта.
+При ошибке исправьте окружение до запуска. Сверьте `ACQUISITION_IMAGE` с проверенным
+образом загрузчика и установленный `run-queue.sh` с версией из архива.
+В [окружении оператора](../../docs/operations/SHARED_ACQUISITION.md#права-источников)
+укажите только действующие разрешения. Флаг включения источника и запись о нём
+в сообщении агента сами по себе права на загрузку не дают.
+
+Запускайте один агент на каталог управления. В примере для того же окружения
+подставьте действующие абсолютные пути оператора.
+
+```sh
+uv run --frozen local-music-acquire-admin-agent \
+  --control-root /srv/autplay/operator/acquisition-control \
+  --queue-root /srv/autplay/operator/acquisition/web-queues \
+  --output-dir /srv/autplay/music-downloads-v2 \
+  --launcher /usr/local/lib/autplay-acquisition/run-queue.sh
+```
+
+Папка управления должна совпадать с `AUTPLAY_RUNTIME_ACQUISITION_CONTROL_ROOT` на хосте.
+Мосту нужен доступ на чтение к результатам. Пример `music-downloads-v2` не входит
+в восемь корней [автоочистки Sona](../ACQUISITION_VAULT_BRIDGE.md#automatic-handoff-on-sona).
+Для неё выберите уже обслуживаемый каталог, сохранив права и владельца.
+
 ## Linux / Docker / systemd
 
-Из каталога модуля:
+Для сборки и проверок из полного репозитория перейдите в каталог модуля.
+Этап `checks` использует тесты, которых нет в архиве оператора.
 
 ```sh
 docker build --target checks -f docker/Dockerfile -t autplay-acquisition:checks .
@@ -172,7 +213,9 @@ docker build --target runtime -f docker/Dockerfile -t autplay-acquisition:queue-
 Базовые образы закреплены digest, Python-зависимости — `uv.lock`. В рабочем образе
 нет Chromium. Firefox используется только на этапе проверок. Образ не содержит базу AutPlay, музыку или реальные секреты.
 
-Служба `docker/autplay-acquisition.service` запускает изолированный контейнер с read-only root,
+[Служба для отдельного плейлиста](docker/autplay-acquisition.service) запускает
+контейнер очереди напрямую. Не запускайте её одновременно с агентом на одном каталоге
+результатов. Контейнер работает с read-only root,
 непривилегированным UID/GID, ограничением CPU/RAM/PID и временной папкой. По умолчанию действует
 штатный профиль seccomp Docker. Для собственного профиля укажите путь в `ACQUISITION_SECCOMP`.
 
@@ -348,32 +391,32 @@ raw child output are absent from diagnostics. The existing Xray config is never
 printed, copied into the image or rewritten. `--check-runtime` checks file
 availability without starting Xray or making network requests.
 
-The Docker launcher and systemd environment file accept:
+В проверенном профиле QA на Sona для очереди включены четыре маршрута.
+Укажите действующие пути к Xray в окружении запуска.
 
 ```ini
-ACQUISITION_PROXY_PROVIDERS=soundcloud,bandcamp
+ACQUISITION_PROXY_PROVIDERS=yt_dlp,soundcloud,bandcamp,jamendo
 ACQUISITION_XRAY_BINARY=/usr/local/bin/xray
 ACQUISITION_XRAY_CONFIG=/path/to/existing/xray-client.json
 ACQUISITION_XRAY_PROXY_URL=socks5h://127.0.0.1:10808
 ACQUISITION_XRAY_STARTUP_TIMEOUT=15
 ACQUISITION_XRAY_IDLE_TIMEOUT=60
 ACQUISITION_XRAY_STOP_TIMEOUT=5
-ACQUISITION_ENABLE_SOUNDCLOUD=1
-ACQUISITION_ENABLE_BANDCAMP=1
 ```
 
-For YouTube add `yt_dlp` to the list and set `ACQUISITION_ENABLE_YOUTUBE=1`.
-For Jamendo add `jamendo` (CLI option `--jamendo-requires-proxy`) to route
-only the authorized file transfer. The API requests and client ID stay on
-the direct connection. For example, the Sona QA profile uses
-`ACQUISITION_PROXY_PROVIDERS=yt_dlp,soundcloud,jamendo` with direct Bandcamp.
-The existing source rights flags remain required. `ACQUISITION_XRAY_ASSETS` may
-point to an existing directory with geo assets if the config uses them.
-Binary, config and assets are mounted read-only. The existing container UID must
-be able to execute the binary and read the protected config. File-based Xray log
-destinations must be disabled in the supplied config or point to writable tmpfs.
-Xray runs inside the downloader container, so its `127.0.0.1:10808` is in the same
-network namespace as providers; no host networking or port publication is needed.
+Для каждого разрешённого источника отдельно проверьте его включение. Сохраните
+`ACQUISITION_SOUNDCLOUD_CLIENT_ID` и `ACQUISITION_JAMENDO_ID` с путями к защищённым
+файлам клиентов. В очереди Jamendo параметр `--jamendo-requires-proxy` направляет
+через прокси только загрузку разрешённого файла после повторной проверки права.
+API каталога Jamendo работает напрямую. Для обложек интернет-поиска на хосте
+прокси обязателен для перечисленных источников, включая Jamendo.
+
+Если конфигурации нужны геоданные, укажите каталог в `ACQUISITION_XRAY_ASSETS`.
+Загрузчик подключает файлы только для чтения. Проверьте, что его UID может выполнить
+Xray и прочитать конфигурацию. Отключите запись журналов в файлы либо направьте их
+во временный каталог tmpfs. Адрес `127.0.0.1:10808` в контейнере очереди доступен
+его процессам без публикации порта. Для [поиска на хосте](../../docs/operations/SHARED_ACQUISITION.md#миниатюры-в-интернет-выдаче)
+проверьте отдельный локальный адрес прокси.
 
 During deployment, retire only the old manually managed SOCKS client and its
 startup mechanism, if any. A separate Xray server may use another config and must

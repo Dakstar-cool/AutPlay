@@ -1,7 +1,9 @@
 """Provider metadata fixtures. No network, credentials or media."""
 
+import base64
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -10,9 +12,11 @@ from uuid import uuid4
 import pytest
 import requests
 
+from local_music_acquisition import search_artwork, search_catalogues
 from local_music_acquisition.queue_store import read_json, write_json
 from local_music_acquisition.search_catalogues import lookup
 from local_music_acquisition.search_inbox import SearchInbox
+from local_music_acquisition.xray import XrayError
 
 ROW = {"artist": "Fixture", "title": "Original", "duration_ms": 175000}
 
@@ -60,6 +64,85 @@ def test_jamendo_and_yandex_metadata(monkeypatch, network):
     ]
     client.search.assert_called_once_with("Original", nocorrect=True, type_="track", page=0)
     network.assert_not_called()
+
+
+@pytest.fixture
+def managed_inbox(tmp_path):
+    config = tmp_path / "xray.json"
+    write_json(config, {"inbounds": [{"listen": "127.0.0.1", "port": 10808, "protocol": "socks"}]})
+    env = {
+        "ACQUISITION_MANAGED_SEARCH_PROXY": "1",
+        "ACQUISITION_PROXY_PROVIDERS": "yt_dlp,soundcloud,bandcamp,jamendo",
+        "ACQUISITION_XRAY_BINARY": str(tmp_path / "unused"),
+        "ACQUISITION_XRAY_CONFIG": str(config),
+        "ACQUISITION_XRAY_PROXY_URL": "socks5h://127.0.0.1:10808",
+        "ACQUISITION_JAMENDO_ID": str(tmp_path / "fixture"),
+    }
+    inbox = SearchInbox(tmp_path, ["jamendo", "soundcloud", "bandcamp"], env, write_json)
+    inbox.root.mkdir()
+    return inbox
+
+
+def test_jamendo_search_survives_managed_proxy_start_failure(managed_inbox, monkeypatch, network):
+    from local_music_acquisition.providers import jamendo
+
+    inbox = managed_inbox
+    start = Mock(side_effect=XrayError("xray_start_failed"))
+    monkeypatch.setattr(inbox.transport, "_start_locked", start)
+    transport = Mock()
+    monkeypatch.setattr(jamendo, "CurlTransport", transport)
+    track = SimpleNamespace(artist="Fixture", title="Original", duration_seconds=175)
+    monkeypatch.setattr(jamendo, "search_tracks", Mock(return_value=[track]))
+    soundcloud, bandcamp = Mock(), Mock()
+    monkeypatch.setattr(search_catalogues, "_soundcloud", soundcloud)
+    monkeypatch.setattr(search_catalogues, "_bandcamp", bandcamp)
+    query = inbox.root / f"{uuid4()}.query"
+    write_json(
+        query,
+        dict(version=1, sources=inbox.sources, query="Fixture", expires=time.time() + 5),
+    )
+    with ThreadPoolExecutor(3) as pool:
+        inbox.poll(pool)
+    assert read_json(query.with_suffix(".reply"))["results"] == {"jamendo": [ROW]}
+    transport.assert_called_once()
+    assert "media_route" not in transport.call_args.kwargs
+    assert start.call_count == 2
+    soundcloud.assert_not_called()
+    bandcamp.assert_not_called()
+    network.assert_not_called()
+
+
+def test_jamendo_cover_still_requires_its_managed_proxy(managed_inbox, monkeypatch, network):
+    inbox = managed_inbox
+    ref = search_artwork.register("jamendo", "https://usercontent.jamendo.com/?type=album&id=9")
+    assert ref
+    cover = inbox.root / f"{uuid4()}.cover"
+    write_json(cover, dict(version=1, source="jamendo", ref=ref, expires=time.time() + 5))
+    lease = Mock(side_effect=XrayError("xray_start_failed"))
+    monkeypatch.setattr(inbox.transport, "lease", lease)
+    inbox._cover(cover)
+    lease.assert_called_once()
+    assert read_json(cover.with_suffix(".thumb"))["data"] == ""
+    network.assert_not_called()
+
+    proxy = inbox.env["ACQUISITION_XRAY_PROXY_URL"]
+    lease.side_effect = None
+    lease.return_value = nullcontext(proxy)
+    session = MagicMock()
+    client = session.return_value.__enter__.return_value
+    client.proxies = {}
+    response = client.get.return_value.__enter__.return_value
+    response.status_code = 200
+    response.headers = {"Content-Type": "image/png"}
+    image = b"\x89PNG\r\n\x1a\nfixture"
+    response.iter_content.return_value = [image]
+    monkeypatch.setattr(search_artwork.requests, "Session", session)
+    inbox._cover(cover)
+    assert lease.call_count == 2
+    assert base64.b64decode(read_json(cover.with_suffix(".thumb"))["data"]) == image
+    assert client.trust_env is False and client.proxies == {"https": proxy}
+    client.get.assert_called_once()
+    assert not client.get.call_args.kwargs["allow_redirects"]
 
 
 def test_soundcloud_stays_flat_and_skips_previews(monkeypatch, tmp_path):

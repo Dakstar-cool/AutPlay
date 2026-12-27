@@ -98,8 +98,10 @@ SELECT state, count(*) FROM jobs.job
 SELECT count(*) FROM library.metadata_execution WHERE closed_at IS NULL;
 ```
 
-The worker sweeps missing metadata in batches of at most 100 and handles one job at a
-time. Compare job completions with `READY`, `REVIEW`, `NOT_FOUND`, `RETRY` and `FAILED`
+Each worker sweep and each `POST /music/metadata/backfill` request checks at most
+10 eligible tracks for missing jobs. A request only considers the authenticated
+owner's library. Later sweeps pick up remaining tracks. The worker handles one job
+at a time. Compare job completions with `READY`, `REVIEW`, `NOT_FOUND`, `RETRY` and `FAILED`
 movement and inspect only sanitized error-code aggregates. Previously failed jobs
 need their own diagnosis and authorized requeue path; starting this worker does not
 silently requeue them. Stop the service with `docker compose ... stop metadata-worker`

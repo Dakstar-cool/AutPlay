@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -154,6 +155,50 @@ def test_docker_launcher_mounts_existing_xray_without_host_network(tmp_path, cpu
     assert "--network" not in args and "--privileged" not in args
     assert "--cap-add" not in args and "--cap-drop" in args
     assert f"seccomp={tmp_path / 'seccomp.json'}" in args
+
+
+def test_queue_launcher_keeps_four_proxy_routes_and_soundcloud_client(tmp_path):
+    script = Path(__file__).parents[1] / "docker" / "run-queue.sh"
+    # Restrict PATH to the capture stub and the file utilities used by the launcher.
+    for tool in ("realpath", "mkdir"):
+        (tmp_path / tool).symlink_to(shutil.which(tool))
+    docker = tmp_path / "docker"
+    docker.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    docker.chmod(0o700)
+    for name in ("tracks", "config", "soundcloud", "jamendo"):
+        (tmp_path / name).write_text("fixture")
+    env = {
+        "PATH": str(tmp_path),
+        "ACQUISITION_IMAGE": "test-image",
+        "ACQUISITION_UID": "1000",
+        "ACQUISITION_GID": "1000",
+        "ACQUISITION_XRAY_BINARY": sys.executable,
+        "ACQUISITION_XRAY_CONFIG": str(tmp_path / "config"),
+        "ACQUISITION_ENABLE_YOUTUBE": "1",
+        "ACQUISITION_ENABLE_SOUNDCLOUD": "1",
+        "ACQUISITION_ENABLE_BANDCAMP": "1",
+        "ACQUISITION_PROXY_PROVIDERS": "yt_dlp,soundcloud,bandcamp,jamendo",
+        "ACQUISITION_SOUNDCLOUD_CLIENT_ID": str(tmp_path / "soundcloud"),
+        "ACQUISITION_JAMENDO_ID": str(tmp_path / "jamendo"),
+    }
+    args = subprocess.check_output(
+        ["/bin/bash", script, tmp_path / "tracks", tmp_path / "queue", tmp_path / "music"],
+        text=True,
+        env=env,
+        timeout=5,
+    ).splitlines()
+    providers = ("yt-dlp", "soundcloud", "bandcamp", "jamendo")
+    assert [a for a in args if a.endswith("-requires-proxy")] == [
+        f"--{name}-requires-proxy" for name in providers
+    ]
+    assert "--enable-soundcloud" in args and "--enable-bandcamp" in args
+    assert "--disable-yt-dlp" not in args and "--disable-jamendo" not in args
+    for name in ("soundcloud", "jamendo"):
+        client = f"/run/secrets/{name}-client-id"
+        option = f"--{name}-client-id-file"
+        assert args.count(option) == 1 and args[args.index(option) + 1] == client
+        assert f"type=bind,src={(tmp_path / name).resolve()},dst={client},readonly" in args
+    assert "fixture" not in args
 
 
 def test_http_queue_without_browser_profile(tmp_path):

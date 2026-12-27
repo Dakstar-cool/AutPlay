@@ -93,14 +93,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if namespace.once:
             if not process_stop.is_set():
-                service.enqueue_missing(limit=10)
+                service.enqueue_missing()
             if not process_stop.is_set():
                 worker.run_once()
         else:
             run_cpu_worker(
                 worker,
                 process_stop,
-                discovery_dispatch=lambda: service.enqueue_missing(limit=10),
+                discovery_dispatch=service.enqueue_missing,
                 cleanup_interval=timedelta(minutes=5),
             )
     except (DeletionEvidenceError, TrainingConsentEvidenceError) as privacy_error:

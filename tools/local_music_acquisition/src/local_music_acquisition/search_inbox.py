@@ -11,7 +11,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from uuid import UUID
 
@@ -82,7 +82,9 @@ class SearchInbox:
             old = self.pages.get(key)
             if old and time.monotonic() < old[0]:
                 return [dict(row) for row in old[1]]
-        with self._transport(site):
+        # Jamendo catalogue requests carry a client ID and always go direct.
+        # Artwork has its own proxy policy in _cover.
+        with nullcontext() if site == "jamendo" else self._transport(site):
             rows = lookup(site, query, self.env, deadline)
         if rows and time.monotonic() < deadline:
             with self.cache_lock:

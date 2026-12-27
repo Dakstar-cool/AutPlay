@@ -14,6 +14,7 @@ from autplay.domain.dispatch import (
     ingest_priority,
     observe,
 )
+from autplay.domain.dispatch_control import Control
 from autplay.runtime import dispatch_monitor
 from autplay.runtime.dispatch_monitor import DispatchMonitor, audio_window, stall
 from autplay.runtime.worker_health import CgroupWorkerSampler, catalog_bulk_slots
@@ -68,6 +69,37 @@ def test_zero_is_distinguishable_from_missing_and_aggregate_windows_expire(tmp_p
     assert stall(tmp_path, "io") is None
     (tmp_path / "io.pressure").write_text("some avg10=0.00 avg60=2.50 avg300=0.00 total=40")
     assert stall(tmp_path, "io") == 0
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        "avg10=97.00 avg10=0.00",
+        "avg10=0.00 avg10=97.00",
+        "avg10=0.00 avg10=0.00",
+        "avg10=0.00 avg60=2.50 avg60=3.00",
+        "avg10=0.00\nsome avg10=97.00",
+        "avg10=0.00" + " " * 512 + "avg10=97.00",
+    ],
+    ids=["high-low", "low-high", "same-value", "other-key", "second-some", "past-read-limit"],
+)
+def test_ambiguous_psi_breaks_recovery(tmp_path: Path, fields: str) -> None:
+    (tmp_path / "io.pressure").write_text(f"some {fields} total=40\n", encoding="ascii")
+    sample = replace(LIGHT, sampled_at=160, io_stall_percent=stall(tmp_path, "io"))
+    assert sample.io_stall_percent is None
+    assert observe(PROFILE, sample, 160).reason == "missing"
+    state = Control(applied="B", checked=160, sample=130, evaluated=130, deadline=190, stable=2)
+    decision = state.evaluate(sample, 160, reconciled=True)
+    assert (decision.requested, decision.reason, decision.stable) == ("B", "missing", 0)
+
+
+def test_psi_full_line_is_separate_from_some(tmp_path: Path) -> None:
+    (tmp_path / "io.pressure").write_text(
+        "some avg10=97.00 avg60=2.50 avg300=0.00 total=40\n"
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        encoding="ascii",
+    )
+    assert stall(tmp_path, "io") == 97
 
 
 def test_only_explicit_cold_windows_change_the_overload_boundary(tmp_path: Path) -> None:
