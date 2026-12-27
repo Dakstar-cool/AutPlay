@@ -625,6 +625,9 @@ class AcquisitionAgent:
     @staticmethod
     def _write_control_json(path: Path, value: object) -> None:
         """Publish status readable by the API's shared private Unix group."""
+        # A reply expires in seconds and cannot be consumed after a restart.
+        # Keep atomic visibility. All durable control records still sync to disk.
+        transient = path.parent.name == "search" and path.suffix in {".reply", ".thumb"}
         descriptor, name = tempfile.mkstemp(prefix=".acquisition-", dir=path.parent)
         temporary = Path(name)
         try:
@@ -634,9 +637,11 @@ class AcquisitionAgent:
                 json.dump(value, handle, ensure_ascii=False, sort_keys=True)
                 handle.write("\n")
                 handle.flush()
-                os.fsync(handle.fileno())
+                if not transient:
+                    os.fsync(handle.fileno())
             os.replace(temporary, path)
-            sync_directory(path.parent)
+            if not transient:
+                sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
 

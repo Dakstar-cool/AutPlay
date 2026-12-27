@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -55,6 +56,7 @@ class Result:
     title: str
     seconds: int
     href: str = field(repr=False)
+    image: str | None = field(default=None, repr=False, compare=False)
 
 
 def _identity(value: str) -> str:
@@ -143,6 +145,7 @@ class SearchPage(HTMLParser):
         self.labels: dict[str, list[str]] = {}
         self.links: list[str] = []
         self.rows: list[Result] = []
+        self.image: str | None = None
         self.seen = 0
         self.empty = False
         self.form = False
@@ -160,6 +163,13 @@ class SearchPage(HTMLParser):
                 name = d.get("name") or ""
                 if re.fullmatch("[a-zA-Z][a-zA-Z_]{0,30}", name):
                     self.query_field = name
+        if self.stack and not self.image:
+            if self.source == "lightaudio" and tag == "img":
+                self.image = d.get("data-src") or d.get("src")
+            elif self.source == "morsmusic" and (style := d.get("style")):
+                match = re.search(r"""url\(['"]?(https://avatars\.musmore\.com/[^'")]+)""", style)
+                if match:
+                    self.image = match[1]
         if tag in _VOID:
             return
         names = (d.get("class") or "").split()
@@ -169,6 +179,17 @@ class SearchPage(HTMLParser):
             ):
                 return
             self.seen += 1
+            self.image = None
+            if self.source == "zvukofon" and (meta := d.get("data-musmeta")) and len(meta) < 8192:
+                try:
+                    record = json.loads(meta)
+                except (ValueError, RecursionError):
+                    record = None
+                if isinstance(record, dict) and isinstance(record.get("img"), str):
+                    # The background image in this row is the performer's portrait.
+                    picture = record["img"]
+                    if picture.startswith(("/cover/", "/covers/")):
+                        self.image = ORIGINS[self.source] + picture
             self.stack.append((tag, None))
             self.links = []
             self.labels = {"artist": [], "title": [], "seconds": []}
@@ -218,7 +239,7 @@ class SearchPage(HTMLParser):
         if not re.fullmatch(r"[0-9]{1,3}:[0-5][0-9]", clock):
             return
         minutes, seconds = map(int, clock.split(":"))
-        self.rows.append(Result(artist, title, minutes * 60 + seconds, self.links[0]))
+        self.rows.append(Result(artist, title, minutes * 60 + seconds, self.links[0], self.image))
 
     def select(self, item: PlaylistItem) -> Result:
         if self.empty:

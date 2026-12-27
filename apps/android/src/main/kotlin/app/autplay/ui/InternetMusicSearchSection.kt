@@ -1,9 +1,15 @@
 package app.autplay.ui
 
+import androidx.compose.ui.draw.drawWithContent
+import app.autplay.data.network.SearchTiming
+
+import android.graphics.Bitmap
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.key as rowKey
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onVisibilityChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -15,6 +21,7 @@ import androidx.work.WorkInfo
 import app.autplay.AutPlayRuntime
 import app.autplay.R
 import app.autplay.application.server.InternetMusicCandidate
+import app.autplay.application.server.InternetMetadataDiscoveryPort
 import app.autplay.application.server.InternetMusicSearch
 import app.autplay.application.server.InternetSourceSearchSession
 import app.autplay.application.search.LibrarySearchKind
@@ -26,15 +33,48 @@ import app.autplay.ui.downloads.liveTransferProgress
 import app.autplay.ui.downloads.progressPercent
 import app.autplay.ui.downloads.transferredSize
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOf
 
 private data class InternetSourceRequestKey(val query: String, val request: Int, val kind: LibrarySearchKind,
-    val profile: String?, val user: String?, val device: String?, val contextId: String?, val fromSearchBar: Boolean)
+    val profile: String?, val user: String?, val device: String?, val contextId: String?, val fromSearchBar: Boolean,
+    val searchBarClient: SearchBarClient?)
+
+/** One remote image per candidate in this search. Never cache another row's fallback as its own art. */
+private class SearchCover(val candidateId: String) {
+    private val lock = Mutex()
+    var image by mutableStateOf<Bitmap?>(null)
+        private set
+    var missed by mutableStateOf<String?>(null)
+        private set
+
+    suspend fun load(client: InternetMetadataDiscoveryPort, receipt: String, slots: Semaphore) = lock.withLock {
+        if (image != null || missed == receipt) return@withLock
+        image = try {
+            slots.withPermit {
+                val bytes = client.internetSearchCover(receipt, candidateId)
+                withContext(Dispatchers.Default) { bytes?.let { decodeCover(it, 262_144) } }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
+        if (image == null) missed = receipt
+    }
+}
 
 @Composable
 internal fun InternetMusicSearchSection(query: String, request: Int, kind: LibrarySearchKind = LibrarySearchKind.All,
     catalogueContextId: String? = null, session: InternetMusicUiSession? = LocalInternetMusicSession.current,
     fromSearchBar: Boolean = false,
+    searchBarClient: SearchBarClient? = null,
     onCatalogueContextExpired: (() -> Unit)? = null,
     vaultTracks: List<VaultSearchUiItem> = emptyList(),
     onPlayVault: ((String) -> Unit)? = null,
@@ -46,16 +86,23 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         return
     }
     val context = LocalContext.current
-    val settings by remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
-    val profile = if (session != null) session.binding?.serverProfileId else settings?.activeServerProfileId
-    val user = if (session != null) session.binding?.userId else settings?.activeUserId
-    val device = if (session != null) session.binding?.deviceId else settings?.deviceId
+    val settings = if (session == null && searchBarClient == null) {
+        remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null).value
+    } else null
+    val binding = if (session != null) session.binding else searchBarClient?.binding
+    val profile = binding?.serverProfileId ?: settings?.activeServerProfileId
+    val user = binding?.userId ?: settings?.activeUserId
+    val device = binding?.deviceId ?: settings?.deviceId
     val key = InternetSourceRequestKey(query.trim().take(200), request, kind, profile?.value, user?.value, device?.value,
-        catalogueContextId, fromSearchBar && catalogueContextId == null)
+        catalogueContextId, fromSearchBar && catalogueContextId == null, searchBarClient)
     val currentKey by rememberUpdatedState(key)
     val searchSession = remember(key) { InternetSourceSearchSession(key.query, catalogueContextId) }
     var attempt by remember(key) { mutableStateOf(searchSession.current) }
+    // WorkManager identifies a selection by the receipt used at the time of the tap.
+    // Retain it when the final page or a transport retry replaces the preview.
+    val selections = remember(key, attempt.operationId) { mutableStateMapOf<String, String>() }
     var result by remember(key) { mutableStateOf<InternetMusicSearch?>(null) }
+    var coverClient by remember(key) { mutableStateOf<InternetMetadataDiscoveryPort?>(null) }
     var loading by remember(key) { mutableStateOf(false) }
     var failure by remember(key) { mutableStateOf<String?>(null) }
     fun retrySearch(terminal: Boolean) {
@@ -68,25 +115,36 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         failure = null
         loading = false
         if (profile == null || user == null || device == null || request == 0 || key.query.isBlank()) return@LaunchedEffect
+        if (key.fromSearchBar) SearchTiming.mark("submit")
         loading = true
         try {
-            val client = session?.client ?: AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
-            val response = if (key.fromSearchBar) {
-                client.searchInternetFromBar(expectedAttempt.query, expectedAttempt.operationId)
-            } else {
-                client.searchInternetMusic(expectedAttempt.query, expectedAttempt.operationId, expectedAttempt.catalogueContextId)
+            val client = session?.client ?: searchBarClient?.get()
+                ?: AutPlayRuntime.serverFeatures(context, ClientEventBinding(user, device, profile))
+            fun accept(page: InternetMusicSearch) {
+                if (currentKey == key && searchSession.accepts(expectedAttempt)) {
+                    coverClient = client
+                    result = page
+                }
             }
-            if (currentKey == key && searchSession.accepts(expectedAttempt)) result = response
+            if (key.fromSearchBar) {
+                SearchTiming.mark("client")
+                client.internetSearchPages(expectedAttempt.query, expectedAttempt.operationId).collect { accept(it) }
+            } else {
+                accept(client.searchInternetMusic(expectedAttempt.query, expectedAttempt.operationId, expectedAttempt.catalogueContextId))
+            }
         } catch (error: CancellationException) { throw error
         } catch (error: Exception) {
-            if (currentKey == key && searchSession.accepts(expectedAttempt)) failure = catalogueErrorCode(error)
+            if (currentKey == key && searchSession.accepts(expectedAttempt)) {
+                result = null
+                failure = catalogueErrorCode(error)
+            }
         } finally { if (currentKey == key && searchSession.accepts(expectedAttempt)) loading = false }
     }
     Column(Modifier.fillMaxWidth().testTag("internet-music-results"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(stringResource(R.string.music_internet_title), style = MaterialTheme.typography.titleLarge)
         when {
             profile == null -> Text(stringResource(R.string.music_need_server))
-            loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+            loading && result == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
             failure != null -> {
                 CatalogueErrorText(failure)
                 if (failure == "music_catalogue_context_expired") {
@@ -101,94 +159,162 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
             result?.candidates?.isEmpty() == true -> Text(stringResource(R.string.music_internet_empty))
         }
         result?.let { search ->
+            val coverSlots = remember(key, search.id) { Semaphore(4) }
+            // A remeasure can briefly hide a row while the response is being decoded.
+            // Cancel transfers with the search, not with a transient visibility change.
+            val coverScope = rowKey(key, search.id) { rememberCoroutineScope() }
+            val covers = remember(key, search.id) { mutableMapOf<String, SearchCover>() }
+            val client = coverClient
             search.candidates.forEach { candidate ->
-                var chooseDestination by remember(search.id, candidate.id) { mutableStateOf(false) }
-                val work by remember(profile, search.id, candidate.id, session?.work) {
-                    session?.work?.states(search.id, candidate.id)
-                        ?: profile?.let { observeInternetMusicWork(context, it.value, search.id, candidate.id) }
-                        ?: flowOf(InternetMusicWorkStatus())
-                }.collectAsState(initial = InternetMusicWorkStatus())
-                val active = work.states.any { !it.isFinished }
-                val completed = WorkInfo.State.SUCCEEDED in work.states
-                val failed = WorkInfo.State.FAILED in work.states && !completed
-                val downloading = work.downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING")
-                val transfer = if (downloading || work.downloadState == "PAUSED") liveTransferProgress(work.transferId) else null
-                val status = when {
-                    active -> stringResource(R.string.music_internet_adding)
-                    downloading -> stringResource(R.string.music_device_downloading)
-                    work.downloadState == "COMPLETED" -> stringResource(R.string.music_device_ready)
-                    work.downloadState == "PAUSED" -> stringResource(R.string.music_device_paused)
-                    work.downloadState == "FAILED" -> stringResource(R.string.music_device_failed)
-                    completed -> stringResource(R.string.music_internet_added)
-                    failed -> stringResource(R.string.music_internet_add_failed)
-                    else -> null
-                }
-                val duration = "${candidate.durationMs / 60000}:${(candidate.durationMs / 1000 % 60).toString().padStart(2, '0')}"
-                val vaultTrack = remember(candidate, vaultTracks) { matchingVaultTrack(candidate, vaultTracks) }
-                val acquiredId = work.localTrackId
-                fun acquire(download: Boolean) {
-                    val owner = profile ?: return
-                    if (session?.work != null) session.work.enqueue(owner.value, search.id, candidate.id, download)
-                    else InternetMusicWork.enqueue(context, owner.value, search.id, candidate.id, download)
-                }
-                val canDownload = !active && !failed && !downloading && work.downloadState !in setOf("COMPLETED", "PAUSED") && profile != null
-                if (chooseDestination) DownloadDestinationDialog(onDismiss = { chooseDestination = false }) { alsoOnPhone ->
-                    chooseDestination = false
-                    acquire(alsoOnPhone)
-                }
-                val play: (() -> Unit)? = when {
-                    vaultTrack != null && onPlayVault != null -> ({ onPlayVault(vaultTrack.id) })
-                    acquiredId != null && onPlayAcquired != null -> ({ onPlayAcquired(acquiredId) })
-                    else -> null
-                }
-                AutPlayTrackRow(
-                    title = candidate.title,
-                    artist = candidate.artist,
-                    trackId = vaultTrack?.localTrackId,
-                    onPlay = play,
-                    detail = listOfNotNull(candidate.provider, duration, status,
-                        transfer?.let { it.fraction?.let { fraction -> progressPercent(fraction) } ?: transferredSize(it) }
-                    ).joinToString(" · "),
-                    emphasizeDetail = completed && !active && !downloading && work.downloadState !in setOf("FAILED", "PAUSED"),
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                ) {
-                    if (completed && !active && work.downloadState == null) {
-                        AutPlayPlatformIcon(AutPlayIcon.Check, stringResource(R.string.music_internet_added),
-                            Modifier.size(20.dp).testTag("source-ready-${candidate.id}"), tint = AutPlayTokens.colors.success)
+                if (!search.complete && candidate.actionSearchId == null) {
+                    AutPlayTrackRow(
+                        title = candidate.title,
+                        artist = candidate.artist,
+                        trackId = null,
+                        onPlay = null,
+                        detail = "${candidate.provider} · ${candidate.durationMs / 60000}:${(candidate.durationMs / 1000 % 60).toString().padStart(2, '0')}",
+                        modifier = Modifier.testTag("internet-preview-${candidate.id}"),
+                    ) {}
+                } else rowKey(key, search.id, candidate.id) {
+                    val receipt = candidate.actionSearchId ?: search.id
+                    var dialogReceipt by remember { mutableStateOf<String?>(null) }
+                    val selectedReceipt = selections[candidate.id]
+                    val workId = selectedReceipt ?: dialogReceipt ?: receipt
+                    // Search-bar receipts are unique to this attempt. Until a tap there is no work for them.
+                    val work = if (key.fromSearchBar && selectedReceipt == null && session?.work == null) {
+                        InternetMusicWorkStatus()
+                    } else {
+                        remember(workId, session?.work) {
+                            session?.work?.states(workId, candidate.id)
+                                ?: profile?.let { observeInternetMusicWork(context, it.value, workId, candidate.id) }
+                                ?: flowOf(InternetMusicWorkStatus())
+                        }.collectAsState(initial = InternetMusicWorkStatus()).value
                     }
-                    Box(Modifier.size(48.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                        when {
-                            active || downloading || work.downloadState == "PAUSED" ->
-                                DownloadProgressRing(transfer?.fraction, Modifier.size(38.dp).testTag("source-progress-${candidate.id}"),
-                                    running = active || work.downloadState == "DOWNLOADING",
-                                    paused = work.downloadState == "PAUSED")
-                            work.downloadState == "COMPLETED" -> AutPlayPlatformIcon(AutPlayIcon.Downloaded, stringResource(R.string.music_saved_offline),
-                                Modifier.size(25.dp).testTag("source-ready-${candidate.id}"), tint = MaterialTheme.colorScheme.primary)
-                            else -> IconButton(enabled = canDownload, onClick = { chooseDestination = true }) {
-                                AutPlayPlatformIcon(AutPlayIcon.Download, stringResource(R.string.music_add_download), Modifier.size(24.dp))
+                    val active = work.states.any { !it.isFinished }
+                    val completed = WorkInfo.State.SUCCEEDED in work.states
+                    val failed = WorkInfo.State.FAILED in work.states && !completed
+                    val downloading = work.downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING")
+                    val transfer = if (downloading || work.downloadState == "PAUSED") liveTransferProgress(work.transferId) else null
+                    val status = when {
+                        active -> stringResource(R.string.music_internet_adding)
+                        downloading -> stringResource(R.string.music_device_downloading)
+                        work.downloadState == "COMPLETED" -> stringResource(R.string.music_device_ready)
+                        work.downloadState == "PAUSED" -> stringResource(R.string.music_device_paused)
+                        work.downloadState == "FAILED" -> stringResource(R.string.music_device_failed)
+                        completed -> stringResource(R.string.music_internet_added)
+                        failed -> stringResource(R.string.music_internet_add_failed)
+                        else -> null
+                    }
+                    val duration = "${candidate.durationMs / 60000}:${(candidate.durationMs / 1000 % 60).toString().padStart(2, '0')}"
+                    val vaultTrack = remember(candidate, vaultTracks) { matchingVaultTrack(candidate, vaultTracks) }
+                    val local = rememberTrackArtwork(vaultTrack?.localTrackId)
+                    var visible by remember { mutableStateOf(false) }
+                    val own = covers.getOrPut(candidate.id) { SearchCover(candidate.id) }
+                    val canLoad = local == null && key.fromSearchBar && client != null
+                    val wantsCover = canLoad && candidate.hasCover
+                    // Let an in-flight thumbnail finish. A missed preview can try the richer
+                    // final receipt once, without fetching a successful cover a second time.
+                    LaunchedEffect(visible, wantsCover, if (own.missed != null) receipt else null) {
+                        if (visible && wantsCover) coverScope.launch { own.load(client, receipt, coverSlots) }
+                    }
+                    // Only the final page can attest a relationship. A reference supplies artwork
+                    // only, never the displayed track, download receipt or Vault match.
+                    val original = candidate.originalCoverCandidateId?.takeIf { id ->
+                        search.complete && canLoad && own.image == null && (!wantsCover || own.missed == receipt) &&
+                            id != candidate.id && search.candidates.any { it.id == id && it.hasCover }
+                    }?.let { id -> covers.getOrPut(id) { SearchCover(id) } }
+                    if (visible && original != null && client != null) {
+                        LaunchedEffect(original) {
+                            coverScope.launch { original.load(client, search.id, coverSlots) }
+                        }
+                    }
+                    val originalImage = original?.image
+                    val coverState = when {
+                        local != null || own.image != null -> "ready"
+                        originalImage != null -> "original"
+                        original != null && original.missed != search.id -> "pending"
+                        wantsCover && own.missed != receipt -> "pending"
+                        else -> "missing"
+                    }
+                    val acquiredId = work.localTrackId
+                    fun acquire(download: Boolean) {
+                        val owner = profile ?: return
+                        if (currentKey != key || result?.candidates?.none { it.id == candidate.id } != false) return
+                        selections[candidate.id] = workId
+                        if (session?.work != null) session.work.enqueue(owner.value, workId, candidate.id, download)
+                        else InternetMusicWork.enqueue(context, owner.value, workId, candidate.id, download)
+                    }
+                    val canDownload = !active && !failed && !downloading && work.downloadState !in setOf("COMPLETED", "PAUSED") && profile != null
+                    if (dialogReceipt != null) DownloadDestinationDialog(onDismiss = { dialogReceipt = null }) { alsoOnPhone ->
+                        dialogReceipt = null
+                        if (canDownload) acquire(alsoOnPhone)
+                    }
+                    val play: (() -> Unit)? = when {
+                        vaultTrack != null && onPlayVault != null -> ({ onPlayVault(vaultTrack.id) })
+                        acquiredId != null && onPlayAcquired != null -> ({ onPlayAcquired(acquiredId) })
+                        else -> null
+                    }
+                    AutPlayTrackRow(
+                        title = candidate.title,
+                        artist = candidate.artist,
+                        trackId = null,
+                        searchArtwork = local ?: rememberArtworkPainter(own.image ?: originalImage),
+                        usesOriginalCover = originalImage != null,
+                        onPlay = play,
+                        detail = listOfNotNull(candidate.provider, duration, status,
+                            transfer?.let { it.fraction?.let { fraction -> progressPercent(fraction) } ?: transferredSize(it) }
+                        ).joinToString(" · "),
+                        emphasizeDetail = completed && !active && !downloading && work.downloadState !in setOf("FAILED", "PAUSED"),
+                        modifier = Modifier.onVisibilityChanged(minFractionVisible = 0.01f) { visible = it }
+                            .testTag("internet-cover-$coverState-${candidate.id}")
+                            .then(if (SearchTiming.enabled && search.candidates.first() == candidate) {
+                                Modifier.drawWithContent {
+                                    drawContent()
+                                    SearchTiming.mark(if (search.complete) "draw_final" else "draw_preview")
+                                }
+                            } else Modifier)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                    ) {
+                        if (completed && !active && work.downloadState == null) {
+                            AutPlayPlatformIcon(AutPlayIcon.Check, stringResource(R.string.music_internet_added),
+                                Modifier.size(20.dp).testTag("source-ready-${candidate.id}"), tint = AutPlayTokens.colors.success)
+                        }
+                        Box(Modifier.size(48.dp), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                            when {
+                                active || downloading || work.downloadState == "PAUSED" ->
+                                    DownloadProgressRing(transfer?.fraction, Modifier.size(38.dp).testTag("source-progress-${candidate.id}"),
+                                        running = active || work.downloadState == "DOWNLOADING",
+                                        paused = work.downloadState == "PAUSED")
+                                work.downloadState == "COMPLETED" -> AutPlayPlatformIcon(AutPlayIcon.Downloaded, stringResource(R.string.music_saved_offline),
+                                    Modifier.size(25.dp).testTag("source-ready-${candidate.id}"), tint = MaterialTheme.colorScheme.primary)
+                                else -> IconButton(enabled = canDownload, onClick = { dialogReceipt = workId },
+                                    modifier = Modifier.testTag("source-download-${candidate.id}")) {
+                                    AutPlayPlatformIcon(AutPlayIcon.Download, stringResource(R.string.music_add_download), Modifier.size(24.dp))
+                                }
                             }
                         }
-                    }
-                    if (play != null) {
-                        IconButton(onClick = play) {
-                            AutPlayPlatformIcon(AutPlayIcon.Play, stringResource(R.string.library_play_track, candidate.title))
+                        if (play != null) {
+                            IconButton(onClick = play) {
+                                AutPlayPlatformIcon(AutPlayIcon.Play, stringResource(R.string.library_play_track, candidate.title))
+                            }
                         }
-                    }
-                    TrackActionsMenu(Modifier.testTag("source-actions-${candidate.id}")) { dismiss ->
-                        DropdownMenuItem(text = { Text(stringResource(R.string.music_add_vault)) },
-                            enabled = !active && !completed && !failed && profile != null, onClick = { dismiss(); acquire(false) })
-                        DropdownMenuItem(text = { Text(stringResource(R.string.music_add_download)) },
-                            enabled = canDownload, onClick = { dismiss(); acquire(true) })
-                        if (failed) {
-                            DropdownMenuItem(text = { Text(stringResource(R.string.music_retry)) },
-                                modifier = Modifier.testTag("source-acquisition-retry"), onClick = {
-                                    dismiss()
-                                    retrySearch(true)
-                                })
+                        TrackActionsMenu(Modifier.testTag("source-actions-${candidate.id}")) { dismiss ->
+                            DropdownMenuItem(text = { Text(stringResource(R.string.music_add_vault)) },
+                                enabled = !active && !completed && !failed && profile != null, onClick = { dismiss(); acquire(false) })
+                            DropdownMenuItem(text = { Text(stringResource(R.string.music_add_download)) },
+                                enabled = canDownload, onClick = { dismiss(); acquire(true) })
+                            if (failed) {
+                                DropdownMenuItem(text = { Text(stringResource(R.string.music_retry)) },
+                                    modifier = Modifier.testTag("source-acquisition-retry"), onClick = {
+                                        dismiss()
+                                        retrySearch(true)
+                                    })
+                            }
                         }
                     }
                 }
             }
+            if (!search.complete) LinearProgressIndicator(Modifier.fillMaxWidth().testTag("internet-search-pending"))
         }
     }
 }

@@ -1,5 +1,7 @@
 package app.autplay.data.security
 
+import app.autplay.data.network.SearchTiming
+
 import app.autplay.application.accountrecovery.accountDeletionVetoes
 
 import app.autplay.domain.ServerProfileId
@@ -58,14 +60,17 @@ class RefreshingSessionCredentials(
     private val client = client.withAutPlayRedirectPolicy()
     suspend fun access(profileId: ServerProfileId): SessionAccess {
         val current = readEnvelope(profileId) ?: throw SessionRequiredException()
+        SearchTiming.mark("keystore")
         if (current.bindingCommitId != null) {
             val rotation = m5Rotation ?: throw SessionRequiredException()
             val durable = BindingAuthorityWriteGate.serialized {
+                SearchTiming.mark("gate")
                 val latest = readEnvelope(profileId) ?: throw SessionRequiredException()
                 if (latest.bindingCommitId == null) throw SessionRequiredException()
                 rotation.persistSuccessor(profileId, latest)
                 latest
             }
+            SearchTiming.mark("verified")
             if (durable.refreshPending || durable.shouldRefresh(now())) return rotateM5(profileId, durable.generation)
             return durable.toAccess()
         }
@@ -94,11 +99,13 @@ class RefreshingSessionCredentials(
             }
             val rotation = m5Rotation ?: throw SessionRequiredException()
             val pending = if (current.refreshPending) current else rotation.prepare(profileId, current)
+            SearchTiming.mark("prepared")
             if (!current.refreshPending) persistLocked(profileId, pending)
             // This failure is positively before the POST. Preserve its retry/cancellation class.
             beforeRequest()
             try {
                 val successor = rotation.execute(profileId, pending)
+                SearchTiming.mark("rotated")
                 persistLocked(profileId, successor)
                 rotation.persistSuccessor(profileId, successor)
                 successor.toAccess()

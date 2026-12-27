@@ -1,14 +1,53 @@
 from __future__ import annotations
 
+import io
+import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
+
 from autplay.adapters import internet_music
 from autplay.adapters import youtube_music_catalog as catalog
 from autplay.adapters.filesystem.provider_child import ProviderChildError
 from autplay.adapters.internet_music import InternetMusicProvider, InternetMusicProviderError
 from autplay.domain.acquisition_policy import track_review_reasons
+
+
+def test_catalogue_warmup_only_fetches_visitor_headers(capsys: pytest.CaptureFixture[str]) -> None:
+    headers = PropertyMock(return_value={"X-Goog-Visitor-Id": "private"})
+    with (
+        patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"null\n"))),
+        patch.object(catalog, "_catalog") as create,
+    ):
+        type(create.return_value).base_headers = headers
+        catalog._serve_interactive(artwork_only=False, release_details=True)
+        headers.assert_called_once_with()
+        create.return_value.search.assert_not_called()
+        assert capsys.readouterr().out == "[]\n"
+
+
+@pytest.mark.parametrize("warm_first", [False, True])
+def test_one_reader_is_shared_with_startup_and_reaped_on_shutdown(warm_first: bool) -> None:
+    provider = InternetMusicProvider(release_details=True)
+    child = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"[]\n[]\n"))
+    child.poll.return_value = None
+    with patch("autplay.adapters.internet_music.subprocess.Popen", return_value=child) as spawn:
+        try:
+            if warm_first:
+                provider.warm_interactive()
+            provider.search_interactive("Test")
+            provider.warm_interactive()
+            assert child.stdin.getvalue() == (b"null\n" if warm_first else b"") + b'"Test"\n'
+            spawn.assert_called_once()
+            assert "--thumbnail-match" not in spawn.call_args.args[0]
+            assert not provider._interactive_pages and not provider._pending
+        finally:
+            provider.close_interactive()
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
+        assert all(not pool._idle for pool in provider._readers.values())
 
 
 def test_favorites_filter_before_limit_and_before_transfer(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -18,12 +18,14 @@ import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.data.security.SessionRequiredException
 import app.autplay.domain.ServerProfileId
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -39,10 +41,14 @@ import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -53,6 +59,37 @@ import org.junit.Test
 
 /** Loopback-only HTTP proofs. No provider, production server, Room or Android UI is used. */
 class InternetMetadataTransportTest {
+    @Test
+    fun searchPreparationIsAnonymousBoundedAndConfinedToTheActiveHttpsOrigin() = runBlocking {
+        val requests = mutableListOf<okhttp3.Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests.add(request)
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(302).message("Found").header("Location", "https://other.invalid/")
+                .body(Buffer().asResponseBody()).build()
+        }.build()
+        var active = true
+        var checked = 0
+        fun repository(url: String) = ServerFeatureRepository(url, "https://streams.invalid", PROFILE,
+            Store(ACCESS.toByteArray()), client, beforeRequest = { checked++; check(active) })
+        val repo = repository("https://server.invalid:9443")
+        repo.prepareSearchConnection()
+        val probe = requests.single()
+        assertEquals("HEAD", probe.method)
+        assertEquals("https://server.invalid:9443/.well-known/assetlinks.json", probe.url.toString())
+        assertEquals(0, probe.headers.size)
+        assertNull(probe.body)
+        active = false
+        assertTrue(runCatching { repo.prepareSearchConnection() }.exceptionOrNull() is IllegalStateException)
+        for (url in listOf("http://server.invalid", "https://server.invalid/other",
+            "https://user@server.invalid", "https://server.invalid/?q=private")) {
+            repository(url).prepareSearchConnection()
+        }
+        assertEquals(2, checked)
+        assertEquals(1, requests.size)
+    }
+
     @Test
     fun discoverySearchUsesExplicitKindsPagingAndPrivateHeaders() = runBlocking {
         withRepository { server, repository ->
@@ -377,6 +414,162 @@ class InternetMetadataTransportTest {
                 assertPost(take(server), "/api/v1/music/discovery/contexts")
             }
             assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test
+    fun progressiveBarReadsSnapshotsAndAcceptsLegacyJson() = runBlocking {
+        withRepository { server, repository ->
+            fun frame(count: Int, done: Boolean) = internetSearchResponse(OPERATION, count).dropLast(1) +
+                ",\"complete\":$done}\n"
+            fun stream(text: String) = success(text).setHeader("Content-Type", "application/x-ndjson")
+            server.enqueue(stream(frame(1, false) + frame(3, false) + frame(4, true)))
+            val pages = repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList()
+            assertEquals(listOf(1, 3, 4), pages.map { it.candidates.size })
+            assertEquals(listOf(false, false, true), pages.map { it.complete })
+            assertTrue(pages.flatMap { it.candidates }.all { it.actionSearchId == null })
+            assertQuery(take(server), mapOf("limit" to "25", "search_bar" to "true",
+                "progressive" to "true", "early_actions" to "true"))
+            server.enqueue(success(internetSearchResponse(OPERATION, 2)))
+            assertTrue(repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList().single().complete)
+            take(server)
+            for (bad in listOf(frame(1, false), frame(1, false) + frame(1, false),
+                frame(1, true).replace(OPERATION, OTHER_SEARCH))) {
+                server.enqueue(stream(bad))
+                assertTrue(runCatching { repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList() }.isFailure)
+                take(server)
+            }
+        }
+    }
+
+    @Test
+    fun originalCoverHintsAreLocalToTheFinalBarPageAndNeverChangeSelection() = runBlocking {
+        fun agent(number: Int) = "agent-" + number.toString(16).padStart(32, '0')
+        fun row(id: String, hint: JsonElement? = null, cover: JsonElement = JsonPrimitive(true)) = buildJsonObject {
+            put("candidate_id", id)
+            put("title", "Song"); put("artist", "Artist"); put("provider", "Hitmo"); put("duration_ms", 180000)
+            put("has_cover", cover)
+            put("action_search_id", SEARCH)
+            if (hint != null) put("original_cover_candidate_id", hint)
+        }
+        fun frame(complete: Boolean, vararg rows: JsonObject) = buildJsonObject {
+            put("contract_version", "internet-music-v1"); put("search_id", OPERATION)
+            put("complete", complete); put("candidates", JsonArray(rows.toList()))
+        }.toString()
+        val version = row(agent(1), JsonPrimitive(agent(2)))
+        val original = row(agent(2))
+        val last = frame(true, version, original)
+        withRepository { server, repository ->
+            val first = frame(false, version, original)
+            server.enqueue(success("$first\n$last\n").setHeader("Content-Type", "application/x-ndjson"))
+            val pages = repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList()
+            take(server)
+            assertTrue(pages.first().candidates.all { it.originalCoverCandidateId == null && it.actionSearchId == SEARCH })
+            val finalPage = pages.last()
+            assertEquals(listOf(agent(2), null), finalPage.candidates.map { it.originalCoverCandidateId })
+            assertTrue(finalPage.candidates.all { it.actionSearchId == null && it.hasCover })
+            server.enqueue(success("""{"contract_version":"internet-music-v1","acquisition_id":"$OTHER_SEARCH","state":"QUEUED"}"""))
+            repository.selectInternetMusic(finalPage.id, finalPage.candidates.first().id)
+            assertEquals(buildJsonObject { put("search_id", OPERATION); put("candidate_id", agent(1)) }, body(take(server)))
+
+            server.enqueue(success(last))
+            val ordinary = repository.searchInternetMusic(LOOKUP_QUERY, OPERATION, null)
+            assertTrue(ordinary.candidates.all { it.originalCoverCandidateId == null })
+            take(server)
+
+            val invalid = listOf(
+                version, // Original missing from this page.
+                row(agent(3), JsonPrimitive(agent(3))),
+                row(agent(4), JsonPrimitive(agent(5))), row(agent(5), JsonPrimitive(agent(4))),
+                row(agent(6), JsonPrimitive(agent(7))), row(agent(7), JsonPrimitive(agent(8))), row(agent(8)),
+                row(agent(9), JsonPrimitive(agent(10))), row(agent(10), cover = JsonPrimitive(false)),
+                row(agent(11), JsonPrimitive(agent(8)), JsonPrimitive(false)),
+                row(agent(12), JsonPrimitive("legacy")), row("legacy", JsonPrimitive(agent(8))),
+                row(agent(13), JsonPrimitive(8)), row(agent(14), JsonArray(emptyList())),
+                row(agent(15), JsonPrimitive(agent(16))), row(agent(16)), row(agent(16)),
+                row(agent(17), JsonPrimitive(agent(8)), JsonPrimitive("true")),
+            )
+            server.enqueue(success(frame(true, *invalid.toTypedArray())))
+            val page = repository.searchInternetFromBar(LOOKUP_QUERY, OPERATION)
+            assertEquals(invalid.size, page.candidates.size)
+            assertTrue(page.candidates.all { it.originalCoverCandidateId == null })
+            assertEquals(agent(1), page.candidates.first().id)
+            assertTrue(page.candidates.first().hasCover)
+            take(server)
+        }
+    }
+
+    @Test
+    fun earlyCoverAndSelectionDoNotWaitForTheEndOfTheSearchStream() = runBlocking {
+        val candidate = "agent-0123456789abcdef0123456789abcdef"
+        val row = internetSearchResponse(OPERATION, 1).replace("candidate01", candidate)
+            .replace("\"provider\"", "\"action_search_id\":\"$SEARCH\",\"has_cover\":true,\"provider\"")
+        val first = row.dropLast(1) + ",\"complete\":false}\n"
+        val last = row.dropLast(1) + ",\"complete\":true}\n"
+        val releaseFinal = CountDownLatch(1)
+        // Keep the search call open until both other requests finish. No timing sleeps.
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.body.contentType()?.subtype != "x-ndjson") response else {
+                val source = object : ForwardingSource(response.body.source()) {
+                    var left = first.toByteArray().size.toLong()
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        if (left <= 0) {
+                            check(releaseFinal.await(10, TimeUnit.SECONDS))
+                            return super.read(sink, byteCount)
+                        }
+                        return super.read(sink, minOf(byteCount, left)).also { left -= it }
+                    }
+                }
+                response.newBuilder().body(source.buffer().asResponseBody(response.body.contentType())).build()
+            }
+        }.build()
+        withRepository(client) { server, repository ->
+            server.enqueue(success(first + last).setHeader("Content-Type", "application/x-ndjson"))
+            server.enqueue(success("art").setHeader("Content-Type", "image/jpeg"))
+            server.enqueue(success("""{"contract_version":"internet-music-v1","acquisition_id":"$OTHER_SEARCH","state":"QUEUED"}"""))
+            var completed = false
+            repository.internetSearchPages(LOOKUP_QUERY, OPERATION).collect { page ->
+                val result = page.candidates.single()
+                if (!page.complete) {
+                    try {
+                        assertPost(take(server), "/api/v1/music/internet/search")
+                        val receipt = checkNotNull(result.actionSearchId)
+                        assertEquals(SEARCH, receipt)
+                        assertTrue(result.hasCover)
+                        org.junit.Assert.assertArrayEquals("art".toByteArray(), repository.internetSearchCover(receipt, result.id))
+                        assertGet(take(server), "/api/v1/music/internet/search/$SEARCH/covers/$candidate")
+                        assertEquals("QUEUED", repository.selectInternetMusic(receipt, result.id).state)
+                        val selection = take(server)
+                        assertPost(selection, "/api/v1/music/internet/acquisitions")
+                        assertEquals(buildJsonObject { put("search_id", SEARCH); put("candidate_id", candidate) }, body(selection))
+                    } finally {
+                        releaseFinal.countDown()
+                    }
+                } else {
+                    assertNull(result.actionSearchId)
+                    completed = true
+                }
+            }
+            assertTrue(completed)
+        }
+    }
+
+    @Test
+    fun invalidEarlyReceiptsAreNeverSentToTheWorker() = runBlocking {
+        withRepository { server, repository ->
+            for (invalid in listOf(OPERATION, "../covers")) {
+                val first = internetSearchResponse(OPERATION, 1)
+                    .replace("candidate01", "agent-0123456789abcdef0123456789abcdef")
+                    .replace("\"provider\"", "\"action_search_id\":\"$invalid\",\"provider\"")
+                    .dropLast(1) + ",\"complete\":false}\n"
+                val last = internetSearchResponse(OPERATION).dropLast(1) + ",\"complete\":true}\n"
+                server.enqueue(success(first + last).setHeader("Content-Type", "application/x-ndjson"))
+                val pages = mutableListOf<InternetMusicSearch>()
+                assertTrue(runCatching { repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList(pages) }.isFailure)
+                assertTrue(pages.isEmpty())
+                take(server)
+            }
         }
     }
 

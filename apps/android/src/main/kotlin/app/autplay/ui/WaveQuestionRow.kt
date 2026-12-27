@@ -72,85 +72,87 @@ internal fun WaveQuestionRow(db: AutPlayDatabase, track: AudibleWaveTrack, curre
                 }
             }
         }
-        val value = prompt ?: return@key
-        val label = homeWaveGenreLabel(value.slot.theme) ?: return@key
-        LaunchedEffect(visible, value.slot.shownAtMs) {
-            if (visible && value.slot.shownAtMs == null) {
-                try {
-                    prompt = WaveQuestions.show(db, track, ::playing)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    // Optional prompts must never delay or interrupt playback.
-                    prompt = null
+        val value = prompt
+        val label = value?.let { homeWaveGenreLabel(it.slot.theme) }
+        if (value != null && label != null) {
+            LaunchedEffect(visible, value.slot.shownAtMs) {
+                if (visible && value.slot.shownAtMs == null) {
+                    try {
+                        prompt = WaveQuestions.show(db, track, ::playing)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Optional prompts must never delay or interrupt playback.
+                        prompt = null
+                    }
                 }
             }
-        }
 
-        fun commit(choice: WaveFit?, dismiss: Boolean = false) {
-            if (saving || !playing()) return
-            saving = true
-            failed = false
-            scope.launch {
-                try {
-                    prompt = WaveQuestions.save(db, track, value, choice, dismiss, ::playing)
-                    expanded = false
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    failed = true
-                } finally {
-                    saving = false
+            fun commit(choice: WaveFit?, dismiss: Boolean = false) {
+                if (saving || !playing()) return
+                saving = true
+                failed = false
+                scope.launch {
+                    try {
+                        prompt = WaveQuestions.save(db, track, value, choice, dismiss, ::playing)
+                        expanded = false
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        failed = true
+                    } finally {
+                        saving = false
+                    }
                 }
             }
-        }
 
-        val question = stringResource(R.string.wave_fit_question, label)
-        val choice = value.answer?.choice
-        TextButton(
-            enabled = !saving && value.slot.shownAtMs != null,
-            onClick = { expanded = true },
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                .onVisibilityChanged(minFractionVisible = 0.5f) { visible = it }
-                .testTag("wave-fit-open"),
-        ) {
-            Text(if (choice == null) question else
-                stringResource(R.string.wave_fit_edit, label, stringResource(choice.label())),
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        }
+            val question = stringResource(R.string.wave_fit_question, label)
+            val choice = value.answer?.choice
+            TextButton(
+                enabled = !saving && value.slot.shownAtMs != null,
+                onClick = { expanded = true },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .onVisibilityChanged(minFractionVisible = 0.5f) { visible = it }
+                    .testTag("wave-fit-open"),
+            ) {
+                Text(if (choice == null) question else
+                    stringResource(R.string.wave_fit_edit, label, stringResource(choice.label())),
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
 
-        if (expanded) {
-            AlertDialog(
-                onDismissRequest = { commit(null, dismiss = true) },
-                title = { Text(question) },
-                text = {
-                    Column(Modifier.verticalScroll(rememberScrollState())) {
-                        for (answer in WaveFit.entries) {
-                            TextButton(
-                                onClick = { commit(answer) }, enabled = !saving,
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                    .semantics { selected = choice == answer }.testTag("wave-fit-${answer.name}"),
-                            ) { Text(stringResource(answer.label())) }
-                        }
-                        if (choice != null) {
-                            TextButton(onClick = { commit(null) }, enabled = !saving,
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("wave-fit-clear")) {
-                                Text(stringResource(R.string.wave_fit_clear))
+            if (expanded) {
+                AlertDialog(
+                    onDismissRequest = { commit(null, dismiss = true) },
+                    title = { Text(question) },
+                    text = {
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            for (answer in WaveFit.entries) {
+                                TextButton(
+                                    onClick = { commit(answer) }, enabled = !saving,
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                        .semantics { selected = choice == answer }.testTag("wave-fit-${answer.name}"),
+                                ) { Text(stringResource(answer.label())) }
+                            }
+                            if (choice != null) {
+                                TextButton(onClick = { commit(null) }, enabled = !saving,
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("wave-fit-clear")) {
+                                    Text(stringResource(R.string.wave_fit_clear))
+                                }
+                            }
+                            if (failed) {
+                                Text(stringResource(R.string.wave_fit_error), color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                             }
                         }
-                        if (failed) {
-                            Text(stringResource(R.string.wave_fit_error), color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { commit(null, dismiss = true) }, enabled = !saving,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("wave-fit-close")) {
+                            Text(stringResource(R.string.wave_fit_close))
                         }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { commit(null, dismiss = true) }, enabled = !saving,
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("wave-fit-close")) {
-                        Text(stringResource(R.string.wave_fit_close))
-                    }
-                },
-            )
+                    },
+                )
+            }
         }
     }
 }

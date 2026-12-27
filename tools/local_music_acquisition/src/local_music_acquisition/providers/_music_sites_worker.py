@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -88,6 +89,25 @@ class _SoundCloudTrackIE(SoundcloudIE):  # type: ignore[misc]
         return []
 
 
+class _SoundCloudBootstrapIE(SoundcloudSearchIE):  # type: ignore[misc]
+    """Only initialize the public web client, with a small startup request budget."""
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self.deadline = deadline
+        self.remaining = 5
+
+    def _download_webpage(self, url: str, *args: Any, **kwargs: Any) -> object:
+        if self.remaining <= 0 or time.monotonic() >= self.deadline:
+            raise TimeoutError
+        if url != "https://soundcloud.com/" and not re.fullmatch(
+            r"https://a-v2\.sndcdn\.com/assets/[\w./-]{1,256}\.js", url
+        ):
+            raise ValueError("unexpected bootstrap resource")
+        self.remaining -= 1
+        return super()._download_webpage(url, *args, **kwargs)
+
+
 class _SoundCloudSearchIE(SoundcloudSearchIE):  # type: ignore[misc]
     """Flat results need no artwork."""
 
@@ -97,6 +117,8 @@ class _SoundCloudSearchIE(SoundcloudSearchIE):  # type: ignore[misc]
 
     def _extract_info_dict(self, info: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         row = dict(super()._extract_info_dict(info, *args, **kwargs))
+        if isinstance(info.get("artwork_url"), str):
+            row["search_image"] = info["artwork_url"]
         publisher = info.get("publisher_metadata")
         if isinstance(publisher, dict):
             isrc = publisher.get("isrc")
@@ -353,6 +375,7 @@ def _bandcamp_search(
                 "id": str(row.get("id")),
                 "ie_key": "Bandcamp",
                 "artist": row.get("band_name"),
+                "search_image": row.get("img"),
                 "track": row.get("name"),
                 "duration": row.get("duration"),
                 "webpage_url": row.get("item_url_path"),

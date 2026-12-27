@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -272,7 +275,13 @@ class AcquisitionControlService:
         )
 
     def search_sources(
-        self, actor: Principal, query: str, sources: tuple[str, ...]
+        self,
+        actor: Principal,
+        query: str,
+        sources: tuple[str, ...],
+        *,
+        progress: Callable[[dict[str, list[dict[str, Any]]]], None] | None = None,
+        artwork_only: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
         """One short-lived owner request. Never pass URLs or credentials to the API."""
         self._require_catalogue_owner(actor)
@@ -280,14 +289,18 @@ class AcquisitionControlService:
         if not status.shared_ready or not status.search_bar or not _valid_identity(query):
             return {}
         names = [s for s in status.authorized_sources if s != "yt_dlp" and s in sources]
-        if not names:
+        if not names or (
+            artwork_only and (names not in (["soundcloud"], ["lightaudio"]) or progress is not None)
+        ):
             return {}
         directory = self._root / "search"
         if directory.is_symlink() or directory.is_junction():
             return {}
-        request = directory / f"{uuid4()}.query"
-        reply = request.with_suffix(".reply")
-        deadline = time.monotonic() + 5.0
+        # A visible cover must never occupy the inbox for a new search.
+        request = directory / (str(uuid4()) + (".cover" if artwork_only else ".query"))
+        reply = request.with_suffix(".thumb" if artwork_only else ".reply")
+        budget = 3.8 if artwork_only else 5.0
+        deadline = time.monotonic() + budget
         try:
             self._write_new(
                 request,
@@ -296,30 +309,101 @@ class AcquisitionControlService:
                         "version": 1,
                         "query": query,
                         "sources": names,
-                        "expires": time.time() + 5.0,
+                        **({"progressive": True} if progress else {}),
+                        **({"artwork_only": True} if artwork_only else {}),
+                        "expires": time.time() + budget,
                     }
                 ).encode(),
             )
+            seen: set[str] = set()
+            eager_until = time.monotonic() + 0.4
+            revision = None
             while time.monotonic() < deadline:
-                if reply.is_file():
+                # The agent atomically replaces a cumulative page. Poll for a new
+                # revision without repeatedly decoding the same (up to 1 MiB) JSON.
+                try:
+                    info = reply.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    current = None
+                else:
+                    if not stat.S_ISREG(info.st_mode):
+                        break
+                    current = (info.st_ino, info.st_mtime_ns, info.st_size)
+                if current is not None and current != revision:
+                    revision = current
                     document = self._read(reply, max_bytes=1024**2)
                     results = document.get("results")
                     if document.get("version") != 1 or not isinstance(results, dict):
                         break
-                    return {
+                    page = {
                         name: [row for row in rows[:25] if isinstance(row, dict)]
                         for name, rows in results.items()
                         if name in names and isinstance(rows, list)
                     }
+                    if document.get("pending") is not True:
+                        return page
+                    if progress and page.keys() - seen:
+                        seen.update(page)
+                        progress(page)
                 if not request.exists():
                     break
-                time.sleep(0.05)
+                eager = not seen and time.monotonic() < eager_until
+                time.sleep((0.012 if eager else 0.02) if progress else 0.05)
         except OSError, ValueError, WebAdminError:
             return {}
         finally:
             request.unlink(missing_ok=True)
             reply.unlink(missing_ok=True)
         return {}
+
+    def search_cover(self, actor: Principal, source: str, ref: str) -> bytes | None:
+        self._require_catalogue_owner(actor)
+        status = self.catalogue_status(self._root)
+        directory = self._root / "search"
+        if (
+            not status.shared_ready
+            or not status.search_bar
+            or source not in status.authorized_sources
+            or source == "yt_dlp"
+            or not re.fullmatch("[0-9a-f]{64}", ref)
+            or directory.is_symlink()
+            or directory.is_junction()
+        ):
+            return None
+        request = directory / f"{uuid4()}.cover"
+        reply = request.with_suffix(".thumb")
+        deadline = time.monotonic() + 5.5
+        try:
+            self._write_new(
+                request,
+                json.dumps(
+                    {
+                        "version": 1,
+                        "source": source,
+                        "ref": ref,
+                        "expires": time.time() + 5.5,
+                    }
+                ).encode(),
+            )
+            while time.monotonic() < deadline and request.is_file():
+                if reply.is_file():
+                    doc = self._read(reply, max_bytes=720000)
+                    data = doc.get("data")
+                    if (
+                        doc.get("version") == 1
+                        and doc.get("ref") == ref
+                        and isinstance(data, str)
+                        and data
+                    ):
+                        return base64.b64decode(data, validate=True)
+                    break
+                time.sleep(0.06)
+        except OSError, ValueError, WebAdminError:
+            return None
+        finally:
+            request.unlink(missing_ok=True)
+            reply.unlink(missing_ok=True)
+        return None
 
     def catalogue_available(self, actor: Principal) -> bool:
         return (
@@ -659,7 +743,10 @@ class AcquisitionControlService:
                     os.fchmod(handle.fileno(), 0o660)
                 handle.write(payload)
                 handle.flush()
-                os.fsync(handle.fileno())
+                # Only short-lived search IPC can be lost on reboot. Queue
+                # commands, submissions and playlists must remain durable.
+                if path.parent.name != "search" or path.suffix not in {".query", ".cover"}:
+                    os.fsync(handle.fileno())
             os.link(temporary, path)
         except OSError as error:
             raise WebAdminError("acquisition_control_unavailable") from error

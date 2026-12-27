@@ -398,6 +398,8 @@ class _Results(HTMLParser):
             if info.get("version"):
                 row["version"] = True
                 continue
+            if isinstance(info.get("image"), str):
+                row["search_image"] = info["image"]
             rate = info.get("bitrate")
             if type(rate) is int and 8 <= rate <= 4096:
                 row["bitrate_kbps"] = rate

@@ -31,16 +31,27 @@ def song_candidates(
     include_explicit: bool = False,
     release_details: bool = False,
     favorites: bool = False,
+    search_artwork: bool = False,
+    artwork_only: bool = False,
+    catalog: YTMusic | None = None,
 ) -> list[dict[str, Any]]:
     query = strip_source_site(query)
     if not query.strip() or track_review_reasons(
         1, query, released_performance=released_performance
     ):
         return []
-    rows = _catalog().search(query, filter="songs", limit=_PROVIDER_SCAN_LIMIT)
+    # The interactive page consumes at most 25 candidates. Background searches
+    # retain their deeper scan, including favorites and enrichment.
+    scan = MAX_INTERNET_TRACKS if search_artwork else _PROVIDER_SCAN_LIMIT
+    if search_artwork and artwork_only:
+        # Exact artist + track queries for visible artwork need only the first page.
+        scan = 15
+    rows = (catalog if catalog is not None else _catalog()).search(
+        query, filter="songs", limit=scan
+    )
     candidates: list[dict[str, Any]] = []
     seen = set()
-    for row in rows[:_PROVIDER_SCAN_LIMIT]:
+    for row in rows[:scan]:
         identity, title = row.get("videoId"), row.get("title")
         if isinstance(title, str):
             title = strip_source_site(title).strip()
@@ -92,6 +103,19 @@ def song_candidates(
         )
         # Keep release metadata inside the source search. IDs indicate a structured
         # catalogue credit, never an identity match with another provider.
+        if search_artwork and isinstance(row.get("thumbnails"), list):
+            for entry in row["thumbnails"][:6]:
+                if not isinstance(entry, dict):
+                    continue
+                photo = entry.get("url")
+                if isinstance(photo, str) and (
+                    match := re.fullmatch(
+                        r"https://(yt3|lh3)\.googleusercontent\.com/([a-zA-Z0-9_-]{20,240})=w[0-9]+-h[0-9]+[-a-z0-9]*",
+                        photo,
+                    )
+                ):
+                    candidates[-1]["cover_ref"] = f"{match[1]}:{match[2]}"
+                    break
         album_id = album.get("id")
         linked = (
             isinstance(album_id, str)
@@ -151,7 +175,37 @@ def current_song_duration(
     return int(raw)
 
 
-if __name__ == "__main__":
+def _serve_interactive(*, artwork_only: bool, release_details: bool) -> None:
+    """One public catalogue session per child. A null frame prepares the session."""
+    catalog = _catalog()
+    while raw := sys.stdin.buffer.readline(4097):
+        if len(raw) > 4096 or not raw.endswith(b"\n"):
+            return
+        query = json.loads(raw)
+        if query is None:
+            # ytmusicapi lazily obtains the anonymous visitor header on first use.
+            # Keep it inside this reader and never submit a synthetic search.
+            _ = catalog.base_headers
+            print("[]", flush=True)
+            continue
+        if not isinstance(query, str) or not 1 <= len(query) <= 200:
+            return
+        rows = song_candidates(
+            query,
+            search_artwork=True,
+            artwork_only=artwork_only,
+            release_details=release_details,
+            catalog=catalog,
+        )
+        print(json.dumps(rows, ensure_ascii=True, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__" and sys.argv[1:3] == ["--interactive-session", "--json-lines"]:
+    _serve_interactive(
+        artwork_only="--thumbnail-match" in sys.argv[2:],
+        release_details="--release-details" in sys.argv[2:],
+    )
+elif __name__ == "__main__":
     print(
         json.dumps(
             song_candidates(
@@ -160,6 +214,8 @@ if __name__ == "__main__":
                 include_explicit="--include-explicit" in sys.argv[2:],
                 release_details="--release-details" in sys.argv[2:],
                 favorites="--favorites-expansion" in sys.argv[2:],
+                search_artwork="--search-artwork" in sys.argv[2:],
+                artwork_only="--thumbnail-match" in sys.argv[2:],
             ),
             ensure_ascii=True,
             allow_nan=False,
