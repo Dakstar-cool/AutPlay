@@ -33,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 
 private data class InternetSourceRequestKey(val query: String, val request: Int, val kind: LibrarySearchKind,
@@ -166,29 +167,32 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                     val vaultTrack = remember(candidate, vaultTracks) { matchingVaultTrack(candidate, vaultTracks) }
                     val local = rememberTrackArtwork(vaultTrack?.localTrackId)
                     var visible by remember { mutableStateOf(false) }
-                    var fetching by remember { mutableStateOf(false) }
+                    val latestReceipt by rememberUpdatedState(receipt)
                     var image by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
                     var missed by remember { mutableStateOf<String?>(null) }
                     val finished = image != null || missed == receipt
                     val wantsCover = local == null && key.fromSearchBar && candidate.hasCover && client != null
-                    // Leaving the viewport can cancel a queued slot. Once admitted, keep the
-                    // same fetch through decoding unless this row or its search is disposed.
-                    LaunchedEffect(visible || fetching, wantsCover, if (missed != null) receipt else null) {
-                        if (!visible || !wantsCover || finished) return@LaunchedEffect
-                        try {
-                            image = coverSlots.withPermit {
-                                fetching = true
-                                val bytes = client.internetSearchCover(receipt, candidate.id)
-                                withContext(Dispatchers.Default) { bytes?.let { decodeCover(it, 262_144) } }
+                    // Visibility controls admission, never the lifetime of an admitted fetch.
+                    // The surrounding row key still cancels work on candidate or owner changes.
+                    LaunchedEffect(client, wantsCover) {
+                        if (!wantsCover || client == null) return@LaunchedEffect
+                        while (image == null) {
+                            snapshotFlow { visible && missed != latestReceipt }.first { it }
+                            coverSlots.withPermit {
+                                if (!visible) return@withPermit
+                                val requested = latestReceipt
+                                try {
+                                    val bytes = client.internetSearchCover(requested, candidate.id)
+                                    image = withContext(Dispatchers.Default) { bytes?.let { decodeCover(it, 262_144) } }
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: Exception) {
+                                    // Missing artwork must never fail the search itself.
+                                }
+                                // A missed preview can try once more when the final receipt arrives.
+                                if (image == null) missed = requested
                             }
-                        } catch (cancel: CancellationException) {
-                            throw cancel
-                        } catch (_: Exception) {
-                            // Missing artwork must never fail the search itself.
-                        } finally {
-                            fetching = false
                         }
-                        if (image == null) missed = receipt
                     }
                     val coverState = when {
                         local != null || image != null -> "ready"
