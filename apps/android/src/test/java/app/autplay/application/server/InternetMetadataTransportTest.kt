@@ -7,6 +7,7 @@ import app.autplay.data.local.dao.ReleaseArtistActivity
 import app.autplay.data.local.CollectionPreferenceEvent
 import app.autplay.data.local.entity.CatalogPage
 import app.autplay.likedReleaseArtists
+import app.autplay.loadHomeCatalogueReleases
 import app.autplay.loadLikedArtistReleases
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.homeCatalogueReleaseCards
@@ -228,6 +229,188 @@ class InternetMetadataTransportTest {
             load(today.plusDays(1), online = false)
             assertTrue(cards.isEmpty())
             assertEquals(2, server.requestCount)
+        }
+    }
+
+    private fun homeOverview(
+        pending: Boolean, release: String? = RELEASE, artist: String = ARTIST,
+    ): String {
+        val album = Json.parseToJsonElement(ALBUM_PAGE.replace("2001", "2026-12-06")
+            .replace(RELEASE, release ?: RELEASE)).jsonObject
+        val latest = if (release != null) album else JsonObject(album + mapOf(
+            "items" to JsonArray(emptyList()), "total_count" to JsonPrimitive(0),
+        ))
+        return buildJsonObject {
+            put("contract_version", "artist-overview-v1")
+            put("artist_mbid", artist)
+            put("baseline_id", OPERATION)
+            put("tracks", Json.parseToJsonElement(RECORDINGS_PAGE))
+            put("releases", Json.parseToJsonElement(ALBUM_PAGE))
+            put("latest", latest)
+            put("latest_complete", !pending)
+            put("refreshing", pending)
+        }.toString()
+    }
+
+    private class HomePages {
+        var clock = 5_000_000L
+        val cache = mutableMapOf<String, CatalogPage>()
+        val waits = mutableListOf<Long>()
+        var cards = emptyList<CoreReleaseSummary>()
+
+        suspend fun load(
+            repository: ServerFeatureRepository, followed: Boolean = true,
+            artists: List<String> = listOf(if (followed) ARTIST else "example artist"),
+            waiting: () -> Unit = {},
+        ) {
+            loadHomeCatalogueReleases(
+                artists, followed, "owner", "profile", { LocalDate.parse("2026-12-09") },
+                read = { cache[it] }, save = { cache[it.pageKey] = it }, server = { repository },
+                publish = { cards = it },
+                waitForRefresh = { ms ->
+                    check(waits.size < 3)
+                    waits += ms
+                    waiting()
+                    clock += ms
+                },
+                now = { clock },
+            )
+        }
+    }
+
+    @Test
+    fun homeRefreshesEmptyPendingRecommendationsAndSubscriptionsWithoutReopening() = runBlocking {
+        for (followed in listOf(false, true)) withRepository { server, repository ->
+            val pages = HomePages()
+            if (!followed) server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
+            server.enqueue(success(homeOverview(pending = true, release = null)))
+            server.enqueue(success(homeOverview(pending = false)))
+            server.enqueue(success(homeOverview(pending = false, release = OTHER_RELEASE)))
+            pages.load(repository, followed) {
+                assertTrue(pages.cards.isEmpty())
+                assertEquals(if (followed) 1 else 2, server.requestCount)
+            }
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(followed, pages.cards.single().fromSubscription)
+            val count = if (followed) 2 else 3
+            assertEquals(count, server.requestCount)
+            if (!followed) {
+                val identity = take(server)
+                assertGet(identity, "/api/v1/music/discovery/artist-identity")
+                assertQuery(identity, mapOf("name" to "example artist"))
+            }
+            repeat(2) { assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview") }
+
+            pages.clock += 3_599_999L
+            pages.load(repository, followed)
+            assertEquals(count, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            pages.clock++
+            pages.load(repository, followed)
+            assertEquals(count + 1, server.requestCount)
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
+            assertEquals(listOf(30_000L), pages.waits)
+        }
+    }
+
+    @Test
+    fun homeWaitsOnlyForTheRemainingPendingTtlAndKeepsOtherArtistsReady() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            val pending = "owner:home-follow-v1:$ARTIST"
+            val ready = "owner:home-follow-v1:$OTHER_OPERATION"
+            pages.cache[pending] = CatalogPage("profile", pending, homeOverview(true, null), pages.clock - 12_000)
+            val previous = CatalogPage("profile", ready, homeOverview(false, OTHER_RELEASE, OTHER_OPERATION), pages.clock)
+            pages.cache[ready] = previous
+            server.enqueue(success(homeOverview(false)))
+            server.enqueue(errorResponse(403, "forbidden", false))
+            pages.load(repository, artists = listOf(ARTIST, OTHER_OPERATION)) {
+                assertEquals(0, server.requestCount)
+                assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
+            }
+            assertEquals(listOf(18_000L), pages.waits)
+            assertEquals(1, server.requestCount)
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertEquals(previous, pages.cache[ready])
+            assertEquals(listOf(RELEASE, OTHER_RELEASE).sorted(), pages.cards.map { requireNotNull(it.mbid) }.sorted())
+        }
+    }
+
+    @Test
+    fun homeStopsAfterThreePendingOverviews() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            repeat(3) { server.enqueue(success(homeOverview(true, null))) }
+            server.enqueue(success(homeOverview(false)))
+            pages.load(repository)
+            assertEquals(listOf(30_000L, 30_000L), pages.waits)
+            assertEquals(3, server.requestCount)
+            assertTrue(pages.cards.isEmpty())
+        }
+    }
+
+    @Test
+    fun cancellingHomeDuringRefreshWaitCannotSendAnotherRequest() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success(homeOverview(true)))
+            server.enqueue(success(homeOverview(false, OTHER_RELEASE)))
+            val failure = runCatching { pages.load(repository) { throw CancellationException("Left Home") } }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(1, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+        }
+    }
+
+    @Test
+    fun homeStopsOnRateLimitOrAccessDenialWithoutLosingAPendingCard() = runBlocking {
+        for (status in listOf(429, 403)) withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success(homeOverview(true)))
+            server.enqueue(errorResponse(status, "music_discovery_unavailable", status == 429))
+            server.enqueue(success(homeOverview(false, OTHER_RELEASE)))
+            pages.load(repository)
+            assertEquals(2, server.requestCount)
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(homeOverview(true), pages.cache.values.single().document)
+        }
+    }
+
+    @Test
+    fun rejectedHomeSessionStopsBeforeRequestingTheNextArtist() = runBlocking {
+        val ids = listOf(ARTIST, OTHER_OPERATION)
+        val liked = likedReleaseArtists("owner", ids.map {
+            CollectionPreferenceEvent(owner = "owner", kind = "artist", target = "mb:$it", liked = true)
+        })
+        assertEquals(2, liked.size)
+        for (likes in listOf(false, true)) {
+            for (status in listOf(403, 429)) withRepository { server, repository ->
+                val pages = HomePages()
+                val key = if (likes) liked.first().cacheKey("owner") else "owner:home-follow-v1:$ARTIST"
+                val previous = CatalogPage("profile", key, homeOverview(true), 0)
+                pages.cache[key] = previous
+                server.enqueue(errorResponse(status, "music_discovery_unavailable", status == 429))
+                server.enqueue(success(homeOverview(false, OTHER_RELEASE, OTHER_OPERATION)))
+                if (likes) {
+                    val retry = loadLikedArtistReleases(
+                        liked, "owner", "profile", LocalDate.parse("2026-12-09"),
+                        read = { pages.cache[it] }, save = { pages.cache[it.pageKey] = it },
+                        server = { repository }, publish = { pages.cards = it },
+                    )
+                    assertFalse(retry)
+                } else {
+                    pages.load(repository, artists = ids)
+                }
+                assertEquals(1, server.requestCount)
+                assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+                assertEquals(RELEASE, pages.cards.single().mbid)
+                assertEquals(mapOf(key to previous), pages.cache)
+                assertTrue(pages.waits.isEmpty())
+            }
         }
     }
 

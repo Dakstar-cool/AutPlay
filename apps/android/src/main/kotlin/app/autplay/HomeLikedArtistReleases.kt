@@ -9,7 +9,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.application.library.CoreReleaseSummary
-import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.catalogueUuid
 import app.autplay.application.sync.ClientEventBinding
@@ -97,9 +96,8 @@ internal suspend fun loadLikedArtistReleases(
             save(CatalogPage(profile, artist.cacheKey(owner), doc.toString(), System.currentTimeMillis()))
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (error: ServerFeatureHttpException) {
-            if (error.status in listOf(401, 403, 429)) return false
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            if (stopsHomeReleaseRefresh(error)) return false
             // One invalid overview cannot suppress the remaining artists.
         }
     }

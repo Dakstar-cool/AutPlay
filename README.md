@@ -5,11 +5,11 @@
 
 Добавьте свои аудиофайлы и слушайте их офлайн. Включите **«Мою волну»**, чтобы заново открыть музыку из коллекции. С личным сервером **Sona** можно переносить плейлисты, искать издания альбомов и слушать вместе на Android.
 
-**Стабильная версия AutPlay 1.1.7** · [Скачать последнюю стабильную версию для Android и Sona][downloads] · [Что нового в 1.1.7][notes] · [Mac Community 1.1.4][mac-download]
+**Скачать AutPlay** · [Последний стабильный выпуск для Android и Sona][downloads] · [Mac Community 1.1.4][mac-download]
 
-**Готовим AutPlay 1.1.8 для Android и Sona.** В плеере можно выбрать качество звука при прослушивании по сети. «Пульс» подбирает темы по вашей медиатеке. Sona проверяет, подходит ли обложка к найденной версии трека, и продолжает прерванные загрузки. [Что изменится и что исправлено](docs/release/RELEASE_NOTES_1.1.8.md) · [План и результаты проверок](docs/design/explorations/AutPlay_1.1.8_Plan.md).
+**В этой ветке — AutPlay 1.1.8 для Android и Sona.** [Нововведения и исправления][notes] · [План и результаты проверок][plan-118]. Версию доступного установщика и отдельный серверный пакет Sona смотрите на странице выпуска.
 
-Исходный код стабильной версии доступен в архиве GitHub для тега `v1.1.7`. Архивы прошлых версий AutPlay — [1.1.6][source-116], [1.1.5][source-115] и [1.1.4][source-114]. В этих версиях Sona используются FFmpeg и ffprobe 8.1.2 (GPLv3 или более поздняя версия). [Исходники FFmpeg и ffprobe][ffmpeg-source] · [Рецепт сборки FFmpeg со ссылками на исходники библиотек][ffmpeg-build].
+GitHub формирует архивы исходного кода по тегу каждого выпуска. Прямые ссылки на исходники AutPlay — [1.1.7][source-117], [1.1.6][source-116], [1.1.5][source-115] и [1.1.4][source-114]. В этих версиях Sona используются FFmpeg и ffprobe 8.1.2 (GPLv3 или более поздняя версия). [Исходники FFmpeg и ffprobe][ffmpeg-source] · [Рецепт сборки FFmpeg со ссылками на исходники библиотек][ffmpeg-build].
 
 Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · Sona для Linux x86-64.
 
@@ -21,6 +21,15 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 
 **Снимки Android 1.1.6.** Главная на Galaxy M52, «Моя музыка» и «Любимые исполнители» на эмуляторе с демонстрационной медиатекой. Нажмите на снимок, чтобы рассмотреть экран. [Авторы и лицензии портретов](assets/readme/PHOTO_CREDITS_1.1.6.md).
 
+## Что нового в 1.1.8
+
+- **Качество по сети.** Выберите оригинал или экономный поток в настройках Android. Файлы на телефоне сохраняют исходное качество.
+- **«Пульс».** Нажмите на тему, чтобы включить музыку из своей коллекции. По бокам появятся подходящие уточнения по настроению, занятию или жанру.
+- **Новые релизы.** Отметьте исполнителя в избранном. На главной можно увидеть его свежие релизы, даже если вы ещё не слушали его музыку в AutPlay.
+- **Загрузки.** Sona учитывает доступные источники, проверяет версию записи при подборе обложки и продолжает прерванную передачу в Vault с подтверждённого блока.
+
+[Подробности и исправления в 1.1.8][notes]
+
 ## Что нового в 1.1.7
 
 - **Загрузка из каталога.** Если подходят несколько записей, Sona учитывает запрошенный альбом и официальные издания. Явно выбранная запись сохраняет приоритет.
@@ -30,7 +39,7 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 - **Избранное.** В разделе «Мне нравится» можно сгруппировать треки по жанру или по месяцу, когда вы поставили лайк.
 - **Друзья и комнаты.** После обновления Android и Sona приглашения в комнаты и заявки в друзья появляются только в приложении. Списки обновляются при возврате в приложение, раз в минуту на открытом экране и по нажатию кнопки.
 
-[Все изменения и исправления ошибок в 1.1.7][notes]
+[Все изменения и исправления ошибок в 1.1.7][notes-117]
 
 ## Возможности
 
@@ -97,13 +106,16 @@ Android 8.0 и новее · Mac с Apple Silicon и macOS 13 и новее · S
 [Настройка окружения](docs/operations/FULL_PROJECT_SETUP.md) · [Архитектура](docs/design/AutPlay%20System%20Architecture%20v1.md) · [Развёртывание Sona](docs/operations/DEPLOYMENT.md) · [Резервные копии](docs/operations/BACKUP_RESTORE.md) · [CI и выпуск](docs/operations/CI_RELEASE.md) · [Сообщить об ошибке](https://github.com/Dakstar-cool/AutPlay/issues)
 
 [downloads]: https://github.com/Dakstar-cool/AutPlay/releases/latest
+[source-117]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.7.tar.gz
 [source-116]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.6.tar.gz
 [source-115]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.5.tar.gz
 [source-114]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.4.tar.gz
 [ffmpeg-source]: https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.bz2
 [ffmpeg-build]: https://github.com/wader/static-ffmpeg/blob/06ed6fd0a3b2be35b1ab277cc0243f144c04072f/Dockerfile
 [mac-download]: https://github.com/Dakstar-cool/AutPlay/releases/download/v1.1.4/autplay-1.1.4-macos-arm64.dmg
-[notes]: docs/release/RELEASE_NOTES_1.1.7.md
+[notes]: docs/release/RELEASE_NOTES_1.1.8.md
+[notes-117]: docs/release/RELEASE_NOTES_1.1.7.md
+[plan-118]: docs/design/explorations/AutPlay_1.1.8_Plan.md
 [plan-117]: docs/design/explorations/AutPlay_1.1.7_Plan.md
 [dev-notes]: docs/design/explorations/AutPlay_1.1.6_Plan.md#результаты-проверки-на-galaxy-m52-по-usb
 [import]: docs/operations/EXTERNAL_MUSIC_IMPORT.md

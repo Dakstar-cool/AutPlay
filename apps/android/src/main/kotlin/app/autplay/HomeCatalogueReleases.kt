@@ -9,8 +9,12 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.recommendation.isWeeklyArtistRelease
+import app.autplay.application.server.ServerFeatureHttpException
+import app.autplay.application.server.ServerFeatureRepository
+import app.autplay.application.server.catalogueUuid
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.local.entity.CatalogPage
+import app.autplay.data.security.SessionRequiredException
 import app.autplay.playback.PlaybackNetworkPriority
 import java.time.LocalDate
 import java.util.UUID
@@ -18,17 +22,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 internal const val HOME_RELEASE_REFRESH_MS = 60 * 60_000L
 internal const val HOME_PENDING_RELEASE_REFRESH_MS = 30_000L
+
+// The transport turns a final 401 or 403 into SessionRequiredException before returning to Home.
+internal fun stopsHomeReleaseRefresh(error: Throwable?): Boolean =
+    error is SessionRequiredException ||
+        (error is ServerFeatureHttpException && error.status in listOf(401, 403, 429))
 
 @Composable
 internal fun rememberHomeCatalogueReleases(
@@ -38,74 +46,166 @@ internal fun rememberHomeCatalogueReleases(
     visible: Boolean,
     retry: Boolean,
 ): List<CoreReleaseSummary> {
-    if (binding == null || artists.isEmpty()) return emptyList()
-    return key(binding, artists) {
-        produceState(emptyList<CoreReleaseSummary>(), visible, retry) {
-            if (!visible) return@produceState
+    if (!visible || binding == null || artists.isEmpty()) return emptyList()
+    return rememberHomeArtistPages(context, binding, artists, retry)
+}
+
+@Composable
+internal fun rememberFollowedReleases(
+    context: Context, binding: ClientEventBinding?, visible: Boolean, retry: Boolean,
+): List<CoreReleaseSummary> {
+    if (!subscriptionsAvailable || !visible || binding == null) return emptyList()
+    return rememberHomeArtistPages(context, binding, null, retry)
+}
+
+/** A null recommendation set denotes subscriptions. Always re-read membership on resume. */
+@Composable
+private fun rememberHomeArtistPages(
+    context: Context, binding: ClientEventBinding, recommendations: Set<String>?, retry: Boolean,
+): List<CoreReleaseSummary> {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    return key(binding, recommendations, retry) {
+        produceState(emptyList<CoreReleaseSummary>(), lifecycle) {
             val dao = AutPlayRuntime.database(context).catalogProjectionDao()
             val profile = binding.serverProfileId.value
-            val today = LocalDate.now()
-            val cached = artists.take(10).associateWith { name ->
-                val key = "${binding.userId.value}:home-release-v1:${UUID.nameUUIDFromBytes(name.toByteArray(Charsets.UTF_8))}"
-                val page = tryCatalogCache { dao.catalogPage(profile, key) }
-                key to page
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                suspend fun server(): ServerFeatureRepository? {
+                    // A local Sona can serve subscriptions on a LAN without Internet capability.
+                    if (recommendations != null && !myWaveNetworkAvailable(context)) return null
+                    return try {
+                        AutPlayRuntime.serverFeatures(context, binding)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) { null }
+                }
+                val artists = recommendations ?: try {
+                    val api = server()
+                    if (api == null) emptyList() else PlaybackNetworkPriority.current.afterAudio { api.subscribedArtists() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) { emptyList() }
+                loadHomeCatalogueReleases(
+                    artists, recommendations == null, binding.userId.value, profile, { LocalDate.now() },
+                    read = { tryCatalogCache { dao.catalogPage(profile, it) } },
+                    save = { page -> tryCatalogCache { dao.putCatalogPage(page) } },
+                    server = { server() },
+                    publish = { value = it },
+                    trim = { tryCatalogCache { dao.trimCatalogPages(profile) } },
+                )
             }
+        }.value
+    }
+}
 
-            fun read(page: CatalogPage?): JsonObject? =
-                runCatching { page?.document?.let { Json.parseToJsonElement(it).jsonObject } }.getOrNull()
+private data class HomeReleaseArtist(val source: String, val key: String, val mbid: String?)
+private data class HomeReleasePage(
+    val artist: HomeReleaseArtist, val cards: List<CoreReleaseSummary>, val refreshing: Boolean,
+    val page: CatalogPage,
+)
 
-            fun releases(doc: JsonObject?): List<CoreReleaseSummary> =
-                runCatching { doc?.let { homeCatalogueReleaseCards(it, artists, today) }.orEmpty() }
-                    .getOrDefault(emptyList())
+internal suspend fun loadHomeCatalogueReleases(
+    artists: Collection<String>, followed: Boolean, owner: String, profile: String,
+    today: () -> LocalDate, read: suspend (String) -> CatalogPage?, save: suspend (CatalogPage) -> Unit,
+    server: suspend () -> ServerFeatureRepository?, publish: (List<CoreReleaseSummary>) -> Unit,
+    waitForRefresh: suspend (Long) -> Unit = { delay(it) }, now: () -> Long = System::currentTimeMillis,
+    trim: suspend () -> Unit = {},
+) {
+    val selected = if (followed) artists.distinct() else artists.take(10)
+    val names = if (followed) emptySet() else artists.toSet()
+    val results = linkedMapOf<String, List<CoreReleaseSummary>>()
+    fun snapshot() = publish(results.values.flatten().distinctBy { it.mbid })
 
-            value = cached.values.flatMap { (_, page) -> releases(read(page)) }
-            if (!myWaveNetworkAvailable(context)) return@produceState
+    fun decode(artist: HomeReleaseArtist, doc: JsonObject, page: CatalogPage): HomeReleasePage {
+        val id = catalogueUuid(doc.getValue("artist_mbid").jsonPrimitive.content)
+        require(artist.mbid == null || artist.mbid == id)
+        val cards = homeCatalogueReleaseCards(doc, names, today(), followedArtist = id.takeIf { followed })
+        return HomeReleasePage(artist.copy(mbid = id), cards, doc.getValue("refreshing").jsonPrimitive.boolean, page)
+    }
 
-            val server = try {
-                AutPlayRuntime.serverFeatures(context, binding)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                return@produceState
+    val due = mutableListOf<HomeReleaseArtist>()
+    val pending = mutableListOf<HomeReleaseArtist>()
+    var lastPendingMs = 0L
+    fun rememberPending(page: HomeReleasePage) {
+        if (!page.refreshing) return
+        pending += page.artist
+        lastPendingMs = maxOf(lastPendingMs, page.page.observedAtMs)
+    }
+    for (source in selected) {
+        val key = if (followed) "$owner:home-follow-v1:$source"
+            else "$owner:home-release-v1:${UUID.nameUUIDFromBytes(source.toByteArray(Charsets.UTF_8))}"
+        val artist = HomeReleaseArtist(source, key, source.takeIf { followed })
+        val page = read(key)
+        val cached = page?.let {
+            runCatching { decode(artist, Json.parseToJsonElement(it.document).jsonObject, it) }.getOrNull()
+        }
+        results[source] = cached?.cards.orEmpty()
+        val ttl = if (cached?.refreshing == true) HOME_PENDING_RELEASE_REFRESH_MS else HOME_RELEASE_REFRESH_MS
+        if (cached == null || now() - cached.page.observedAtMs !in 0 until ttl) {
+            due += cached?.artist ?: artist
+        } else {
+            rememberPending(cached)
+        }
+    }
+    snapshot()
+
+    suspend fun fetch(artist: HomeReleaseArtist, api: ServerFeatureRepository): HomeReleasePage? =
+        PlaybackNetworkPriority.current.afterAudio {
+            withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
+                val id = artist.mbid ?: api.discoveryArtistIdentity(artist.source) ?: return@withTimeoutOrNull null
+                val doc = api.artistOverview(id, null)
+                decode(artist.copy(mbid = id), doc, CatalogPage(profile, artist.key, doc.toString(), now()))
             }
-            val limit = Semaphore(2)
-            val refreshed = coroutineScope {
-                cached.map { (name, entry) ->
+        }
+
+    suspend fun refresh(batch: List<HomeReleaseArtist>): Boolean {
+        if (batch.isEmpty()) return true
+        val api = server() ?: return false
+        var written = false
+        // At most one request for subscriptions, or two for the ten recommended artists.
+        for (group in batch.chunked(if (followed) 1 else 2)) {
+            val pages = coroutineScope {
+                group.map { artist ->
                     async {
-                        limit.withPermit {
-                            val (key, page) = entry
-                            val doc = read(page)
-                            val refreshing = doc?.get("refreshing")?.toString() == "true"
-                            val ttl = if (refreshing) HOME_PENDING_RELEASE_REFRESH_MS else HOME_RELEASE_REFRESH_MS
-                            if (doc != null && page != null && System.currentTimeMillis() - page.observedAtMs in 0 until ttl) {
-                                return@withPermit releases(doc)
-                            }
-                            try {
-                                val fresh = PlaybackNetworkPriority.current.afterAudio {
-                                    withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) {
-                                        val mbid = doc?.get("artist_mbid")?.jsonPrimitive?.contentOrNull
-                                            ?: server.discoveryArtistIdentity(name)
-                                            ?: return@withTimeoutOrNull null
-                                        server.artistOverview(mbid, null)
-                                    }
-                                } ?: return@withPermit releases(doc)
-                                val parsed = homeCatalogueReleaseCards(fresh, artists, today)
-                                tryCatalogCache {
-                                    dao.putCatalogPage(CatalogPage(profile, key, fresh.toString(), System.currentTimeMillis()))
-                                    dao.trimCatalogPages(profile)
-                                }
-                                parsed
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                releases(doc)
-                            }
+                        try {
+                            Result.success(fetch(artist, api))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Result.failure(error)
                         }
                     }
                 }.awaitAll()
             }
-            value = refreshed.flatten()
-        }.value
+            var stop = false
+            for (result in pages) {
+                if (stopsHomeReleaseRefresh(result.exceptionOrNull())) stop = true
+                val fresh = result.getOrNull() ?: continue
+                results[fresh.artist.source] = fresh.cards
+                snapshot()
+                rememberPending(fresh)
+                save(fresh.page)
+                written = true
+            }
+            if (stop) {
+                if (written) trim()
+                return false
+            }
+        }
+        if (written) trim()
+        return true
+    }
+
+    if (!refresh(due)) return
+    // Sona can enqueue catalogue work after replying. As for liked artists, allow two more
+    // passes during this foreground visit. Keep finished pages even if the cache is busy.
+    repeat(2) {
+        if (pending.isEmpty()) return
+        val age = (now() - lastPendingMs).coerceIn(0L, HOME_PENDING_RELEASE_REFRESH_MS)
+        if (age < HOME_PENDING_RELEASE_REFRESH_MS) waitForRefresh(HOME_PENDING_RELEASE_REFRESH_MS - age)
+        val next = pending.toList()
+        pending.clear()
+        lastPendingMs = 0L
+        if (!refresh(next)) return
     }
 }
 
@@ -148,75 +248,4 @@ internal fun mergeHomeWeeklyReleases(
     }
     return (preferred + local + catalogue).distinctBy { it.mbid ?: it.stableId }
         .sortedByDescending { it.releaseDateText }
-}
-
-/** Re-read membership on return from the artist or another device. Cache public pages only. */
-@Composable
-internal fun rememberFollowedReleases(
-    context: Context, binding: ClientEventBinding?, visible: Boolean, retry: Boolean,
-): List<CoreReleaseSummary> {
-    if (!subscriptionsAvailable || !visible || binding == null) return emptyList()
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    return key(binding, retry) {
-        produceState(emptyList<CoreReleaseSummary>(), lifecycle) {
-            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                val server = try {
-                    AutPlayRuntime.serverFeatures(context, binding)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    value = emptyList()
-                    return@repeatOnLifecycle
-                }
-                val artists = try {
-                    PlaybackNetworkPriority.current.afterAudio { server.subscribedArtists() }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    value = emptyList()
-                    return@repeatOnLifecycle
-                }
-                val today = LocalDate.now()
-                val profile = binding.serverProfileId.value
-                val dao = AutPlayRuntime.database(context).catalogProjectionDao()
-                val results = linkedMapOf<String, List<CoreReleaseSummary>>()
-                fun snapshot() = results.values.flatten().distinctBy { it.mbid }
-                val due = mutableListOf<String>()
-                fun pageKey(id: String) = "${binding.userId.value}:home-follow-v1:$id"
-                fun cards(doc: JsonObject, id: String) = homeCatalogueReleaseCards(doc, emptySet(), today, id)
-                for (id in artists) {
-                    val page = tryCatalogCache { dao.catalogPage(profile, pageKey(id)) }
-                    val fresh = page != null && runCatching {
-                        val doc = Json.parseToJsonElement(page.document).jsonObject
-                        results[id] = cards(doc, id)
-                        val pending = doc["refreshing"]?.jsonPrimitive?.contentOrNull == "true"
-                        val ttl = if (pending) HOME_PENDING_RELEASE_REFRESH_MS else HOME_RELEASE_REFRESH_MS
-                        System.currentTimeMillis() - page.observedAtMs in 0 until ttl
-                    }.getOrDefault(false)
-                    if (!fresh) due += id
-                }
-                value = snapshot()
-                // One in flight, behind audio. Do not start a coroutine per subscription.
-                for (id in due) {
-                    try {
-                        val doc = PlaybackNetworkPriority.current.afterAudio {
-                            withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { server.artistOverview(id, null) }
-                        } ?: continue
-                        results[id] = cards(doc, id)
-                        value = snapshot()
-                        tryCatalogCache {
-                            dao.putCatalogPage(CatalogPage(profile, pageKey(id), doc.toString(), System.currentTimeMillis()))
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: app.autplay.application.server.ServerFeatureHttpException) {
-                        if (failure.status in listOf(401, 403, 429)) break
-                    } catch (_: Exception) {
-                        // A missing catalogue page cannot suppress another artist.
-                    }
-                }
-                if (due.isNotEmpty()) tryCatalogCache { dao.trimCatalogPages(profile) }
-            }
-        }.value
-    }
 }
