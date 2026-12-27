@@ -1,5 +1,7 @@
 package app.autplay.ui
 
+import app.autplay.data.network.SearchTiming
+
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +24,10 @@ import org.junit.Test
 
 /** Explicit opt-in on a paired QA phone. No injected client, token, or acquisition. */
 class BoundSearchAcceptanceTest {
+    @org.junit.After fun stopTiming() {
+        if (SearchTiming.enabled) SearchTiming.observe(null)
+    }
+
     @get:Rule val compose = createComposeRule()
 
     @Test fun liveSearchWithActiveProfile() {
@@ -35,6 +41,10 @@ class BoundSearchAcceptanceTest {
         val before = runBlocking { store.settings.first() }
         check(before.activeServerProfileId != null && before.activeUserId != null && before.deviceId != null)
         check(before.serverBaseUrl?.startsWith("https://") == true && before.serverBaseUrl == args.getString("expectedOrigin"))
+        val stages = java.util.concurrent.ConcurrentHashMap<String, Long>()
+        SearchTiming.observe { stage ->
+            stages.putIfAbsent(stage, android.os.SystemClock.elapsedRealtime())
+        }
         val state = mutableStateOf(SearchScreenUiState("", emptyList(), false, vaultAvailable = true,
             kind = LibrarySearchKind.Track))
         compose.setContent {
@@ -43,7 +53,7 @@ class BoundSearchAcceptanceTest {
                     Column {
                         LibrarySearchField(state.value.query,
                             { state.value = state.value.copy(query = it, searched = false) },
-                            { state.value = state.value.copy(searched = true) },
+                            { SearchTiming.mark("ime"); state.value = state.value.copy(searched = true) },
                             Modifier.fillMaxWidth(), LibrarySearchCategory.Track, {})
                         SearchProductScreen(state.value, PaddingValues(0.dp), {}, {}, {},
                             showQueryField = false, automaticInternet = true)
@@ -61,6 +71,8 @@ class BoundSearchAcceptanceTest {
         field.performTextInput(query)
         compose.onNodeWithTag("internet-music-results").assertDoesNotExist()
         val started = android.os.SystemClock.elapsedRealtime()
+        fun reportStages() = status("Stages " + stages.entries.sortedBy { it.value }
+            .joinToString(" ") { "${it.key}=${it.value - started}" })
         field.performImeAction()
         val details = SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) and
             hasAnyAncestor(hasTestTag("internet-music-results"))
@@ -156,7 +168,9 @@ class BoundSearchAcceptanceTest {
             check(before.activeServerProfileId == after.activeServerProfileId && before.activeUserId == after.activeUserId &&
                 before.deviceId == after.deviceId && before.serverBaseUrl == after.serverBaseUrl)
             status("Bound profile unchanged")
+            reportStages()
         } catch (failure: Throwable) {
+            reportStages()
             runCatching { capture("error") }
             throw failure
         }

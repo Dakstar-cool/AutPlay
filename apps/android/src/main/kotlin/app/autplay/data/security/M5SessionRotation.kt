@@ -1,5 +1,8 @@
 package app.autplay.data.security
 
+import app.autplay.data.network.SearchTiming
+import app.autplay.data.network.ServerHttpClients
+
 import app.autplay.domain.DeviceId
 import app.autplay.application.recommendation.WaveQuestions
 import app.autplay.domain.ServerProfileId
@@ -7,7 +10,6 @@ import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.network.readCancellable
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import java.time.Duration
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -41,7 +43,7 @@ interface M5RotationContextResolver {
 class M5SessionRotationClient(
     private val contexts: M5RotationContextResolver,
     private val keys: M5DeviceKeyStore,
-    client: OkHttpClient = OkHttpClient.Builder().callTimeout(Duration.ofSeconds(20)).build(),
+    client: OkHttpClient = ServerHttpClients.rotation,
 ) {
     private val client = client.withAutPlayRedirectPolicy()
     suspend fun persistSuccessor(
@@ -84,7 +86,7 @@ class M5SessionRotationClient(
             val response = Request.Builder().url(context.apiOrigin.trimEnd('/') + "/api/v1/account/sessions/rotate")
                 .header("Accept", "application/json").header("Cache-Control", "no-store").header("Pragma", "no-cache")
                 .post(request.toRequestBody(JSON)).build()
-            client.newCall(response).readCancellable { http ->
+            SearchTiming.measured(client, rotation = true).newCall(response).readCancellable { http ->
                 if (http.code == 429 || http.code in 500..599) {
                     throw java.io.IOException("SESSION_ROTATION_UNAVAILABLE")
                 }

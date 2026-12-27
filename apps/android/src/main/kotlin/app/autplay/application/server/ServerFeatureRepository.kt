@@ -1,5 +1,8 @@
 package app.autplay.application.server
 
+import app.autplay.data.network.SearchTiming
+import app.autplay.data.network.ServerHttpClients
+
 import app.autplay.application.library.ArtistWelcomeStatus
 import app.autplay.application.library.WelcomeArtist
 import app.autplay.application.library.ExternalCollection
@@ -209,7 +212,7 @@ class ServerFeatureRepository(
     streamBaseUrl: String,
     private val profileId: ServerProfileId,
     private val credentials: CredentialStore,
-    client: OkHttpClient = sharedClient,
+    client: OkHttpClient = ServerHttpClients.api,
     private val m5Rotation: M5SessionRotationClient? = null,
     private val beforeRequest: suspend () -> Unit = {},
 ) : InternetMetadataDiscoveryPort {
@@ -231,6 +234,21 @@ class ServerFeatureRepository(
     private val streamRoot = streamBaseUrl.trimEnd('/')
     private val apiBaseUrl = "$serverRoot/api/v1"
     private val sessionCredentials = RefreshingSessionCredentials(apiBaseUrl, credentials, client, m5Rotation = m5Rotation, beforeRequest = beforeRequest)
+
+    /** Best effort only. Never resolve a session or send the search text before submission. */
+    internal suspend fun prepareSearchConnection() = withContext(Dispatchers.IO) {
+        val origin = serverRoot.toHttpUrl()
+        if (!origin.isHttps || origin.encodedPath != "/" || origin.username.isNotEmpty() ||
+            origin.password.isNotEmpty() || origin.query != null || origin.fragment != null ||
+            client.connectionPool.idleConnectionCount() > 0) return@withContext
+        val request = Request.Builder()
+            .url(origin.newBuilder().encodedPath("/.well-known/assetlinks.json").build())
+            .head().build()
+        val probe = client.newBuilder().retryOnConnectionFailure(false)
+            .callTimeout(Duration.ofSeconds(3)).build()
+        beforeRequest()
+        SearchTiming.measured(probe, warming = true).newCall(request).readCancellable { Unit }
+    }
 
     suspend fun checkAccountConnection() {
         page("/library/entries", 1)
@@ -367,12 +385,13 @@ class ServerFeatureRepository(
         internetSearch(query, operationId, null, fromBar = true)
 
     override fun internetSearchPages(query: String, operationId: String): Flow<InternetMusicSearch> = channelFlow {
+        SearchTiming.mark("flow")
         val body = buildJsonObject { put("query", query); put("operation_id", operationId) }
         val request = Request.Builder()
             .url("$apiBaseUrl/music/internet/search?limit=25&search_bar=true&progressive=true&early_actions=true")
             .header("Accept", "application/x-ndjson, application/json")
             .post(body.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
-        authorizedRaw(request, expectBody = false, onSuccess = { response ->
+        authorizedRaw(request, expectBody = false, requestClient = SearchTiming.measured(client), onSuccess = { response ->
             val stream = response.contentType()?.subtype == "x-ndjson"
             if (!stream) {
                 val root = Json.parseToJsonElement(response.readBoundedUtf8(MAX_RESPONSE_BYTES)).jsonObject
@@ -384,6 +403,7 @@ class ServerFeatureRepository(
                 var complete = false
                 while (!complete) {
                     val end = source.indexOf(10.toByte(), 0, remaining)
+                    SearchTiming.mark("line")
                     check(end > 0) { "SERVER_RESPONSE_INVALID" }
                     val root = Json.parseToJsonElement(source.readUtf8(end)).jsonObject
                     source.skip(1)
@@ -394,6 +414,7 @@ class ServerFeatureRepository(
                         "SERVER_RESPONSE_INVALID"
                     }
                     previous = page.candidates.size
+                    SearchTiming.mark(if (complete) "decoded_final" else "decoded_preview")
                     check(trySend(page).isSuccess)
                 }
             }
@@ -1473,8 +1494,11 @@ class ServerFeatureRepository(
         onSuccess: ((okhttp3.ResponseBody) -> Unit)? = null,
     ): HttpResult =
         withContext(Dispatchers.IO) {
+            if (onSuccess != null) SearchTiming.mark("check")
             beforeResourceRequest()
+            if (onSuccess != null) SearchTiming.mark("credentials")
             var access = sessionCredentials.access(profileId)
+            if (onSuccess != null) SearchTiming.mark("access")
             try {
                 var result = executeOnce(requestClient, request, access, expectBody, binary, onSuccess)
                 if (result.status == 401) {
@@ -1613,8 +1637,6 @@ class ServerFeatureRepository(
 
     private companion object {
         val REQUEST_TIMEOUT = Duration.ofSeconds(45)
-        // Per-request credentials stay on the request. Connections can span repository instances.
-        val sharedClient = OkHttpClient.Builder().callTimeout(REQUEST_TIMEOUT).build()
         val JSON_MEDIA_TYPE = "application/json".toMediaType()
         val OFFSET_MEDIA_TYPE = "application/offset+octet-stream".toMediaType()
         val UUID_REGEX = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")

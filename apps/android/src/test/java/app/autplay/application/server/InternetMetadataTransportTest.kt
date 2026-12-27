@@ -68,6 +68,37 @@ import org.junit.Test
 /** Loopback-only HTTP proofs. No provider, production server, Room or Android UI is used. */
 class InternetMetadataTransportTest {
     @Test
+    fun searchPreparationIsAnonymousBoundedAndConfinedToTheActiveHttpsOrigin() = runBlocking {
+        val requests = mutableListOf<okhttp3.Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests.add(request)
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(302).message("Found").header("Location", "https://other.invalid/")
+                .body(Buffer().asResponseBody()).build()
+        }.build()
+        var active = true
+        var checked = 0
+        fun repository(url: String) = ServerFeatureRepository(url, "https://streams.invalid", PROFILE,
+            Store(ACCESS.toByteArray()), client, beforeRequest = { checked++; check(active) })
+        val repo = repository("https://server.invalid:9443")
+        repo.prepareSearchConnection()
+        val probe = requests.single()
+        assertEquals("HEAD", probe.method)
+        assertEquals("https://server.invalid:9443/.well-known/assetlinks.json", probe.url.toString())
+        assertEquals(0, probe.headers.size)
+        assertNull(probe.body)
+        active = false
+        assertTrue(runCatching { repo.prepareSearchConnection() }.exceptionOrNull() is IllegalStateException)
+        for (url in listOf("http://server.invalid", "https://server.invalid/other",
+            "https://user@server.invalid", "https://server.invalid/?q=private")) {
+            repository(url).prepareSearchConnection()
+        }
+        assertEquals(2, checked)
+        assertEquals(1, requests.size)
+    }
+
+    @Test
     fun discoverySearchUsesExplicitKindsPagingAndPrivateHeaders() = runBlocking {
         withRepository { server, repository ->
             server.enqueue(success(page(ARTIST_PAGE, limit = 10, offset = 7)))

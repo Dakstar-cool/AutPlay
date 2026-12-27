@@ -462,8 +462,8 @@ public fun SearchProductScreen(
     val tracks = state.kind == LibrarySearchKind.Track || state.kind == LibrarySearchKind.All
     val canSearch = automaticInternet && state.vaultAvailable && state.query.isNotBlank()
     val automaticRequest = canSearch && (submitted || tracks && (state.loading || state.vaultLoading))
-    val searchBarClient = if (canSearch && tracks && LocalInternetMusicSession.current == null) {
-        rememberSearchBarClient()
+    val searchBarClient = if (automaticInternet && state.vaultAvailable && tracks && LocalInternetMusicSession.current == null) {
+        rememberSearchBarClient(prepareConnection = !automaticRequest)
     } else null
     val internetActive = automaticRequest || internetRequest > 0 && internetQuery == state.query
     val listContextKey = "search:${state.kind.wireValue}:${state.query.trim().replace(Regex("\\s+"), " ")}:${state.vaultAvailable}"

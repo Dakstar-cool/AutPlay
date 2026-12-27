@@ -1,5 +1,8 @@
 package app.autplay.ui
 
+import androidx.compose.ui.draw.drawWithContent
+import app.autplay.data.network.SearchTiming
+
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -127,6 +130,7 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         failure = null
         loading = false
         if (profile == null || user == null || device == null || request == 0 || key.query.isBlank()) return@LaunchedEffect
+        if (key.fromSearchBar) SearchTiming.mark("submit")
         loading = true
         try {
             val client = session?.client ?: searchBarClient?.get()
@@ -138,6 +142,7 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                 }
             }
             if (key.fromSearchBar) {
+                SearchTiming.mark("client")
                 client.internetSearchPages(expectedAttempt.query, expectedAttempt.operationId).collect { accept(it) }
             } else {
                 accept(client.searchInternetMusic(expectedAttempt.query, expectedAttempt.operationId, expectedAttempt.catalogueContextId))
@@ -276,6 +281,12 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                         emphasizeDetail = completed && !active && !downloading && work.downloadState !in setOf("FAILED", "PAUSED"),
                         modifier = Modifier.onVisibilityChanged(minFractionVisible = 0.01f) { visible = it }
                             .testTag("internet-cover-$coverState-${candidate.id}")
+                            .then(if (SearchTiming.enabled && search.candidates.first() == candidate) {
+                                Modifier.drawWithContent {
+                                    drawContent()
+                                    SearchTiming.mark(if (search.complete) "draw_final" else "draw_preview")
+                                }
+                            } else Modifier)
                             .semantics { liveRegion = LiveRegionMode.Polite },
                     ) {
                         if (completed && !active && work.downloadState == null) {

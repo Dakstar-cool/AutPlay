@@ -6,12 +6,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.work.WorkManager
 import app.autplay.AutPlayRuntime
 import app.autplay.work.InternetMusicWork
 import app.autplay.application.server.InternetMetadataDiscoveryPort
+import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.applicationNonSecretSettingsStore
@@ -64,11 +66,11 @@ internal class SearchBarClient(
 }
 
 @Composable
-internal fun rememberSearchBarClient(): SearchBarClient {
+internal fun rememberSearchBarClient(prepareConnection: Boolean): SearchBarClient {
     val app = LocalContext.current.applicationContext
     val settings by remember(app) { applicationNonSecretSettingsStore(app).settings }
         .collectAsState(initial = null, context = Dispatchers.IO)
-    return rememberSearchBarClient(settings) { binding, admitted ->
+    return rememberSearchBarClient(settings, prepareConnection) { binding, admitted ->
         AutPlayRuntime.prepareSearchClient(app, binding, admitted)
     }
 }
@@ -76,6 +78,7 @@ internal fun rememberSearchBarClient(): SearchBarClient {
 @Composable
 internal fun rememberSearchBarClient(
     settings: NonSecretSettings?,
+    prepareConnection: Boolean = false,
     create: suspend (ClientEventBinding, NonSecretSettings) -> InternetMetadataDiscoveryPort,
 ): SearchBarClient {
     // Match the runtime's request guard. A token refresh or a keystroke must not restart a search.
@@ -87,9 +90,14 @@ internal fun rememberSearchBarClient(
         } else null
         SearchBarClient(binding) { create(requireNotNull(binding), requireNotNull(settings)) }
     }
+    val stillPreparing by rememberUpdatedState(prepareConnection)
     LaunchedEffect(client) {
         if (client.binding != null) {
-            try { client.get() }
+            try {
+                // Release the adapter mutex before any network I/O. Submit never waits for the probe.
+                val adapter = client.get()
+                if (stillPreparing) (adapter as? ServerFeatureRepository)?.prepareSearchConnection()
+            }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* Submit retries through the normal error UI. */ }
         }
