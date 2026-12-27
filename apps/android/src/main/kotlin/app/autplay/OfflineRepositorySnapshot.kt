@@ -3,6 +3,7 @@ package app.autplay
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.media3.common.util.UnstableApi
 import app.autplay.application.download.DownloadIntentPresentation
@@ -16,8 +17,8 @@ import app.autplay.application.library.CoreHomePlaylistSummary
 import app.autplay.application.library.CoreHomeTrackSummary
 import app.autplay.application.library.CoreLocalAudioSummary
 import app.autplay.application.library.CoreProductRepository
-import app.autplay.application.library.CoreReleaseSummary
 import app.autplay.application.library.CoreResumeQueueSummary
+import app.autplay.application.library.HomeReleaseWindow
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.SyncStatus
 import app.autplay.application.sync.SyncStatusRepository
@@ -29,7 +30,7 @@ internal data class OfflineRepositorySnapshot(
     val artistBrowseStatus: OfflineArtistBrowseStatus,
     val artists: List<ArtistSummary>,
     val playlists: List<CoreHomePlaylistSummary>,
-    val releases: List<CoreReleaseSummary>,
+    val releaseWindow: HomeReleaseWindow,
     val historyCount: Int,
     val downloads: List<DownloadIntentPresentation>,
     val localAudio: List<CoreLocalAudioSummary>,
@@ -61,8 +62,10 @@ internal fun rememberOfflineRepositorySnapshot(
     val artistBrowse = rememberOfflineArtistBrowseSnapshot(artistCatalogPort, profileId)
     val playlists by remember(coreRepository, profileId) { coreRepository.playlists(profileId) }
         .collectAsState(initial = emptyList())
-    val releases by remember(coreRepository, profileId) { coreRepository.releases(profileId) }
-        .collectAsState(initial = emptyList())
+    val releaseWindow = key(coreRepository, binding, profileId) {
+        remember { coreRepository.homeReleaseWindow(profileId) }
+            .collectAsState(initial = HomeReleaseWindow()).value
+    }
     val historyCount by remember(coreRepository, profileId) { coreRepository.historyCount(profileId) }
         .collectAsState(initial = 0)
     val downloads by remember(downloadRepository, profileId) { downloadRepository.observePresentation(profileId) }
@@ -93,7 +96,7 @@ internal fun rememberOfflineRepositorySnapshot(
         artistBrowse.status,
         artistBrowse.artists,
         playlists,
-        releases,
+        releaseWindow,
         historyCount,
         downloads,
         localAudio,

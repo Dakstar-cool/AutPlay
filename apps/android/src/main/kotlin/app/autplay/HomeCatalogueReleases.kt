@@ -8,6 +8,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.application.library.CoreReleaseSummary
+import app.autplay.application.library.ownedReleaseIds
 import app.autplay.application.recommendation.isWeeklyArtistRelease
 import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.server.ServerFeatureRepository
@@ -239,13 +240,17 @@ internal fun mergeHomeWeeklyReleases(
     followed: List<CoreReleaseSummary> = emptyList(),
     library: List<CoreReleaseSummary> = emptyList(),
     liked: List<CoreReleaseSummary> = emptyList(),
+    ownedIds: Map<String, String> = ownedReleaseIds(library + local),
 ): List<CoreReleaseSummary> {
-    val explicit = (followed + liked).distinctBy { it.mbid ?: it.stableId }
-    val owned = if (explicit.isEmpty()) emptyMap() else (library + local)
-        .filter { it.mbid != null && !it.catalogueOnly }.associateBy { it.mbid }
-    val preferred = explicit.map { card ->
-        owned[card.mbid]?.copy(fromSubscription = card.fromSubscription, releaseDateText = card.releaseDateText) ?: card
-    }
-    return (preferred + local + catalogue).distinctBy { it.mbid ?: it.stableId }
-        .sortedByDescending { it.releaseDateText }
+    val cards = (followed + liked + local + catalogue).distinctBy { it.mbid ?: it.stableId }
+    if (ownedIds.isEmpty() || cards.none { it.catalogueOnly }) return cards.sortedByDescending { it.releaseDateText }
+    val visible = (library + local).associateBy { it.stableId }
+    return cards.map { card ->
+        if (!card.catalogueOnly) return@map card
+        val id = ownedIds[card.mbid] ?: return@map card
+        // The catalogue supplies the qualifying date. Ownership changes only the destination.
+        val album = visible[id]?.takeIf { !it.catalogueOnly && it.mbid == card.mbid }
+        album?.copy(fromSubscription = card.fromSubscription, releaseDateText = card.releaseDateText)
+            ?: card.copy(stableId = id, catalogueOnly = false)
+    }.sortedByDescending { it.releaseDateText }
 }

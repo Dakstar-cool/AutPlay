@@ -80,6 +80,7 @@ import app.autplay.application.guestroom.GuestRoomStage
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.CoreReleaseSummary
+import app.autplay.application.library.HomeReleaseWindow
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CoreTrackDetail
 import app.autplay.application.library.MusicShareLink
@@ -1265,7 +1266,7 @@ private fun OfflineLibraryScreen(
         selectedImportEntryId,
     )
     val playlists = repositorySnapshot.playlists
-    val libraryReleases = repositorySnapshot.releases
+    val libraryReleases = repositorySnapshot.releaseWindow.visible
     val historyCount = repositorySnapshot.historyCount
     val downloads = repositorySnapshot.downloads
     val localAudioStates = repositorySnapshot.localAudio
@@ -1552,7 +1553,7 @@ private fun OfflineLibraryScreen(
     }
     val collectionPreferences = rememberCollectionPreferences(context, binding?.userId?.value ?: settings.portableAccountId, activeProfileId)
     val homeContent = homeFeedContent(context, view, settings.m5Binding?.bindingCommitId, coreBindingKey,
-        binding, activeHomeFeed, homeRetryNonce, presentationResults, libraryReleases, collectionPreferences.favorites,
+        binding, activeHomeFeed, homeRetryNonce, presentationResults, repositorySnapshot.releaseWindow, collectionPreferences.favorites,
         searchingWaves = destination == UiDestination.Library && searchCategory == LibrarySearchCategory.Wave)
     val personalWaveRoomState by (waveCoordinator?.uiState ?: flowOf(app.autplay.application.wave.WaveUiState()))
         .collectAsState(initial = app.autplay.application.wave.WaveUiState())
@@ -3053,7 +3054,7 @@ private data class HomeFeedContent(
 private fun homeFeedContent(
     context: android.content.Context, view: String, commit: String?, coreBindingKey: String,
     binding: ClientEventBinding?, activeHomeFeed: HomeFeed?, homeRetryNonce: Boolean, presentationResults: Map<String, RecommendationPresentationResult>,
-    libraryReleases: List<CoreReleaseSummary>,
+    releaseWindow: HomeReleaseWindow,
     favorites: List<app.autplay.data.local.CollectionPreferenceEvent>,
     searchingWaves: Boolean,
 ): HomeFeedContent {
@@ -3161,6 +3162,7 @@ private fun homeFeedContent(
             )
         }
     }
+    val libraryReleases = releaseWindow.visible
     val relevantReleases = activeHomeFeed?.recentRelevantReleases.orEmpty()
     val releaseDay = java.time.LocalDate.now()
     val homeReleases = remember(activeHomeFeed, libraryReleases, releaseDay) {
@@ -3174,6 +3176,9 @@ private fun homeFeedContent(
             app.autplay.application.recommendation.isWeeklyArtistRelease(it.artistName, it.releaseDateText, artists, releaseDay)
         }.distinctBy(CoreReleaseSummary::stableId).sortedByDescending { it.releaseDateText }
     }
-    return HomeFeedContent(visit, mergeHomeWeeklyReleases(homeReleases, catalogueReleases, followedReleases,
-        libraryReleases, likedReleases), homeRecommendations, wheelOrder, wheelSuggestions)
+    val releases = remember(homeReleases, catalogueReleases, followedReleases, likedReleases, releaseWindow) {
+        mergeHomeWeeklyReleases(homeReleases, catalogueReleases, followedReleases,
+            libraryReleases, likedReleases, releaseWindow.ownedIds)
+    }
+    return HomeFeedContent(visit, releases, homeRecommendations, wheelOrder, wheelSuggestions)
 }

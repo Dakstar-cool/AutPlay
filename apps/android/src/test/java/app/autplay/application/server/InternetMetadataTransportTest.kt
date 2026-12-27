@@ -10,6 +10,7 @@ import app.autplay.likedReleaseArtists
 import app.autplay.loadHomeCatalogueReleases
 import app.autplay.loadLikedArtistReleases
 import app.autplay.application.library.CoreReleaseSummary
+import app.autplay.application.library.homeReleaseWindowOf
 import app.autplay.homeCatalogueReleaseCards
 import app.autplay.mergeHomeWeeklyReleases
 import java.time.LocalDate
@@ -460,6 +461,76 @@ class InternetMetadataTransportTest {
             assertEquals(listOf(recent), mergeHomeWeeklyReleases(emptyList(), listOf(recent)))
             assertEquals(listOf(local), mergeHomeWeeklyReleases(listOf(local), listOf(recent)))
         }
+    }
+
+    @Test
+    fun recommendedReleaseOpensTheOwnedEditionEvenWhenItsLocalDateIsIncomplete() {
+        val card = CoreReleaseSummary(
+            RELEASE, "New", "Example Artist", "2026-12-06", mbid = RELEASE, catalogueOnly = true,
+        )
+        val album = CoreReleaseSummary(
+            OTHER_RELEASE, "Saved album", "Saved credit", ownedTrackCount = 4,
+            artworkTrackId = OPERATION, mbid = card.mbid,
+        )
+        for (date in listOf(null, "2026", "2026-12", "2025-12-06")) {
+            val saved = album.copy(releaseDateText = date)
+            val result = mergeHomeWeeklyReleases(emptyList(), listOf(card, card), library = listOf(saved))
+            assertEquals(listOf(album.copy(releaseDateText = card.releaseDateText)), result)
+            assertEquals(date, saved.releaseDateText)
+        }
+        assertTrue(mergeHomeWeeklyReleases(emptyList(), emptyList(), library = listOf(album)).isEmpty())
+    }
+
+    @Test
+    fun releaseRoutingRejectsAmbiguousEditionsAndNeverMatchesByTitleOrGroup() {
+        val card = CoreReleaseSummary(
+            RELEASE, "Same", "Same", "2026-12-06", mbid = RELEASE, releaseGroup = ARTIST, catalogueOnly = true,
+        )
+        val owned = card.copy(stableId = OPERATION, releaseDateText = null, catalogueOnly = false)
+        val duplicate = owned.copy(stableId = OTHER_OPERATION)
+        for (library in listOf(
+            listOf(owned.copy(mbid = null)), listOf(owned.copy(mbid = OTHER_RELEASE)),
+            listOf(owned, duplicate), listOf(duplicate, owned), listOf(owned.copy(catalogueOnly = true)),
+        )) {
+            assertEquals(listOf(card), mergeHomeWeeklyReleases(emptyList(), listOf(card), library = library))
+        }
+        val followed = card.copy(fromSubscription = true)
+        assertEquals(listOf(followed),
+            mergeHomeWeeklyReleases(emptyList(), listOf(card), listOf(followed), listOf(owned, duplicate)))
+    }
+
+    @Test
+    fun releaseRoutingKeepsWeeklyLocalPriorityAndSubscriptionProvenance() {
+        val recent = CoreReleaseSummary(RELEASE, "New", "Name", "2026-12-06", mbid = RELEASE, catalogueOnly = true)
+        val local = recent.copy(stableId = OPERATION, title = "Local", releaseDateText = "2026-12-05", catalogueOnly = false)
+        val followed = recent.copy(fromSubscription = true)
+        assertEquals(listOf(local), mergeHomeWeeklyReleases(listOf(local), listOf(recent), library = listOf(local)))
+        assertEquals(listOf(local.copy(fromSubscription = true, releaseDateText = recent.releaseDateText)),
+            mergeHomeWeeklyReleases(listOf(local), listOf(recent), listOf(followed), listOf(local), listOf(recent)))
+        assertEquals(listOf(local.copy(releaseDateText = recent.releaseDateText)),
+            mergeHomeWeeklyReleases(emptyList(), listOf(recent), library = listOf(local, local), liked = listOf(recent)))
+    }
+
+    @Test
+    fun hiddenEditionStillRoutesLocallyButCannotMakeAnAmbiguousVisibleMatchLookUnique() {
+        val card = CoreReleaseSummary(RELEASE, "New", "Name", "2026-12-06", mbid = RELEASE, catalogueOnly = true)
+        val saved = card.copy(stableId = OPERATION, releaseDateText = null, catalogueOnly = false)
+        val first = List(200) { CoreReleaseSummary("other-$it", "Other", null) }
+        val window = homeReleaseWindowOf(first + saved)
+        assertEquals(first, window.visible)
+        assertEquals(mapOf(RELEASE to OPERATION), window.ownedIds)
+        for (follow in listOf(false, true)) {
+            val followed = if (follow) listOf(card.copy(fromSubscription = true)) else emptyList()
+            val merged = mergeHomeWeeklyReleases(emptyList(), listOf(card), followed, window.visible, ownedIds = window.ownedIds)
+            assertEquals(listOf(saved.copy(releaseDateText = card.releaseDateText, fromSubscription = follow)), merged)
+        }
+        val conflict = homeReleaseWindowOf(listOf(saved) + first + saved.copy(stableId = OTHER_OPERATION) + saved)
+        assertTrue(saved in conflict.visible)
+        assertTrue(conflict.ownedIds.isEmpty())
+        assertEquals(listOf(card), mergeHomeWeeklyReleases(
+            emptyList(), listOf(card), library = conflict.visible, ownedIds = conflict.ownedIds,
+        ))
+        assertTrue(homeReleaseWindowOf(first).ownedIds.isEmpty())
     }
 
     @Test
