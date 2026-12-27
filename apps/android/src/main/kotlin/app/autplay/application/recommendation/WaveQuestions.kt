@@ -5,8 +5,8 @@ import androidx.room3.withWriteTransaction
 import app.autplay.BuildConfig
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.data.local.AutPlayDatabase
-import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.WaveFit
+import app.autplay.data.local.entity.WaveQuestionDisplayEntity
 import app.autplay.data.local.entity.WaveQuestionEntity
 import app.autplay.data.local.entity.WaveSuitabilityEntity
 import app.autplay.data.security.BindingAuthorityWriteGate
@@ -25,27 +25,38 @@ internal data class AudibleWaveTrack(val profile: String, val snapshot: String, 
     }
 }
 
-internal data class WavePrompt(val slot: WaveQuestionEntity, val answer: WaveSuitabilityEntity?)
+// Compare the entire stored row in save(), even when the reference now points to another recording.
+internal data class WavePrompt(val slot: WaveQuestionEntity, private val storedAnswer: WaveSuitabilityEntity?) {
+    val answer = storedAnswer?.takeIf { it.recordingKey == slot.recordingKey }
+
+    override fun toString() = "WavePrompt(<redacted>)"
+}
 
 internal object WaveQuestions {
     val pilot = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in setOf("app.autplay.qa", "app.autplay.qa.musicshare")
     private const val VERSION = "playlist-indirect-v1"
+
+    internal fun displayed(slot: WaveQuestionEntity): WaveQuestionDisplayEntity? {
+        if (slot.shownAtMs == null || slot.entry == null || slot.position == null || slot.position !in 8..10) return null
+        return WaveQuestionDisplayEntity(slot.profile, slot.refId ?: return null, slot.recordingKey ?: return null)
+    }
 
     // A weak playlist association without a matching tag is the pilot's uncertainty signal.
     // Sample the finished queue, so no track, version, artist or play order is changed.
     internal fun plan(
         previous: WaveQuestionEntity?, profile: String, snapshot: String, theme: String,
         entries: List<NewPlaybackQueueEntry>, keys: Map<String, String>, uncertain: Set<String>,
-        random: Random = Random.Default,
+        random: Random = Random.Default, lastShown: WaveQuestionDisplayEntity? = previous?.let(::displayed),
     ): WaveQuestionEntity? {
         if (entries.size < 10 || previous?.snapshot == snapshot || previous != null && previous.profile != profile) return null
+        if (lastShown != null && lastShown.profile != profile) return null
         val counts = entries.mapNotNull { keys[it.trackRefId.value] }.groupingBy { it }.eachCount()
         val candidates = (7..9).filter { index ->
             val entry = entries[index]
             val ref = entry.trackRefId.value
             val key = keys[ref] ?: return@filter false
             entry.sourceOrigin in setOf("WAVE", "RECOMMENDED") && ref in uncertain &&
-                counts[key] == 1 && (previous?.shownAtMs == null || previous.recordingKey != key)
+                counts[key] == 1 && lastShown?.recordingKey != key
         }
         if (candidates.isEmpty()) return null
         val count = (previous?.eligibleQueues ?: 0L) + 1
@@ -53,13 +64,9 @@ internal object WaveQuestions {
         val selected = index?.let { entries[it] }
         val ref = selected?.trackRefId?.value
         return WaveQuestionEntity(profile, snapshot, count, previous?.shownCount ?: 0L,
-            previous?.answeredCount ?: 0L, selected?.queueEntryId?.value, ref, ref?.let(keys::get), theme,
-            index?.plus(1))
+            previous?.answeredCount ?: 0L, selected?.queueEntryId?.value,
+            ref, ref?.let(keys::get), theme, index?.plus(1))
     }
-
-    private fun key(track: UserTrackRefEntity): String =
-        track.serverRecordingId?.let { "s:$it" } ?: track.localRecordingId?.let { "l:$it" }
-        ?: "r:${track.localUserTrackRefId}"
 
     /** Called once inside the transaction that activates a new tagged personal queue. */
     suspend fun schedule(
@@ -78,8 +85,12 @@ internal object WaveQuestions {
         }
         if (uncertain.isEmpty()) return
         val dao = db.libraryDao()
-        val keys = dao.questionTracks(profile, ids).associate { it.localUserTrackRefId to key(it) }
-        plan(dao.waveQuestion(profile), profile, snapshot, theme, entries, keys, uncertain)?.let {
+        val marker = dao.waveQuestionDisplay(profile)
+        val refs = if (marker == null || marker.refId in ids) ids else ids + marker.refId
+        val keys = dao.questionTracks(profile, refs).associate { it.localUserTrackRefId to it.waveRecordingKey() }
+        val lastShown = marker?.takeIf { keys[it.refId] == it.recordingKey }
+        if (marker != null && lastShown == null) dao.clearWaveQuestionDisplay(profile)
+        plan(dao.waveQuestion(profile), profile, snapshot, theme, entries, keys, uncertain, lastShown = lastShown)?.let {
             dao.setWaveQuestion(it)
         }
     }
@@ -103,9 +114,22 @@ internal object WaveQuestions {
         val entry = db.queueDao().entry(track.entry) ?: return null
         if (entry.localUserTrackRefId != track.ref || entry.sourceOrigin !in setOf("WAVE", "RECOMMENDED")) return null
         val item = dao.questionTracks(track.profile, listOf(track.ref)).singleOrNull() ?: return null
-        if (!matches(slot, track, entry.position, PersonalWaveSession.genreOf(snapshot.sourceContextId), key(item))) return null
-        val answer = dao.waveAnswer(track.profile, track.ref, slot.theme)
-        if (answer != null && (answer.recordingKey != slot.recordingKey || answer.shownAtMs != slot.shownAtMs)) return null
+        val key = item.waveRecordingKey()
+        if (!matches(slot, track, entry.position, PersonalWaveSession.genreOf(snapshot.sourceContextId), key)) return null
+        // A reply may have reached another reference since scheduling. Never edit it through this slot.
+        if (dao.hasOtherWaveAnswer(track.profile, track.ref, slot.theme, key)) return null
+        return promptForSlot(slot, dao.waveAnswer(track.profile, track.ref, slot.theme))
+    }
+
+    internal fun promptForSlot(slot: WaveQuestionEntity, answer: WaveSuitabilityEntity?): WavePrompt? {
+        if (slot.dismissed || slot.recordingKey == null) return null
+        if (answer != null) {
+            // A pre-31 answer belongs to this reference. Never reinterpret it as a different recording.
+            if (answer.profile != slot.profile || answer.refId != slot.refId || answer.theme != slot.theme ||
+                answer.recordingKey == null) return null
+            if (answer.recordingKey == slot.recordingKey &&
+                (slot.shownAtMs == null || answer.shownAtMs != slot.shownAtMs)) return null
+        }
         return WavePrompt(slot, answer)
     }
 
@@ -116,6 +140,7 @@ internal object WaveQuestions {
             if (prompt.slot.shownAtMs != null) return@withWriteTransaction prompt
             val slot = prompt.slot.copy(shownAtMs = System.currentTimeMillis(), shownCount = prompt.slot.shownCount + 1)
             db.libraryDao().setWaveQuestion(slot)
+            db.libraryDao().setWaveQuestionDisplay(requireNotNull(displayed(slot)))
             prompt.copy(slot = slot)
         }
     }
@@ -138,11 +163,14 @@ internal object WaveQuestions {
         return WavePrompt(slot.copy(answeredCount = slot.answeredCount + delta), answer)
     }
 
-    /** Compare the displayed event with the current row before replacing it. No journal or upload. */
+    /** Compare the displayed event with the current row. A QA outbox update shares this transaction. */
     suspend fun save(
         db: AutPlayDatabase, track: AudibleWaveTrack, expected: WavePrompt, choice: WaveFit?,
-        dismiss: Boolean = false, stillPlaying: () -> Boolean,
+        dismiss: Boolean = false, stillPlaying: () -> Boolean, queue: WaveAnswerQueue? = null,
     ): WavePrompt? = BindingAuthorityWriteGate.serialized {
+        val active = if (!dismiss && pilot && expected.slot.recordingKey?.startsWith("s:") == true) {
+            queue?.activeForSave(db)
+        } else null
         db.withWriteTransaction {
             val prompt = readPrompt(db, track) ?: return@withWriteTransaction null
             if (prompt != expected || !stillPlaying()) return@withWriteTransaction null
@@ -151,10 +179,21 @@ internal object WaveQuestions {
                 dao.setWaveQuestion(prompt.slot.copy(dismissed = true))
                 return@withWriteTransaction null
             }
-            val updated = change(prompt, choice, System.currentTimeMillis(), UUID.randomUUID().toString())
+            val now = System.currentTimeMillis()
+            val eventId = UUID.randomUUID().toString()
+            val updated = change(prompt, choice, now, eventId)
             if (updated != prompt) {
-                if (updated.answer == null) dao.clearWaveSuitability(track.profile, track.ref, prompt.slot.theme)
-                else dao.setWaveSuitability(updated.answer)
+                val recorded = active != null &&
+                    requireNotNull(queue).recordInTransaction(active, prompt, updated, eventId, now)
+                val recording = prompt.slot.recordingKey
+                if (!recorded && pilot && recording != null && recording.startsWith("s:") &&
+                    db.waveAnswerQueueDao().containsTarget(track.profile, recording.removePrefix("s:"), prompt.slot.theme)
+                ) {
+                    // A retryable credential or projection failure must leave both sides untouched.
+                    error("WAVE_ANSWER_QUEUE_UNAVAILABLE")
+                }
+                if (updated.answer != null) dao.setWaveSuitability(updated.answer)
+                else if (prompt.answer != null) dao.clearWaveSuitability(track.profile, track.ref, prompt.slot.theme)
                 dao.setWaveQuestion(updated.slot)
             }
             updated

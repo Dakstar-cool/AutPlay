@@ -277,6 +277,72 @@ def test_musicbrainz_cooldown_during_source_recording_lookup_survives_restart(
     assert reader.calls and not any("musicbrainz.org" in url for url in reader.calls)
 
 
+@pytest.mark.parametrize(
+    ("limited", "code"),
+    [
+        ("musicbrainz", "rate_limited"),
+        ("musicbrainz", "temporarily_unavailable"),
+        ("listenbrainz", "rate_limited"),
+    ],
+)
+def test_release_expansion_cooldown_belongs_to_the_failing_provider(
+    tmp_path: Path, limited: str, code: str
+) -> None:
+    detail = "/ws/2/release/" + RELEASE
+    failing = detail if limited == "musicbrainz" else "/1/explore/fresh-releases/"
+    missing = str(uuid4())
+
+    class Limited(SourceFixture):
+        blocked = True
+
+        def json(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            path = urlsplit(url).path
+            if self.blocked and path == failing:
+                self.calls.append(url)
+                raise ReleaseSourceError(code, retry_after=86400)
+            document = super().json(url, **kwargs)
+            if path == detail:
+                document["media"][0]["tracks"][0]["recording"].update(id=missing, title="Missed")
+            return document
+
+    config, report_path = tmp_path / "config.toml", tmp_path / "report.json"
+    config.write_text('[popular_releases]\nsources=["listenbrainz","musicbrainz"]\n')
+    reader = Limited()
+    queue = Mock()
+    now = datetime(TODAY.year, TODAY.month, TODAY.day, tzinfo=UTC)
+
+    def poll(hours: int) -> dict[str, Any]:
+        reader.calls.clear()
+        report = PopularReleaseWatcher(
+            config,
+            report_path,
+            queue,
+            lambda: None,
+            scan=lambda settings, day: PopularReleaseSources(reader, settings.policy).scan(day),
+        ).tick(now=now + timedelta(hours=hours))
+        assert report is not None
+        return report
+
+    first = poll(0)
+    other = "musicbrainz" if limited == "listenbrainz" else "listenbrainz"
+    assert first["sources"][limited]["retry_at"] == (now + timedelta(days=1)).isoformat()
+    assert "retry_at" not in first["sources"][other]
+    assert [row["recording_mbid"] for row in first["candidates"]] == [RECORDING]
+    if limited == "musicbrainz":
+        assert [urlsplit(u).path for u in reader.calls if "musicbrainz.org" in u] == [detail]
+    reader.blocked = False
+    second = poll(12)
+    assert second["sources"][limited]["state"] == "cooldown"
+    assert reader.calls and all(other + ".org" in url for url in reader.calls)
+    assert [row["recording_mbid"] for row in second["candidates"]] == [RECORDING]
+    recovered = poll(24)
+    assert [row["recording_mbid"] for row in recovered["candidates"]] == [RECORDING, missing]
+    # The fixture returns the same release in several overlapping weekly pages.
+    assert sum("fresh-releases" in url for url in reader.calls) > 1
+    assert sum(urlsplit(url).path == detail for url in reader.calls) == 1
+    queue.enqueue.assert_not_called()
+
+
 def test_spotify_artist_mode_uses_configured_market_without_new_releases() -> None:
     fixture = SourceFixture()
     policy = ReleasePolicy(sources=("spotify",), countries=("us",), spotify_artist_ids=(ARTIST,))

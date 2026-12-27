@@ -270,6 +270,10 @@ def test_guest_capability_header_is_rejected_by_every_non_guest_api_family() -> 
         ("GET", f"/api/v1/wave/rooms/{room_id}/snapshot"),
         ("POST", "/api/v1/imports"),
         ("GET", "/api/v1/profile/capabilities"),
+        ("GET", "/api/v1/wave-answers/v1"),
+        ("POST", "/api/v1/wave-answers/v1/read"),
+        ("POST", "/api/v1/wave-answers/v1/page"),
+        ("POST", "/api/v1/wave-answers/v1/write"),
     )
     with TestClient(app) as client:
         responses = [

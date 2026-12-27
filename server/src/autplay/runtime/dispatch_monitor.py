@@ -102,11 +102,50 @@ def stall(root: Path, resource: str) -> float | None:
     return pressure_file(root / f"{resource}.pressure")
 
 
+type DeviceCounters = dict[str, tuple[int, int]]
+
+
+def _counter(field: str) -> int:
+    if not field.isdecimal() or (value := int(field)) >= 2**64:
+        raise ValueError("invalid unsigned counter")
+    return value
+
+
+def _device_counters(kind: str, raw: str) -> DeviceCounters:
+    devices: DeviceCounters = {}
+    for line in raw.splitlines():
+        if kind == "network":
+            name, sep, tail = line.partition(":")
+            device = name.strip()
+            if not sep and device.startswith(("Inter-|", "face |")):
+                continue
+            if not sep or not device or "/" in device or any(c.isspace() for c in device):
+                raise ValueError("invalid network device")
+            if device == "lo":
+                continue
+            fields = tail.split()
+            read, write = fields[0], fields[8]
+        else:
+            name, *entries = line.split()
+            major, minor = name.split(":")
+            device = f"{_counter(major)}:{_counter(minor)}"
+            stats = dict(pair.split("=", 1) for pair in entries)
+            if len(stats) != len(entries):
+                raise ValueError("duplicate block counter")
+            read, write = stats["rbytes"], stats["wbytes"]
+        if device in devices:
+            raise ValueError("duplicate device")
+        devices[device] = _counter(read), _counter(write)
+    if not devices:
+        raise ValueError("counter unavailable")
+    return devices
+
+
 class ByteRates:
     """Deltas for the local network namespace and cgroup. Counter resets break continuity."""
 
     def __init__(self) -> None:
-        self.last: dict[str, tuple[float, int, int]] = {}
+        self.last: dict[str, tuple[float, DeviceCounters]] = {}
 
     def read(self, kind: str, path: Path, at: float) -> tuple[float | None, float | None]:
         try:
@@ -114,31 +153,27 @@ class ByteRates:
                 raw = stream.read(65537)
             if len(raw) > 65536:
                 raise ValueError("truncated sample")
-            values = []
-            for line in raw.splitlines():
-                if kind == "network":
-                    device, sep, tail = line.partition(":")
-                    if not sep or device.strip() == "lo":
-                        continue
-                    fields = tail.split()
-                    values.append((int(fields[0]), int(fields[8])))
-                else:
-                    stats = dict(pair.split("=", 1) for pair in line.split()[1:])
-                    values.append((int(stats["rbytes"]), int(stats["wbytes"])))
-            if not values or any(min(pair) < 0 for pair in values):
-                raise ValueError("counter unavailable")
+            values = _device_counters(kind, raw)
         except OSError, ValueError, KeyError, IndexError:
             self.last.pop(kind, None)
             return None, None
-        first, second = sum(x for x, _ in values), sum(y for _, y in values)
         before = self.last.get(kind)
-        self.last[kind] = (at, first, second)
+        self.last[kind] = (at, values)
         if before is None:
             return None, None
-        then, old_first, old_second = before
-        if not 0 < at - then <= STALE_SECONDS or old_first > first or old_second > second:
+        then, previous = before
+        elapsed = at - then
+        if not 0 < elapsed < STALE_SECONDS or previous.keys() != values.keys():
             return None, None
-        return (first - old_first) / (at - then), (second - old_second) / (at - then)
+        # A rise on one device can hide a reset on another in the aggregate.
+        reads = writes = 0
+        for device, (read, write) in values.items():
+            old_read, old_write = previous[device]
+            if read < old_read or write < old_write:
+                return None, None
+            reads += read - old_read
+            writes += write - old_write
+        return reads / elapsed, writes / elapsed
 
 
 type Readings = dict[tuple[str, str], float | None]

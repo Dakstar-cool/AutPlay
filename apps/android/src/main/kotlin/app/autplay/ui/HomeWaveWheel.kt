@@ -24,7 +24,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -250,6 +252,17 @@ private fun WheelLevel(
                     }
                 }
             }
+        }
+        // Announce only a settled choice, never the items passing through the centre.
+        if (!centering && !wheel.isScrollInProgress && centerIndex?.let { idAt(it) !in mixes } == true) {
+            Text(
+                text = stringResource(R.string.home_wheel_unavailable),
+                modifier = Modifier.widthIn(max = 510.dp).padding(horizontal = 24.dp)
+                    .padding(bottom = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

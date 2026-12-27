@@ -518,11 +518,23 @@ class MusicDiscoveryService:
         cache = self.page_cache
         key = f"musicbrainz:artist-overview-v1:{artist}"
 
+        def needs_credit_check(doc: dict[str, object]) -> bool:
+            # Subscriptions and discography share this key. An incremental refresh
+            # merges old releases, so rebuild a legacy non-empty preview once.
+            releases = doc.get("releases")
+            return doc.get("release_credits_version") != 1 and (
+                bool(doc.get("latest"))
+                or (isinstance(releases, dict) and bool(_public_cards(releases)))
+            )
+
         def refresh(previous: dict[str, object] | None) -> dict[str, object]:
             now = datetime.now(UTC)
+            if previous is not None and needs_credit_check(previous):
+                previous = None
             try:
                 with self.provider_factory(principal) as provider:
                     updated = build_artist_overview(provider, artist, previous, now.date())
+                updated["release_credits_version"] = 1
                 updated.pop("retry_at", None)
                 return updated
             except MetadataProviderError as error:
@@ -554,6 +566,12 @@ class MusicDiscoveryService:
             saved = cache.saved(key) if cache is not None else None
             if saved is None:
                 data = cache.update(key, refresh) if cache is not None else refresh(None)
+                due = pending(data)
+            elif cache is not None and needs_credit_check(saved[0]):
+                data = cache.update(key, refresh, pending=needs_credit_check)
+                if needs_credit_check(data):
+                    # A concurrent refresh or provider cooldown can return stale data.
+                    raise MetadataProviderError("metadata_provider_busy", retryable=True)
                 due = pending(data)
             else:
                 data, observed = saved
@@ -603,7 +621,7 @@ class MusicDiscoveryService:
             limit,
             offset,
             lambda provider: provider.artist_releases(artist_id, limit=limit, offset=offset),
-            key=f"artist_releases:{artist_id}",
+            key=f"artist_releases_v2:{artist_id}",
             schedule=schedule,
         )
 
@@ -781,7 +799,8 @@ class MusicDiscoveryService:
         cache = self.page_cache
         if cache is None:
             return edition()
-        key = f"musicbrainz:album-edition-v2:{release_id}"
+        # Older cached edition tracks lack guest IDs used by the subscription policy.
+        key = f"musicbrainz:album-edition-v3:{release_id}"
         if schedule is not None and (saved := cache.saved(key)) is not None:
             if datetime.now(UTC) - saved[1] >= timedelta(hours=12):
 

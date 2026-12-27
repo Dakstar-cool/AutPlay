@@ -160,6 +160,7 @@ EXPECTED_TABLE_KEYS: tuple[str, ...] = (
     "library.user_track_ref_external_reference",
     "library.library_entry",
     "library.user_track_preference",
+    "playlist.wave_analysis",
     "playlist.playlist",
     "playlist.shared_snapshot",
     "playlist.imported_track_reference",
@@ -202,6 +203,8 @@ EXPECTED_TABLE_KEYS: tuple[str, ...] = (
     "ml.taste_cluster_member",
     "ml.offline_recommendation_pack",
     "library.listening_event",
+    "wave.answer",
+    "wave.answer_receipt",
     "wave.room",
     "wave.member",
     "wave.invitation",
@@ -360,6 +363,7 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "library.user_track_ref_external_reference": 4,
     "library.library_entry": 10,
     "library.user_track_preference": 9,
+    "playlist.wave_analysis": 6,
     "playlist.playlist": 10,
     "playlist.shared_snapshot": 3,
     "playlist.imported_track_reference": 2,
@@ -404,6 +408,8 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "ml.taste_cluster_member": 4,
     "ml.offline_recommendation_pack": 15,
     "library.listening_event": 15,
+    "wave.answer": 10,
+    "wave.answer_receipt": 3,
     "wave.room": 17,
     "wave.member": 8,
     "wave.invitation": 3,
@@ -473,6 +479,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "internet_search_owner_time",
         "internet_catalogue_context_owner_time",
         "catalog_download_owner_idx",
+        "ix_wave_analysis_due",
         "follow_addition_owner_time",
         "ix_device_user_active",
         "ix_user_session_user_active",
@@ -614,7 +621,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2193
+EXPECTED_COLUMN_COUNT = 2212
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",

@@ -37,7 +37,7 @@ def create_metadata_router(
 
     @router.post("/metadata/backfill")
     def backfill(request: Request) -> dict[str, int]:
-        return {"queued": service.enqueue_missing(request.state.principal.user_id, limit=100)}
+        return {"queued": service.enqueue_missing(request.state.principal.user_id)}
 
     @router.get("/user-tracks/{ref_id}/artwork/{sha256}")
     def artwork(ref_id: UUID, sha256: str, request: Request) -> Response:

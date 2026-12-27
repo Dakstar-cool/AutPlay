@@ -510,6 +510,19 @@ def test_history_identity_is_frozen_outside_the_p11_candidate_list(pair: Pairing
 def test_read_only_audit_isolates_broken_event_without_exporting_its_payload(
     pair: PairingHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _assert_isolated_fact_rejection(pair, monkeypatch, portable_id=None)
+
+
+@pytest.mark.parametrize("portable_id", [[], {}], ids=["array", "object"])
+def test_read_only_audit_isolates_malformed_portable_event_id(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch, portable_id: JsonValue
+) -> None:
+    _assert_isolated_fact_rejection(pair, monkeypatch, portable_id=portable_id)
+
+
+def _assert_isolated_fact_rejection(
+    pair: PairingHarness, monkeypatch: pytest.MonkeyPatch, *, portable_id: JsonValue
+) -> None:
     consent = service(pair)
     consent.decide(pair.actor, command(pair, "GRANTED"))
     _track(pair)
@@ -521,8 +534,13 @@ def test_read_only_audit_isolates_broken_event_without_exporting_its_payload(
 
     def corrupt(document: dict[str, JsonValue], canonical_input: bytes) -> bytes:
         doc = json.loads(original(document, canonical_input))
-        doc["source_facts"][0].pop("device_sequence")
-        doc["source_facts"][0]["private"] = "never print this"
+        facts = doc["source_facts"]
+        if portable_id is None:
+            facts[0].pop("device_sequence")
+        else:
+            facts.append({"kind": "PORTABLE", "record_id": str(uuid4()), "event_id": portable_id})
+            doc["source_count_lower_bound"] = len(facts)
+        facts[-1]["private"] = "never print this"
         return rfc8785.dumps(doc)
 
     monkeypatch.setattr(sona_native_capture, "_capture_payload", corrupt)
@@ -544,10 +562,12 @@ def test_read_only_audit_isolates_broken_event_without_exporting_its_payload(
     assert report["unique_excluded_listens"] == 1
     assert report["capture_decode_rejections"] == {"INVALID_CAPTURE_DOCUMENT": 1}
     version = before[0]["input_snapshot"]["schema_version"]
+    field = "device_sequence" if portable_id is None else "event_id"
     assert report["capture_decode_diagnostics"] == {
-        f"v{version}/facts/device_sequence/INVALID_CAPTURE_DOCUMENT": 1
+        f"v{version}/facts/{field}/INVALID_CAPTURE_DOCUMENT": 1
     }
     encoded = json.dumps(report)
     for secret in ("never print this", str(event), str(pair.actor.user_id)):
         assert secret not in encoded
     assert report["training_started"] is False
+    assert report["owner_payload_exported"] is False

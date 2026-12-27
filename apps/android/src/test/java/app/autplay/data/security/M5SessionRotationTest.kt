@@ -162,6 +162,7 @@ class M5SessionRotationTest {
             val first = server.takeRequest().body.readUtf8()
             val pending = store.decoded()
             assertTrue(pending.refreshPending)
+            assertNull(pending.m5PreviousSessionId)
             assertEquals(first, pending.m5PendingRotationRequest)
             val rotationId = Json.parseToJsonElement(first).jsonObject
                 .getValue("rotation_id").jsonPrimitive.content
@@ -188,10 +189,23 @@ class M5SessionRotationTest {
             val successor = store.decoded()
             assertFalse(successor.refreshPending)
             assertEquals(SUCCESSOR_SESSION_ID, successor.sessionId)
+            assertEquals(PARENT_SESSION_ID, successor.m5PreviousSessionId)
             assertEquals(1L, successor.sessionGeneration)
             assertEquals(43, successor.refreshToken?.length)
             assertNotEquals(CURRENT_REFRESH, successor.refreshToken)
             assertEquals(successor, persistedSuccessor)
+            // No foreground queue observer between the two completed rotations.
+            val secondId = "10000000-0000-4000-8000-000000000008"
+            val next = rotation.prepare(PROFILE, successor)
+            server.enqueue(successResponse(requireNotNull(next.m5PendingRotationId), SUCCESSOR_SESSION_ID, secondId, 2))
+            val renewed = rotation.execute(PROFILE, next)
+            val restored = SessionCredentialEnvelopeCodec.decode(SessionCredentialEnvelopeCodec.encode(renewed))
+            assertEquals(secondId, restored.sessionId)
+            assertEquals(SUCCESSOR_SESSION_ID, restored.m5PreviousSessionId)
+            val expected = if (app.autplay.application.recommendation.WaveQuestions.pilot) {
+                listOf(PARENT_SESSION_ID)
+            } else emptyList()
+            assertEquals(expected, restored.m5EarlierParents)
         } finally {
             server.shutdown()
         }
@@ -263,11 +277,14 @@ class M5SessionRotationTest {
         sessionGeneration = 0,
     )
 
-    private fun successResponse(rotationId: String) = MockResponse()
+    private fun successResponse(
+        rotationId: String, parent: String = PARENT_SESSION_ID,
+        child: String = SUCCESSOR_SESSION_ID, generation: Int = 1,
+    ) = MockResponse()
         .setHeader("Cache-Control", "no-store")
         .setHeader("Pragma", "no-cache")
         .setBody(
-            """{"contract_version":"v1","schema_version":1,"rotation_id":"$rotationId","parent_session_id":"$PARENT_SESSION_ID","session_id":"$SUCCESSOR_SESSION_ID","family_id":"$SESSION_FAMILY_ID","generation":1,"access_token":"$ACCESS_TOKEN","expires_at":"2099-01-01T00:00:00Z"}""",
+            """{"contract_version":"v1","schema_version":1,"rotation_id":"$rotationId","parent_session_id":"$parent","session_id":"$child","family_id":"$SESSION_FAMILY_ID","generation":$generation,"access_token":"$ACCESS_TOKEN","expires_at":"2099-01-01T00:00:00Z"}""",
         )
 
     private class MutableStore(initial: ByteArray) : CredentialStore {

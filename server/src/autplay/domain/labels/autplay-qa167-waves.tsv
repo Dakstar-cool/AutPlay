@@ -1,0 +1,100 @@
+#axes	calm	energy	happy	sad	aggressive	sultry	dreamy	dark	inspiration	positive	fun	motivation	mellow	party	dance	meditation	sport	running	focus	sleep	acoustic	sound_electronic	workout	wake_up	tag:ambient	classical	tag:country	electronic	hip_hop	tag:latin	tag:metal	pop	tag:reggae	rock
+calm	calm
+happy	happy
+sad	sad
+aggressive	aggressive
+dark	dark
+workout	workout
+g.classical	classical
+g.electronic	electronic
+g.hiphop	hip_hop
+g.metal	tag:metal
+g.pop	pop
+g.rock	rock
+aggressive+genre:electronic	aggressive	electronic
+aggressive+genre:rock	aggressive	rock
+aggressive+other:metal	aggressive	tag:metal
+aggressive+running	aggressive	running
+aggressive+running+genre:rock	aggressive	running	rock
+aggressive+running+other:metal	aggressive	running	tag:metal
+aggressive+sport+genre:rock	aggressive	sport	rock
+aggressive+sport+other:metal	aggressive	sport	tag:metal
+calm+genre:electronic	calm	electronic
+calm+genre:hip_hop	calm	hip_hop
+calm+meditation	calm	meditation
+calm+meditation+genre:hip_hop	calm	meditation	hip_hop
+calm+meditation+other:ambient	calm	meditation	tag:ambient
+calm+sleep	calm	sleep
+calm+sleep+genre:hip_hop	calm	sleep	hip_hop
+dance+genre:electronic	dance	electronic
+dance+genre:pop	dance	pop
+dark+genre:hip_hop	dark	hip_hop
+dark+genre:rock	dark	rock
+dark+meditation+genre:hip_hop	dark	meditation	hip_hop
+dark+other:metal	dark	tag:metal
+dark+running+genre:rock	dark	running	rock
+dark+running+other:metal	dark	running	tag:metal
+dark+sport	dark	sport
+dark+sport+genre:hip_hop	dark	sport	hip_hop
+dark+sport+other:metal	dark	sport	tag:metal
+dark+wake_up	dark	wake_up
+dark+wake_up+genre:hip_hop	dark	wake_up	hip_hop
+dark+wake_up+genre:pop	dark	wake_up	pop
+dark+wake_up+genre:rock	dark	wake_up	rock
+dreamy+genre:electronic	dreamy	electronic
+dreamy+meditation+genre:electronic	dreamy	meditation	electronic
+dreamy+sleep+genre:electronic	dreamy	sleep	electronic
+energy+other:metal	energy	tag:metal
+energy+running+genre:electronic	energy	running	electronic
+energy+running+genre:rock	energy	running	rock
+energy+running+other:metal	energy	running	tag:metal
+energy+workout+other:metal	energy	workout	tag:metal
+focus+genre:classical	focus	classical
+fun+genre:rock	fun	rock
+fun+party+genre:rock	fun	party	rock
+fun+wake_up+genre:rock	fun	wake_up	rock
+happy+dance+genre:pop	happy	dance	pop
+happy+genre:pop	happy	pop
+happy+other:reggae	happy	tag:reggae
+happy+party	happy	party
+happy+party+genre:pop	happy	party	pop
+happy+party+genre:rock	happy	party	rock
+happy+party+other:latin	happy	party	tag:latin
+happy+party+other:reggae	happy	party	tag:reggae
+happy+wake_up	happy	wake_up
+happy+wake_up+genre:rock	happy	wake_up	rock
+happy+wake_up+other:country	happy	wake_up	tag:country
+inspiration+dance+genre:electronic	inspiration	dance	electronic
+inspiration+genre:electronic	inspiration	electronic
+inspiration+running+genre:electronic	inspiration	running	electronic
+meditation+genre:classical	meditation	classical
+meditation+genre:hip_hop	meditation	hip_hop
+mellow+genre:pop	mellow	pop
+mellow+sleep+genre:hip_hop	mellow	sleep	hip_hop
+mellow+sleep+genre:pop	mellow	sleep	pop
+mellow+workout+genre:pop	mellow	workout	pop
+motivation+focus+genre:classical	motivation	focus	classical
+motivation+running+genre:classical	motivation	running	classical
+party+genre:rock	party	rock
+positive+dance+genre:electronic	positive	dance	electronic
+positive+dance+genre:pop	positive	dance	pop
+running+genre:classical	running	classical
+running+genre:electronic	running	electronic
+running+genre:rock	running	rock
+running+other:metal	running	tag:metal
+sad+focus+genre:classical	sad	focus	classical
+sad+genre:classical	sad	classical
+sad+genre:pop	sad	pop
+sad+meditation	sad	meditation
+sad+meditation+genre:classical	sad	meditation	classical
+sad+meditation+genre:hip_hop	sad	meditation	hip_hop
+sad+meditation+genre:pop	sad	meditation	pop
+sad+sleep	sad	sleep
+sad+sleep+genre:hip_hop	sad	sleep	hip_hop
+sad+sleep+genre:pop	sad	sleep	pop
+sleep+genre:hip_hop	sleep	hip_hop
+sleep+genre:pop	sleep	pop
+sultry+dance+genre:pop	sultry	dance	pop
+sultry+wake_up+genre:pop	sultry	wake_up	pop
+wake_up+genre:pop	wake_up	pop
+wake_up+genre:rock	wake_up	rock

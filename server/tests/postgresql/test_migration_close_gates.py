@@ -12,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from .conftest import DatabaseHarness
 
 REVISION_PAIRS = (
+    ("0097_wave_answers", "0096_playlist_themes"),
     ("0096_playlist_themes", "0095_artist_subscription"),
     ("0095_artist_subscription", "0094_dispatch_pending"),
     ("0094_dispatch_pending", "0093_dispatch_commit"),
@@ -175,7 +176,7 @@ def test_public_has_no_reference_object_access(
              ) acl
         WHERE n.nspname IN (
                   'account', 'audit', 'catalog', 'identity', 'importing', 'jobs',
-                  'discovery', 'library', 'ml', 'playlist', 'social', 'sync', 'vault'
+                  'discovery', 'library', 'ml', 'playlist', 'social', 'sync', 'vault', 'wave'
               )
           AND c.relkind IN ('r', 'p')
           AND acl.grantee = 0

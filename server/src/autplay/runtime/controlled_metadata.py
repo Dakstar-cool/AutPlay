@@ -61,14 +61,7 @@ class ControlledMetadataHandler:
         try:
             self._coordinator.run(ticket, action, check_cancelled=check_cancelled)
         except ResourceAdmissionError as error:
-            if error.code in {
-                "metadata_execution_busy",
-                "metadata_budget_unconfigured",
-                "internal_io_busy",
-                "internal_io_budget_unconfigured",
-                "internal_io_budget_mismatch",
-            }:
-                self._repository.defer(ticket)
+            self._repository.defer(ticket, refusal=error)
             raise RetryableJobError(error.code) from error
         except ChildProtocolError as error:
             raise RetryableJobError("metadata_child_failed") from error

@@ -8,4 +8,11 @@
     <string name="wave_fit_clear">Отменить ответ</string>
     <string name="wave_fit_close">Закрыть</string>
     <string name="wave_fit_error">Не удалось сохранить ответ. Попробуйте ещё раз.</string>
+    <string name="wave_fit_conflict_title">Какой ответ оставить для волны «%1$s»?</string>
+    <string name="wave_fit_this_device">На телефоне · %1$s</string>
+    <string name="wave_fit_other_device">На Sona · %1$s</string>
+    <string name="wave_fit_removed">Ответ отменён</string>
+    <string name="wave_fit_keep_this">Оставить с телефона</string>
+    <string name="wave_fit_use_other">Принять с Sona</string>
+    <string name="wave_fit_later">Решить позже</string>
 </resources>

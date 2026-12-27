@@ -122,6 +122,28 @@ def _page_id(operation: UUID, owner: UUID, size: int) -> UUID:
     return uuid5(operation, f"autplay:bar-page:{owner}:{size}")
 
 
+def _early_pages(
+    session: Session, owner: UUID, operation: UUID, query: str, *, from_bar: bool
+) -> list[InternetSearchRow]:
+    """Bind the unfinished operation to its owner, request and original route."""
+    keys = [_page_id(operation, owner, n) for n in range(1, 9)]
+    pages = list(
+        session.scalars(
+            select(InternetSearchRow)
+            .where(
+                InternetSearchRow.search_id.in_(keys),
+                InternetSearchRow.user_id == owner,
+                InternetSearchRow.candidates[0]["_preview_of"].astext == str(operation),
+                InternetSearchRow.expires_at > datetime.now(UTC),
+            )
+            .order_by(InternetSearchRow.created_at)
+        )
+    )
+    if pages and (not from_bar or any(page.query != query for page in pages)):
+        raise MusicError("music_operation_conflict", "The operation conflicts.", 409)
+    return pages
+
+
 def _preserve_choices(
     candidates: list[dict[str, Any]],
     early: list[dict[str, Any]],
@@ -199,13 +221,14 @@ class InternetMusicService:
         *,
         search_bar: bool = False,
         progress: Preview | None = None,
+        replay: tuple[dict[str, Any], ...] = (),
     ) -> list[dict[str, Any]]:
         if not agent.available(principal):
             raise MusicError(
                 "music_search_unavailable", "No authorized source available.", 503, retryable=True
             )
         if search_bar:
-            combined = search_tracks(agent, principal, query, self.provider, progress)
+            combined = search_tracks(agent, principal, query, self.provider, progress, replay)
             if combined is not None:
                 if not combined and self.recording_lookup is not None:
                     return agent.candidates(principal, self.recording_lookup(principal, query))
@@ -240,12 +263,19 @@ class InternetMusicService:
         with self.sessions() as session:
             row = session.get(InternetSearchRow, operation_id)
             if row is not None:
-                if row.user_id != principal.user_id or row.query != query:
+                if (
+                    row.user_id != principal.user_id
+                    or row.query != query
+                    or (row.candidates and "_preview_of" in row.candidates[0])
+                ):
                     raise MusicError("music_operation_conflict", "The operation conflicts.", 409)
                 PostgresCatalogueContextRepository(session).replay(
                     principal.user_id, operation_id, query, catalogue_context_id
                 )
                 return self._search_view(row)
+            from_bar = search_bar and catalogue_context_id is None
+            pages = _early_pages(session, principal.user_id, operation_id, query, from_bar=from_bar)
+            cutoff = datetime.now(UTC) - timedelta(minutes=1)
             if catalogue_context_id is not None:
                 receipt = PostgresCatalogueContextRepository(session).load(
                     principal.user_id, catalogue_context_id, admission=True
@@ -265,10 +295,12 @@ class InternetMusicService:
                 .select_from(InternetSearchRow)
                 .where(
                     InternetSearchRow.user_id == principal.user_id,
-                    InternetSearchRow.created_at > datetime.now(UTC) - timedelta(minutes=1),
+                    InternetSearchRow.created_at > cutoff,
                 )
             )
-            if count is not None and count >= 15:
+            # A committed preview already occupies the slot. A retry in a new
+            # window, a different principal or a new operation must still be admitted.
+            if count is not None and count >= 15 and not any(p.created_at > cutoff for p in pages):
                 raise MusicError(
                     "music_search_rate_limit",
                     "Please wait before searching again.",
@@ -289,8 +321,22 @@ class InternetMusicService:
         )
         try:
             if shared is not None:
+                # Earlier committed choices must participate before the one-row-per-
+                # edition filter. They are evidence only, never a new candidate source.
+                replay = tuple(
+                    item
+                    for page in pages
+                    for item in page.candidates
+                    if item.get("_preview_of") == str(operation_id)
+                    and AgentRecording.from_candidate(_selection(item)) is not None
+                )
                 candidates = self._agent_search(
-                    shared, principal, query, search_bar=search_bar, progress=progress
+                    shared,
+                    principal,
+                    query,
+                    search_bar=search_bar,
+                    progress=progress,
+                    replay=replay,
                 )
             elif performance is None:
                 candidates = [
@@ -324,7 +370,11 @@ class InternetMusicService:
             _acquire_sync_owner_publish_lock(session, principal.user_id)
             existing = session.get(InternetSearchRow, operation_id)
             if existing is not None:
-                if existing.user_id != principal.user_id or existing.query != query:
+                if (
+                    existing.user_id != principal.user_id
+                    or existing.query != query
+                    or (existing.candidates and "_preview_of" in existing.candidates[0])
+                ):
                     raise MusicError("music_operation_conflict", "The operation conflicts.", 409)
                 PostgresCatalogueContextRepository(session).replay(
                     principal.user_id, operation_id, query, catalogue_context_id
@@ -336,20 +386,9 @@ class InternetMusicService:
                 if catalogue_context_id
                 else None
             )
+            # A concurrent replica may have committed the first preview since admission.
+            pages = _early_pages(session, principal.user_id, operation_id, query, from_bar=from_bar)
             if shared is not None and search_bar and candidates:
-                # Under the same owner lock as save_search_page. A different
-                # replica may have committed the previews before a transport retry.
-                keys = [_page_id(operation_id, principal.user_id, n) for n in range(1, 9)]
-                pages = session.scalars(
-                    select(InternetSearchRow)
-                    .where(
-                        InternetSearchRow.search_id.in_(keys),
-                        InternetSearchRow.user_id == principal.user_id,
-                        InternetSearchRow.query == query,
-                        InternetSearchRow.expires_at > datetime.now(UTC),
-                    )
-                    .order_by(InternetSearchRow.created_at)
-                )
                 early = [
                     item
                     for page in pages
@@ -413,6 +452,7 @@ class InternetMusicService:
             _acquire_sync_owner_publish_lock(session, actor.user_id)
             if session.get(InternetSearchRow, operation_id) is not None:
                 return None
+            _early_pages(session, actor.user_id, operation_id, page.query, from_bar=True)
             previous = session.get(InternetSearchRow, identity)
             if previous is None:
                 session.add(page)

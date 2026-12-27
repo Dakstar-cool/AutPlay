@@ -20,6 +20,28 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SelfPairingProtocolTest {
+    @Test fun nullFirstDuplicatesAreRejectedEvenWithEscapedNamesAndNestedArrays() {
+        for (invalid in listOf(
+            """{"id":null,"id":null}""",
+            """{"id":null,"\u0069d":"value"}""",
+            """{"record":{"id":null,"id":1}}""",
+        )) {
+            assertThrows(IllegalArgumentException::class.java) {
+                SelfPairingJson.parse(invalid.encodeToByteArray(), maxDepth = 2)
+            }
+        }
+        val nested = """{"states":[{"mutation":{"choice":null,"\u0063hoice":"NO"}}],"next":null}"""
+        assertThrows(IllegalArgumentException::class.java) { SelfPairingJson.parsePage(nested.encodeToByteArray()) }
+    }
+
+    @Test fun quotedColonsAndEscapedQuotesAreNotObjectMembers() {
+        val raw = """{"a:b":"quoted \":[]","escaped":"\u003a","other":null}"""
+        assertEquals(Json.parseToJsonElement(raw), SelfPairingJson.parse(raw.encodeToByteArray()))
+        val page = """{"states":[{"x":null},{"x":null}],"next":null}"""
+        assertEquals(Json.parseToJsonElement(page), SelfPairingJson.parsePage(page.encodeToByteArray()))
+        assertThrows(IllegalArgumentException::class.java) { SelfPairingJson.parse(page.encodeToByteArray()) }
+    }
+
     private val vectors = fixture("proof-vectors.json")
     private val examples = fixture("schema-examples.json")
 

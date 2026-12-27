@@ -63,7 +63,7 @@ internal fun TrackMetadata?.allowsRawArtistAlias(): Boolean {
 internal fun TrackMetadata?.names(rawTitle: String?, rawArtist: String?, displayOnly: Boolean = true): TrackNames {
     val hasTitle = this?.fields?.containsKey("title") == true
     val hasArtist = this?.fields?.containsKey("artist") == true
-    val artist = if (hasArtist) this?.text("artist") else rawArtist
+    val artist = if (hasArtist) this.text("artist") else rawArtist
     val placeholderCredit = isPlaceholderArtist(artist)
     val titleProof = this?.provenance?.get("title") as? JsonObject
     val cleanTitle = titleProof.isSourceLabel(placeholderCredit)

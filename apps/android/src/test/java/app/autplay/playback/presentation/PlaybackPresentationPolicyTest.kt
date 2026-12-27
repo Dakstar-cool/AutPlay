@@ -98,6 +98,52 @@ class PlaybackPresentationPolicyTest {
     }
 
     @Test
+    fun lateHomeSeekCannotJumpTheNextEntryOfTheSameLength() {
+        val displayed = seekableState(durationMs = 90_000)
+        val next = seekableState(mediaId = "entry-2", durationMs = 90_000)
+        assertEquals(emptyList<Long>(), seekFrom(displayed, next))
+    }
+
+    @Test
+    fun lateFirstDragCannotAttachToTheNextEntryOfTheSameLength() {
+        val displayed = seekableState(durationMs = 90_000)
+        val next = seekableState(mediaId = "entry-2", durationMs = 90_000)
+        assertEquals(emptyList<Long>(), seekFrom(displayed, next, drag = true))
+    }
+
+    @Test
+    fun staleDurationOrDisabledSurfaceCannotBeginASeek() {
+        val displayed = seekableState(durationMs = 90_000)
+        assertEquals(emptyList<Long>(), seekFrom(displayed, displayed.copy(durationMs = 60_000)))
+        assertEquals(emptyList<Long>(), seekFrom(displayed.copy(seekEnabled = false), displayed))
+        assertEquals(emptyList<Long>(), seekFrom(displayed, displayed.copy(isSeekable = false)))
+        assertEquals(emptyList<Long>(), seekFrom(displayed, displayed.copy(isLive = true)))
+    }
+
+    @Test
+    fun positionTicksAndPauseDoNotInvalidateTheDisplayedTrack() {
+        val displayed = seekableState(durationMs = 90_000).copy(isPlaying = true, positionMs = 500)
+        val paused = displayed.copy(isPlaying = false, positionMs = 900)
+        assertEquals(listOf(50_000L), seekFrom(displayed, paused))
+        assertEquals(listOf(65_000L), seekFrom(displayed, paused, drag = true))
+    }
+
+    private fun seekFrom(
+        displayed: PlaybackPresentationState,
+        current: PlaybackPresentationState,
+        drag: Boolean = false,
+    ): List<Long> {
+        val port = FakePlaybackCommandPort(mediaId = requireNotNull(current.mediaId))
+        val begin = TimelineSeekGesture.begin(current, 50_000, displayed)
+        val active = if (drag) TimelineSeekGesture.drag(begin, 65_000) else begin
+        val result = TimelineSeekGesture.commit(TimelineSeekGesture.reconcile(active, current), current)
+        result.commit?.let {
+            PlaybackCommandBoundary.commitSeek(port, current.context, it, current.canSeek)
+        }
+        return port.seekPositions
+    }
+
+    @Test
     fun tickerPolicyRequiresForegroundObserverAndPlayback() {
         assertFalse(PlaybackPresentationCadence.shouldTick(false, true, true))
         assertFalse(PlaybackPresentationCadence.shouldTick(true, false, true))

@@ -249,6 +249,118 @@ def test_enqueue_failure_does_not_write_a_success_report(tmp_path: Path) -> None
     with pytest.raises(RuntimeError):
         value.tick(now=NOW)
     assert not value.report.exists()
+    assert not list(value.report.parent.glob("*"))
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_retry_after_survives_temporarily_disabled_source_and_restart(
+    tmp_path: Path, force: bool
+) -> None:
+    value, queue, scan = watcher(tmp_path)
+    deadline = NOW + timedelta(days=1)
+    # Upgrade from a report written by a version without a separate deadline file.
+    value.report.parent.mkdir()
+    value.report.write_text(
+        json.dumps(
+            {
+                "next_scan_at": (NOW + timedelta(hours=12)).isoformat(),
+                "sources": {
+                    "apple": {"retry_at": deadline.isoformat(), "note": "fixture-private"},
+                    "unknown": {"retry_at": deadline.isoformat()},
+                },
+            }
+        )
+    )
+    value.config.write_text("[popular_releases]\nsources=['deezer']\n")
+    scan.return_value = ReleaseScan([], {"deezer": {"state": "empty"}})
+    disabled = value.tick(now=NOW + timedelta(hours=1))
+    assert disabled and "apple" not in disabled["sources"]
+
+    value.config.write_text("[popular_releases]\nsources=['apple','deezer']\n")
+    restarted = PopularReleaseWatcher(value.config, value.report, queue, Mock(), scan)
+    report = restarted.tick(now=NOW + timedelta(hours=2), force=force)
+    assert scan.call_args.args[0].policy.sources == ("deezer",)
+    assert report and report["sources"]["apple"]["retry_at"] == deadline.isoformat()
+    assert report["sources"]["apple"]["state"] == "cooldown"
+    assert "fixture-private" not in value.report.read_text()
+    assert report["next_scan_at"] == (NOW + timedelta(hours=14)).isoformat()
+    assert restarted.tick(now=deadline, force=True)
+    assert scan.call_args.args[0].policy.sources == ("apple", "deezer")
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_retry_after_survives_failed_enqueue_without_publishing_success(
+    tmp_path: Path, existing: bool
+) -> None:
+    value, queue, scan = watcher(tmp_path, enabled=True)
+    value.config.write_text("[popular_releases]\nauto_download=true\nsources=['apple','deezer']\n")
+    if existing:
+        assert value.tick(now=NOW - timedelta(days=1))
+    previous = value.report.read_bytes() if existing else None
+    status = {"state": "partial", "error": "temporarily_unavailable", "retry_after": 86400}
+    scan.return_value = ReleaseScan(
+        [downloadable_track()],
+        {"apple": status, "deezer": {"state": "empty"}, "unknown": dict(status)},
+    )
+    queue.enqueue.side_effect = RuntimeError("fixture-private")
+    with pytest.raises(RuntimeError, match="fixture-private"):
+        value.tick(now=NOW)
+    assert (value.report.read_bytes() if value.report.exists() else None) == previous
+    assert value.last_success_at == (NOW - timedelta(days=1) if existing else None)
+
+    scan.return_value = ReleaseScan([], {"deezer": {"state": "empty"}})
+    queue.enqueue.side_effect = None
+    restarted = PopularReleaseWatcher(value.config, value.report, queue, Mock(), scan)
+    report = restarted.tick(now=NOW + timedelta(hours=1), force=True)
+    assert scan.call_args.args[0].policy.sources == ("deezer",)
+    assert report and report["sources"]["apple"]["state"] == "cooldown"
+    deadline = NOW + timedelta(days=1)
+    assert report["sources"]["apple"]["retry_at"] == deadline.isoformat()
+    assert json.loads((value.report.parent / "report.json.retry.json").read_text()) == {
+        "apple": deadline.isoformat()
+    }
+    restarted.tick(now=deadline, force=True)
+    assert scan.call_args.args[0].policy.sources == ("apple", "deezer")
+
+
+def test_retry_after_keeps_longest_deadline_per_source_and_prunes_expired(
+    tmp_path: Path,
+) -> None:
+    value, _, scan = watcher(tmp_path)
+    value.config.write_text("[popular_releases]\nsources=['apple','deezer']\n")
+    value.report.parent.mkdir()
+    retry = value.report.parent / "report.json.retry.json"
+    early, first, last = ((NOW + timedelta(hours=h)).isoformat() for h in (1, 3, 5))
+    retry.write_text(json.dumps({"apple": early, "deezer": last}))
+    value.report.write_text(
+        json.dumps(
+            {
+                "next_scan_at": NOW.isoformat(),
+                "sources": {"apple": {"retry_at": first}, "deezer": {"retry_at": early}},
+            }
+        )
+    )
+    report = value.tick(now=NOW, force=True)
+    assert report and report["next_scan_at"] == first
+    scan.assert_not_called()
+    assert json.loads(retry.read_text()) == {"apple": first, "deezer": last}
+
+    value.report.write_text("{broken")
+    assert value.tick(now=NOW + timedelta(hours=3), force=True)
+    assert scan.call_args.args[0].policy.sources == ("apple",)
+    assert json.loads(retry.read_text()) == {"deezer": last}
+
+
+@pytest.mark.parametrize("invalid", ['{"apple":"2026-12-01T10:00:00"}', "[]", " " * 4097])
+def test_invalid_retry_file_cannot_force_an_early_request(tmp_path: Path, invalid: str) -> None:
+    value, queue, scan = watcher(tmp_path, enabled=True)
+    value.report.parent.mkdir()
+    (value.report.parent / "report.json.retry.json").write_text(invalid)
+    with pytest.raises(ValueError, match="release_retry_state_invalid"):
+        value.tick(now=NOW, force=True)
+    scan.assert_not_called()
+    queue.enqueue.assert_not_called()
+    assert not value.report.exists()
 
 
 def test_all_sources_failing_retry_in_one_hour(tmp_path: Path) -> None:

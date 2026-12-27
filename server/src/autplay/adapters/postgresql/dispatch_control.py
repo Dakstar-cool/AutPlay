@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from typing import Literal
 
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
@@ -23,6 +24,7 @@ from .internal_io import internal_io_policy, internal_io_usage
 from .models.jobs import JobRow
 from .models.resource_admission import (
     DispatchControlRow,
+    DispatchPendingRow,
     ResourceAdmissionRow,
     ResourceQuotaPolicyRow,
 )
@@ -139,9 +141,9 @@ def _charges(session: Session, now: float) -> tuple[int, int, int, int]:
     return counts[0], counts[1], counts[2], counts[3]
 
 
-def _reconciled(session: Session, view: View) -> bool:
+def _occupancy(session: Session, view: View) -> Literal["invalid", "draining", "ready"]:
     if not view.budget:
-        return False
+        return "invalid"
     quota = session.get_one(ResourceQuotaPolicyRow, 1, populate_existing=True)
     p, _, t, _ = _charges(session, view.now)
     active = internal_io_usage(session)
@@ -156,13 +158,37 @@ def _reconciled(session: Session, view: View) -> bool:
         """),
         {"types": list(JOB_TYPES)},
     )
-    return (
-        not uncertain
-        and p <= (quota.global_playbacks or 0)
-        and t <= min(view.limits.transfer, quota.global_transfers or 0)
-        and active <= min(view.limits.internal, io.active_limit or 0)
-        and all(n <= 1 for n, _ in job_counts(session).values())
-    )
+    limits = view.limits
+    jobs = job_counts(session)
+    # Compare committed work with the verified ceiling first. A lower admission
+    # limit is not evidence that an existing C grant lost its authority.
+    ceiling = 2 if limits.mode == "C" else 1
+    if (
+        uncertain
+        or p > (quota.global_playbacks or 0)
+        or t > min(ceiling, quota.global_transfers or 0)
+        or active > min(ceiling, io.active_limit or 0)
+        or any(n > 1 for n, _ in jobs.values())
+    ):
+        return "invalid"
+    if limits.mode == "C" and (
+        t > limits.transfer
+        or active > limits.internal
+        or any(n > limits.jobs[tier - 1] for tier, (n, _) in jobs.items())
+    ):
+        # A committed reservation still awaiting its second writer check is
+        # charged, but cannot prove a previously confirmed extra grant.
+        pending = DispatchPendingRow
+        if t > limits.transfer and session.scalar(
+            select(pending.operation_id).where(pending.scope == "TRANSFER").limit(1)
+        ):
+            return "invalid"
+        if active > limits.internal and session.scalar(
+            select(pending.operation_id).where(pending.scope != "TRANSFER").limit(1)
+        ):
+            return "invalid"
+        return "draining"
+    return "ready"
 
 
 def publish(session: Session, serial: int, sample: Pressure | None) -> bool:
@@ -175,7 +201,10 @@ def publish(session: Session, serial: int, sample: Pressure | None) -> bool:
     elif sample is None:
         result = state.stop(view.now, "metrics_unavailable")
     else:
-        result = state.evaluate(sample, view.now, reconciled=_reconciled(session, view))
+        occupancy = _occupancy(session, view)
+        result = state.evaluate(
+            sample, view.now, reconciled=occupancy != "invalid", draining=occupancy == "draining"
+        )
     _save(view, result)
     return True
 

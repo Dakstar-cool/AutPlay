@@ -135,7 +135,7 @@ def _named_mix(title: str) -> tuple[str, str] | None:
     # Accept a specific named edit. Do not look up generic covers, demos or clips.
     match = re.fullmatch(
         r"([^()]{1,120}?)\s*\(([^()]{1,64} (?:remix|mix|ремикс))\)"
-        r"(?:\s*\((?:танцевальная музыка на [а-яё ]{2,40}|Europa Plus)\))?",  # noqa: RUF001
+        r"(?:\s*\((?:танцевальная музыка на [\u0430-\u044f\u0451 ]{2,40}|Europa Plus)\))?",
         title,
         re.I,
     )
@@ -235,7 +235,7 @@ def _matching_release(
     # A playlist or soundtrack caption isn't part of the recording title.
     # Keep every named mix, performance and edit, including nested qualifiers.
     caption = re.fullmatch(
-        r"(.+?)\s+\((?:музыка для [а-яё ]{2,40}|ОСТ из (?:фильма|сериала) "  # noqa: RUF001
+        r"(.+?)\s+\((?:музыка для [\u0430-\u044f\u0451 ]{2,40}|ост из (?:фильма|сериала) "
         r'"[^"()]{1,80}"(?: / "[^"()]{1,80}")?)\)',
         title,
         re.I,

@@ -9,7 +9,6 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
-
 from autplay.application.internet_music import InternetMusicService, _preserve_choices, _selection
 from autplay.application.music_library import MusicError
 from autplay.application.search_bar import LABELS, _Previews, ranked_tracks

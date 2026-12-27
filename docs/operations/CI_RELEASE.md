@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across three parallel jobs, each with disposable PostgreSQL cleanup |
 | `ci-android.yml` | Pull request, `master`, manual | Android lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
-| `ci-android-connected.yml` | Manual, twice-weekly schedule | Android API 26 lifecycle, WorkManager, Room and process-death checks with seven-day test evidence |
+| `ci-android-connected.yml` | Manual, twice-weekly schedule | Full connected suite and process-death checks on API 26, gapless audio on API 33, seven-day test evidence |
 | `ci-acquisition.yml` | Pull request, `master`, manual | Acquisition dependency lock, static checks and Linux tests |
 | `ci-gpu-static.yml` | GPU/server-path pull request/`master`, manual | Isolated GPU lock/lint/format/type/unit checks on a CPU runner |
 | `ci-training.yml` | Pull request, `master`, manual | Sona training dependencies, static checks and tests in the Linux CUDA environment without hardware claims |
@@ -51,6 +51,14 @@ GitHub Release, push an image, read a signing/deployment secret or deploy.
 
 ## Release-audit gate
 
+For a separately authorized local development RC, `scripts/build-p14-rc.ps1` uses
+`uv run --frozen --offline --no-sync` with the project Python environment to run the same
+Android device checks as the audit. Prepare the interpreter and environment before building.
+The checks bind the development APK hash to installation, foreground and background
+observations, package permissions, process termination and a fresh launch. Missing device
+observations cannot establish a physical A55 pass. The signed release still needs clean
+installation, an upgrade, and the full playback scenarios on both target phones.
+
 `scripts/release_audit_gate.py` turns the credential-free collectors in
 `scripts/p14_release_audit.py` into a fresh, independently verifiable evidence package. Generation
 creates CycloneDX 1.5 SBOMs, clean `uv audit` results, the complete Python/Android license
@@ -65,6 +73,14 @@ than 24 hours. It re-hashes every evidence file and input artifact, rejects miss
 validates the semantic PASS conditions, and rejects future-dated, expired, malformed, symlinked or
 path-escaping evidence. Generation and verification need dependency metadata/network access for
 the audits, but no signing key, production credential, live deployment or physical device.
+
+Generation and independent verification both reject empty component inventories, audits
+covering zero packages, findings that contradict a clean summary and scans with zero files
+or bytes. Each of the six license inventories must contain identified dependencies with
+license evidence. The reported counts and publication review obligations must match those
+entries. Each installed Python package must appear in its project's CycloneDX inventory,
+including the project component. A platform-specific package may be in the lock without
+being installed on the audit host.
 
 Both supported release paths invoke `generate` and then `verify` before writing their outer
 manifest/checksum. `package-release.ps1` binds the unsigned, development-signed and trusted-LAN
@@ -175,8 +191,11 @@ signed client, images and target have passed their own checks.
    independent deletion and consent ledgers.
 2. Compare a clean install with an upgraded copy. Run the new migrations once with
    workers stopped. Check the [expected head](../../server/src/autplay/adapters/postgresql/readiness.py)
-   (`0096_playlist_themes` follows `0095_artist_subscription`). This revision adds a
-   private cache for [nightly playlist analysis](../../gpu/README.md#playlist-themes).
+   (`0097_wave_answers` follows `0096_playlist_themes`). Verify that both new tables for
+   [private answers](../design/AutPlay_Wave_Answers_v1.md) start empty. Confirm that
+   a previous client never starts this exchange and that an unsupported server leaves
+   the QA client's local decisions intact. Revision 0096 adds a private cache for
+   [nightly playlist analysis](../../gpu/README.md#playlist-themes).
    Revision 0095 includes artist subscriptions, follow settings and publication history. Reject the
    earlier unnumbered QA database. Never deploy a rehearsal database. After an object-only
    restore, run [vault-init and verify the Vault layout](BACKUP_RESTORE.md#isolated-restore)
@@ -192,9 +211,18 @@ signed client, images and target have passed their own checks.
    and workers. A 1.1.7 agent understands pause only. Keep cancelled queues isolated
    from legacy resume commands, including requests already in the spool.
 4. Check the previous client against the approved server contract before opening access.
-   Upgrade the matching Android package in place to build 57. Verify Room 28 → 29 → 30 → 31.
+   Upgrade the matching Android package in place to build 57. Verify Room 28 → 29 → 30 → 31 → 32 → 33.
    Also cover the [upgrade from a QA database at 30](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/ListeningHistoryRetentionTest.kt).
    Check that prior wave choices survive without fabricated events or timestamps.
+   Verify the [31 → 32 migration](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/WaveAnswerQueueTest.kt)
+   and confirm the private outbox starts empty. In the QA pilot, verify that a lost
+   acknowledgement survives restart, an edit on another phone requires a decision
+   and music reset removes both decisions and pending receipts.
+   Verify [32 → 33](../../apps/android/src/main/kotlin/app/autplay/data/local/WaveQuestionDisplayMigration.kt)
+   from a displayed question, a quiet queue and an unseen slot. Check the last
+   displayed recording across a restart and an intervening unseen question.
+   Confirm that deleting the recording, resetting music or unlinking the account
+   clears the local marker and that it never enters the outbox.
    Verify playlist ownership and eligibility for analysis, queue
    identity and position, local bytes and permissions, manual edits, subscriptions,
    current consent and a new write. Keep automatic work paused on any mismatch.
@@ -210,7 +238,8 @@ signed client, images and target have passed their own checks.
   writes, retain the current generation. Use a compatible build or a forward fix.
   An isolated 0090 clone can test the previous code. Never downgrade a live database,
   bypass the migration guards or start 1.1.7 on any schema other than 0090.
-  On an isolated clone, reverting 0096 drops the derived playlist cache. Reverting
+  On an isolated clone, reverting 0097 refuses to discard personal answers or receipts,
+  even after an explicit withdrawal. Reverting 0096 drops the derived playlist cache. Reverting
   0095 refuses to discard subscriptions, follow settings or publication history.
   Preserve the current database and restore
   a verified pre-upgrade backup if required.

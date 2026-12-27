@@ -142,14 +142,20 @@ class PlaybackPresentationAdapter(
         updateTicker()
     }
 
-    fun beginSeek(targetMs: Long) {
-        gesture = TimelineSeekGesture.begin(_state.value, targetMs)
+    fun beginSeek(displayed: PlaybackPresentationState, targetMs: Long) {
+        gesture = TimelineSeekGesture.begin(_state.value, targetMs, displayed)
         publishFromController()
     }
 
     fun updateSeek(targetMs: Long) {
         gesture = TimelineSeekGesture.drag(gesture, targetMs)
         publishFromController()
+    }
+
+    /** Only the slider owning a preview can cancel it. Other surfaces may detach during a drag. */
+    fun cancelSeek() {
+        gesture = TimelineSeekGesture.Idle
+        _state.value = _state.value.copy(seekPreviewPositionMs = null)
     }
 
     /** Sends one seek only after the authoritative state and gate are rechecked. */

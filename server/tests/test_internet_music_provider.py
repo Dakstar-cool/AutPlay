@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
-
 from autplay.adapters import internet_music
 from autplay.adapters import youtube_music_catalog as catalog
 from autplay.adapters.filesystem.provider_child import ProviderChildError

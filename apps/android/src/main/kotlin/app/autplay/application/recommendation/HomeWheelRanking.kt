@@ -16,6 +16,7 @@ data class HomeWheelMix(
     val trackIds: Set<String>,
     val libraryFallbackIds: Set<String> = emptySet(),
     val pulseKeys: Set<String> = emptySet(),
+    val recordingCount: Int = trackIds.size,
 )
 
 internal data class HomeWheelSuggestions(
@@ -63,16 +64,22 @@ internal object HomeWheelRanking {
 
     /** Count only the same rows that actually entered the mix, after the library cap and eligibility checks. */
     private class Symbols(private val palette: Map<String, PulseEvidence>) {
-        private val common = mutableMapOf<String, Set<String>>()
-        operator fun get(id: String) = common[id].orEmpty()
+        private val labels = mutableMapOf<String, Set<String>>()
+        private val tagged = mutableMapOf<String, MutableSet<String>>()
 
-        fun withoutEvidence(id: String) { common[id] = emptySet() }
+        fun include(genre: String, row: TrackMetadataEntity, card: TrackMetadata) {
+            tagged.getOrPut(genre) { mutableSetOf() }.add(row.localUserTrackRefId)
+            labels.getOrPut(row.localUserTrackRefId) {
+                PulsePalette.labels(card, palette[row.localUserTrackRefId]?.takeIf { it.matches(row) })
+            }
+        }
 
-        fun include(id: String, row: TrackMetadataEntity, card: TrackMetadata) {
-            if (common[id]?.isEmpty() == true) return
-            val keys = PulsePalette.labels(card, palette[row.localUserTrackRefId]?.takeIf { it.matches(row) })
-            common[id] = common[id]?.intersect(keys) ?: keys.filterTo(mutableSetOf()) {
-                PulsePalette.key(id) in it.split('+')
+        fun common(genre: String, refs: Set<String>): Set<String> {
+            val first = refs.firstOrNull() ?: return emptySet()
+            // A playlist-only member has no artwork evidence for this particular wave.
+            if (!tagged[genre].orEmpty().containsAll(refs)) return emptySet()
+            return labels[first].orEmpty().filterTo(mutableSetOf()) { key ->
+                PulsePalette.key(genre) in key.split('+') && refs.all { key in labels[it].orEmpty() }
             }
         }
     }
@@ -94,40 +101,43 @@ internal object HomeWheelRanking {
             val ranks = ownerFeed?.recommendationSections.orEmpty()
                 .values.flatten().associate { it.localUserTrackRefId to it.sourceRank }
             val refs = (liked + ranks.keys) - excluded
+            val recordings = WheelRecordings()
+            recordings.load(database.libraryDao(), owner, refs)
             val preview = if (PulsePalette.qaSnapshotsEnabled) palette else emptyMap()
             val symbols = Symbols(preview)
-            val genreTracks = mutableMapOf<String, MutableSet<String>>()
-            val scores = mutableMapOf<String, Double>()
+            val genreTracks = mutableMapOf<String, WheelRecordings.Candidates>()
+            val signals = mutableMapOf<String, MutableMap<String, Double>>()
             for (row in database.trackMetadataDao().forTracks(owner, refs.toList())) {
                 val id = row.localUserTrackRefId
                 val weight = (if (id in liked) 2.0 else 0.0) + (ranks[id]?.let { 1.5 / it.coerceAtLeast(1) } ?: 0.0)
                 val card = metadata(row.payloadJson) ?: continue
                 for (genre in mixTags(card)) {
                     if (personal.rejects(id, genre)) continue
-                    scores[genre] = scores.getOrDefault(genre, 0.0) + weight
-                    if (id in ranks && genreTracks.getOrPut(genre) { mutableSetOf() }.add(id)) {
+                    signals.getOrPut(genre) { mutableMapOf() }[id] = weight
+                    if (id in ranks && genreTracks.getOrPut(genre) { recordings.Candidates() }.add(id)) {
                         symbols.include(genre, row, card)
                     }
                 }
             }
             for (id in ranks.keys) {
                 for (genre in personal.byTrack[id].orEmpty().keys) {
-                    if (genreTracks.getOrPut(genre) { mutableSetOf() }.add(id)) symbols.withoutEvidence(genre)
+                    genreTracks.getOrPut(genre) { recordings.Candidates() }.add(id)
                 }
             }
-            val fromLibrary = libraryMixes(database, owner, vaultAvailable, Symbols(preview), personal)
+            val scores = signals.mapValuesTo(mutableMapOf()) { (_, values) ->
+                recordings.contribution(values.keys) { id -> values.getValue(id) }
+            }
+            val fromLibrary = libraryMixes(database, owner, vaultAvailable, Symbols(preview), personal, recordings)
             val packId = ownerFeed?.takeUnless { it.isStaleFallback }?.packId
-            val fromPack = if (packId == null) emptyMap() else genreTracks.filterValues { it.size >= MIN_MIX_TRACKS }
-                .mapValues { (genre, refs) ->
-                    val fallback = fromLibrary[genre]
-                    val keys = symbols[genre]
-                    HomeWheelMix(genre, packId, refs, libraryFallbackIds = fallback?.trackIds.orEmpty(),
-                        pulseKeys = fallback?.let { keys intersect it.pulseKeys } ?: keys)
-                }
+            val fromPack = if (packId == null) emptyMap() else genreTracks.mapNotNull { (genre, tracks) ->
+                tracks.mix(genre, packId, fromLibrary[genre], symbols.common(genre, tracks.refs))?.let { genre to it }
+            }.toMap()
             val listens = database.historyDao().activityListens(owner, now - ActivityListening.WINDOW_MS, now, null)
             val mixes = fromLibrary + fromPack
             for ((genre, mix) in mixes) {
-                val contribution = (mix.trackIds + mix.libraryFallbackIds).sumOf { personal.byTrack[it]?.get(genre) ?: 0.0 }
+                val contribution = recordings.contribution(mix.trackIds + mix.libraryFallbackIds) {
+                    personal.byTrack[it]?.get(genre) ?: 0.0
+                }
                 if (contribution > 0) scores[genre] = (scores[genre] ?: 0.0) + contribution
             }
             HomeWheelSuggestions(scores, mixes, taste.copy(activityScores = ActivityListening.preferences(listens, now)))
@@ -135,14 +145,15 @@ internal object HomeWheelRanking {
 
     private suspend fun libraryMixes(
         database: AutPlayDatabase, profile: String, vaultAvailable: Boolean, symbols: Symbols,
-        personal: PlaylistWaveWeights,
+        personal: PlaylistWaveWeights, recordings: WheelRecordings,
     ): Map<String, HomeWheelMix> {
-        val byGenre = mutableMapOf<String, MutableSet<String>>()
+        val byGenre = mutableMapOf<String, WheelRecordings.Candidates>()
         // Include tracks with no metadata row. Rank before applying the per-mix cap.
         val playable = personal.byTrack.keys.chunked(METADATA_PAGE_SIZE).flatMap { ids ->
             database.libraryDao().playbackCandidates(profile, vaultAvailable, ids.size, randomOrder = false,
                 requireWaveAudio = true, onlyTrackIds = ids, includePlaylist = true)
         }
+        recordings.load(database.libraryDao(), profile, playable)
         val weighted = mutableMapOf<String, MutableList<String>>()
         for (id in playable) for (genre in personal.byTrack.getValue(id).keys) {
             weighted.getOrPut(genre) { mutableListOf() }.add(id)
@@ -157,7 +168,7 @@ internal object HomeWheelRanking {
                 for (row in page) {
                     val card = metadata(row.payloadJson) ?: continue
                     val genres = mixTags(card).filterNotTo(mutableSetOf()) { personal.rejects(row.localUserTrackRefId, it) }
-                    if (genres.any { (byGenre[it]?.size ?: 0) < MAX_TRACKS_PER_MIX }) {
+                    if (genres.any { byGenre[it]?.full != true }) {
                         put(row.localUserTrackRefId, genres)
                         cards[row.localUserTrackRefId] = row to card
                     }
@@ -168,26 +179,30 @@ internal object HomeWheelRanking {
                     profile, vaultAvailable, candidates.size, randomOrder = false,
                     requireWaveAudio = true, onlyTrackIds = candidates.keys.toList(),
                 )
+                recordings.load(database.libraryDao(), profile, eligible)
                 for (id in eligible) {
                     for (genre in candidates.getValue(id)) {
-                        val tracks = byGenre.getOrPut(genre) { linkedSetOf() }
-                        if (tracks.size < MAX_TRACKS_PER_MIX && tracks.add(id)) {
+                        val tracks = byGenre.getOrPut(genre) { recordings.Candidates(MAX_TRACKS_PER_MIX) }
+                        if (tracks.add(id)) {
                             cards[id]?.let { (row, card) -> symbols.include(genre, row, card) }
                         }
                     }
                 }
             }
         } while (page.size == METADATA_PAGE_SIZE)
-        // A playlist membership that duplicates an existing tag must not erase its artwork.
         for ((genre, ids) in weighted) {
-            val tagged = byGenre[genre].orEmpty()
+            val tagged = byGenre[genre]?.refs.orEmpty()
             ids.sortByDescending { personal.byTrack.getValue(it)[genre] }
-            val selected = (ids.asSequence() + tagged.asSequence()).distinct().take(MAX_TRACKS_PER_MIX).toMutableSet()
-            if (selected.any { it !in tagged }) symbols.withoutEvidence(genre)
+            val selected = recordings.Candidates(MAX_TRACKS_PER_MIX)
+            for (id in ids.asSequence() + tagged.asSequence()) {
+                selected.add(id)
+                if (selected.full) break
+            }
             byGenre[genre] = selected
         }
-        return byGenre.filterValues { it.size >= MIN_MIX_TRACKS }
-            .mapValues { (genre, refs) -> HomeWheelMix(genre, packId = null, trackIds = refs, pulseKeys = symbols[genre]) }
+        return byGenre.mapNotNull { (genre, tracks) ->
+            tracks.mix(genre, pulseKeys = symbols.common(genre, tracks.refs))?.let { genre to it }
+        }.toMap()
     }
 
     fun ring(hour: Int, genreWeights: Map<String, Double> = emptyMap(), playable: Set<String> = emptySet(),

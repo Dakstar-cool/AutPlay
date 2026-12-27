@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import Select, select, true
+from sqlalchemy import Select, exists, or_, select, true
 from sqlalchemy.orm import Session
 
 from autplay.domain.ingest_execution import IngestExecutionStatus
@@ -57,39 +57,27 @@ def matches_upload_execution(row: ResourceIoExecutionRow, expected: ExecutionSta
 def upload_has_unclosed_writer(
     session: Session, upload_id: UUID, *, exclude_cleanup: UUID | None = None
 ) -> bool:
-    return (
-        session.scalar(
-            select(ResourceIoExecutionRow.execution_id)
-            .where(
-                ResourceIoExecutionRow.kind == "VAULT_UPLOAD",
-                ResourceIoExecutionRow.actual_target_id == upload_id,
-                ResourceIoExecutionRow.closed_at.is_(None),
-            )
-            .limit(1)
-        )
-        is not None
-        or session.scalar(
-            select(IngestCleanupExecutionRow.execution_id)
-            .where(
-                IngestCleanupExecutionRow.claim_id == upload_id,
-                IngestCleanupExecutionRow.closed_at.is_(None),
-                IngestCleanupExecutionRow.execution_id != exclude_cleanup
-                if exclude_cleanup is not None
-                else true(),
-            )
-            .limit(1)
-        )
-        is not None
-        or session.scalar(
-            select(IngestExecutionRow.execution_id)
-            .where(
-                IngestExecutionRow.upload_session_id == upload_id,
-                IngestExecutionRow.closed_at.is_(None),
-            )
-            .limit(1)
-        )
-        is not None
+    # One snapshot under admission. Only the exact cleanup execution can
+    # exclude itself. An unclosed writer still counts after lease expiry.
+    busy = or_(
+        exists(ResourceIoExecutionRow.execution_id).where(
+            ResourceIoExecutionRow.kind == "VAULT_UPLOAD",
+            ResourceIoExecutionRow.actual_target_id == upload_id,
+            ResourceIoExecutionRow.closed_at.is_(None),
+        ),
+        exists(IngestCleanupExecutionRow.execution_id).where(
+            IngestCleanupExecutionRow.claim_id == upload_id,
+            IngestCleanupExecutionRow.closed_at.is_(None),
+            IngestCleanupExecutionRow.execution_id != exclude_cleanup
+            if exclude_cleanup is not None
+            else true(),
+        ),
+        exists(IngestExecutionRow.execution_id).where(
+            IngestExecutionRow.upload_session_id == upload_id,
+            IngestExecutionRow.closed_at.is_(None),
+        ),
     )
+    return session.execute(select(busy)).scalar_one()
 
 
 def unclosed_upload_targets() -> Select[tuple[UUID]]:

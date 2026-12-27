@@ -318,9 +318,11 @@ def _decode_capture(
         tracks=baseline.tracks,
         policy_version=baseline.policy_version,
     )
+    # Python equates True with 1 and False with 0, even inside nested documents.
+    # Bind the actual snapshot as well as the replay to the canonical JSON digest.
     _require(
-        expected_snapshot == position.read(doc, "input_snapshot")
-        and canonical_sha256(expected_snapshot)
+        canonical_sha256(position.read(doc, "input_snapshot"))
+        == canonical_sha256(expected_snapshot)
         == position.read(doc, "input_snapshot_sha256")
         == baseline.reference.input_snapshot_sha256,
         "SNAPSHOT_HASH_MISMATCH",
@@ -353,15 +355,18 @@ def _decode_capture(
     facts = tuple(source)
     _require(len(facts) <= 10000 and all(isinstance(f, dict) for f in facts), "SOURCE_LIMIT")
     for fact in facts:
-        if fact.get("kind") != "SYNC":
+        # Portable records use record_id. Reject a malformed extra event_id locally,
+        # before comparing sync identities across the entire batch.
+        sync = fact.get("kind") == "SYNC"
+        if sync or "event_id" in fact:
+            event_id = position.read(fact, "event_id")
+            _require(
+                isinstance(event_id, str) and str(UUID(event_id)) == event_id,
+                "INVALID_CAPTURE_DOCUMENT",
+            )
+        if not sync:
             continue
-        # The batch deduplication pass needs these keys before any per-case validation.
         # Missing inbox evidence can legitimately produce null values for unproven events.
-        event_id = position.read(fact, "event_id")
-        _require(
-            isinstance(event_id, str) and str(UUID(event_id)) == event_id,
-            "INVALID_CAPTURE_DOCUMENT",
-        )
         for key in _FACT_IDENTITY_FIELDS:
             position.read(fact, key)
         _require(isinstance(position.read(fact, "payload"), dict), "INVALID_CAPTURE_DOCUMENT")
@@ -384,7 +389,10 @@ def _decode_capture(
     position.stage, position.field = "replay", "ranking"
     authority = RecommendationPipelineRunner()
     ranking = recommendation_ranking_document(authority.run(query, baseline, pipeline))
-    _require(ranking == position.read(doc, "ranking"), "RANKING_REPLAY_MISMATCH")
+    _require(
+        rfc8785.dumps(ranking) == rfc8785.dumps(position.read(doc, "ranking")),
+        "RANKING_REPLAY_MISMATCH",
+    )
     count = len(authority.filter_snapshot_tracks(query, baseline))
     if not ranking["items"]:
         blockers.add("EMPTY_RANKING")
@@ -435,6 +443,29 @@ def _playback_start_ms(fact: dict[str, Any]) -> int:
     return started_ms
 
 
+def _impression_reference(attribution: dict[str, Any]) -> UUID:
+    # Sync prefers the server reference and falls back only on null or absence.
+    # The interaction primary key is the original impression event ID.
+    selected: UUID | None = None
+    for key in ("impression_event_server_id", "impression_event_local_id"):
+        value = attribution.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            raise NativeDatasetRejected("INVALID_IMPRESSION_REFERENCE")
+        try:
+            reference = UUID(value)
+        except ValueError:
+            raise NativeDatasetRejected("INVALID_IMPRESSION_REFERENCE") from None
+        if selected is None:
+            selected = reference
+        else:
+            _require(selected == reference, "IMPRESSION_ALIAS_CONFLICT")
+    if selected is None:
+        raise NativeDatasetRejected("INVALID_IMPRESSION_REFERENCE")
+    return selected
+
+
 def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyncEvent:
     _validate_fact(capture, fact)
     payload = fact["payload"]
@@ -453,21 +484,15 @@ def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyn
     fields: dict[str, Any] = {}
     causal = payload.get("recommendation")
     if causal is not None:
-        aliases = (
-            causal.get("impression_event_server_id"),
-            causal.get("impression_event_local_id"),
-        )
-        _require(not all(aliases) or aliases[0] == aliases[1], "IMPRESSION_ALIAS_CONFLICT")
         _require(causal["recording_id"] == str(recording), "ATTRIBUTION_RECORDING_MISMATCH")
         fields.update(
             recommendation_request_id=UUID(causal["recommendation_request_id"]),
-            impression_event_id=UUID(
-                causal.get("impression_event_server_id") or causal["impression_event_local_id"]
-            ),
+            impression_event_id=_impression_reference(causal),
             recommendation_source_rank=_integer(causal["source_rank"]),
         )
     if kind == "USER_TRACK_PREFERENCE_SET":
         binding = fact["preference_binding"]
+        _require(isinstance(payload["excluded_from_taste"], bool), "INVALID_FROZEN_SOURCE_FACT")
         # Match the frozen owner-scoped join. Never retry a failed server ID as a local one.
         reference = payload.get("server_user_track_ref_id")
         if reference is None:
@@ -500,18 +525,38 @@ def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyn
             started_ms = _playback_start_ms(fact)
             _require(
                 projection["listening_event_id"] == fact["event_id"]
+                and isinstance(payload["excluded_from_taste"], bool)
                 and _ms(projection["started_at"]) in (started_ms, _ms(fact["occurred_at"]))
                 and projection["recommendation_request_id"]
                 == (None if causal is None else causal["recommendation_request_id"]),
                 "LISTENING_PROJECTION_MISMATCH",
             )
             for key in ("event_origin", "played_ms", "completion_ratio", "excluded_from_taste"):
-                _require(projection[key] == payload[key], "LISTENING_PROJECTION_MISMATCH")
+                # Python equality treats JSON false and 0, or true and 1, as equal.
+                _require(
+                    rfc8785.dumps(projection[key]) == rfc8785.dumps(payload[key]),
+                    "LISTENING_PROJECTION_MISMATCH",
+                )
                 fields[key] = payload[key]
         elif kind == "RECOMMENDATION_FEEDBACK_RECORDED":
+            # SQL freezes the interaction columns separately from its JSON payload.
+            # Older projections can omit a column, but a present value must agree.
+            _require(causal is not None, "FEEDBACK_PROJECTION_MISMATCH")
+            columns = {
+                "event_type": kind,
+                "recommendation_request_id": str(fields["recommendation_request_id"]),
+                "source_rank": fields["recommendation_source_rank"],
+                "presentation_id": causal.get("presentation_id"),
+                "impression_interaction_id": str(fields["impression_event_id"]),
+            }
             _require(
                 projection["interaction_id"] == fact["event_id"]
-                and projection["payload"] == payload,
+                and all(
+                    key not in projection
+                    or (type(projection[key]) is type(value) and projection[key] == value)
+                    for key, value in columns.items()
+                )
+                and rfc8785.dumps(projection["payload"]) == rfc8785.dumps(payload),
                 "FEEDBACK_PROJECTION_MISMATCH",
             )
             fields["feedback_type"] = payload["feedback_type"]
@@ -627,6 +672,8 @@ def _verify_impression(
     _validate_fact(event_capture, impression)
     projection = impression["interaction_projection"]
     attribution = impression["payload"]["recommendation"]
+    presentation_id = projection["presentation_id"]
+    response_presentation = fact["payload"]["recommendation"].get("presentation_id")
     # A later playback close cannot turn an earlier start into a response to this impression.
     response_ms = (
         _playback_start_ms(fact)
@@ -637,18 +684,22 @@ def _verify_impression(
         impression["event_type"] == "RECOMMENDATION_IMPRESSION_RECORDED"
         and projection["interaction_id"] == impression["event_id"]
         and projection["event_type"] == impression["event_type"]
-        and projection["payload"] == impression["payload"]
+        and rfc8785.dumps(projection["payload"]) == rfc8785.dumps(impression["payload"])
         and projection["user_id"] == str(event.owner_user_id)
         and projection["device_id"] == impression["device_id"] == str(event.device_id)
         and projection["recommendation_request_id"]
         == attribution["recommendation_request_id"]
         == str(event.recommendation_request_id)
         and projection["recording_id"] == attribution["recording_id"] == str(event.recording_id)
+        and type(projection["source_rank"]) is int
+        and type(attribution["source_rank"]) is int
         and projection["source_rank"]
         == attribution["source_rank"]
         == event.recommendation_source_rank
-        and projection["presentation_id"] is not None
-        and projection["presentation_id"] == attribution["presentation_id"]
+        and ("display_position" not in attribution or type(attribution["display_position"]) is int)
+        and isinstance(presentation_id, str)
+        and presentation_id == attribution["presentation_id"]
+        and (response_presentation is None or response_presentation == presentation_id)
         and cutoff <= _ms(impression["occurred_at"]) <= response_ms
         and _ms(impression["received_at"]) <= event.received_at_ms
         and watermark < impression["server_sequence"] < event.server_sequence
@@ -716,7 +767,7 @@ def build_native_training_cases(
         blockers = set(capture.blockers)
         if capture.row.owner_user_id in conflict_owners:
             blockers.add("CONFLICTING_REPEATED_FACT")
-        if any(f.get("event_id") in excluded for f in capture.facts):
+        if any(f["event_id"] in excluded for f in capture.facts if f.get("kind") == "SYNC"):
             blockers.add("EXCLUDED_TEST_EVENT_IN_HISTORY")
         if blockers:
             counters.update(blockers)

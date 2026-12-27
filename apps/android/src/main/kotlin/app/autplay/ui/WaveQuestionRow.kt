@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.autplay.R
 import app.autplay.application.recommendation.AudibleWaveTrack
+import app.autplay.application.recommendation.WaveAnswerQueue
 import app.autplay.application.recommendation.WavePrompt
 import app.autplay.application.recommendation.WaveQuestions
 import app.autplay.data.local.AutPlayDatabase
@@ -41,9 +42,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun WaveQuestionRow(db: AutPlayDatabase, track: AudibleWaveTrack, current: () -> Boolean) {
+internal fun WaveQuestionRow(
+    db: AutPlayDatabase,
+    track: AudibleWaveTrack,
+    queue: WaveAnswerQueue? = null,
+    current: () -> Boolean,
+) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    key(db, track, lifecycle) {
+    key(db, track, lifecycle, queue) {
         val active by rememberUpdatedState(current)
         fun playing() = lifecycle.currentStateFlow.value == Lifecycle.State.RESUMED && active() &&
             AudibleWaveTrack.from(track.profile, PlaybackRuntimeState.state.value) == track
@@ -94,7 +100,7 @@ internal fun WaveQuestionRow(db: AutPlayDatabase, track: AudibleWaveTrack, curre
                 failed = false
                 scope.launch {
                     try {
-                        prompt = WaveQuestions.save(db, track, value, choice, dismiss, ::playing)
+                        prompt = WaveQuestions.save(db, track, value, choice, dismiss, ::playing, queue)
                         expanded = false
                     } catch (e: CancellationException) {
                         throw e
@@ -157,7 +163,7 @@ internal fun WaveQuestionRow(db: AutPlayDatabase, track: AudibleWaveTrack, curre
     }
 }
 
-private fun WaveFit.label() = when (this) {
+internal fun WaveFit.label() = when (this) {
     WaveFit.STRONG -> R.string.wave_fit_strong
     WaveFit.PARTIAL -> R.string.wave_fit_partial
     WaveFit.NO -> R.string.wave_fit_no

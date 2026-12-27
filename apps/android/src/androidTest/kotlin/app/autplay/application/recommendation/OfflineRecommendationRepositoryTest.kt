@@ -23,6 +23,7 @@ import app.autplay.data.local.CollectionPreferenceEvent
 import app.autplay.data.local.entity.CatalogPage
 import app.autplay.data.local.observeCollectionFavorites
 import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.LikedReleaseWindow
 import app.autplay.likedReleaseArtists
 import app.autplay.loadLikedArtistReleases
 import app.autplay.data.local.entity.LibraryEntryEntity
@@ -352,9 +353,10 @@ class OfflineRecommendationRepositoryTest {
         suspend fun releases(day: String, owner: String = USER, profile: String = PROFILE): List<String> {
             val saved = database.observeCollectionFavorites(owner, profile).first()
             var ids = emptyList<String>()
-            loadLikedArtistReleases(likedReleaseArtists(owner, saved), owner, profile, java.time.LocalDate.parse(day),
+            loadLikedArtistReleases(likedReleaseArtists(owner, saved), owner, profile,
                 read = { dao.catalogPage(profile, it) }, save = { error("Offline") }, server = { null },
-                publish = { rows ->
+                discard = { error("An offline read cannot invalidate an artist page") },
+                window = LikedReleaseWindow({ java.time.Instant.parse("${day}T00:00:00Z") }) { rows ->
                     assertTrue(rows.all { it.catalogueOnly && !it.fromSubscription })
                     ids = rows.map { it.stableId }
                 })
@@ -368,6 +370,26 @@ class OfflineRecommendationRepositoryTest {
         assertTrue(releases("2026-12-25").isEmpty())
         portable.setArtistPreference(USER, event.copy(liked = false), NOW + 1)
         assertTrue(releases("2026-12-24").isEmpty())
+    }
+
+    @Test
+    fun artistNameRefreshDiscardsOnlyTheObservedPageInItsProfile(): Unit = runBlocking {
+        val dao = database.catalogProjectionDao()
+        val old = CatalogPage(PROFILE, "artist-alias", "first", NOW)
+        val other = old.copy(profile = OTHER_PROFILE)
+        val exact = old.copy(pageKey = "artist-exact")
+        for (page in listOf(old, other, exact)) dao.putCatalogPage(page)
+        suspend fun discard() = dao.discardUnchangedCatalogPage(PROFILE, old.pageKey, NOW, old.document)
+        for (newer in listOf(old.copy(document = "replacement"), old.copy(observedAtMs = NOW + 1))) {
+            dao.putCatalogPage(newer)
+            discard()
+            assertEquals(newer, dao.catalogPage(PROFILE, old.pageKey))
+        }
+        dao.putCatalogPage(old)
+        discard()
+        assertTrue(dao.catalogPage(PROFILE, old.pageKey) == null)
+        assertEquals(other, dao.catalogPage(OTHER_PROFILE, old.pageKey))
+        assertEquals(exact, dao.catalogPage(PROFILE, exact.pageKey))
     }
 
     @Test

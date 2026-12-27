@@ -34,12 +34,12 @@ import app.autplay.ui.downloads.progressPercent
 import app.autplay.ui.downloads.transferredSize
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 
 private data class InternetSourceRequestKey(val query: String, val request: Int, val kind: LibrarySearchKind,
@@ -54,19 +54,34 @@ private class SearchCover(val candidateId: String) {
     var missed by mutableStateOf<String?>(null)
         private set
 
-    suspend fun load(client: InternetMetadataDiscoveryPort, receipt: String, slots: Semaphore) = lock.withLock {
-        if (image != null || missed == receipt) return@withLock
-        image = try {
-            slots.withPermit {
-                val bytes = client.internetSearchCover(receipt, candidateId)
-                withContext(Dispatchers.Default) { bytes?.let { decodeCover(it, 262_144) } }
+    suspend fun load(
+        client: InternetMetadataDiscoveryPort,
+        slots: Semaphore,
+        visible: () -> Boolean,
+        receipt: () -> String,
+    ) {
+        while (image == null) {
+            // Gate admission on visibility. Scrolling cannot cancel a fetch already in progress.
+            snapshotFlow { visible() && missed != receipt() }.first { it }
+            lock.withLock {
+                // Both the original row and a version may be awaiting this same image.
+                if (image != null || missed == receipt() || !visible()) return@withLock
+                slots.withPermit {
+                    if (!visible()) return@withPermit
+                    val requested = receipt()
+                    image = try {
+                        val bytes = client.internetSearchCover(requested, candidateId)
+                        withContext(Dispatchers.Default) { bytes?.let { decodeCover(it, 262_144) } }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        null
+                    }
+                    // A missed preview can try once more when the final receipt arrives.
+                    if (image == null) missed = requested
+                }
             }
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Exception) {
-            null
         }
-        if (image == null) missed = receipt
     }
 }
 
@@ -160,9 +175,7 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
         }
         result?.let { search ->
             val coverSlots = remember(key, search.id) { Semaphore(4) }
-            // A remeasure can briefly hide a row while the response is being decoded.
-            // Cancel transfers with the search, not with a transient visibility change.
-            val coverScope = rowKey(key, search.id) { rememberCoroutineScope() }
+            // Rows in one search share artwork. Changing the owner or search drops this map.
             val covers = remember(key, search.id) { mutableMapOf<String, SearchCover>() }
             val client = coverClient
             search.candidates.forEach { candidate ->
@@ -209,13 +222,14 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                     val vaultTrack = remember(candidate, vaultTracks) { matchingVaultTrack(candidate, vaultTracks) }
                     val local = rememberTrackArtwork(vaultTrack?.localTrackId)
                     var visible by remember { mutableStateOf(false) }
+                    val latestReceipt by rememberUpdatedState(receipt)
                     val own = covers.getOrPut(candidate.id) { SearchCover(candidate.id) }
                     val canLoad = local == null && key.fromSearchBar && client != null
                     val wantsCover = canLoad && candidate.hasCover
-                    // Let an in-flight thumbnail finish. A missed preview can try the richer
-                    // final receipt once, without fetching a successful cover a second time.
-                    LaunchedEffect(visible, wantsCover, if (own.missed != null) receipt else null) {
-                        if (visible && wantsCover) coverScope.launch { own.load(client, receipt, coverSlots) }
+                    if (client != null && wantsCover) {
+                        LaunchedEffect(client, own) {
+                            own.load(client, coverSlots, { visible }) { latestReceipt }
+                        }
                     }
                     // Only the final page can attest a relationship. A reference supplies artwork
                     // only, never the displayed track, download receipt or Vault match.
@@ -223,9 +237,9 @@ internal fun InternetMusicSearchSection(query: String, request: Int, kind: Libra
                         search.complete && canLoad && own.image == null && (!wantsCover || own.missed == receipt) &&
                             id != candidate.id && search.candidates.any { it.id == id && it.hasCover }
                     }?.let { id -> covers.getOrPut(id) { SearchCover(id) } }
-                    if (visible && original != null && client != null) {
-                        LaunchedEffect(original) {
-                            coverScope.launch { original.load(client, search.id, coverSlots) }
+                    if (original != null && client != null) {
+                        LaunchedEffect(client, original) {
+                            original.load(client, coverSlots, { visible }) { search.id }
                         }
                     }
                     val originalImage = original?.image

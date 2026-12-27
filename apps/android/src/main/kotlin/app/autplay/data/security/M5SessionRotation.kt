@@ -4,6 +4,7 @@ import app.autplay.data.network.SearchTiming
 import app.autplay.data.network.ServerHttpClients
 
 import app.autplay.domain.DeviceId
+import app.autplay.application.recommendation.WaveQuestions
 import app.autplay.domain.ServerProfileId
 import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.network.readCancellable
@@ -95,12 +96,22 @@ class M5SessionRotationClient(
                 if (!http.isSuccessful) throw SessionRequiredException()
                 require(root.string("contract_version") == "v1" && root.int("schema_version") == 1)
                 require(root.string("rotation_id") == pending.m5PendingRotationId)
-                require(root.string("parent_session_id") == pending.sessionId)
+                val parent = requireNotNull(pending.sessionId)
+                require(root.string("parent_session_id") == parent)
                 require(root.string("family_id") == pending.sessionFamilyId)
                 val generation = root.long("generation")
-                require(generation == requireNotNull(pending.sessionGeneration) + 1)
+                val previousGeneration = requireNotNull(pending.sessionGeneration)
+                require(previousGeneration < Long.MAX_VALUE && generation == previousGeneration + 1)
                 val access = root.string("access_token"); require(access.length in 32..8192)
-                pending.copy(accessToken = access, refreshToken = successor, generation = pending.generation + 1, refreshPending = false, sessionId = root.string("session_id"), sessionFamilyId = root.string("family_id"), sessionGeneration = generation, m5PendingRotationId = null, m5PendingRotationRequest = null, m5PendingSuccessorRefreshToken = null)
+                pending.copy(
+                    accessToken = access, refreshToken = successor, generation = pending.generation + 1, refreshPending = false,
+                    sessionId = root.string("session_id"), sessionFamilyId = root.string("family_id"),
+                    sessionGeneration = generation, m5PreviousSessionId = parent,
+                    m5EarlierParents = if (WaveQuestions.pilot) {
+                        pending.m5EarlierParents + listOfNotNull(pending.m5PreviousSessionId)
+                    } else emptyList(),
+                    m5PendingRotationId = null, m5PendingRotationRequest = null, m5PendingSuccessorRefreshToken = null,
+                )
             }
         } finally { /* String secrets are limited to encrypted envelope/request scope. */ }
     }

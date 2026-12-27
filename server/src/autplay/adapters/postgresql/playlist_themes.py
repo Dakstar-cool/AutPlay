@@ -70,7 +70,7 @@ def playlist_snapshot(
 
 
 _DUE = text(f"""
-    SELECT a.playlist_id, p.name, a.name_digest, a.input_digest
+    SELECT a.playlist_id, p.name, a.name_digest, a.input_digest, a.xmin::text AS cache_version
     FROM playlist.wave_analysis a JOIN playlist.playlist p USING(playlist_id)
     JOIN account.user_account u ON u.user_id=p.owner_user_id
     WHERE {_ELIGIBLE} AND a.name_digest={_NAME}
@@ -131,8 +131,9 @@ def analyze_due(
         due = session.execute(_DUE, {"night": night, "batch": BATCH}).all()
         if not due:
             return 0
-        inputs = _inputs(session, {row.playlist_id: row.name for row in due})
-        changed = [key for key, _, _, old in due if old != inputs[key][2]]
+        names = {row.playlist_id: row.name for row in due}
+        inputs = _inputs(session, names)
+        changed = [row.playlist_id for row in due if row.input_digest != inputs[row.playlist_id][2]]
         active = [
             key for key in changed if inputs[key][0].tracks and title_allowed(inputs[key][0].title)
         ]
@@ -141,7 +142,28 @@ def analyze_due(
             predictions = predict([inputs[key][0].title for key in active])
             for key, scores in zip(active, predictions, strict=True):
                 labels[key] = classify(inputs[key][0], scores)
-        # No row lock during inference. A concurrent rename or deletion invalidates the result.
+        # A cache hit can become stale while a different playlist is scored. Re-read the
+        # whole batch after inference without holding playlist or library row locks.
+        current = _inputs(session, names) if active else inputs
+        updates = []
+        for row in due:
+            key = row.playlist_id
+            _, signature, digest = inputs[key]
+            unchanged = current[key][2] == digest
+            # Invalidate the previous projection too. NULL keeps it due for the next tick.
+            updates.append(
+                {
+                    "key": key,
+                    "night": night if unchanged else None,
+                    "name": row.name_digest,
+                    "version": row.cache_version,
+                    "digest": digest if unchanged else None,
+                    "signature": signature if unchanged else None,
+                    "labels": json.dumps(labels.get(key, {}) if unchanged else {}),
+                }
+            )
+        # Compare the cache row version only within this transaction. Never publish or
+        # invalidate over a newer projection, even if it carries the same input digest.
         session.execute(
             text(f"""
             UPDATE playlist.wave_analysis a SET checked_night=:night,
@@ -150,18 +172,9 @@ def analyze_due(
                             ELSE CAST(:labels AS jsonb) END
             FROM playlist.playlist p, account.user_account u
             WHERE a.playlist_id=:key AND p.playlist_id=a.playlist_id AND u.user_id=p.owner_user_id
+                AND a.xmin::text=:version
                 AND a.name_digest=:name AND a.name_digest={_NAME} AND {_ELIGIBLE}
         """),
-            [
-                {
-                    "key": key,
-                    "night": night,
-                    "name": name_hash,
-                    "digest": inputs[key][2],
-                    "signature": inputs[key][1],
-                    "labels": json.dumps(labels.get(key, {})),
-                }
-                for key, _, name_hash, _ in due
-            ],
+            updates,
         )
         return len(due)

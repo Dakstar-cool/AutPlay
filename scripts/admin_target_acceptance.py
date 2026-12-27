@@ -13,7 +13,7 @@ import json
 import re
 import sys
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 
@@ -411,6 +411,9 @@ def _validate_resource_reports(
     root: Path,
     control_paths: Mapping[tuple[str, str], tuple[Path, ...]],
     targets: Mapping[str, object],
+    *,
+    started: datetime | None,
+    ended: datetime | None,
 ) -> None:
     resource_paths = control_paths[("C", "resource_report_v1")]
     internal_paths = control_paths[("C", "internal_report_v3")]
@@ -447,6 +450,30 @@ def _validate_resource_reports(
         or resource.environment_sha256 != targets["environment_sha256"]
     ):
         _fail("gate_c_report_mismatch")
+    # measured_at is a UTC observation, not a specified start or end of the run.
+    if (
+        started is None
+        or ended is None
+        or not started <= resource.measured_at <= ended
+        or ended - started < timedelta(seconds=resource.duration_seconds)
+    ):
+        _fail("gate_c_measurement_outside_window")
+
+    # Each successful operation covers one path and at most one concurrent slot
+    # in its group. The joint total already includes the internal completions.
+    playback_paths = {"PLAYBACK_CURRENT_NEXT", "RANGE_SEEK"}
+    transfer_paths = set(resource.workload_paths) - playback_paths
+    required_audio = max(len(playback_paths), resource.simultaneous.playbacks) + max(
+        len(transfer_paths), resource.simultaneous.transfers
+    )
+    audio_successes = (
+        dict(resource.metrics)["successful_operations"] - internal.successful_operations
+    )
+    if (
+        internal.successful_operations < max(len(internal.workload_paths), internal.simultaneous)
+        or audio_successes < required_audio
+    ):
+        _fail("gate_c_operation_count_invalid")
     identity = json.dumps(
         {
             "identity_epoch": resource.identity_epoch,
@@ -727,7 +754,7 @@ def validate_bundle(directory: Path) -> dict[str, object]:
     _validate_closed_inventory(root, seen_paths)
     _validate_reviewed_target(targets, gate_statuses)
     if gate_statuses["C"] == "PASS":
-        _validate_resource_reports(root, control_paths, targets)
+        _validate_resource_reports(root, control_paths, targets, started=started, ended=ended)
     if gate_statuses["D"] == "PASS":
         _validate_gate_d_reports(control_paths, targets)
     for gate_name, gate_status in gate_statuses.items():

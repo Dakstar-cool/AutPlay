@@ -330,6 +330,19 @@ data class WaveSuitabilityEntity(
     @ColumnInfo(name = "queue_position") val queuePosition: Int? = null,
 )
 
+/** Only the last visible recording per profile. Never included in the answer or listening journal. */
+@Entity(tableName = "wave_question_display",
+    foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"],
+        childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index(value = ["local_user_track_ref_id"])])
+data class WaveQuestionDisplayEntity(
+    @PrimaryKey @ColumnInfo(name = "server_profile_id") val profile: String,
+    @ColumnInfo(name = "local_user_track_ref_id") val refId: String,
+    @ColumnInfo(name = "recording_key") val recordingKey: String,
+) {
+    override fun toString() = "WaveQuestionDisplayEntity(<redacted>)"
+}
+
 /** Keep only the current pilot slot and aggregate cadence counters for each local profile. */
 @Entity(tableName = "wave_question",
     foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"],

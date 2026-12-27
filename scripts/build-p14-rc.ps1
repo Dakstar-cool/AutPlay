@@ -20,6 +20,7 @@ $artifactDirectory = Join-Path $repoRoot "docs\release\artifacts"
 $alignedApk = Join-Path $artifactDirectory "autplay-rc1-dev-aligned.apk"
 $signedApk = Join-Path $artifactDirectory "autplay-rc1-dev-signed.apk"
 $evidencePath = Join-Path $repoRoot "docs\implementation\evidence\P14_RELEASE_BUILD.json"
+$smokeRunner = (Get-Command -Name uv -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 
 foreach ($requiredPath in @($JavaHome, $AndroidHome, $zipalign, $apksigner, $adb, $DebugKeystore)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
@@ -70,115 +71,29 @@ try {
     & $apksigner verify --verbose --print-certs $signedApk
     if ($LASTEXITCODE -ne 0) { throw "RC APK signature verification failed" }
 
-    $deviceRows = @(& $adb devices | Select-Object -Skip 1 | Where-Object { $_ -match "\sdevice$" })
-    $deviceEvidence = [ordered]@{ status = "UNAVAILABLE" }
-    $physicalA55 = $false
-    if ($deviceRows.Count -gt 0) {
-        if ($DeviceSerial) {
-            $matchingRows = @($deviceRows | Where-Object { ($_ -split "\s+")[0] -eq $DeviceSerial })
-            if ($matchingRows.Count -ne 1) { throw "Requested Android device is not connected" }
-            $serial = $DeviceSerial
+    # Use the same device selection and smoke checks as the audit. Only a verified
+    # installation, background transition, process death and restart can yield PASS.
+    $signedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $signedApk).Hash.ToLowerInvariant()
+    $smokeArguments = @(
+        "run", "--frozen", "--offline", "--no-sync", "python", "-B", "-m", "scripts.p14_android_smoke",
+        "--adb", $adb, "--apk-sha256", $signedHash
+    )
+    if ($DeviceSerial) { $smokeArguments += "--device-serial=$DeviceSerial" }
+    if ($AllowDisposableEmulatorReinstall) { $smokeArguments += "--allow-disposable-emulator-reinstall" }
+    $smokeOutput = & $smokeRunner @smokeArguments
+    if ($LASTEXITCODE -ne 0) { throw "Android RC device verification failed" }
+    $deviceEvidence = $smokeOutput | ConvertFrom-Json
+    if ($deviceEvidence.status -cnotin @("PASS", "NON_A55_DEVICE_PASS", "UNAVAILABLE")) {
+        throw "Unexpected Android RC device evidence"
+    }
+    $physicalA55 = $deviceEvidence.status -ceq "PASS"
+    if ($deviceEvidence.status -cne "UNAVAILABLE") {
+        if ($deviceEvidence.physical_samsung_a55 -isnot [bool] -or $physicalA55 -ne $deviceEvidence.physical_samsung_a55) {
+            throw "Inconsistent physical Samsung A55 evidence"
         }
-        elseif ($deviceRows.Count -eq 1) {
-            $serial = ($deviceRows[0] -split "\s+")[0]
-        }
-        else {
-            throw "Multiple Android devices are connected; pass -DeviceSerial explicitly"
-        }
-        $manufacturer = (& $adb -s $serial shell getprop ro.product.manufacturer | Out-String).Trim()
-        $model = (& $adb -s $serial shell getprop ro.product.model | Out-String).Trim()
-        $sdk = (& $adb -s $serial shell getprop ro.build.version.sdk | Out-String).Trim()
-        $qemu = (& $adb -s $serial shell getprop ro.kernel.qemu | Out-String).Trim()
-        $savedErrorActionPreference = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $installOutput = (& $adb -s $serial install -r -t $signedApk 2>&1 | Out-String).Trim()
-            $installExitCode = $LASTEXITCODE
-        }
-        finally {
-            $ErrorActionPreference = $savedErrorActionPreference
-        }
-        $destructiveDisposableReinstall = $false
-        if (
-            $installExitCode -ne 0 -and
-            $installOutput -match "INSTALL_FAILED_UPDATE_INCOMPATIBLE" -and
-            $AllowDisposableEmulatorReinstall -and
-            $qemu -eq "1"
-        ) {
-            & $adb -s $serial uninstall app.autplay | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "Disposable emulator package removal failed" }
-            $destructiveDisposableReinstall = $true
-            $savedErrorActionPreference = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            try {
-                $installOutput = (& $adb -s $serial install -t $signedApk 2>&1 | Out-String).Trim()
-                $installExitCode = $LASTEXITCODE
-            }
-            finally {
-                $ErrorActionPreference = $savedErrorActionPreference
-            }
-        }
-        if ($installExitCode -ne 0) {
-            throw "Dev-signed RC APK installation failed: $installOutput"
-        }
-        & $adb -s $serial shell am start -W -n app.autplay/.MainActivity | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Dev-signed RC APK first launch failed" }
-        $firstPid = (& $adb -s $serial shell pidof app.autplay | Out-String).Trim()
-        if (-not $firstPid) { throw "Dev-signed RC process did not start" }
-        & $adb -s $serial shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Dev-signed RC background transition failed" }
-        $activityState = (& $adb -s $serial shell dumpsys activity activities | Out-String)
-        if ($activityState -match "mResumedActivity[^`r`n]*app\.autplay") {
-            throw "Dev-signed RC remained resumed after background transition"
-        }
-        $packageState = (& $adb -s $serial shell dumpsys package app.autplay | Out-String)
-        if ($packageState -match "android\.permission\.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS") {
-            throw "Dev-signed RC requests a battery-optimization bypass"
-        }
-        & $adb -s $serial shell am force-stop app.autplay
-        if ($LASTEXITCODE -ne 0) { throw "Dev-signed RC APK force-stop failed" }
-        $savedErrorActionPreference = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $stoppedPid = (& $adb -s $serial shell pidof app.autplay 2>$null | Out-String).Trim()
-        }
-        finally {
-            $ErrorActionPreference = $savedErrorActionPreference
-        }
-        if ($stoppedPid) { throw "Dev-signed RC process survived force-stop unexpectedly" }
-        & $adb -s $serial shell am start -W -n app.autplay/.MainActivity | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "Dev-signed RC APK restart launch failed" }
-        $restartedPid = (& $adb -s $serial shell pidof app.autplay | Out-String).Trim()
-        if (-not $restartedPid) { throw "Dev-signed RC process did not restart after force-stop" }
-        $physicalA55 = (
-            $manufacturer -ieq "samsung" -and
-            $model -match "(?i)a55" -and
-            $qemu -ne "1"
-        )
-        $serialHasher = [Security.Cryptography.SHA256]::Create()
-        try {
-            $serialHash = [BitConverter]::ToString(
-                $serialHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($serial))
-            ).Replace("-", "").ToLowerInvariant()
-        }
-        finally {
-            $serialHasher.Dispose()
-        }
-        $deviceEvidence = [ordered]@{
-            status = $(if ($physicalA55) { "PASS" } else { "NON_A55_DEVICE_PASS" })
-            serial_sha256 = $serialHash
-            manufacturer = $manufacturer
-            model = $model
-            sdk = $sdk
-            emulator = ($qemu -eq "1")
-            install = "PASS"
-            process_restart = "PASS"
-            background_transition = "PASS"
-            battery_optimization_bypass_requested = $false
-            process_death_observed = "PASS"
-            physical_samsung_a55 = $physicalA55
-            disposable_emulator_package_reinstalled = $destructiveDisposableReinstall
-        }
+    }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $signedApk).Hash -ne $signedHash) {
+        throw "Development RC changed during Android device verification"
     }
 
     $imageId = (& docker image inspect autplay-server:rc1-local --format "{{.Id}}" | Out-String).Trim()
@@ -191,7 +106,7 @@ try {
         status = $(if ($physicalA55) { "PASS" } else { "PASS_WITH_A55_PENDING" })
         android = [ordered]@{
             unsigned_release_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $unsignedApk).Hash.ToLowerInvariant()
-            dev_signed_rc_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $signedApk).Hash.ToLowerInvariant()
+            dev_signed_rc_sha256 = $signedHash
             signature = "Android debug development key; not a production key"
             lint_unit_r8_release = "PASS"
         }

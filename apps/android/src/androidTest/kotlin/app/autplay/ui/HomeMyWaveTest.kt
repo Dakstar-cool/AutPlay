@@ -28,6 +28,9 @@ import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.playback.presentation.PlaybackControlGate
 import app.autplay.playback.presentation.PlaybackPresentationState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -120,6 +123,53 @@ class HomeMyWaveTest {
         }
         slider.assertDoesNotExist()
         compose.onNodeWithTag("home-track-carousel").assertDoesNotExist()
+    }
+
+    @Test fun delayedProgressCannotMoveToAnotherHomeTimeline() {
+        val state = mutableStateOf(PlaybackPresentationState(
+            mediaId = "entry-A", positionMs = 12_000, durationMs = 90_000, isPlaying = true,
+            isSeekable = true, seekEnabled = true, controls = PlaybackControlGate.Allowed,
+        ))
+        val commits = mutableListOf<Pair<String?, Long>>()
+        compose.setContent {
+            AutPlayTheme {
+                val displayed = state.value
+                HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
+                    PaddingValues(), playerState = displayed,
+                    onSeek = { commits.add(displayed.mediaId to it) })
+            }
+        }
+        val slider = compose.onNodeWithTag("home-track-title").performScrollTo()
+        val originalId = slider.fetchSemanticsNode().id
+        lateinit var oldAction: (Float) -> Boolean
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { oldAction = it }
+        compose.runOnIdle { state.value = state.value.copy(positionMs = 14_000) }
+        assertEquals(originalId, slider.fetchSemanticsNode().id)
+        compose.runOnIdle {
+            assertTrue(oldAction(20_000f))
+            state.value = state.value.copy(mediaId = "entry-B")
+        }
+        val secondId = slider.fetchSemanticsNode().id
+        assertNotEquals(originalId, secondId)
+        compose.runOnIdle { assertFalse(oldAction(43_000f)) }
+        lateinit var secondAction: (Float) -> Boolean
+        slider.performSemanticsAction(SemanticsActions.SetProgress) {
+            secondAction = it
+            assertFalse(it(Float.NaN))
+            assertFalse(it(Float.POSITIVE_INFINITY))
+            assertTrue(it(44_000f))
+        }
+        compose.runOnIdle { state.value = state.value.copy(durationMs = 88_000) }
+        val resizedId = slider.fetchSemanticsNode().id
+        assertNotEquals(secondId, resizedId)
+        compose.runOnIdle { assertFalse(secondAction(45_000f)) }
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { secondAction = it }
+        compose.runOnIdle { state.value = state.value.copy(seekEnabled = false) }
+        assertNotEquals(resizedId, slider.fetchSemanticsNode().id)
+        compose.runOnIdle {
+            assertFalse(secondAction(46_000f))
+            assertEquals(listOf("entry-A" to 20_000L, "entry-B" to 44_000L), commits)
+        }
     }
 
     @Test fun placeholderMediaItemDoesNotShowAnUntitledTrackOrLikeAction() {
@@ -249,6 +299,31 @@ class HomeMyWaveTest {
         compose.onNodeWithText(focus).performClick()
         compose.onNodeWithTag("home-wave-wheel").performTouchInput { swipeLeft() }
         compose.runOnIdle { assertEquals(1, played.size) }
+    }
+
+    @Test fun wheelExplainsOnlyTheCurrentMissingMixAndClearsTheMessageWhenItReturns() {
+        val rock = app.autplay.application.recommendation.HomeWheelMix("rock", "pack", setOf("a", "b"))
+        val mixes = mutableStateOf(mapOf("rock" to rock))
+        val played = mutableListOf<app.autplay.application.recommendation.HomeWheelMix>()
+        compose.setContent {
+            AutPlayTheme {
+                HomeWaveWheel(listOf("rock", "focus", "sleep"), mixes.value, true, false) { played.add(it) }
+            }
+        }
+        val label = context.getString(R.string.home_wheel_rock)
+        val unavailable = context.getString(R.string.home_wheel_unavailable)
+        compose.onNodeWithText(label).assertIsSelected()
+        compose.onNodeWithText(unavailable).assertDoesNotExist()
+        compose.runOnIdle { mixes.value = emptyMap() }
+        compose.onNodeWithText(unavailable).assertIsDisplayed()
+        compose.onNodeWithText(label).performClick()
+        compose.runOnIdle {
+            assertTrue(played.isEmpty())
+            mixes.value = mapOf("rock" to rock)
+        }
+        compose.onNodeWithText(unavailable).assertDoesNotExist()
+        compose.onNodeWithText(label).performClick()
+        compose.runOnIdle { assertEquals(listOf(rock), played) }
     }
 
     private fun render(allowed: Boolean, start: () -> Unit) {

@@ -58,6 +58,7 @@ internal class MusicAccountReset(
         check(currentOwner == null || currentOwner.accountId == account) { "ACCOUNT_SCOPE_IDENTITY_CONFLICT" }
         val profiles = (scopes.map { it.profileId } + profile).distinct()
         check(profiles.size <= 32)
+        database.waveAnswerQueueDao().clearOwner(account)
         database.useWriterConnection { tx ->
             suspend fun delete(sql: String, value: String) {
                 tx.usePrepared(sql) { query ->
@@ -108,6 +109,7 @@ internal class MusicAccountReset(
             "deferred_server_event", "aggregate_redirect", "tombstone", "sync_conflict",
             "recommendation_presentation", "recommendation_temporal_delta", "recommendation_pack",
             "recommendation_response_snapshot", "recommendation_interaction_fact",
+            "wave_question_display", "wave_question",
             "remote_import_job_projection", "vault_upload_intent", "track_metadata_projection",
             "metadata_artwork_cache", "download_intent", "queue_snapshot", "listening_event",
             "listening_track_totals", "recommendation_listen", "portable_listening_pending", "playlist_entry", "playlist",

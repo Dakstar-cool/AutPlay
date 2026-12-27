@@ -12,7 +12,6 @@ from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 import pytest
-
 from autplay.adapters import youtube_music_catalog
 from autplay.adapters.internet_music import InternetMusicProvider, _InteractivePool
 from autplay.adapters.search_artwork import SearchArtwork, _matching_release, _video_thumb
@@ -505,7 +504,7 @@ def test_numbered_movement_keeps_work_key_and_movement_identity() -> None:
 
 def test_caption_is_only_an_artwork_hint_and_never_erases_an_edit() -> None:
     hit = dict(SONG, _linked=True, cover_ref="lh3:" + "a" * 28)
-    for note in ("Музыка для тренировок", 'ОСТ из сериала "Название" / "Show"'):  # noqa: RUF001
+    for note in ("Музыка для тренировок", '\u041e\u0421\u0422 из сериала "Название" / "Show"'):
         row = dict(SONG, title=f"Song ({note})")
         assert _matching_release(Mock(), row, hits=[hit]) == hit["cover_ref"]
         assert row["title"] == f"Song ({note})"

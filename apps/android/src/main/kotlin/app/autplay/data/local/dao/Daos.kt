@@ -60,7 +60,7 @@ data class LibraryBrowseRow(
 
 // The source of a candidate never changes the owner's recording-level veto.
 // Match only the ref itself or a confirmed recording, never a title or a work.
-private const val WAVE_ALLOWED = """
+internal const val WAVE_ALLOWED = """
     NOT EXISTS (
         SELECT 1 FROM (
             SELECT u.local_user_track_ref_id AS ref
@@ -222,6 +222,10 @@ interface CatalogProjectionDao {
 
     @Query("DELETE FROM catalog_page WHERE profile=:profile AND pageKey=:key")
     suspend fun deleteCatalogPage(profile: String, key: String)
+
+    @Query("""DELETE FROM catalog_page WHERE profile=:profile AND pageKey=:key
+        AND observedAtMs=:observedAt AND document=:document""")
+    suspend fun discardUnchangedCatalogPage(profile: String, key: String, observedAt: Long, document: String)
 
     @Upsert suspend fun putCatalogPage(row: CatalogPage)
     @Query("SELECT * FROM catalog_page WHERE profile=:profile AND pageKey=:key")
@@ -387,6 +391,17 @@ interface LibraryDao {
     @Query("SELECT * FROM wave_question WHERE server_profile_id = :profileId")
     suspend fun waveQuestion(profileId: String): WaveQuestionEntity?
 
+    @Query("DELETE FROM wave_question WHERE server_profile_id = :profileId")
+    suspend fun clearWaveQuestion(profileId: String)
+
+    @Upsert suspend fun setWaveQuestionDisplay(display: WaveQuestionDisplayEntity)
+
+    @Query("SELECT * FROM wave_question_display WHERE server_profile_id = :profileId")
+    suspend fun waveQuestionDisplay(profileId: String): WaveQuestionDisplayEntity?
+
+    @Query("DELETE FROM wave_question_display WHERE server_profile_id = :profileId")
+    suspend fun clearWaveQuestionDisplay(profileId: String)
+
     @Query("""SELECT u.* FROM user_track_ref u WHERE u.server_profile_id = :profileId
         AND u.local_user_track_ref_id IN (:ids) AND u.deleted_at_ms IS NULL AND """ + WAVE_ALLOWED)
     suspend fun questionTracks(profileId: String, ids: List<String>): List<UserTrackRefEntity>
@@ -394,6 +409,18 @@ interface LibraryDao {
     @Query("""SELECT * FROM wave_suitability WHERE server_profile_id=:profile
         AND local_user_track_ref_id=:ref AND theme=:theme""")
     suspend fun waveAnswer(profile: String, ref: String, theme: String): WaveSuitabilityEntity?
+
+    // The target has already passed questionTracks. Match the live origin just as waveSuitability does.
+    @Query("""SELECT EXISTS(
+        SELECT 1 FROM wave_suitability a
+        JOIN user_track_ref origin ON origin.local_user_track_ref_id = a.local_user_track_ref_id
+            AND origin.server_profile_id = a.server_profile_id AND origin.deleted_at_ms IS NULL
+        WHERE a.server_profile_id = :profile AND a.theme = :theme AND a.local_user_track_ref_id <> :ref
+          AND a.recording_key = :recordingKey
+          AND a.recording_key = coalesce('s:' || origin.server_recording_id,
+              'l:' || origin.local_recording_id, 'r:' || origin.local_user_track_ref_id)
+    )""")
+    suspend fun hasOtherWaveAnswer(profile: String, ref: String, theme: String, recordingKey: String): Boolean
 
     @Upsert suspend fun setWaveSuitability(answer: WaveSuitabilityEntity)
 
@@ -1836,6 +1863,7 @@ data class RecentRelevantReleaseRow(
     val releaseDateText: String?,
     val artworkRef: String?,
     val projectionUpdatedAtMs: Long,
+    val serverReleaseId: String? = null,
 )
 
 /** Bounded raw source row used only to derive one immutable device-local R1B delta. */
@@ -2031,6 +2059,7 @@ interface RecommendationPackDao {
         SELECT DISTINCT
             sc.server_profile_id AS profileId,
             rel.local_release_id AS localReleaseId,
+            rel.server_release_id AS serverReleaseId,
             rel.title AS title,
             rel.display_artist AS artist,
             rel.release_date_text AS releaseDateText,

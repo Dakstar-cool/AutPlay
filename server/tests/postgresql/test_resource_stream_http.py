@@ -16,6 +16,7 @@ from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.adapters.filesystem.vault_process import RetainedVaultProcess
 from autplay.adapters.postgresql.models import AudioVariantRow, VaultObjectRow, VaultReplicaRow
 from autplay.adapters.postgresql.models.resource_admission import ResourceIoPermitRow
+from autplay.adapters.postgresql.resource_authority import ResourceAuthorityGate
 from autplay.application.auth import AuthService
 from autplay.application.resource_admission import ResourceAdmissionService
 from autplay.domain.auth import InvalidAccessTokenError, Principal
@@ -39,7 +40,8 @@ from autplay.entrypoints.stream import create_stream_app
 from autplay.runtime.settings import StreamSettings
 from autplay.runtime.vault_io import VaultIoCoordinator
 from pydantic import SecretStr
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
+from sqlalchemy.orm import ORMExecuteState
 from starlette.testclient import TestClient
 
 from .resource_io_support import InProcessResourceTransport
@@ -103,6 +105,32 @@ def seed_variant(harness: AdmissionHarness, actor: Principal, root: Path) -> tup
         session.add(variant)
         session.flush()
         return variant.audio_variant_id, recording
+
+
+def test_stream_target_is_part_of_the_authorized_replica_read(
+    admission: AdmissionHarness, tmp_path: Path
+) -> None:
+    owner, stranger = admission.actor(), admission.actor()
+    variant, recording = seed_variant(admission, owner, tmp_path)
+    with admission.sessions.begin() as session:
+        gate = ResourceAuthorityGate(session, automatic_acquisition_enabled=False)
+        actor = gate.authenticate(owner, datetime.now(UTC))
+        other = gate.authenticate(stranger, datetime.now(UTC))
+        reads = 0
+
+        def count_read(state: ORMExecuteState) -> None:
+            nonlocal reads
+            if state.is_select:
+                reads += 1
+
+        event.listen(session, "do_orm_execute", count_read)
+        assert gate.stream_recording(actor, variant) == recording
+        assert reads == 1
+        event.remove(session, "do_orm_execute", count_read)
+        with pytest.raises(ResourceAdmissionError, match="resource_target_unavailable"):
+            gate.stream_recording(other, variant)
+        with pytest.raises(ResourceAdmissionError, match="resource_target_unavailable"):
+            gate.stream_recording(actor, uuid4())
 
 
 def idle(coordinator: VaultIoCoordinator) -> None:

@@ -16,11 +16,20 @@ type Values = dict[tuple[str, str], float | None]
 def pressure_file(path: Path) -> float | None:
     try:
         with path.open(encoding="ascii") as stream:
-            fields = stream.readline(512).split()
-        if fields and fields[0] == "some":
-            value = float(dict(item.split("=", 1) for item in fields[1:])["avg10"])
-            if 0 <= value <= 100:
-                return value
+            raw = stream.read(513)
+        # A truncated prefix or a last-wins duplicate can hide pressure during recovery.
+        if len(raw) > 512:
+            return None
+        rows = [line.split() for line in raw.splitlines()]
+        if not rows or rows[0][:1] != ["some"] or any(row[:1] == ["some"] for row in rows[1:]):
+            return None
+        fields = rows[0][1:]
+        counters = dict(item.split("=", 1) for item in fields)
+        if len(counters) != len(fields):
+            return None
+        value = float(counters["avg10"])
+        if 0 <= value <= 100:
+            return value
     except OSError, ValueError, KeyError:
         pass
     return None

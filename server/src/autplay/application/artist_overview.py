@@ -38,9 +38,19 @@ def _latest(
     by_id = {str(row["release_id"]): row for row in rows + additions}
     dated = [(day, row) for row in by_id.values() if (day := _release_day(row)) and day <= today]
     dated.sort(key=lambda item: (item[0], str(item[1]["release_id"])), reverse=True)
+    # Month/year dates sort by their first day, but cannot establish feed eligibility.
+    # Prefer an exact edition only within its group, preserving the inter-group order.
+    exact_groups = {
+        str(row["release_group_id"])
+        for day, row in dated
+        if row.get("release_group_id") and row["release_date"] == day.isoformat()
+    }
     groups: dict[str, dict[str, object]] = {}
-    for _, row in dated:
-        groups.setdefault(str(row.get("release_group_id") or row["release_id"]), row)
+    for day, row in dated:
+        group = str(row.get("release_group_id") or row["release_id"])
+        if group in exact_groups and row["release_date"] != day.isoformat():
+            continue
+        groups.setdefault(group, row)
         if len(groups) == PREVIEW_SIZE:
             break
     return list(groups.values())

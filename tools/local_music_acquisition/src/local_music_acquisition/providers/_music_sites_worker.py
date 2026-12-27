@@ -89,25 +89,6 @@ class _SoundCloudTrackIE(SoundcloudIE):  # type: ignore[misc]
         return []
 
 
-class _SoundCloudBootstrapIE(SoundcloudSearchIE):  # type: ignore[misc]
-    """Only initialize the public web client, with a small startup request budget."""
-
-    def __init__(self, deadline: float) -> None:
-        super().__init__()
-        self.deadline = deadline
-        self.remaining = 5
-
-    def _download_webpage(self, url: str, *args: Any, **kwargs: Any) -> object:
-        if self.remaining <= 0 or time.monotonic() >= self.deadline:
-            raise TimeoutError
-        if url != "https://soundcloud.com/" and not re.fullmatch(
-            r"https://a-v2\.sndcdn\.com/assets/[\w./-]{1,256}\.js", url
-        ):
-            raise ValueError("unexpected bootstrap resource")
-        self.remaining -= 1
-        return super()._download_webpage(url, *args, **kwargs)
-
-
 class _SoundCloudSearchIE(SoundcloudSearchIE):  # type: ignore[misc]
     """Flat results need no artwork."""
 
@@ -150,6 +131,25 @@ class _SoundCloudSearchIE(SoundcloudSearchIE):  # type: ignore[misc]
         ):
             row["soundcloud_preview"] = True
         return row
+
+
+class _SoundCloudBootstrapIE(_SoundCloudSearchIE):
+    """Only initialize the public web client, with a small startup request budget."""
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self.deadline = deadline
+        self.remaining = 5
+
+    def _download_webpage(self, url: str, *args: Any, **kwargs: Any) -> object:
+        if self.remaining <= 0 or time.monotonic() >= self.deadline:
+            raise TimeoutError
+        if url != "https://soundcloud.com/" and not re.fullmatch(
+            r"https://a-v2\.sndcdn\.com/assets/[\w./-]{1,256}\.js", url
+        ):
+            raise ValueError("unexpected bootstrap resource")
+        self.remaining -= 1
+        return super()._download_webpage(url, *args, **kwargs)
 
 
 @contextmanager

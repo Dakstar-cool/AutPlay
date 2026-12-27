@@ -366,14 +366,20 @@ def ranked_tracks(
     positions = {key: i for i, key in enumerate(pinned)}
     ordered = sorted(ranked, key=lambda row: row[0])
     if positions:
-        visible = {row["candidate_id"] for row in choices if row["_search_source"] in allowed}
-        anchors = {
-            parsed.edition(item.artist, item.title): item
-            for _, _, item in ordered
-            if visible
-            and parsed.edition(item.artist, item.title) in positions
-            and item.candidate()["candidate_id"] in visible
-        }
+        # A retry may have the original cut with a refined duration and a
+        # different catalogue ID. Compare against the first committed choice.
+        anchors: dict[_Edition, AgentRecording] = {}
+        for choice in choices:
+            if choice.get("_search_source") not in allowed:
+                continue
+            original = parsed.recording(
+                choice.get("artist"),
+                choice.get("title"),
+                choice.get("duration_ms"),
+                album=choice.get("_album"),
+            )
+            if original and original.candidate()["candidate_id"] == choice.get("candidate_id"):
+                anchors.setdefault(parsed.edition(original.artist, original.title), original)
 
         def pin_order(row: tuple[Any, str, AgentRecording]) -> tuple[int, bool]:
             item = row[2]
@@ -622,6 +628,7 @@ def search_tracks(
     query: str,
     youtube: InternetMusicProvider,
     progress: Preview | None = None,
+    replay: tuple[dict[str, Any], ...] = (),
 ) -> list[dict[str, Any]] | None:
     """None means the installed agent still uses the original phone search."""
     status = agent.control.catalogue_status(agent.root)
@@ -634,7 +641,9 @@ def search_tracks(
     ):
         return []
     allowed = status.authorized_sources
-    previews = _Previews(agent, query, allowed, progress) if progress else None
+    # A transport replay must not publish conflicting previews or allocate
+    # a second set of receipts before the fresh catalogue has been ranked.
+    previews = _Previews(agent, query, allowed, progress) if progress and not replay else None
 
     def sources() -> _Batch:
         if previews is None:
@@ -660,12 +669,18 @@ def search_tracks(
     current = agent.control.catalogue_status(agent.root)
     if not current.shared_ready or not current.search_bar:
         return []
+    grants = tuple(s for s in allowed if s in current.authorized_sources)
+    # Revoke each source independently. Changing an unrelated grant must not
+    # undo an already visible and still available recording choice.
+    visible = previews.visible if previews else replay
+    choices = tuple(row for row in visible if row.get("_search_source") in grants)
+    pinned = tuple(_edition_key(row["artist"], row["title"]) for row in choices)
     return ranked_tracks(
         query,
         batches,
-        tuple(s for s in allowed if s in current.authorized_sources),
+        grants,
         for_display=True,
-        pinned=previews.pinned if previews and allowed == current.authorized_sources else (),
+        pinned=pinned,
         inputs=previews.inputs if previews else None,
-        choices=tuple(previews.visible) if previews else (),
+        choices=choices,
     )

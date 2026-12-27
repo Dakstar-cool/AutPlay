@@ -798,11 +798,18 @@ class PostgresVaultRuntime(UploadRepository):
             self._session.flush()
 
     def resolve_stream(self, principal: VaultPrincipal, audio_variant_id: UUID) -> AuthorizedStream:
+        stream, _ = self.resolve_stream_with_recording(principal, audio_variant_id)
+        return stream
+
+    def resolve_stream_with_recording(
+        self, principal: VaultPrincipal, audio_variant_id: UUID
+    ) -> tuple[AuthorizedStream, UUID]:
+        """Bind the admission target to the exact replica authorized by this read."""
         return self._resolve_owner_stream(principal.user_id, audio_variant_id, include_catalog=True)
 
     def _resolve_owner_stream(
         self, owner_user_id: UUID, audio_variant_id: UUID, *, include_catalog: bool = False
-    ) -> AuthorizedStream:
+    ) -> tuple[AuthorizedStream, UUID]:
         """Authorize by owner projection before returning a filesystem replica."""
 
         statement = (
@@ -813,6 +820,7 @@ class PostgresVaultRuntime(UploadRepository):
                 VaultObjectRow.detected_mime_type,
                 VaultReplicaRow.verified_at,
                 AudioVariantRow.duration_ms,
+                AudioVariantRow.recording_id,
             )
             .join(VaultObjectRow, VaultObjectRow.vault_object_id == VaultReplicaRow.vault_object_id)
             .join(
@@ -849,7 +857,7 @@ class PostgresVaultRuntime(UploadRepository):
             row = self._session.execute(
                 text(f"""
                 SELECT replica.storage_key, obj.sha256, obj.byte_size, obj.detected_mime_type,
-                       replica.verified_at, variant.duration_ms
+                       replica.verified_at, variant.duration_ms, variant.recording_id
                 FROM ({PUBLISHED_AUDIO}) published
                 JOIN vault.audio_variant variant USING(audio_variant_id)
                 JOIN vault.vault_object obj USING(vault_object_id)
@@ -862,11 +870,12 @@ class PostgresVaultRuntime(UploadRepository):
             """),
                 {"owner": owner_user_id, "variant": audio_variant_id},
             ).one_or_none()
-        if row is None:
+        if row is None or row[6] is None:
             raise VaultNotFoundError()
-        return AuthorizedStream(
+        stream = AuthorizedStream(
             OpaqueStorageKey(row[0]), Sha256Digest(row[1]), row[2], row[3], row[4], row[5]
         )
+        return stream, row[6]
 
     def resolve_playback_variant(self, principal: VaultPrincipal, user_track_ref_id: UUID) -> UUID:
         return self.resolve_owner_playback_variant(

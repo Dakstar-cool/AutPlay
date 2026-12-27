@@ -83,6 +83,8 @@ import kotlinx.coroutines.Dispatchers
         app.autplay.data.local.entity.TrackMetadataEntity::class,
         app.autplay.data.local.entity.WaveSuitabilityEntity::class,
         app.autplay.data.local.entity.WaveQuestionEntity::class,
+        app.autplay.data.local.entity.WaveQuestionDisplayEntity::class,
+        WaveAnswerQueueEntity::class,
         app.autplay.data.local.entity.MetadataArtworkEntity::class,
         RecordingProjectionEntity::class,
         ReleaseProjectionEntity::class,
@@ -140,7 +142,7 @@ import kotlinx.coroutines.Dispatchers
         GuestWavePreflightEntity::class,
         GuestWaveQueueProjectionEntity::class,
     ],
-    version = 31,
+    version = 33,
     exportSchema = true,
 )
 abstract class AutPlayDatabase : RoomDatabase() {
@@ -169,6 +171,7 @@ abstract class AutPlayDatabase : RoomDatabase() {
 
     abstract fun importReviewDao(): ImportReviewDao
     abstract fun waveDao(): WaveDao
+    abstract fun waveAnswerQueueDao(): WaveAnswerQueueDao
     abstract fun guestRoomDao(): GuestRoomDao
     abstract fun serverFeatureProjectionDao(): ServerFeatureProjectionDao
 
@@ -184,6 +187,8 @@ abstract class AutPlayDatabase : RoomDatabase() {
         val MIGRATION_27_28: Migration = WaveHistoryMigration
         val MIGRATION_28_29: Migration = PlaylistNameMigration
         val MIGRATION_30_31: Migration = WaveQuestionMigration
+        val MIGRATION_31_32: Migration = WaveAnswerQueueMigration
+        val MIGRATION_32_33: Migration = WaveQuestionDisplayMigration
         val MIGRATION_29_30: Migration = object : Migration(29, 30) {
             override suspend fun migrate(connection: SQLiteConnection) {
                 connection.execSQL("ALTER TABLE playlist ADD COLUMN wave_analysis_json TEXT")
@@ -263,10 +268,10 @@ abstract class AutPlayDatabase : RoomDatabase() {
                 .setQueryCoroutineContext(Dispatchers.IO)
                 .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18)
                 .addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29)
-                .addMigrations(MIGRATION_29_30, MIGRATION_30_31)
+                .addMigrations(MIGRATION_29_30, MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33)
                 .apply {
                     if (check != null) {
-                        addMigrations(object : Migration(24, 31) {
+                        addMigrations(object : Migration(24, 33) {
                             override suspend fun migrate(connection: SQLiteConnection) {
                                 check.observe { capture(connection) }
                                 // Keep all actual migration work outside the optional diagnostic guard.
@@ -277,6 +282,8 @@ abstract class AutPlayDatabase : RoomDatabase() {
                                 MIGRATION_28_29.migrate(connection)
                                 MIGRATION_29_30.migrate(connection)
                                 MIGRATION_30_31.migrate(connection)
+                                MIGRATION_31_32.migrate(connection)
+                                MIGRATION_32_33.migrate(connection)
                                 check.observe { compare(connection) }
                             }
                         })

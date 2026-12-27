@@ -308,19 +308,32 @@ class PostgresMetadataExecutionRepository:
                 gate.next_request_at, _now(session) + timedelta(milliseconds=1100)
             )
 
-    def defer(self, ticket: MetadataExecutionTicket) -> None:
-        deferred = False
+    def defer(
+        self, ticket: MetadataExecutionTicket, *, refusal: ResourceAdmissionError | None = None
+    ) -> None:
+        """Account for denied admission even if the last slot has since reopened."""
+        if refusal is not None and refusal.code not in {
+            "metadata_execution_busy",
+            "metadata_budget_unconfigured",
+            "internal_io_busy",
+            "internal_io_budget_unconfigured",
+            "internal_io_budget_mismatch",
+        }:
+            return
         with self._sessions.begin() as session:
             check = prepare_internal_io(session)
-            _, _, job = lock_metadata_job(
-                session, ticket.user_track_ref_id, ticket.generation, ticket.fence
-            )
-            deferred = (
+            job = _authority(session, ticket)
+            receipt = session.get(MetadataExecutionRow, ticket.execution_id)
+            if receipt is not None:
+                if _status(receipt).ticket != ticket:
+                    raise JobLeaseLost
+                if receipt.closure_kind != ExitKind.NOT_STARTED:
+                    # A reservation still held or an actual execution cannot be a free wait.
+                    return
+            # The recheck controls queue priority. It cannot retroactively admit this attempt.
+            still_waiting = (
                 internal_io_wait_required(session, check, job_id=ticket.fence.job_id)
                 or internal_io_policy(session).workload_version < 2
-            )
-            deferred = (
-                deferred
                 or session.scalar(
                     select(MetadataExecutionRow.execution_id)
                     .where(
@@ -331,16 +344,16 @@ class PostgresMetadataExecutionRepository:
                 )
                 is not None
             )
-            if deferred:
-                PostgresJobRepository(session)._finish(
-                    ticket.fence,
-                    outcome=JobAttemptOutcome.RESOURCE_WAIT,
-                    state=JobState.RETRY_WAIT,
-                    error=None,
-                    retry_delay=timedelta(seconds=2),
-                )
-                session.refresh(job)
-                job.resource_wait_count += 1
-                job.resource_waiting = True
-        if deferred:
-            raise JobResourceWait()
+            if not still_waiting and refusal is None:
+                return
+            PostgresJobRepository(session)._finish(
+                ticket.fence,
+                outcome=JobAttemptOutcome.RESOURCE_WAIT,
+                state=JobState.RETRY_WAIT,
+                error=None,
+                retry_delay=timedelta(seconds=2),
+            )
+            session.refresh(job)
+            job.resource_wait_count += 1
+            job.resource_waiting = still_waiting
+        raise JobResourceWait()

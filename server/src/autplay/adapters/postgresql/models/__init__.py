@@ -116,6 +116,7 @@ from .playlist import (
     ImportedTrackReferenceRow,
     PlaylistEntryRow,
     PlaylistRow,
+    PlaylistWaveAnalysisRow,
     SharedPlaylistSnapshotRow,
     SmartPlaylistRuleRow,
 )
@@ -228,6 +229,7 @@ from .wave import (
     WaveRoomRow,
     WaveTimingReportRow,
 )
+from .wave_answer import WaveAnswerReceiptRow, WaveAnswerRow
 from .web_admin import (
     WebLoginChallengeRow,
     WebLoginRateWindowRow,
@@ -240,6 +242,8 @@ from .web_passkeys import WebPasskeyCeremonyRow, WebPasskeyRevocationRow, WebPas
 from .worker_health import WorkerHealthRow
 
 MAPPED_ROWS: tuple[type[Base], ...] = (
+    WaveAnswerReceiptRow,
+    WaveAnswerRow,
     SonaNativeCaptureRow,
     DeviceCapabilityRevisionRow,
     PortableAccountRow,
@@ -398,6 +402,7 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     LibraryEntryRow,
     UserTrackPreferenceRow,
     PlaylistRow,
+    PlaylistWaveAnalysisRow,
     ImportedTrackReferenceRow,
     SharedPlaylistSnapshotRow,
     PlaylistEntryRow,
@@ -542,6 +547,7 @@ __all__ = (
     "OrphanObjectClaimRow",
     "PlaylistEntryRow",
     "PlaylistRow",
+    "PlaylistWaveAnalysisRow",
     "PortableAccountChallengeRow",
     "PortableAccountRecordRow",
     "PortableAccountRow",
@@ -621,6 +627,8 @@ __all__ = (
     "UserTrackRefRow",
     "VaultObjectRow",
     "VaultReplicaRow",
+    "WaveAnswerReceiptRow",
+    "WaveAnswerRow",
     "WaveShareRow",
     "WebImportOperationReceiptRow",
     "WebLoginChallengeRow",

@@ -67,6 +67,16 @@ class PlaylistThemesTest {
         }
     }
 
+    @Test fun ampersandSeparatesThemesAndNegationsButPreservesGenrePhrases() {
+        assertEquals(setOf("rock", "jazz"), index.direct("Рок&джаз"))
+        for (title in listOf("Рок&не для бега", "rock＆without workout", "Jazz&not running")) {
+            assertTrue(title, index.weights(title).isEmpty())
+        }
+        assertEquals(setOf("tag:r&b"), index.direct("R&B"))
+        assertEquals(index.direct("R&B"), index.direct("R & B"))
+        assertEquals(setOf("tag:drum and bass"), index.direct("Drum&Bass"))
+    }
+
     @Test fun simultaneousThemesDoNotCascadeOrCountSharedNeighborsTwice() {
         val combined = index.weights("Рок для бега")
         assertEquals(setOf("running", "rock"), combined.filterValues { it == 1.0 }.keys)

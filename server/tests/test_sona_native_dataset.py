@@ -213,6 +213,7 @@ def test_v6_native_capture_replays_with_the_frozen_v5_pipeline() -> None:
         ("pipeline", "REQUEST_HASH_OR_PIPELINE_MISMATCH"),
         ("bound", "CAPTURE_BOUND_MISMATCH"),
         ("ranking", "RANKING_REPLAY_MISMATCH"),
+        ("boolean_rank", "RANKING_REPLAY_MISMATCH"),
     ],
 )
 def test_v6_native_capture_rejects_rehashed_substitutions(mutation: str, reason: str) -> None:
@@ -229,6 +230,9 @@ def test_v6_native_capture_rejects_rehashed_substitutions(mutation: str, reason:
         doc["candidate_policy_cap"] = 1023
     elif mutation == "ranking":
         doc["ranking"]["items"][0]["source_rank"] = 99
+    elif mutation == "boolean_rank":
+        assert doc["ranking"]["items"][0]["source_rank"] == 1
+        doc["ranking"]["items"][0]["source_rank"] = True
     payload = rfc8785.dumps(doc)
     with pytest.raises(NativeDatasetRejected, match=reason):
         decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
@@ -425,6 +429,223 @@ def test_noncausal_or_operator_outcomes_never_become_labels(mutation: str, reaso
         assert rejections["EXCLUDED_TEST_EVENT_IN_HISTORY"] == 1
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "projection_rank",
+        "attribution_rank",
+        "nested_rank",
+        "presentation_id",
+        "response_presentation_id",
+        "display_position",
+    ],
+)
+def test_impression_type_substitutions_cannot_supply_history_or_labels(mutation: str) -> None:
+    first = capture([], policy_version="6", pipeline_version="5")
+    facts = facts_for(first)
+    projection = facts[0]["interaction_projection"]
+    attribution = facts[0]["payload"]["recommendation"]
+    assert projection["source_rank"] == attribution["source_rank"] == 1
+    if mutation == "projection_rank":
+        projection["source_rank"] = True
+    elif mutation == "attribution_rank":
+        attribution["source_rank"] = True
+        projection["payload"]["recommendation"]["source_rank"] = True
+    elif mutation == "nested_rank":
+        projection["payload"]["recommendation"]["source_rank"] = True
+    elif mutation == "presentation_id":
+        projection["presentation_id"] = 1
+        attribution["presentation_id"] = True
+        projection["payload"]["recommendation"]["presentation_id"] = True
+    elif mutation == "response_presentation_id":
+        facts[1]["payload"]["recommendation"]["presentation_id"] = True
+    elif mutation == "display_position":
+        attribution["display_position"] = True
+        projection["payload"]["recommendation"]["display_position"] = True
+    later = capture(facts, number=10, days=1, policy_version="6", pipeline_version="5")
+    cases, report = build_native_training_cases(
+        [decode(first), decode(later)], train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+    )
+    assert not cases
+    reasons = report["rejection_counts"]
+    assert isinstance(reasons, dict) and reasons["IMPRESSION_CAUSALITY_MISMATCH"] == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "original", "projected"),
+    [
+        ("excluded_from_taste", False, 0),
+        ("excluded_from_taste", 0, False),
+        ("excluded_from_taste", 0, 0),
+        ("played_ms", 1, True),
+        ("completion_ratio", 1, True),
+        ("completion_ratio", 0, False),
+    ],
+)
+def test_listening_projection_distinguishes_numbers_and_booleans(
+    field: str, original: object, projected: object
+) -> None:
+    first = capture([])
+    facts = facts_for(first)
+    facts[1]["payload"][field] = original
+    facts[1]["listening_projection"][field] = projected
+    cases, report = build_native_training_cases(
+        [decode(first), decode(capture(facts, number=10, days=1))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    assert not cases
+    assert report["rejection_counts"] == {"LISTENING_PROJECTION_MISMATCH": 2}
+
+
+@pytest.mark.parametrize("field", ["impression_event_server_id", "impression_event_local_id"])
+@pytest.mark.parametrize("invalid", [False, 0, "", [], {}, "not-a-uuid"])
+def test_invalid_impression_reference_cannot_hide_behind_an_alias(
+    field: str, invalid: object
+) -> None:
+    first = capture([], policy_version="6", pipeline_version="5")
+    facts = facts_for(first)
+    attribution = facts[1]["payload"]["recommendation"]
+    attribution["impression_event_server_id"] = str(IMPRESSION)
+    attribution[field] = invalid
+    later = capture(facts, number=10, days=1, policy_version="6", pipeline_version="5")
+    cases, report = build_native_training_cases(
+        [decode(first), decode(later)], train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+    )
+    assert not cases
+    assert report["rejection_counts"] == {"INVALID_IMPRESSION_REFERENCE": 2}
+
+
+@pytest.mark.parametrize(
+    ("aliases", "reason"),
+    [
+        ({"local": str(IMPRESSION)}, None),
+        ({"local": str(IMPRESSION), "server": None}, None),
+        ({"server": str(IMPRESSION)}, None),
+        ({"server": str(IMPRESSION), "local": None}, None),
+        ({"server": str(IMPRESSION), "local": str(IMPRESSION)}, None),
+        ({"server": str(LISTEN), "local": str(IMPRESSION)}, "IMPRESSION_ALIAS_CONFLICT"),
+        ({}, "INVALID_IMPRESSION_REFERENCE"),
+        ({"server": None, "local": None}, "INVALID_IMPRESSION_REFERENCE"),
+    ],
+)
+def test_impression_aliases_require_one_unambiguous_identity(
+    aliases: dict[str, str | None], reason: str | None
+) -> None:
+    first = capture([])
+    facts = facts_for(first)
+    attribution = facts[1]["payload"]["recommendation"]
+    del attribution["impression_event_local_id"]
+    for key, value in aliases.items():
+        attribution[f"impression_event_{key}_id"] = value
+    cases, report = build_native_training_cases(
+        [decode(first), decode(capture(facts, number=10, days=1))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    if reason is None:
+        assert len(cases) == 1
+        assert cases[0].outcome_event.impression_event_id == IMPRESSION
+    else:
+        assert not cases
+        assert report["rejection_counts"] == {reason: 2}
+
+
+def _feedback_facts() -> list[dict[str, Any]]:
+    first = capture([], policy_version="6", pipeline_version="5")
+    facts = facts_for(first)
+    response = facts[1]
+    kind = "RECOMMENDATION_FEEDBACK_RECORDED"
+    payload = {
+        "interaction_type": kind,
+        "recommendation": response["payload"]["recommendation"],
+        "feedback_type": "SELECTED",
+    }
+    projection = deepcopy(facts[0]["interaction_projection"])
+    projection.update(
+        interaction_id=response["event_id"], event_type=kind, payload=deepcopy(payload)
+    )
+    response.update(
+        aggregate_type="USER_INTERACTION_EVENT",
+        event_type=kind,
+        payload=payload,
+        listening_projection=None,
+        interaction_projection=projection,
+    )
+    return facts
+
+
+def _assert_feedback_history(facts: list[dict[str, Any]], reason: str) -> None:
+    cases, report = build_native_training_cases(
+        [decode(capture(facts, number=10, days=1, policy_version="6", pipeline_version="5"))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    assert not cases
+    assert report["rejection_counts"] == {reason: 1}
+
+
+@pytest.mark.parametrize("mutate", [False, True])
+def test_feedback_projection_requires_identical_nested_json(mutate: bool) -> None:
+    facts = _feedback_facts()
+    assert facts[1]["payload"]["recommendation"]["source_rank"] == 1
+    if mutate:
+        facts[1]["interaction_projection"]["payload"]["recommendation"]["source_rank"] = True
+    reason = "FEEDBACK_PROJECTION_MISMATCH" if mutate else "NO_ATTRIBUTED_OUTCOME"
+    _assert_feedback_history(facts, reason)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("event_type", "RECOMMENDATION_IMPRESSION_RECORDED"),
+        ("recommendation_request_id", str(UUID(int=999))),
+        ("source_rank", 2),
+        ("source_rank", True),
+        ("presentation_id", str(UUID(int=999))),
+        ("presentation_id", None),
+        ("impression_interaction_id", str(LISTEN)),
+        ("impression_interaction_id", None),
+    ],
+)
+def test_feedback_rejects_contradictory_projection_columns(field: str, value: object) -> None:
+    facts = _feedback_facts()
+    projection = facts[1]["interaction_projection"]
+    projection["impression_interaction_id"] = str(IMPRESSION)
+    projection[field] = value
+    _assert_feedback_history(facts, "FEEDBACK_PROJECTION_MISMATCH")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_feedback_accepts_confirmed_and_legacy_projections(legacy: bool) -> None:
+    facts = _feedback_facts()
+    response = facts[1]
+    attribution = response["payload"]["recommendation"]
+    projection = response["interaction_projection"]
+    if legacy:
+        del attribution["presentation_id"]
+        projection["presentation_id"] = None
+    else:
+        attribution["impression_event_server_id"] = str(IMPRESSION)
+        projection["impression_interaction_id"] = str(IMPRESSION)
+    projection["payload"] = deepcopy(response["payload"])
+    _assert_feedback_history(facts, "NO_ATTRIBUTED_OUTCOME")
+
+
+def test_impression_keeps_integer_display_position_and_legacy_response() -> None:
+    first = capture([])
+    facts = facts_for(first)
+    facts[0]["payload"]["recommendation"]["display_position"] = 1
+    facts[0]["interaction_projection"]["payload"] = deepcopy(facts[0]["payload"])
+    del facts[1]["payload"]["recommendation"]["presentation_id"]
+    cases, _ = build_native_training_cases(
+        [decode(first), decode(capture(facts, number=10, days=1))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    assert len(cases) == 1
+
+
 @pytest.mark.parametrize(("delta_ms", "legacy"), [(0, False), (60_000, False), (60_000, True)])
 def test_explicit_start_preserves_the_close_time_and_impression_order(
     delta_ms: int, legacy: bool
@@ -483,6 +704,7 @@ def test_invalid_or_noncausal_start_is_rejected(bad_start: object, expected: str
     [
         ("server", "NO_ATTRIBUTED_OUTCOME"),
         ("legacy", "NO_ATTRIBUTED_OUTCOME"),
+        ("numeric_exclusion", "INVALID_FROZEN_SOURCE_FACT"),
         ("local_collision", "PREFERENCE_BINDING_MISMATCH"),
         ("deleted", "PREFERENCE_BINDING_MISMATCH"),
         ("other_recording", "PREFERENCE_BINDING_MISMATCH"),
@@ -497,7 +719,7 @@ def test_preference_uses_frozen_server_reference(variant: str, reason: str) -> N
     payload = {
         "local_user_track_ref_id": local,
         "preference": "LIKED",
-        "excluded_from_taste": False,
+        "excluded_from_taste": 0 if variant == "numeric_exclusion" else False,
     }
     if variant != "legacy":
         payload["server_user_track_ref_id"] = server
@@ -663,6 +885,34 @@ def test_provisional_catalog_and_portable_facts_are_explicit_blockers() -> None:
     }
 
 
+@pytest.mark.parametrize("invalid", [[], {"sensitive": "never print this"}])
+def test_portable_invalid_event_id_is_a_local_decode_error(invalid: object) -> None:
+    row = capture(
+        [{"kind": "PORTABLE", "record_id": str(LISTEN), "event_id": invalid}],
+        policy_version="6",
+        pipeline_version="5",
+    )
+    with pytest.raises(CaptureRejected) as caught:
+        decode(row)
+    assert caught.value.diagnostic == "v6/facts/event_id/INVALID_CAPTURE_DOCUMENT"
+
+
+def test_portable_event_id_is_not_a_sync_exclusion() -> None:
+    rows = [
+        decode(capture([{"kind": "PORTABLE", "record_id": str(LISTEN)}])),
+        decode(capture([{"kind": "PORTABLE", "event_id": str(LISTEN)}], number=10, days=1)),
+    ]
+    cases, report = build_native_training_cases(
+        rows,
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+        excluded_event_ids=frozenset({LISTEN}),
+    )
+    assert not cases
+    assert report["unique_sync_events"] == 0
+    assert report["rejection_counts"] == {"PORTABLE_DEDUPLICATION_REQUIRED": 2}
+
+
 def test_mutated_temporal_document_cannot_enter_tensor_writer() -> None:
     first = capture([])
     cases, _ = build_native_training_cases(
@@ -766,8 +1016,14 @@ def test_private_listen_is_neither_a_label_nor_a_later_history_token() -> None:
             "request/exclude_recording_ids/INVALID_CAPTURE_DOCUMENT",
         ),
         ("input_snapshot.tracks", [None], "snapshot/tracks/INVALID_CAPTURE_DOCUMENT"),
+        (
+            "input_snapshot.interaction_watermark",
+            False,
+            "snapshot/input_snapshot/SNAPSHOT_HASH_MISMATCH",
+        ),
         ("cutoff_at", "do not log", "contract/cutoff_at/INVALID_CAPTURE_DOCUMENT"),
         ("ranking", {}, "replay/ranking/RANKING_REPLAY_MISMATCH"),
+        ("ranking.schema_version", True, "replay/ranking/RANKING_REPLAY_MISMATCH"),
     ],
 )
 def test_safe_capture_diagnostic(path: str, invalid: object, location: str) -> None:

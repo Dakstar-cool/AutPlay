@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -77,29 +77,68 @@ class PostgresIngestCleanupRepository:
             row = session.get(IngestCleanupClaimRow, claim_id)
             return None if row is None else cleanup_claim(row)
 
-    def pending(self, *, maximum: int = 100, after: UUID | None = None) -> tuple[UUID, ...]:
-        if type(maximum) is not int or not 1 <= maximum <= 100:
-            raise ValueError("ingest_cleanup_limit_invalid")
+    @staticmethod
+    def _pending(after: UUID | None) -> Select[tuple[UUID]]:
         statement = select(IngestCleanupClaimRow.claim_id).where(
             IngestCleanupClaimRow.completed_at.is_(None)
         )
         if after is not None:
             statement = statement.where(IngestCleanupClaimRow.claim_id > after)
+        return statement.order_by(IngestCleanupClaimRow.claim_id)
+
+    def pending(self, *, maximum: int = 100, after: UUID | None = None) -> tuple[UUID, ...]:
+        if type(maximum) is not int or not 1 <= maximum <= 100:
+            raise ValueError("ingest_cleanup_limit_invalid")
         with self._sessions() as session:
-            return tuple(
-                session.scalars(statement.order_by(IngestCleanupClaimRow.claim_id).limit(maximum))
+            return tuple(session.scalars(self._pending(after).limit(maximum)))
+
+    def next_pending(
+        self, *, after: UUID | None, created_by: datetime | None
+    ) -> tuple[UUID, datetime] | None:
+        # Use the same database clock as the finalization trigger. IDs are a
+        # keyset cursor, not a clock: device and Internet uploads use different UUIDs.
+        statement = self._pending(after).add_columns(func.statement_timestamp())
+        if created_by is not None:
+            statement = statement.where(IngestCleanupClaimRow.created_at <= created_by)
+        with self._sessions() as session:
+            row = session.execute(statement.limit(1)).one_or_none()
+            return None if row is None else (row[0], row[1])
+
+    @staticmethod
+    def _lock_target(
+        session: Session, claim_id: UUID, *, skip_busy: bool = False
+    ) -> tuple[UploadSessionRow, IngestCleanupClaimRow]:
+        # Always refresh both rows in upload -> claim order. PostgreSQL holds these
+        # locks until transaction end, including while complete checks the receipt.
+        def lock[T: (UploadSessionRow, IngestCleanupClaimRow)](model: type[T]) -> T:
+            row = session.get(
+                model,
+                claim_id,
+                with_for_update={"skip_locked": skip_busy},
+                populate_existing=True,
             )
+            if row is not None:
+                return row
+            # A nonlocking read can classify a miss, never authorize cleanup.
+            if skip_busy and session.get(model, claim_id, populate_existing=True) is not None:
+                raise ResourceAdmissionError("ingest_cleanup_busy")
+            raise ResourceAdmissionError("ingest_cleanup_stale")
+
+        return lock(UploadSessionRow), lock(IngestCleanupClaimRow)
 
     def _target(self, session: Session, ticket: IngestCleanupTicket) -> IngestCleanupClaimRow:
-        upload = session.get(
-            UploadSessionRow, ticket.claim_id, with_for_update=True, populate_existing=True
-        )
-        claim = session.get(
-            IngestCleanupClaimRow, ticket.claim_id, with_for_update=True, populate_existing=True
-        )
+        upload, claim = self._lock_target(session, ticket.claim_id)
+        return self._check_locked_target(session, ticket, upload, claim)
+
+    @staticmethod
+    def _check_locked_target(
+        session: Session,
+        ticket: IngestCleanupTicket,
+        upload: UploadSessionRow,
+        claim: IngestCleanupClaimRow,
+    ) -> IngestCleanupClaimRow:
         if (
-            upload is None
-            or claim is None
+            upload.upload_session_id != ticket.claim_id
             or claim.completed_at is not None
             or cleanup_claim(claim)
             != IngestCleanupClaim(ticket.claim_id, ticket.staging_key, ticket.expected)
@@ -177,7 +216,10 @@ class PostgresIngestCleanupRepository:
                 if current.ticket != ticket:
                     raise ResourceAdmissionError("ingest_cleanup_stale")
                 return current
-            self._target(session, ticket)
+            # Do not park unrelated playback renewals behind a busy staging row
+            # while holding global admission. The durable intent stays pending.
+            upload, claim = self._lock_target(session, ticket.claim_id, skip_busy=True)
+            self._check_locked_target(session, ticket, upload, claim)
             require_internal_io_capacity(session, check=check)
             row = IngestCleanupExecutionRow(
                 execution_id=ticket.execution_id,
@@ -281,10 +323,7 @@ class PostgresIngestCleanupRepository:
     def complete(self, claim: IngestCleanupClaim, execution_id: UUID) -> None:
         with self._sessions.begin() as session:
             lock_resource_admission(session)
-            session.get(UploadSessionRow, claim.claim_id, with_for_update=True)
-            row = session.get(IngestCleanupClaimRow, claim.claim_id, with_for_update=True)
-            if row is None:
-                raise ResourceAdmissionError("ingest_cleanup_stale")
+            upload, row = self._lock_target(session, claim.claim_id)
             expected = IngestCleanupClaim(
                 claim.claim_id, claim.staging_key, claim.expected, row.completed_execution_id
             )
@@ -303,5 +342,5 @@ class PostgresIngestCleanupRepository:
                 or run.exit_code != 0
             ):
                 raise ResourceAdmissionError("ingest_cleanup_unconfirmed")
-            self._target(session, self._status(session, run).ticket)
+            self._check_locked_target(session, self._status(session, run).ticket, upload, row)
             row.completed_at, row.completed_execution_id = self._now(session), execution_id

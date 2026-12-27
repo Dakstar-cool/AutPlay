@@ -111,7 +111,8 @@ internal fun DownloadProgressRing(
     tint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.primary,
 ) {
     val ringModifier = modifier.size(52.dp)
-    val animate = running && !paused && rememberInterfaceAnimationsEnabled()
+    val active = running && !paused
+    val animate = active && rememberInterfaceAnimationsEnabled()
     if (fraction == null && animate) {
         CircularProgressIndicator(ringModifier, color = tint, strokeWidth = 3.dp)
         return
@@ -120,7 +121,11 @@ internal fun DownloadProgressRing(
     val target = (fraction ?: 0.0).toFloat().coerceIn(0f, 1f)
     val duration = if (animate) 400 else 0
     val animated = animateFloatAsState(target, tween(duration, easing = LinearEasing), label = "Download progress")
-    val semantics = if (fraction != null) Modifier.progressSemantics(target) else Modifier
+    val semantics = when {
+        fraction != null -> Modifier.progressSemantics(target)
+        active -> Modifier.progressSemantics()
+        else -> Modifier
+    }
     Box(ringModifier.then(semantics), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
             val stroke = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
