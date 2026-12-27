@@ -222,7 +222,8 @@ class LibrarySearchRefreshTest {
                 }
                 val request = requireNotNull(server.takeRequest(12, TimeUnit.SECONDS))
                 assertEquals("POST", request.method)
-                assertEquals("/api/v1/music/internet/search?limit=25&search_bar=true", request.path)
+                assertEquals("/api/v1/music/internet/search?limit=25&search_bar=true&progressive=true&early_actions=true", request.path)
+                assertEquals("application/x-ndjson, application/json", request.getHeader("Accept"))
                 assertTrue(request.body.readUtf8().contains("\"query\":\"music\""))
                 if (emptyVault) {
                     for (error in listOf(R.string.music_need_server, R.string.music_internet_error)) {

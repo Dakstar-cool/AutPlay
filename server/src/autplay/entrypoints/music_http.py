@@ -1,14 +1,23 @@
 """Private owner-authenticated music selection and phone-upload commands."""
 
-from collections.abc import Callable, Coroutine
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, suppress
+from queue import SimpleQueue
+from threading import BoundedSemaphore
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Path, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.responses import StreamingResponse
 
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError
+from autplay.application.search_bar import LABELS
+from autplay.domain.auth import Principal
 from autplay.entrypoints.discovery_automation_api import _PrivateAutomationRoute
 from autplay.runtime.http import ApiError
 
@@ -18,6 +27,101 @@ class SearchBody(BaseModel):
     query: str = Field(min_length=1, max_length=200)
     operation_id: UUID
     catalogue_context_id: UUID | None = None
+
+
+_search_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bar-pages")
+_search_slots = BoundedSemaphore(8)
+
+
+def _stream_search(
+    service: InternetMusicService,
+    principal: Principal,
+    body: SearchBody,
+    limit: int,
+    early_actions: bool,
+) -> Response | None:
+    # Under load, keep the ordinary synchronous path. Never queue unbounded work.
+    if not _search_slots.acquire(blocking=False):
+        return None
+    pages: SimpleQueue[bytes | None] = SimpleQueue()
+    sent = 0
+    choices: dict[str, dict[str, Any]] = {}
+
+    def frame(data: dict[str, Any], complete: bool) -> bytes:
+        result = {**data, "complete": complete, "candidates": data["candidates"][:limit]}
+        return (json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n").encode()
+
+    def preview(rows: list[dict[str, Any]]) -> None:
+        nonlocal sent
+        if sent >= min(limit, len(rows), 8):
+            return
+        sent = min(limit, len(rows), 8)
+        visible = rows[:sent]
+        fresh = [row for row in visible if row["candidate_id"] not in choices]
+        receipt = None
+        if early_actions and fresh:
+            receipt = service.save_search_page(
+                principal, body.operation_id, body.query, sent, fresh
+            )
+        # A previous choice keeps its original receipt and artwork until the final frame.
+        # Never pass private metadata or provider artwork handles to the phone.
+        items = []
+        for row in visible:
+            identity = row["candidate_id"]
+            if identity not in choices:
+                item = {key: row[key] for key in ("candidate_id", "title", "artist", "duration_ms")}
+                item["provider"] = LABELS[row["_search_source"]]
+                if receipt is not None:
+                    item["action_search_id"] = str(receipt)
+                    if "_search_art" in row:
+                        item["has_cover"] = True
+                    choices[identity] = item
+            else:
+                item = choices[identity]
+            items.append(item)
+        pages.put(
+            frame(
+                {
+                    "contract_version": "internet-music-v1",
+                    "search_id": str(body.operation_id),
+                    "candidates": items,
+                },
+                False,
+            )
+        )
+
+    def produce() -> dict[str, Any]:
+        try:
+            return service.search(
+                principal, body.query, body.operation_id, search_bar=True, progress=preview
+            )
+        finally:
+            pages.put(None)
+            _search_slots.release()
+
+    try:
+        job = _search_workers.submit(produce)
+    except RuntimeError:
+        _search_slots.release()
+        raise
+    first = pages.get()
+    if first is None:
+        # Keep normal HTTP errors, retries and cached operation replays intact.
+        result = job.result()
+        return Response(frame(result, True), media_type="application/x-ndjson")
+
+    def blocks(initial: bytes) -> Iterator[bytes]:
+        yield initial
+        while (part := pages.get()) is not None:
+            yield part
+        # A truncated stream has no final frame. Retrying the same operation
+        # replays its single immutable receipt if it has already committed.
+        if job.exception() is None:
+            yield frame(job.result(), True)
+
+    return StreamingResponse(
+        blocks(first), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"}
+    )
 
 
 class SelectBody(BaseModel):
@@ -59,8 +163,25 @@ def create_music_router(
     authenticated: Callable[[Request], None],
     internet_enabled: bool = False,
 ) -> APIRouter:
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        if not internet_enabled:
+            yield
+            return
+        # A cold or unavailable external catalogue must not delay API readiness.
+        warmup = asyncio.create_task(asyncio.to_thread(service.warm_search_bar))
+        try:
+            yield
+        finally:
+            with suppress(Exception):
+                await warmup
+            await asyncio.to_thread(service.close_search_bar)
+
     router = APIRouter(
-        prefix="/music", dependencies=[Depends(authenticated)], route_class=MusicRoute
+        prefix="/music",
+        dependencies=[Depends(authenticated)],
+        route_class=MusicRoute,
+        lifespan=lifespan,
     )
 
     @router.post("/user-tracks/{ref_id}/prepare-upload")
@@ -75,18 +196,26 @@ def create_music_router(
             )
         }
 
-    @router.post("/internet/search")
+    @router.post("/internet/search", response_model=dict[str, Any])
     def search(
         body: SearchBody,
         request: Request,
         limit: int = Query(5, ge=1, le=25),
         search_bar: bool = False,
-    ) -> dict[str, Any]:
+        progressive: bool = False,
+        early_actions: bool = False,
+    ) -> dict[str, Any] | Response:
         if not internet_enabled:
             raise ApiError(
                 "music_search_disabled", "Internet search is unavailable on this server.", 503
             )
         if search_bar and body.catalogue_context_id is None:
+            if progressive:
+                response = _stream_search(
+                    service, request.state.principal, body, limit, early_actions
+                )
+                if response is not None:
+                    return response
             result = service.search(
                 request.state.principal, body.query, body.operation_id, search_bar=True
             )

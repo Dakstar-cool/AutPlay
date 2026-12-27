@@ -2,9 +2,12 @@
 
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import Barrier
 from typing import Any
+from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,6 +17,7 @@ from autplay.adapters.postgresql.models import (
     JobRow,
     LibraryEntryRow,
     RecordingRow,
+    UserAccountRow,
     UserSessionRow,
     UserTrackRefRow,
 )
@@ -24,6 +28,8 @@ from autplay.adapters.postgresql.models.internet_music import (
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.music_library import MusicError as ApiError
 from autplay.application.music_library import MusicLibraryService
+from autplay.application.search_bar import ranked_tracks
+from autplay.application.shared_acquisition import AgentRecording, SharedAcquisition
 from autplay.domain.auth import AccountRole, Principal
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.exc import DBAPIError
@@ -263,6 +269,70 @@ def test_search_snapshot_membership_replay_expiry_and_owner(database_url: str) -
     with pytest.raises(ApiError) as denied:
         service.select(principal, old_search.search_id, "candidate02")
     assert denied.value.code == "music_search_expired"
+    engine.dispose()
+
+
+def test_early_search_cover_and_selection_survive_final_search(
+    database_url: str, tmp_path: Path
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    actor = replace(owner(sessions), role=AccountRole.OWNER)
+    with sessions.begin() as session:
+        session.get_one(UserAccountRow, actor.user_id).role = "OWNER"
+    control = Mock()
+    allowed = ("hitmo",)
+    control.catalogue_status.return_value = Mock(
+        shared_ready=True, search_bar=True, authorized_sources=allowed
+    )
+    agent = SharedAcquisition(tmp_path, actor.user_id, sessions, control=control)
+    service = InternetMusicService(sessions, object(), Provider(), agent=agent)
+    operation = uuid4()
+    query = "Fixture"
+    song = {"artist": query, "title": "Original", "duration_ms": 180000, "cover_ref": "a" * 64}
+    rows = ranked_tracks(query, {"hitmo": [song]}, allowed, for_display=True)
+    candidate = rows[0]["candidate_id"]
+    page = service.save_search_page(actor, operation, query, 1, rows)
+    assert page is not None and page != operation
+    assert service.save_search_page(actor, operation, query, 1, rows) == page
+    assert service.search_cover(actor, operation, candidate) is None
+
+    # A separate API replica can already use the receipt while the search is incomplete.
+    reader = InternetMusicService(sessions, object(), Provider(), agent=agent)
+    control.search_cover.return_value = b"synthetic-image"
+    with patch("autplay.adapters.search_artwork._jpeg", return_value=b"jpeg") as encode:
+        assert reader.search_cover(actor, page, candidate) == b"jpeg"
+        control.search_cover.assert_called_once_with(actor, "hitmo", song["cover_ref"])
+        encode.assert_called_once_with(b"synthetic-image")
+    selected = reader.select(actor, page, candidate)
+    assert selected["state"] == "QUEUED"
+    assert service.select(actor, page, candidate) == selected
+
+    control.search_sources.return_value = {
+        "hitmo": [dict(song, artist="FIXTURE", duration_ms=181000), dict(song, title="Another")]
+    }
+    result = service.search(actor, query, operation, search_bar=True)
+    assert result["search_id"] == str(operation)
+    assert len(result["candidates"]) == 2
+    final = next(row for row in result["candidates"] if row["candidate_id"] == candidate)
+    assert final["has_cover"] and "_search_art" not in final
+    assert final["duration_ms"] == 181000 and final["artist"] == "FIXTURE"
+    assert not any(key.startswith("_") for key in final)
+    assert reader.search(actor, query, operation, search_bar=True) == result
+    with patch("autplay.adapters.search_artwork._jpeg", return_value=b"jpeg"):
+        assert service.search_cover(actor, operation, candidate) == b"jpeg"
+        assert service.search_cover(actor, page, candidate) == b"jpeg"
+    assert service.save_search_page(actor, operation, query, 1, rows) is None
+    assert service.select(actor, operation, candidate) == selected
+    assert reader.select(actor, page, candidate) == selected
+    with sessions() as session:
+        acquisition = session.scalars(select(InternetAcquisitionRow)).one()
+        job = session.scalars(
+            select(JobRow).where(JobRow.job_type == "music.internet.acquire")
+        ).one()
+        assert acquisition.search_id == page and acquisition.job_id == job.job_id
+        assert acquisition.selected_snapshot["duration_ms"] == 180000
+        assert AgentRecording.from_candidate(acquisition.selected_snapshot) is not None
     engine.dispose()
 
 

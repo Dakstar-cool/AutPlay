@@ -4,6 +4,8 @@ import androidx.room3.withWriteTransaction
 import app.autplay.application.sync.remoteLocalId
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.UserTrackRefEntity
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 
 /** Private catalogue browsing and the existing, separately admitted audio-source search. */
 interface InternetMetadataDiscoveryPort {
@@ -17,6 +19,8 @@ interface InternetMetadataDiscoveryPort {
     suspend fun searchInternetMusic(query: String, operationId: String, catalogueContextId: String? = null): InternetMusicSearch
     suspend fun searchInternetFromBar(query: String, operationId: String): InternetMusicSearch =
         searchInternetMusic(query, operationId)
+    fun internetSearchPages(query: String, operationId: String): Flow<InternetMusicSearch> =
+        flow { emit(searchInternetFromBar(query, operationId)) }
     suspend fun internetSearchCover(searchId: String, candidateId: String): ByteArray? = null
 }
 

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import codecs
+import hashlib
 import json
 import re
 import tempfile
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import closing, suppress
@@ -102,6 +106,16 @@ class _TrackPage(HTMLParser):
             return _BandcampArt(self.image, self.album if self.embed_id == self.art_id else None)
         return _BandcampArt(original, None)
 
+    def complete(self) -> bool:
+        # A duration alone is insufficient. A later tag can still confirm the
+        # album credit and artwork of this exact track.
+        return (
+            isinstance(self.seconds, int | float)
+            and not isinstance(self.seconds, bool)
+            and 1 <= self.seconds <= 7200
+            and self.artwork(None).album is not None
+        )
+
 
 def _track_page(track: str, url: str, proxy: str | None, deadline: float) -> _TrackPage | None:
     remaining = deadline - time.monotonic()
@@ -116,17 +130,56 @@ def _track_page(track: str, url: str, proxy: str | None, deadline: float) -> _Tr
                 "text/html"
             ):
                 return None
-            body = bytearray()
-            for part in page.iter_content(64 * 1024):
-                body.extend(part)
-                if len(body) > 1024**2 or time.monotonic() > deadline:
-                    return None
             parser = _TrackPage(track)
-            parser.feed(body.decode("utf-8"))
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            size = 0
+            for part in page.iter_content(16 * 1024):
+                size += len(part)
+                if size > 1024**2 or time.monotonic() > deadline:
+                    return None
+                parser.feed(decoder.decode(part))
+                if parser.complete():
+                    return parser
+            parser.feed(decoder.decode(b"", final=True))
+            # HTMLParser can defer a short final chunk after a split tag.
+            parser.close()
             return parser
 
 
-def _bandcamp(query: str, deadline: float, proxy: str | None) -> Iterator[Raw]:
+@dataclass(frozen=True)
+class _TrackDetail:
+    seconds: int | float
+    art: _BandcampArt
+
+
+class BandcampDetails:
+    """Short-lived verified detail fields for one inbox, independent of query pages."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: OrderedDict[bytes, tuple[float, _TrackDetail]] = OrderedDict()
+
+    def get(self, key: bytes) -> _TrackDetail | None:
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is not None:
+                if time.monotonic() < entry[0]:
+                    self._items.move_to_end(key)
+                    return entry[1]
+                del self._items[key]
+        return None
+
+    def put(self, key: bytes, detail: _TrackDetail) -> None:
+        with self._lock:
+            self._items[key] = time.monotonic() + 300, detail
+            self._items.move_to_end(key)
+            if len(self._items) > 64:
+                self._items.popitem(last=False)
+
+
+def _bandcamp(
+    query: str, deadline: float, proxy: str | None, cache: BandcampDetails | None = None
+) -> Iterator[Raw]:
     from .providers._music_sites_worker import _bandcamp_search
 
     remaining = deadline - time.monotonic()
@@ -135,7 +188,8 @@ def _bandcamp(query: str, deadline: float, proxy: str | None) -> Iterator[Raw]:
     rows = _bandcamp_search("", query, proxy, timeout=min(3, remaining))
     # Fetch the same three detail pages concurrently. Keep autocomplete order even
     # when one page is slow. A failed page must not hide an unrelated track.
-    details: dict[str, Future[_TrackPage | None]] = {}
+    details: dict[bytes, _TrackDetail | None] = {}
+    jobs: dict[bytes, Future[_TrackPage | None]] = {}
     valid = []
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="bandcamp-page") as pool:
         for row in rows:
@@ -143,26 +197,105 @@ def _bandcamp(query: str, deadline: float, proxy: str | None) -> Iterator[Raw]:
             url = track_url(row.get("webpage_url"), "bandcamp")
             if not url or not re.fullmatch(r"[0-9]{1,24}", key):
                 continue
-            if not row.get("duration") and key not in details:
+            fingerprint = hashlib.sha256(
+                json.dumps([key, url, row.get("search_image")]).encode()
+            ).digest()
+            if not row.get("duration") and fingerprint not in details:
                 if len(details) >= 3:
                     continue
-                details[key] = pool.submit(_track_page, key, url, proxy, deadline - 0.18)
-            valid.append(row)
-        wait(details.values(), timeout=max(0, deadline - time.monotonic() - 0.12))
-        for row in valid:
+                details[fingerprint] = cache.get(fingerprint) if cache else None
+                if details[fingerprint] is None:
+                    jobs[fingerprint] = pool.submit(_track_page, key, url, proxy, deadline - 0.18)
+            valid.append((row, fingerprint))
+        done, _ = wait(jobs.values(), timeout=max(0, deadline - time.monotonic() - 0.12))
+        for fingerprint, task in jobs.items():
+            if task not in done or task.exception() is not None or not (page := task.result()):
+                continue
+            duration = page.seconds
+            if (
+                isinstance(duration, int | float)
+                and not isinstance(duration, bool)
+                and 1 <= duration <= 7200
+                and time.monotonic() < deadline
+            ):
+                detail = _TrackDetail(duration, page.artwork(None))
+                details[fingerprint] = detail
+                if cache:
+                    cache.put(fingerprint, detail)
+        for row, fingerprint in valid:
             seconds = row.get("duration")
             image: object = row.get("search_image")
             if not seconds:
-                task = details[str(row["id"])]
-                if not task.done() or task.exception() is not None or not (page := task.result()):
+                found = details[fingerprint]
+                if found is None:
                     continue
-                seconds = page.seconds
-                image = page.artwork(image)
+                seconds = found.seconds
+                image = found.art if found.art.url else _BandcampArt(image, None)
             yield row.get("artist"), row.get("track"), seconds, image
 
 
+class SoundCloudSearchClient:
+    """Public bootstrap for the inbox's single SoundCloud worker, never account data."""
+
+    def __init__(self) -> None:
+        self._configured: str | None = None
+        self._refreshed: str | None = None
+        self._expires = 0.0
+
+    def current(self, configured: str | None) -> str | None:
+        if configured != self._configured or time.monotonic() >= self._expires:
+            self._configured = configured
+            self._refreshed = None
+        return self._refreshed or configured
+
+    def remember(self, value: object) -> None:
+        from .source_client import valid_client_id
+
+        if isinstance(value, str) and valid_client_id(value) and value != self._refreshed:
+            self._refreshed = value
+            self._expires = time.monotonic() + 1800
+
+
+def warm_soundcloud(
+    proxy: str, client_id: str | None, deadline: float
+) -> SoundCloudSearchClient | None:
+    """One anonymous initialization. No catalogue query, account or persistent cache."""
+    from yt_dlp import YoutubeDL
+    from yt_dlp.globals import plugin_dirs
+
+    from .providers._music_sites_worker import _SoundCloudBootstrapIE
+    from .providers._yt_dlp_worker import _options
+    from .source_client import read_client_id, valid_client_id
+
+    configured = read_client_id(Path(client_id)) if client_id else None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    plugin_dirs.value = []
+    options = _options(proxy) | dict(
+        socket_timeout=min(1.5, remaining),
+        retries=0,
+        extractor_retries=0,
+        enable_file_urls=False,
+    )
+    with YoutubeDL(options, auto_init=False) as ydl:
+        extractor = _SoundCloudBootstrapIE(deadline)
+        ydl.add_info_extractor(extractor)
+        extractor.initialize()
+        if not valid_client_id(extractor._CLIENT_ID) or time.monotonic() >= deadline:
+            return None
+        client = SoundCloudSearchClient()
+        client.current(configured)
+        client.remember(extractor._CLIENT_ID)
+        return client
+
+
 def _soundcloud(
-    query: str, proxy: str | None, client_id: str | None, deadline: float
+    query: str,
+    proxy: str | None,
+    client_id: str | None,
+    deadline: float,
+    client: SoundCloudSearchClient | None,
 ) -> Iterator[Raw]:
     from yt_dlp import YoutubeDL
     from yt_dlp.globals import plugin_dirs
@@ -186,10 +319,17 @@ def _soundcloud(
             enable_file_urls=False,
         )
         with YoutubeDL(options, auto_init=False) as ydl:
-            if client_id:
-                ydl.cache.store("soundcloud", "client_id", read_client_id(Path(client_id)))
+            configured = read_client_id(Path(client_id)) if client_id else None
+            seed = client.current(configured) if client else configured
+            if seed:
+                ydl.cache.store("soundcloud", "client_id", seed)
             ydl.add_info_extractor(_SoundCloudSearchIE())
             entries = ydl.extract_info(f"scsearch{LIMIT}:{query}", download=False)["entries"]
+            # The extractor can replace a stale public ID during this lookup.
+            # Retain only that field, not the extractor, cookies or temporary files.
+            if client and entries:
+                with suppress(Exception):
+                    client.remember(ydl.cache.load("soundcloud", "client_id"))
             for row in entries[:LIMIT]:
                 if (
                     not isinstance(row, dict)
@@ -204,7 +344,14 @@ def _soundcloud(
                 yield artist, title, row.get("duration"), row.get("search_image")
 
 
-def _records(name: str, query: str, env: Mapping[str, str], deadline: float) -> Iterator[Raw]:
+def _records(
+    name: str,
+    query: str,
+    env: Mapping[str, str],
+    deadline: float,
+    soundcloud: SoundCloudSearchClient | None = None,
+    bandcamp: BandcampDetails | None = None,
+) -> Iterator[Raw]:
     if name == "hitmo":
         yield from _hitmo(query, deadline)
     elif name in HTTP_SOURCES:
@@ -251,20 +398,29 @@ def _records(name: str, query: str, env: Mapping[str, str], deadline: float) -> 
             proxy_address(proxy)
         if name == "soundcloud":
             yield from _soundcloud(
-                query, proxy, env.get("ACQUISITION_SOUNDCLOUD_CLIENT_ID"), deadline
+                query, proxy, env.get("ACQUISITION_SOUNDCLOUD_CLIENT_ID"), deadline, soundcloud
             )
         else:
-            yield from _bandcamp(query, deadline, proxy)
+            yield from _bandcamp(query, deadline, proxy, bandcamp)
 
 
-def lookup(name: str, query: str, env: Mapping[str, str], deadline: float) -> list[Row]:
+def lookup(
+    name: str,
+    query: str,
+    env: Mapping[str, str],
+    deadline: float,
+    soundcloud: SoundCloudSearchClient | None = None,
+    bandcamp: BandcampDetails | None = None,
+) -> list[Row]:
     """The inbox checks the current operator grant before dispatching each source."""
     rows: list[Row] = []
     if time.monotonic() >= deadline:
         return rows
     # Keep a partial reply if a later record fails. Provider exceptions can contain URLs.
     with suppress(Exception):
-        for artist, title, seconds, image in _records(name, query, env, deadline):
+        for artist, title, seconds, image in _records(
+            name, query, env, deadline, soundcloud, bandcamp
+        ):
             if time.monotonic() >= deadline or len(rows) >= LIMIT:
                 break
             if (

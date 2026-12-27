@@ -55,7 +55,7 @@ from autplay.application.acquisition_progress import (
 )
 from autplay.application.job_worker import JobExecutionContext, JobLeaseLost, JobResourceWait
 from autplay.application.music_library import MusicError, MusicLibraryService
-from autplay.application.search_bar import LABELS, search_tracks
+from autplay.application.search_bar import LABELS, Preview, search_tracks
 from autplay.application.shared_acquisition import AGENT_PROVIDER, AgentRecording, SharedAcquisition
 from autplay.application.source_selection import ReleaseLookup, ranked_sources
 from autplay.application.subscription_release import ApprovedReleaseTrack
@@ -86,6 +86,78 @@ from autplay.ports.jobs import EnqueueJob
 
 INTERNET_ACQUIRE_JOB = JobKey("music.internet.acquire", 1)
 _PENDING_JOBS = ("QUEUED", "RUNNING", "RETRY_WAIT", "PAUSED")
+_DISCOVERY_FIELDS = frozenset(
+    {
+        "_search_source",
+        "_search_art",
+        "_search_portrait",
+        "_search_album",
+        "_preview_of",
+        "_search_duration_ms",
+        "_search_artist",
+        "_search_title",
+    }
+)
+
+
+def _selection(item: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in item.items() if k not in _DISCOVERY_FIELDS}
+
+
+def _display(item: dict[str, Any]) -> dict[str, Any]:
+    # Keep the canonical selection intact for the agent, but show and match
+    # artwork against the most recent catalogue evidence.
+    return {
+        **item,
+        **{
+            k: item["_search_" + k]
+            for k in ("artist", "title", "duration_ms")
+            if "_search_" + k in item
+        },
+    }
+
+
+def _page_id(operation: UUID, owner: UUID, size: int) -> UUID:
+    return uuid5(operation, f"autplay:bar-page:{owner}:{size}")
+
+
+def _preserve_choices(
+    candidates: list[dict[str, Any]],
+    early: list[dict[str, Any]],
+    allowed: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Keep the original validated acquisition, not just its hash, across pages."""
+    anchors = [
+        recording
+        for item in early
+        if item.get("_search_source") in allowed
+        and (recording := AgentRecording.from_candidate(_selection(item))) is not None
+    ]
+    if not anchors:
+        return candidates
+    result = []
+    for current in candidates:
+        row = current
+        if current.get("_search_source") in allowed and current.get("provider") == AGENT_PROVIDER:
+            for old in anchors:
+                if not old.matches(current["artist"], current["title"], current["duration_ms"]):
+                    continue
+                if old.album and current.get("_album") and old.album != current["_album"]:
+                    continue
+                original = old.candidate()
+                if original != _selection(current):
+                    # Preserve the source/cover of the winning row, never copy a
+                    # provisional image, album hint or receipt into the final page.
+                    row = {
+                        **original,
+                        **{k: v for k, v in current.items() if k in _DISCOVERY_FIELDS},
+                    }
+                    for field in ("artist", "title", "duration_ms"):
+                        if original[field] != current[field]:
+                            row["_search_" + field] = current[field]
+                break
+        result.append(row)
+    return result
 
 
 class InternetMusicService:
@@ -108,6 +180,16 @@ class InternetMusicService:
         self.search_artwork = SearchArtwork()
         self.agent = agent
 
+    def warm_search_bar(self) -> None:
+        if self.agent is None:
+            return
+        status = self.agent.control.catalogue_status(self.agent.root)
+        if status.shared_ready and status.search_bar and "yt_dlp" in status.authorized_sources:
+            self.provider.warm_interactive()
+
+    def close_search_bar(self) -> None:
+        self.provider.close_interactive()
+
     def _agent_search(
         self,
         agent: SharedAcquisition,
@@ -115,13 +197,14 @@ class InternetMusicService:
         query: str,
         *,
         search_bar: bool = False,
+        progress: Preview | None = None,
     ) -> list[dict[str, Any]]:
         if not agent.available(principal):
             raise MusicError(
                 "music_search_unavailable", "No authorized source available.", 503, retryable=True
             )
         if search_bar:
-            combined = search_tracks(agent, principal, query, self.provider)
+            combined = search_tracks(agent, principal, query, self.provider, progress)
             if combined is not None:
                 if not combined and self.recording_lookup is not None:
                     return agent.candidates(principal, self.recording_lookup(principal, query))
@@ -146,6 +229,7 @@ class InternetMusicService:
         catalogue_context_id: UUID | None = None,
         *,
         search_bar: bool = False,
+        progress: Preview | None = None,
     ) -> dict[str, Any]:
         query = " ".join(query.split())
         if not 1 <= len(query) <= 200:
@@ -170,8 +254,13 @@ class InternetMusicService:
                     1, card.title, card.recording_title, card.album, card.disambiguation
                 ):
                     performance = card
+            # The final search and its immutable early selections share one rate-limit slot.
+            request_id = func.coalesce(
+                InternetSearchRow.candidates[0]["_preview_of"].astext,
+                InternetSearchRow.search_id.cast(String),
+            )
             count = session.scalar(
-                select(func.count())
+                select(func.count(request_id.distinct()))
                 .select_from(InternetSearchRow)
                 .where(
                     InternetSearchRow.user_id == principal.user_id,
@@ -199,7 +288,9 @@ class InternetMusicService:
         )
         try:
             if shared is not None:
-                candidates = self._agent_search(shared, principal, query, search_bar=search_bar)
+                candidates = self._agent_search(
+                    shared, principal, query, search_bar=search_bar, progress=progress
+                )
             elif performance is None:
                 candidates = [
                     dict(item, policy=SEARCH_POLICY)
@@ -244,20 +335,94 @@ class InternetMusicService:
                 if catalogue_context_id
                 else None
             )
-            row = InternetSearchRow(
-                search_id=operation_id,
-                user_id=principal.user_id,
-                query=query,
-                candidates=candidates,
-                snapshot_sha256=hashlib.sha256(rfc8785.dumps(candidates)).digest(),
-                expires_at=datetime.now(UTC) + timedelta(hours=24),
-            )
+            if shared is not None and search_bar and candidates:
+                # Under the same owner lock as save_search_page. A different
+                # replica may have committed the previews before a transport retry.
+                keys = [_page_id(operation_id, principal.user_id, n) for n in range(1, 9)]
+                pages = session.scalars(
+                    select(InternetSearchRow)
+                    .where(
+                        InternetSearchRow.search_id.in_(keys),
+                        InternetSearchRow.user_id == principal.user_id,
+                        InternetSearchRow.query == query,
+                        InternetSearchRow.expires_at > datetime.now(UTC),
+                    )
+                    .order_by(InternetSearchRow.created_at)
+                )
+                early = [
+                    item
+                    for page in pages
+                    for item in page.candidates
+                    if item.get("_preview_of") == str(operation_id)
+                ]
+                if early:
+                    state = shared.control.catalogue_status(shared.root)
+                    if state.search_bar and state.shared_ready:
+                        candidates = _preserve_choices(candidates, early, state.authorized_sources)
+            row = self._snapshot(principal, operation_id, query, candidates)
             session.add(row)
             session.flush()
             context_repository.bind_search(
                 principal.user_id, operation_id, query, catalogue_context
             )
             return self._search_view(row)
+
+    @staticmethod
+    def _snapshot(
+        actor: Principal, identity: UUID, query: str, candidates: list[dict[str, Any]]
+    ) -> InternetSearchRow:
+        return InternetSearchRow(
+            search_id=identity,
+            user_id=actor.user_id,
+            query=query,
+            candidates=candidates,
+            snapshot_sha256=hashlib.sha256(rfc8785.dumps(candidates)).digest(),
+            expires_at=datetime.now(UTC) + timedelta(hours=24),
+        )
+
+    def save_search_page(
+        self,
+        actor: Principal,
+        operation_id: UUID,
+        query: str,
+        size: int,
+        rows: list[dict[str, Any]],
+    ) -> UUID | None:
+        """Commit just the new choices before exposing actions, even across API replicas."""
+        agent = self.agent
+        if not (1 <= len(rows) <= size <= 8) or agent is None or not agent.available(actor):
+            return None
+        state = agent.control.catalogue_status(agent.root)
+        if (
+            not state.shared_ready
+            or not state.search_bar
+            or any(
+                item.get("_search_source") not in state.authorized_sources
+                or AgentRecording.from_candidate(_selection(item)) is None
+                or has_non_track_label(item.get("title"))
+                for item in rows
+            )
+        ):
+            return None
+        # A retry cannot mint more than eight receipts or repoint an existing choice.
+        identity = _page_id(operation_id, actor.user_id, size)
+        items = [dict(item, _preview_of=str(operation_id)) for item in rows]
+        page = self._snapshot(actor, identity, " ".join(query.split()), items)
+        with self.sessions.begin() as session:
+            _acquire_sync_owner_publish_lock(session, actor.user_id)
+            if session.get(InternetSearchRow, operation_id) is not None:
+                return None
+            previous = session.get(InternetSearchRow, identity)
+            if previous is None:
+                session.add(page)
+            elif (
+                previous.user_id != actor.user_id
+                or previous.query != page.query
+                or previous.snapshot_sha256 != page.snapshot_sha256
+                or previous.expires_at <= datetime.now(UTC)
+            ):
+                return None
+        return identity
 
     def reusable_catalogue_search(
         self,
@@ -408,12 +573,7 @@ class InternetMusicService:
             agent_selection = candidate.get("provider") == AGENT_PROVIDER
             if agent_selection and "_search_source" in candidate:
                 # A discovery label is not a storage provider or part of the selection identity.
-                candidate = {
-                    k: v
-                    for k, v in candidate.items()
-                    if k
-                    not in {"_search_source", "_search_art", "_search_portrait", "_search_album"}
-                }
+                candidate = _selection(candidate)
             if agent_selection and (
                 self.agent is None
                 or principal.user_id != self.agent.owner
@@ -745,6 +905,7 @@ class InternetMusicService:
             row = session.get(InternetSearchRow, search_id)
             if row is None or row.user_id != actor.user_id or row.expires_at <= datetime.now(UTC):
                 return None
+            query = getattr(row, "query", None)
             item = next(
                 (
                     dict(c)
@@ -760,12 +921,21 @@ class InternetMusicService:
         state = agent.control.catalogue_status(agent.root)
         if not state.search_bar or not state.shared_ready:
             return None
+
+        def find_artwork(site: str, term: str) -> list[dict[str, Any]]:
+            return agent.control.search_sources(actor, term, (site,), artwork_only=True).get(
+                site, []
+            )
+
         return self.search_artwork.get(
             actor.user_id,
-            item,
+            _display(item),
             state.authorized_sources,
             partial(agent.control.search_cover, actor),
             self.provider,
+            query=query,
+            mix_search=partial(find_artwork, "soundcloud"),
+            version_search=partial(find_artwork, "lightaudio"),
         )
 
     @staticmethod
@@ -778,18 +948,9 @@ class InternetMusicService:
                     key: LABELS.get(item.get("_search_source", ""), value)
                     if key == "provider" and value == AGENT_PROVIDER
                     else value
-                    for key, value in item.items()
-                    if key
-                    not in {
-                        "policy",
-                        "_recording_mbid",
-                        "_album",
-                        "_search_source",
-                        "_search_art",
-                        "_search_portrait",
-                        "_search_album",
-                        "cover_ref",
-                    }
+                    for key, value in _display(item).items()
+                    if key not in _DISCOVERY_FIELDS
+                    and key not in {"policy", "_recording_mbid", "_album", "cover_ref"}
                 }
                 | ({"has_cover": True} if "_search_art" in item else {})
                 for item in row.candidates

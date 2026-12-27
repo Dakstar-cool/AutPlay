@@ -136,7 +136,7 @@ internal fun CoreProductRouteRenderer(
     if (showLibrarySearch && category.field != null) {
         LaunchedEffect(searchState.query, searchState.kind, searchState.vaultAvailable) {
             if (searchState.query.isNotBlank()) {
-                delay(400)
+                delay(if (category == LibrarySearchCategory.Track && searchState.query.trim().length >= 3) 240L else 400L)
                 if (!searchAlreadyStarted) actions.submitSearch()
             }
         }

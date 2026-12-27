@@ -10,8 +10,9 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext, suppress
+from copy import copy
 from pathlib import Path
 from uuid import UUID
 
@@ -19,7 +20,7 @@ from .orchestrator import PlaylistDownloadError
 from .providers.base import HTTP_PRIORITY
 from .queue_store import read_json
 from .search_artwork import fetch_cover
-from .search_catalogues import Row, lookup
+from .search_catalogues import BandcampDetails, Row, SoundCloudSearchClient, lookup, warm_soundcloud
 from .xray import XrayConfig, XrayManager, proxy_address
 
 
@@ -39,6 +40,12 @@ class SearchInbox:
         self.env = env
         self.publish = publish
         self.busy: dict[str, Future[list[Row]]] = {}
+        self.soundcloud = SoundCloudSearchClient()
+        self.bandcamp = BandcampDetails()
+        self._soundcloud_started = False
+        self.cover_client = SoundCloudSearchClient()
+        self.cover_lookup = threading.Lock()
+        self.lightaudio_lookup = threading.Lock()
         self.cache_lock = threading.Lock()
         self.pages: OrderedDict[tuple[str, str], tuple[float, list[Row]]] = OrderedDict()
         self.transport: XrayManager | None = None
@@ -74,18 +81,51 @@ class SearchInbox:
         with self.transport.lease():
             yield
 
+    def _warm_soundcloud(self, stop: threading.Event) -> None:
+        proxy = self.env.get("ACQUISITION_XRAY_PROXY_URL")
+        if (
+            stop.is_set()
+            or "soundcloud" not in self.sources
+            or "soundcloud" not in self.env.get("ACQUISITION_PROXY_PROVIDERS", "").split(",")
+            or not proxy
+        ):
+            return
+        deadline = time.monotonic() + 5
+        with suppress(Exception), self._transport("soundcloud"):
+            client = warm_soundcloud(
+                proxy, self.env.get("ACQUISITION_SOUNDCLOUD_CLIENT_ID"), deadline
+            )
+            # Never replace a live worker's bootstrap, even if its query finished first.
+            with self.cache_lock:
+                if client and not self._soundcloud_started and not stop.is_set():
+                    self.soundcloud = client
+
     def _lookup(self, site: str, query: str, deadline: float) -> list[Row]:
         # The inbox belongs to one operator profile. _answer intersects the current
         # grants before dispatch. Failed lookups must not poison subsequent searches.
         key = site, query
         with self.cache_lock:
+            if site == "soundcloud":
+                self._soundcloud_started = True
             old = self.pages.get(key)
             if old and time.monotonic() < old[0]:
                 return [dict(row) for row in old[1]]
         # Jamendo catalogue requests carry a client ID and always go direct.
         # Artwork has its own proxy policy in _cover.
         with nullcontext() if site == "jamendo" else self._transport(site):
-            rows = lookup(site, query, self.env, deadline)
+            if site == "soundcloud":
+                rows = lookup(site, query, self.env, deadline, self.soundcloud)
+                # Seed the standby worker without waiting for it. Only copy
+                # the public bootstrap, never a connection or a user session.
+                if rows and self.cover_lookup.acquire(blocking=False):
+                    try:
+                        self.cover_client = copy(self.soundcloud)
+                    finally:
+                        self.cover_lookup.release()
+            elif site == "bandcamp":
+                rows = lookup(site, query, self.env, deadline, bandcamp=self.bandcamp)
+            else:
+                rows = lookup(site, query, self.env, deadline)
         if rows and time.monotonic() < deadline:
             with self.cache_lock:
                 self.pages[key] = time.monotonic() + 90, [dict(row) for row in rows]
@@ -96,12 +136,17 @@ class SearchInbox:
 
     def run(self, stop: threading.Event) -> None:
         covers = threading.Thread(target=self._covers, args=(stop,), name="search-covers")
+        bootstrap = threading.Thread(
+            target=self._warm_soundcloud, args=(stop,), name="soundcloud-bootstrap", daemon=True
+        )
         covers.start()
+        bootstrap.start()
         try:
             self._queries(stop)
         finally:
             stop.set()
             covers.join()
+            bootstrap.join(timeout=0.25)
             if self.transport is not None:
                 self.transport.close()
 
@@ -131,7 +176,10 @@ class SearchInbox:
                                 pending[path] = pool.submit(self._cover, path)
 
     def _cover(self, path: Path) -> None:
-        doc = read_json(path, max_bytes=1024)
+        doc = read_json(path, max_bytes=4096)
+        if doc.get("artwork_only") is True:
+            self._cover_candidates(path, doc)
+            return
         source, ref, expires = doc.get("source"), doc.get("ref"), doc.get("expires")
         if not (
             doc.get("version") == 1
@@ -157,13 +205,51 @@ class SearchInbox:
                 },
             )
 
+    def _cover_candidates(self, path: Path, doc: Mapping[str, object]) -> None:
+        """One metadata-only lookup alongside the normal cover workers."""
+        query = doc.get("query")
+        expires = doc.get("expires")
+        requested = doc.get("sources")
+        site = "lightaudio" if requested == ["lightaudio"] else "soundcloud"
+        if not (
+            doc.get("version") == 1
+            and requested == [site]
+            and site in self.sources
+            and isinstance(query, str)
+            and query.isprintable()
+            and 1 <= len(query.strip()) <= 200
+            and isinstance(expires, int | float)
+            and 0 < (remaining := expires - time.time()) <= 4
+        ):
+            path.unlink(missing_ok=True)
+            return
+        rows: list[Row] = []
+        deadline = time.monotonic() + remaining - 0.1
+        lock = self.lightaudio_lookup if site == "lightaudio" else self.cover_lookup
+        if lock.acquire(timeout=min(remaining, 0.85)):
+            try:
+                if path.is_file() and time.monotonic() < deadline:
+                    with suppress(Exception), self._transport(site):
+                        client = self.cover_client if site == "soundcloud" else None
+                        rows = lookup(site, query, self.env, deadline, client)
+            finally:
+                lock.release()
+        if path.is_file() and time.time() < expires:
+            self.publish(
+                path.with_suffix(".thumb"),
+                {
+                    "version": 1,
+                    "results": {site: [row for row in rows if row.get("cover_ref")]},
+                },
+            )
+
     def _queries(self, stop: threading.Event) -> None:
         # A slow first group must not use the whole deadline before other sites start.
         # One outstanding lookup per granted site, at most nine here. YouTube runs on Sona.
         with ThreadPoolExecutor(
             max_workers=max(1, len(self.sources)), thread_name_prefix="search"
         ) as pool:
-            while not stop.wait(0.05):
+            while not stop.wait(0.025):
                 with suppress(OSError):
                     self.poll(pool)
 
@@ -207,13 +293,43 @@ class SearchInbox:
                 continue
             future = pool.submit(self._lookup, name, query, deadline)
             pending[name] = self.busy[name] = future
-        done, unfinished = wait(pending.values(), timeout=max(0, deadline - time.monotonic()))
-        for task in unfinished:
+        # Replace one bounded, cumulative reply atomically. A slow reader may skip a
+        # revision, but never loses a source. Older API processes request only the final reply.
+        progressive = request.get("progressive") is True
+        remaining_tasks = set(pending.values())
+        # Coalesce the first fast replies briefly so a close Hitmo match can rank
+        # first. Never block the first page on an unavailable preferred site.
+        prefer_until = time.monotonic() + 0.16
+        added = False
+        results: dict[str, list[Row]] = {}
+        while remaining_tasks and time.monotonic() < deadline and path.is_file():
+            wake = min(deadline, prefer_until) if added else deadline
+            done, remaining_tasks = wait(
+                remaining_tasks,
+                timeout=max(0, wake - time.monotonic()),
+                return_when=FIRST_COMPLETED,
+            )
+            for name, task in pending.items():
+                if task in done and not task.cancelled() and task.exception() is None:
+                    results[name] = task.result()
+                    if progressive and results[name] and not added:
+                        added = True
+                        prefer_until = min(prefer_until, time.monotonic() + 0.035)
+            if pending.get("hitmo") in remaining_tasks and time.monotonic() < prefer_until:
+                continue
+            if (
+                progressive
+                and added
+                and remaining_tasks
+                and path.is_file()
+                and time.monotonic() < deadline
+            ):
+                added = False
+                self.publish(
+                    path.with_suffix(".reply"),
+                    {"version": 1, "pending": True, "results": dict(results)},
+                )
+        for task in remaining_tasks:
             task.cancel()
-        results = {
-            name: task.result()
-            for name, task in pending.items()
-            if task in done and not task.cancelled() and task.exception() is None
-        }
         if path.is_file() and time.time() < expires:
             self.publish(path.with_suffix(".reply"), {"version": 1, "results": results})

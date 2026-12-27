@@ -52,7 +52,7 @@ class BoundSearchAcceptanceTest {
             }
         }
         fun status(value: String) = instrument.sendStatus(0, android.os.Bundle().apply { putString("stream", value) })
-        fun capture(suffix: String) = compose.onRoot().captureToImage().asAndroidBitmap().let { bitmap ->
+        fun capture(suffix: String, node: SemanticsNodeInteraction = compose.onRoot()) = node.captureToImage().asAndroidBitmap().let { bitmap ->
             context.openFileOutput("bound-search-$suffix.png", android.content.Context.MODE_PRIVATE).use {
                 check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
             }
@@ -76,7 +76,63 @@ class BoundSearchAcceptanceTest {
         fun tags() = rows.fetchSemanticsNodes().map { it.config[SemanticsProperties.TestTag] }
         try {
             compose.waitUntil(35_000) { providers().isNotEmpty() }
-            status("List ms " + (android.os.SystemClock.elapsedRealtime() - started))
+            val first = android.os.SystemClock.elapsedRealtime() - started
+            val preview = compose.onAllNodesWithTag("internet-search-pending")
+            val sizes = mutableListOf<Int>()
+            var initial = emptyList<String>()
+            val buttons = compose.onAllNodes(SemanticsMatcher("enabled download") {
+                it.config.contains(SemanticsProperties.TestTag) &&
+                    it.config[SemanticsProperties.TestTag].startsWith("source-download-") &&
+                    !it.config.contains(SemanticsProperties.Disabled)
+            } and hasClickAction(), useUnmergedTree = true)
+            var buttonMs = -1L
+            var coverMs = -1L
+            var firstActions = 0
+            var earlyReady = 0
+            var proof = false
+            fun elapsed() = android.os.SystemClock.elapsedRealtime() - started
+            compose.waitUntil(35_000) {
+                if (preview.fetchSemanticsNodes().isEmpty()) true else {
+                    val batch = tags()
+                    val ids = batch.map { it.removePrefix("internet-cover-").substringAfter("-") }
+                    val buttonsNow = buttons.fetchSemanticsNodes()
+                        .map { it.config[SemanticsProperties.TestTag].removePrefix("source-download-") }
+                    val ready = batch.count { it.startsWith("internet-cover-ready-") }
+                    if (preview.fetchSemanticsNodes().isEmpty()) return@waitUntil true
+                    if (initial.isEmpty() && ids.isNotEmpty()) {
+                        initial = ids
+                        firstActions = ids.count { it in buttonsNow }
+                    }
+                    if (ids.isNotEmpty() && sizes.lastOrNull() != ids.size) sizes.add(ids.size)
+                    if (buttonMs < 0 && buttonsNow.isNotEmpty()) buttonMs = elapsed()
+                    if (coverMs < 0 && ready > 0) coverMs = elapsed()
+                    earlyReady = maxOf(earlyReady, ready)
+                    if (!proof && args.getString("previewShot") == "true" && buttonsNow.isNotEmpty() && ready > 0) {
+                        capture("preview")
+                        compose.onNodeWithTag("source-download-" + buttonsNow.first(), useUnmergedTree = true)
+                            .assertIsEnabled().performClick()
+                        compose.onNodeWithTag("download-target-vault").assertIsEnabled()
+                        compose.onNodeWithTag("download-target-vault-phone").assertIsEnabled()
+                        preview[0].assertExists()
+                        status("Early dialog confirmed")
+                        capture("dialog", compose.onNode(isDialog()))
+                        instrument.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+                        compose.waitUntil(3_000) { compose.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() }
+                        proof = true
+                    }
+                    false
+                }
+            }
+            val full = android.os.SystemClock.elapsedRealtime() - started
+            status("List ms $first")
+            status("Full ms $full")
+            status("Button ms $buttonMs")
+            status("Cover ms $coverMs")
+            status("First actions $firstActions/${initial.size}")
+            status("Early ready $earlyReady")
+            if (args.getString("previewShot") == "true") assertTrue("No early cover and dialog", proof)
+            status("Preview counts $sizes")
+            status("Preview retained " + initial.zip(tags()).count { (id, tag) -> tag.endsWith(id) } + "/" + initial.size)
             val seen = providers()
             status("Search providers $seen")
             assertEquals(seen.size, tags().size)

@@ -280,6 +280,72 @@ class InternetMetadataDiscoveryUiTest {
         assertTrue(work.requests.isEmpty())
     }
 
+    @Test fun earlySelectionRetainsTheCoverAndWorkWhenTheFinalPageArrives() {
+        val port = SearchPagesPort()
+        val work = FakeWork()
+        val status = MutableStateFlow(InternetMusicWorkStatus())
+        work.values[CONTEXT_ONE] = status
+        mountPages(port, work)
+        waitTag("internet-cover-ready-$AGENT")
+        compose.onNodeWithTag("internet-search-pending").assertExists()
+        compose.onNodeWithTag("source-download-$AGENT").assertIsEnabled().performClick()
+        waitTag("download-target-vault-phone")
+        compose.onNodeWithTag("download-target-vault-phone").performClick()
+        assertEquals(listOf(WorkRequest(BINDING.serverProfileId.value, CONTEXT_ONE, AGENT, true)), work.requests.toList())
+        status.value = InternetMusicWorkStatus(listOf(WorkInfo.State.RUNNING))
+        waitTag("source-progress-$AGENT")
+        port.finish()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag("internet-search-pending").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithTag("source-progress-$AGENT").assertExists()
+        compose.onNodeWithTag("internet-cover-ready-$AGENT").assertExists()
+        status.value = InternetMusicWorkStatus(listOf(WorkInfo.State.SUCCEEDED))
+        waitTag("source-ready-$AGENT")
+        assertEquals(listOf(CONTEXT_ONE to AGENT), port.covers.toList())
+        assertEquals(1, work.requests.size)
+    }
+
+    @Test fun earlyDialogSurvivesFinalPageAndOnlyMissingArtRetries() {
+        val port = SearchPagesPort(missFirst = true)
+        val work = FakeWork()
+        mountPages(port, work)
+        waitTag("internet-cover-missing-$AGENT")
+        compose.onNodeWithTag("source-download-$AGENT").performClick()
+        waitTag("download-target-vault")
+        assertTrue(work.requests.isEmpty())
+        port.finish()
+        waitTag("internet-cover-ready-$AGENT")
+        compose.onNodeWithTag("download-target-vault").performClick()
+        assertEquals(listOf(WorkRequest(BINDING.serverProfileId.value, CONTEXT_ONE, AGENT, false)), work.requests.toList())
+        assertEquals(listOf(CONTEXT_ONE to AGENT, CONTEXT_TWO to AGENT), port.covers.toList())
+    }
+
+    @Test fun legacyPreviewWaitsForFinalReceiptBeforeCoverAndDownload() {
+        val port = SearchPagesPort(early = false)
+        val work = FakeWork()
+        mountPages(port, work)
+        waitTag("internet-preview-$AGENT")
+        compose.onNodeWithTag("source-download-$AGENT").assertDoesNotExist()
+        compose.onNodeWithTag("source-actions-$AGENT").assertDoesNotExist()
+        assertTrue(work.requests.isEmpty() && port.covers.isEmpty())
+        port.finish()
+        waitTag("internet-cover-ready-$AGENT")
+        compose.onNodeWithTag("source-download-$AGENT").assertIsEnabled()
+        assertEquals(listOf(CONTEXT_TWO to AGENT), port.covers.toList())
+    }
+
+    @Test fun changingTheCandidateDismissesEarlySelectionWithoutEnqueueing() {
+        val port = SearchPagesPort()
+        val work = FakeWork()
+        mountPages(port, work)
+        waitTag("source-download-$AGENT")
+        compose.onNodeWithTag("source-download-$AGENT").performClick()
+        waitTag("download-target-vault")
+        port.finish(AGENT_TWO)
+        waitTag("source-download-$AGENT_TWO")
+        compose.onNodeWithTag("download-target-vault").assertDoesNotExist()
+        assertTrue(work.requests.isEmpty())
+    }
+
     @Test fun completionIndicatorFollowsVaultAndDeviceDownload() {
         val port = FakePort()
         val work = FakeWork()
@@ -412,6 +478,63 @@ class InternetMetadataDiscoveryUiTest {
         assertTrue(port.selections.isEmpty()); assertTrue(port.searches.isEmpty())
     }
 
+    @Test fun submittedTrackSearchStartsOnceBeforeLocalAndVaultResults() {
+        val port = SearchPagesPort()
+        val session = InternetMusicUiSession(BINDING, port, FakeWork())
+        val state = mutableStateOf(SearchScreenUiState("Song", emptyList(), false, vaultAvailable = true,
+            kind = LibrarySearchKind.Track))
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session) {
+                    androidx.compose.material3.Surface {
+                        SearchProductScreen(state.value, PaddingValues(0.dp), {}, {}, {},
+                            showQueryField = false, automaticInternet = true)
+                    }
+                }
+            }
+        }
+        compose.runOnIdle {
+            assertTrue(port.starts.isEmpty())
+            state.value = state.value.copy(loading = true, vaultLoading = true)
+        }
+        compose.waitUntil(5_000) { port.starts.isNotEmpty() }
+        compose.runOnIdle { state.value = state.value.copy(loading = false, searched = true) }
+        compose.runOnIdle { state.value = state.value.copy(vaultLoading = false, vaultSearched = true) }
+        compose.runOnIdle { assertEquals(listOf("Song"), port.starts.toList()) }
+    }
+
+    private fun mountPages(port: SearchPagesPort, work: FakeWork) {
+        compose.setContent { AutPlayTheme {
+            InternetMusicSearchSection("Song", 1, session = InternetMusicUiSession(BINDING, port, work), fromSearchBar = true)
+        } }
+    }
+
+    private class SearchPagesPort(early: Boolean = true, private val missFirst: Boolean = false) :
+        InternetMetadataDiscoveryPort by FakePort() {
+        private val row = InternetMusicCandidate(AGENT, "Song", "Artist", "Hitmo", 180000,
+            hasCover = true, actionSearchId = CONTEXT_ONE.takeIf { early })
+        private val updates = MutableStateFlow(InternetMusicSearch(CONTEXT_TWO, listOf(row), complete = false))
+        val covers = CopyOnWriteArrayList<Pair<String, String>>()
+        val starts = CopyOnWriteArrayList<String>()
+        override fun internetSearchPages(query: String, operationId: String): Flow<InternetMusicSearch> {
+            starts += query
+            return updates
+        }
+        fun finish(id: String = AGENT) {
+            updates.value = InternetMusicSearch(CONTEXT_TWO, listOf(row.copy(id = id, actionSearchId = null)))
+        }
+        override suspend fun internetSearchCover(searchId: String, candidateId: String): ByteArray? {
+            covers += searchId to candidateId
+            if (missFirst && searchId == CONTEXT_ONE) return null
+            val bitmap = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888)
+            return java.io.ByteArrayOutputStream().use { output ->
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, output)
+                bitmap.recycle()
+                output.toByteArray()
+            }
+        }
+    }
+
     private fun mount(port: FakePort, work: FakeWork, kind: LibrarySearchKind, query: String = "edition") {
         compose.setContent { AutPlayTheme { Column(Modifier.verticalScroll(rememberScrollState())) {
             InternetMetadataDiscoverySection(query, kind, 1, InternetMusicUiSession(BINDING, port, work))
@@ -500,6 +623,8 @@ class InternetMetadataDiscoveryUiTest {
     private fun expired(): ServerFeatureHttpException = ServerFeatureHttpException.from(409,
         """{"error":{"code":"music_catalogue_context_expired","retryable":false}}""")
     private companion object {
+        const val AGENT_TWO = "agent-1123456789abcdef0123456789abcdef"
+        const val AGENT = "agent-0123456789abcdef0123456789abcdef"
         const val ARTIST = "00000000-0000-0000-0000-000000000001"
         const val RELEASE = "00000000-0000-0000-0000-000000000002"
         const val RECORDING = "00000000-0000-0000-0000-000000000003"

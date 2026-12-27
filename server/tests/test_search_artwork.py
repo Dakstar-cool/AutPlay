@@ -1,17 +1,180 @@
 """Search artwork must not change acquisition identity or leak handles."""
 
+import io
+import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
-from autplay.adapters.internet_music import InternetMusicProvider
+import pytest
+from autplay.adapters import youtube_music_catalog
+from autplay.adapters.internet_music import InternetMusicProvider, _InteractivePool
 from autplay.adapters.search_artwork import SearchArtwork, _matching_release, _video_thumb
 from autplay.application.internet_music import InternetMusicService
 from autplay.application.search_bar import ranked_tracks
 from autplay.domain.auth import AccountRole, Principal
 
 SONG = {"artist": "Some Artist", "title": "Song", "duration_ms": 298000}
+
+
+def test_catalogue_reuses_one_reader_and_replaces_it_after_a_broken_frame() -> None:
+    start = subprocess.Popen
+    script = """
+import sys, json, os, time
+for line in sys.stdin:
+    query = json.loads(line)
+    if query == 'broken':
+        print('bad', flush=True)
+    elif query == 'stall':
+        time.sleep(20)
+    else:
+        print(json.dumps([dict(title=query, pid=os.getpid())]), flush=True)
+"""
+    pool = _InteractivePool(artwork=True, details=True)
+    with patch("autplay.adapters.internet_music.subprocess.Popen") as popen:
+
+        def fake_child(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            assert command[-2:] == ["--thumbnail-match", "--release-details"]
+            return start(
+                [sys.executable, "-I", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            )
+
+        popen.side_effect = fake_child
+        try:
+            a = pool.search("a", 3)[0]
+            b = pool.search("b\n音楽", 3)[0]
+            assert a["pid"] == b["pid"] and b["title"] == "b\n音楽"
+            with pytest.raises(ValueError):
+                pool.search("broken", 3)
+            assert pool.search("c", 3)[0]["title"] == "c"
+            assert popen.call_count == 2
+            with pytest.raises(ValueError, match="invalid_catalogue_frame"):
+                pool.search("stall", 0.3)
+            assert pool.search("d", 3)[0]["title"] == "d"
+            assert popen.call_count == 3
+            child, expiry = next(iter(pool._idle.items()))
+            expiry.cancel()
+            expiry.function()
+            assert not pool._idle and child.poll() is not None
+        finally:
+            for proc, timer in pool._idle.items():
+                timer.cancel()
+                pool._close(proc)
+
+
+def test_catalogue_session_is_public_metadata_only(capsys: pytest.CaptureFixture[str]) -> None:
+    text = "".join(json.dumps(q) + "\n" for q in ["one", "two", ""])
+    with (
+        patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(text.encode()))),
+        patch.object(youtube_music_catalog, "_catalog") as create,
+    ):
+        create.return_value.search.return_value = []
+        youtube_music_catalog._serve_interactive(artwork_only=True, release_details=True)
+        create.assert_called_once_with()
+        calls = create.return_value.search.call_args_list
+        assert [c.args for c in calls] == [("one",), ("two",)]
+        assert all(c.kwargs == {"filter": "songs", "limit": 15} for c in calls)
+        assert capsys.readouterr().out.splitlines() == ["[]", "[]"]
+
+
+def test_inflight_catalogue_queries_share_work_and_keep_metadata_isolated() -> None:
+    provider = InternetMusicProvider()
+    entered, finish = Event(), Event()
+
+    def lookup(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        entered.set()
+        assert finish.wait(3)
+        return [dict(SONG)]
+
+    with (
+        patch.object(provider, "_search", side_effect=lookup) as search,
+        ThreadPoolExecutor(3) as pool,
+    ):
+        one = pool.submit(provider.search_interactive, "a")
+        assert entered.wait(3)
+        two = pool.submit(provider.search_interactive, "a")
+        finish.set()
+        one.result()[0]["title"] = "changed"
+        assert two.result() == [SONG] and provider.recent_search("a") == [SONG]
+        assert provider.recent_search("b") == []
+        assert search.call_count == 1
+        assert provider.search("a") == [SONG]
+        assert search.call_count == 2
+
+
+def test_album_image_shared_across_tracks_but_never_grants_or_owners() -> None:
+    cache = SearchArtwork()
+    entered, finish = Event(), Event()
+    actor = uuid4()
+    allowed = ("jamendo",)
+    raw = dict(SONG, cover_ref="e" * 64)
+    rows = ranked_tracks(
+        "Some Artist", {"jamendo": [raw, dict(raw, title="Another")]}, allowed, for_display=True
+    )
+
+    def fetch(site: str, ref: str) -> bytes:
+        entered.set()
+        assert finish.wait(3)
+        return b"raw"
+
+    native = Mock(side_effect=fetch)
+    with (
+        patch("autplay.adapters.search_artwork._jpeg", return_value=b"jpeg"),
+        ThreadPoolExecutor(2) as pool,
+    ):
+        a = pool.submit(cache.get, actor, rows[0], allowed, native, Mock())
+        assert entered.wait(3)
+        b = pool.submit(cache.get, actor, rows[1], allowed, native, Mock())
+        finish.set()
+        assert a.result() == b.result() == b"jpeg"
+        assert cache.get(actor, rows[1], (), native, Mock()) is None
+        assert native.call_count == 1
+        assert cache.get(uuid4(), rows[0], allowed, native, Mock()) == b"jpeg"
+        assert native.call_count == 2
+
+
+def test_artwork_uses_only_exact_release_from_original_search_before_fallback() -> None:
+    allowed = ("zvyki", "yt_dlp")
+    row = ranked_tracks("Song", {"zvyki": [SONG]}, allowed, for_display=True)[0]
+    provider = Mock()
+    hit = dict(SONG, _linked=True, cover_ref="lh3:" + "x" * 34)
+    provider.recent_search.return_value = [hit]
+    provider.search_interactive.return_value = []
+    with (
+        patch("autplay.adapters.search_artwork._video_thumb", return_value=b"x"),
+        patch("autplay.adapters.search_artwork._jpeg", return_value=b"ok"),
+    ):
+        assert SearchArtwork().get(uuid4(), row, allowed, Mock(), provider, query="Song") == b"ok"
+        provider.search_interactive.assert_not_called()
+        provider.recent_search.return_value = [dict(hit, title="Song (Remix)")]
+        assert SearchArtwork().get(uuid4(), row, allowed, Mock(), provider, query="Song") is None
+        provider.search_interactive.assert_called_once()
+
+
+def test_preview_miss_yields_to_matching_final_art_without_another_query() -> None:
+    allowed = ("zvyki", "yt_dlp")
+    row = ranked_tracks("Song", {"zvyki": [SONG]}, allowed, for_display=True)[0]
+    cache, provider, owner = SearchArtwork(), Mock(), uuid4()
+    provider.recent_search.return_value = []
+    provider.search_interactive.return_value = []
+    assert cache.get(owner, row, allowed, Mock(), provider, query="Song") is None
+    hit = dict(SONG, _linked=True, cover_ref="lh3:" + "x" * 34)
+    provider.recent_search.return_value = [dict(hit, title="Song (Remix)")]
+    assert cache.get(owner, row, allowed, Mock(), provider, query="Song") is None
+    provider.recent_search.return_value = [hit]
+    with (
+        patch("autplay.adapters.search_artwork._video_thumb", return_value=b"x"),
+        patch("autplay.adapters.search_artwork._jpeg", return_value=b"ok"),
+    ):
+        assert cache.get(owner, row, allowed, Mock(), provider, query="Song") == b"ok"
+        assert cache.get(owner, row, ("zvyki",), Mock(), provider, query="Song") is None
+    provider.search_interactive.assert_called_once()
+    provider.recent_search.assert_called_with("Song", wait=False)
 
 
 def test_remix_names_are_part_of_display_and_artwork_identity() -> None:
@@ -125,6 +288,171 @@ def test_work_and_movement_require_work_number_and_same_full_movement() -> None:
     ):
         provider.search_interactive.return_value = [hit | change]
         assert _matching_release(provider, row) is None
+
+
+def test_collection_range_uses_specific_work_movement_and_key() -> None:
+    row = dict(
+        SONG,
+        title="The Well Tempered Clavier, Book I, BWV 846-869 Prelude No. 2 in C Minor, BWV 847",
+    )
+    hit = dict(
+        SONG,
+        title="Prelude 2 in C Minor, BWV 847",
+        _linked=True,
+        cover_ref="lh3:" + "x" * 36,
+        duration_ms=299000,
+    )
+    provider = Mock()
+    provider.search_interactive.return_value = [hit]
+    assert _matching_release(provider, row) == hit["cover_ref"]
+    provider.search_interactive.assert_called_once_with(
+        "Some Artist Prelude BWV 847", artwork_only=True
+    )
+    for wrong in (
+        "Fugue 2 in C Minor, BWV 847",
+        "Prelude 2 in C Minor, BWV 848",
+        "Prelude 2 in C-Sharp Minor, BWV 847",
+        "Prelude 3 in C Minor, BWV 847",
+    ):
+        assert _matching_release(provider, row, hits=[dict(hit, title=wrong)]) is None
+
+
+@pytest.mark.parametrize(
+    ("title", "term", "match", "reject"),
+    [
+        ("Song (instrumental)", "Song instrumental", "Song (minus)", "Song (minus -1)"),
+        ("Song (минус)", "Song instrumental", "Song (instrumental)", "Song (piano)"),
+        (
+            "Song (One vox cover)",
+            "Song One vox cover",
+            "song (ONE VOX COVER)",
+            "Song (Two vox cover)",
+        ),
+    ],
+)
+def test_version_cover_requires_matching_credit_and_grant(
+    title: str, term: str, match: str, reject: str
+) -> None:
+    allowed = ("zvyki", "lightaudio")
+    track = dict(SONG, title=title)
+    row = ranked_tracks("Song", {"zvyki": [track]}, allowed, for_display=True)[0]
+    key = row["candidate_id"]
+    hit = dict(track, artist="some artist", title=match, duration_ms=300000, cover_ref="f" * 64)
+    native, provider = Mock(return_value=b"raw"), Mock()
+    lookup = Mock(return_value=[hit])
+    cache = SearchArtwork()
+    owner = uuid4()
+    with patch("autplay.adapters.search_artwork._jpeg", side_effect=lambda b: b):
+        assert cache.get(owner, row, allowed, native, provider, version_search=lookup) == b"raw"
+        assert cache.get(owner, row, ("zvyki",), native, provider, version_search=lookup) is None
+        lookup.assert_called_once_with("Some Artist " + term)
+        native.assert_called_once_with("lightaudio", "f" * 64)
+        for change in (
+            dict(title="Song"),
+            dict(title=reject),
+            dict(artist="Other"),
+            dict(duration_ms=300001),
+            dict(cover_ref="http://example.invalid"),
+        ):
+            lookup.return_value = [hit | change]
+            assert cache.get(uuid4(), row, allowed, native, provider, version_search=lookup) is None
+        assert native.call_count == 1
+        lookup.reset_mock()
+        for other in ("Song", "Song (live)", "Song (cover)", "Song (instrumental) (live)"):
+            assert (
+                cache.get(
+                    uuid4(),
+                    dict(row, title=other),
+                    allowed,
+                    native,
+                    provider,
+                    version_search=lookup,
+                )
+                is None
+            )
+        lookup.assert_not_called()
+        assert row["candidate_id"] == key and row["title"] == title and row["_search_art"] == {}
+        provider.search_interactive.assert_not_called()
+
+
+def test_named_remix_artwork_requires_exact_caption_duration_and_permission() -> None:
+    allowed = ("zvyki", "soundcloud")
+    mix = dict(SONG, title="Song (Example Remix)")
+    row = ranked_tracks("Song", {"zvyki": [mix]}, allowed, for_display=True)[0]
+    hit = dict(
+        SONG,
+        artist="Uploader",
+        title="Some Artist - Song (Example Remix)[www.sample.test]",
+        cover_ref="e" * 64,
+        duration_ms=299000,
+    )
+    actor = uuid4()
+    native = Mock(return_value=b"raw")
+    lookup = Mock(return_value=[hit])
+    cache = SearchArtwork()
+    with patch("autplay.adapters.search_artwork._jpeg", side_effect=lambda b: b):
+        assert cache.get(actor, row, allowed, native, Mock(), mix_search=lookup) == b"raw"
+        assert cache.get(actor, row, ("zvyki",), native, Mock(), mix_search=lookup) is None
+        lookup.assert_called_once_with("Some Artist Song Example Remix")
+        for caption in ("Song - Some Artist (Example Remix)", "Some Artist - Song (Example Remix)"):
+            lookup.return_value = [dict(hit, title=caption)]
+            assert cache.get(uuid4(), row, allowed, native, Mock(), mix_search=lookup) == b"raw"
+        native.reset_mock()
+        for change in (
+            dict(title="Song (Example Remix)"),
+            dict(cover_ref="bad"),
+            dict(title="Some Artist - Song (Other Remix)"),
+            dict(title="Other - Song (Example Remix)"),
+            dict(duration_ms=301000),
+        ):
+            lookup.return_value = [hit | change]
+            assert cache.get(uuid4(), row, allowed, native, Mock(), mix_search=lookup) is None
+        native.assert_not_called()
+
+
+def test_numbered_movement_keeps_work_key_and_movement_identity() -> None:
+    row = dict(SONG, title="Suite, BWV 123: Prelude No. 2")
+    hit = dict(
+        SONG,
+        title="Suite, BWV 123: No. 2 in C-Sharp Major, Prelude No. 2",
+        _linked=True,
+        cover_ref="lh3:" + "a" * 28,
+    )
+    assert _matching_release(Mock(), row, hits=[hit]) == hit["cover_ref"]
+    for wrong in (
+        "Suite, BWV 124: No. 2 in C-Sharp Major, Prelude No. 2",
+        "Suite, BWV 123: No. 1 in C-Sharp Major, Prelude No. 2",
+        "Suite, BWV 123: No. 2 in C-Sharp Major, Fugue No. 2",
+    ):
+        assert _matching_release(Mock(), row, hits=[dict(hit, title=wrong)]) is None
+
+
+def test_caption_is_only_an_artwork_hint_and_never_erases_an_edit() -> None:
+    hit = dict(SONG, _linked=True, cover_ref="lh3:" + "a" * 28)
+    for note in ("Музыка для тренировок", '\u041e\u0421\u0422 из сериала "Название" / "Show"'):
+        row = dict(SONG, title=f"Song ({note})")
+        assert _matching_release(Mock(), row, hits=[hit]) == hit["cover_ref"]
+        assert row["title"] == f"Song ({note})"
+        for wrong in (
+            dict(hit, duration_ms=295999),
+            dict(hit, artist="Other"),
+            dict(hit, title="Song (Remix)"),
+        ):
+            assert _matching_release(Mock(), row, hits=[wrong]) is None
+        edited = dict(row, title=f"Song (One Remix) ({note})")
+        assert _matching_release(Mock(), edited, hits=[hit]) is None
+
+
+def test_named_mix_with_matching_release_suffix_can_reuse_exact_artwork() -> None:
+    mix = dict(SONG, title="Song (One Remix) (Song (EP) 2009)")
+    other = dict(SONG, title="Song (Two Remix)", cover_ref="b" * 64)
+    image = dict(SONG, title="Song (One Remix)", cover_ref="c" * 64)
+    batches = {"hitmo": [mix], "zvukofon": [other, image]}
+    rows = ranked_tracks("Some Artist Song", batches, tuple(batches), for_display=True)
+    assert len(rows) == 2
+    result = next(row for row in rows if row["_search_source"] == "hitmo")
+    assert result["title"] == mix["title"]
+    assert result["_search_art"] == {"zvukofon": "c" * 64}
 
 
 def test_interactive_cache_returns_copies_and_never_affects_enrichment() -> None:

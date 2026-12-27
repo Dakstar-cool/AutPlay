@@ -458,7 +458,11 @@ public fun SearchProductScreen(
     var internetRequest by rememberSaveable(state.kind, state.query) { androidx.compose.runtime.mutableIntStateOf(0) }
     var internetQuery by rememberSaveable(state.kind, state.query) { mutableStateOf("") }
     val submitted = state.searched || state.vaultSearched
-    val automaticRequest = automaticInternet && state.vaultAvailable && state.query.isNotBlank() && submitted
+    // A submitted track search can start all three lookups together. Typing alone is not a submission.
+    val fetchingTracks = (state.kind == LibrarySearchKind.Track || state.kind == LibrarySearchKind.All) &&
+        (state.loading || state.vaultLoading)
+    val automaticRequest = automaticInternet && state.vaultAvailable && state.query.isNotBlank() &&
+        (submitted || fetchingTracks)
     val internetActive = automaticRequest || internetRequest > 0 && internetQuery == state.query
     val listContextKey = "search:${state.kind.wireValue}:${state.query.trim().replace(Regex("\\s+"), " ")}:${state.vaultAvailable}"
     val albums = personalAlbums.takeIf { state.kind in setOf(LibrarySearchKind.All, LibrarySearchKind.Album) }.orEmpty()

@@ -33,6 +33,7 @@ def song_candidates(
     favorites: bool = False,
     search_artwork: bool = False,
     artwork_only: bool = False,
+    catalog: YTMusic | None = None,
 ) -> list[dict[str, Any]]:
     query = strip_source_site(query)
     if not query.strip() or track_review_reasons(
@@ -45,7 +46,9 @@ def song_candidates(
     if search_artwork and artwork_only:
         # Exact artist + track queries for visible artwork need only the first page.
         scan = 15
-    rows = _catalog().search(query, filter="songs", limit=scan)
+    rows = (catalog if catalog is not None else _catalog()).search(
+        query, filter="songs", limit=scan
+    )
     candidates: list[dict[str, Any]] = []
     seen = set()
     for row in rows[:scan]:
@@ -172,7 +175,37 @@ def current_song_duration(
     return int(raw)
 
 
-if __name__ == "__main__":
+def _serve_interactive(*, artwork_only: bool, release_details: bool) -> None:
+    """One public catalogue session per child. A null frame prepares the session."""
+    catalog = _catalog()
+    while raw := sys.stdin.buffer.readline(4097):
+        if len(raw) > 4096 or not raw.endswith(b"\n"):
+            return
+        query = json.loads(raw)
+        if query is None:
+            # ytmusicapi lazily obtains the anonymous visitor header on first use.
+            # Keep it inside this reader and never submit a synthetic search.
+            _ = catalog.base_headers
+            print("[]", flush=True)
+            continue
+        if not isinstance(query, str) or not 1 <= len(query) <= 200:
+            return
+        rows = song_candidates(
+            query,
+            search_artwork=True,
+            artwork_only=artwork_only,
+            release_details=release_details,
+            catalog=catalog,
+        )
+        print(json.dumps(rows, ensure_ascii=True, allow_nan=False), flush=True)
+
+
+if __name__ == "__main__" and sys.argv[1:3] == ["--interactive-session", "--json-lines"]:
+    _serve_interactive(
+        artwork_only="--thumbnail-match" in sys.argv[2:],
+        release_details="--release-details" in sys.argv[2:],
+    )
+elif __name__ == "__main__":
     print(
         json.dumps(
             song_candidates(

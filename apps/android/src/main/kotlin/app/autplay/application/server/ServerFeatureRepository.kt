@@ -31,6 +31,8 @@ import java.time.Duration
 import java.time.Instant
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -364,9 +366,43 @@ class ServerFeatureRepository(
     override suspend fun searchInternetFromBar(query: String, operationId: String): InternetMusicSearch =
         internetSearch(query, operationId, null, fromBar = true)
 
+    override fun internetSearchPages(query: String, operationId: String): Flow<InternetMusicSearch> = channelFlow {
+        val body = buildJsonObject { put("query", query); put("operation_id", operationId) }
+        val request = Request.Builder()
+            .url("$apiBaseUrl/music/internet/search?limit=25&search_bar=true&progressive=true&early_actions=true")
+            .header("Accept", "application/x-ndjson, application/json")
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
+        authorizedRaw(request, expectBody = false, onSuccess = { response ->
+            val stream = response.contentType()?.subtype == "x-ndjson"
+            if (!stream) {
+                val root = Json.parseToJsonElement(response.readBoundedUtf8(MAX_RESPONSE_BYTES)).jsonObject
+                check(trySend(decodeInternetSearch(root, true)).isSuccess)
+            } else {
+                val source = response.source()
+                var remaining = MAX_RESPONSE_BYTES.toLong()
+                var previous = 0
+                var complete = false
+                while (!complete) {
+                    val end = source.indexOf(10.toByte(), 0, remaining)
+                    check(end > 0) { "SERVER_RESPONSE_INVALID" }
+                    val root = Json.parseToJsonElement(source.readUtf8(end)).jsonObject
+                    source.skip(1)
+                    remaining -= end + 1
+                    complete = root.requiredBoolean("complete")
+                    val page = decodeInternetSearch(root, fromBar = true, complete = complete)
+                    check(page.id == operationId && (complete || page.candidates.size > previous)) {
+                        "SERVER_RESPONSE_INVALID"
+                    }
+                    previous = page.candidates.size
+                    check(trySend(page).isSuccess)
+                }
+            }
+        })
+    }
+
     override suspend fun internetSearchCover(searchId: String, candidateId: String): ByteArray? {
         requireUuidLike(searchId)
-        require(Regex("agent-[0-9a-f]{32}").matches(candidateId))
+        require(AGENT_CANDIDATE.matches(candidateId))
         val url = "$apiBaseUrl/music/internet/search/$searchId/covers/$candidateId"
         return artwork(Request.Builder().url(url).get().build()).bytes
     }
@@ -378,12 +414,26 @@ class ServerFeatureRepository(
             put("query", query); put("operation_id", operationId)
             catalogueContextId?.let { put("catalogue_context_id", it) }
         })
+        return decodeInternetSearch(root, fromBar)
+    }
+
+    private fun decodeInternetSearch(root: JsonObject, fromBar: Boolean, complete: Boolean = true): InternetMusicSearch {
         check(root.requiredString("contract_version", 40) == "internet-music-v1")
-        return InternetMusicSearch(root.requiredString("search_id", UUID_TEXT_LENGTH), root.requiredArray("candidates", 25).map {
-            InternetMusicCandidate(it.requiredString("candidate_id", 40), it.requiredString("title", 500),
+        val searchId = root.requiredString("search_id", UUID_TEXT_LENGTH)
+        val candidates = root.requiredArray("candidates", 25).map {
+            val id = it.requiredString("candidate_id", 40)
+            // Until the final page, only a separate committed receipt enables a selection.
+            val actionId = if (fromBar && !complete && AGENT_CANDIDATE.matches(id)) {
+                it.optionalString("action_search_id", UUID_TEXT_LENGTH)?.also { receipt ->
+                    requireUuidLike(receipt)
+                    check(!receipt.equals(searchId, ignoreCase = true)) { "SERVER_RESPONSE_INVALID" }
+                }
+            } else null
+            InternetMusicCandidate(id, it.requiredString("title", 500),
                   it.requiredString("artist", 500), it.requiredString("provider", 40), it.requiredLong("duration_ms"),
-                  fromBar && (it["has_cover"] as? JsonPrimitive)?.booleanOrNull == true)
-        })
+                  fromBar && (it["has_cover"] as? JsonPrimitive)?.booleanOrNull == true, actionId)
+        }
+        return InternetMusicSearch(searchId, candidates, complete)
     }
 
     suspend fun selectInternetMusic(searchId: String, candidateId: String): InternetMusicAcquisition = decodeMusicAcquisition(
@@ -1398,18 +1448,19 @@ class ServerFeatureRepository(
         expectBody: Boolean,
         binary: Boolean = false,
         requestClient: OkHttpClient = client,
+        onSuccess: ((okhttp3.ResponseBody) -> Unit)? = null,
     ): HttpResult =
         withContext(Dispatchers.IO) {
             beforeResourceRequest()
             var access = sessionCredentials.access(profileId)
             try {
-                var result = executeOnce(requestClient, request, access, expectBody, binary)
+                var result = executeOnce(requestClient, request, access, expectBody, binary, onSuccess)
                 if (result.status == 401) {
                     val rejectedGeneration = access.generation
                     access.close()
                     beforeResourceRequest()
                     access = sessionCredentials.refreshAfterRejection(profileId, rejectedGeneration)
-                    result = executeOnce(requestClient, request, access, expectBody, binary)
+                    result = executeOnce(requestClient, request, access, expectBody, binary, onSuccess)
                 }
                 if (result.status == 401 || result.status == 403) throw SessionRequiredException()
                 if (result.status !in 200..299) throw ServerFeatureHttpException.from(result.status, result.body,
@@ -1426,15 +1477,18 @@ class ServerFeatureRepository(
         access: SessionAccess,
         expectBody: Boolean,
         binary: Boolean,
+        onSuccess: ((okhttp3.ResponseBody) -> Unit)?,
     ): HttpResult {
         val authorized = request.newBuilder()
             .header("Authorization", "Bearer ${access.token.toString(StandardCharsets.UTF_8)}")
             .header("Cache-Control", "no-store")
             .build()
         suspend fun read() = requestClient.newCall(authorized).readCancellable { response ->
+            if (response.isSuccessful) onSuccess?.invoke(response.body)
             HttpResult(
                 response.code,
-                if (expectBody && !binary) response.body.readBoundedUtf8(MAX_RESPONSE_BYTES) else null,
+                if ((expectBody || onSuccess != null && !response.isSuccessful) && !binary)
+                    response.body.readBoundedUtf8(MAX_RESPONSE_BYTES) else null,
                 response.headers.toMap(),
                 if (expectBody && binary) response.body.readBoundedBytes(MAX_RESPONSE_BYTES) else null,
             )
@@ -1543,6 +1597,7 @@ class ServerFeatureRepository(
         val OFFSET_MEDIA_TYPE = "application/offset+octet-stream".toMediaType()
         val UUID_REGEX = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
         val SHA256_REGEX = Regex("[0-9a-f]{64}")
+        val AGENT_CANDIDATE = Regex("agent-[0-9a-f]{32}")
         const val UUID_TEXT_LENGTH = 36
         const val MAX_SHORT_TEXT = 200
         const val MAX_DISPLAY_TEXT = 4_096
