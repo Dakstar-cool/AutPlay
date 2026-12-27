@@ -355,15 +355,18 @@ def _decode_capture(
     facts = tuple(source)
     _require(len(facts) <= 10000 and all(isinstance(f, dict) for f in facts), "SOURCE_LIMIT")
     for fact in facts:
-        if fact.get("kind") != "SYNC":
+        # Portable records use record_id. Reject a malformed extra event_id locally,
+        # before comparing sync identities across the entire batch.
+        sync = fact.get("kind") == "SYNC"
+        if sync or "event_id" in fact:
+            event_id = position.read(fact, "event_id")
+            _require(
+                isinstance(event_id, str) and str(UUID(event_id)) == event_id,
+                "INVALID_CAPTURE_DOCUMENT",
+            )
+        if not sync:
             continue
-        # The batch deduplication pass needs these keys before any per-case validation.
         # Missing inbox evidence can legitimately produce null values for unproven events.
-        event_id = position.read(fact, "event_id")
-        _require(
-            isinstance(event_id, str) and str(UUID(event_id)) == event_id,
-            "INVALID_CAPTURE_DOCUMENT",
-        )
         for key in _FACT_IDENTITY_FIELDS:
             position.read(fact, key)
         _require(isinstance(position.read(fact, "payload"), dict), "INVALID_CAPTURE_DOCUMENT")
@@ -473,6 +476,7 @@ def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyn
         )
     if kind == "USER_TRACK_PREFERENCE_SET":
         binding = fact["preference_binding"]
+        _require(isinstance(payload["excluded_from_taste"], bool), "INVALID_FROZEN_SOURCE_FACT")
         # Match the frozen owner-scoped join. Never retry a failed server ID as a local one.
         reference = payload.get("server_user_track_ref_id")
         if reference is None:
@@ -505,18 +509,23 @@ def _accepted_event(capture: NativeCapture, fact: dict[str, Any]) -> AcceptedSyn
             started_ms = _playback_start_ms(fact)
             _require(
                 projection["listening_event_id"] == fact["event_id"]
+                and isinstance(payload["excluded_from_taste"], bool)
                 and _ms(projection["started_at"]) in (started_ms, _ms(fact["occurred_at"]))
                 and projection["recommendation_request_id"]
                 == (None if causal is None else causal["recommendation_request_id"]),
                 "LISTENING_PROJECTION_MISMATCH",
             )
             for key in ("event_origin", "played_ms", "completion_ratio", "excluded_from_taste"):
-                _require(projection[key] == payload[key], "LISTENING_PROJECTION_MISMATCH")
+                # Python equality treats JSON false and 0, or true and 1, as equal.
+                _require(
+                    rfc8785.dumps(projection[key]) == rfc8785.dumps(payload[key]),
+                    "LISTENING_PROJECTION_MISMATCH",
+                )
                 fields[key] = payload[key]
         elif kind == "RECOMMENDATION_FEEDBACK_RECORDED":
             _require(
                 projection["interaction_id"] == fact["event_id"]
-                and projection["payload"] == payload,
+                and rfc8785.dumps(projection["payload"]) == rfc8785.dumps(payload),
                 "FEEDBACK_PROJECTION_MISMATCH",
             )
             fields["feedback_type"] = payload["feedback_type"]
@@ -727,7 +736,7 @@ def build_native_training_cases(
         blockers = set(capture.blockers)
         if capture.row.owner_user_id in conflict_owners:
             blockers.add("CONFLICTING_REPEATED_FACT")
-        if any(f.get("event_id") in excluded for f in capture.facts):
+        if any(f["event_id"] in excluded for f in capture.facts if f.get("kind") == "SYNC"):
             blockers.add("EXCLUDED_TEST_EVENT_IN_HISTORY")
         if blockers:
             counters.update(blockers)

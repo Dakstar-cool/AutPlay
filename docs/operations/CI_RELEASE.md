@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across three parallel jobs, each with disposable PostgreSQL cleanup |
 | `ci-android.yml` | Pull request, `master`, manual | Android lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
-| `ci-android-connected.yml` | Manual, twice-weekly schedule | Android API 26 lifecycle, WorkManager, Room and process-death checks with seven-day test evidence |
+| `ci-android-connected.yml` | Manual, twice-weekly schedule | Full connected suite and process-death checks on API 26, gapless audio on API 33, seven-day test evidence |
 | `ci-acquisition.yml` | Pull request, `master`, manual | Acquisition dependency lock, static checks and Linux tests |
 | `ci-gpu-static.yml` | GPU/server-path pull request/`master`, manual | Isolated GPU lock/lint/format/type/unit checks on a CPU runner |
 | `ci-training.yml` | Pull request, `master`, manual | Sona training dependencies, static checks and tests in the Linux CUDA environment without hardware claims |

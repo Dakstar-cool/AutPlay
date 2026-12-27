@@ -1898,8 +1898,8 @@ private fun OfflineLibraryScreen(
             }
         }),
         onlinePlaybackOwner = playbackOwner.takeIf { binding != null },
-        seekHome = { target ->
-            playerAdapter.beginSeek(target)
+        seekHome = { displayed, target ->
+            playerAdapter.beginSeek(displayed, target)
             playbackActions.commitDirectSeek()
         },
         observeHomeTimeline = remember(playerAdapter) {

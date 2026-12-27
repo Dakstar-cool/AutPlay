@@ -142,8 +142,8 @@ class PlaybackPresentationAdapter(
         updateTicker()
     }
 
-    fun beginSeek(targetMs: Long) {
-        gesture = TimelineSeekGesture.begin(_state.value, targetMs)
+    fun beginSeek(displayed: PlaybackPresentationState, targetMs: Long) {
+        gesture = TimelineSeekGesture.begin(_state.value, targetMs, displayed)
         publishFromController()
     }
 

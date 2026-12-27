@@ -471,6 +471,68 @@ def test_impression_type_substitutions_cannot_supply_history_or_labels(mutation:
     assert isinstance(reasons, dict) and reasons["IMPRESSION_CAUSALITY_MISMATCH"] == 2
 
 
+@pytest.mark.parametrize(
+    ("field", "original", "projected"),
+    [
+        ("excluded_from_taste", False, 0),
+        ("excluded_from_taste", 0, False),
+        ("excluded_from_taste", 0, 0),
+        ("played_ms", 1, True),
+        ("completion_ratio", 1, True),
+        ("completion_ratio", 0, False),
+    ],
+)
+def test_listening_projection_distinguishes_numbers_and_booleans(
+    field: str, original: object, projected: object
+) -> None:
+    first = capture([])
+    facts = facts_for(first)
+    facts[1]["payload"][field] = original
+    facts[1]["listening_projection"][field] = projected
+    cases, report = build_native_training_cases(
+        [decode(first), decode(capture(facts, number=10, days=1))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    assert not cases
+    assert report["rejection_counts"] == {"LISTENING_PROJECTION_MISMATCH": 2}
+
+
+@pytest.mark.parametrize("mutate", [False, True])
+def test_feedback_projection_requires_identical_nested_json(mutate: bool) -> None:
+    first = capture([], policy_version="6", pipeline_version="5")
+    facts = facts_for(first)
+    response = facts[1]
+    kind = "RECOMMENDATION_FEEDBACK_RECORDED"
+    payload = {
+        "interaction_type": kind,
+        "recommendation": response["payload"]["recommendation"],
+        "feedback_type": "SELECTED",
+    }
+    projection = deepcopy(facts[0]["interaction_projection"])
+    projection.update(
+        interaction_id=response["event_id"], event_type=kind, payload=deepcopy(payload)
+    )
+    assert payload["recommendation"]["source_rank"] == 1
+    if mutate:
+        projection["payload"]["recommendation"]["source_rank"] = True
+    response.update(
+        aggregate_type="USER_INTERACTION_EVENT",
+        event_type=kind,
+        payload=payload,
+        listening_projection=None,
+        interaction_projection=projection,
+    )
+    cases, report = build_native_training_cases(
+        [decode(capture(facts, number=10, days=1, policy_version="6", pipeline_version="5"))],
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+    )
+    assert not cases
+    reason = "FEEDBACK_PROJECTION_MISMATCH" if mutate else "NO_ATTRIBUTED_OUTCOME"
+    assert report["rejection_counts"] == {reason: 1}
+
+
 def test_impression_keeps_integer_display_position_and_legacy_response() -> None:
     first = capture([])
     facts = facts_for(first)
@@ -543,6 +605,7 @@ def test_invalid_or_noncausal_start_is_rejected(bad_start: object, expected: str
     [
         ("server", "NO_ATTRIBUTED_OUTCOME"),
         ("legacy", "NO_ATTRIBUTED_OUTCOME"),
+        ("numeric_exclusion", "INVALID_FROZEN_SOURCE_FACT"),
         ("local_collision", "PREFERENCE_BINDING_MISMATCH"),
         ("deleted", "PREFERENCE_BINDING_MISMATCH"),
         ("other_recording", "PREFERENCE_BINDING_MISMATCH"),
@@ -557,7 +620,7 @@ def test_preference_uses_frozen_server_reference(variant: str, reason: str) -> N
     payload = {
         "local_user_track_ref_id": local,
         "preference": "LIKED",
-        "excluded_from_taste": False,
+        "excluded_from_taste": 0 if variant == "numeric_exclusion" else False,
     }
     if variant != "legacy":
         payload["server_user_track_ref_id"] = server
@@ -721,6 +784,34 @@ def test_provisional_catalog_and_portable_facts_are_explicit_blockers() -> None:
         "NO_ELIGIBLE_CANDIDATES",
         "EMPTY_RANKING",
     }
+
+
+@pytest.mark.parametrize("invalid", [[], {"sensitive": "never print this"}])
+def test_portable_invalid_event_id_is_a_local_decode_error(invalid: object) -> None:
+    row = capture(
+        [{"kind": "PORTABLE", "record_id": str(LISTEN), "event_id": invalid}],
+        policy_version="6",
+        pipeline_version="5",
+    )
+    with pytest.raises(CaptureRejected) as caught:
+        decode(row)
+    assert caught.value.diagnostic == "v6/facts/event_id/INVALID_CAPTURE_DOCUMENT"
+
+
+def test_portable_event_id_is_not_a_sync_exclusion() -> None:
+    rows = [
+        decode(capture([{"kind": "PORTABLE", "record_id": str(LISTEN)}])),
+        decode(capture([{"kind": "PORTABLE", "event_id": str(LISTEN)}], number=10, days=1)),
+    ]
+    cases, report = build_native_training_cases(
+        rows,
+        train_end_ms=TRAIN_END,
+        validation_end_ms=VALIDATION_END,
+        excluded_event_ids=frozenset({LISTEN}),
+    )
+    assert not cases
+    assert report["unique_sync_events"] == 0
+    assert report["rejection_counts"] == {"PORTABLE_DEDUPLICATION_REQUIRED": 2}
 
 
 def test_mutated_temporal_document_cannot_enter_tensor_writer() -> None:
