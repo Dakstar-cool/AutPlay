@@ -275,6 +275,56 @@ class WaveAnswerQueueRoomTest {
         assertNull(queue.begin(session, target))
     }
 
+    @Test fun answerOnAnotherLiveReferenceSuppressesAnAlreadyPlannedQuestion(): Unit = runBlocking {
+        val dao = db.libraryDao()
+        val unseen = requireNotNull(dao.waveQuestion(profile)).copy(shownCount = 0, shownAtMs = null)
+        dao.setWaveQuestion(unseen)
+        val prior = requireNotNull(WaveQuestions.current(db, track))
+        val alias = requireNotNull(dao.trackRef(ref)).copy(
+            localUserTrackRefId = "00000000-0000-4000-8000-000000000000", serverUserTrackRefId = id(),
+        )
+        dao.upsertTrackRef(alias)
+        val first = db.waveAnswerQueueDao().tracks(profile, target.serverRecordingId).first().localUserTrackRefId
+        assertEquals(alias.localUserTrackRefId, first)
+        val reply = WaveAnswerMutation(id(), target.serverRecordingId, target.theme, 0,
+            WaveFit.UNSURE, 2000, 1000, "playlist-indirect-v1", 8)
+        val remote = requireNotNull(reply.asSuitability(profile, first))
+        if (WaveQuestions.pilot) {
+            assertTrue(queue.prepareRead(session, target))
+            assertTrue(queue.receive(session, target, state(reply)))
+        } else {
+            dao.setWaveSuitability(remote)
+        }
+        assertNull(answer())
+        assertEquals(remote, dao.waveAnswer(profile, first, target.theme))
+        assertNull(WaveQuestions.current(db, track))
+        assertNull(WaveQuestions.show(db, track) { true })
+        assertEquals(unseen, dao.waveQuestion(profile))
+        assertNull(dao.waveQuestionDisplay(profile))
+
+        // A decision received before the next queue is planned also prevents an extra eligible turn.
+        val weights = PlaylistWaveWeights.combine(mapOf("gym" to mapOf(target.theme to .55)),
+            listOf(PlaylistWaveMember("gym", ref)), dao.waveSuitability(profile))
+        assertTrue(weights.answered(ref, target.theme))
+        db.withWriteTransaction { WaveQuestions.schedule(db, profile, id(), target.theme, entries, weights) }
+        assertEquals(unseen, dao.waveQuestion(profile))
+        for (stale in listOf(alias.copy(deletedAtMs = 3L), alias.copy(serverRecordingId = id()))) {
+            dao.upsertTrackRef(stale)
+            assertEquals(prior, WaveQuestions.current(db, track))
+        }
+        dao.upsertTrackRef(alias)
+        assertNull(WaveQuestions.current(db, track))
+        if (WaveQuestions.pilot) {
+            val undo = WaveAnswerMutation(id(), target.serverRecordingId, target.theme, 1, null, 2001, null, null, null)
+            assertTrue(queue.receive(session, target, state(undo)))
+        } else {
+            dao.clearWaveSuitability(profile, first, target.theme)
+        }
+        assertNotNull(WaveQuestions.show(db, track) { true })
+        assertEquals(WaveFit.STRONG, save(WaveFit.STRONG).answer?.choice)
+        assertEquals(WaveFit.NO, save(WaveFit.NO).answer?.choice)
+    }
+
     @Test fun staleRepliesCannotChangeAReassignedTrackOrRecreateADeletedQueue(): Unit = runBlocking {
         val epoch = queue.journalEpoch(session)
         assertEquals(WaveQuestions.pilot, epoch != null)

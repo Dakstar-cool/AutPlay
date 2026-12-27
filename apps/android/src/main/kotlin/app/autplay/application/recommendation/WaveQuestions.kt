@@ -114,7 +114,10 @@ internal object WaveQuestions {
         val entry = db.queueDao().entry(track.entry) ?: return null
         if (entry.localUserTrackRefId != track.ref || entry.sourceOrigin !in setOf("WAVE", "RECOMMENDED")) return null
         val item = dao.questionTracks(track.profile, listOf(track.ref)).singleOrNull() ?: return null
-        if (!matches(slot, track, entry.position, PersonalWaveSession.genreOf(snapshot.sourceContextId), item.waveRecordingKey())) return null
+        val key = item.waveRecordingKey()
+        if (!matches(slot, track, entry.position, PersonalWaveSession.genreOf(snapshot.sourceContextId), key)) return null
+        // A reply may have reached another reference since scheduling. Never edit it through this slot.
+        if (dao.hasOtherWaveAnswer(track.profile, track.ref, slot.theme, key)) return null
         return promptForSlot(slot, dao.waveAnswer(track.profile, track.ref, slot.theme))
     }
 

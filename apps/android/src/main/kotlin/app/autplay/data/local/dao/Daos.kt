@@ -410,6 +410,18 @@ interface LibraryDao {
         AND local_user_track_ref_id=:ref AND theme=:theme""")
     suspend fun waveAnswer(profile: String, ref: String, theme: String): WaveSuitabilityEntity?
 
+    // The target has already passed questionTracks. Match the live origin just as waveSuitability does.
+    @Query("""SELECT EXISTS(
+        SELECT 1 FROM wave_suitability a
+        JOIN user_track_ref origin ON origin.local_user_track_ref_id = a.local_user_track_ref_id
+            AND origin.server_profile_id = a.server_profile_id AND origin.deleted_at_ms IS NULL
+        WHERE a.server_profile_id = :profile AND a.theme = :theme AND a.local_user_track_ref_id <> :ref
+          AND a.recording_key = :recordingKey
+          AND a.recording_key = coalesce('s:' || origin.server_recording_id,
+              'l:' || origin.local_recording_id, 'r:' || origin.local_user_track_ref_id)
+    )""")
+    suspend fun hasOtherWaveAnswer(profile: String, ref: String, theme: String, recordingKey: String): Boolean
+
     @Upsert suspend fun setWaveSuitability(answer: WaveSuitabilityEntity)
 
     @Query("DELETE FROM wave_suitability WHERE server_profile_id=:profile AND local_user_track_ref_id=:ref AND theme=:theme")

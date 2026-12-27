@@ -9,6 +9,7 @@ from ast import literal_eval
 from collections.abc import Mapping
 from dataclasses import InitVar, dataclass
 from datetime import UTC
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from statistics import median
@@ -2673,6 +2674,12 @@ def _ranking_metrics(
     )
 
 
+def _exceeds_metric_limit(higher: float, lower: float, limit: float) -> bool:
+    # Compare the reported decimal values exactly. Binary subtraction can turn a
+    # change of 0.80 - 0.78 into 0.020000000000000018. Do not mask a real excess.
+    return Fraction(str(higher)) - Fraction(str(lower)) > Fraction(str(limit))
+
+
 def _gate_verdict(
     baseline: RankingMetrics,
     sona: RankingMetrics,
@@ -2690,19 +2697,25 @@ def _gate_verdict(
         failures.append("DIRECTIONAL_SCENARIO_FAILURE")
     if safety.total:
         failures.append("SAFETY_PRIVACY_OR_REPLAY_VIOLATION")
-    if baseline.positive_ndcg_at_10 - sona.positive_ndcg_at_10 > SONA_MAX_NDCG_REGRESSION:
+    if _exceeds_metric_limit(
+        baseline.positive_ndcg_at_10, sona.positive_ndcg_at_10, SONA_MAX_NDCG_REGRESSION
+    ):
         failures.append("NDCG_REGRESSION")
-    if (
-        baseline.artist_diversity_at_10 - sona.artist_diversity_at_10
-        > SONA_MAX_DIVERSITY_REGRESSION
+    if _exceeds_metric_limit(
+        baseline.artist_diversity_at_10,
+        sona.artist_diversity_at_10,
+        SONA_MAX_DIVERSITY_REGRESSION,
     ):
         failures.append("DIVERSITY_REGRESSION")
-    if (
-        sona.artist_concentration_hhi_at_10 - baseline.artist_concentration_hhi_at_10
-        > SONA_MAX_ARTIST_CONCENTRATION_INCREASE
+    if _exceeds_metric_limit(
+        sona.artist_concentration_hhi_at_10,
+        baseline.artist_concentration_hhi_at_10,
+        SONA_MAX_ARTIST_CONCENTRATION_INCREASE,
     ):
         failures.append("ARTIST_CONCENTRATION_INCREASE")
-    if sona.repeat_rate_at_10 - baseline.repeat_rate_at_10 > SONA_MAX_REPEAT_RATE_INCREASE:
+    if _exceeds_metric_limit(
+        sona.repeat_rate_at_10, baseline.repeat_rate_at_10, SONA_MAX_REPEAT_RATE_INCREASE
+    ):
         failures.append("REPEAT_RATE_INCREASE")
     if sona_latency_p95_ms > SONA_MAX_P95_LATENCY_MS:
         failures.append("LATENCY_ABSOLUTE")

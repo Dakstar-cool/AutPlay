@@ -24,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import app.autplay.ui.player.ArtworkPalette
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -361,6 +362,8 @@ private fun HomeTrackTitle(
 ) {
     val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     val seek by rememberUpdatedState(onSeek)
+    // The preview belongs to one (mediaId, duration, canSeek) timeline, not a position tick.
+    val currentPreview by rememberUpdatedState(preview)
     fun targetAt(x: Float, width: Int, length: Long): Long {
         val fraction = (x / width).coerceIn(0f, 1f)
         return (length * (if (rtl) 1f - fraction else fraction)).toLong()
@@ -370,7 +373,11 @@ private fun HomeTrackTitle(
         Modifier.semantics {
             progressBarRangeInfo = ProgressBarRangeInfo(position.toFloat(), 0f..duration.toFloat())
             stateDescription = description
-            if (canSeek) setProgress { value -> seek(value.toLong().coerceIn(0, duration)); true }
+            if (canSeek) setProgress { value ->
+                if (currentPreview !== preview || !value.isFinite()) return@setProgress false
+                onSeek(value.toLong().coerceIn(0, duration))
+                true
+            }
         }.then(if (!canSeek) Modifier else Modifier.pointerInput(mediaId, duration, rtl) {
             detectTapGestures { offset -> seek(targetAt(offset.x, size.width, duration)) }
         }.pointerInput(mediaId, duration, rtl) {
@@ -383,10 +390,13 @@ private fun HomeTrackTitle(
             }
         })
     }
-    TrackProgressTitle(title, fraction,
-        modifier.testTag("home-track-title").then(progress)
-            .then(if (canSeek || onClick == null) Modifier else Modifier.clickable(onClick = onClick)),
-        showBackground = showBackground, palette = palette)
+    // Android routes delayed accessibility actions by virtual node ID.
+    key(mediaId, duration, canSeek) {
+        TrackProgressTitle(title, fraction,
+            modifier.testTag("home-track-title").then(progress)
+                .then(if (canSeek || onClick == null) Modifier else Modifier.clickable(onClick = onClick)),
+            showBackground = showBackground, palette = palette)
+    }
 }
 
 @Composable

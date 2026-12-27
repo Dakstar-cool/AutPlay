@@ -38,6 +38,7 @@ from autplay.application.sona_evaluation import (
     SonaPerformanceEvidence,
     SonaSafetyEvidence,
     SonaSafetyGateEvidence,
+    _gate_verdict,
     _verify_onnx_model_structure,
     build_paired_ranking_case,
     compute_sona_contract_policy_sha256,
@@ -1590,3 +1591,51 @@ def test_latency_ratio_uses_full_precision_at_frozen_boundary() -> None:
 
     assert "LATENCY_RATIO" not in exact.verdict.failures
     assert "LATENCY_RATIO" in above.verdict.failures
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"),
+    [
+        (-1, ()),
+        (0, ()),
+        (
+            1,
+            (
+                "NDCG_REGRESSION",
+                "DIVERSITY_REGRESSION",
+                "ARTIST_CONCENTRATION_INCREASE",
+                "REPEAT_RATE_INCREASE",
+            ),
+        ),
+    ],
+    ids=["inside", "exact", "outside"],
+)
+def test_quality_limits_follow_reported_decimal_values_without_tolerance(
+    direction: int, expected: tuple[str, ...]
+) -> None:
+    report = _evaluate((_case(),))
+    baseline = replace(
+        report.baseline,
+        positive_ndcg_at_10=0.80,
+        artist_diversity_at_10=0.80,
+        artist_concentration_hhi_at_10=0.78,
+        repeat_rate_at_10=0.78,
+    )
+    sona = replace(
+        report.sona,
+        positive_ndcg_at_10=math.nextafter(0.79, 0.79 - direction),
+        artist_diversity_at_10=math.nextafter(0.78, 0.78 - direction),
+        artist_concentration_hhi_at_10=math.nextafter(0.80, 0.80 + direction),
+        repeat_rate_at_10=math.nextafter(0.80, 0.80 + direction),
+    )
+    verdict = _gate_verdict(
+        baseline,
+        sona,
+        safety=report.safety,
+        directional_passed=report.directional_scenarios_passed,
+        directional_total=report.directional_scenarios_total,
+        sona_latency_p95_ms=report.sona_latency_p95_ms,
+        latency_ratio_p95=report.latency_ratio_p95,
+    )
+    assert verdict.failures == expected
+    assert verdict.eligible == (not expected)
