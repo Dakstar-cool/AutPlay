@@ -11,6 +11,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.hasTestTag
@@ -54,6 +57,15 @@ class DownloadsScreenTest {
             compose.runOnIdle { state.value = phase }
             val button = compose.onNodeWithContentDescription(context.getString(label))
             button.assertIsNotEnabled()
+            val range = SemanticsProperties.ProgressBarRangeInfo
+            if (phase == "DOWNLOADING") {
+                compose.onNode(
+                    SemanticsMatcher.expectValue(range, ProgressBarRangeInfo.Indeterminate),
+                    useUnmergedTree = true,
+                ).assertExists()
+            } else {
+                compose.onNode(SemanticsMatcher.keyIsDefined(range), useUnmergedTree = true).assertDoesNotExist()
+            }
             val first = button.captureToImage().asAndroidBitmap()
             compose.mainClock.advanceTimeBy(300)
             org.junit.Assert.assertTrue(first.sameAs(button.captureToImage().asAndroidBitmap()))

@@ -115,6 +115,7 @@ class SharedPlaylistImportUiTest {
         val repository = LibraryVerticalSliceRepository(AutPlayRuntime.database(context))
         val id = LocalId.random()
         val name = "Share QA ${id.value.take(8)}"
+        val strings = localizedAppContext(context, app.autplay.ui.AppLanguage.English)
         val origin = "http://127.0.0.1:$port"
         val sent = java.util.concurrent.atomic.AtomicReference<android.content.Intent>()
         val monitor = object : android.app.Instrumentation.ActivityMonitor() {
@@ -131,14 +132,17 @@ class SharedPlaylistImportUiTest {
                 credentials.write(binding.serverProfileId, "qa-playlist-publisher".toByteArray())
                 settings.update(original.copy(appLanguage = "EN", pendingPublicId = "qa_playlist",
                     onboardingRevision = CURRENT_ONBOARDING_REVISION, activeServerProfileId = binding.serverProfileId,
-                    activeUserId = binding.userId, deviceId = binding.deviceId, serverBaseUrl = origin, streamBaseUrl = origin))
+                    activeUserId = binding.userId, deviceId = binding.deviceId, accountSignedOut = false,
+                    serverBaseUrl = origin, streamBaseUrl = origin))
                 repository.createPlaylist(binding, id, LocalId.random(), name, null, System.currentTimeMillis())
             }
             ActivityScenario.launch(MainActivity::class.java).use {
                 openPlaylists()
                 compose.onNodeWithText(name).performClick()
-                compose.onNodeWithContentDescription("Share playlist").performClick()
-                compose.onNodeWithText("Create link").performClick()
+                compose.onNodeWithTag("playlist-actions").assertIsDisplayed().performClick()
+                compose.onNode(hasText(strings.getString(R.string.playlist_share)) and hasClickAction()).performClick()
+                compose.onNodeWithText(strings.getString(R.string.playlist_share_permanent)).assertIsDisplayed()
+                compose.onNode(hasText(strings.getString(R.string.playlist_share_link)) and hasClickAction()).performClick()
                 compose.waitUntil(15_000) { sent.get() != null }
                 val intent = sent.get()
                 Assert.assertEquals(android.content.Intent.ACTION_SEND, intent.action)
