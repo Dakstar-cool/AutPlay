@@ -75,23 +75,20 @@ class BoundSearchAcceptanceTest {
             .joinToString(" ") { "${it.key}=${it.value - started}" })
         field.performImeAction()
         val details = SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) and
-            hasAnyAncestor(hasTestTag("internet-music-results"))
+            hasAnyAncestor(SemanticsMatcher.keyIsDefined(InternetResultIndex))
         val labels = setOf("Hitmo", "Zvyki", "Zvukofon", "LightAudio", "MorsMusic",
             "SoundCloud", "Jamendo", "YouTube", "Bandcamp")
         fun providers() = compose.onAllNodes(details, useUnmergedTree = true).fetchSemanticsNodes()
             .flatMap { it.config[SemanticsProperties.Text] }.map { it.text.substringBefore(" · ") }
             .filter { it in labels }
-        val rows = compose.onAllNodes(SemanticsMatcher("internet track") {
-            it.config.contains(SemanticsProperties.TestTag) &&
-                it.config[SemanticsProperties.TestTag].startsWith("internet-cover-")
-        }, useUnmergedTree = true)
-        fun tags() = rows.fetchSemanticsNodes().map { it.config[SemanticsProperties.TestTag] }
+        val rows = compose.internetTrackNodes()
         try {
             compose.waitUntil(35_000) { providers().isNotEmpty() }
             val first = android.os.SystemClock.elapsedRealtime() - started
             val preview = compose.onAllNodesWithTag("internet-search-pending")
             val sizes = mutableListOf<Int>()
             var initial = emptyList<String>()
+            val observed = mutableMapOf<Int, String>()
             val buttons = compose.onAllNodes(SemanticsMatcher("enabled download") {
                 it.config.contains(SemanticsProperties.TestTag) &&
                     it.config[SemanticsProperties.TestTag].startsWith("source-download-") &&
@@ -104,13 +101,19 @@ class BoundSearchAcceptanceTest {
             var proof = false
             fun elapsed() = android.os.SystemClock.elapsedRealtime() - started
             compose.waitUntil(35_000) {
-                if (preview.fetchSemanticsNodes().isEmpty()) true else {
-                    val batch = tags()
+                if (preview.fetchSemanticsNodes().isEmpty()) stages.containsKey("draw_final") else {
+                    val nodes = rows.fetchSemanticsNodes().sortedBy { it.config[InternetResultIndex] }
+                    val batch = nodes.map { it.config[SemanticsProperties.TestTag] }
                     val ids = batch.map { it.removePrefix("internet-cover-").substringAfter("-") }
                     val buttonsNow = buttons.fetchSemanticsNodes()
                         .map { it.config[SemanticsProperties.TestTag].removePrefix("source-download-") }
                     val ready = batch.count { it.startsWith("internet-cover-ready-") }
-                    if (preview.fetchSemanticsNodes().isEmpty()) return@waitUntil true
+                    if (preview.fetchSemanticsNodes().isEmpty()) return@waitUntil stages.containsKey("draw_final")
+                    // A lazy list may expose only part of the preview, including during remeasurement.
+                    nodes.zip(ids).forEach { (node, id) ->
+                        val position = node.config[InternetResultIndex]
+                        check(observed.getOrPut(position) { id } == id) { "Preview changed at $position" }
+                    }
                     if (initial.isEmpty() && ids.isNotEmpty()) {
                         initial = ids
                         firstActions = ids.count { it in buttonsNow }
@@ -144,26 +147,18 @@ class BoundSearchAcceptanceTest {
             status("Early ready $earlyReady")
             if (args.getString("previewShot") == "true") assertTrue("No early cover and dialog", proof)
             status("Preview counts $sizes")
-            status("Preview retained " + initial.zip(tags()).count { (id, tag) -> tag.endsWith(id) } + "/" + initial.size)
-            val seen = providers()
-            status("Search providers $seen")
-            assertEquals(seen.size, tags().size)
-            fun settled() = rows.fetchSemanticsNodes().none {
-                it.boundsInRoot.height > 0f && it.config[SemanticsProperties.TestTag].startsWith("internet-cover-pending-")
+            // The final list is applied and drawn. Scroll only after stopping both clocks.
+            val rendered = compose.readInternetTracks(labels) { capture(it) }
+            val retained = observed.count { (index, id) -> rendered.getOrNull(index)?.id == id }
+            status("Preview retained $retained/${observed.size}")
+            val moved = observed.count { (index, id) ->
+                rendered.getOrNull(index)?.id != id && rendered.any { it.id == id }
             }
-            compose.waitUntil(38_000) { settled() && tags().any { it.startsWith("internet-cover-ready-") } }
-            capture("top")
-            for (position in (listOf(14, 21, seen.lastIndex).distinct().filter { it in seen.indices })) {
-                rows[position].performScrollTo()
-                compose.waitForIdle()
-                compose.waitUntil(38_000) { settled() }
-                capture(position.toString())
-            }
-            val states = tags().map { it.removePrefix("internet-cover-").substringBefore("-") }
-            status("Cover states $states")
-            assertEquals(seen, providers())
-            assertFalse("Unvisited row", "pending" in states)
-            assertEquals(seen.size, tags().map { it.substringAfter("-agent-") }.distinct().size)
+            status("Preview moved $moved missing ${observed.size - retained - moved}")
+            assertEquals(observed.size, retained)
+            status("Search providers ${rendered.map { it.provider }}")
+            status("Cover states ${rendered.map { it.cover }}")
+            assertTrue(rendered.any { it.cover == "ready" })
             val after = runBlocking { store.settings.first() }
             check(before.activeServerProfileId == after.activeServerProfileId && before.activeUserId == after.activeUserId &&
                 before.deviceId == after.deviceId && before.serverBaseUrl == after.serverBaseUrl)

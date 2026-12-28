@@ -33,6 +33,7 @@ internal data class WavePrompt(val slot: WaveQuestionEntity, private val storedA
 }
 
 internal object WaveQuestions {
+    // Only QA builds exchange answers with Sona. Local questions and choices work in all builds.
     val pilot = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in setOf("app.autplay.qa", "app.autplay.qa.musicshare")
     private const val VERSION = "playlist-indirect-v1"
 
@@ -41,7 +42,7 @@ internal object WaveQuestions {
         return WaveQuestionDisplayEntity(slot.profile, slot.refId ?: return null, slot.recordingKey ?: return null)
     }
 
-    // A weak playlist association without a matching tag is the pilot's uncertainty signal.
+    // Ask only about a weak playlist association without a matching tag.
     // Sample the finished queue, so no track, version, artist or play order is changed.
     internal fun plan(
         previous: WaveQuestionEntity?, profile: String, snapshot: String, theme: String,
@@ -73,7 +74,7 @@ internal object WaveQuestions {
         db: AutPlayDatabase, profile: String, snapshot: String, theme: String,
         entries: List<NewPlaybackQueueEntry>, weights: PlaylistWaveWeights,
     ) {
-        if (!pilot || entries.size < 10 || theme !in MueWheel.axes && theme !in MueWheel.branches) return
+        if (entries.size < 10 || theme !in MueWheel.axes && theme !in MueWheel.branches) return
         val ids = entries.map { it.trackRefId.value }
         val uncertain = ids.subList(7, 10).filterTo(mutableSetOf()) { ref ->
             val weight = weights.byTrack[ref]?.get(theme) ?: return@filterTo false

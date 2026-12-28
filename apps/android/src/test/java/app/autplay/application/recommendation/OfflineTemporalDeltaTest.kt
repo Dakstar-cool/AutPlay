@@ -75,6 +75,25 @@ class OfflineTemporalDeltaTest {
     }
 
     @Test
+    fun repeatedEventRequiresMatchingRequestBytesAndJournalFields() {
+        val entity = entity(itemCount = 2)
+        val parent = OfflineRecommendationPackCodec.decode(entity, BINDING, NOW)
+        val base = baseItems(parent)
+        val row = preferenceRow(uuid(4_000), 1, NOW - 1, RECORDING_1)
+        fun build(vararg rows: LocalTemporalJournalRow) = requireNotNull(
+            OfflineTemporalDeltaCodec.build(entity, parent, BINDING, rows.toList(), base, NOW),
+        )
+
+        val duplicate = row.copy(sourceRequestSha256 = row.sourceRequestSha256.copyOf())
+        assertArrayEquals(build(row).payload, build(row, duplicate).payload)
+
+        val changedHash = row.sourceRequestSha256.copyOf().apply { this[0] = (this[0].toInt() xor 1).toByte() }
+        assertCode(OfflineTemporalDeltaErrorCode.EVENT_INVALID) { build(row, duplicate.copy(sourceRequestSha256 = changedHash)) }
+        assertCode(OfflineTemporalDeltaErrorCode.EVENT_INVALID) { build(row, duplicate.copy(deviceSequence = 2)) }
+        assertCode(OfflineTemporalDeltaErrorCode.EVENT_INVALID) { build(row, duplicate.copy(recordingId = RECORDING_2)) }
+    }
+
+    @Test
     fun episodeGapExpiryAndForeignBindingFailClosed() {
         val entity = entity(itemCount = 1, expiresAtMs = NOW + 10_000)
         val parent = OfflineRecommendationPackCodec.decode(entity, BINDING, NOW)

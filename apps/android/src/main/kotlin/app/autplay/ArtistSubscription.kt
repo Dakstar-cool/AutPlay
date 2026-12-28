@@ -12,16 +12,14 @@ import app.autplay.ui.ArtistSubscriptionUi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-internal val subscriptionsAvailable = BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in
-    setOf("app.autplay.qa", "app.autplay.qa.musicshare")
-
 @Composable
 internal fun rememberArtistSubscription(
     context: Context,
     binding: ClientEventBinding?,
     artist: String?,
 ): ArtistSubscriptionUi? {
-    if (!subscriptionsAvailable || binding == null || artist == null) return null
+    // The authenticated read below reveals the button only when Sona supports subscriptions.
+    if (binding == null || artist == null) return null
     return key(binding, artist) {
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         val scope = rememberCoroutineScope()

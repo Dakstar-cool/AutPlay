@@ -55,10 +55,8 @@ internal object HomeWheelRanking {
             tags.mapNotNullTo(this, HomeWheelTags::family)
             metadata.moods().mapNotNullTo(this, MueWheel::mood)
             addAll(MueWheel.matching(this))
-            if (NamedWaveMix.available.isNotEmpty()) {
-                val explicit = NamedWaveMix.explicitTags(metadata)
-                for (mix in NamedWaveMix.available.values) if (mix.accepts(explicit)) add(mix.key)
-            }
+            val explicit = NamedWaveMix.explicitTags(metadata)
+            for (mix in NamedWaveMix.available.values) if (mix.accepts(explicit)) add(mix.key)
         }
     }
 

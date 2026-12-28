@@ -1885,8 +1885,7 @@ private fun OfflineLibraryScreen(
         }
     }
     val waveAnswerQueue = rememberWaveAnswerQueue(binding, settings, settingsStore)
-    val waveQuestionTrack = if (app.autplay.application.recommendation.WaveQuestions.pilot &&
-        view == "Home" && !settings.accountSignedOut && myWaveAllowed() && playerState.isPlaying) {
+    val waveQuestionTrack = if (view == "Home" && !settings.accountSignedOut && myWaveAllowed() && playerState.isPlaying) {
         app.autplay.application.recommendation.AudibleWaveTrack.from(coreBindingKey, playbackState)
             ?.takeIf { it.entry == displayedQueueEntryId && it.ref == displayedTrackRefId }
     } else null

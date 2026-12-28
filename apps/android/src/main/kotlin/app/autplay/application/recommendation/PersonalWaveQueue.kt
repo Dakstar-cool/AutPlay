@@ -101,7 +101,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                     it.copy(journalEpoch = LocalId(cursor.journalEpoch))
                 }
                 val now = System.currentTimeMillis()
-                val pilotWeights = if (mix != null && WaveQuestions.pilot)
+                val playlistWeights = if (mix != null)
                     PlaylistWaveWeights.load(database, profile ?: "legacy-unscoped") else null
                 val remoteRanking = remote?.let(::remoteOrder)
                 val remoteEntries = if (binding != null && remoteRanking != null) {
@@ -112,12 +112,12 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 } else null
                 val recommended = remoteEntries.ifEmpty {
                     if (binding != null && cached != null && (mix == null || cached.pack?.value == mix.packId)) {
-                        rankedEntries(binding, wave, cached, false, now, mix, weights = pilotWeights)
+                        rankedEntries(binding, wave, cached, false, now, mix, weights = playlistWeights)
                     } else emptyList()
                 }
                 val selected = if (mix != null && recommended.size < HomeWheelRanking.MIN_MIX_TRACKS) {
                     val available = if (mix.packId == null) mix.trackIds else mix.libraryFallbackIds
-                    libraryMixEntries(profile, binding, online, mix.genre, available, now, pilotWeights)
+                    libraryMixEntries(profile, binding, online, mix.genre, available, now, playlistWeights)
                         .takeIf { it.size >= HomeWheelRanking.MIN_MIX_TRACKS } ?: return@withWriteTransaction null
                 } else recommended
                 val entries = selected.ifEmpty {
@@ -145,9 +145,9 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                     wave.id, entries, "USER", wave.queueContext(journalBinding), profile, wave.mode, now,
                     ordinaryReplacementGuard = replacement,
                 )
-                if (mix != null && pilotWeights != null) {
+                if (mix != null && playlistWeights != null) {
                     WaveQuestions.schedule(database, profile ?: "legacy-unscoped", wave.id.value,
-                        mix.genre, entries, pilotWeights)
+                        mix.genre, entries, playlistWeights)
                 }
                 wave.id
             }

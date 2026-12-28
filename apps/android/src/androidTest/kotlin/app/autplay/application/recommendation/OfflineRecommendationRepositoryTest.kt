@@ -1015,7 +1015,7 @@ class OfflineRecommendationRepositoryTest {
     }
 
     @Test fun namedMixRechecksExplicitEvidenceInPackLibraryAndRefill() = runBlocking {
-        org.junit.Assume.assumeTrue(NamedWaveMix.available.isNotEmpty())
+        assertEquals(NamedWaveMix.entries.toSet(), NamedWaveMix.available.values.toSet())
         val now = System.currentTimeMillis()
         val recordings = listOf(RECORDING) + List(6) { LocalId.random().value }
         val refs = listOf(TRACK) + List(6) { LocalId.random().value }

@@ -66,7 +66,7 @@ private val cards = listOf(
 private val namedCards = listOf(
     WaveChoice(NamedWaveMix.Groove.key, R.string.home_wheel_groove, Color(0xFF923852)),
     WaveChoice(NamedWaveMix.Reading.key, R.string.home_wheel_reading, Color(0xFF335D61)),
-).filter { it.id in NamedWaveMix.available }.associateBy(WaveChoice::id)
+).associateBy(WaveChoice::id)
 
 @Composable
 internal fun homeWaveGenreLabel(genre: String): String? =
@@ -76,7 +76,6 @@ internal fun homeWaveGenreLabel(genre: String): String? =
         ?: HomeWheelTags.customLabel(genre) ?: rememberPulseSigns()[MueWheel.sign(genre)]?.title
 
 internal fun namedWaveSearchIndex(context: android.content.Context): Map<String, List<String>> {
-    if (NamedWaveMix.available.isEmpty()) return emptyMap()
     val languages = AppLanguage.entries.map { app.autplay.localizedAppContext(context, it) }
     return NamedWaveMix.available.mapValues { (key, mix) ->
         val aliases = when (mix) {

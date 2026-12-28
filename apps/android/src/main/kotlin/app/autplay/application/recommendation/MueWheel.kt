@@ -68,7 +68,8 @@ internal object MueWheel {
     /** Keep a frequent choice next to the time suggestion, even on a large library. */
     fun roots(hour: Int, suggestions: HomeWheelSuggestions): List<String> {
         val playable = suggestions.mixes.filterValues { it.recordingCount >= HomeWheelRanking.MIN_MIX_TRACKS }
-        val roots = playable.keys.filter { it in axes }
+        // Named mixes can be played directly, but are not axes for combining tags.
+        val roots = playable.keys.filter { it in axes || it in NamedWaveMix.available }
         if (roots.isEmpty()) return emptyList()
         val now = moments(hour)
         val taste = suggestions.taste

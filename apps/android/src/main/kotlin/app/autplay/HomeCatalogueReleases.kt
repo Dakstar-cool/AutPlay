@@ -57,7 +57,7 @@ internal fun rememberHomeCatalogueReleases(
 internal fun rememberFollowedReleases(
     context: Context, binding: ClientEventBinding?, visible: Boolean, retry: Boolean,
 ): List<CoreReleaseSummary> {
-    if (!subscriptionsAvailable || !visible || binding == null) return emptyList()
+    if (!visible || binding == null) return emptyList()
     return rememberHomeArtistPages(context, binding, null, retry)
 }
 

@@ -108,15 +108,10 @@ class WaveAnswerQueueRoomTest {
         db = AutPlayDatabase.open(context, name)
         assertEquals(marker, db.libraryDao().waveQuestionDisplay(profile))
         val pending = requireNotNull(db.libraryDao().waveQuestion(profile))
-        if (WaveQuestions.pilot) {
-            assertEquals(next, pending.refId)
-            assertNull(pending.shownAtMs)
-            schedule("fifth", ref)
-            assertEquals(pending, db.libraryDao().waveQuestion(profile))
-        } else {
-            assertTrue(pending.dismissed)
-            assertEquals(prompt.slot.snapshot, pending.snapshot)
-        }
+        assertEquals(next, pending.refId)
+        assertNull(pending.shownAtMs)
+        schedule("fifth", ref)
+        assertEquals(pending, db.libraryDao().waveQuestion(profile))
         assertTrue(rows().isEmpty())
         assertNull(answer())
         OfflineRecommendationRepository(db).purgeLocalRecommendationContext(profile)
@@ -155,8 +150,7 @@ class WaveAnswerQueueRoomTest {
             db.withWriteTransaction {
                 WaveQuestions.schedule(db, profile, id(), target.theme, entries, weights)
             }
-            if (WaveQuestions.pilot) assertNull(dao.waveQuestionDisplay(profile))
-            else assertEquals(marker, dao.waveQuestionDisplay(profile))
+            assertNull(dao.waveQuestionDisplay(profile))
         }
         assertTrue(rows().isEmpty())
         assertNull(answer())
@@ -168,6 +162,14 @@ class WaveAnswerQueueRoomTest {
         if (!WaveQuestions.pilot) {
             assertTrue(rows().isEmpty())
             assertFalse(queue.prepareRead(session, target))
+            assertNull(queue.begin(session, target))
+            val localCorrection = save(WaveFit.PARTIAL)
+            db.close()
+            db = AutPlayDatabase.open(context, name)
+            assertEquals(localCorrection.answer, answer())
+            save(null)
+            assertNull(answer())
+            assertTrue(rows().isEmpty())
             assertNull(queue.begin(session, target))
             return@runBlocking
         }

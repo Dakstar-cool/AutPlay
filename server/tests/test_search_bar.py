@@ -312,6 +312,51 @@ def test_confirmed_cut_keeps_the_songs_rank_on_a_full_artist_page() -> None:
     assert song[0]["_search_art"] == {"hitmo": "b" * 64}
 
 
+@pytest.mark.parametrize("with_uploader", [False, True])
+@pytest.mark.parametrize(
+    ("query", "split_title"),
+    [("Fixture Artist", "Artist"), ("Robin Sparrow", "Sparrow!")],
+)
+def test_artist_preview_does_not_pin_a_split_name_while_waiting(
+    tmp_path: Path, with_uploader: bool, query: str, split_title: str
+) -> None:
+    actor = Principal(uuid4(), uuid4(), uuid4(), AccountRole.OWNER)
+    agent = SharedAcquisition(tmp_path, actor.user_id, Mock())
+    allowed = ("hitmo", "lightaudio")
+    announce(tmp_path, sources=allowed)
+    pages: list[list[dict[str, object]]] = []
+    split = dict(SONG, artist=query.split()[0], title=split_title)
+    songs = [dict(SONG, artist=query, title=title) for title in ("One", "Two", "Three", "Four")]
+
+    def lookup(*args: object, progress: Callable[..., None]) -> dict[str, list[dict[str, object]]]:
+        early = {"lightaudio": [split, *songs]}
+        if with_uploader:
+            early["lightaudio"].append(dict(SONG, artist="Uploader", title=query))
+        progress(early)
+        assert not pages
+        late = {**early, "hitmo": songs}
+        progress(late)
+        return late
+
+    service = InternetMusicService(Mock(), Mock(), Mock(), agent=agent)
+    with patch.object(agent.control, "search_sources", side_effect=lookup):
+        final = service._agent_search(agent, actor, query, search_bar=True, progress=pages.append)
+    assert [row["title"] for row in final[:2]] == ["One", "Two"]
+    assert pages and [row["candidate_id"] for row in pages[0]] == [
+        row["candidate_id"] for row in final[:2]
+    ]
+
+
+def test_exact_song_preview_ignores_invalid_and_ungranted_artist_credits(tmp_path: Path) -> None:
+    agent = SharedAcquisition(tmp_path, uuid4(), Mock())
+    announce(tmp_path, sources=("hitmo", "lightaudio"))
+    split = dict(SONG, title="Artist")
+    song = dict(SONG, artist="Fixture Artist")
+    preview = _Previews(agent, "Fixture Artist", ALL, Mock())
+    preview.update({"lightaudio": [split, dict(song, duration_ms=True)], "zvyki": [song]})
+    assert [row["title"] for row in preview.visible] == ["Artist"]
+
+
 def test_artist_preview_requires_independent_evidence_while_waiting(tmp_path: Path) -> None:
     actor = Principal(uuid4(), uuid4(), uuid4(), AccountRole.OWNER)
     agent = SharedAcquisition(tmp_path, actor.user_id, Mock())

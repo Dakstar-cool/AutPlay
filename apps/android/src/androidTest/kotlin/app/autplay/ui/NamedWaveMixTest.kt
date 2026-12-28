@@ -33,12 +33,43 @@ import app.autplay.application.recommendation.WaveActivities
 import app.autplay.localizedAppContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 
 class NamedWaveMixTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun pulseStartsTheNamedMixOnceWithAndWithoutMotion() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val mode = mutableStateOf(0)
+        val played = mutableListOf<String>()
+        val mixes = NamedWaveMix.available.keys.associateWith { HomeWheelMix(it, null, setOf("a", "b")) }
+        val roots = MueWheel.roots(12, HomeWheelSuggestions(mixes = mixes))
+        compose.setContent {
+            val language = if (mode.value == 1) AppLanguage.English else AppLanguage.Russian
+            val local = androidx.compose.runtime.remember(language) { localizedAppContext(context, language) }
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            CompositionLocalProvider(
+                LocalContext provides local, LocalResources provides local.resources,
+                androidx.compose.ui.platform.LocalConfiguration provides local.resources.configuration,
+                androidx.compose.ui.platform.LocalDensity provides
+                    androidx.compose.ui.unit.Density(density.density, if (mode.value == 2) 2f else 1f),
+                LocalSystemAnimationsEnabled provides (mode.value != 2),
+            ) {
+                AutPlayTheme(interfaceAnimationsEnabled = mode.value != 1) {
+                    HomeWaveWheel(roots, mixes, true, false) { played.add(it.genre) }
+                }
+            }
+        }
+        for ((i, title) in listOf("Спокойно почитать", "Get Your Groove On", "Спокойно почитать").withIndex()) {
+            compose.runOnIdle { mode.value = i }
+            val chip = compose.onNode(hasText(title) and hasClickAction())
+            chip.assertIsDisplayed().performClick()
+            chip.assertIsSelected()
+            compose.runOnIdle { assertEquals(i + 1, played.size) }
+        }
+        assertEquals(listOf("mix_reading_one", "mix_groove_one", "mix_reading_one"), played)
+    }
 
     @Test fun playlistRenameUpdatesPulseAndSearchWithoutDispatchingAnotherPlay() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -103,7 +134,7 @@ class NamedWaveMixTest {
     }
 
     @Test fun eitherLanguageFindsTheSameVersionedCardAndUnavailableMixCannotStart() {
-        assumeTrue(NamedWaveMix.available.isNotEmpty())
+        assertEquals(NamedWaveMix.entries.toSet(), NamedWaveMix.available.values.toSet())
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val index = namedWaveSearchIndex(context)
         val groove = "mix_groove_one"

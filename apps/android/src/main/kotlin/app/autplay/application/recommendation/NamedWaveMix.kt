@@ -1,6 +1,5 @@
 package app.autplay.application.recommendation
 
-import app.autplay.BuildConfig
 import app.autplay.application.library.TrackMetadata
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.TrackMetadataEntity
@@ -31,8 +30,7 @@ internal enum class NamedWaveMix(val id: String, val version: String, private va
     }
 
     companion object {
-        val available: Map<String, NamedWaveMix> = if (BuildConfig.DEBUG && BuildConfig.APPLICATION_ID in
-            setOf("app.autplay.qa", "app.autplay.qa.musicshare")) entries.associateBy { it.key } else emptyMap()
+        val available: Map<String, NamedWaveMix> = entries.associateBy { it.key }
 
         private val dance = setOf("tag:dance", "tag:танцевальная", "tag:танцевальная музыка", "tag:танцы")
         private val instrumental = setOf("tag:instrumental", "tag:инструментальная", "tag:инструментальная музыка")

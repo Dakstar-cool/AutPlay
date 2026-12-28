@@ -102,6 +102,19 @@ class MueWheelTest {
         assertEquals("workout", WaveActivitySignal.fromLocal("WAVE",false,"workout",wave.id.value,1,"AUTO")?.id)
     }
 
+    @Test fun namedMixesCompeteForTheSameTwelveSlotsWithoutCreatingExtraAxes() {
+        val names = setOf("mix_groove_one", "mix_reading_one")
+        val mixes = names.associateWith(::mix)
+        val roots = MueWheel.roots(12, HomeWheelSuggestions(mixes = mixes))
+        assertEquals(names, roots.toSet())
+        for (key in names) assertTrue(MueWheel.children(key, all + mixes).isEmpty())
+        assertTrue(MueWheel.roots(12, HomeWheelSuggestions(
+            mixes = mixes.mapValues { it.value.copy(recordingCount = 1) })).isEmpty())
+        val full = MueWheel.roots(12, HomeWheelSuggestions(names.associateWith { 1000.0 }, all + mixes))
+        assertTrue(full.containsAll(names))
+        assertEquals(12, full.distinct().size)
+    }
+
     @Test fun rootsArePlayableSinglesAndTimeAndHistoryAreSeparateInputs() {
         val suggestions = HomeWheelSuggestions(mixes=all)
         assertTrue(MueWheel.roots(9, suggestions.copy(mixes=all.filterKeys { it in MueWheel.branches })).isEmpty())

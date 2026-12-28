@@ -92,7 +92,7 @@ class InternetMetadataDiscoveryUiTest {
         val labels = listOf("Hitmo", "Zvyki", "Zvukofon", "LightAudio", "MorsMusic",
             "SoundCloud", "Jamendo", "YouTube", "Bandcamp")
         val details = SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) and
-            hasAnyAncestor(hasTestTag("internet-music-results"))
+            hasAnyAncestor(SemanticsMatcher.keyIsDefined(InternetResultIndex))
         fun providers() = compose.onAllNodes(details, useUnmergedTree = true).fetchSemanticsNodes()
             .flatMap { it.config[SemanticsProperties.Text] }.map { it.text.substringBefore(" · ") }
             .filter { it in labels }
@@ -101,9 +101,8 @@ class InternetMetadataDiscoveryUiTest {
             providers().isNotEmpty() &&
                 compose.onAllNodesWithTag("internet-search-pending").fetchSemanticsNodes().isEmpty()
         }
-        val seen = providers()
+        var seen = providers()
         val verifyCovers = args.getString("verifySearchCovers") == "true"
-        assertTrue("Unexpected providers $seen", seen.distinct().size >= 2 && (verifyCovers || seen.first() in labels.take(5)))
         fun coverNodes(state: String) = compose.onAllNodes(SemanticsMatcher("cover $state") {
             (if (it.config.contains(SemanticsProperties.TestTag)) it.config[SemanticsProperties.TestTag] else "").startsWith("internet-cover-$state-") == true
         }, useUnmergedTree = true)
@@ -121,23 +120,14 @@ class InternetMetadataDiscoveryUiTest {
         }
         capture("qa-search-bar.png")
         if (verifyCovers && args.getString("scrollSearchCovers") == "true") {
-            val rows = compose.onAllNodes(SemanticsMatcher("internet track") {
-                it.config.contains(SemanticsProperties.TestTag) &&
-                    it.config[SemanticsProperties.TestTag].startsWith("internet-cover-")
-            }, useUnmergedTree = true)
-            for (position in (listOf(14, 21, seen.lastIndex).distinct().filter { it in seen.indices })) {
-                rows[position].performScrollTo()
-                compose.waitForIdle()
-                compose.waitUntil(22_000) {
-                    coverNodes("pending").fetchSemanticsNodes().none { it.boundsInRoot.height > 0f }
-                }
-                capture("qa-search-bar-$position.png")
-            }
-            val rendered = coverNodes("ready").fetchSemanticsNodes().size
+            val tracks = compose.readInternetTracks(labels.toSet()) { capture("qa-search-bar-$it.png") }
+            seen = tracks.map { it.provider }
+            val rendered = tracks.count { it.cover == "ready" }
             InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
                 putString("stream", "Decoded covers $rendered")
             })
         }
+        assertTrue("Unexpected providers $seen", seen.distinct().size >= 2 && (verifyCovers || seen.first() in labels.take(5)))
         InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
             putString("stream", "Search providers $seen")
         })
@@ -625,6 +615,57 @@ class InternetMetadataDiscoveryUiTest {
         compose.runOnIdle { state.value = state.value.copy(loading = false, searched = true) }
         compose.runOnIdle { state.value = state.value.copy(vaultLoading = false, vaultSearched = true) }
         compose.runOnIdle { assertEquals(listOf("Song"), port.starts.toList()) }
+    }
+
+    private fun mountSearchScreen(port: SearchPagesPort, work: FakeWork) {
+        val session = InternetMusicUiSession(BINDING, port, work)
+        val state = SearchScreenUiState("Song", emptyList(), true, vaultAvailable = true, kind = LibrarySearchKind.Track)
+        compose.setContent {
+            AutPlayTheme {
+                CompositionLocalProvider(LocalInternetMusicSession provides session) {
+                    SearchProductScreen(state, PaddingValues(0.dp), {}, {}, {}, showQueryField = false, automaticInternet = true)
+                }
+            }
+        }
+        waitTag("internet-cover-ready-$AGENT")
+    }
+
+    @Test fun duplicateSourceIdsHaveDistinctLazyRows() {
+        val port = SearchPagesPort()
+        mountSearchScreen(port, FakeWork())
+        val row = InternetMusicCandidate(AGENT, "First", "Artist", "Hitmo", 180000)
+        port.finishWith(row, row.copy(title = "Second"))
+        compose.waitUntil(5_000) { compose.internetTrackCount() == 2 }
+        compose.onNodeWithText("First").assertIsDisplayed()
+        compose.onNodeWithText("Second").assertIsDisplayed()
+    }
+
+    @Test fun lazyTrackSearchKeepsSelectionAndCoverAcrossFinalPageAndScrolling() {
+        val port = SearchPagesPort()
+        val work = FakeWork()
+        mountSearchScreen(port, work)
+        compose.onNodeWithTag("source-download-$AGENT").assertIsEnabled().performClick()
+        waitTag("download-target-vault")
+        val rows = List(25) { index ->
+            InternetMusicCandidate(if (index == 0) AGENT else "agent-$index", "Song $index", "Artist", "Hitmo",
+                180000, hasCover = true)
+        }
+        port.finishWith(*rows.toTypedArray())
+        compose.waitUntil(5_000) { compose.internetTrackCount() == 25 }
+        compose.onNodeWithTag("download-target-vault").performClick()
+        assertEquals(listOf(WorkRequest(BINDING.serverProfileId.value, CONTEXT_ONE, AGENT, false)), work.requests.toList())
+        work.values.getValue(CONTEXT_ONE).value = InternetMusicWorkStatus(listOf(WorkInfo.State.RUNNING))
+        waitTag("source-progress-$AGENT")
+        assertTrue(compose.internetTrackNodes().fetchSemanticsNodes().size < 25)
+        val rendered = compose.readInternetTracks(setOf("Hitmo")) {}
+        assertEquals(rows.map { it.id }, rendered.map { it.id })
+        assertTrue(rendered.all { it.cover == "ready" })
+        compose.onNodeWithTag("search-product-list").performScrollToIndex(0)
+        waitTag("source-progress-$AGENT")
+        compose.onNodeWithTag("internet-cover-ready-$AGENT").assertIsDisplayed()
+        assertEquals(listOf("Song"), port.starts.toList())
+        assertEquals(25, port.covers.size)
+        assertEquals(1, work.requests.size)
     }
 
     private fun mountPages(port: SearchPagesPort, work: FakeWork) {
