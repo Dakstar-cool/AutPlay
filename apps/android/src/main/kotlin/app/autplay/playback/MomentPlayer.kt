@@ -22,6 +22,22 @@ internal object MomentStatus {
     val failed = MutableStateFlow<Preview?>(null)
 }
 
+/** Both players run on the service looper. Mirror the applied gain, including mute, ducking and silent QA. */
+@UnstableApi
+internal suspend fun Player.withMomentPreview(preview: ExoPlayer, use: suspend (ExoPlayer) -> Unit) {
+    val listener = object : Player.Listener {
+        override fun onVolumeChanged(volume: Float) { preview.volume = volume }
+    }
+    try {
+        preview.volume = volume
+        addListener(listener)
+        use(preview)
+    } finally {
+        removeListener(listener)
+        preview.release()
+    }
+}
+
 /** The service owns both the real queue and a transient, history-free editor preview. */
 @UnstableApi
 internal class MomentPlayer(
@@ -47,7 +63,6 @@ internal class MomentPlayer(
         it.next == player.currentMediaItem?.mediaId && !player.playWhenReady &&
             transitions.pending?.entry == it.next && queueId == it.snapshot
     }
-    private var preview: ExoPlayer? = null
     private val routes = object : AudioDeviceCallback() {
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
             if (removed.any { it.isSink }) cancel()
@@ -69,29 +84,27 @@ internal class MomentPlayer(
                     if (MomentStatus.preview.value !== request || player.playWhenReady) return@collectLatest
                     val item = MediaItem.Builder().setUri(source.source.runtimeUri)
                         .setTag(PlaybackMeasurements(null, window)).build()
-                    preview = ExoPlayer.Builder(context).setMediaSourceFactory(PlaybackMediaSourceFactory.create(context))
-                        .setAudioAttributes(AudioAttributes.DEFAULT, true).setHandleAudioBecomingNoisy(true).build().also {
-                            it.addListener(object : Player.Listener {
-                                override fun onPlaybackStateChanged(playbackState: Int) {
-                                    if (playbackState == Player.STATE_ENDED) MomentStatus.preview.compareAndSet(request, null)
-                                }
-                                override fun onPlayerError(error: PlaybackException) {
-                                    MomentStatus.failed.value = request
-                                    MomentStatus.preview.compareAndSet(request, null)
-                                }
-                            })
-                            it.setMediaItem(item)
-                            it.prepare()
-                            it.play()
-                        }
-                    awaitCancellation()
+                    val preview = ExoPlayer.Builder(context).setMediaSourceFactory(PlaybackMediaSourceFactory.create(context))
+                        .setAudioAttributes(AudioAttributes.DEFAULT, true).setHandleAudioBecomingNoisy(true).build()
+                    player.withMomentPreview(preview) {
+                        it.addListener(object : Player.Listener {
+                            override fun onPlaybackStateChanged(playbackState: Int) {
+                                if (playbackState == Player.STATE_ENDED) MomentStatus.preview.compareAndSet(request, null)
+                            }
+                            override fun onPlayerError(error: PlaybackException) {
+                                MomentStatus.failed.value = request
+                                MomentStatus.preview.compareAndSet(request, null)
+                            }
+                        })
+                        it.setMediaItem(item)
+                        it.prepare()
+                        it.play()
+                        awaitCancellation()
+                    }
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) {
                     MomentStatus.failed.value = request
                     MomentStatus.preview.compareAndSet(request, null)
-                } finally {
-                    preview?.release()
-                    preview = null
                 }
             }
         }

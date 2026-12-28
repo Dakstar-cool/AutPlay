@@ -5,12 +5,16 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.room3.useWriterConnection
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.application.library.MomentRepository
+import app.autplay.application.voice.PlayerVolume
 import app.autplay.domain.LocalId
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.RecordedRequest
@@ -23,6 +27,32 @@ import org.junit.Test
 class MomentPlayerDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
+
+    @Test fun previewInheritsMuteBeforePrepareAndFollowsAppliedVolume() = runBlocking {
+        withContext(Dispatchers.Main.immediate) {
+            // No media, service, queue or device volume changes. Exercise real Media3 callbacks.
+            val player = ExoPlayer.Builder(context).build()
+            try {
+                val level = PlayerVolume(percent = 40)
+                player.volume = level.copy(muted = true).gain(ducked = false)
+                player.withMomentPreview(ExoPlayer.Builder(context).build()) { preview ->
+                    assertEquals(0f, preview.volume, 0f)
+                    player.volume = level.gain(ducked = false)
+                    assertEquals(0.4f, preview.volume, 0f)
+                    player.volume = level.gain(ducked = true)
+                    assertEquals(0.1f, preview.volume, 0f)
+                    player.volume = 0f
+                    assertEquals(0f, preview.volume, 0f)
+                }
+                player.volume = 0.35f
+                player.withMomentPreview(ExoPlayer.Builder(context).build()) { preview ->
+                    assertEquals(0.35f, preview.volume, 0f)
+                }
+            } finally {
+                player.release()
+            }
+        }
+    }
 
     private class Session(
         val fixture: PlaybackServiceLifecycleTest.Fixture,
