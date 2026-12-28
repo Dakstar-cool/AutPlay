@@ -2,7 +2,6 @@ package app.autplay.voice
 
 import android.Manifest
 import android.content.ComponentCallbacks2
-import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.AudioDeviceCallback
@@ -18,8 +17,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -97,6 +98,8 @@ internal fun VoiceControls(
     allowed: Boolean,
 ) {
     val context = LocalContext.current
+    val currentContext by rememberUpdatedState(context)
+    val currentResources by rememberUpdatedState(LocalResources.current)
     val store = remember(context) { applicationNonSecretSettingsStore(context) }
     val controls by remember(store) {
         store.playerControls.map<PlayerControls, PlayerControls?> { it }.catch { emit(null) }
@@ -113,7 +116,7 @@ internal fun VoiceControls(
     var session by remember { mutableStateOf<Session?>(null) }
     var awaitingPermission by remember { mutableStateOf<Session?>(null) }
     var settingsOpen by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
+    var messageRes by remember { mutableStateOf<Int?>(null) }
     var release by remember { mutableStateOf<Job?>(null) }
 
     fun idle() {
@@ -188,7 +191,7 @@ internal fun VoiceControls(
                     if (s.remaining() == 0L && session === s) {
                         s.cancel()
                         s.capturing = false
-                        s.stage = context.getString(R.string.voice_expired)
+                        s.stage = currentResources.getString(R.string.voice_expired)
                         s.done = true
                         idle()
                         return@monitorLoop
@@ -202,14 +205,14 @@ internal fun VoiceControls(
                 if (series != null) {
                     val woke = OfflineSpeech.awaitWake(context, series) {
                         check(active(s))
-                        s.stage = context.getString(R.string.voice_waiting)
+                        s.stage = currentResources.getString(R.string.voice_waiting)
                     }
                     if (!woke) {
-                        s.stage = context.getString(R.string.voice_expired)
+                        s.stage = currentResources.getString(R.string.voice_expired)
                         return@launch
                     }
                     check(active(s))
-                    s.stage = context.getString(R.string.voice_start)
+                    s.stage = currentResources.getString(R.string.voice_start)
                     s.settings = store.playerControls.first()
                     check(s.settings.voiceEnabled && s.settings.seriesEnabled)
                     val state = PlaybackRuntimeState.state.value
@@ -223,23 +226,23 @@ internal fun VoiceControls(
                 }, listening = {
                     check(active(s))
                     s.capturing = true
-                    s.stage = context.getString(R.string.voice_speak)
+                    s.stage = currentResources.getString(R.string.voice_speak)
                 }, processing = {
                     s.capturing = false
-                    s.stage = context.getString(R.string.voice_recognizing)
+                    s.stage = currentResources.getString(R.string.voice_recognizing)
                 }, finish = { s.finishRequested })
                 ensureActive()
                 if (series?.open(SystemClock.elapsedRealtime()) == false) {
-                    s.stage = context.getString(R.string.voice_expired)
+                    s.stage = currentResources.getString(R.string.voice_expired)
                     return@launch
                 }
                 s.transcript = text
                 val command = text?.let(VoiceParser::parse)
                 if (command !is VoiceIntent.Volume) PlayerGain.end(s.id)
                 check(active(s) && s.target.matches(PlaybackRuntimeState.state.value))
-                s.stage = context.getString(R.string.voice_checking)
+                s.stage = currentResources.getString(R.string.voice_checking)
                 s.stage = when (command) {
-                    null -> context.getString(if (text.isNullOrBlank()) R.string.voice_speech_unclear else R.string.voice_uncertain)
+                    null -> currentResources.getString(if (text.isNullOrBlank()) R.string.voice_speech_unclear else R.string.voice_uncertain)
                     is VoiceIntent.Volume -> {
                         val before = store.playerControls.first()
                         check(before == s.settings)
@@ -250,11 +253,11 @@ internal fun VoiceControls(
                             PlayerGain.end(s.id)
                             val confirmation = MaximumConfirmation(s.id, before.revision, route, SystemClock.elapsedRealtime())
                             val choice = withTimeoutOrNull(10000) {
-                                s.ask(context.getString(R.string.voice_maximum, before.volume.percent), listOf(context.getString(R.string.voice_confirm_maximum)))
+                                s.ask(currentResources.getString(R.string.voice_maximum, before.volume.percent), listOf(currentResources.getString(R.string.voice_confirm_maximum)))
                             }
                             if (choice != 0 || !confirmation.accept(s.id, store.playerControls.first().revision,
                                     s.route, SystemClock.elapsedRealtime())) {
-                                s.stage = context.getString(R.string.voice_no_change)
+                                s.stage = currentResources.getString(R.string.voice_no_change)
                                 return@launch
                             }
                         }
@@ -266,9 +269,9 @@ internal fun VoiceControls(
                             }
                             if (!maximum) check(PlayerGain.awaitVolume(s.id, target))
                         }
-                        context.getString(if (target.muted) R.string.voice_percent_muted else R.string.voice_percent, target.percent)
+                        currentResources.getString(if (target.muted) R.string.voice_percent_muted else R.string.voice_percent, target.percent)
                     }
-                    else -> VoiceActions(context, owner, wave, currentFeed, currentHiddenEntries).execute(
+                    else -> VoiceActions(currentContext, owner, wave, currentFeed, currentHiddenEntries).execute(
                         s.target, command, { active(s) }, s::ask,
                     )
                 }
@@ -277,11 +280,11 @@ internal fun VoiceControls(
                 throw cancelled
             } catch (_: OutOfMemoryError) {
                 releaseScope.launch { OfflineSpeech.release() }
-                s.stage = context.getString(R.string.voice_memory)
+                s.stage = currentResources.getString(R.string.voice_memory)
             } catch (_: LinkageError) {
-                s.stage = context.getString(R.string.voice_unavailable)
+                s.stage = currentResources.getString(R.string.voice_unavailable)
             } catch (_: Exception) {
-                s.stage = context.getString(R.string.voice_failed)
+                s.stage = currentResources.getString(R.string.voice_failed)
             } finally {
                 monitor.cancel()
                 PlayerGain.end(s.id)
@@ -289,7 +292,7 @@ internal fun VoiceControls(
                 if (continueSeries && series != null && active(s) && series.open(SystemClock.elapsedRealtime())) {
                     // New ID, confirmation, target and capture for every turn. No transcript is carried over.
                     s.transcript = null
-                    val next = Session(s.target, s.settings, context.getString(R.string.voice_start), series, s.stage)
+                    val next = Session(s.target, s.settings, currentResources.getString(R.string.voice_start), series, s.stage)
                     session = next
                     runSession(next)
                 } else {
@@ -306,7 +309,7 @@ internal fun VoiceControls(
         if (s != null && s === session) {
             if (granted) runSession(s) else {
                 close()
-                message = context.getString(R.string.voice_denied)
+                messageRes = R.string.voice_denied
             }
         }
     }
@@ -316,10 +319,10 @@ internal fun VoiceControls(
         val state = PlaybackRuntimeState.state.value
         val target = VoiceTarget(binding, queue, state.localUserTrackRefId, PlaybackRuntimeState.selection.get())
         if (!allowed || !target.matches(state)) {
-            message = context.getString(R.string.voice_room)
+            messageRes = R.string.voice_room
             return@IconButton
         }
-        val s = Session(target, initial, context.getString(R.string.voice_start))
+        val s = Session(target, initial, currentResources.getString(R.string.voice_start))
         session = s
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             awaitingPermission = s
@@ -327,26 +330,26 @@ internal fun VoiceControls(
         } else runSession(s)
     }, enabled = controls != null && session == null && awaitingPermission == null,
         modifier = Modifier.size(48.dp).testTag("voice-microphone")) {
-        Icon(painterResource(R.drawable.ic_voice_mic), context.getString(R.string.voice_mic))
+        Icon(painterResource(R.drawable.ic_voice_mic), stringResource(R.string.voice_mic))
     }
     if (settingsOpen) {
-        AutPlayDialog(onDismissRequest = { settingsOpen = false }, title = { Text(context.getString(R.string.voice_mic)) },
+        AutPlayDialog(onDismissRequest = { settingsOpen = false }, title = { Text(stringResource(R.string.voice_mic)) },
             text = { VoiceSettings(voiceOnly = true) },
-            confirmButton = { TextButton(onClick = { settingsOpen = false }) { Text(context.getString(R.string.voice_done)) } })
+            confirmButton = { TextButton(onClick = { settingsOpen = false }) { Text(stringResource(R.string.voice_done)) } })
     }
     session?.let { s ->
-        AutPlayDialog(secure = true, onDismissRequest = { close() }, title = { Text(context.getString(R.string.voice_mic)) },
+        AutPlayDialog(secure = true, onDismissRequest = { close() }, title = { Text(stringResource(R.string.voice_mic)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     s.previous?.takeIf { !s.capturing && !s.done && s.choice == null && s.transcript == null }?.let {
                         Text(it, style = MaterialTheme.typography.bodyMedium)
                     }
-                    s.transcript?.let { Text(context.getString(R.string.voice_spoken, it), style = MaterialTheme.typography.bodyMedium) }
+                    s.transcript?.let { Text(stringResource(R.string.voice_spoken, it), style = MaterialTheme.typography.bodyMedium) }
                     val choice = s.choice
                     Text(choice?.title ?: s.stage, Modifier.padding(top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite })
                     if (s.capturing) {
                         TextButton(onClick = { s.finishRequested = true }, modifier = Modifier.testTag("voice-finish")) {
-                            Text(context.getString(R.string.voice_finish))
+                            Text(stringResource(R.string.voice_finish))
                         }
                     }
                     choice?.options?.forEachIndexed { index, label ->
@@ -355,7 +358,7 @@ internal fun VoiceControls(
                 }
             }, confirmButton = {
                 TextButton(onClick = { close() }, modifier = Modifier.testTag("voice-close")) {
-                    Text(context.getString(when {
+                    Text(stringResource(when {
                         s.done -> R.string.voice_done
                         s.series != null -> R.string.voice_end
                         else -> R.string.voice_cancel
@@ -363,8 +366,8 @@ internal fun VoiceControls(
                 }
             })
     }
-    message?.let {
-        AutPlayDialog(onDismissRequest = { message = null }, text = { Text(it) },
-            confirmButton = { TextButton(onClick = { message = null }) { Text(context.getString(R.string.voice_close)) } })
+    messageRes?.let { resId ->
+        AutPlayDialog(onDismissRequest = { messageRes = null }, text = { Text(stringResource(resId)) },
+            confirmButton = { TextButton(onClick = { messageRes = null }) { Text(stringResource(R.string.voice_close)) } })
     }
 }

@@ -33,9 +33,7 @@
     <string name="moments_analyzing">Reading waveform…</string>
     <string name="moments_loading">Checking recording…</string>
     <string name="moments_track">Track</string>
-    <string name="moments_confirm">Select range</string>
     <string name="moments_saved">Moment saved</string>
-    <string name="moments_again">Choose another passage</string>
     <string name="moments_cut">Selected passage</string>
     <string name="moments_fine">%1$s · %2$s seconds</string>
     <string name="moments_finish">Close</string>

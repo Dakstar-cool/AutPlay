@@ -10,7 +10,9 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.PowerManager
+import android.os.StatFs
 import android.os.SystemClock
+import android.os.storage.StorageManager
 import app.autplay.application.voice.SpeechWindow
 import app.autplay.application.voice.VoiceSeries
 import app.autplay.application.voice.CAPTURE_LIMIT
@@ -35,6 +37,7 @@ import org.vosk.Recognizer
 /** Serialized native ownership prevents release during decoding or a second microphone session. */
 internal object OfflineSpeech {
     private const val NAME = "vosk-model-small-ru-0.22"
+    private const val MODEL_SPACE = 110L * 1024 * 1024
     private const val SHA = "961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4"
     private val lock = Mutex()
     private var loaded: Model? = null
@@ -76,7 +79,11 @@ internal object OfflineSpeech {
         }
         if (!valid) {
             staging.deleteRecursively()
-            check(root.usableSpace > 110L * 1024 * 1024 && staging.mkdir())
+            val storage = checkNotNull(context.getSystemService(StorageManager::class.java))
+            val allocatable = storage.getAllocatableBytes(storage.getUuidForPath(root))
+            // Keep the free-space margin without relying on cache eviction.
+            check(allocatable > MODEL_SPACE && StatFs(root.path).availableBytes > MODEL_SPACE)
+            check(staging.mkdir())
             try {
                 val hash = MessageDigest.getInstance("SHA-256")
                 val files = mutableListOf<String>()

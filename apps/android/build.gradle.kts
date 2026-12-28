@@ -235,7 +235,7 @@ dependencies {
     implementation(libs.androidx.media3.okhttp)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.session)
-    implementation("com.alphacephei:vosk-android:0.3.75")
+    implementation(libs.vosk.android)
     implementation(libs.squareup.okhttp)
     implementation(libs.zxing.core)
     implementation(libs.androidx.camera.camera2)

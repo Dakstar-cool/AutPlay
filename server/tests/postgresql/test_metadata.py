@@ -118,4 +118,5 @@ def test_complete_mapping_definition_fingerprint() -> None:
     )
     fingerprint = hashlib.sha256("\n".join(statements).encode()).hexdigest()
 
-    assert fingerprint == "93e2aae88e75192d8167ef77871a9f0fba07fb0f4ebe2458fe237ce68306fa62"
+    # 0099 unifies the Moments and artist exclusion kinds in portable_record_kind_check.
+    assert fingerprint == "a01d0fc1a35b4d2caf598256b9c049dd8d977d01147438dea6381c4e5101088b"
