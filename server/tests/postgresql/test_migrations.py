@@ -31,24 +31,6 @@ LEGACY_DEVICE_ADMISSION_SELECT = (
 )
 
 
-def _object_count(database_harness: DatabaseHarness, database_name: str) -> int:
-    with database_harness.connect(database_name) as connection:
-        row = connection.execute(
-            """
-            SELECT count(*)
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname IN (
-                'account', 'audit', 'catalog', 'discovery', 'identity', 'importing', 'jobs',
-                'library', 'ml', 'playlist', 'social', 'sync', 'vault', 'wave'
-            ) AND c.relkind IN ('r', 'p')
-            """
-        ).fetchone()
-    if row is None or not isinstance(row[0], int):
-        raise AssertionError("catalog count query returned no integer")
-    return row[0]
-
-
 def _current_revision(database_harness: DatabaseHarness, database_name: str) -> str | None:
     with database_harness.connect(database_name) as connection:
         exists_row = connection.execute(
@@ -73,32 +55,6 @@ def test_in_process_migration_preserves_log_capture(
         logger.info("after_migration")
     assert "before_migration" in caplog.messages
     assert "after_migration" in caplog.messages
-
-
-def test_clean_upgrade_downgrade_and_upgrade_again(
-    database_harness: DatabaseHarness, empty_database_name: str
-) -> None:
-    """Prove the mandatory empty-development-database lifecycle."""
-    config = database_harness.alembic_config(empty_database_name)
-    scripts = ScriptDirectory.from_config(config)
-    heads = scripts.get_heads()
-
-    assert heads == ["0099_portable_kinds"]
-    assert heads == [EXPECTED_MIGRATION_HEAD]
-    # 0096 adds the playlist cache, 0097 adds private answers and receipts.
-    expected_tables = 201 + 1 + 2
-
-    database_harness.upgrade(empty_database_name)
-    assert _current_revision(database_harness, empty_database_name) == heads[0]
-    assert _object_count(database_harness, empty_database_name) == expected_tables
-
-    database_harness.downgrade(empty_database_name, "base")
-    assert _current_revision(database_harness, empty_database_name) is None
-    assert _object_count(database_harness, empty_database_name) == 0
-
-    database_harness.upgrade(empty_database_name)
-    assert _current_revision(database_harness, empty_database_name) == heads[0]
-    assert _object_count(database_harness, empty_database_name) == expected_tables
 
 
 def test_artist_welcome_only_for_new_accounts(

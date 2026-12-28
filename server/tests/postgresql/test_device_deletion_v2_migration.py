@@ -166,9 +166,14 @@ def test_null_decision_and_immutable_history_cannot_be_discarded(
 
 
 @pytest.mark.parametrize("member", ["expected_api_origin", "expected_stream_origin"])
-@pytest.mark.parametrize(
-    "origin,allowed",
-    [
+def test_frozen_origin_family_predicate_preserves_spelling_and_strict_suffix(
+    deletion_v2: DeletionHarness,
+    database_connection: Connection[Any],
+    member: str,
+    subtests: pytest.Subtests,
+) -> None:
+    h = deletion_v2
+    for origin, allowed in (
         ("https://a:00001", True),
         ("http://EXAMPLE.test.:65535", True),
         ("https://[::1]:443", True),
@@ -185,26 +190,21 @@ def test_null_decision_and_immutable_history_cannot_be_discarded(
         ("HTTPS://a", False),
         ("https://bad..example", False),
         ("https://a\n", False),
-    ],
-)
-def test_frozen_origin_family_predicate_preserves_spelling_and_strict_suffix(
-    deletion_v2: DeletionHarness,
-    database_connection: Connection[Any],
-    member: str,
-    origin: str,
-    allowed: bool,
-) -> None:
-    h = deletion_v2
-    doc = json.loads(h.wire("request"))
-    doc.update(operation_id=str(uuid4()), **{member: origin})
-    original = json.loads(sign_original(doc, h.pair.key, "request"))
-    assert original[member] == origin
-    assert database_connection.execute(
-        "SELECT app_private.valid_deletion_document_v2(%s,'REQUEST')", (Jsonb(original),)
-    ).fetchone() == (allowed,)
-    assert database_connection.execute(
-        "SELECT app_private.valid_deletion_document_v2(%s,NULL)", (Jsonb(original),)
-    ).fetchone() == (False,)
+    ):
+        with (
+            subtests.test(origin=origin, allowed=allowed),
+            database_connection.transaction(force_rollback=True),
+        ):
+            doc = json.loads(h.wire("request"))
+            doc.update(operation_id=str(uuid4()), **{member: origin})
+            original = json.loads(sign_original(doc, h.pair.key, "request"))
+            assert original[member] == origin
+            assert database_connection.execute(
+                "SELECT app_private.valid_deletion_document_v2(%s,'REQUEST')", (Jsonb(original),)
+            ).fetchone() == (allowed,)
+            assert database_connection.execute(
+                "SELECT app_private.valid_deletion_document_v2(%s,NULL)", (Jsonb(original),)
+            ).fetchone() == (False,)
 
 
 def test_cancel_sql_checks_exact_parent_and_live_result_retention(
@@ -470,22 +470,11 @@ def insert_cancel_clone(
 
 
 @pytest.mark.parametrize("kind", ["SEALED", "REQUEST", "CANCEL"])
-@pytest.mark.parametrize(
-    "invalid",
-    [
-        "2026-10-16T24:00:00Z",
-        "2026-10-16T23:59:60Z",
-        "2026-10-16T23:60:00Z",
-        "2026-10-16T00:00:00+00:00",
-        "2026-10-16T00:00:00.1234567890Z",
-        "2026-02-30T00:00:00Z",
-    ],
-)
 def test_raw_timestamp_sql_rejects_python_invalid_signed_original_after_valid_boundary(
     deletion_v2: DeletionHarness,
     database_connection: Connection[Any],
     kind: str,
-    invalid: str,
+    subtests: pytest.Subtests,
 ) -> None:
     h, connection = deletion_v2, database_connection
     if kind == "CANCEL":
@@ -518,12 +507,20 @@ def test_raw_timestamp_sql_rejects_python_invalid_signed_original_after_valid_bo
             (operation,),
         ).fetchone() == (boundary,)
         connection.rollback()  # Each control owns disposable rows; the real parent survives.
-    with pytest.raises(CheckViolation) as caught:
-        insert(invalid)
-    assert caught.value.diag.constraint_name == (
-        "recovery_operation_v2_check" if kind == "CANCEL" else "deletion_proof_v2_check"
-    )
-    connection.rollback()
+    for invalid in (
+        "2026-10-16T24:00:00Z",
+        "2026-10-16T23:59:60Z",
+        "2026-10-16T23:60:00Z",
+        "2026-10-16T00:00:00+00:00",
+        "2026-10-16T00:00:00.1234567890Z",
+        "2026-02-30T00:00:00Z",
+    ):
+        with subtests.test(invalid=invalid), connection.transaction(force_rollback=True):
+            with pytest.raises(CheckViolation) as caught:
+                insert(invalid)
+            assert caught.value.diag.constraint_name == (
+                "recovery_operation_v2_check" if kind == "CANCEL" else "deletion_proof_v2_check"
+            )
 
 
 @pytest.mark.parametrize(

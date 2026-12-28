@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, device, sync]
+        shard: [core, access, device, self, sync, history]
     runs-on: ubuntu-24.04
     # D1/B1 history and migration qualification runs the complete PostgreSQL suite.
     timeout-minutes: 120

@@ -10,8 +10,11 @@ from typing import Any
 REQUIRED: dict[str, dict[str, tuple[str, ...]]] = {
     "ci-server.yml": {
         "Server tests / Linux / core": ("Run server checks for this shard",),
+        "Server tests / Linux / access": ("Run server checks for this shard",),
         "Server tests / Linux / device": ("Run server checks for this shard",),
+        "Server tests / Linux / self": ("Run server checks for this shard",),
         "Server tests / Linux / sync": ("Run server checks for this shard",),
+        "Server tests / Linux / history": ("Run server checks for this shard",),
         "Server / Linux": ("Require all server shards to pass",),
     },
     "ci-android.yml": {"Android host / Linux": ("Run Android host checks",)},
