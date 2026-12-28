@@ -5,7 +5,7 @@
 | Workflow | Trigger | Gate or artifact |
 | --- | --- | --- |
 | `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across six parallel jobs, each with disposable PostgreSQL cleanup |
-| `ci-android.yml` | Pull request, `master`, manual | Android lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
+| `ci-android.yml` | Pull request, `master`, manual | Two parallel Android builds, lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
 | `ci-android-connected.yml` | Manual, twice-weekly schedule | Full connected suite and process-death checks on API 26, gapless audio on API 33, seven-day test evidence |
 | `ci-acquisition.yml` | Pull request, `master`, manual | Acquisition dependency lock, static checks and Linux tests |
 | `ci-gpu-static.yml` | GPU/server-path pull request/`master`, manual | Isolated GPU lock/lint/format/type/unit checks on a CPU runner |
@@ -25,20 +25,30 @@ its own disposable PostgreSQL instance and reports its 25 slowest test phases.
 | `sync` | Remaining sync binding tests, including concurrency and history validation |
 | `history` | Base sync binding, protocol and deletion history tests |
 
+`Android host / Linux` requires both Android builds. The `debug` job runs the shared JVM
+tests, Android lint and unit tests, then assembles the debug APK. The `release` job builds
+the trusted LAN and unsigned release APKs, including R8 and release lint. Both jobs use the
+same pinned tools and strict dependency verification. Debug uses up to two Gradle workers.
+Release uses one worker and a 3 GiB Kotlin daemon heap limit to keep the two variants'
+compilations from competing for memory.
+The host job combines their one-day intermediate artifacts, checks all three APKs, the lint
+report and unit test results, and publishes `android-host-<sha>` for seven days.
+
 The acquisition, GPU and Sona training suites have dedicated workflows.
 
 The local Linux checks remain available as `bash scripts/check.sh` for the full check,
 `bash scripts/check.sh --server-only` for the full server suite, and
-`bash scripts/check.sh --android-only` for Android host checks. These local checks always run the
-selected suites.
+`bash scripts/check.sh --android-only` for Android host checks. These commands still run the
+full selected suites in one invocation. To reproduce a single Android job, use
+`bash scripts/check.sh --android-shard debug` or `bash scripts/check.sh --android-shard release`.
 
 ### Reusing checks for delivery
 
 Tag delivery and manual delivery use the verified tag commit from `git rev-parse HEAD`.
-After a push to `master`, wait for all eleven jobs to finish before tagging. The
+After a push to `master`, wait for all thirteen jobs to finish before tagging. The
 [CI verifier](../../scripts/candidate_ci.py) checks GitHub Actions for that exact SHA and
-repository. It requires the six server shards, their aggregate result, Android, acquisition,
-GPU static and SONA training. Each workflow must have a single successful push run with its
+repository. It requires all six server shards and both Android builds, both aggregate results,
+acquisition, GPU static and SONA training. Each workflow must have a single successful push run with its
 complete job set and successful test steps. The verifier checks the run IDs and attempt numbers
 again after reading the jobs and logs the accepted attempts.
 

@@ -12,6 +12,7 @@ SHA = "a" * 40
 RUNS = f"repos/{REPO}/actions/runs"
 QUERY = f"{RUNS}?branch=master&event=push&head_sha={SHA}&per_page=100"
 OK = {"status": "completed", "conclusion": "success"}
+MATRIX_WORKFLOWS = ("ci-server.yml", "ci-android.yml")
 type Record = dict[str, Any]
 
 
@@ -19,6 +20,7 @@ class Actions:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.jobs: dict[str, Record] = {}
+        self.by_workflow: dict[str, Record] = {}
         self.expected: dict[str, tuple[int, int]] = {}
         runs: list[Record] = []
         for run_id, (file, required) in enumerate(ci.REQUIRED.items(), start=101):
@@ -49,8 +51,8 @@ class Actions:
             ]
             path = f"{RUNS}/{run_id}/attempts/2/jobs?per_page=100"
             self.jobs[path] = {"total_count": len(jobs), "jobs": jobs}
+            self.by_workflow[file] = self.jobs[path]
             if file == "ci-server.yml":
-                self.server = self.jobs[path]
                 self.run = runs[-1]
         self.first: Record = {"total_count": len(runs), "workflow_runs": runs}
         self.last = deepcopy(self.first)
@@ -64,7 +66,11 @@ class Actions:
 
 def test_reuses_only_verified_attempts_between_two_snapshots() -> None:
     assert {file: set(jobs) for file, jobs in ci.REQUIRED.items()} == {
-        "ci-android.yml": {"Android host / Linux"},
+        "ci-android.yml": {
+            "Android build / Linux / debug",
+            "Android build / Linux / release",
+            "Android host / Linux",
+        },
         "ci-server.yml": {
             "Server tests / Linux / core",
             "Server tests / Linux / access",
@@ -85,9 +91,10 @@ def test_reuses_only_verified_attempts_between_two_snapshots() -> None:
     assert sorted(api.calls[1:-1]) == sorted(api.jobs)
 
 
-def test_required_server_jobs_match_workflow_matrix() -> None:
+@pytest.mark.parametrize("file", MATRIX_WORKFLOWS)
+def test_required_jobs_and_steps_match_workflow_matrix(file: str) -> None:
     root = Path(__file__).resolve().parents[2]
-    workflow = (root / ".github/workflows/ci-server.yml").read_text(encoding="utf-8")
+    workflow = (root / ".github/workflows" / file).read_text(encoding="utf-8")
     template, aggregate = re.findall(r"^    name: (.+)$", workflow, re.MULTILINE)
     # Keep this check limited to a single inline shard list. Extra matrix axes,
     # includes or exclusions would also change the set of jobs required for delivery.
@@ -97,15 +104,38 @@ def test_required_server_jobs_match_workflow_matrix() -> None:
     jobs = [
         template.replace("${{ matrix.shard }}", shard.strip()) for shard in shards[1].split(",")
     ]
-    assert sorted([*jobs, aggregate]) == sorted(ci.REQUIRED["ci-server.yml"])
+    required = ci.REQUIRED[file]
+    assert sorted([*jobs, aggregate]) == sorted(required)
+    build, gate = workflow.split(f"    name: {aggregate}\n")
+    for job, steps in required.items():
+        section = gate if job == aggregate else build
+        actual = re.findall(r"^      - name: (.+)$", section, re.MULTILINE)
+        assert set(steps).issubset(actual), job
 
 
-@pytest.mark.parametrize("missing", ci.REQUIRED["ci-server.yml"])
-def test_rejects_missing_server_job_even_when_count_matches(missing: str) -> None:
+@pytest.mark.parametrize(
+    ("file", "missing"),
+    [(file, job) for file in MATRIX_WORKFLOWS for job in ci.REQUIRED[file]],
+)
+def test_rejects_missing_job_even_when_count_matches(file: str, missing: str) -> None:
     api = Actions()
-    jobs = [job for job in api.server["jobs"] if job["name"] != missing]
-    api.server.update(jobs=jobs, total_count=len(jobs))
+    page = api.by_workflow[file]
+    jobs = [job for job in page["jobs"] if job["name"] != missing]
+    page.update(jobs=jobs, total_count=len(jobs))
     with pytest.raises(ValueError, match="Incomplete or ambiguous job set"):
+        ci.verify(REPO, SHA, api.get)
+
+
+@pytest.mark.parametrize(
+    ("name", "missing"),
+    [(job, step) for job, steps in ci.REQUIRED["ci-android.yml"].items() for step in steps],
+)
+def test_rejects_missing_android_step_in_successful_job(name: str, missing: str) -> None:
+    api = Actions()
+    jobs = api.by_workflow["ci-android.yml"]["jobs"]
+    job = next(item for item in jobs if item["name"] == name)
+    job["steps"] = [step for step in job["steps"] if step["name"] != missing]
+    with pytest.raises(ValueError, match="Unverified job or test step"):
         ci.verify(REPO, SHA, api.get)
 
 
@@ -132,8 +162,9 @@ def test_rejects_missing_server_job_even_when_count_matches(missing: str) -> Non
 )
 def test_rejects_untrusted_or_partial_ci(target: str, field: str, value: object) -> None:
     api = Actions()
-    job = api.server["jobs"][0]
-    records = {"first": api.first, "run": api.run, "server": api.server, "job": job}
+    server = api.by_workflow["ci-server.yml"]
+    job = server["jobs"][0]
+    records = {"first": api.first, "run": api.run, "server": server, "job": job}
     records["step"] = job["steps"][0]
     records[target][field] = value
     api.last = deepcopy(api.first)
@@ -141,9 +172,10 @@ def test_rejects_untrusted_or_partial_ci(target: str, field: str, value: object)
         ci.verify(REPO, SHA, api.get)
 
 
-def test_rejects_duplicate_job_in_place_of_missing_shard() -> None:
+@pytest.mark.parametrize("file", MATRIX_WORKFLOWS)
+def test_rejects_duplicate_job_in_place_of_missing_shard(file: str) -> None:
     api = Actions()
-    jobs = api.server["jobs"]
+    jobs = api.by_workflow[file]["jobs"]
     jobs[0] = deepcopy(jobs[1])
     with pytest.raises(ValueError):
         ci.verify(REPO, SHA, api.get)

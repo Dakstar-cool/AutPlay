@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Callable
 from typing import Any
 
+ANDROID_BUILD_STEPS = ("Run Android host checks", "Upload Android build results")
 REQUIRED: dict[str, dict[str, tuple[str, ...]]] = {
     "ci-server.yml": {
         "Server tests / Linux / core": ("Run server checks for this shard",),
@@ -17,7 +18,16 @@ REQUIRED: dict[str, dict[str, tuple[str, ...]]] = {
         "Server tests / Linux / history": ("Run server checks for this shard",),
         "Server / Linux": ("Require all server shards to pass",),
     },
-    "ci-android.yml": {"Android host / Linux": ("Run Android host checks",)},
+    "ci-android.yml": {
+        "Android build / Linux / debug": ANDROID_BUILD_STEPS,
+        "Android build / Linux / release": ANDROID_BUILD_STEPS,
+        "Android host / Linux": (
+            "Require all Android builds to pass",
+            "Collect Android build results",
+            "Verify Android build evidence",
+            "Upload short-lived Android build evidence",
+        ),
+    },
     "ci-acquisition.yml": {
         "Acquisition / Linux": ("Check acquisition lock and static gates", "Run acquisition tests"),
     },

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: bash scripts/check.sh [--android-only|--server-only|--server-shard {core|access|device|self|sync|history}]" >&2
+  echo "usage: bash scripts/check.sh [--android-only|--android-shard {debug|release}|--server-only|--server-shard {core|access|device|self|sync|history}]" >&2
   exit 2
 }
 
@@ -11,6 +11,13 @@ shard="${2:-}"
 case "$mode" in
   "") [[ $# -eq 0 ]] || usage ;;
   --android-only|--server-only) [[ $# -eq 1 ]] || usage ;;
+  --android-shard)
+    [[ $# -eq 2 ]] || usage
+    case "$shard" in
+      debug|release) ;;
+      *) usage ;;
+    esac
+    ;;
   --server-shard)
     [[ $# -eq 2 ]] || usage
     case "$shard" in
@@ -25,13 +32,28 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 check_android() {
+  local -a options=(--max-workers=1)
+  local -a tasks=()
+  if [[ $shard == debug ]]; then
+    options=(--max-workers=2)
+  elif [[ $shard == release ]]; then
+    # Compiling Trusted LAN and Release concurrently exhausted the Kotlin daemon heap.
+    options+=(-Pkotlin.daemon.jvmargs=-Xmx3g)
+  fi
+  if [[ -z $shard || $shard == debug ]]; then
+    tasks+=(
+      :shared:domain:jvmTest :shared:application:jvmTest :shared:ui:jvmTest
+      lintDebug testDebugUnitTest assembleDebug
+    )
+  fi
+  if [[ -z $shard || $shard == release ]]; then
+    tasks+=(assembleTrustedLan assembleRelease)
+  fi
   ./gradlew "-Dorg.gradle.java.home=$JAVA_HOME" --no-daemon --console=plain \
-    --max-workers=1 --dependency-verification=strict \
-    :shared:domain:jvmTest :shared:application:jvmTest :shared:ui:jvmTest \
-    lintDebug testDebugUnitTest assembleDebug assembleTrustedLan assembleRelease
+    "${options[@]}" --dependency-verification=strict "${tasks[@]}"
 }
 
-if [[ $mode == --android-only ]]; then
+if [[ $mode == --android-only || $mode == --android-shard ]]; then
   bash scripts/bootstrap.sh --android-only
   check_android
   exit 0

@@ -15,8 +15,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  android-host:
-    name: Android host / Linux
+  android-build:
+    name: Android build / Linux / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [debug, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -72,12 +76,15 @@ jobs:
             >> "$GITHUB_ENV"
 
       - name: Run Android host checks
-        run: bash scripts/check.sh --android-only
+        env:
+          ANDROID_SHARD: ${{ matrix.shard }}
+        run: bash scripts/check.sh --android-shard "$ANDROID_SHARD"
 
-      - name: Upload short-lived Android build evidence
+      # Use the same search paths so both archives are rooted at apps/android/build.
+      - name: Upload Android build results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-host-${{ github.sha }}
+          name: android-part-${{ matrix.shard }}-${{ github.sha }}
           path: |
             apps/android/build/outputs/apk/debug/android-debug.apk
             apps/android/build/outputs/apk/trustedLan/android-trustedLan.apk
@@ -85,4 +92,44 @@ jobs:
             apps/android/build/reports/lint-results-debug.html
             apps/android/build/test-results/testDebugUnitTest/
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  android-host:
+    name: Android host / Linux
+    needs: android-build
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require all Android builds to pass
+        env:
+          BUILD_RESULT: ${{ needs.android-build.result }}
+        run: test "$BUILD_RESULT" = success
+
+      - name: Collect Android build results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: android-part-*-${{ github.sha }}
+          merge-multiple: true
+          path: evidence
+
+      - name: Verify Android build evidence
+        working-directory: evidence
+        run: |
+          test -s outputs/apk/debug/android-debug.apk
+          test -s outputs/apk/trustedLan/android-trustedLan.apk
+          test -s outputs/apk/release/android-release-unsigned.apk
+          test -s reports/lint-results-debug.html
+          for result in test-results/testDebugUnitTest/TEST-*.xml; do
+            test -s "$result"
+          done
+
+      - name: Upload short-lived Android build evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-host-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 7
