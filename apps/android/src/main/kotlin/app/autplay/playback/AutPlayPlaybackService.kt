@@ -2179,18 +2179,19 @@ class AutPlayPlaybackService : MediaSessionService() {
         val position = sourcePositionMs()
         val mode = player.repeatMode.fromMedia3RepeatMode()
         val timeline = player.currentTimeline
-        val order = if (player.shuffleModeEnabled && timeline.windowCount == queue.entries.size) {
+        val playbackOrder = if (player.shuffleModeEnabled && timeline.windowCount == queue.entries.size) {
             generateSequence(timeline.getFirstWindowIndex(true)) { index ->
                 timeline.getNextWindowIndex(index, Player.REPEAT_MODE_OFF, true).takeIf { it != C.INDEX_UNSET }
             }.take(queue.entries.size).mapNotNull(queue.entries::getOrNull).toList()
         } else queue.entries
+        val order = onlineCheckpointEntries(playbackOrder, current) ?: return null
         val library = AutPlayRuntime.database(applicationContext).libraryDao()
         val refs = order.map { it.localUserTrackRefId }.distinct().chunked(200)
             .flatMap { ids -> library.trackRefs(ids, ids.size) }.associateBy { it.localUserTrackRefId }
         val ctx = queue.snapshot.sourceContextId
         val wave = PersonalWaveSession.restore(ctx, owner)
         val album = PersonalWaveSession.albumOf(ctx)
-        if (onlinePersonalQueueId() != queueId || order.none { it.queueEntryId == current }) return null
+        if (onlinePersonalQueueId() != queueId) return null
         return OnlinePlaybackCheckpoint(
             order.map { entry ->
                 val ref = refs[entry.localUserTrackRefId]
