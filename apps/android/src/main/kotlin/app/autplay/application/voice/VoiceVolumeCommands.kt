@@ -5,23 +5,29 @@ import app.autplay.application.voice.VoiceIntent.Volume
 /** Absolute levels and signed steps have different units, ranges and safety rules. */
 internal object VoiceVolumeCommands {
     private val numbers = buildMap {
-        val small = "ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать".split(' ')
-        small.forEachIndexed { index, word -> put(word, index) }
-        "двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто".split(' ')
-            .forEachIndexed { index, word ->
+        fun register(units: String, tens: String) {
+            val small = units.split(' ')
+            small.forEachIndexed { index, word -> put(word, index) }
+            tens.split(' ').forEachIndexed { index, word ->
                 val base = 20 + index * 10
                 put(word, base)
                 for (i in 1..9) put("$word " + small[i], base + i)
             }
+        }
+        register("ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать",
+            "двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто")
+        // After «до», both the tens and the units can take the genitive case.
+        register("нуля одного двух трех четырех пяти шести семи восьми девяти десяти одиннадцати двенадцати тринадцати четырнадцати пятнадцати шестнадцати семнадцати восемнадцати девятнадцати",
+            "двадцати тридцати сорока пятидесяти шестидесяти семидесяти восьмидесяти девяноста")
         put("сто", 100)
-        put("нуля", 0)
+        put("ста", 100)
         put("нуль", 0)
     }
 
     private val fractions = mapOf(
         "половина" to 50, "половину" to 50, "половины" to 50, "наполовину" to 50,
         "четверть" to 25, "четверти" to 25, "одну четверть" to 25, "одна четверть" to 25,
-        "три четверти" to 75, "минимум" to 0, "минимума" to 0,
+        "три четверти" to 75, "трех четвертей" to 75, "минимум" to 0, "минимума" to 0,
         "максимум" to 100, "максимума" to 100, "полную" to 100, "полная" to 100,
         "1/4" to 25, "1/2" to 50, "3/4" to 75,
     )
@@ -31,9 +37,13 @@ internal object VoiceVolumeCommands {
     private const val SOUND = "(?:громкость|звук|уровень громкости|уровень звука)(?: плеера)?"
     private val level = Regex("""$SET$SOUND (?:(?:на|до|в) )?(.+)""")
     private val inverted = Regex("""$SET(?:(?:на|до) )?(.+) (?:громкости|звука)""")
-    private val step = Regex("""(?:сделай )?(?:$SOUND )?(?:чуть |немного )?(?:по)?(тише|громче)(?: (?:на )?(.+))?""")
-    private val adjust = Regex("""(прибавь|убавь|увеличь|уменьши|добавь) (?:громкость|громкости|звук|звука)(?: (?:на )?(.+))?""")
-    private val shortAdjust = Regex("""(прибавь|убавь)(?: (?:на )?(.+))?""")
+    private const val MEDIA = "(?:музыку|трек|песню)"
+    private const val STEP = "(?:чуть |немного |чуть-чуть )?(?:по)?(тише|громче)"
+    private const val CHANGE = "(?: (?:(на|до) )?(.+))?"
+    private val step = Regex("""(?:сделай $MEDIA |(?:сделай )?(?:$SOUND )?)$STEP$CHANGE""")
+    private val invertedStep = Regex("""сделай $STEP (?:$MEDIA|звук)$CHANGE""")
+    private val adjust = Regex("""(прибавь|убавь|увеличь|уменьши|добавь) (?:$SOUND|громкости|звука)$CHANGE""")
+    private val shortAdjust = Regex("""(прибавь|убавь)$CHANGE""")
     private val full = Regex("""$SET(?:на )?(?:полную|всю|максимальную) громкость""")
     private val half = Regex("""$SET(?:на )?полгромкости""")
 
@@ -61,13 +71,21 @@ internal object VoiceVolumeCommands {
         }
         if (full.matches(command)) return Volume.Level(100)
         if (half.matches(command)) return Volume.Level(50)
-        val stepMatch = step.matchEntire(command) ?: adjust.matchEntire(command) ?: shortAdjust.matchEntire(command)
+        val stepMatch = invertedStep.matchEntire(command) ?: step.matchEntire(command)
+            ?: adjust.matchEntire(command) ?: shortAdjust.matchEntire(command)
         if (stepMatch != null) {
             val louder = when (stepMatch.groupValues[1]) {
                 "громче", "прибавь", "увеличь", "добавь" -> true
                 else -> false
             }
-            val delta = stepMatch.groups[2]?.value?.let { number(it)?.takeIf { n -> n in 1..20 } ?: return null }
+            val value = stepMatch.groups[3]?.value ?: return Volume.Step(louder)
+            // «На» adds a bounded step. «До» names the absolute target even for a directional verb.
+            if (stepMatch.groupValues[2] == "до") {
+                val target = amount(value) ?: return null
+                if (target !in 0..100 || louder && target == 0 || !louder && target == 100) return null
+                return Volume.Level(target, louder)
+            }
+            val delta = number(value)?.takeIf { it in 1..20 } ?: return null
             return Volume.Step(louder, delta)
         }
         val levelMatch = level.matchEntire(command) ?: inverted.matchEntire(command) ?: return null

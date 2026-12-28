@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_series_label">«Слушай, плеер» (эксперимент)</string>
+    <string name="voice_series_hint">Нажмите микрофон. Перед каждой командой, включая первую, скажите «Слушай, плеер», дождитесь «Говорите» и произнесите команду. Вся серия длится до 30 секунд и только пока открыт плеер. Для остановки нажмите «Завершить». Речь обрабатывается на телефоне и не сохраняется.</string>
+    <string name="voice_waiting">Скажите «Слушай, плеер» и дождитесь «Говорите»</string>
+    <string name="voice_end">Завершить</string>
+    <string name="voice_finish">Распознать сейчас</string>
+    <string name="voice_expired">Время серии истекло. Микрофон выключен.</string>
+</resources>

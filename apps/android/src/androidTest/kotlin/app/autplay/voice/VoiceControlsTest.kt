@@ -61,9 +61,13 @@ class VoiceControlsTest {
         compose.waitUntil(15000) {
             compose.onAllNodes(hasTestTag("voice-microphone") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithTag("voice-volume").assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithTag("voice-volume").assertDoesNotExist()
         compose.onNodeWithTag("voice-microphone").assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
+        compose.waitUntil(15000) { compose.onAllNodesWithTag("voice-enabled").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("voice-enabled").performScrollTo().assertIsDisplayed().assertIsOff()
+        compose.onNodeWithTag("voice-series").performScrollTo().assertIsOff().assertIsNotEnabled()
+        compose.onNodeWithTag("voice-level").assertDoesNotExist()
+        compose.onNodeWithTag("voice-mute").assertDoesNotExist()
         compose.onNodeWithText(labels.getString(R.string.voice_done)).performClick()
         compose.onNodeWithTag("voice-enabled").assertDoesNotExist()
         assertEquals(permission, app.checkSelfPermission(Manifest.permission.RECORD_AUDIO))

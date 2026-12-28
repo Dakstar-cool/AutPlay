@@ -1,14 +1,21 @@
 package app.autplay.voice
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.os.PowerManager
 import android.os.SystemClock
 import app.autplay.application.voice.SpeechWindow
+import app.autplay.application.voice.VoiceSeries
+import app.autplay.application.voice.CAPTURE_LIMIT
+import app.autplay.application.voice.LEAD_IN
+import app.autplay.application.voice.prepareSpeech
 import java.io.File
 import java.security.DigestInputStream
 import java.security.MessageDigest
@@ -104,11 +111,47 @@ internal object OfflineSpeech {
         return Model(active.absolutePath)
     }
 
+    // Never use a partial hypothesis or bias the decoder towards the wake phrase.
+    suspend fun awaitWake(context: Context, series: VoiceSeries, waiting: () -> Unit): Boolean =
+        withContext(Dispatchers.IO) {
+            lock.withLock {
+                val model = loaded ?: prepare(context).also { loaded = it }
+                currentCoroutineContext().ensureActive()
+                Recognizer(model, 16000f).use { detector ->
+                    detector.setWords(true)
+                    if (!series.startWaiting(SystemClock.elapsedRealtime())) return@withContext false
+                    withRecorder(context, echoControl = true) { mic ->
+                        val block = ShortArray(1600)
+                        try {
+                            withContext(Dispatchers.Main.immediate) { waiting() }
+                            while (mic.read(block) { series.open(it) }) {
+                                if (!detector.acceptWaveForm(block, block.size)) continue
+                                currentCoroutineContext().ensureActive()
+                                val final = JSONObject(detector.result)
+                                val words = final.optJSONArray("result") ?: continue
+                                if (words.length() != 2 || words.getJSONObject(0).optString("word") != "слушай" ||
+                                    words.getJSONObject(1).optString("word") != "плеер") continue
+                                val scores = List(2) { words.getJSONObject(it).optDouble("conf", 0.0) }
+                                if (series.acceptFinal(final.optString("text"), scores, SystemClock.elapsedRealtime())) {
+                                    return@withRecorder true
+                                }
+                            }
+                            false
+                        } finally {
+                            block.fill(0)
+                        }
+                    }
+                }
+            }
+        }
+
     suspend fun recognize(
         context: Context,
+        series: VoiceSeries? = null,
         beforeCapture: suspend () -> Unit,
         listening: () -> Unit,
         processing: () -> Unit,
+        finish: () -> Boolean = { false },
     ): String? = withContext(Dispatchers.IO) {
         lock.withLock {
             val model = loaded ?: prepare(context).also { loaded = it }
@@ -116,19 +159,21 @@ internal object OfflineSpeech {
             Recognizer(model, 16000f).use { recognizer ->
                 recognizer.setWords(true)
                 withContext(Dispatchers.Main.immediate) { beforeCapture() }
-                val samples = ShortArray(160000)
+                val samples = ShortArray(CAPTURE_LIMIT + LEAD_IN)
                 try {
-                    val count = capture(context, samples, listening)
-                    if (count == 0) return@withContext null
+                    val count = withRecorder(context, echoControl = series != null) { mic ->
+                        capture(mic, samples, series, listening, finish)
+                    }
                     withContext(Dispatchers.Main.immediate) { processing() }
+                    if (count == 0) return@withContext null
                     currentCoroutineContext().ensureActive()
-                    recognizer.acceptWaveForm(samples, count)
+                    recognizer.acceptWaveForm(samples, prepareSpeech(samples, count))
                     samples.fill(0)
                     currentCoroutineContext().ensureActive()
                     val final = JSONObject(recognizer.finalResult)
                     val words = final.optJSONArray("result") ?: return@withContext null
                     if (words.length() !in 1..24 || (0 until words.length()).any {
-                            words.getJSONObject(it).optDouble("conf", 0.0) < .80
+                            words.getJSONObject(it).optDouble("conf", 0.0) !in .80..1.0
                         }) return@withContext null
                     final.optString("text").takeIf { it.isNotBlank() }
                 } finally {
@@ -138,57 +183,95 @@ internal object OfflineSpeech {
         }
     }
 
-    private suspend fun capture(context: Context, samples: ShortArray, listening: () -> Unit): Int {
-        val manager = context.getSystemService(AudioManager::class.java)
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            throw SecurityException("RECORD_AUDIO")
-        }
-        val size = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        check(size > 0)
+    private suspend fun capture(
+        mic: Input,
+        samples: ShortArray,
+        series: VoiceSeries?,
+        listening: () -> Unit,
+        finish: () -> Boolean,
+    ): Int {
         val frame = ShortArray(320)
         val window = SpeechWindow()
-        val recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
-            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(6400, size))
         try {
-            currentCoroutineContext().ensureActive()
-            check(recorder.state == AudioRecord.STATE_INITIALIZED)
-            recorder.startRecording()
-            check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
             val start = SystemClock.elapsedRealtime()
             withContext(Dispatchers.Main.immediate) { listening() }
             var written = 0
-            var offset = 0
-            var speechStarted = false
-            while (written < samples.size) {
-                currentCoroutineContext().ensureActive()
-                val elapsed = SystemClock.elapsedRealtime() - start
-                if (elapsed >= 10000 || !speechStarted && elapsed >= 3000) return 0
-                check(manager.mode == AudioManager.MODE_NORMAL && !manager.isMicrophoneMute &&
-                    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-                if (android.os.Build.VERSION.SDK_INT >= 29) check(recorder.activeRecordingConfiguration?.isClientSilenced != true)
-                val n = recorder.read(frame, offset, frame.size - offset, AudioRecord.READ_NON_BLOCKING)
-                check(n >= 0)
-                offset += n
-                if (offset < frame.size) {
-                    delay(8)
-                    continue
+            while (written < CAPTURE_LIMIT) {
+                val ready = mic.read(frame) { now ->
+                    now - start < (if (window.hasSpeech) 10000 else 3000) && series?.open(now) != false
                 }
+                if (!ready) return 0
                 frame.copyInto(samples, written)
-                written += offset
-                offset = 0
-                when (window.accept(frame)) {
+                written += frame.size
+                when (window.accept(frame, finish())) {
                     SpeechWindow.State.Complete -> return written
-                    SpeechWindow.State.Listening -> speechStarted = window.hasSpeech
+                    SpeechWindow.State.Listening -> Unit
                     else -> return 0
                 }
             }
             return 0
         } finally {
             frame.fill(0)
+        }
+    }
+
+    private class Input(private val context: Context, private val recorder: AudioRecord) {
+        private val manager = context.getSystemService(AudioManager::class.java)
+        private val screen = context.getSystemService(PowerManager::class.java)
+        private val keyguard = context.getSystemService(KeyguardManager::class.java)
+
+        fun checkAccess() {
+            check(manager.mode == AudioManager.MODE_NORMAL && !manager.isMicrophoneMute &&
+                screen.isInteractive && !keyguard.isKeyguardLocked &&
+                context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+            if (android.os.Build.VERSION.SDK_INT >= 29) check(recorder.activeRecordingConfiguration?.isClientSilenced != true)
+        }
+
+        suspend fun read(block: ShortArray, withinLimit: (Long) -> Boolean): Boolean {
+            var offset = 0
+            while (offset < block.size) {
+                currentCoroutineContext().ensureActive()
+                if (!withinLimit(SystemClock.elapsedRealtime())) return false
+                checkAccess()
+                val n = recorder.read(block, offset, block.size - offset, AudioRecord.READ_NON_BLOCKING)
+                check(n >= 0)
+                offset += n
+                if (offset < block.size) delay(8)
+            }
+            return true
+        }
+    }
+
+    private suspend fun <T> withRecorder(context: Context, echoControl: Boolean, block: suspend (Input) -> T): T {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("RECORD_AUDIO")
+        }
+        val size = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        check(size > 0)
+        val recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(32000, size))
+        var echo: AcousticEchoCanceler? = null
+        try {
+            check(recorder.state == AudioRecord.STATE_INITIALIZED)
+            if (echoControl && AcousticEchoCanceler.isAvailable()) {
+                try {
+                    echo = AcousticEchoCanceler.create(recorder.audioSessionId)
+                    echo?.setEnabled(true)
+                } catch (_: RuntimeException) {
+                    // Optional device effect. Never change the global audio mode or route.
+                }
+            }
+            val mic = Input(context, recorder)
+            mic.checkAccess()
+            currentCoroutineContext().ensureActive()
+            recorder.startRecording()
+            check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+            return block(mic)
+        } finally {
             try {
                 if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
             } finally {
-                recorder.release()
+                try { echo?.release() } finally { recorder.release() }
             }
         }
     }

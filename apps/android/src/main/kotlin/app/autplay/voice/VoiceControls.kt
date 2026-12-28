@@ -23,10 +23,10 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.withResumed
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.util.UnstableApi
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import app.autplay.ui.AutPlayDialog
@@ -39,27 +39,39 @@ import app.autplay.data.settings.PlayerControls
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.playback.*
 import java.util.UUID
-import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 
 private data class Choice(val title: String, val options: List<String>, val reply: CompletableDeferred<Int>)
 
-private class Session(val target: VoiceTarget, val settings: PlayerControls, preparing: String) {
+private class Session(
+    var target: VoiceTarget,
+    var settings: PlayerControls,
+    preparing: String,
+    val series: VoiceSeries? = if (settings.seriesEnabled) VoiceSeries() else null,
+    val previous: String? = null,
+) {
     val id = UUID.randomUUID().toString()
     var job: Job? = null
     var stage by mutableStateOf(preparing)
     var transcript by mutableStateOf<String?>(null)
     var choice by mutableStateOf<Choice?>(null)
+    var capturing by mutableStateOf(false)
+    @Volatile var finishRequested = false
     var done by mutableStateOf(false)
     @Volatile var cancelled = false
     @Volatile var route = 0
 
+    fun remaining() = series?.remaining(SystemClock.elapsedRealtime()) ?: 30000L
+
     suspend fun ask(title: String, options: List<String>): Int? {
         val reply = CompletableDeferred<Int>()
         choice = Choice(title, options, reply)
-        return try { withTimeoutOrNull(30000) { reply.await() } } finally { choice = null }
+        return try {
+            withTimeoutOrNull(remaining()) { reply.await() }?.takeIf { remaining() > 0L }
+        } finally { choice = null }
     }
 
     fun cancel() {
@@ -86,12 +98,17 @@ internal fun VoiceControls(
 ) {
     val context = LocalContext.current
     val store = remember(context) { applicationNonSecretSettingsStore(context) }
-    val controls by remember(store) { store.playerControls.catch { } }.collectAsState(initial = null)
+    val controls by remember(store) {
+        store.playerControls.map<PlayerControls, PlayerControls?> { it }.catch { emit(null) }
+    }.collectAsState(initial = null)
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val audio = remember(context) { context.getSystemService(AudioManager::class.java) }
     val currentAllowed by rememberUpdatedState(allowed)
     val currentOwner by rememberUpdatedState(binding)
+    val currentQueue by rememberUpdatedState(queue)
+    val currentFeed by rememberUpdatedState(feed)
+    val currentHiddenEntries by rememberUpdatedState(hiddenEntries)
     val currentSettings by rememberUpdatedState(controls)
     var session by remember { mutableStateOf<Session?>(null) }
     var awaitingPermission by remember { mutableStateOf<Session?>(null) }
@@ -115,11 +132,13 @@ internal fun VoiceControls(
     }
     fun active(s: Session) = !s.cancelled && session === s && currentAllowed &&
         currentOwner == s.target.owner && currentSettings?.voiceEnabled == true &&
-        lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && audio.mode == AudioManager.MODE_NORMAL &&
+        (s.series == null || currentSettings?.seriesEnabled == true && s.remaining() > 0L) &&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && audio.mode == AudioManager.MODE_NORMAL &&
         context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    DisposableEffect(lifecycle, binding, allowed, controls?.voiceEnabled) {
+    DisposableEffect(lifecycle, binding, allowed, controls?.voiceEnabled, controls?.seriesEnabled) {
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE && awaitingPermission == null) close()
             if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_DESTROY) {
                 settingsOpen = false
                 unload()
@@ -131,12 +150,18 @@ internal fun VoiceControls(
             override fun onLowMemory() = unload()
             override fun onTrimMemory(level: Int) { if (level >= 10) unload() }
         }
+        fun routeChanged() {
+            session?.let { s ->
+                s.route++
+                if (s.series != null) close()
+            }
+        }
         val routes = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
-                if (added.any { it.isSink }) session?.let { it.route++ }
+                if (added.any { it.isSink || it.isSource }) routeChanged()
             }
             override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
-                if (removed.any { it.isSink }) session?.let { it.route++ }
+                if (removed.any { it.isSink || it.isSource }) routeChanged()
             }
         }
         lifecycle.addObserver(observer)
@@ -150,24 +175,64 @@ internal fun VoiceControls(
         }
     }
 
-    fun runSession(s: Session) {
+    fun runSession(s: Session): Unit {
         if (session !== s || s.job != null) return
         release?.cancel()
         s.job = scope.launch {
+            lifecycle.withResumed { }
+            val series = s.series
+            var continueSeries = false
             val monitor = launch monitorLoop@{
                 while (isActive) {
                     delay(100)
+                    if (s.remaining() == 0L && session === s) {
+                        s.cancel()
+                        s.capturing = false
+                        s.stage = context.getString(R.string.voice_expired)
+                        s.done = true
+                        idle()
+                        return@monitorLoop
+                    }
                     if (!active(s)) { close(); return@monitorLoop }
                 }
             }
             try {
-                check(active(s))
-                val text = OfflineSpeech.recognize(context, {
+                val permitted = store.playerControls.first()
+                check(active(s) && permitted.voiceEnabled && (series == null || permitted.seriesEnabled))
+                if (series != null) {
+                    val woke = OfflineSpeech.awaitWake(context, series) {
+                        check(active(s))
+                        s.stage = context.getString(R.string.voice_waiting)
+                    }
+                    if (!woke) {
+                        s.stage = context.getString(R.string.voice_expired)
+                        return@launch
+                    }
+                    check(active(s))
+                    s.stage = context.getString(R.string.voice_start)
+                    s.settings = store.playerControls.first()
+                    check(s.settings.voiceEnabled && s.settings.seriesEnabled)
+                    val state = PlaybackRuntimeState.state.value
+                    s.target = VoiceTarget(currentOwner, currentQueue, state.localUserTrackRefId,
+                        PlaybackRuntimeState.selection.get())
+                }
+                val text = OfflineSpeech.recognize(context, series, beforeCapture = {
                     check(active(s) && s.target.matches(PlaybackRuntimeState.state.value))
                     PlayerGain.begin(s.id)
+                    check(active(s) && series?.open(SystemClock.elapsedRealtime()) != false)
+                }, listening = {
                     check(active(s))
-                }, { s.stage = context.getString(R.string.voice_speak) }, { s.stage = context.getString(R.string.voice_recognizing) })
+                    s.capturing = true
+                    s.stage = context.getString(R.string.voice_speak)
+                }, processing = {
+                    s.capturing = false
+                    s.stage = context.getString(R.string.voice_recognizing)
+                }, finish = { s.finishRequested })
                 ensureActive()
+                if (series?.open(SystemClock.elapsedRealtime()) == false) {
+                    s.stage = context.getString(R.string.voice_expired)
+                    return@launch
+                }
                 s.transcript = text
                 val command = text?.let(VoiceParser::parse)
                 if (command !is VoiceIntent.Volume) PlayerGain.end(s.id)
@@ -196,17 +261,18 @@ internal fun VoiceControls(
                         if (target != before.volume) {
                             check(active(s) && s.target.matches(PlaybackRuntimeState.state.value))
                             store.editPlayerControls {
-                                check(it == before && !s.cancelled && (!maximum || route == s.route))
+                                check(it == before && !s.cancelled && s.remaining() > 0L && (!maximum || route == s.route))
                                 it.copy(volume = target)
                             }
                             if (!maximum) check(PlayerGain.awaitVolume(s.id, target))
                         }
                         context.getString(if (target.muted) R.string.voice_percent_muted else R.string.voice_percent, target.percent)
                     }
-                    else -> VoiceActions(context, owner, wave, feed, hiddenEntries).execute(
+                    else -> VoiceActions(context, owner, wave, currentFeed, currentHiddenEntries).execute(
                         s.target, command, { active(s) }, s::ask,
                     )
                 }
+                continueSeries = series != null && command != null
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: OutOfMemoryError) {
@@ -219,8 +285,18 @@ internal fun VoiceControls(
             } finally {
                 monitor.cancel()
                 PlayerGain.end(s.id)
-                s.done = true
-                if (!s.cancelled) idle()
+                s.capturing = false
+                if (continueSeries && series != null && active(s) && series.open(SystemClock.elapsedRealtime())) {
+                    // New ID, confirmation, target and capture for every turn. No transcript is carried over.
+                    s.transcript = null
+                    val next = Session(s.target, s.settings, context.getString(R.string.voice_start), series, s.stage)
+                    session = next
+                    runSession(next)
+                } else {
+                    series?.close()
+                    s.done = true
+                    if (!s.cancelled) idle()
+                }
             }
         }
     }
@@ -253,71 +329,39 @@ internal fun VoiceControls(
         modifier = Modifier.size(48.dp).testTag("voice-microphone")) {
         Icon(painterResource(R.drawable.ic_voice_mic), context.getString(R.string.voice_mic))
     }
-    IconButton(onClick = { settingsOpen = true }, modifier = Modifier.size(48.dp).testTag("voice-volume")) {
-        Icon(painterResource(R.drawable.ic_voice_volume), context.getString(R.string.voice_volume_action))
-    }
     if (settingsOpen) {
-        fun update(transform: (PlayerControls) -> PlayerControls) {
-            close()
-            scope.launch {
-                try { store.editPlayerControls(transform) }
-                catch (_: java.io.IOException) { message = context.getString(R.string.voice_save_error) }
-            }
-        }
-        AutPlayDialog(onDismissRequest = { settingsOpen = false }, title = { Text(context.getString(R.string.voice_settings)) },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    val current = controls
-                    if (current == null) Text(context.getString(R.string.voice_settings_error)) else {
-                        val volume = current.volume
-                        var percent by remember(volume) { mutableFloatStateOf(volume.percent.toFloat()) }
-                        val levelLabel = context.getString(R.string.voice_level)
-                        Text(context.getString(R.string.voice_setting_value, levelLabel, percent.roundToInt()))
-                        Slider(percent, { percent = it }, valueRange = 0f..100f,
-                            modifier = Modifier.semantics { contentDescription = levelLabel },
-                            onValueChangeFinished = { update { it.copy(volume = it.volume.copy(percent = percent.roundToInt())) } })
-                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                            Text(context.getString(R.string.voice_mute), Modifier.weight(1f))
-                            Switch(volume.muted, { mute -> update { it.copy(volume = it.volume.copy(muted = mute)) } },
-                                modifier = Modifier.semantics { contentDescription = context.getString(R.string.voice_mute) })
-                        }
-                        var step by remember(volume) { mutableFloatStateOf(volume.step.toFloat()) }
-                        val stepLabel = context.getString(R.string.voice_step)
-                        Text(context.getString(R.string.voice_setting_value, stepLabel, step.roundToInt()))
-                        Slider(step, { step = it }, valueRange = 1f..20f, steps = 18,
-                            modifier = Modifier.semantics { contentDescription = stepLabel },
-                            onValueChangeFinished = { update { it.copy(volume = it.volume.copy(step = step.roundToInt())) } })
-                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                            Text(context.getString(R.string.voice_mic), Modifier.weight(1f))
-                            Switch(current.voiceEnabled, { on -> update { it.copy(voiceEnabled = on) } },
-                                modifier = Modifier.testTag("voice-enabled").semantics {
-                                    contentDescription = context.getString(R.string.voice_mic)
-                                })
-                        }
-                        Text(context.getString(R.string.voice_hint),
-                            style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }, confirmButton = { TextButton(onClick = { settingsOpen = false }) { Text(context.getString(R.string.voice_done)) } })
+        AutPlayDialog(onDismissRequest = { settingsOpen = false }, title = { Text(context.getString(R.string.voice_mic)) },
+            text = { VoiceSettings(voiceOnly = true) },
+            confirmButton = { TextButton(onClick = { settingsOpen = false }) { Text(context.getString(R.string.voice_done)) } })
     }
     session?.let { s ->
         AutPlayDialog(secure = true, onDismissRequest = { close() }, title = { Text(context.getString(R.string.voice_mic)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
+                    s.previous?.takeIf { !s.capturing && !s.done && s.choice == null && s.transcript == null }?.let {
+                        Text(it, style = MaterialTheme.typography.bodyMedium)
+                    }
                     s.transcript?.let { Text(context.getString(R.string.voice_spoken, it), style = MaterialTheme.typography.bodyMedium) }
                     val choice = s.choice
                     Text(choice?.title ?: s.stage, Modifier.padding(top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite })
-                    if (!s.done) {
-                        TextButton(onClick = {
-                            close()
-                            settingsOpen = true
-                        }) { Text(context.getString(R.string.voice_manual)) }
+                    if (s.capturing) {
+                        TextButton(onClick = { s.finishRequested = true }, modifier = Modifier.testTag("voice-finish")) {
+                            Text(context.getString(R.string.voice_finish))
+                        }
                     }
                     choice?.options?.forEachIndexed { index, label ->
                         TextButton(onClick = { choice.reply.complete(index) }) { Text(label) }
                     }
                 }
-            }, confirmButton = { TextButton(onClick = { close() }) { Text(if (s.done) context.getString(R.string.voice_done) else context.getString(R.string.voice_cancel)) } })
+            }, confirmButton = {
+                TextButton(onClick = { close() }, modifier = Modifier.testTag("voice-close")) {
+                    Text(context.getString(when {
+                        s.done -> R.string.voice_done
+                        s.series != null -> R.string.voice_end
+                        else -> R.string.voice_cancel
+                    }))
+                }
+            })
     }
     message?.let {
         AutPlayDialog(onDismissRequest = { message = null }, text = { Text(it) },

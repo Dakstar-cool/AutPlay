@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="voice_mic">AutPlay Voice</string>
-    <string name="voice_volume_action">Player volume and Voice</string>
     <string name="voice_start">Preparing…</string>
     <string name="voice_speak">Speak now</string>
     <string name="voice_recognizing">Recognizing…</string>
@@ -23,7 +22,6 @@
     <string name="voice_save_error">Couldn’t save settings</string>
     <string name="voice_level">Player volume</string>
     <string name="voice_mute">Mute</string>
-    <string name="voice_step">Volume step</string>
     <string name="voice_setting_value">%1$s · %2$d%%</string>
     <string name="voice_hint">Tap the microphone and say one command in Russian. Your phone processes speech locally without saving it.</string>
     <string name="voice_manage">Excluded artists</string>
@@ -31,7 +29,6 @@
     <string name="voice_list_empty">No excluded artists</string>
     <string name="voice_list_error">Couldn’t update exclusions. Reopen settings and try again.</string>
     <string name="voice_list_progress">Updating exclusions…</string>
-    <string name="voice_manual">Adjust volume manually</string>
     <string name="voice_done">Done</string>
     <string name="voice_close">Close</string>
     <string name="voice_cancel">Cancel</string>

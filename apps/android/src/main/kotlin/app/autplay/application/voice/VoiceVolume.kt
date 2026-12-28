@@ -1,6 +1,6 @@
 package app.autplay.application.voice
 
-data class PlayerVolume(val percent: Int = 100, val muted: Boolean = false, val step: Int = 10) {
+data class PlayerVolume(val percent: Int = 60, val muted: Boolean = false, val step: Int = 10) {
     init { require(percent in 0..100 && step in 1..20) }
     fun gain(ducked: Boolean) = if (muted) 0f else percent / 100f * if (ducked) .25f else 1f
 }
@@ -8,7 +8,11 @@ data class PlayerVolume(val percent: Int = 100, val muted: Boolean = false, val 
 internal fun PlayerVolume.target(command: VoiceIntent.Volume): PlayerVolume = when (command) {
     VoiceIntent.Volume.Read -> this
     is VoiceIntent.Volume.Mute -> copy(muted = command.enabled)
-    is VoiceIntent.Volume.Level -> copy(percent = command.percent)
+    is VoiceIntent.Volume.Level -> when (command.louder) {
+        true -> copy(percent = maxOf(percent, command.percent))
+        false -> copy(percent = minOf(percent, command.percent))
+        null -> copy(percent = command.percent)
+    }
     is VoiceIntent.Volume.Step -> copy(percent = (percent + (command.amount ?: step) *
         if (command.louder) 1 else -1).coerceIn(0, 100))
 }
@@ -40,7 +44,7 @@ internal class SpeechWindow {
     val hasSpeech get() = active >= 4
 
     /** Exactly 20 ms of signed mono PCM at 16 kHz. A spike alone is not speech. */
-    fun accept(frame: ShortArray): State {
+    fun accept(frame: ShortArray, finish: Boolean = false): State {
         require(frame.size == 320)
         frames++
         val loud = frame.sumOf { it.toLong() * it } >= 320L * 300 * 300
@@ -49,7 +53,8 @@ internal class SpeechWindow {
         return when {
             frames >= 500 -> State.Truncated
             active < 4 && frames >= 150 -> State.Silence
-            active >= 4 && gap >= 25 -> State.Complete
+            finish && !hasSpeech -> State.Silence
+            hasSpeech && (finish || gap >= 160) -> State.Complete
             else -> State.Listening
         }
     }

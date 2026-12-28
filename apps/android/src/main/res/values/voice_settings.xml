@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_series_label">“Слушай, плеер” (experimental)</string>
+    <string name="voice_series_hint">Tap the microphone. Before each command, including the first, say “Слушай, плеер”, wait for “Speak now” and give your command in Russian. The entire session lasts up to 30 seconds, only while the player is open. Tap “End session” to stop. Speech stays on your phone and is not saved.</string>
+    <string name="voice_waiting">Say “Слушай, плеер” and wait for “Speak now”</string>
+    <string name="voice_end">End session</string>
+    <string name="voice_finish">Recognize now</string>
+    <string name="voice_expired">Session timed out. Microphone off.</string>
+</resources>

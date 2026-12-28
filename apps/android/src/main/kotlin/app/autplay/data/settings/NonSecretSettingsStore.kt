@@ -168,11 +168,13 @@ class DataStoreNonSecretSettingsStore(
     override suspend fun editPlayerControls(transform: (PlayerControls) -> PlayerControls) {
         dataStore.edit { prefs ->
             val before = readPlayerControls(prefs)
-            val after = transform(before)
+            val requested = transform(before)
+            val after = if (requested.voiceEnabled) requested else requested.copy(seriesEnabled = false)
             prefs[volumePercent] = after.volume.percent
             prefs[volumeMuted] = after.volume.muted
             prefs[volumeStep] = after.volume.step
             prefs[voiceEnabled] = after.voiceEnabled
+            prefs[seriesEnabled] = after.seriesEnabled
             if (before != after) prefs[controlsRevision] = before.revision + 1
         }
     }

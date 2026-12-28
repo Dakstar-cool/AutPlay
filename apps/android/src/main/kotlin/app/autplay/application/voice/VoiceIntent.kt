@@ -4,7 +4,7 @@ internal sealed interface VoiceIntent {
     enum class Transport : VoiceIntent { Pause, Resume, Next, Previous, RepeatOne, RepeatOnce, RepeatOff, Shuffle, Ordered }
     sealed interface Volume : VoiceIntent {
         data class Step(val louder: Boolean, val amount: Int? = null) : Volume
-        data class Level(val percent: Int) : Volume
+        data class Level(val percent: Int, val louder: Boolean? = null) : Volume
         data class Mute(val enabled: Boolean) : Volume
         data object Read : Volume
     }
@@ -23,9 +23,8 @@ internal object VoiceParser {
         val input = text.lowercase().replace('ё', 'е').trim()
         val phrase = input.trimEnd('.', '?', '!').trimEnd().replace(spaces, " ")
         val command = VoiceCommandForms.normalize(phrase)
-        if ('?' in input) return VoiceVolumeCommands.parse(command)?.takeIf { it == VoiceIntent.Volume.Read }
-        return VoiceCommandForms.control(command)
-            ?: VoiceVolumeCommands.parse(command)
-            ?: VoiceCommandForms.search(command)
+        val control = VoiceCommandForms.nonSearch(command)
+        if ('?' in input) return control?.takeIf { it == VoiceIntent.Volume.Read }
+        return control ?: VoiceCommandForms.search(command)
     }
 }

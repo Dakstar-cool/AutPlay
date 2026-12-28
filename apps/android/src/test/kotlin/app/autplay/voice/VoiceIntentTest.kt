@@ -46,7 +46,8 @@ class VoiceIntentTest {
         val max = PlayerVolume(95)
         assertTrue(max.needsConfirmation(change("громче", max)))
         assertTrue(current.needsConfirmation(change("максимальная громкость")))
-        assertFalse(PlayerVolume().needsConfirmation(change("максимальная громкость")))
+        assertEquals(60, PlayerVolume().percent)
+        assertFalse(PlayerVolume(100).needsConfirmation(change("максимальная громкость")))
         assertTrue(PlayerVolume(100, true).needsConfirmation(change("верни звук", PlayerVolume(100, true))))
         assertEquals(PlayerVolume(0), change("верни звук", PlayerVolume(0, true)))
         assertEquals(PlayerVolume(65, true), change("громче", PlayerVolume(55, true)))
@@ -84,7 +85,7 @@ class VoiceIntentTest {
         assertEquals(SpeechWindow.State.Silence, empty.accept(silence))
         val window = SpeechWindow()
         repeat(10) { window.accept(voice) }
-        repeat(24) { assertEquals(SpeechWindow.State.Listening, window.accept(silence)) }
+        repeat(159) { assertEquals(SpeechWindow.State.Listening, window.accept(silence)) }
         assertEquals(SpeechWindow.State.Complete, window.accept(silence))
         val cut = SpeechWindow()
         repeat(499) { assertEquals(SpeechWindow.State.Listening, cut.accept(voice)) }

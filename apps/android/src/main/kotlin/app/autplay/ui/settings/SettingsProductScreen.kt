@@ -145,6 +145,8 @@ internal fun SettingsProductScreen(
             )
         }
         UiDestination.SettingsPlayback -> SettingsPageSurface {
+            app.autplay.voice.VoiceSettings()
+            HorizontalDivider(color = AutPlayTokens.colors.border)
             Text(stringResource(R.string.settings_stream_quality), style = MaterialTheme.typography.titleMedium)
             Column(Modifier.fillMaxWidth().selectableGroup()) {
                 StreamQuality.entries.forEach { quality ->
