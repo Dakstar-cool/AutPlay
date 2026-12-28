@@ -13,6 +13,8 @@ internal object VoiceNames {
     private val roman = listOf("a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o",
         "p", "r", "s", "t", "u", "f", "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya")
     private val suffix = Regex("(ами|ями|ому|ему|ого|его|ой|ей|ом|ем|ов|ев|ам|ям|ах|ях|а|я|у|ю|ы|и|ь|й|е)$")
+    private val separator = Regex("""[\s.-]+""")
+    private val spokenDigits = listOf("ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять")
 
     fun artistQuery(raw: String): String {
         val key = artistSearchKey(StageCredits.display(raw.trim())).replace('ё', 'е')
@@ -24,6 +26,40 @@ internal object VoiceNames {
             val i = alphabet.indexOf(c)
             if (i == -1) append(c) else append(roman[i])
         }
+    }
+
+    // Generate suggestions from the current personal row. No global cache or cross-profile aliases.
+    private fun spokenAlias(query: String, name: String): Boolean {
+        if (name.length !in 3..180) return false
+        if (query.length <= 11 && ' ' in name) {
+            val letters = query.replace(" ", "")
+            if (letters.length in 3..6 && letters.all(Char::isLetter)) {
+                val parts = name.split(separator)
+                if (parts.size == letters.length && parts.indices.all { parts[it].firstOrNull() == letters[it] }) return true
+            }
+        }
+        if (name.any(Char::isDigit)) {
+            val spoken = name.split(separator).joinToString(" ") { word ->
+                word.singleOrNull()?.digitToIntOrNull()?.let { spokenDigits[it] } ?: word
+            }
+            if (query == spoken) return true
+        }
+        return false
+    }
+
+    /** One changed, missing, extra or transposed letter. Never merge numbers or versions. */
+    private fun closeTitle(a: String, b: String): Boolean {
+        if (a.length !in 5..100 || b.length !in 5..100 || kotlin.math.abs(a.length - b.length) > 1) return false
+        if (a.any { !it.isLetter() && it != ' ' } || b.any { !it.isLetter() && it != ' ' }) return false
+        val short = if (a.length <= b.length) a else b
+        val long = if (a.length <= b.length) b else a
+        var i = 0
+        while (i < short.length && short[i] == long[i]) i++
+        if (short.length < long.length) return short.regionMatches(i, long, i + 1, short.length - i)
+        if (i == short.length) return false
+        if (short.regionMatches(i + 1, long, i + 1, short.length - i - 1)) return true
+        return i + 1 < short.length && short[i] == long[i + 1] && short[i + 1] == long[i] &&
+            short.regionMatches(i + 2, long, i + 2, short.length - i - 2)
     }
 
     /** 0 is an exact spelling or explicit alias. Other ranks always require a user choice. */
@@ -42,6 +78,7 @@ internal object VoiceNames {
                     word.replace(suffix, "") == tokens[i].replace(suffix, "")
             }) return 1
         if (latin(query) == latin(name)) return 2
+        if (spokenAlias(query, name) || !artist && closeTitle(query, name)) return 3
         return if (artist && artistNameMatches(name, query)) 3 else null
     }
 }

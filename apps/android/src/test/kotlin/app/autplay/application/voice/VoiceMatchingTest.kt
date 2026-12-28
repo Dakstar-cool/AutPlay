@@ -22,6 +22,36 @@ class VoiceMatchingTest {
         assertEquals(1, VoiceNames.rank("Наутилуса", "Наутилус", artist = true))
     }
 
+    @Test fun inflectedFavoritesStillMatchOneArtist() {
+        for (phrase in listOf("Включи любимых песен Короля и Шута",
+            "Включите любимые треки группы Король и Шут", "Поставь любимую песню КиШ")) {
+            val intent = VoiceParser.parse(phrase) as VoiceIntent.Find
+            assertEquals(VoiceIntent.Kind.Favorites, intent.kind)
+            assertEquals(0, VoiceNames.rank(intent.query, "Король и Шут", artist = true))
+        }
+    }
+
+    @Test fun derivedAliasesAndCloseTitlesCanOnlySuggest() {
+        for ((query, name, artist) in listOf(
+            Triple("свп", "Север Ветер Парус", true),
+            Triple("с в п", "Север Ветер Парус", false),
+            Triple("би два", "Би-2", true),
+            Triple("дарога", "Дорога", false),
+            Triple("доргоа", "Дорога", false),
+            Triple("дорга", "Дорога", false),
+            Triple("дороога", "Дорога", false),
+        )) {
+            val score = requireNotNull(VoiceNames.rank(query, name, artist))
+            val kind = if (artist) VoiceIntent.Kind.Artist else VoiceIntent.Kind.Track
+            assertNull(LibraryMatches(listOf(LibraryChoice(kind, "id", name, score)), false).automatic)
+        }
+        assertNull(VoiceNames.rank("св", "Север Ветер", false))
+        assertNull(VoiceNames.rank("синий трамвай", "Север", false))
+        assertNull(VoiceNames.rank("дорога 1", "Дорога 2", false))
+        assertNull(VoiceNames.rank("мир", "Мор", false))
+        assertEquals(0, VoiceNames.rank("дорога", "Дорога", false))
+    }
+
     @Test fun onlyOneExactAndCompleteMatchCanStartWithoutAChoice() {
         val item = LibraryChoice(VoiceIntent.Kind.Track, "a", "Трек", 0)
         assertEquals(item, LibraryMatches(listOf(item), false).automatic)

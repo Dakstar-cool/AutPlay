@@ -6,7 +6,8 @@
     <string name="voice_speak">Говорите</string>
     <string name="voice_recognizing">Распознаю…</string>
     <string name="voice_checking">Проверяю команду…</string>
-    <string name="voice_uncertain">Не удалось уверенно разобрать одну команду</string>
+    <string name="voice_speech_unclear">Не удалось уверенно распознать речь. Повторите после подсказки «Говорите».</string>
+    <string name="voice_uncertain">Не удалось определить команду. Назовите одно действие.</string>
     <string name="voice_maximum">Громкость %1$d%% → 100%%</string>
     <string name="voice_confirm_maximum">Установить 100%</string>
     <string name="voice_no_change">Громкость не изменена</string>

@@ -6,7 +6,8 @@
     <string name="voice_speak">Speak now</string>
     <string name="voice_recognizing">Recognizing…</string>
     <string name="voice_checking">Checking the command…</string>
-    <string name="voice_uncertain">Couldn’t recognize a single clear command</string>
+    <string name="voice_speech_unclear">Couldn’t recognize speech clearly. Try again after “Speak now”.</string>
+    <string name="voice_uncertain">Couldn’t identify the command. Ask for one action.</string>
     <string name="voice_maximum">Volume %1$d%% → 100%%</string>
     <string name="voice_confirm_maximum">Set to 100%</string>
     <string name="voice_no_change">Volume unchanged</string>

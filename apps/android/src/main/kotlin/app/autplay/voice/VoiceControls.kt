@@ -174,7 +174,7 @@ internal fun VoiceControls(
                 check(active(s) && s.target.matches(PlaybackRuntimeState.state.value))
                 s.stage = context.getString(R.string.voice_checking)
                 s.stage = when (command) {
-                    null -> context.getString(R.string.voice_uncertain)
+                    null -> context.getString(if (text.isNullOrBlank()) R.string.voice_speech_unclear else R.string.voice_uncertain)
                     is VoiceIntent.Volume -> {
                         val before = store.playerControls.first()
                         check(before == s.settings)
