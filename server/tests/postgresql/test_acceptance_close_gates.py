@@ -7,6 +7,8 @@ from typing import Any
 
 import psycopg
 import pytest
+from alembic import command
+from alembic.script import ScriptDirectory
 from autplay.adapters.postgresql.readiness import EXPECTED_MIGRATION_HEAD
 from psycopg import Connection, sql
 
@@ -62,26 +64,40 @@ def _alembic_revision(connection: Connection[Any]) -> str | None:
 def test_full_head_snapshot_is_restored_after_clean_downgrade_to_base(
     database_harness: DatabaseHarness,
     empty_database_name: str,
+    subtests: pytest.Subtests,
 ) -> None:
-    """A full clean downgrade removes every P02 object before exact reconstruction."""
+    """Check the clean schema against runtime metadata, then rebuild it exactly."""
+    config = database_harness.alembic_config(empty_database_name)
+    with subtests.test("single Alembic head"):
+        heads = ScriptDirectory.from_config(config).get_heads()
+        assert heads == ["0099_portable_kinds"]
+        assert heads == [EXPECTED_MIGRATION_HEAD]
 
     database_harness.upgrade(empty_database_name)
+    with subtests.test("runtime metadata after clean upgrade"), pytest.MonkeyPatch.context() as env:
+        env.setenv("AUTPLAY_DATABASE_URL", database_harness.database_url(empty_database_name))
+        command.check(config)
+
     with database_harness.connect(empty_database_name) as connection:
         first_head = snapshot_schema(connection)
         first_schemas = _application_schemas(connection)
         first_extensions = _reference_extensions(connection)
         first_revision = _alembic_revision(connection)
 
-    assert len(first_head.tables) == EXPECTED_TABLE_COUNT
-    assert len(first_head.explicit_indexes) == EXPECTED_EXPLICIT_INDEX_COUNT
-    assert len(first_head.functions) == EXPECTED_FUNCTION_COUNT
-    assert len(first_head.triggers) == EXPECTED_TRIGGER_COUNT
-    assert first_schemas == APPLICATION_SCHEMAS
-    assert first_extensions == {"pg_trgm": "1.6", "vector": "0.8.6"}
-    assert first_revision == EXPECTED_MIGRATION_HEAD
+    with subtests.test("clean upgrade"):
+        assert first_revision == EXPECTED_MIGRATION_HEAD
+        assert len(first_head.tables) == EXPECTED_TABLE_COUNT
+        assert len(first_head.explicit_indexes) == EXPECTED_EXPLICIT_INDEX_COUNT
+        assert len(first_head.functions) == EXPECTED_FUNCTION_COUNT
+        assert len(first_head.triggers) == EXPECTED_TRIGGER_COUNT
+        assert first_schemas == APPLICATION_SCHEMAS
+        assert first_extensions == {"pg_trgm": "1.6", "vector": "0.8.6"}
 
     database_harness.downgrade(empty_database_name, "base")
-    with database_harness.connect(empty_database_name) as connection:
+    with (
+        subtests.test("downgrade to base"),
+        database_harness.connect(empty_database_name) as connection,
+    ):
         assert snapshot_schema(connection) == EMPTY_SNAPSHOT
         assert _application_schemas(connection) == frozenset()
         assert _reference_extensions(connection) == {}
@@ -94,10 +110,11 @@ def test_full_head_snapshot_is_restored_after_clean_downgrade_to_base(
         second_extensions = _reference_extensions(connection)
         second_revision = _alembic_revision(connection)
 
-    assert second_head == first_head
-    assert second_schemas == first_schemas
-    assert second_extensions == first_extensions
-    assert second_revision == first_revision
+    with subtests.test("upgrade after downgrade"):
+        assert second_revision == first_revision
+        assert second_head == first_head
+        assert second_schemas == first_schemas
+        assert second_extensions == first_extensions
 
 
 def test_restricted_direct_dml_cannot_bypass_cross_owner_constraint(

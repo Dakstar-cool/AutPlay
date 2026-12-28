@@ -6,7 +6,6 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from alembic import command
 from psycopg import Connection
 from psycopg.errors import CheckViolation, ForeignKeyViolation
 from sqlalchemy.exc import DBAPIError
@@ -154,13 +153,3 @@ def test_edited_policy_blocks_downgrade_even_with_no_admissions(
         assert connection.execute(
             "SELECT default_devices FROM account.resource_quota_policy"
         ).fetchone() == (3,)
-
-
-def test_resource_admission_migration_matches_runtime_metadata(
-    database_harness: DatabaseHarness,
-    empty_database_name: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    database_harness.upgrade(empty_database_name)
-    monkeypatch.setenv("AUTPLAY_DATABASE_URL", database_harness.database_url(empty_database_name))
-    command.check(database_harness.alembic_config(empty_database_name))

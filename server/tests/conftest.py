@@ -9,6 +9,14 @@ from pathlib import Path
 import pytest
 
 POSTGRESQL_TESTS = Path(__file__).parent / "postgresql"
+CI_SHARDS = ("core", "access", "device", "self", "sync", "history")
+ACCESS_PREFIXES = (
+    "test_portable_",
+    "test_public_access_",
+    "test_media_source",
+    "test_resource_",
+    "test_vault_",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -25,16 +33,28 @@ def restore_root_logging() -> Iterator[None]:
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption("--ci-shard", choices=("core", "device", "sync"), help="Select a CI shard")
+    parser.addoption("--ci-shard", choices=CI_SHARDS, help="Select a CI shard")
 
 
 def _ci_shard(path: Path) -> str:
-    if path.parent == POSTGRESQL_TESTS:
-        if path.name.startswith("test_sync_binding_v2"):
-            return "sync"
-        # Run admission in core to balance the measured PostgreSQL runtimes.
-        if path.name.startswith("test_device_") and path.name != "test_device_admission_v2.py":
-            return "device"
+    """Keep whole files together and spread the slowest PostgreSQL suites across runners."""
+    name = path.name
+    if path.parent != POSTGRESQL_TESTS or name.endswith("_browser.py"):
+        return "core"
+    if name in {
+        "test_sync_binding_v2.py",
+        "test_sync_binding_v2_deletion_history.py",
+        "test_sync_binding_v2_protocol.py",
+    }:
+        return "history"
+    if name.startswith("test_sync_binding_v2"):
+        return "sync"
+    if name == "test_device_admission_v2.py" or name.startswith(ACCESS_PREFIXES):
+        return "access"
+    if name.startswith(("test_device_self_", "test_device_recovery_")):
+        return "self"
+    if name.startswith("test_device_"):
+        return "device"
     return "core"
 
 
@@ -46,7 +66,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     selected = []
     deselected = []
     for item in items:
-        if _ci_shard(item.path) == shard:
+        owner = _ci_shard(item.path)
+        if owner not in CI_SHARDS:
+            raise pytest.UsageError(f"Unknown CI shard {owner!r} for {item.nodeid}")
+        if owner == shard:
             selected.append(item)
         else:
             deselected.append(item)

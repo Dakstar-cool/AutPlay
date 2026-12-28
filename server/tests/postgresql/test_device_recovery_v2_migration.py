@@ -301,9 +301,16 @@ def test_direct_insert_has_positive_control_and_precise_shape_rejection(
 
 
 @pytest.mark.parametrize("member", ["expected_api_origin", "expected_stream_origin"])
-@pytest.mark.parametrize(
-    "origin",
-    [
+def test_direct_insert_preserves_accepted_origin_spellings(
+    recovery_v2: RecoveryHarness,
+    database_connection: Connection[Any],
+    member: str,
+    subtests: pytest.Subtests,
+) -> None:
+    h = recovery_v2
+    assert h.send("commit").status_code == 200
+    control = clone_history(h, database_connection)
+    for origin in (
         "http://localhost",
         "https://node-1.example",
         "https://Node-1.Example.",
@@ -323,30 +330,32 @@ def test_direct_insert_has_positive_control_and_precise_shape_rejection(
         "https://[::192.0.2.1]",
         "https://[2001:db8:0:0:0:0:192.0.2.1]",
         "https://[1:2:3:4:5:6:255.255.255.255]",
-    ],
-)
-def test_direct_insert_preserves_accepted_origin_spellings(
-    recovery_v2: RecoveryHarness,
-    database_connection: Connection[Any],
-    member: str,
-    origin: str,
-) -> None:
-    h = recovery_v2
-    assert h.send("commit").status_code == 200
-    control = clone_history(h, database_connection)
-    identifier = clone_history(h, database_connection, origin=(member, origin))
-    assert identifier != control
-    assert database_connection.execute(
-        "SELECT original_request_document->>%s "
-        "FROM account.account_recovery_operation WHERE operation_id=%s",
-        (member, identifier),
-    ).fetchone() == (origin,)
+    ):
+        # Keep the control row and roll back only the independently signed variant.
+        with subtests.test(origin=origin), database_connection.transaction(force_rollback=True):
+            identifier = clone_history(h, database_connection, origin=(member, origin))
+            assert identifier != control
+            assert database_connection.execute(
+                "SELECT original_request_document->>%s "
+                "FROM account.account_recovery_operation WHERE operation_id=%s",
+                (member, identifier),
+            ).fetchone() == (origin,)
 
 
 @pytest.mark.parametrize("member", ["expected_api_origin", "expected_stream_origin"])
-@pytest.mark.parametrize(
-    "origin",
-    [
+def test_direct_insert_rejects_only_the_mutated_origin(
+    recovery_v2: RecoveryHarness,
+    database_connection: Connection[Any],
+    member: str,
+    subtests: pytest.Subtests,
+) -> None:
+    h = recovery_v2
+    assert h.send("commit").status_code == 200
+    clone_history(h, database_connection)
+    database_connection.commit()
+    before = database_connection.execute(FULL_HISTORY).fetchall()
+    database_connection.commit()
+    for origin in (
         "https://a:99999",
         "https://a:0",
         "https://a:00000",
@@ -391,25 +400,16 @@ def test_direct_insert_preserves_accepted_origin_spellings(
         "https://[::ffff:192.0.2.1:1]",
         "https://[fe80::1%eth0]",
         "https://[::1/128]",
-    ],
-)
-def test_direct_insert_rejects_only_the_mutated_origin(
-    recovery_v2: RecoveryHarness,
-    database_connection: Connection[Any],
-    member: str,
-    origin: str,
-) -> None:
-    h = recovery_v2
-    assert h.send("commit").status_code == 200
-    clone_history(h, database_connection)
-    database_connection.commit()
-    before = database_connection.execute(FULL_HISTORY).fetchall()
-    database_connection.commit()
-    with pytest.raises(CheckViolation) as caught:
-        clone_history(h, database_connection, origin=(member, origin), helper_accepts=False)
-    assert caught.value.diag.constraint_name == "recovery_operation_v2_check"
-    database_connection.rollback()
-    assert database_connection.execute(FULL_HISTORY).fetchall() == before
+    ):
+        with subtests.test(origin=origin):
+            with database_connection.transaction(force_rollback=True):
+                with pytest.raises(CheckViolation) as caught:
+                    clone_history(
+                        h, database_connection, origin=(member, origin), helper_accepts=False
+                    )
+                assert caught.value.diag.constraint_name == "recovery_operation_v2_check"
+            with database_connection.transaction():
+                assert database_connection.execute(FULL_HISTORY).fetchall() == before
 
 
 def test_immutable_proof_and_live_binding_retention_beyond_reply_expiry(

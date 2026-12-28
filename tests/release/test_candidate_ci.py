@@ -1,3 +1,4 @@
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -66,8 +67,11 @@ def test_reuses_only_verified_attempts_between_two_snapshots() -> None:
         "ci-android.yml": {"Android host / Linux"},
         "ci-server.yml": {
             "Server tests / Linux / core",
+            "Server tests / Linux / access",
             "Server tests / Linux / device",
+            "Server tests / Linux / self",
             "Server tests / Linux / sync",
+            "Server tests / Linux / history",
             "Server / Linux",
         },
         "ci-acquisition.yml": {"Acquisition / Linux"},
@@ -81,6 +85,30 @@ def test_reuses_only_verified_attempts_between_two_snapshots() -> None:
     assert sorted(api.calls[1:-1]) == sorted(api.jobs)
 
 
+def test_required_server_jobs_match_workflow_matrix() -> None:
+    root = Path(__file__).resolve().parents[2]
+    workflow = (root / ".github/workflows/ci-server.yml").read_text(encoding="utf-8")
+    template, aggregate = re.findall(r"^    name: (.+)$", workflow, re.MULTILINE)
+    # Keep this check limited to a single inline shard list. Extra matrix axes,
+    # includes or exclusions would also change the set of jobs required for delivery.
+    (matrix,) = re.findall(r"^      matrix:\n((?:        .+\n)+)", workflow, re.MULTILINE)
+    shards = re.fullmatch(r"shard: \[([a-z, ]+)\]", matrix.strip())
+    assert shards is not None
+    jobs = [
+        template.replace("${{ matrix.shard }}", shard.strip()) for shard in shards[1].split(",")
+    ]
+    assert sorted([*jobs, aggregate]) == sorted(ci.REQUIRED["ci-server.yml"])
+
+
+@pytest.mark.parametrize("missing", ci.REQUIRED["ci-server.yml"])
+def test_rejects_missing_server_job_even_when_count_matches(missing: str) -> None:
+    api = Actions()
+    jobs = [job for job in api.server["jobs"] if job["name"] != missing]
+    api.server.update(jobs=jobs, total_count=len(jobs))
+    with pytest.raises(ValueError, match="Incomplete or ambiguous job set"):
+        ci.verify(REPO, SHA, api.get)
+
+
 @pytest.mark.parametrize(
     ("target", "field", "value"),
     [
@@ -92,7 +120,7 @@ def test_reuses_only_verified_attempts_between_two_snapshots() -> None:
         ("run", "repository", {"full_name": "other/AutPlay"}),
         ("run", "head_repository", {"full_name": "other/AutPlay"}),
         ("run", "conclusion", "cancelled"),
-        ("server", "total_count", 5),
+        ("server", "total_count", len(ci.REQUIRED["ci-server.yml"]) + 1),
         ("job", "run_id", 999),
         ("job", "run_attempt", 1),
         ("job", "head_sha", "c" * 40),

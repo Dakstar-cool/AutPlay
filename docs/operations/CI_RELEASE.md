@@ -4,7 +4,7 @@
 
 | Workflow | Trigger | Gate or artifact |
 | --- | --- | --- |
-| `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across three parallel jobs, each with disposable PostgreSQL cleanup |
+| `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across six parallel jobs, each with disposable PostgreSQL cleanup |
 | `ci-android.yml` | Pull request, `master`, manual | Android lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
 | `ci-android-connected.yml` | Manual, twice-weekly schedule | Full connected suite and process-death checks on API 26, gapless audio on API 33, seven-day test evidence |
 | `ci-acquisition.yml` | Pull request, `master`, manual | Acquisition dependency lock, static checks and Linux tests |
@@ -12,11 +12,20 @@
 | `ci-training.yml` | Pull request, `master`, manual | Sona training dependencies, static checks and tests in the Linux CUDA environment without hardware claims |
 | `release-candidate.yml` | Version tag or manual selection of an existing tag | Unsigned APK, CPU Docker image archive, commit/artifact-bound release-audit package and SHA-256 manifest retained for 14 days |
 
-`Server / Linux` requires all three server jobs to pass. The `core` job runs contract/release
-tests and server static checks once, then runs the server cases outside the `device` and `sync`
-groups. Each server job runs its cases serially against its own disposable PostgreSQL instance and
-reports its 25 slowest test phases. The acquisition, GPU and Sona training suites have dedicated
-workflows.
+`Server / Linux` requires all six server jobs to pass. Each job runs its cases serially against
+its own disposable PostgreSQL instance and reports its 25 slowest test phases.
+[The test selector](../../server/tests/conftest.py) assigns each file to exactly one job.
+
+| Job | Checks |
+| --- | --- |
+| `core` | Contract and release tests, server static checks, browser tests and all remaining server cases |
+| `access` | `test_device_admission_v2.py`, portable accounts, public access, media sources, resources and Vault |
+| `device` | Remaining device tests, including admission migrations and device portability |
+| `self` | Device self-pairing and recovery |
+| `sync` | Remaining sync binding tests, including concurrency and history validation |
+| `history` | Base sync binding, protocol and deletion history tests |
+
+The acquisition, GPU and Sona training suites have dedicated workflows.
 
 The local Linux checks remain available as `bash scripts/check.sh` for the full check,
 `bash scripts/check.sh --server-only` for the full server suite, and
@@ -26,9 +35,9 @@ selected suites.
 ### Reusing checks for delivery
 
 Tag delivery and manual delivery use the verified tag commit from `git rev-parse HEAD`.
-After a push to `master`, wait for all eight jobs to finish before tagging. The
+After a push to `master`, wait for all eleven jobs to finish before tagging. The
 [CI verifier](../../scripts/candidate_ci.py) checks GitHub Actions for that exact SHA and
-repository. It requires the three server shards, their aggregate result, Android, acquisition,
+repository. It requires the six server shards, their aggregate result, Android, acquisition,
 GPU static and SONA training. Each workflow must have a single successful push run with its
 complete job set and successful test steps. The verifier checks the run IDs and attempt numbers
 again after reading the jobs and logs the accepted attempts.

@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from alembic import command
 from psycopg import Connection
 from sqlalchemy.exc import DBAPIError
 
@@ -114,18 +113,6 @@ REVISION_PAIRS = (
     ("0002_account_catalog", "0001_extensions_schemas"),
     ("0001_extensions_schemas", "base"),
 )
-
-
-def test_live_alembic_metadata_check_has_no_upgrade_operations(
-    database_harness: DatabaseHarness,
-    database_name: str,
-    database_url: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Run Alembic autogenerate drift detection against the migrated database."""
-
-    monkeypatch.setenv("AUTPLAY_DATABASE_URL", database_url)
-    command.check(database_harness.alembic_config(database_name))
 
 
 def test_every_adjacent_revision_downgrades_and_upgrades(
