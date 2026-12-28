@@ -28,7 +28,9 @@ its own disposable PostgreSQL instance and reports its 25 slowest test phases.
 `Android host / Linux` requires both Android builds. The `debug` job runs the shared JVM
 tests, Android lint and unit tests, then assembles the debug APK. The `release` job builds
 the trusted LAN and unsigned release APKs, including R8 and release lint. Both jobs use the
-same pinned tools, strict dependency verification and up to two Gradle workers each.
+same pinned tools and strict dependency verification. Debug uses up to two Gradle workers.
+Release uses one worker and a 3 GiB Kotlin daemon heap limit to keep the two variants'
+compilations from competing for memory.
 The host job combines their one-day intermediate artifacts, checks all three APKs, the lint
 report and unit test results, and publishes `android-host-<sha>` for seven days.
 

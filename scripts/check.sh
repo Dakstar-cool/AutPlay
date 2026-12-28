@@ -32,10 +32,13 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 check_android() {
-  local workers=1
+  local -a options=(--max-workers=1)
   local -a tasks=()
-  if [[ $mode == --android-shard ]]; then
-    workers=2
+  if [[ $shard == debug ]]; then
+    options=(--max-workers=2)
+  elif [[ $shard == release ]]; then
+    # Compiling Trusted LAN and Release concurrently exhausted the Kotlin daemon heap.
+    options+=(-Pkotlin.daemon.jvmargs=-Xmx3g)
   fi
   if [[ -z $shard || $shard == debug ]]; then
     tasks+=(
@@ -47,7 +50,7 @@ check_android() {
     tasks+=(assembleTrustedLan assembleRelease)
   fi
   ./gradlew "-Dorg.gradle.java.home=$JAVA_HOME" --no-daemon --console=plain \
-    --max-workers="$workers" --dependency-verification=strict "${tasks[@]}"
+    "${options[@]}" --dependency-verification=strict "${tasks[@]}"
 }
 
 if [[ $mode == --android-only || $mode == --android-shard ]]; then
