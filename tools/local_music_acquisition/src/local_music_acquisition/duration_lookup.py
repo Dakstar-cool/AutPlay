@@ -13,6 +13,7 @@ from typing import Any, TypeGuard
 import requests
 
 from .acquisition_policy import MAX_REFERENCE_SECONDS, album_edit_conflict, track_review_reasons
+from .http_identity import USER_AGENT
 from .matching import normalize, recording_identity
 from .models import PlaylistItem
 from .orchestrator import PlaylistDownloadError
@@ -155,7 +156,7 @@ def enrich(
     make_directory(directory)
     with requests.Session() as session:
         session.trust_env = False
-        session.headers.update({"User-Agent": "AutPlay/1.1.8", "Accept": "application/json"})
+        session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
         failures = 0
         next_call = 0.0
         for key, job in jobs.items():

@@ -12,6 +12,7 @@ import requests
 
 from ..acquisition_policy import track_review_reasons
 from ..audio_validation import audio_duration
+from ..http_identity import USER_AGENT
 from ..models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMiss
 from ..recording import RecordingMismatch, check_recording, check_tags
 from ..source_metadata import native_metadata
@@ -241,9 +242,7 @@ class DirectHttpProvider:
         try:
             with requests.Session() as client:
                 client.trust_env = False
-                client.headers.update(
-                    {"User-Agent": "AutPlay/1.1.8", "Accept-Encoding": "identity"}
-                )
+                client.headers.update({"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
                 selected = self._search(client, item, deadline)
                 if track_review_reasons(
                     selected.seconds,

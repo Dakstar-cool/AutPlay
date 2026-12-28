@@ -20,6 +20,7 @@ from pathlib import Path
 import requests
 from requests.adapters import HTTPAdapter
 
+from .http_identity import USER_AGENT
 from .providers.base import HTTP_SOURCES
 from .search_artwork import register
 from .source_catalog import track_url
@@ -377,7 +378,7 @@ def _records(
         provider = DirectHttpProvider(name, rights_confirmed=True)
         with requests.Session() as client, _borrow_https(client, adapter):
             client.trust_env = False
-            client.headers.update({"User-Agent": "AutPlay/1.1.8", "Accept-Encoding": "identity"})
+            client.headers.update({"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
             page = provider.search_page(client, query, deadline)
             for result in page.rows[:LIMIT]:
                 yield result.artist, result.title, result.seconds, result.image

@@ -26,6 +26,7 @@ from yt_dlp.utils import DownloadError
 from ..acoustic_gate import check_candidate
 from ..acquisition_policy import album_edit_conflict, has_non_track_label, track_duration_allowed
 from ..audio_validation import audio_duration
+from ..http_identity import USER_AGENT
 from ..matching import SEARCH_LIMIT, candidate_matches, normalize
 from ..recording import TOLERANCE, RecordingMismatch, check_recording, check_tags, duration_support
 from ..source_catalog import track_url as _track_url
@@ -269,7 +270,7 @@ class _NativeBandcampIE(BandcampIE):  # type: ignore[misc]
         self._free_page = None
         with requests.Session() as client:
             client.trust_env = False
-            client.headers.update({"User-Agent": "AutPlay/1.1.8"})
+            client.headers.update({"User-Agent": USER_AGENT})
             proxy = self.get_param("proxy") if self._downloader else None
             if proxy:
                 client.proxies.update({"http": proxy, "https": proxy})

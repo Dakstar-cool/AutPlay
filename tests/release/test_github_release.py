@@ -126,7 +126,7 @@ def test_tag_or_digest_mismatch_preserves_draft(draft: Draft, files: list[Path])
     assert draft.release["isDraft"]
 
 
-@pytest.mark.parametrize("version", ["1.1.5", "1.1.6", "1.1.7", "1.1.8"])
+@pytest.mark.parametrize("version", ["1.1.5", "1.1.6", "1.1.7", "1.1.8", "1.1.9"])
 def test_android_and_sona_release_has_an_exact_two_file_set(version: str) -> None:
     allowed = publisher.packages(f"v{version}", prerelease=False)
     apk = f"autplay-{version}-production.apk"
@@ -136,6 +136,24 @@ def test_android_and_sona_release_has_an_exact_two_file_set(version: str) -> Non
         publisher.validate_names(files | {f"autplay-{version}-macos-arm64.dmg"}, allowed, False)
     with pytest.raises(ValueError, match="Missing release packages"):
         publisher.validate_names({apk}, allowed, False)
+    with pytest.raises(ValueError, match="Missing release packages"):
+        publisher.validate_names(files - {apk}, allowed, False)
+
+
+def test_publish_119_uses_only_its_android_and_sona_packages(draft: Draft, tmp_path: Path) -> None:
+    tag = "v1.1.9"
+    draft.release["tagName"] = tag
+    apk = tmp_path / "autplay-1.1.9-production.apk"
+    server = tmp_path / "autplay-server-v1.1.9.docker.tar.gz"
+    for path in (apk, server):
+        path.write_bytes(path.name.encode())
+
+    publisher.publish(tag, COMMIT, [apk, server])
+
+    assert sorted(draft.uploaded) == [apk.name, server.name]
+    assert draft.release["isDraft"] is False
+    assert f"/releases/download/{tag}/{server.name}" in draft.release["body"]
+    assert draft.release["assets"][1]["label"] == f"{publisher.SERVER_LABEL} (Docker, .tar.gz)"
 
 
 def test_prerelease_accepts_signed_clients_and_one_server_distribution() -> None:
