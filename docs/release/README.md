@@ -5,7 +5,7 @@ name. A newer date does not automatically make a report authoritative for a diff
 
 ## Current entry points
 
-- [AutPlay 1.1.8 draft](RELEASE_NOTES_1.1.8.md) covers the upcoming Android and Sona changes. [Rollout checks](../design/explorations/AutPlay_1.1.8_Rollout.md).
+- [AutPlay 1.1.9 draft](RELEASE_NOTES_1.1.9.md) covers the combined Android and Sona changes since 1.1.7. [Direct upgrade and recovery](../operations/CI_RELEASE.md#rehearsing-the-119-upgrade-and-recovery).
 - [AutPlay 1.1.7](RELEASE_NOTES_1.1.7.md) is the current stable release for Android and Sona.
 
 - [AutPlay 1.1.6](RELEASE_NOTES_1.1.6.md) covers the Android player, library and rooms and the corresponding Sona changes. [Plan and device checks](../design/explorations/AutPlay_1.1.6_Plan.md).

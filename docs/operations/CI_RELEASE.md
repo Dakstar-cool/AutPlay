@@ -176,7 +176,13 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
-## Rehearsing the 1.1.8 upgrade and recovery
+<a id="rehearsing-the-118-upgrade-and-recovery"></a>
+
+## Rehearsing the 1.1.9 upgrade and recovery
+
+Upgrade directly from 1.1.7 to 1.1.9. No intermediate release or tag is required.
+Use the [candidate notes](../release/RELEASE_NOTES_1.1.9.md) and record the exact commit,
+APK hash, server image digest and backup generation for each rehearsal.
 
 The designated release operator owns the stop decision and the recovery log. Record the
 operator and the owner approving the switch under the [deployment gate](DEPLOYMENT.md).
@@ -189,9 +195,13 @@ signed client, images and target have passed their own checks.
    separately for the database and WAL, Vault, temporary working files and the recovery
    copy. Verify a [backup generation](BACKUP_RESTORE.md#isolated-restore) and retain the
    independent deletion and consent ledgers.
-2. Compare a clean install with an upgraded copy. Run the new migrations once with
-   workers stopped. Check the [expected head](../../server/src/autplay/adapters/postgresql/readiness.py)
-   (`0097_wave_answers` follows `0096_playlist_themes`). Verify that both new tables for
+2. With workers stopped, migrate the isolated copy once from `0090_track_liked_at` to the single
+   [expected head](../../server/src/autplay/adapters/postgresql/readiness.py)
+   `0099_portable_kinds`. The chain passes through `0097_wave_answers`,
+   `0098_moments` and `0098_artist_exclusions` in that order. Use the full revision
+   IDs since the numeric prefix is shared. Compare the resulting schema with a fresh
+   install. Check existing portable records and cursors, then verify both moment entries
+   and artist exclusions on the upgraded copy. Verify that both new tables for
    [private answers](../design/AutPlay_Wave_Answers_v1.md) start empty. Confirm that
    a previous client never starts this exchange and that an unsupported server leaves
    the QA client's local decisions intact. Revision 0096 adds a private cache for
@@ -211,7 +221,13 @@ signed client, images and target have passed their own checks.
    and workers. A 1.1.7 agent understands pause only. Keep cancelled queues isolated
    from legacy resume commands, including requests already in the spool.
 4. Check the previous client against the approved server contract before opening access.
-   Upgrade the matching Android package in place to build 57. Verify Room 28 → 29 → 30 → 31 → 32 → 33.
+   Verify that clients without support for moments or artist exclusions receive only
+   compatible records and cannot overwrite the new data. Check each capability separately.
+   Upgrade `app.autplay` in place with the same signer from 1.1.7 (56) to 1.1.9 (58).
+   Verify [Room 28 → 29 → 30 → 31 → 32 → 33 → 34 → 35 → 36](../../apps/android/src/main/kotlin/app/autplay/data/local/AutPlayDatabase.kt).
+   Reopen the populated database and verify playlists, tracks, pending mutations and
+   foreign keys. Record the separate `app.autplay.qa` migration tests independently
+   from the production package update.
    Also cover the [upgrade from a QA database at 30](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/ListeningHistoryRetentionTest.kt).
    Check that prior wave choices survive without fabricated events or timestamps.
    Verify the [31 → 32 migration](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/WaveAnswerQueueTest.kt)
@@ -223,6 +239,11 @@ signed client, images and target have passed their own checks.
    displayed recording across a restart and an intervening unseen question.
    Confirm that deleting the recording, resetting music or unlinking the account
    clears the local marker and that it never enters the outbox.
+   Verify moment ranges and transitions at 34, manual queue entries and artist exclusions
+   at 35, and the separate qualified listening history at 36. Check both
+   [populated QA schemas at 34](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/JointReleaseUpgradeTest.kt).
+   Do not infer listening days from pre-upgrade clips. Check that pauses between clips
+   contribute no listening time.
    Verify playlist ownership and eligibility for analysis, queue
    identity and position, local bytes and permissions, manual edits, subscriptions,
    current consent and a new write. Keep automatic work paused on any mismatch.
@@ -238,6 +259,9 @@ signed client, images and target have passed their own checks.
   writes, retain the current generation. Use a compatible build or a forward fix.
   An isolated 0090 clone can test the previous code. Never downgrade a live database,
   bypass the migration guards or start 1.1.7 on any schema other than 0090.
+  Preserve moment entries, artist exclusions, tombstones and cursors. A narrower
+  portable-record constraint can reject a downgrade. Never delete rows to force it.
+  Keep the Android database intact and use a compatible forward fix after migration.
   On an isolated clone, reverting 0097 refuses to discard personal answers or receipts,
   even after an explicit withdrawal. Reverting 0096 drops the derived playlist cache. Reverting
   0095 refuses to discard subscriptions, follow settings or publication history.
@@ -281,7 +305,12 @@ client. This guard only covers those data formats. It does not certify a rollbac
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. The Android and Sona release set applies to AutPlay 1.1.5, 1.1.6, 1.1.7 and the planned 1.1.8.
+accompanies versions released on macOS. For `v1.1.9`, upload exactly
+`autplay-1.1.9-production.apk` and `autplay-server-v1.1.9.docker.tar.gz`.
+Before publication, verify that the default branch contains the matching two-file rule in
+[`scripts/github_release.py`](../../scripts/github_release.py). The
+[release download check](../../.github/workflows/release-downloads.yml) reads that branch
+on publication and edits.
 GitHub supplies the ZIP and tar.gz source archives from the version tag. The publisher labels the
 server download and links it separately in the release notes.
 
