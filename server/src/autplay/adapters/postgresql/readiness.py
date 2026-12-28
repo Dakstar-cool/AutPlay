@@ -15,7 +15,7 @@ from sqlalchemy.exc import (
     TimeoutError,
 )
 
-EXPECTED_MIGRATION_HEAD: Final = "0097_wave_answers"
+EXPECTED_MIGRATION_HEAD: Final = "0099_portable_kinds"
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,6 +10,29 @@ import androidx.sqlite.execSQL
 internal const val RETAINED_LISTENING_EVENTS = 100
 private const val RECOMMENDATION_WINDOW_MS = 30L * 86_400_000L
 
+/** Qualifying clip listens outlive the 100-row history without entering the taste or skip feeds. */
+@Entity(
+    tableName = "moment_release_listen",
+    primaryKeys = ["listening_event_id"],
+    indices = [Index(value = ["server_profile_id", "started_at_ms"], name = "moment_release_profile_time")],
+)
+data class MomentReleaseListen(
+    @ColumnInfo(name = "listening_event_id") val event: String,
+    @ColumnInfo(name = "server_profile_id") val profile: String,
+    @ColumnInfo(name = "local_user_track_ref_id") val ref: String,
+    @ColumnInfo(name = "started_at_ms") val startedAtMs: Long,
+)
+
+internal object MomentReleaseMigration : Migration(35, 36) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        // Earlier events cannot distinguish an explicit privacy choice from automatic clip isolation.
+        connection.execSQL("""CREATE TABLE moment_release_listen (
+            listening_event_id TEXT NOT NULL PRIMARY KEY, server_profile_id TEXT NOT NULL,
+            local_user_track_ref_id TEXT NOT NULL, started_at_ms INTEGER NOT NULL)""")
+        connection.execSQL("CREATE INDEX moment_release_profile_time ON moment_release_listen(server_profile_id, started_at_ms)")
+    }
+}
+
 /** Only evicted listens eligible for taste. Event IDs preserve order and deduplicate portable copies. */
 @Entity(
     tableName = "recommendation_listen",

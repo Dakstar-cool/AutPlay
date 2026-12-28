@@ -3,9 +3,7 @@ package app.autplay.application.portableaccount
 import androidx.room3.withReadTransaction
 import androidx.room3.withWriteTransaction
 import app.autplay.data.local.*
-import java.nio.ByteBuffer
-import java.security.MessageDigest
-import java.util.UUID
+import java.time.Instant
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.*
 
@@ -14,6 +12,7 @@ data class PortableUploadPage(val records: List<PortableDataRecord>, val through
 /** Durable normalized metadata, isolated by the proven stable root account UUID. */
 class PortableAccountDataRepository(private val database: AutPlayDatabase) {
     private val dao = database.portableAccountDao()
+    internal val moments = PortableMoments(database, this)
 
     /** Call before logout clears its captured binding. Never infer ownership from an endpoint. */
     suspend fun persistOwnership(accountId: String, profileId: String?, ownerSinceMs: Long = 0): Unit = database.withWriteTransaction {
@@ -62,6 +61,14 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
                 capturePage(accountId, destination, scope, kind); pages++
             }
         }
+        for (scope in owned) {
+            while (true) {
+                if (pages >= maxPages || System.nanoTime() - started >= java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(deadlineMs))
+                    return PortableAccountDataSyncOutcome.CONTINUE
+                if (!moments.capture(accountId, scope)) break
+                pages++
+            }
+        }
         finishPass(accountId, destination)
         return PortableAccountDataSyncOutcome.COMPLETE
     }
@@ -85,6 +92,33 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
 
     suspend fun finishPass(accountId: String, profileId: String): Unit = database.withWriteTransaction {
         dao.putCursor(cursor(accountId, profileId, PASS).copy(complete = true))
+    }
+
+    internal suspend fun bindExclusions(account: String, profile: String) {
+        app.autplay.application.artist.ArtistExclusions(database).bindVerified(account, profile)
+    }
+
+    internal suspend fun exclusionPage(account: String, profile: String): PortableUploadPage? = database.withReadTransaction {
+        check(dao.scope(profile)?.accountId == account)
+        val rows = dao.exclusionPage(account, cursor(account, profile, EXCLUSION_UPLOAD).uploadedRevision)
+        if (rows.isEmpty()) null else PortableUploadPage(rows.map(::decode), rows.last().revision)
+    }
+
+    internal suspend fun acknowledgeExclusions(
+        account: String, profile: String, page: PortableUploadPage, winners: List<PortableDataRecord>,
+    ): Unit = database.withWriteTransaction {
+        check(dao.scope(profile)?.accountId == account && dao.cursor(account, profile, PASS)?.complete == false)
+        val sent = page.records.associateBy { it.recordId }
+        require(winners.size == sent.size && winners.map { it.recordId }.toSet() == sent.keys)
+        for (winner in winners) {
+            require(winner.kind == PortableAccountDataCodec.ARTIST_EXCLUSION &&
+                PortableAccountDataCodec.merge(sent.getValue(winner.recordId), winner) == winner)
+            check(dao.record(account, winner.recordId) != null)
+            upsert(account, winner)
+        }
+        // A newer local edit made while the POST was in flight must remain in the outbox.
+        val state = cursor(account, profile, EXCLUSION_UPLOAD)
+        dao.putCursor(state.copy(uploadedRevision = maxOf(state.uploadedRevision, page.throughRevision)))
     }
 
     /** Reads at most one bounded page and commits the normalized records with its local cursor. */
@@ -227,11 +261,25 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
     suspend fun applyPage(accountId: String, profileId: String, source: String, page: PortableDataPage): Unit = database.withWriteTransaction {
         PortableAccountDataCodec.uuid(accountId); PortableAccountDataCodec.uuid(profileId)
         val artistSource = source == PortableAccountDataCodec.ARTIST_PREFERENCES_SOURCE
-        require((source in PortableAccountDataCodec.sources || artistSource) && page.records.size <= 32 &&
-            page.records.all { (it.kind == PortableAccountDataCodec.ARTIST_PREFERENCE) == artistSource }) { "ACCOUNT_DATA_INVALID" }
+        val exclusions = source == PortableAccountDataCodec.EXCLUSIONS_SOURCE
+        require((source in PortableAccountDataCodec.sources || artistSource || exclusions) && page.records.size <= 32 &&
+            page.records.all { PortableAccountDataCodec.accepts(source, it.kind) }) { "ACCOUNT_DATA_INVALID" }
+        if (exclusions) check(dao.scope(profileId)?.accountId == accountId &&
+            dao.cursor(accountId, profileId, PASS)?.complete == false) { "ACCOUNT_IDENTITY_CONFLICT" }
         check(page.accountId == accountId) { "ACCOUNT_IDENTITY_CONFLICT" }
         val state = cursor(accountId, profileId, "remote:$source")
         page.records.forEach { upsert(accountId, it) }
+        // A delayed page may contain useful rules, but it does not own the current pass.
+        // Empty GETs have no response cursor. Only the matching request can end pagination.
+        if (exclusions && page.cursor == null && page.requestedAfter != null &&
+            page.requestedAfter != PortableDataCursor(state.cursorTime, state.cursorId)) return@withWriteTransaction
+        // Compare instants (offsets may differ), then the server's canonical UUID tie-breaker.
+        if (exclusions && page.cursor != null) {
+            val comparison = Instant.parse(page.cursor.time).compareTo(Instant.parse(state.cursorTime))
+            if (comparison < 0 || comparison == 0 && page.cursor.id <= state.cursorId) {
+                return@withWriteTransaction
+            }
+        }
         dao.putCursor(state.copy(cursorTime = page.cursor?.time ?: state.cursorTime, cursorId = page.cursor?.id ?: state.cursorId, complete = page.next == null))
         if (source == "history" && page.next == null) markHistoryAvailable(accountId, profileId)
     }
@@ -299,8 +347,12 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         })
     }
 
-    private suspend fun upsert(accountId: String, record: PortableDataRecord) {
+    internal suspend fun upsert(accountId: String, record: PortableDataRecord) {
         val incoming = PortableAccountDataCodec.decode(record.wire())
+        if (incoming.kind == PortableAccountDataCodec.ARTIST_EXCLUSION) {
+            val artist = incoming.document.getValue("artist_id").jsonPrimitive.content
+            require(incoming.recordId == exclusionId(accountId, artist)) { "ACCOUNT_RECORD_IDENTITY_CONFLICT" }
+        }
         val matches = if (incoming.kind == "LISTENING") dao.listeningMatches(accountId, incoming.document["event_ids"]!!.jsonArray.map { it.jsonPrimitive.content }) else emptyList()
         val exact = dao.record(accountId, incoming.recordId)
         val copies = (matches + listOfNotNull(exact)).distinctBy { it.recordId }.sortedBy { it.recordId }
@@ -327,18 +379,14 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         private const val LIKE_DATE_RETRY = "like-date-retry"
         private const val LIKE_DATE_END = "like-date-end"
         private const val ARTIST_UPLOAD: String = "artist-upload"
+        private const val EXCLUSION_UPLOAD = "exclusion-upload"
         private const val ARTIST_BACKFILL: String = "artist-preference-backfill"
         val localKinds: List<String> = listOf("LISTENING", "PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY", "TASTE")
         fun decode(row: PortableAccountRecordEntity): PortableDataRecord = PortableAccountDataCodec.checked(row.recordId, row.kind, Json.parseToJsonElement(row.documentJson).jsonObject)
 
         /** RFC4122 UUIDv5, using the same account namespace as server legacy exports. */
-        fun stableId(accountId: String, name: String): String {
-            val namespace = UUID.fromString(accountId)
-            val bytes = ByteBuffer.allocate(16).putLong(namespace.mostSignificantBits).putLong(namespace.leastSignificantBits).array()
-            val digest = MessageDigest.getInstance("SHA-1").digest(bytes + ("autplay:portable-" + name).toByteArray(Charsets.UTF_8))
-            digest[6] = ((digest[6].toInt() and 15) or 80).toByte(); digest[8] = ((digest[8].toInt() and 63) or 128).toByte()
-            val buffer = ByteBuffer.wrap(digest)
-            return UUID(buffer.long, buffer.long).toString()
-        }
+        fun stableId(accountId: String, name: String) = portableUuidV5(accountId, "autplay:portable-" + name)
+
+        internal fun exclusionId(accountId: String, artist: String) = portableUuidV5(accountId, "artist-exclusion:" + artist)
     }
 }

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_mic">AutPlay Voice</string>
+    <string name="voice_volume_action">Громкость плеера и Voice</string>
+    <string name="voice_start">Подготовка…</string>
+    <string name="voice_speak">Говорите</string>
+    <string name="voice_recognizing">Распознаю…</string>
+    <string name="voice_checking">Проверяю команду…</string>
+    <string name="voice_uncertain">Не удалось уверенно разобрать одну команду</string>
+    <string name="voice_maximum">Громкость %1$d%% → 100%%</string>
+    <string name="voice_confirm_maximum">Установить 100%</string>
+    <string name="voice_no_change">Громкость не изменена</string>
+    <string name="voice_percent">Громкость %1$d%%</string>
+    <string name="voice_percent_muted">Громкость %1$d%% · звук выключен</string>
+    <string name="voice_memory">Недостаточно памяти для Voice</string>
+    <string name="voice_unavailable">Распознаватель недоступен на этом устройстве</string>
+    <string name="voice_failed">Не удалось подтвердить действие. Проверьте микрофон и состояние плеера.</string>
+    <string name="voice_denied">Без доступа к микрофону доступно ручное управление.</string>
+    <string name="voice_room">Voice недоступен в комнате или при восстановлении очереди</string>
+    <string name="voice_settings">Звук и AutPlay Voice</string>
+    <string name="voice_settings_error">Настройки звука недоступны</string>
+    <string name="voice_save_error">Не удалось сохранить настройки</string>
+    <string name="voice_level">Громкость плеера</string>
+    <string name="voice_mute">Без звука</string>
+    <string name="voice_step">Шаг громкости</string>
+    <string name="voice_setting_value">%1$s · %2$d%%</string>
+    <string name="voice_hint">Нажмите микрофон и скажите одну команду на русском. Речь обрабатывается на телефоне и не сохраняется.</string>
+    <string name="voice_manage">Исключённые исполнители</string>
+    <string name="voice_return_artist">Вернуть · %1$s</string>
+    <string name="voice_list_empty">Нет исключённых исполнителей</string>
+    <string name="voice_list_error">Не удалось обновить исключения. Откройте настройки заново.</string>
+    <string name="voice_list_progress">Обновляю список исключений…</string>
+    <string name="voice_manual">Изменить громкость вручную</string>
+    <string name="voice_done">Готово</string>
+    <string name="voice_close">Закрыть</string>
+    <string name="voice_cancel">Отмена</string>
+    <string name="voice_spoken">«%1$s»</string>
+</resources>

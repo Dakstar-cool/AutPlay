@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -474,8 +476,16 @@ public fun SearchProductScreen(
     val showEmpty = !automaticRequest && state.results.isEmpty() && state.distinctVaultResults.isEmpty() &&
         albums.isEmpty() && playlists.isEmpty() && !state.loading && !state.vaultLoading && !state.error && !state.vaultError
     val showInternetButton = !automaticInternet && state.vaultAvailable && submitted
+    val internetRows = if (internetActive && tracks) {
+        rememberInternetMusicRows(
+            query = if (automaticRequest) state.query else internetQuery,
+            request = if (automaticRequest) 1 else internetRequest,
+            kind = state.kind, fromSearchBar = true, searchBarClient = searchBarClient,
+            vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
+        )
+    } else null
     val listKeys = searchListKeys(state, showQueryField, automaticRequest, internetActive, showInternetButton, showCount,
-        showEmpty, albums, playlists)
+        showEmpty, albums, playlists, internetRows?.keys.orEmpty())
     val listState = rememberStableAnchorListState(
         contextKey = listContextKey,
         persistedAnchor = listAnchor,
@@ -492,9 +502,37 @@ public fun SearchProductScreen(
             end = AutPlayTokens.dimensions.screenPadding,
             bottom = contentPadding.calculateBottomPadding() + 28.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(if (internetRows == null) 14.dp else 10.dp),
     ) {
-        if (showQueryField) item(key = "search:query") {
+        // The internet section uses 10 dp between rows, all other gaps stay at 14 dp.
+        @Composable fun sectionGap(key: String) {
+            if (internetRows != null && key != listKeys.lastOrNull()) Spacer(Modifier.height(4.dp))
+        }
+        fun sectionItem(key: String, content: @Composable () -> Unit) {
+            item(key) {
+                content()
+                sectionGap(key)
+            }
+        }
+        fun internetSection() {
+            if (internetRows == null) {
+                item(key = "search:internet") {
+                    InternetMusicSearchSection(if (automaticRequest) state.query else internetQuery,
+                        if (automaticRequest) 1 else internetRequest, state.kind, fromSearchBar = true,
+                        onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog)
+                }
+                return
+            }
+            item(key = "search:internet") {
+                internetRows.header()
+                if (internetRows.keys.isEmpty()) sectionGap("search:internet")
+            }
+            items(internetRows.keys.size, key = internetRows.keys::get, contentType = { "internet-track" }) { index ->
+                internetRows.row(index)
+                if (index == internetRows.keys.lastIndex) sectionGap(internetRows.keys[index])
+            }
+        }
+        if (showQueryField) sectionItem(key = "search:query") {
             OutlinedTextField(
                 value = state.query,
                 onValueChange = onQueryChange,
@@ -517,13 +555,8 @@ public fun SearchProductScreen(
                 modifier = Modifier.fillMaxWidth().testTag("unified-search-query"),
             )
         }
-        if (showQueryField) item(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
-        if (automaticRequest && state.kind != LibrarySearchKind.Artist) {
-            item(key = "search:internet") { InternetMusicSearchSection(state.query, 1, state.kind,
-                fromSearchBar = true, searchBarClient = searchBarClient,
-                vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
-                onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog) }
-        }
+        if (showQueryField) sectionItem(key = "search:kind") { LibrarySearchKindPicker(state.kind, onSearchKindChange) }
+        if (automaticRequest && state.kind != LibrarySearchKind.Artist) internetSection()
         if (state.kind == LibrarySearchKind.Artist) {
             if (state.query.isNotBlank() && (state.searched || state.vaultSearched)) {
                 if (internetActive) item(key = "search:artist-catalogue") {
@@ -549,12 +582,12 @@ public fun SearchProductScreen(
             return@LazyColumn
         }
         if (state.loading || (state.vaultAvailable && state.vaultLoading)) {
-            item(key = "search:loading") {
+            sectionItem(key = "search:loading") {
                 AutPlayStateSurface(AutPlayStateKind.Loading, stringResource(R.string.search_loading))
             }
         }
         if (state.error) {
-            item(key = "search:error") {
+            sectionItem(key = "search:error") {
                 AutPlayStateSurface(
                     AutPlayStateKind.Error,
                     stringResource(R.string.state_error_body),
@@ -564,7 +597,7 @@ public fun SearchProductScreen(
             }
         }
         if (state.vaultAvailable && state.vaultError) {
-            item(key = "search:vault-error") {
+            sectionItem(key = "search:vault-error") {
                 AutPlayCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
@@ -578,7 +611,7 @@ public fun SearchProductScreen(
             }
         }
         if (state.searched || state.vaultSearched) {
-            if (showCount) item(key = "search:count") {
+            if (showCount) sectionItem(key = "search:count") {
                 Text(
                     pluralStringResource(
                         R.plurals.ui_library_refresh_search_count,
@@ -589,30 +622,26 @@ public fun SearchProductScreen(
                 )
             }
             if (showEmpty) {
-                item(key = "search:empty") {
+                sectionItem(key = "search:empty") {
                     AutPlayStateSurface(AutPlayStateKind.Empty, stringResource(R.string.search_empty))
                 }
             }
         }
         if (showInternetButton) {
-            item(key = "search:internet-action") {
+            sectionItem(key = "search:internet-action") {
                 OutlinedButton(onClick = { internetQuery = state.query; internetRequest++ }) {
                     Text(stringResource(R.string.music_search_internet))
                 }
             }
         }
-        if (internetActive && !automaticRequest) {
-            item(key = "search:internet") { InternetMusicSearchSection(internetQuery, internetRequest, state.kind,
-                fromSearchBar = true,
-                vaultTracks = state.vaultResults, onPlayVault = onPlayVault, onPlayAcquired = onPlayAcquired,
-                onPlaylistTrack = { playlistTrackId = it }, onOpenCatalog = onOpenCatalog) }
-        }
+        if (internetActive && !automaticRequest) internetSection()
         for ((section, rows) in listOf(LibrarySection.Albums to albums, LibrarySection.Playlists to playlists)) {
             items(rows, key = { "search:${section.name}:${it.id}" }) { collection ->
                 AutPlayTrackRow(
                     title = collection.title, artist = collection.subtitle, trackId = collection.artworkTrackId,
                     onPlay = { onOpenCollection(section, collection.id) },
                 )
+                sectionGap("search:${section.name}:${collection.id}")
             }
         }
         items(state.results, key = { "$SEARCH_RESULT_PREFIX${it.id}" }) { track ->
@@ -627,6 +656,7 @@ public fun SearchProductScreen(
                 modifier = Modifier.testTag("local-result-${track.id}"),
                 actions = { AddToPlaylistMenu { playlistTrackId = track.id } },
             )
+            sectionGap("$SEARCH_RESULT_PREFIX${track.id}")
         }
         items(state.distinctVaultResults, key = { "$SEARCH_VAULT_RESULT_PREFIX${it.id}" }) { track ->
             val offline = track.localTrackId in state.offlineTrackIds
@@ -645,6 +675,7 @@ public fun SearchProductScreen(
                     }
                 },
             )
+            sectionGap("$SEARCH_VAULT_RESULT_PREFIX${track.id}")
         }
         state.vaultNextCursor?.let { cursor ->
             item(key = "search:vault-more") {
@@ -936,7 +967,10 @@ public fun LibraryProductScreen(
                     }
                 }
                 LibrarySection.Albums -> collectionItems(state.albums, LibrarySection.Albums, LIBRARY_ALBUM_PREFIX, onOpenCollection)
-                LibrarySection.Playlists -> collectionItems(state.playlists, LibrarySection.Playlists, LIBRARY_PLAYLIST_PREFIX, onOpenCollection)
+                LibrarySection.Playlists -> {
+                    fullWidthItem(key = "library:moments") { app.autplay.ui.playlist.MomentButton() }
+                    collectionItems(state.playlists, LibrarySection.Playlists, LIBRARY_PLAYLIST_PREFIX, onOpenCollection)
+                }
                 LibrarySection.Review -> fullWidthItem(key = "library:review") {
                     AutPlayStateSurface(
                         if (state.reviewCount == 0) AutPlayStateKind.Empty else AutPlayStateKind.Offline,
@@ -1057,18 +1091,19 @@ private fun searchListKeys(
     showEmpty: Boolean,
     albums: List<CoreCollectionUiItem>,
     playlists: List<CoreCollectionUiItem>,
+    internetKeys: List<String>,
 ): List<String> = buildList {
     if (showQueryField) add("search:query")
     if (showQueryField) add("search:kind")
     if (state.kind == LibrarySearchKind.Artist) return@buildList
-    if (automaticRequest) add("search:internet")
+    if (automaticRequest) { add("search:internet"); addAll(internetKeys) }
     if (state.loading || (state.vaultAvailable && state.vaultLoading)) add("search:loading")
     if (state.error) add("search:error")
     if (state.vaultAvailable && state.vaultError) add("search:vault-error")
     if (showCount) add("search:count")
     if (showEmpty && (state.searched || state.vaultSearched)) add("search:empty")
     if (showInternetButton) add("search:internet-action")
-    if (internetActive && !automaticRequest) add("search:internet")
+    if (internetActive && !automaticRequest) { add("search:internet"); addAll(internetKeys) }
     albums.forEach { add("search:Albums:${it.id}") }
     playlists.forEach { add("search:Playlists:${it.id}") }
     state.results.forEach { add("$SEARCH_RESULT_PREFIX${it.id}") }
@@ -1104,6 +1139,7 @@ internal fun libraryListKeys(state: LibraryScreenUiState, groups: List<LikedTrac
             state.albums.forEach { add("$LIBRARY_ALBUM_PREFIX${it.id}") }
         }
         LibrarySection.Playlists -> {
+            add("library:moments")
             if (state.playlists.isEmpty()) add("${LIBRARY_PLAYLIST_PREFIX}empty")
             state.playlists.forEach { add("$LIBRARY_PLAYLIST_PREFIX${it.id}") }
         }

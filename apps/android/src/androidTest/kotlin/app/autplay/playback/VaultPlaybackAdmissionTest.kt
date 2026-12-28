@@ -1,6 +1,10 @@
 package app.autplay.playback
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import android.net.Uri
+import android.os.SystemClock
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
@@ -21,6 +25,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +37,205 @@ import org.junit.runner.RunWith
 class VaultPlaybackAdmissionTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private fun id() = UUID.randomUUID().toString()
+
+    private fun withTestJournal(block: (Context) -> Unit) {
+        val journal = "qa-admission-" + id()
+        val isolated = object : ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                super.getSharedPreferences(journal, mode)
+        }
+        try { block(isolated) } finally { context.deleteSharedPreferences(journal) }
+    }
+
+    @Test fun legacyEvidenceExpiresFrom404AndOverlappingChecksCannotRestoreIt() {
+        var clock = 100L
+        val window = LegacyPlaybackWindow { clock }
+        val key = UUID.randomUUID()
+        val first = window.begin(key)
+        window.unsupported(first)
+        val second = window.begin(key)
+        assertFalse(second.reused)
+        window.confirm(first, 200) // Delayed confirmation of the older check.
+        assertFalse(window.begin(key).reused)
+        val failed = window.begin(key)
+        window.unsupported(failed)
+        window.confirm(failed, 403)
+        val active = window.begin(key)
+        assertFalse(active.reused)
+        window.unsupported(active)
+        clock += 400
+        window.confirm(active, 206)
+        clock = 5_099
+        val hit = window.begin(key)
+        assertTrue(hit.reused)
+        window.confirm(hit, 200)
+        clock++
+        val expired = window.begin(key)
+        assertFalse(expired.reused)
+        window.unsupported(expired)
+        window.clear() // A concurrent successful admission invalidates pending checks.
+        window.confirm(expired, 200)
+        assertFalse(window.begin(key).reused)
+    }
+
+    @Test fun legacyWindowIsScopedToProfileBindingGenerationAndBothOrigins() = withTestJournal { isolated ->
+        MockWebServer().use { api ->
+            api.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest) = MockResponse().setResponseCode(404)
+            }
+            api.start()
+            val profile = id()
+            val variant = id()
+            val initial = VaultAuthorization(Uri.parse("https://stream.test/file"), "fixture", 1,
+                "http://127.0.0.1:${api.port}", id())
+            fun unsupported(owner: String, auth: VaultAuthorization, reused: Boolean) {
+                VaultPlaybackAdmission.remember(owner, variant, id())
+                val open = requireNotNull(VaultPlaybackAdmission.prepareOpen(
+                    isolated, owner, variant, auth, reuseLegacy = true,
+                ))
+                assertEquals(null, open())
+                assertEquals(reused, open.reusedLegacy)
+                open.confirm(200)
+            }
+            unsupported(profile, initial, false)
+            unsupported(profile, initial, true)
+            for (changed in listOf(
+                initial.copy(generation = 2),
+                initial.copy(accountBinding = id()),
+                initial.copy(streamUri = Uri.parse("https://other.test/file")),
+                initial.copy(apiBaseUrl = "http://localhost:${api.port}"),
+            )) {
+                unsupported(profile, changed, false)
+                unsupported(profile, initial, false)
+            }
+            unsupported(id(), initial, false)
+            assertEquals(10, api.requestCount)
+        }
+    }
+
+    @UnstableApi
+    @Test fun admissionDeadlineIsTransientAndReopenKeepsTheOperation() = withTestJournal { isolated ->
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            server.enqueue(MockResponse().setResponseCode(404))
+            server.start()
+            val profile = id()
+            val variant = id()
+            val auth = VaultAuthorization(Uri.EMPTY, "test-fixture", 1, server.url("/").toString(), id())
+            VaultPlaybackAdmission.remember(profile, variant, id())
+            fun open() = VaultPlaybackAdmission.open(isolated, profile, variant, auth)
+            val failure = runCatching { open() }.exceptionOrNull()
+            assertTrue(failure is VaultAuthorizationTransportException)
+            assertTrue(failure?.cause is InterruptedIOException)
+            assertEquals(1_000L, PlaybackLoadErrorPolicy().retryDelayMs(failure as IOException, 1))
+            assertEquals(1, server.requestCount)
+            assertEquals(null, open())
+            val first = JSONObject(requireNotNull(server.takeRequest(1, TimeUnit.SECONDS)).body.readUtf8())
+            val second = JSONObject(requireNotNull(server.takeRequest(1, TimeUnit.SECONDS)).body.readUtf8())
+            for (field in listOf("operation_id", "resource_id")) {
+                assertEquals(first.getString(field), second.getString(field))
+            }
+        }
+    }
+
+    @UnstableApi
+    private fun LoopbackStream.readTrack(index: Int = 0, position: Long = 0, early: Boolean = false) {
+        val source = factory(client(PlaybackMediaSourceFactory.streamClient()), early).createDataSource()
+        try {
+            source.open(DataSpec.Builder().setUri(uris[index]).setPosition(position).build())
+            assertEquals(1, source.read(ByteArray(1), 0, 1))
+        } finally { source.close() }
+    }
+
+    @UnstableApi
+    private fun LoopbackStream.respond(second: MockResponse? = null) {
+        val count = AtomicInteger()
+        stream.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (count.incrementAndGet() == 2 && second != null) return second
+                return if (request.getHeader("Range") == "bytes=8-") MockResponse().setResponseCode(206)
+                    .setHeader("Content-Range", "bytes 8-11/12").setBody("89ab")
+                else MockResponse().setBody("0123456789ab")
+            }
+        }
+    }
+
+    @UnstableApi
+    @Test fun legacySeekAndSwitchReuseOnlyTheProbeAndKeepAuthorizingEachGet() {
+        LoopbackStream().use { test ->
+            test.status = 404
+            test.respond()
+            test.readTrack()
+            test.readTrack(position = 8)
+            test.readTrack(index = 1)
+            assertEquals(1, test.starts.get())
+            for (range in listOf(null, "bytes=8-", null)) {
+                val request = requireNotNull(test.stream.takeRequest(1, TimeUnit.SECONDS))
+                assertEquals("Bearer test-1", request.getHeader("Authorization"))
+                assertEquals(range, request.getHeader("Range"))
+                assertEquals(null, request.getHeader("AutPlay-Operation-ID"))
+            }
+            test.status = 403
+            test.generation++
+            val failure = runCatching { test.readTrack(position = 8) }.exceptionOrNull()
+            assertEquals(403, (failure as VaultPlaybackAdmission.Rejected).status)
+            assertEquals(2, test.starts.get())
+            assertEquals(3, test.stream.requestCount)
+        }
+    }
+
+    @UnstableApi
+    @Test fun earlyConnectionNeverReusesOrSeedsLegacyEvidence() {
+        LoopbackStream().use { test ->
+            test.status = 404
+            test.respond()
+            test.readTrack()
+            test.readTrack(early = true)
+            test.readTrack(position = 8)
+            assertEquals(3, test.starts.get())
+        }
+    }
+
+    @UnstableApi
+    @Test fun streamRequiringAdmissionReopensTheExactRangeWithARealGrant() {
+        LoopbackStream().use { test ->
+            test.status = 404
+            test.respond(MockResponse().setResponseCode(409)
+                .setBody("""{"error":{"code":"resource_admission_required"}}"""))
+            test.readTrack()
+            test.status = 200
+            test.readTrack(position = 8)
+            assertEquals(2, test.starts.get())
+            assertEquals(1, test.attachments.get())
+            assertEquals(3, test.stream.requestCount)
+            test.stream.takeRequest(1, TimeUnit.SECONDS)
+            val rejected = requireNotNull(test.stream.takeRequest(1, TimeUnit.SECONDS))
+            val resumed = requireNotNull(test.stream.takeRequest(1, TimeUnit.SECONDS))
+            assertEquals("bytes=8-", rejected.getHeader("Range"))
+            assertEquals(rejected.getHeader("Range"), resumed.getHeader("Range"))
+            assertEquals(null, rejected.getHeader("AutPlay-Generation"))
+            assertEquals("7", resumed.getHeader("AutPlay-Generation"))
+            val deadline = SystemClock.elapsedRealtime() + 3_000
+            while (test.releases.get() == 0 && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(25)
+            assertEquals(1, test.releases.get())
+        }
+    }
+
+    @UnstableApi
+    @Test fun repeated404OrOtherStreamErrorCannotReplayAnUnleasedGet() {
+        for (code in listOf("resource_admission_required", "resource_activation_stale", "forbidden")) {
+            LoopbackStream().use { test ->
+                val status = if (code == "forbidden") 403 else 409
+                test.status = 404
+                test.respond(MockResponse().setResponseCode(status).setBody("""{"error":{"code":"$code"}}"""))
+                test.readTrack()
+                val failure = runCatching { test.readTrack(position = 8) }.exceptionOrNull()
+                assertEquals(status, (failure as HttpDataSource.InvalidResponseCodeException).responseCode)
+                assertEquals(if (code == "resource_admission_required") 2 else 1, test.starts.get())
+                assertEquals(2, test.stream.requestCount)
+            }
+        }
+    }
 
     @UnstableApi
     @Test

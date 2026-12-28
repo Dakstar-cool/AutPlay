@@ -11,6 +11,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.HttpUtil
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.security.AndroidM5DeviceKeyStore
 import app.autplay.data.security.CredentialStore
@@ -29,6 +30,8 @@ import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.json.JSONException
+import org.json.JSONObject
 
 data class VaultAuthorization(
     val streamUri: Uri,
@@ -119,15 +122,29 @@ class VaultPlaybackDataSource(
         authorization: VaultAuthorization,
         allowRefresh: Boolean,
         stable: StableVaultReference,
+        required: HttpDataSource.InvalidResponseCodeException? = null,
     ): Long {
-        val source = upstreamFactory.createDataSource().also { created ->
-            transferListeners.forEach(created::addTransferListener)
-            delegate = created
-        }
-        return try {
+        val early = upstreamFactory as? EarlyStreamHttp
+        val prepared = if (playbackContext != null && downloadIntentId == null &&
+            original.httpMethod == DataSpec.HTTP_METHOD_GET
+        ) {
+            // The one-shot cold start and ordinary playback share compatibility
+            // evidence. Keep the all-opens experiment, prefixes and Opus separate.
+            val reuse = required == null && (early == null || early.coldStart) &&
+                original.httpBody == null && original.uri.query == null &&
+                (original.position > 0L || original.length == C.LENGTH_UNSET.toLong()) &&
+                original.httpRequestHeaders.keys.all { it.equals("Icy-MetaData", true) || it.equals("If-Range", true) }
+            VaultPlaybackAdmission.prepareOpen(
+                playbackContext, stable.profileId.value, stable.audioVariantId, authorization, reuseLegacy = reuse,
+            )
+        } else null
+
+        fun headers() = admission?.headers.orEmpty() + ("Authorization" to "Bearer ${authorization.accessToken}")
+
+        fun acquire() {
             if (playbackContext != null && original.httpMethod == DataSpec.HTTP_METHOD_GET) {
                 admission = if (downloadIntentId == null) {
-                    VaultPlaybackAdmission.open(playbackContext, stable.profileId.value, stable.audioVariantId, authorization)
+                    prepared?.invoke()
                 } else {
                     VaultPlaybackAdmission.openTransfer(
                         playbackContext, stable.profileId.value,
@@ -138,19 +155,79 @@ class VaultPlaybackDataSource(
                     )
                 }
             }
+        }
+
+        fun openSource(factory: HttpDataSource.Factory, extra: Map<String, String>): Long {
+            val source = factory.createDataSource()
+            delegate = source
+            transferListeners.forEach(source::addTransferListener)
             val request = original.buildUpon()
                 .setUri(authorization.streamUri)
-                .setHttpRequestHeaders(original.httpRequestHeaders + admission?.headers.orEmpty() +
-                    mapOf("Authorization" to "Bearer ${authorization.accessToken}"))
+                .setHttpRequestHeaders(original.httpRequestHeaders + extra)
                 .build()
             // CacheDataSource persists getUri() as redirect metadata. Keep the authenticated
             // origin runtime-only, and expose the same stable identity on cache hits and misses.
-            source.open(request).also { length ->
+            return source.open(request).also { length ->
                 openedSpec = original
                 remaining = promisedBytes(original, source, length)
+                prepared?.confirm(source.responseCode)
+            }
+        }
+
+        fun validate() {
+            // Re-read the active profile and credentials after both waits. The comparison
+            // covers both origins, device/user binding, token and credential generation.
+            if (authorizationProvider.authorize(stable.profileId, stable.audioVariantId) != authorization) {
+                throw VaultAuthorizationUnavailableException()
+            }
+        }
+
+        return try {
+            if (required == null && early != null && early.claimOpen() && prepared != null &&
+                early.eligible(original, authorization, stable.audioVariantId)
+            ) {
+                var resolved = false
+                val connection = early.connect({
+                    // A confirmed legacy window resolves immediately. Every outcome
+                    // still passes through the same post-connect identity check.
+                    admission = prepared()
+                    resolved = true
+                    headers()
+                }, ::validate)
+                try {
+                    openSource(OkHttpDataSource.Factory(connection), emptyMap())
+                } catch (error: IOException) {
+                    // Preserve the exact admission error across Media3's exception wrapping.
+                    connection.rejection?.let { throw it }
+                    if (!resolved || !connection.failedBeforeSend || Thread.currentThread().isInterrupted) {
+                        throw error
+                    }
+                    delegate?.close()
+                    validate()
+                    openSource(upstreamFactory, headers())
+                }
+            } else {
+                acquire()
+                if (required != null) {
+                    if (admission == null) throw required
+                    validate()
+                    if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+                }
+                openSource(upstreamFactory, headers())
             }
         } catch (error: IOException) {
+            prepared?.invalidate()
             close()
+            // Stream can switch to enforcing admission during the short compatibility
+            // window. Retry this exact range only after an explicit rejection and
+            // successful acquisition. A second 404 must not cause another unleased GET.
+            if (required == null && prepared?.reusedLegacy == true &&
+                error is HttpDataSource.InvalidResponseCodeException && error.requiresAdmission() &&
+                !Thread.currentThread().isInterrupted
+            ) {
+                validate()
+                return tryOpen(original, authorization, allowRefresh, stable, required = error)
+            }
             val status = when (error) {
                 is HttpDataSource.InvalidResponseCodeException -> error.responseCode
                 is VaultPlaybackAdmission.Rejected -> error.status
@@ -167,7 +244,20 @@ class VaultPlaybackDataSource(
                 stable.audioVariantId,
                 authorization.generation,
             ) ?: throw error
-            tryOpen(original, refreshed, allowRefresh = false, stable = stable)
+            tryOpen(original, refreshed, allowRefresh = false, stable = stable, required = required)
+        } catch (error: Exception) {
+            close()
+            throw error
+        }
+    }
+
+    private fun HttpDataSource.InvalidResponseCodeException.requiresAdmission(): Boolean {
+        if (responseCode != 409 || responseBody.size !in 1..16_384) return false
+        return try {
+            JSONObject(responseBody.toString(StandardCharsets.UTF_8)).optJSONObject("error")
+                ?.optString("code") == "resource_admission_required"
+        } catch (_: JSONException) {
+            false
         }
     }
 

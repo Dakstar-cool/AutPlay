@@ -192,11 +192,7 @@ internal fun buildCoreCommandActions(
                     check(selected in rows.indices)
                     val snapshot = LocalId.random()
                     val entries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                        rows.map { (slot, trackId) ->
-                            val id = if (album) albumEntryId(snapshot.value, slot) else LocalId.random()
-                            NewPlaybackQueueEntry(queueEntryId = id, trackRefId = LocalId(trackId),
-                                sourceOrigin = queueType, sourceAudioPolicy = "LOCAL_THEN_VAULT")
-                        }
+                        app.autplay.application.playback.collectionEntries(rows, queueType, snapshot, album)
                     }
                     startSelectedQueue(entries, entries[selected], queueType, collectionId, owner, request, snapshot = snapshot)
                 }.onFailure {

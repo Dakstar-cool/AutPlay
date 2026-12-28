@@ -356,6 +356,17 @@ class RoomArtistCatalogPort(private val database: AutPlayDatabase) : ArtistCatal
                 .sortedByDescending { it.name.equals(query.trim(), ignoreCase = true) }.take(MAX_PAGE)
         }.flowOn(Dispatchers.Default)
 
+    internal suspend fun personalMatches(
+        profile: ServerProfileId,
+        matches: (ArtistSummary) -> Boolean,
+    ): List<ArtistSummary> {
+        val context = currentCoroutineContext()
+        return artistGroups(profile, personal = true).first().asSequence().map {
+            context.ensureActive()
+            it.artist
+        }.filter(matches).take(MAX_PAGE).toList()
+    }
+
     override suspend fun browse(profileId: ServerProfileId, limit: Int): List<ArtistSummary> {
         return observeBrowse(profileId, limit).first()
     }

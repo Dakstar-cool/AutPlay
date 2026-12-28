@@ -200,7 +200,7 @@ class WaveAnswerUpgradePathTest {
         db.useWriterConnection { connection ->
             connection.usePrepared("PRAGMA user_version") {
                 assertTrue(it.step())
-                assertEquals(33L, it.getLong(0))
+                assertEquals(36L, it.getLong(0))
             }
             connection.usePrepared("PRAGMA foreign_key_check") { assertFalse(it.step()) }
             for ((table, count) in mapOf(

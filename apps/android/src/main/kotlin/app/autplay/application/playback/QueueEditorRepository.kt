@@ -1,6 +1,8 @@
 package app.autplay.application.playback
 
 import androidx.room3.withWriteTransaction
+import app.autplay.application.artist.ArtistExclusions
+import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.entity.QueueEntryEntity
 import app.autplay.data.local.entity.QueueSnapshotEntity
@@ -39,23 +41,28 @@ class QueueEditorRepository(
         database.queueDao().activeSnapshotOnce()?.takeIf { it.serverProfileId == expectedProfileId }
             ?.let { loadProjection(it, limit) }
 
-    suspend fun addNext(entry: NewPlaybackQueueEntry, expectedProfileId: String?, expectedSnapshotId: LocalId?): QueueEditResult {
-        if (database.queueDao().activeSnapshotOnce() == null) return createUserQueue(entry, expectedProfileId, expectedSnapshotId)
-        return edit(expectedProfileId, expectedSnapshotId) { snapshot, entries, currentIndex ->
+    suspend fun addNext(entry: NewPlaybackQueueEntry, expectedProfileId: String?, expectedSnapshotId: LocalId?,
+        guard: QueueEditGuard? = null, stillEligible: (suspend () -> Boolean)? = null): QueueEditResult {
+        require(stillEligible == null || entry.automatic && guard != null)
+        if (guard == null && database.queueDao().activeSnapshotOnce() == null) return createUserQueue(entry, expectedProfileId, expectedSnapshotId)
+        return edit(expectedProfileId, expectedSnapshotId, guard, automatic = entry.takeIf { it.automatic },
+            stillEligible = stillEligible) { snapshot, entries, currentIndex ->
             val insertion = (currentIndex + 1).coerceIn(0, entries.size)
             entries.toMutableList().apply { add(insertion, entry.toEntity(snapshot.queueSnapshotId, System.currentTimeMillis())) }
         }
     }
 
-    suspend fun addToEnd(entry: NewPlaybackQueueEntry, expectedProfileId: String?, expectedSnapshotId: LocalId?): QueueEditResult {
-        if (database.queueDao().activeSnapshotOnce() == null) return createUserQueue(entry, expectedProfileId, expectedSnapshotId)
-        return edit(expectedProfileId, expectedSnapshotId) { snapshot, entries, _ ->
+    suspend fun addToEnd(entry: NewPlaybackQueueEntry, expectedProfileId: String?, expectedSnapshotId: LocalId?,
+        guard: QueueEditGuard? = null): QueueEditResult {
+        if (guard == null && database.queueDao().activeSnapshotOnce() == null) return createUserQueue(entry, expectedProfileId, expectedSnapshotId)
+        return edit(expectedProfileId, expectedSnapshotId, guard) { snapshot, entries, _ ->
             entries.toMutableList().apply { add(entry.toEntity(snapshot.queueSnapshotId, System.currentTimeMillis())) }
         }
     }
 
-    suspend fun removeUpcoming(entryId: LocalId, expectedProfileId: String?, expectedSnapshotId: LocalId): QueueEditResult =
-        edit(expectedProfileId, expectedSnapshotId) { _, entries, currentIndex ->
+    suspend fun removeUpcoming(entryId: LocalId, expectedProfileId: String?, expectedSnapshotId: LocalId,
+        guard: QueueEditGuard? = null): QueueEditResult =
+        edit(expectedProfileId, expectedSnapshotId, guard) { _, entries, currentIndex ->
             val index = entries.indexOfFirst { it.queueEntryId == entryId.value }
             if (index <= currentIndex) throw QueueEditFailure("QUEUE_ENTRY_NOT_UPCOMING")
             entries.filterIndexed { itemIndex, _ -> itemIndex != index }
@@ -74,12 +81,17 @@ class QueueEditorRepository(
             mutable
         }
 
-    suspend fun clearUpcoming(expectedProfileId: String?, expectedSnapshotId: LocalId): QueueEditResult =
-        edit(expectedProfileId, expectedSnapshotId) { _, entries, currentIndex -> entries.take(currentIndex + 1) }
+    suspend fun clearUpcoming(expectedProfileId: String?, expectedSnapshotId: LocalId,
+        guard: QueueEditGuard? = null): QueueEditResult =
+        edit(expectedProfileId, expectedSnapshotId, guard, clear = true) { _, entries, currentIndex -> entries.take(currentIndex + 1) }
 
     private suspend fun edit(
         expectedProfileId: String?,
         expectedSnapshotId: LocalId?,
+        guard: QueueEditGuard? = null,
+        automatic: NewPlaybackQueueEntry? = null,
+        stillEligible: (suspend () -> Boolean)? = null,
+        clear: Boolean = false,
         transform: (QueueSnapshotEntity, List<QueueEntryEntity>, Int) -> List<QueueEntryEntity>,
     ): QueueEditResult {
         val changed = database.withWriteTransaction {
@@ -96,22 +108,41 @@ class QueueEditorRepository(
             }
             val currentIndex = rows.indexOfFirst { it.queueEntryId == snapshot.currentEntryId }
             if (currentIndex < 0) throw QueueEditFailure("QUEUE_CURRENT_ENTRY_STALE")
+            guard?.verify(snapshot.currentEntryId, rows.map { it.queueEntryId })
+            automatic?.let { entry ->
+                if (stillEligible?.invoke() == false) throw QueueEditFailure("QUEUE_TRACK_CHANGED")
+                val trackId = entry.trackRefId.value
+                entry.recommendationAttributionJson?.let { json ->
+                    val expected = Json.parseToJsonElement(json).jsonObject.getValue("recording_id").jsonPrimitive.content
+                    if (database.libraryDao().trackRef(trackId)?.serverRecordingId != expected) {
+                        throw QueueEditFailure("QUEUE_ATTRIBUTION_INVALID")
+                    }
+                }
+                if (!database.libraryDao().wavePlaybackAllowed(expectedProfileId ?: LEGACY_UNSCOPED_PROFILE, trackId) ||
+                    ArtistExclusions(database).blockedTracks(expectedProfileId, listOf(trackId)).isNotEmpty()
+                ) throw QueueEditFailure("QUEUE_TRACK_EXCLUDED")
+            }
             val next = transform(snapshot, rows, currentIndex)
             if (next.isEmpty() || next.size > MAX_QUEUE_ENTRIES || next.map { it.queueEntryId }.distinct().size != next.size) {
                 throw QueueEditFailure("QUEUE_EDIT_INVALID")
             }
-            next.forEach { row ->
-                val track = database.libraryDao().trackRef(row.localUserTrackRefId)
-                    ?: throw QueueEditFailure("QUEUE_TRACK_NOT_FOUND")
-                if (!matchesOwnerProfile(track.serverProfileId, expectedProfileId) || track.deletedAtMs != null) {
+            for (page in next.map { it.localUserTrackRefId }.distinct().chunked(500)) {
+                val tracks = database.libraryDao().trackRefs(page, page.size)
+                if (tracks.size != page.size) throw QueueEditFailure("QUEUE_TRACK_NOT_FOUND")
+                if (tracks.any { !matchesOwnerProfile(it.serverProfileId, expectedProfileId) || it.deletedAtMs != null }) {
                     throw QueueEditFailure("QUEUE_PROFILE_MISMATCH")
                 }
             }
+            guard?.checkLive()
             database.queueDao().deleteEntriesForSnapshot(snapshot.queueSnapshotId)
             database.queueDao().insertEntries(next.mapIndexed { index, row -> row.copy(position = index.toLong()) })
-            if (snapshot.queueType != "USER") {
+            if (clear && PersonalWaveSession.isPersonalQueue(snapshot.sourceContextId)) {
+                val context = PersonalWaveSession.finished(requireNotNull(snapshot.sourceContextId))
+                check(database.queueDao().promoteActiveSnapshot(snapshot.queueSnapshotId, "USER", context, System.currentTimeMillis()) == 1)
+            } else if (automatic == null && snapshot.queueType != "USER") {
                 check(database.queueDao().promoteActiveSnapshot(snapshot.queueSnapshotId, "USER", null, System.currentTimeMillis()) == 1)
             }
+            guard?.checkLive()
             snapshot.queueSnapshotId
         }
         // This happens strictly after the Room commit. A process crash here restores Room truth.
@@ -187,6 +218,7 @@ class QueueEditorRepository(
         return QueueEntryEntity(
             queueEntryId.value, snapshotId, trackRefId.value, Long.MAX_VALUE, sourceOrigin, requestId,
             sourceAudioPolicy, nowMs, canonical,
+            automatic = automatic,
         )
     }
 

@@ -5,8 +5,7 @@ import app.autplay.application.artist.displayArtists
 import java.time.LocalDate
 import java.time.format.DateTimeParseException
 
-// D04 rollout in 1.1.8. Restore three distinct tracks OR three distinct days in 1.1.9.
-private const val RELEASE_ARTIST_THRESHOLD = 1
+private const val RELEASE_ARTIST_THRESHOLD = 3
 
 internal fun recommendedReleaseArtists(items: List<HomeRecommendationItem>,
                                       activity: List<app.autplay.data.local.dao.ReleaseArtistActivity>): Set<String> {

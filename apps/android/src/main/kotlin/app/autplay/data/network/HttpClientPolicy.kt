@@ -17,6 +17,14 @@ internal object ServerHttpClients {
         .dispatcher(Dispatcher())
         .callTimeout(Duration.ofSeconds(20))
         .build()
+
+    // Variant lookup and admission use the same API origin. Reuse its TLS session,
+    // but keep the player's deadlines and work queue independent of artwork.
+    val playbackAdmission = api.newBuilder()
+        .dispatcher(Dispatcher())
+        .retryOnConnectionFailure(true)
+        .callTimeout(Duration.ofSeconds(5))
+        .build()
 }
 
 /** Server requests never follow redirects, so credentials cannot cross the trusted origin. */

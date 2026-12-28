@@ -473,11 +473,13 @@ def test_ranking_failure_preserves_artist_identity_and_skips_unrelated_recording
 
     service = MusicDiscoveryService(lambda _: nullcontext(Provider()), cache, read_public)
     ranked = service.artist_ranking(owner, artist)
+    assert ranked["artist_mbid_confirmed"] is True
     assert ranked["counts"] == {str(internal): 19}
     assert ranked["library_recordings"] == {str(recording): str(internal)}
     assert ranked["recording_counts"] == {str(recording): 19, str(unrelated): 90}
     service.read_public = lambda *_: None
     unavailable = service.artist_ranking(owner, artist)
+    assert unavailable["artist_mbid_confirmed"] is True
     assert unavailable["artist_mbid"] == str(artist) and unavailable["ranking_available"] is False
 
 
@@ -504,12 +506,14 @@ def test_artist_name_fallback_requires_one_exact_match_and_a_complete_result() -
     def resolve() -> dict[str, object]:
         return service.artist_ranking(principal, local, "Ice Nine Kills")
 
-    assert resolve()["artist_mbid"] == str(group)
+    fallback = resolve()
+    assert fallback["artist_mbid"] == str(group)
+    assert fallback["artist_mbid_confirmed"] is False
     rows[0]["name"] = "ICE NINE KILLS"
     assert "artist_mbid" not in resolve()
-    assert service.artist_ranking(principal, local, "Ice Nine Kills", "US")["artist_mbid"] == str(
-        group
-    )
+    regional = service.artist_ranking(principal, local, "Ice Nine Kills", "US")
+    assert regional["artist_mbid"] == str(group)
+    assert regional["artist_mbid_confirmed"] is False
     doc["count"] = 51
     assert "artist_mbid" not in resolve()
 

@@ -2026,6 +2026,15 @@ private fun OfflineLibraryScreen(
         queueActions = queueControls.actions,
         downloadTrack = chooseTrackDownload,
     ).copy(
+        voiceControls = {
+            if (playbackOwner is ServicePlaybackSessionOwner) {
+                app.autplay.voice.VoiceControls(
+                    playbackOwner, binding, playerState.context, personalWaveQueue,
+                    activeHomeFeed, pendingPlaylistRemovals::hiddenEntries,
+                    allowed = myWaveAllowed() && !settings.accountSignedOut,
+                )
+            }
+        },
         artists = playingArtists,
         playlists = coreRouteActions.manualPlaylists,
         playlistActions = manualPlaylistActions,
@@ -3121,6 +3130,7 @@ private fun homeFeedContent(
             val database = AutPlayRuntime.database(context)
             val changes = database.invalidationTracker.createFlow(
                 "library_entry", "user_track_ref", "track_metadata_projection", "playlist", "playlist_entry",
+                "moment_playlist", "moment_entry",
                 "user_track_preference", "local_audio_state", "download_intent", "listening_event", "wave_suitability",
                 "portable_account_record", "portable_account_scope", "portable_listening_alias",
             )

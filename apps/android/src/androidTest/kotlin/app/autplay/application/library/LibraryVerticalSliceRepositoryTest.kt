@@ -48,11 +48,22 @@ class LibraryVerticalSliceRepositoryTest {
         LocalLibraryCommandRepository(database).add(AddLocalTrackCommand(null, ids.track, ids.entry, ids.change, "Taste", "Artist", 1))
         val repository = LibraryVerticalSliceRepository(database)
         repository.setPreference(null, ids.track, id(814), "NEUTRAL", true, null, 2)
+        val original = checkNotNull(database.libraryDao().preference(ids.track.value))
+        database.libraryDao().upsertPreference(original.copy(rating = 4))
         listOf("LIKED", "DISLIKED", "NEUTRAL").forEachIndexed { index, preference ->
             val change = id(815 + index)
             repository.setPlaybackPreference(null, ids.track, change, preference, null, 3L + index)
             assertEquals(preference, database.libraryDao().preference(ids.track.value)?.preference)
             assertEquals(true, database.libraryDao().preference(ids.track.value)?.excludedFromTaste)
+            assertEquals(4, database.libraryDao().preference(ids.track.value)?.rating)
+            val saved = database.libraryDao().preference(ids.track.value)
+            val pending = database.journalDao().outboxCount()
+            repository.setPlaybackPreference(null, ids.track, LocalId.random(), preference, null, 50)
+            if (preference == "DISLIKED") {
+                repository.setPlaybackPreference(null, ids.track, LocalId.random(), "NEUTRAL", null, 51, onlyIfLiked = true)
+            }
+            assertEquals(saved, database.libraryDao().preference(ids.track.value))
+            assertEquals(pending, database.journalDao().outboxCount())
             assertTrue(database.journalDao().outbox(change.value)!!.payloadJson.contains("\"excluded_from_taste\":true"))
         }
         val before = database.libraryDao().preference(ids.track.value)

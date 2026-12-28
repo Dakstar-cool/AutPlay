@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_mic">AutPlay Voice</string>
+    <string name="voice_volume_action">Player volume and Voice</string>
+    <string name="voice_start">Preparing…</string>
+    <string name="voice_speak">Speak now</string>
+    <string name="voice_recognizing">Recognizing…</string>
+    <string name="voice_checking">Checking the command…</string>
+    <string name="voice_uncertain">Couldn’t recognize a single clear command</string>
+    <string name="voice_maximum">Volume %1$d%% → 100%%</string>
+    <string name="voice_confirm_maximum">Set to 100%</string>
+    <string name="voice_no_change">Volume unchanged</string>
+    <string name="voice_percent">Volume %1$d%%</string>
+    <string name="voice_percent_muted">Volume %1$d%% · muted</string>
+    <string name="voice_memory">Insufficient memory for Voice</string>
+    <string name="voice_unavailable">Speech recognition is unavailable on this device</string>
+    <string name="voice_failed">Couldn’t confirm the action. Check the microphone and the player.</string>
+    <string name="voice_denied">You can still use the player controls without microphone access.</string>
+    <string name="voice_room">Voice is unavailable in rooms or while restoring the queue</string>
+    <string name="voice_settings">Sound and AutPlay Voice</string>
+    <string name="voice_settings_error">Sound settings unavailable</string>
+    <string name="voice_save_error">Couldn’t save settings</string>
+    <string name="voice_level">Player volume</string>
+    <string name="voice_mute">Mute</string>
+    <string name="voice_step">Volume step</string>
+    <string name="voice_setting_value">%1$s · %2$d%%</string>
+    <string name="voice_hint">Tap the microphone and say one command in Russian. Your phone processes speech locally without saving it.</string>
+    <string name="voice_manage">Excluded artists</string>
+    <string name="voice_return_artist">Allow %1$s again</string>
+    <string name="voice_list_empty">No excluded artists</string>
+    <string name="voice_list_error">Couldn’t update exclusions. Reopen settings and try again.</string>
+    <string name="voice_list_progress">Updating exclusions…</string>
+    <string name="voice_manual">Adjust volume manually</string>
+    <string name="voice_done">Done</string>
+    <string name="voice_close">Close</string>
+    <string name="voice_cancel">Cancel</string>
+    <string name="voice_spoken">“%1$s”</string>
+</resources>

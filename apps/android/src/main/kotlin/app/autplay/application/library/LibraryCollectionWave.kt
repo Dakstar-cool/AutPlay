@@ -4,7 +4,7 @@ import androidx.room3.withWriteTransaction
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.OrdinaryQueueReplacementGuard
 import app.autplay.application.playback.PlaybackPersistenceRepository
-import app.autplay.application.recommendation.selectSongRefs
+import app.autplay.application.recommendation.eligibleRecordings
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.preferCollections
@@ -27,7 +27,7 @@ internal class LibraryCollectionWave(private val database: AutPlayDatabase) {
             val owner = binding?.userId?.value ?: database.portableAccountDao().scope(scope)?.accountId ?: scope
             val now = System.currentTimeMillis()
             val preferred = database.preferCollections(owner, scope, candidates.map { it.trackRefId })
-            val tracks = library.selectSongRefs(scope, preferred, now, wave = true)
+            val tracks = database.eligibleRecordings(scope, preferred, now, wave = true)
             if (tracks.isEmpty() || !stillActive()) return@withWriteTransaction null
             val localTracks = candidates.asSequence().filter { it.localAudio }.map { it.trackRefId }.toSet()
             val first = tracks.firstOrNull { it in localTracks } ?: tracks.first()
@@ -35,7 +35,7 @@ internal class LibraryCollectionWave(private val database: AutPlayDatabase) {
             val snapshot = LocalId.random()
             PlaybackPersistenceRepository(database).activateQueue(
                 snapshotId = snapshot,
-                entries = playbackOrder.map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") },
+                entries = playbackOrder.map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true) },
                 queueType = "LIBRARY",
                 sourceContextId = "library-collection-wave",
                 serverProfileId = profile,

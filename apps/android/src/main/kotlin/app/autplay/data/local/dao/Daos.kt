@@ -1,5 +1,8 @@
 package app.autplay.data.local.dao
 
+import app.autplay.data.local.MOMENT_TRACK_REF
+import app.autplay.data.local.MomentReleaseListen
+
 import androidx.room3.Dao
 import androidx.room3.Embedded
 import androidx.room3.Delete
@@ -110,6 +113,23 @@ internal const val LIBRARY_MEMBERSHIP = """
         SELECT local_user_track_ref_id, added_at_ms FROM playlist_saves
     ), members AS (
         SELECT local_user_track_ref_id, MIN(added_at_ms) AS added_at_ms FROM saved GROUP BY local_user_track_ref_id
+    )
+"""
+
+private const val LIBRARY_WAVE_SOURCES = LIBRARY_MEMBERSHIP + """
+    , wave_sources AS (
+        SELECT u.local_user_track_ref_id AS trackRefId, u.server_recording_id AS recordingId,
+               members.added_at_ms AS addedAt,
+               (EXISTS (SELECT 1 FROM local_audio_state a WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
+                    AND a.status = 'AVAILABLE' AND (a.persisted_uri_permission = 1 OR a.content_uri LIKE 'content://media/%'))
+                OR EXISTS (SELECT 1 FROM download_intent d WHERE d.local_user_track_ref_id = u.local_user_track_ref_id
+                    AND COALESCE(d.server_profile_id, 'legacy-unscoped') = :profileId AND d.state = 'COMPLETED')
+               ) AS localAudio,
+               (:vaultAvailable AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
+                   AND u.resolution_status = 'RESOLVED') AS vaultCandidate
+        FROM members JOIN user_track_ref u USING(local_user_track_ref_id)
+        WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
+          AND """ + WAVE_ALLOWED + """
     )
 """
 
@@ -544,24 +564,12 @@ interface LibraryDao {
         )
         SELECT p.id FROM playable p LEFT JOIN playable anchor ON anchor.id=:trackId
         WHERE p.id<>:trackId ORDER BY CASE WHEN anchor.id IS NULL OR p.added<anchor.added
-            OR (p.added=anchor.added AND p.id>anchor.id) THEN 0 ELSE 1 END, p.added DESC, p.id LIMIT 1
+            OR (p.added=anchor.added AND p.id>anchor.id) THEN 0 ELSE 1 END, p.added DESC, p.id LIMIT 200
     """)
-    suspend fun nextPlayableLibraryTrack(profileId: String, trackId: String, server: Boolean): String?
+    suspend fun nextPlayableLibraryTracks(profileId: String, trackId: String, server: Boolean): List<String>
 
-    @Query(LIBRARY_MEMBERSHIP + """
-        , wave_sources AS (
-            SELECT u.local_user_track_ref_id AS trackRefId,
-                   (EXISTS (SELECT 1 FROM local_audio_state a WHERE a.local_user_track_ref_id = u.local_user_track_ref_id
-                        AND a.status = 'AVAILABLE' AND (a.persisted_uri_permission = 1 OR a.content_uri LIKE 'content://media/%'))
-                    OR EXISTS (SELECT 1 FROM download_intent d WHERE d.local_user_track_ref_id = u.local_user_track_ref_id
-                        AND COALESCE(d.server_profile_id, 'legacy-unscoped') = :profileId AND d.state = 'COMPLETED')
-                   ) AS localAudio,
-                   (:vaultAvailable AND u.server_user_track_ref_id IS NOT NULL AND u.server_recording_id IS NOT NULL
-                       AND u.resolution_status = 'RESOLVED') AS vaultCandidate
-            FROM members JOIN user_track_ref u USING(local_user_track_ref_id)
-            WHERE u.server_profile_id = :profileId AND u.deleted_at_ms IS NULL
-              AND """ + WAVE_ALLOWED + """
-        ), ranked_wave_sources AS (
+    @Query(LIBRARY_WAVE_SOURCES + """
+        , ranked_wave_sources AS (
             SELECT trackRefId, localAudio, ROW_NUMBER() OVER (PARTITION BY localAudio ORDER BY RANDOM()) AS sourceRank
             FROM wave_sources
             WHERE localAudio OR vaultCandidate
@@ -571,6 +579,22 @@ interface LibraryDao {
         LIMIT :limit
     """)
     suspend fun collectionWaveCandidates(profileId: String, vaultAvailable: Boolean, limit: Int): List<CollectionWaveCandidate>
+
+    // Restrict membership before the cap so non-personal library rows cannot displace saved music.
+    @Query(LIBRARY_WAVE_SOURCES + """
+        SELECT trackRefId FROM wave_sources
+        WHERE localAudio OR vaultCandidate
+        ORDER BY CASE WHEN recordingId IN (:recommended) THEN 0 ELSE 1 END, addedAt DESC, trackRefId
+        LIMIT :limit
+    """)
+    suspend fun similarLibraryCandidates(
+        profileId: String, vaultAvailable: Boolean, recommended: List<String>, limit: Int,
+    ): List<String>
+
+    @Query(LIBRARY_MEMBERSHIP + """
+        SELECT EXISTS (SELECT 1 FROM members WHERE local_user_track_ref_id = :refId)
+    """)
+    suspend fun isPersonalMember(profileId: String, refId: String): Boolean
 
     @Query(
         """
@@ -609,6 +633,11 @@ interface LibraryDao {
                   WHERE e.local_user_track_ref_id=u.local_user_track_ref_id AND e.server_profile_id=:profileId
                     AND e.removed_at_ms IS NULL AND p.deleted_at_ms IS NULL AND p.owner_named=1
                     AND p.playlist_type='MANUAL'
+              ))
+              OR (:includePlaylist = 1 AND u.local_user_track_ref_id IN (
+                  SELECT """ + MOMENT_TRACK_REF + """ FROM moment_entry e JOIN moment_playlist p
+                    ON e.playlistId=p.id AND p.profile=e.profile
+                  WHERE e.profile=:profileId AND NOT p.deleted AND NOT e.deleted
               ))
               OR (
                   :includeSyncedCatalog = 1 AND :vaultAvailable = 1 AND u.sync_state = 'CLEAN'
@@ -988,6 +1017,18 @@ interface PlaylistDao {
           AND p.deleted_at_ms IS NULL AND e.removed_at_ms IS NULL AND u.deleted_at_ms IS NULL
           AND """ + WAVE_ALLOWED)
     suspend fun waveMembers(profileId: String): List<PlaylistWaveMember>
+
+    @Query("SELECT * FROM moment_playlist WHERE profile=:profile AND NOT deleted")
+    suspend fun momentNames(profile: String): List<app.autplay.data.local.MomentPlaylist>
+
+    @Query("""
+        SELECT DISTINCT 'moments:' || p.id AS playlistId, u.local_user_track_ref_id AS refId
+        FROM moment_playlist p JOIN moment_entry e ON e.playlistId=p.id AND p.profile=e.profile
+        JOIN user_track_ref u ON u.server_profile_id=e.profile
+            AND u.local_user_track_ref_id = """ + MOMENT_TRACK_REF + """
+        WHERE p.profile=:profileId AND NOT p.deleted AND NOT e.deleted AND u.deleted_at_ms IS NULL
+          AND """ + WAVE_ALLOWED)
+    suspend fun momentMembers(profileId: String): List<PlaylistWaveMember>
 
     @Upsert suspend fun upsertPlaylist(row: PlaylistEntity)
     // Deleting a playlist emits one journal event for the parent, never one per entry.
@@ -1461,6 +1502,16 @@ interface HistoryDao {
         WHERE server_profile_id='legacy-unscoped' AND listening_event_id=:eventId AND started_at_ms > :now - 2592000000
     """)
     suspend fun moveCompactedRecommendation(eventId: String, profile: String, now: Long)
+
+    @Insert
+    suspend fun insertMomentReleaseListen(listen: MomentReleaseListen)
+
+    @Query("DELETE FROM moment_release_listen WHERE server_profile_id=:profile AND started_at_ms < :now - 2592000000")
+    suspend fun expireMomentReleaseListens(profile: String, now: Long)
+
+    @Query("""UPDATE moment_release_listen SET server_profile_id=:profile
+        WHERE server_profile_id='legacy-unscoped' AND listening_event_id=:eventId AND started_at_ms >= :now - 2592000000""")
+    suspend fun moveMomentReleaseListen(eventId: String, profile: String, now: Long)
 
     /** Includes every retained playback outcome, even when its track is removed from the library. */
     @Query(OWNER_LISTENS + "SELECT COALESCE(SUM(played_ms), 0) FROM owner_listens")
@@ -2101,9 +2152,14 @@ interface RecommendationPackDao {
             FROM """ + RECOMMENDATION_LISTENS + """ e
             WHERE e.server_profile_id = :profile AND e.started_at_ms BETWEEN :since AND :through
               AND (e.played_ms >= 30000 OR e.completion_ratio >= 0.8)
+            UNION ALL
+            SELECT local_user_track_ref_id, 0, started_at_ms / 86400000
+            FROM moment_release_listen
+            WHERE server_profile_id = :profile AND started_at_ms BETWEEN :since AND :through
         )
         SELECT DISTINCT coalesce(r.display_artist,u.raw_artist,'') AS artist,
-            CASE WHEN liked = 1 THEN coalesce(u.server_recording_id,u.local_user_track_ref_id) END AS likedTrack,
+            CASE WHEN liked = 1 THEN coalesce(u.server_recording_id, r.server_recording_id,
+                u.local_recording_id, u.local_user_track_ref_id) END AS likedTrack,
             day FROM evidence JOIN user_track_ref u ON u.local_user_track_ref_id = ref
             LEFT JOIN recording_projection r ON r.local_recording_id = u.local_recording_id
             LEFT JOIN user_track_preference p ON p.local_user_track_ref_id = ref AND p.server_profile_id = :profile

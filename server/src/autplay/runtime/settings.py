@@ -73,6 +73,7 @@ _API_ENV_FIELDS: Final = {
     "refresh_token_ttl_seconds": "REFRESH_TOKEN_TTL_SECONDS",
     "password_login_enabled": "PASSWORD_LOGIN_ENABLED",
     "portable_accounts_enabled": "PORTABLE_ACCOUNTS_ENABLED",
+    "artist_exclusion_writes": "ARTIST_EXCLUSION_WRITES",
     "device_compatibility_v2_enabled": "DEVICE_COMPATIBILITY_V2_ENABLED",
     "sync_binding_v2_enabled": "SYNC_BINDING_V2_ENABLED",
     "media_source_snapshot_v1_enabled": "MEDIA_SOURCE_SNAPSHOT_V1_ENABLED",
@@ -348,6 +349,7 @@ class ApiSettings(_ExplicitSettings):
     refresh_token_ttl_seconds: int = Field(default=2_592_000, ge=3_600, le=7_776_000)
     password_login_enabled: bool = False
     portable_accounts_enabled: bool = False
+    artist_exclusion_writes: bool = True
     device_compatibility_v2_enabled: bool = False
     sync_binding_v2_enabled: bool = False
     media_source_snapshot_v1_enabled: bool = False

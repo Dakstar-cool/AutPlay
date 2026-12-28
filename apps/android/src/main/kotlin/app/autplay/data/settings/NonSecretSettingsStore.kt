@@ -146,6 +146,10 @@ data class M5TrustEvidence(
  */
 interface NonSecretSettingsStore {
     val settings: Flow<NonSecretSettings>
+    val playerControls: Flow<PlayerControls> get() = kotlinx.coroutines.flow.emptyFlow()
+    suspend fun editPlayerControls(transform: (PlayerControls) -> PlayerControls) {
+        error("PLAYER_SETTINGS_UNAVAILABLE")
+    }
 
     suspend fun update(settings: NonSecretSettings)
 
@@ -159,6 +163,20 @@ interface NonSecretSettingsStore {
 class DataStoreNonSecretSettingsStore(
     private val dataStore: DataStore<Preferences>,
 ) : NonSecretSettingsStore {
+    // Keep these keys out of whole-settings writes. A stale connection form cannot unmute playback.
+    override val playerControls = dataStore.data.map(::readPlayerControls)
+    override suspend fun editPlayerControls(transform: (PlayerControls) -> PlayerControls) {
+        dataStore.edit { prefs ->
+            val before = readPlayerControls(prefs)
+            val after = transform(before)
+            prefs[volumePercent] = after.volume.percent
+            prefs[volumeMuted] = after.volume.muted
+            prefs[volumeStep] = after.volume.step
+            prefs[voiceEnabled] = after.voiceEnabled
+            if (before != after) prefs[controlsRevision] = before.revision + 1
+        }
+    }
+
     override val settings: Flow<NonSecretSettings> = dataStore.data
         .catch { error ->
             if (error is IOException) emit(emptyPreferences()) else throw error

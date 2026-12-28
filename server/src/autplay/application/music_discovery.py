@@ -438,12 +438,20 @@ class MusicDiscoveryService:
         if cache is None:
             return empty
         mbid, recordings = cache.artist_recordings(principal.user_id, artist)
+        # A name lookup may decorate an artist page, but cannot identify an artist
+        # for cross-device rules. Only the owner's library references prove that link.
+        confirmed = bool(mbid)
         if not mbid and name:
             mbid = self.artist_by_name(principal, name, country, note)
         if not mbid:
             return empty
 
-        identity = {**empty, "artist_mbid": mbid, "library_recordings": recordings}
+        identity = {
+            **empty,
+            "artist_mbid": mbid,
+            "artist_mbid_confirmed": confirmed,
+            "library_recordings": recordings,
+        }
         if reader is None:
             return {**identity, "ranking_available": False}
 

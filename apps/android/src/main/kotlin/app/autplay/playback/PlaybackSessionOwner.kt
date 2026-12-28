@@ -32,9 +32,12 @@ interface PlaybackSessionOwner {
 class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, WavePlaybackExecutor {
     private val applicationContext = context.applicationContext
 
-    override suspend fun dispatch(command: PlaybackCommand) {
+    override suspend fun dispatch(command: PlaybackCommand) = dispatchChecked(command, null)
+
+    internal fun dispatchChecked(command: PlaybackCommand, requestId: String?) {
         val intent = Intent(applicationContext, AutPlayPlaybackService::class.java)
             .putExtra(PlaybackCommandAuthorization.EXTRA_PROCESS_TOKEN, PlaybackCommandAuthorization.processToken)
+        if (requestId != null) intent.putExtra(PendingPlayback.EXTRA, requestId)
         when (command) {
             is PlaybackCommand.StartQueue -> intent.setAction(AutPlayPlaybackService.ACTION_START_QUEUE)
                 .putExtra(AutPlayPlaybackService.EXTRA_QUEUE_SNAPSHOT_ID, command.queueSnapshotId.value)
@@ -54,6 +57,7 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
             is PlaybackCommand.SelectQueueEntry -> intent.setAction(AutPlayPlaybackService.ACTION_SELECT_QUEUE_ENTRY)
                 .putExtra(AutPlayPlaybackService.EXTRA_QUEUE_SNAPSHOT_ID, command.queueSnapshotId.value)
                 .putExtra(AutPlayPlaybackService.EXTRA_TARGET_QUEUE_ENTRY_ID, command.queueEntryId.value)
+                .putExtra(AutPlayPlaybackService.EXTRA_EXPECTED_QUEUE_ENTRY_ID, command.expectedCurrent?.value)
             PlaybackCommand.Next -> intent.action = AutPlayPlaybackService.ACTION_NEXT
             is PlaybackCommand.NextIfCurrent -> intent.setAction(AutPlayPlaybackService.ACTION_NEXT_IF_CURRENT)
                 .putExtra(AutPlayPlaybackService.EXTRA_EXPECTED_QUEUE_ENTRY_ID, command.expectedQueueEntryId.value)
@@ -102,10 +106,14 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
                 .putExtra(AutPlayPlaybackService.EXTRA_TASTE_EXCLUDED, command.excluded)
         }
         if (command !is PlaybackCommand.StartQueue && command !is PlaybackCommand.PrepareQueue) {
-            if (command == PlaybackCommand.Next || command == PlaybackCommand.Previous ||
+            if (requestId == null && (command == PlaybackCommand.Next || command == PlaybackCommand.Previous ||
                 command is PlaybackCommand.SelectQueueEntry
-            ) {
-                val selection = PlaybackRuntimeState.selection.incrementAndGet()
+            )) {
+                val expected = (command as? PlaybackCommand.SelectQueueEntry)?.expectedSelection
+                val selection = if (expected == null) PlaybackRuntimeState.selection.incrementAndGet() else {
+                    if (!PlaybackRuntimeState.selection.compareAndSet(expected, expected + 1)) return
+                    expected + 1
+                }
                 if (command is PlaybackCommand.SelectQueueEntry) {
                     intent.putExtra(AutPlayPlaybackService.EXTRA_SELECTION, selection)
                 }
@@ -222,6 +230,7 @@ data class PlaybackUiState(
     val tasteExclusionError: String? = null,
     val playWhenReady: Boolean = false,
     val ended: Boolean = false,
+    val reflectedEntries: List<String> = emptyList(),
 )
 
 /** Process-local projection for Compose; Media3/Room remain the execution and persistence owners. */
@@ -247,7 +256,12 @@ sealed interface PlaybackCommand {
 
     data class RefreshQueue(val queueSnapshotId: LocalId) : PlaybackCommand
 
-    data class SelectQueueEntry(val queueSnapshotId: LocalId, val queueEntryId: LocalId) : PlaybackCommand
+    data class SelectQueueEntry(
+        val queueSnapshotId: LocalId,
+        val queueEntryId: LocalId,
+        val expectedCurrent: LocalId? = null,
+        val expectedSelection: Long? = null,
+    ) : PlaybackCommand
 
     data object Next : PlaybackCommand
 
@@ -274,7 +288,7 @@ sealed interface PlaybackCommand {
     data class CycleTrackRepeat(val entryId: LocalId) : PlaybackCommand
 
     data class SetRepeatMode(val mode: String) : PlaybackCommand {
-        init { require(mode in setOf("OFF", "ONE", "ALL")) }
+        init { require(mode in setOf("OFF", "ONE", "ALL", "ONCE")) }
     }
 
     /** Wave-only execution action; caller must cancel it when room authority is lost. */

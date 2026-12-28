@@ -1,0 +1,15 @@
+// Opt-in only, via -I apps/android/src/momentProbe/enable.gradle.
+// No microphone permission or additional service in ordinary Debug, QA or Release.
+gradle.beforeProject { p ->
+    if (p.path == ':apps:android') {
+        p.pluginManager.withPlugin('com.android.application') {
+            p.extensions.getByName('androidComponents').finalizeDsl { dsl ->
+                dsl.defaultConfig.applicationId = 'app.autplay.qa.moments119'
+                dsl.defaultConfig.testApplicationId = 'app.autplay.qa.moments119.test'
+                def debug = dsl.sourceSets.getByName('debug')
+                debug.manifest.srcFile(p.file('src/momentProbe/AndroidManifest.xml'))
+                debug.java.srcDir(p.file('src/momentProbe/java'))
+            }
+        }
+    }
+}

@@ -55,8 +55,9 @@ internal class PlaylistWaveWeights private constructor(
         ): PlaylistWaveWeights {
             val dao = db.playlistDao()
             val playlists = dao.ownerNamed(profile)
+            val moments = dao.momentNames(profile)
             val answers = db.libraryDao().waveSuitability(profile)
-            if (playlists.isEmpty()) return if (answers.isEmpty()) empty else combine(emptyMap(), emptyList(), answers)
+            if (playlists.isEmpty() && moments.isEmpty()) return if (answers.isEmpty()) empty else combine(emptyMap(), emptyList(), answers)
             val index = PlaylistThemes.Index(related ?: HomeWheelTaste.relations(db.trackMetadataDao(), profile), answers)
             val membersByList = if (playlists.any { it.waveAnalysisJson != null })
                 dao.serverMembers(profile).groupBy({ it.playlistId }, { it.serverRef }) else emptyMap()
@@ -64,8 +65,9 @@ internal class PlaylistWaveWeights private constructor(
             val weights = playlists.associate { list ->
                 val inferred = PlaylistAnalysis.topics(list, membersByList[list.localPlaylistId].orEmpty(), now)
                 list.localPlaylistId to index.weights(list.name, inferred)
-            }
-            val members = if (weights.values.all { it.isEmpty() }) emptyList() else dao.waveMembers(profile)
+            } + moments.associate { "moments:${it.id}" to index.weights(it.name) }
+            val members = if (weights.values.all { it.isEmpty() }) emptyList()
+                else dao.waveMembers(profile) + if (moments.isEmpty()) emptyList() else dao.momentMembers(profile)
             return combine(weights, members, answers)
         }
 

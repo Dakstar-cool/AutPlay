@@ -34,6 +34,17 @@ data class PersonalWaveSession(
 
     companion object {
         private const val PREFIX = "PERSONAL_WAVE_V1"
+        private const val FINISHED = "FINISHED_WAVE_V1"
+
+        /** Keep the presentation for old entries, but make further continuation impossible. */
+        internal fun finished(raw: String): String {
+            require(isPersonalQueue(raw))
+            return FINISHED + raw.removePrefix(PREFIX)
+        }
+
+        internal fun forListening(raw: String?, binding: ClientEventBinding?) =
+            restore(if (raw?.startsWith("$FINISHED|") == true) PREFIX + raw.removePrefix(FINISHED) else raw, binding)
+
         internal fun isPersonalQueue(context: String?) = context?.startsWith("$PREFIX|") == true
         private val GENRE = Regex("[a-z_]{1,24}")
         private fun isGenre(value: String) = GENRE.matches(value) || HomeWheelTags.customLabel(value) != null ||

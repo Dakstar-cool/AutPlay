@@ -132,11 +132,11 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                         includeSyncedCatalog = allowSyncedCatalog, balanceArtists = true, requireWaveAudio = true,
                     )
                     val ranking = remoteRanking ?: cached
-                    library.selectSongRefs(owner, database.preferCollections(binding?.userId?.value ?: database.portableAccountDao().scope(owner)?.accountId ?: owner, owner, sampled), now, wave = true,
+                    database.eligibleRecordings(owner, database.preferCollections(binding?.userId?.value ?: database.portableAccountDao().scope(owner)?.accountId ?: owner, owner, sampled), now, wave = true,
                         confirmedVariationRecordings = ranking?.confirmedVariations.orEmpty(),
                         lessFrequentRecordings = ranking?.lessFrequent.orEmpty(), balanceArtists = true,
                         generalWave = wave.isGeneral).map {
-                        NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT")
+                        NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true)
                     }
                 }
                 if (entries.isEmpty()) return@withWriteTransaction null
@@ -169,8 +169,8 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val account = binding?.userId?.value ?: database.portableAccountDao().scope(profile)?.accountId ?: profile
         val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
         val ranked = database.rankActivityTracks(profile, genre, matching.order(preferred), now)
-        return library.selectSongRefs(profile, ranked, now, wave = true, balanceArtists = true)
-            .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
+        return database.eligibleRecordings(profile, ranked, now, wave = true, balanceArtists = true)
+            .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true) }
     }
 
     suspend fun startShared(
@@ -189,14 +189,18 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 val byRecording = database.recommendationPackDao().localCandidates(
                     profile, binding.userId.value, order.map(SharedWaveTrack::recordingId), 500, activeLibraryOnly = true,
                 ).groupBy { it.recordingId }
+                val denied = app.autplay.application.artist.ArtistExclusions(database).blockedTracks(
+                    profile, byRecording.values.flatten().map { it.localUserTrackRefId },
+                )
                 val entries = order.mapNotNull { item ->
                     val selected = byRecording[item.recordingId].orEmpty()
+                        .filterNot { it.localUserTrackRefId in denied }
                         .filter { it.isLocallyAvailable || item.vault }
                         .maxByOrNull { it.isLocallyAvailable }
                         ?: return@mapNotNull null
                     NewPlaybackQueueEntry(
                         LocalId.random(), LocalId(selected.localUserTrackRefId),
-                        "WAVE", "LOCAL_THEN_VAULT",
+                        "WAVE", "LOCAL_THEN_VAULT", automatic = true,
                     )
                 }
                 if (entries.isEmpty()) return@withWriteTransaction null
@@ -229,6 +233,18 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
     ): List<NewPlaybackQueueEntry> =
         rankedEntries(binding, wave, remoteOrder(response), true, now, queued = queued,
             queueSize = queueSize)
+
+    internal data class CachedHints(
+        val ranks: Map<String, Int>,
+        val confirmedVariations: Set<String>,
+        val lessFrequent: Set<String>,
+    )
+
+    internal suspend fun cachedHints(binding: ClientEventBinding, now: Long): CachedHints? =
+        cachedOrder(binding, now)?.let { order ->
+            CachedHints(order.items.associate { it.recording.value to it.rank },
+                order.confirmedVariations, order.lessFrequent)
+        }
 
     private suspend fun cachedOrder(binding: ClientEventBinding, now: Long): WaveOrder? {
         val packs = database.recommendationPackDao().latest(binding.serverProfileId.value, binding.userId.value, 8)
@@ -279,7 +295,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val topRankedRefs = ranked.filterValues { it.recording in topRecordings }.keys
         val activityOrder = database.rankActivityTracks(binding.serverProfileId.value, wave.genre,
             genreRefs?.order(preferred) ?: preferred, now)
-        val eligible = database.libraryDao().selectSongRefs(binding.serverProfileId.value, activityOrder, now, wave = true,
+        val eligible = database.eligibleRecordings(binding.serverProfileId.value, activityOrder, now, wave = true,
             confirmedVariationRecordings = order.confirmedVariations, lessFrequentRecordings = order.lessFrequent,
             queued = queued, queueSize = queueSize, topRankedRefs = topRankedRefs,
             generalWave = wave.isGeneral)
@@ -300,7 +316,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                     order.pack?.let { put("offline_pack_id", it.value) }
                 }
                 add(NewPlaybackQueueEntry(LocalId.random(), LocalId(ref),
-                    "RECOMMENDED", "LOCAL_THEN_VAULT", attribution.toString()))
+                    "RECOMMENDED", "LOCAL_THEN_VAULT", attribution.toString(), automatic = true))
             }
         }
     }

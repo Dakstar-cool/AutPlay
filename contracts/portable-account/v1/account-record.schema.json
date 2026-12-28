@@ -23,7 +23,10 @@
         "PLAYLIST",
         "PLAYLIST_ENTRY",
         "TASTE",
-        "ARTIST_PREFERENCE"
+        "ARTIST_PREFERENCE",
+        "MOMENT_LIST",
+        "MOMENT_ENTRY",
+        "ARTIST_EXCLUSION"
       ]
     },
     "document": {
@@ -31,6 +34,24 @@
     }
   },
   "oneOf": [
+    {
+      "properties": {
+        "kind": {"const": "MOMENT_LIST"},
+        "document": {"$ref": "#/$defs/MOMENT_LIST"}
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "MOMENT_ENTRY"},
+        "document": {"$ref": "#/$defs/MOMENT_ENTRY"}
+      }
+    },
+    {
+      "properties": {
+        "kind": {"const": "ARTIST_EXCLUSION"},
+        "document": {"$ref": "#/$defs/ARTIST_EXCLUSION"}
+      }
+    },
     {
       "properties": {
         "kind": {
@@ -93,6 +114,71 @@
     }
   ],
   "$defs": {
+    "MOMENT_LIST": {
+      "description": "Only in the moments_v1 feed. A successful GET advertises X-AutPlay-Moments: 1. No live timer is transferred.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "updated_at_ms", "name", "mode", "rest_seconds", "deleted"],
+      "properties": {
+        "version": {"const": 1, "type": "integer"},
+        "updated_at_ms": {"type": "integer", "minimum": 0, "maximum": 8640000000000000},
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "not": {"pattern": "^\\s+$"},
+          "pattern": "^[^\\u0000-\\u001f]+$(?![\\s\\S])"
+        },
+        "mode": {"enum": ["SETS", "CONTINUOUS", "INTERVAL"]},
+        "rest_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+        "deleted": {"type": "boolean"}
+      }
+    },
+    "MOMENT_ENTRY": {
+      "description": "Only in the moments_v1 feed. Each record identifies one position, even for repeated track keys. Runtime enforces start_ms < end_ms using absolute original coordinates, with the end excluded.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version", "updated_at_ms", "playlist_id", "track_key", "title",
+        "audio_version", "start_ms", "end_ms", "position", "deleted"
+      ],
+      "properties": {
+        "version": {"const": 1, "type": "integer"},
+        "updated_at_ms": {"type": "integer", "minimum": 0, "maximum": 8640000000000000},
+        "playlist_id": {"$ref": "#/properties/record_id"},
+        "track_key": {"$ref": "#/properties/record_id"},
+        "title": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 2000,
+          "pattern": "^[^\\u0000-\\u001f]+$(?![\\s\\S])"
+        },
+        "audio_version": {
+          "type": "string",
+          "pattern": "^(?:sha256:[0-9a-f]{64}|vault:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$(?![\\s\\S])"
+        },
+        "start_ms": {"type": "integer", "minimum": 0, "maximum": 3599999},
+        "end_ms": {"type": "integer", "minimum": 1, "maximum": 3600000},
+        "position": {"type": "integer", "minimum": 1, "maximum": 8640000000000000},
+        "deleted": {"type": "boolean"}
+      }
+    },
+    "ARTIST_EXCLUSION": {
+      "description": "Only on artist_exclusions pages. The record ID is UUIDv5(account_id, 'artist-exclusion:' + artist_id). Higher counter wins, then excluded=true. Keep explicit removals.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "artist_id", "excluded", "counter"],
+      "properties": {
+        "version": {"const": 1, "type": "integer"},
+        "artist_id": {
+          "type": "string",
+          "pattern": "^mb:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$(?![\\s\\S])",
+          "not": {"const": "mb:00000000-0000-0000-0000-000000000000"}
+        },
+        "excluded": {"type": "boolean"},
+        "counter": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
     "ARTIST_PREFERENCE": {
       "type": "object",
       "additionalProperties": false,

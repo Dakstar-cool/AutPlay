@@ -8,7 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 
-internal data class PlaybackWindow(val startMs: Long, val endMs: Long, val durationMs: Long)
+internal data class PlaybackWindow(val startMs: Long, val endMs: Long, val durationMs: Long, val exactEnd: Boolean = false)
 
 internal data class PlaybackMeasurements(val gain: ServerLoudness?, val window: PlaybackWindow?)
 
@@ -60,6 +60,6 @@ internal fun MediaSource.withPlaybackWindow(window: PlaybackWindow?): MediaSourc
     return ClippingMediaSource.Builder(this)
         .setStartPositionMs(window.startMs)
         .setAllowUnseekableMedia(true)
-        .apply { if (window.endMs < window.durationMs) setEndPositionMs(window.endMs) }
+        .apply { if (window.exactEnd || window.endMs < window.durationMs) setEndPositionMs(window.endMs) }
         .build()
 }

@@ -10,7 +10,7 @@ import app.autplay.application.recommendation.PersonalWaveQueue
 import app.autplay.application.search.VaultSearchProjector
 import app.autplay.application.search.VaultSearchResult
 import app.autplay.application.server.ServerRecommendationResult
-import app.autplay.application.recommendation.selectSongRefs
+import app.autplay.application.recommendation.eligibleRecordings
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.application.recommendation.wheelSelection
 import app.autplay.application.recommendation.PlaylistWaveWeights
@@ -51,6 +51,8 @@ data class NewPlaybackQueueEntry(
     val sourceOrigin: String,
     val sourceAudioPolicy: String,
     val recommendationAttributionJson: String? = null,
+    val moment: String? = null,
+    val automatic: Boolean = false,
 )
 
 /** Opt-in compare-and-replace boundary for a new personal queue. */
@@ -58,6 +60,7 @@ data class OrdinaryQueueReplacementGuard(
     val snapshotId: String?,
     val queueType: String?,
     val serverProfileId: String?,
+    val editGuard: QueueEditGuard? = null,
 )
 
 data class RestoredPlaybackQueue(
@@ -126,6 +129,25 @@ class PlaybackPersistenceRepository(
                         (previous == null || (previous.serverProfileId == expected.serverProfileId &&
                             previous.queueType in setOf("USER", "LIBRARY", "SEARCH", "PLAYLIST"))),
                 ) { "ORDINARY_QUEUE_AUTHORITY_CHANGED" }
+                expected.editGuard?.let { guard ->
+                    val ids = previous?.let { snapshot ->
+                        database.queueDao().entries(snapshot.queueSnapshotId, MAX_QUEUE_ENTRIES).map { it.queueEntryId }
+                    }.orEmpty()
+                    guard.verify(previous?.currentEntryId, ids)
+                    for (page in rows.map { it.localUserTrackRefId }.distinct().chunked(500)) {
+                        val tracks = database.libraryDao().trackRefs(page, page.size)
+                        check(tracks.size == page.size && tracks.all {
+                            it.serverProfileId == (serverProfileId ?: "legacy-unscoped") && it.deletedAtMs == null
+                        }) { "ORDINARY_QUEUE_AUTHORITY_CHANGED" }
+                    }
+                    guard.checkLive()
+                }
+            }
+            val automatic = rows.filter { it.automatic }.map { it.localUserTrackRefId }
+            if (automatic.isNotEmpty()) {
+                check(app.autplay.application.artist.ArtistExclusions(database)
+                    .blockedTracks(serverProfileId, automatic).isEmpty()) { "QUEUE_TRACK_EXCLUDED" }
+                ordinaryReplacementGuard?.editGuard?.checkLive()
             }
             database.queueDao().deactivateOtherSnapshots(snapshotId.value, nowMs)
             database.queueDao().insertSnapshot(
@@ -151,6 +173,7 @@ class PlaybackPersistenceRepository(
                 ),
             )
             database.queueDao().insertEntries(rows)
+            ordinaryReplacementGuard?.editGuard?.checkLive()
         }
     }
 
@@ -272,8 +295,8 @@ class PlaybackPersistenceRepository(
                     profile, owner != null && online, 200, randomOrder = false, excludeSnapshot = snapshotId,
                     includeSyncedCatalog = owner != null && online, onlyArtist = artist, requireWaveAudio = true,
                 )
-                library.selectSongRefs(profile, candidates, now, wave = true, queued = queued, queueSize = size)
-                    .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
+                database.eligibleRecordings(profile, candidates, now, wave = true, queued = queued, queueSize = size)
+                    .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true) }
             }.orEmpty()
             val recommended = sameArtist.ifEmpty {
                 if (remote != null && owner != null && online) {
@@ -304,9 +327,9 @@ class PlaybackPersistenceRepository(
                     eligible.order(pool.filter(eligible::contains)).take(200)
                 }
                 val ranked = database.rankActivityTracks(profile, genre, matching, now)
-                library.selectSongRefs(profile, ranked, now, wave = true,
+                database.eligibleRecordings(profile, ranked, now, wave = true,
                     queued = queued, queueSize = size, balanceArtists = true, generalWave = wave.isGeneral)
-                    .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
+                    .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true) }
             }
             val refill = next.ifEmpty {
                 // Exhaust new songs first. The live Media3 position can be ahead of
@@ -325,14 +348,14 @@ class PlaybackPersistenceRepository(
                         profile, vault, ids.size, randomOrder = false, includeSyncedCatalog = vault && remote != null,
                         requireWaveAudio = true, onlyTrackIds = ids,
                     ).toHashSet()
-                    return library.selectSongRefs(profile, ids.filter(allowed::contains), now, wave = true,
+                    return database.eligibleRecordings(profile, ids.filter(allowed::contains), now, wave = true,
                         queued = exclude, queueSize = size, generalWave = true)
                 }
                 replay(played, pending).ifEmpty {
                     // With just one playable song, append one new occurrence at the end.
                     if (current == entries.lastIndex) replay(listOf(entries[current].localUserTrackRefId), emptyList())
                     else emptyList()
-                }.map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT") }
+                }.map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true) }
             }
             val additions = refill.take(minOf(20, MAX_QUEUE_ENTRIES - size)).mapIndexed { index, entry ->
                 queueEntry(snapshotId, entry, size + index, now)
@@ -372,6 +395,8 @@ class PlaybackPersistenceRepository(
             sourceAudioPolicy = entry.sourceAudioPolicy,
             createdAtMs = nowMs,
             recommendationAttributionJson = attribution,
+            moment = entry.moment,
+            automatic = entry.automatic,
         )
     }
 
@@ -420,7 +445,7 @@ class PlaybackPersistenceRepository(
                 if (cursor.deviceId != ownerBinding.deviceId) return@withWriteTransaction null
                 val binding = ClientEventBinding(UserId(ownerBinding.userId), DeviceId(ownerBinding.deviceId),
                     ServerProfileId(ownerBinding.serverProfileId), LocalId(cursor.journalEpoch))
-                val wave = PersonalWaveSession.restore(snapshot.sourceContextId, binding) ?: return@withWriteTransaction null
+                val wave = PersonalWaveSession.forListening(snapshot.sourceContextId, binding) ?: return@withWriteTransaction null
                 check(attribution.getValue("presentation_id").jsonPrimitive.content == wave.id.value)
                 val track = database.libraryDao().trackRef(entry.localUserTrackRefId)
                 if (track == null || track.deletedAtMs != null || track.serverProfileId != ownerBinding.serverProfileId ||
@@ -584,6 +609,34 @@ class PlaybackPersistenceRepository(
         true
     }
 
+    /**
+     * The player can prepare the next moment before the transition callback commits to Room.
+     * Called after the old service has joined. Preserve only the paused selection, never a timer.
+     */
+    internal suspend fun finishMomentRest(
+        snapshotId: String, from: String, next: String, current: LogicalListeningCheckpoint?,
+        deltaMs: Long, nowMs: Long,
+    ) = database.withWriteTransaction {
+        val dao = database.queueDao()
+        val snapshot = dao.activeSnapshotOnce() ?: return@withWriteTransaction
+        if (snapshot.queueSnapshotId != snapshotId || snapshot.listeningContext != "MOMENT" ||
+            snapshot.currentEntryId != from || dao.entry(next)?.queueSnapshotId != snapshotId) return@withWriteTransaction
+        val event = snapshot.activeListeningEventId
+        if (event != null) {
+            if (current == null || current.listeningEventId.value != event || current.queueEntryId.value != from)
+                return@withWriteTransaction
+            val clip = app.autplay.playback.MomentClip.decode(dao.entry(from)?.moment) ?: return@withWriteTransaction
+            val length = clip.endMs - clip.startMs
+            // A cancellation can land between the history insert and clearing the active event.
+            if (database.historyDao().event(event) == null) {
+                finalizeSession(current, length, length, deltaMs, nowMs, "AUTO")
+            } else {
+                dao.clearFinalizedSession(snapshotId, event, from, length, nowMs)
+            }
+        }
+        dao.selectIdleEntry(snapshotId, next, 0, snapshot.shuffleMode, snapshot.repeatMode, snapshot.seed, nowMs)
+    }
+
     /** Persists a paused Media3 selection without inventing a logical listening session. */
     suspend fun selectIdleEntry(
         snapshotId: LocalId,
@@ -622,7 +675,14 @@ class PlaybackPersistenceRepository(
         val snapshot = requireNotNull(database.queueDao().snapshot(queueEntry.queueSnapshotId))
         val activity = WaveActivities.localCategoryOf(snapshot.sourceContextId)
             ?.takeIf { origin == "WAVE" || origin == "RECOMMENDED" }
+        // The observed clock already stops when isPlaying becomes false. Keep one event and
+        // never send the segment length as a song duration or a partial song as a skip.
+        val moment = app.autplay.playback.MomentClip.decode(queueEntry.moment)
         val result = history.recordListening(
+            momentRange = moment?.encode(),
+            momentEnd = transitionReason.takeIf { moment != null },
+            allowMomentReleaseActivity = moment != null && !snapshot.sessionExcludedFromTaste &&
+                !snapshot.activeListenExcludedFromTaste && !current.excludedFromTaste,
             waveActivityId = activity,
             waveSessionId = activity?.let { snapshot.queueSnapshotId },
             waveMetadataRevision = snapshot.activeWaveMetadataRevision.takeIf { activity != null },
@@ -631,16 +691,18 @@ class PlaybackPersistenceRepository(
             listeningEventId = finalized.listeningEventId,
             trackRefId = finalized.trackRefId,
             playedMs = finalized.playedMs,
-            durationMs = finalized.durationMs,
-            excluded = snapshot.sessionExcludedFromTaste || snapshot.activeListenExcludedFromTaste,
+            durationMs = finalized.durationMs.takeIf { moment == null },
+            // Title weighting belongs solely to M03. Old taste consumers infer skips from
+            // short plays even with no duration, so exclude the clip event from implicit votes.
+            excluded = moment != null || snapshot.sessionExcludedFromTaste || snapshot.activeListenExcludedFromTaste,
             origin = origin,
             personalWaveFallback = origin == "WAVE" && PersonalWaveSession.isPersonalQueue(snapshot.sourceContextId),
             attributionJson = queueEntry.recommendationAttributionJson,
-            context = snapshot.listeningContext,
+            context = if (moment == null) snapshot.listeningContext else "GENERAL",
             now = nowMs,
             startedAtMs = finalized.startedAtMs,
-            sessionStartPositionMs = current.startPositionMs,
-            sessionEndPositionMs = finalized.endPositionMs,
+            sessionStartPositionMs = current.startPositionMs + (moment?.startMs ?: 0L),
+            sessionEndPositionMs = finalized.endPositionMs + (moment?.startMs ?: 0L),
             playbackSource = FAVORITES_PLAYBACK_SOURCE.takeIf {
                 queueEntry.sourceOrigin == "LIBRARY" && finalized.listeningEventId == favoriteListeningId(queueEntry.queueEntryId)
             },

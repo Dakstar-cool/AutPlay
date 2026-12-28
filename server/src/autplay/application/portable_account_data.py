@@ -37,6 +37,16 @@ from autplay.domain.wave_activities import validate_wave_activity
 MAX_BYTES = 67_108_864
 MAX_RECORDS = 200_000
 ARTIST_PREFERENCE = "ARTIST_PREFERENCE"
+ARTIST_EXCLUSION = "ARTIST_EXCLUSION"
+MOMENT_KINDS = ("MOMENT_LIST", "MOMENT_ENTRY")
+MOMENT_SOURCE = "moments_v1"
+_LEGACY_RECORD_KINDS = ("LISTENING", "PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY", "TASTE")
+ACCOUNT_RECORD_FEEDS = {
+    "records": _LEGACY_RECORD_KINDS,
+    "artist_preferences": (ARTIST_PREFERENCE,),
+    "artist_exclusions": (ARTIST_EXCLUSION,),
+    MOMENT_SOURCE: MOMENT_KINDS,
+}
 
 
 def _preference_id(owner: UUID, track_key: str) -> UUID:
@@ -75,7 +85,8 @@ def validate_portable_record(record: dict[str, Any]) -> tuple[UUID, str, dict[st
     if not isinstance(document, dict) or len(rfc8785.dumps(document)) > 16384:
         raise ValueError("record document")
     _integer(document.get("version"), 1, 1)
-    _integer(document.get("updated_at_ms"), 0, 8_640_000_000_000_000)
+    if kind != ARTIST_EXCLUSION:
+        _integer(document.get("updated_at_ms"), 0, 8_640_000_000_000_000)
     common = {"version", "updated_at_ms"}
     if kind == "LISTENING":
         expected = common | {
@@ -154,6 +165,14 @@ def validate_portable_record(record: dict[str, Any]) -> tuple[UUID, str, dict[st
             _integer(document["liked_at_ms"], 0, 8_640_000_000_000_000)
         if document.get("rating") is not None:
             _integer(document["rating"], 1, 5)
+    elif kind == ARTIST_EXCLUSION:
+        expected = {"version", "artist_id", "excluded", "counter"}
+        artist_id = document.get("artist_id")
+        if not isinstance(artist_id, str) or not artist_id.startswith("mb:"):
+            raise ValueError("artist identity")
+        if UUID(_uuid(artist_id[3:])).int == 0 or type(document.get("excluded")) is not bool:
+            raise ValueError("artist exclusion")
+        _integer(document.get("counter"), 1, 9_007_199_254_740_991)
     elif kind == ARTIST_PREFERENCE:
         expected = common | {"artist_key", "name", "liked"}
         key = _text(document.get("artist_key"), 2004)
@@ -185,6 +204,41 @@ def validate_portable_record(record: dict[str, Any]) -> tuple[UUID, str, dict[st
             if len(set(aliases)) != len(aliases):
                 raise ValueError("artist aliases")
             expected.add("artist_aliases")
+    elif kind == "MOMENT_LIST":
+        expected = common | {"name", "mode", "rest_seconds", "deleted"}
+        playlist_name = _text(document.get("name"), 120)
+        if not playlist_name or not playlist_name.strip():
+            raise ValueError("moment playlist name")
+        _integer(document.get("rest_seconds"), 1, 3600)
+        if document.get("mode") not in ("SETS", "CONTINUOUS", "INTERVAL"):
+            raise ValueError("moment mode")
+        if type(document.get("deleted")) is not bool:
+            raise ValueError("moment playlist")
+    elif kind == "MOMENT_ENTRY":
+        expected = common | {
+            "playlist_id",
+            "track_key",
+            "title",
+            "audio_version",
+            "start_ms",
+            "end_ms",
+            "position",
+            "deleted",
+        }
+        _uuid(document.get("playlist_id"))
+        _uuid(document.get("track_key"))
+        _text(document.get("title"), 2000, nullable=True)
+        version = _text(document.get("audio_version"), 71)
+        assert version is not None
+        if version.startswith("vault:"):
+            _uuid(version[6:])
+        elif re.fullmatch(r"sha256:[0-9a-f]{64}", version) is None:
+            raise ValueError("moment audio version")
+        start = _integer(document.get("start_ms"), 0, 3_599_999)
+        _integer(document.get("end_ms"), start + 1, 3_600_000)
+        _integer(document.get("position"), 1, 8_640_000_000_000_000)
+        if type(document.get("deleted")) is not bool:
+            raise ValueError("moment entry")
     elif kind == "PLAYLIST":
         expected = common | {"name", "description", "deleted"}
         _text(document.get("name"), 500)
@@ -224,6 +278,12 @@ def validate_portable_record(record: dict[str, Any]) -> tuple[UUID, str, dict[st
     if kind == ARTIST_PREFERENCE and "artist_aliases" in document:
         document["artist_aliases"] = sorted(document["artist_aliases"])
     return record_id, kind, document, hashlib.sha256(rfc8785.dumps(document)).digest()
+
+
+def _merge_exclusion(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    if old["artist_id"] != new["artist_id"]:
+        raise ProfilePairingError("account_record_identity_conflict")
+    return max((old, new), key=lambda doc: (doc["counter"], doc["excluded"]))
 
 
 def _merge_artist_preference(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
@@ -299,11 +359,12 @@ def _with_journal_outcomes(
 
 
 class PortableAccountDataService:
-    def __init__(self, sessions: sessionmaker[Session]) -> None:
+    def __init__(self, sessions: sessionmaker[Session], *, exclusion_writes: bool = True) -> None:
         self.sessions = sessions
+        self.exclusion_writes = exclusion_writes
 
     @staticmethod
-    def _owner(session: Session, actor: Principal, now: datetime) -> None:
+    def _owner(session: Session, actor: Principal, now: datetime) -> UUID | None:
         lock_resource_admission(session)
         PortableAccountService._actor(session, actor, now)
         account_reset, device_reset = music_reset_generations(session, actor)
@@ -311,19 +372,31 @@ class PortableAccountDataService:
             raise ProfilePairingError("account_music_reset_required")
         if session.get(PortableAccountRow, actor.user_id) is None:
             raise ProfilePairingError("account_password_setup_required")
+        return account_reset
 
-    def put(self, actor: Principal, body: dict[str, Any]) -> dict[str, object]:
+    def put(
+        self, actor: Principal, body: dict[str, Any], *, exclusion_reset: str | None = None
+    ) -> dict[str, object]:
         if set(body) != {"account_id", "records"} or body["account_id"] != str(actor.user_id):
             raise ProfilePairingError("account_identity_conflict")
         records = body["records"]
         if not isinstance(records, list) or not 1 <= len(records) <= 32:
             raise ValueError("record batch")
         validated = [validate_portable_record(record) for record in records]
+        has_exclusions = any(kind == ARTIST_EXCLUSION for _, kind, _, _ in validated)
+        if not self.exclusion_writes and has_exclusions:
+            raise ValueError("artist exclusions read only")
         if len({item[0] for item in validated}) != len(validated):
             raise ValueError("duplicate record")
         now = datetime.now(UTC)
         with self.sessions.begin() as session:
-            self._owner(session, actor, now)
+            account_reset = self._owner(session, actor, now)
+            # A POST sent before a reset can authenticate after this device acknowledged it.
+            # Compare the generation observed by the sender while holding the same owner lock.
+            if has_exclusions and exclusion_reset != (
+                str(account_reset) if account_reset is not None else None
+            ):
+                raise ProfilePairingError("account_music_reset_required")
             latest = session.scalar(
                 select(func.max(PortableAccountRecordRow.updated_at)).where(
                     PortableAccountRecordRow.user_id == actor.user_id
@@ -338,7 +411,12 @@ class PortableAccountDataService:
                 [doc for _, kind, doc, _ in validated if kind == "LISTENING"],
             )
             accepted = []
+            exclusions = []
             for record_id, kind, document, digest in validated:
+                if kind == ARTIST_EXCLUSION and record_id != uuid5(
+                    actor.user_id, "artist-exclusion:" + document["artist_id"]
+                ):
+                    raise ProfilePairingError("account_record_identity_conflict")
                 if kind == ARTIST_PREFERENCE and record_id != uuid5(
                     actor.user_id, "autplay:portable-artist-preference:v1:" + document["artist_key"]
                 ):
@@ -431,6 +509,9 @@ class PortableAccountDataService:
                 if kind == ARTIST_PREFERENCE and row is not None:
                     document = _merge_artist_preference(row.document, document)
                     digest = hashlib.sha256(rfc8785.dumps(document)).digest()
+                if kind == ARTIST_EXCLUSION and row is not None:
+                    document = _merge_exclusion(row.document, document)
+                    digest = hashlib.sha256(rfc8785.dumps(document)).digest()
                 if row is None:
                     row = PortableAccountRecordRow(
                         user_id=actor.user_id,
@@ -449,7 +530,7 @@ class PortableAccountDataService:
                 elif identity_changed or (
                     row.content_hash != digest
                     and (
-                        kind in {"LISTENING", ARTIST_PREFERENCE}
+                        kind in {"LISTENING", ARTIST_PREFERENCE, ARTIST_EXCLUSION}
                         or (document["updated_at_ms"], digest)
                         > (row.document["updated_at_ms"], row.content_hash)
                     )
@@ -459,6 +540,11 @@ class PortableAccountDataService:
                     changed_at += timedelta(microseconds=1)
                 self._apply(session, actor, row, row.updated_at, previous_synced_at)
                 accepted.append(str(row.record_id))
+                if kind == ARTIST_EXCLUSION:
+                    # The winner may predate the sender's GET cursor. Echo it even on a no-op.
+                    exclusions.append(
+                        {"record_id": str(row.record_id), "kind": kind, "document": row.document}
+                    )
                 session.flush()
                 if changed_record:
                     # Domain UPDATE triggers stamp clock_timestamp(), even if a portable logical
@@ -480,7 +566,10 @@ class PortableAccountDataService:
             ).one()
             if usage[0] > MAX_RECORDS or usage[1] > MAX_BYTES:
                 raise ProfilePairingError("account_data_limit_reached")
-            return {"account_id": str(actor.user_id), "accepted": accepted}
+            result: dict[str, object] = {"account_id": str(actor.user_id), "accepted": accepted}
+            if exclusions:
+                result["artist_exclusions"] = exclusions
+            return result
 
     @staticmethod
     def _original_preference_key(
@@ -613,7 +702,8 @@ class PortableAccountDataService:
         now: datetime,
         previous_synced_at: datetime | None = None,
     ) -> None:
-        if row.kind == ARTIST_PREFERENCE:
+        # Artist records and moments have no whole-track projection on older devices.
+        if row.kind not in _LEGACY_RECORD_KINDS:
             return
         document = cast(dict[str, Any], row.document)
         effective_at = datetime.fromtimestamp(cast(int, document["updated_at_ms"]) / 1000, UTC)
@@ -863,12 +953,9 @@ class PortableAccountDataService:
             self._owner(session, actor, now)
             records: list[dict[str, Any]] = []
             cursor = None
-            if source in {"records", "artist_preferences"}:
-                kind_matches = (
-                    PortableAccountRecordRow.kind == ARTIST_PREFERENCE
-                    if source == "artist_preferences"
-                    else PortableAccountRecordRow.kind != ARTIST_PREFERENCE
-                )
+            if source in ACCOUNT_RECORD_FEEDS:
+                # Filter before the cursor and LIMIT so other feeds never consume page slots.
+                kind_matches = PortableAccountRecordRow.kind.in_(ACCOUNT_RECORD_FEEDS[source])
                 rows = session.scalars(
                     select(PortableAccountRecordRow)
                     .where(

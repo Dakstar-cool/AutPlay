@@ -476,6 +476,7 @@ def create_app(
             build_portable_account_service(
                 resolved_settings, engine, deletion_evidence=deletion_evidence
             ),
+            exclusion_writes=resolved_settings.artist_exclusion_writes,
             authenticated=bearer_authentication(authentication),
             canonical_source=build_exact_proxy_source_resolver(
                 resolved_settings.public_access_trusted_proxy_ip

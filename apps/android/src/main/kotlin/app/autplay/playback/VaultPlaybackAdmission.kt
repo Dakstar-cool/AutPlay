@@ -7,6 +7,7 @@ import android.os.SystemClock
 import androidx.core.content.edit
 import app.autplay.BuildConfig
 import app.autplay.application.profilepairing.OriginNormalizer
+import app.autplay.data.network.ServerHttpClients
 import java.io.Closeable
 import java.io.IOException
 import java.io.InterruptedIOException
@@ -49,19 +50,68 @@ internal object PlaybackRangeSeek {
     }
 }
 
+/**
+ * One non-sliding compatibility window, scoped to a verified playback identity.
+ * A later probe or a real grant supersedes every outstanding confirmation. Never
+ * retain the credential, recording, response or a reference to the player here.
+ */
+internal class LegacyPlaybackWindow(private val now: () -> Long = SystemClock::elapsedRealtime) {
+    class Attempt(val reused: Boolean)
+    private var scope: UUID? = null
+    private var pending: Attempt? = null
+    private var until = 0L
+    private var confirmed = false
+
+    @Synchronized fun begin(key: UUID?): Attempt {
+        if (key != null && scope == key && confirmed && now() < until) return Attempt(true)
+        clear()
+        scope = key
+        return Attempt(false).also { if (key != null) pending = it }
+    }
+
+    @Synchronized fun unsupported(attempt: Attempt) {
+        if (pending === attempt) until = now() + 5_000L
+    }
+
+    @Synchronized fun confirm(attempt: Attempt, status: Int) {
+        if (pending !== attempt) return
+        pending = null
+        confirmed = (status == 200 || status == 206) && now() < until
+    }
+
+    @Synchronized fun clear() {
+        pending = null
+        scope = null
+        confirmed = false
+        until = 0L
+    }
+}
+
 /** Playback ranges share a player. Each transfer has its own durable intent and exact target. */
 internal object VaultPlaybackAdmission {
     private const val RANGE_REOPEN_MS = 350L
     private const val SEEK_REOPEN_MS = 3_500L
     private const val TYPE = "PLAY_INSTANCE"
     private const val ROUTE = "/api/v1/account/resource-admissions"
-    private val http by lazy { createClient() }
+    private val transferHttp by lazy { createClient() }
+    private val legacy = LegacyPlaybackWindow()
+    internal class Probe(
+        val events: okhttp3.EventListener.Factory,
+        val separatePool: Boolean,
+        val reuseLegacy: Boolean = true,
+    )
+    @Volatile internal var qaProbe: Probe? = null
+        set(value) {
+            check(BuildConfig.DEBUG && BuildConfig.APPLICATION_ID == "app.autplay.qa")
+            legacy.clear()
+            field = value
+        }
 
     // Let Android load the operation journal alongside player creation. Do not
     // read a binding, start a connection or claim a slot until the cache misses.
     fun prepareClient(context: Context) {
         operations(context)
-        http
+        ServerHttpClients.playbackAdmission
     }
 
     private fun operations(context: Context) =
@@ -120,12 +170,58 @@ internal object VaultPlaybackAdmission {
         return join(context, profile, api, binding, token, target, Transfer(purpose, intent, target), onWait)
     }
 
-    fun open(context: Context, profile: String, variant: String, auth: VaultAuthorization): Lease? {
-        val recording = synchronized(recordings) { recordings[profile to variant] } ?: return null
+    fun open(context: Context, profile: String, variant: String, auth: VaultAuthorization): Lease? =
+        prepareOpen(context, profile, variant, auth)?.invoke()
+
+    internal class PreparedOpen(
+        private val scope: UUID?,
+        private val acquire: () -> Lease?,
+    ) {
+        private lateinit var attempt: LegacyPlaybackWindow.Attempt
+        val reusedLegacy get() = ::attempt.isInitialized && attempt.reused
+
+        operator fun invoke(): Lease? {
+            attempt = legacy.begin(scope)
+            if (attempt.reused) return null
+            val lease = acquire()
+            if (lease == null) legacy.unsupported(attempt) else legacy.clear()
+            return lease
+        }
+
+        fun confirm(status: Int) = legacy.confirm(attempt, status)
+        fun invalidate() = legacy.clear()
+    }
+
+    // Capture a known recording once. A missing recording or later LRU eviction
+    // is never evidence of a legacy API.
+    fun prepareOpen(
+        context: Context, profile: String, variant: String, auth: VaultAuthorization, reuseLegacy: Boolean = false,
+    ): PreparedOpen? {
+        val recording = synchronized(recordings) { recordings[profile to variant] } ?: run {
+            legacy.clear()
+            return null
+        }
         val api = auth.apiBaseUrl ?: throw VaultAuthorizationUnavailableException()
         val binding = auth.accountBinding ?: throw VaultAuthorizationUnavailableException()
-        return join(context, profile, api, binding, auth.accessToken, recording, null) {}
+        val scope = if (reuseLegacy && qaProbe?.reuseLegacy != false && binding.isNotBlank() &&
+            !auth.streamUri.host.isNullOrBlank()
+        ) {
+            try {
+                val origin = OriginNormalizer.normalize(api, allowUnsafeDevelopmentHttp = BuildConfig.DEBUG)
+                val stream = OriginNormalizer.normalize("${auth.streamUri.scheme}://${auth.streamUri.encodedAuthority}",
+                    allowUnsafeDevelopmentHttp = BuildConfig.DEBUG)
+                UUID.nameUUIDFromBytes(listOf(profile, origin, stream, binding, auth.generation).joinToString("\n").toByteArray())
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+        } else null
+        return PreparedOpen(scope) { join(context, profile, api, binding, auth.accessToken, recording, null) {} }
     }
+
+    fun hasRecording(profile: String, variant: String): Boolean =
+        synchronized(recordings) { recordings.containsKey(profile to variant) }
+
+    private class LegacyPlayback : IOException()
 
     private fun join(
         context: Context,
@@ -158,9 +254,11 @@ internal object VaultPlaybackAdmission {
                     } catch (error: Exception) {
                         if (current.empty) current.releaseWhenIdle(cancel = true)
                         when (error) {
-                            is Rejected -> if (error.status == 404 && !current.acquired) return null else throw error
+                            is LegacyPlayback -> return null
+                            is Rejected -> if (transfer != null && error.status == 404 && !current.acquired) return null else throw error
                             is java.util.concurrent.CancellationException -> throw error
                             is InterruptedIOException -> throw error
+                            is VaultAuthorizationTransportException -> throw error
                             is IOException -> throw VaultAuthorizationTransportException(error)
                             else -> throw IOException("VAULT_ADMISSION_INVALID")
                         }
@@ -200,20 +298,43 @@ internal object VaultPlaybackAdmission {
                 .header("Authorization", "Bearer " + token)
                 .header("Cache-Control", "no-store")
             if (body != null) builder.post(body.toString().toRequestBody("application/json".toMediaType()))
-            return http.newCall(builder.build()).execute().use { response ->
-                if (response.code != 200) throw Rejected(response.code, fromServer = true)
-                val source = response.body.source()
-                if (source.request(16385)) throw IOException("VAULT_ADMISSION_OVERSIZE")
-                val reply = try { JSONObject(source.readUtf8()) } catch (_: JSONException) {
-                    throw IOException("VAULT_ADMISSION_INVALID")
+            val probe = qaProbe
+            val http = if (transfer != null || probe?.separatePool == true) transferHttp
+                else ServerHttpClients.playbackAdmission
+            val client = probe?.let { http.newBuilder().eventListenerFactory(it.events).build() } ?: http
+            val call = client.newCall(builder.build())
+            val started = System.nanoTime()
+            val deadline = call.timeout().timeoutNanos()
+            try {
+                return call.execute().use { response ->
+                    if (response.code != 200) throw Rejected(response.code, fromServer = true)
+                    // A supported endpoint always takes precedence over an old 404.
+                    legacy.clear()
+                    parseResponse(response)
                 }
-                if (reply.optString("contract_version") != "v1" || reply.optInt("schema_version") != 1 ||
-                    reply.optString("operation_id") != operation || reply.optString("resource_id") != resource ||
-                    reply.optString("kind") != kind || reply.optString("resource_type") != type ||
-                    (transfer != null && reply.optString("target_id") != transfer.target)
-                ) throw IOException("VAULT_ADMISSION_MISMATCH")
-                reply
+            } catch (error: InterruptedIOException) {
+                // This synchronous call is private. OkHttp cancels it at its total
+                // deadline. A loader cancellation or WAITING poll is not a timeout.
+                if (transfer == null && waiting == null && (suffix.isEmpty() || suffix.endsWith("/attachments")) &&
+                    !Thread.currentThread().isInterrupted && error.cause !is InterruptedException &&
+                    call.isCanceled() && deadline > 0 && System.nanoTime() - started >= deadline
+                ) throw VaultAuthorizationTransportException(error)
+                throw error
             }
+        }
+
+        private fun parseResponse(response: okhttp3.Response): JSONObject {
+            val source = response.body.source()
+            if (source.request(16385)) throw IOException("VAULT_ADMISSION_OVERSIZE")
+            val reply = try { JSONObject(source.readUtf8()) } catch (_: JSONException) {
+                throw IOException("VAULT_ADMISSION_INVALID")
+            }
+            if (reply.optString("contract_version") != "v1" || reply.optInt("schema_version") != 1 ||
+                reply.optString("operation_id") != operation || reply.optString("resource_id") != resource ||
+                reply.optString("kind") != kind || reply.optString("resource_type") != type ||
+                (transfer != null && reply.optString("target_id") != transfer.target)
+            ) throw IOException("VAULT_ADMISSION_MISMATCH")
+            return reply
         }
 
         private fun acquire(): JSONObject {
@@ -240,7 +361,13 @@ internal object VaultPlaybackAdmission {
         }
 
         private fun start(onWait: () -> Unit) {
-            var reply = acquire()
+            var reply = try {
+                acquire()
+            } catch (error: Rejected) {
+                // A missing attachment, poll or replacement after RELEASED is never legacy.
+                if (transfer == null && !acquired && error.fromServer && error.status == 404) throw LegacyPlayback()
+                throw error
+            }
             if (reply.optString("state") == "RELEASED") {
                 operation = UUID.randomUUID().toString()
                 reply = acquire()

@@ -1,0 +1,13 @@
+{
+  "account_id": "55a493ae-3662-4c58-b2cf-1caba5bfed49",
+  "record_id": "fc141f30-d928-59a3-b384-a09d6f57a958",
+  "artist_id": "mb:458a5c4c-f705-43d9-b1fa-17bcc996fdfd",
+  "cases": [
+    {"name":"exclude", "old":[1,false], "incoming":[2,true], "winner":[2,true]},
+    {"name":"restore", "old":[2,true], "incoming":[3,false], "winner":[3,false]},
+    {"name":"stale", "old":[3,false], "incoming":[2,true], "winner":[3,false]},
+    {"name":"concurrent exclusion", "old":[4,false], "incoming":[4,true], "winner":[4,true]},
+    {"name":"concurrent removal", "old":[4,true], "incoming":[4,false], "winner":[4,true]},
+    {"name":"duplicate", "old":[5,false], "incoming":[5,false], "winner":[5,false]}
+  ]
+}

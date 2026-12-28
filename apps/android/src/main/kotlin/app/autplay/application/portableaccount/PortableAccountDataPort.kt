@@ -21,10 +21,21 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.erdtman.jcs.JsonCanonicalizer
 
 data class PortableDataCursor(val time: String, val id: String)
-data class PortableDataPage(val accountId: String, val records: List<PortableDataRecord>, val cursor: PortableDataCursor?, val next: PortableDataCursor?)
+data class PortableDataPage(
+    val accountId: String,
+    val records: List<PortableDataRecord>,
+    val cursor: PortableDataCursor?,
+    val next: PortableDataCursor?,
+    val requestedAfter: PortableDataCursor? = null,
+)
 
 interface PortableAccountDataTransport {
+    val artistExclusionsSupported: Boolean? get() = false
+    // Older transports may only replay the original sources.
+    suspend fun uploadExclusions(accountId: String, records: List<PortableDataRecord>): List<PortableDataRecord> =
+        throw PortableAccountDataException("account_request_invalid")
     val waveActivitySupported: Boolean? get() = null
+    val momentsSupported: Boolean? get() = false
     val likeDatesOmitted: Boolean get() = false
     suspend fun upload(accountId: String, records: List<PortableDataRecord>)
     suspend fun retryLikeDates(accountId: String, records: List<PortableDataRecord>): Boolean {
@@ -51,11 +62,46 @@ class OkHttpPortableAccountDataTransport(
 
     @Volatile override var likeDatesOmitted = false
         private set
+    @Volatile override var momentsSupported: Boolean? = null
+        private set
+    @Volatile override var artistExclusionsSupported: Boolean? = null
+        private set
+    @Volatile private var exclusionResetId: String? = null
     @Volatile override var waveActivitySupported: Boolean? = null
         private set
 
     override suspend fun upload(accountId: String, records: List<PortableDataRecord>) {
+        require(records.none { it.kind == PortableAccountDataCodec.ARTIST_EXCLUSION })
         uploadRecords(accountId, records, retryDates = false)
+    }
+
+    override suspend fun uploadExclusions(
+        accountId: String, records: List<PortableDataRecord>,
+    ): List<PortableDataRecord> {
+        check(artistExclusionsSupported == true) { "ACCOUNT_DATA_CAPABILITY_REQUIRED" }
+        require(records.size in 1..PortableAccountDataCodec.PAGE_SIZE)
+        PortableAccountDataCodec.uuid(accountId)
+        val sent = records.associateBy { it.recordId }
+        require(sent.size == records.size)
+        val builder = Request.Builder().url(endpoint)
+        exclusionResetId?.let { builder.header(EXCLUSION_RESET_HEADER, it) }
+        val result = request(builder, buildJsonObject {
+            put("account_id", accountId)
+            put("records", JsonArray(records.map {
+                require(it.kind == PortableAccountDataCodec.ARTIST_EXCLUSION)
+                PortableAccountDataCodec.decode(it.wire()).wire()
+            }))
+        })
+        val key = PortableAccountDataCodec.EXCLUSIONS_SOURCE
+        require(result.keys == setOf("account_id", "accepted", key) &&
+            result["account_id"] == JsonPrimitive(accountId)) { "ACCOUNT_DATA_RESPONSE_INVALID" }
+        val accepted = result.getValue("accepted").jsonArray.map { it.jsonPrimitive.content }
+        val winners = result.getValue(key).jsonArray.map { PortableAccountDataCodec.decode(it.jsonObject) }
+        require(accepted.size == sent.size && accepted.toSet() == sent.keys &&
+            winners.size == sent.size && winners.map { it.recordId }.toSet() == sent.keys &&
+            winners.all { PortableAccountDataCodec.merge(sent.getValue(it.recordId), it) == it }
+        ) { "ACCOUNT_DATA_RESPONSE_INVALID" }
+        return winners
     }
 
     override suspend fun retryLikeDates(accountId: String, records: List<PortableDataRecord>): Boolean {
@@ -75,6 +121,8 @@ class OkHttpPortableAccountDataTransport(
     private suspend fun uploadRecords(accountId: String, records: List<PortableDataRecord>, retryDates: Boolean) {
         PortableAccountDataCodec.uuid(accountId); require(records.size in 1..32)
         val checked = records.map { PortableAccountDataCodec.decode(it.wire()) }
+        val moments = checked.any { PortableAccountDataCodec.isMoment(it.kind) }
+        if (moments) require(momentsSupported == true && checked.all { PortableAccountDataCodec.isMoment(it.kind) })
         suspend fun post(): JsonObject {
             val body = buildJsonObject {
                 put("account_id", accountId)
@@ -112,17 +160,29 @@ class OkHttpPortableAccountDataTransport(
         require(accepted.size == records.size) { "ACCOUNT_DATA_RESPONSE_INVALID" }
         // The server may acknowledge a preexisting logical ID when an alias joins two copies.
         accepted.forEach { PortableAccountDataCodec.uuid(it.jsonPrimitive.content) }
+        if (moments) require(accepted.map { it.jsonPrimitive.content }.sorted() == checked.map { it.recordId }.sorted()) {
+            "ACCOUNT_DATA_RESPONSE_INVALID"
+        }
     }
 
     override suspend fun download(accountId: String, source: String, after: PortableDataCursor): PortableDataPage {
         PortableAccountDataCodec.uuid(accountId)
-        require(source in PortableAccountDataCodec.sources || source == PortableAccountDataCodec.ARTIST_PREFERENCES_SOURCE)
+        val moments = source == PortableAccountDataCodec.MOMENTS_SOURCE
+        val exclusions = source == PortableAccountDataCodec.EXCLUSIONS_SOURCE
+        require(source in PortableAccountDataCodec.sources || source == PortableAccountDataCodec.ARTIST_PREFERENCES_SOURCE ||
+            moments || exclusions)
         validateCursor(after)
         val url = endpoint.newBuilder().addQueryParameter("source", source).addQueryParameter("after_time", after.time).addQueryParameter("after_id", after.id).build()
         val result = request(Request.Builder().url(url).header("X-AutPlay-Liked-At-Ms", "1")
             .header("X-AutPlay-Wave-Activity", "1").header("X-AutPlay-Wave-Mixes", "1")
             .header("X-AutPlay-Wave-Contexts", "1"), null)
-        return decodePage(accountId, result, after)
+        if ((moments && momentsSupported != true) || (exclusions && artistExclusionsSupported != true))
+            throw PortableAccountDataException("account_request_invalid")
+        return decodePage(accountId, result, after).also { page ->
+            require(page.records.all { PortableAccountDataCodec.accepts(source, it.kind) }) {
+                "ACCOUNT_DATA_RESPONSE_INVALID"
+            }
+        }
     }
 
     private suspend fun request(builder: Request.Builder, body: JsonObject?): JsonObject = withContext(Dispatchers.IO) {
@@ -157,6 +217,15 @@ class OkHttpPortableAccountDataTransport(
         }
         return client.newCall(builder.build()).readCancellable { response ->
             if (body == null && response.isSuccessful) {
+                momentsSupported = response.header("X-AutPlay-Moments") == "1"
+                val supported = response.header("X-AutPlay-Artist-Exclusions") == "1"
+                val reset = response.header(EXCLUSION_RESET_HEADER)?.let { PortableAccountDataCodec.uuid(it) }
+                // Do not re-stamp pending edits with a new generation during an in-flight pass.
+                if (artistExclusionsSupported == true && supported && reset != exclusionResetId) {
+                    throw PortableAccountDataException("account_music_reset_required")
+                }
+                exclusionResetId = reset
+                artistExclusionsSupported = supported
                 val waves = response.header("X-AutPlay-Wave-Activity") == "1"
                 // The first Sona with wave activity also accepts dates. Probe again after
                 // an upgrade, but only acknowledge the retry after its unstripped POST.
@@ -176,6 +245,8 @@ class OkHttpPortableAccountDataTransport(
     }
 
     companion object {
+        private const val EXCLUSION_RESET_HEADER = "X-AutPlay-Artist-Exclusions-Reset"
+
         fun decodePage(accountId: String, result: JsonObject, after: PortableDataCursor): PortableDataPage {
             require(result.keys == setOf("account_id", "records", "cursor", "next") && result["account_id"]?.jsonPrimitive?.content == accountId) { "ACCOUNT_DATA_RESPONSE_INVALID" }
             val records = (result["records"] as? JsonArray)?.map { PortableAccountDataCodec.decode(it.jsonObject) } ?: error("ACCOUNT_DATA_RESPONSE_INVALID")
@@ -194,7 +265,7 @@ class OkHttpPortableAccountDataTransport(
                 val comparison = Instant.parse(it.time).compareTo(Instant.parse(after.time))
                 require(comparison > 0 || comparison == 0 && it.id > after.id) { "ACCOUNT_DATA_CURSOR_INVALID" }
             }
-            return PortableDataPage(accountId, records, cursor, next)
+            return PortableDataPage(accountId, records, cursor, next, after)
         }
 
         private fun validateCursor(cursor: PortableDataCursor) {

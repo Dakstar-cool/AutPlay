@@ -963,6 +963,35 @@ class PlaybackServiceLifecycleTest {
         } finally { fixture.close() }
     }
 
+    @Test fun explicitStartCanPlayBeforeFirstControllerAndAcceptLateControls() = runBlocking {
+        val fixture = Fixture(1)
+        try {
+            fixture.bindOnStart = false
+            fixture.start(listOf("readable"))
+            val entryId = fixture.entries.single().value
+            fixture.await("playback before a controller binds") {
+                val state = PlaybackRuntimeState.state.value
+                // The runtime snapshot may still report position zero until the
+                // 15-second checkpoint. Read elapsed media time from Media3 below.
+                state.queueEntryId == entryId && state.isPlaying && state.isPrepared
+            }
+            fixture.connect()
+            fixture.await("late controller sees the same playing entry") {
+                fixture.main {
+                    val controller = requireNotNull(fixture.controller)
+                    controller.currentMediaItem?.mediaId == entryId && controller.isPlaying &&
+                        controller.currentPosition > 0
+                }
+            }
+            fixture.main { requireNotNull(fixture.controller).pause() }
+            fixture.await("late controller pauses the service") {
+                !PlaybackRuntimeState.state.value.isPlaying && fixture.main {
+                    fixture.controller?.isPlaying == false
+                }
+            }
+        } finally { fixture.close() }
+    }
+
     @Test fun destroyWithHeldRoomWriterKeepsMainResponsiveAndOrdersSuccessorRestore() = runBlocking {
         val fixture = Fixture()
         val releaseWriter = CompletableDeferred<Unit>()
@@ -1020,6 +1049,7 @@ class PlaybackServiceLifecycleTest {
         val remoteEntered = CountDownLatch(1)
         val remoteRelease = CountDownLatch(1)
         var controller: MediaController? = null
+        var bindOnStart = true
 
         suspend fun remoteServer() {
             original = settings.settings.first()
@@ -1109,7 +1139,7 @@ class PlaybackServiceLifecycleTest {
             )
             beforePlayback()
             owner.dispatch(PlaybackCommand.StartQueue(snapshot))
-            connect()
+            if (bindOnStart) connect()
         }
 
         suspend fun activate(indices: List<Int>, queueType: String = "USER", sourceContextId: String? = null,

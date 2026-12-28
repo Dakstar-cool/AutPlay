@@ -95,6 +95,8 @@ interface PortableAccountDao {
         OR EXISTS(SELECT 1 FROM portable_account_scope WHERE account_id=:account AND profile_id!='legacy-unscoped')
         OR EXISTS(SELECT 1 FROM user_track_ref WHERE server_profile_id='legacy-unscoped')
         OR EXISTS(SELECT 1 FROM playlist WHERE server_profile_id='legacy-unscoped')
+        OR EXISTS(SELECT 1 FROM moment_playlist WHERE profile='legacy-unscoped')
+        OR EXISTS(SELECT 1 FROM moment_entry WHERE profile='legacy-unscoped')
         OR EXISTS(SELECT 1 FROM listening_event WHERE server_profile_id='legacy-unscoped')
         OR EXISTS(SELECT 1 FROM local_import_job WHERE server_profile_id='legacy-unscoped')""")
     suspend fun hasDataBeforeLocalRemoval(account: String): Boolean
@@ -106,8 +108,12 @@ interface PortableAccountDao {
     @Upsert suspend fun putAliases(rows: List<PortableListeningAliasEntity>)
     @Query("DELETE FROM portable_account_record WHERE account_id=:account AND record_id IN (:records)") suspend fun removeMergedCopies(account: String, records: List<String>)
     @Query("""SELECT * FROM portable_account_record WHERE account_id=:account AND revision>:after
+        AND kind NOT IN ('MOMENT_LIST','MOMENT_ENTRY','ARTIST_EXCLUSION')
         AND (kind='ARTIST_PREFERENCE')=:artistPreferences ORDER BY revision,record_id LIMIT :limit""")
     suspend fun uploadPage(account: String, after: Long, limit: Int, artistPreferences: Boolean): List<PortableAccountRecordEntity>
+    @Query("""SELECT * FROM portable_account_record WHERE account_id=:account AND kind='ARTIST_EXCLUSION'
+        AND revision>:after ORDER BY revision,record_id LIMIT 32""")
+    suspend fun exclusionPage(account: String, after: Long): List<PortableAccountRecordEntity>
     @Query("""SELECT * FROM portable_account_record WHERE account_id=:account AND kind='LISTENING'
         AND wave_started_at_ms IS NOT NULL AND revision>:after AND revision<=:through ORDER BY revision LIMIT 32""")
     suspend fun pendingWavePage(account: String, after: Long, through: Long): List<PortableAccountRecordEntity>

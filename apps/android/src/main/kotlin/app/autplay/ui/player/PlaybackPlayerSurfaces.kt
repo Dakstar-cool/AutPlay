@@ -243,6 +243,7 @@ public fun NowPlayingScreen(
     feedbackEnabled: Boolean,
     onObservingChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    voiceControls: @Composable () -> Unit = {},
     onPrevious: () -> Unit = {},
     onNext: () -> Unit = {},
     preference: PlaybackPreferenceUiState = PlaybackPreferenceUiState.Neutral,
@@ -302,7 +303,7 @@ public fun NowPlayingScreen(
                 AutPlayStateSurface(kind, stringResource(if (kind == AutPlayStateKind.Loading)
                     R.string.player_preparing else R.string.player_nothing_playing))
             }
-            PlayerTopBar(collapse, onOpenSettings, Modifier.align(Alignment.TopStart))
+            PlayerTopBar(collapse, onOpenSettings, Modifier.align(Alignment.TopStart)) { voiceControls() }
         }
         return
     }
@@ -409,6 +410,7 @@ public fun NowPlayingScreen(
                     modifier = Modifier
                         .onGloballyPositioned { collapseHeaderBounds = it.boundsInRoot() },
                 ) {
+                    voiceControls()
                     IconButton(onClick = { sheet = PlayerSheet.Queue }, modifier = Modifier.testTag("player-open-queue")) {
                         AutPlayPlatformIcon(AutPlayIcon.Playlist, stringResource(R.string.queue_editor_title))
                     }
@@ -475,6 +477,7 @@ public fun NowPlayingScreen(
                             )
                             PlaybackTimeline(state, onSeekBegin, onSeekUpdate, accent, onSeekCancel) { onSeekCommit() }
                             DirectControlMessage(state)
+                            if (onToggleRoomPlayback == null) app.autplay.ui.playlist.MomentButton(state)
                             if (state.audioMissing && onRecoverAudio != null) {
                                 val pending = pendingDownloadLabel(downloadState)
                                 OutlinedButton(

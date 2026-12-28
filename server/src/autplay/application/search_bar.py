@@ -154,6 +154,7 @@ def ranked_tracks(
     pinned: tuple[_Edition, ...] = (),
     inputs: _RankingInputs | None = None,
     preview: bool = False,
+    preview_artists: set[str] | None = None,
     choices: tuple[dict[str, Any], ...] = (),
 ) -> list[dict[str, Any]]:
     parsed = inputs or _RankingInputs()
@@ -278,6 +279,9 @@ def ranked_tracks(
     # "Kevin" / "MacLeod" is a common scraper split. Require independent
     # whole-artist evidence and multiple titles before interpreting an artist query.
     by_artist = len(credits.get(requested, ())) >= 2 and len(songs.get(requested, ())) >= 2
+    if preview_artists is not None:
+        # Valid, authorised credits still count while their tracks await duration evidence.
+        preview_artists.update(credits)
     # A rejected cut may be the first mention of a song. Retain its relevance
     # for the confirmed recording without copying any of its selection or art.
     disputed: dict[_Edition, int] = {}
@@ -554,6 +558,7 @@ class _Previews:
             if self._last_rank == (allowed, self.pinned):
                 return
             self._last_rank = allowed, self.pinned
+            artists: set[str] = set()
             ranked = ranked_tracks(
                 self.query,
                 self.pages,
@@ -562,6 +567,7 @@ class _Previews:
                 pinned=self.pinned,
                 inputs=self.inputs,
                 preview=True,
+                preview_artists=artists,
             )
             rows: list[dict[str, Any]] = []
             editions: list[_Edition] = []
@@ -589,7 +595,9 @@ class _Previews:
                 artist, title = item["artist"], item["title"]
                 key = self.inputs.edition(artist, title)
                 full = normalize(f"{artist} {title}")
-                if by_artist and full == wanted:
+                # Defer a possible split artist name without losing the exact
+                # match that keeps uploader copies out of the preview below.
+                if wanted in artists and full == wanted:
                     continue
                 if exact and normalize(title) == wanted and full != wanted:
                     # The uploader placed the entire artist credit in the title.

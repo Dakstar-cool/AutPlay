@@ -7,6 +7,9 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.DeviceArtistExclusion
+import app.autplay.data.local.MomentEntry
+import app.autplay.data.local.MomentPlaylist
 import app.autplay.data.local.entity.JournalLineageEntity
 import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.data.local.entity.SyncBootstrapStateEntity
@@ -33,6 +36,8 @@ import app.autplay.application.recommendation.ActivityListening
 import app.autplay.application.recommendation.PlaylistWaveWeights
 import app.autplay.application.recommendation.rankActivityTracks
 import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.application.portableaccount.ArtistExclusionRule
+import app.autplay.application.portableaccount.PortableAccountDataCodec
 import app.autplay.application.portableaccount.PortableDataPage
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
@@ -222,6 +227,21 @@ class SyncCoordinatorAcceptanceTest {
 
     @Test fun aRemoteMusicResetClearsTheOfflineJournalBeforeAcknowledging() = runBlocking {
         seed(profile, "before-reset")
+        val account = binding.userId.value
+        val portable = PortableAccountDataRepository(db)
+        portable.persistOwnership(account, profile.value)
+        val rule = ArtistExclusionRule("mb:458a5c4c-f705-43d9-b1fa-17bcc996fdfd", 1, true)
+        portable.mergeRecords(account, listOf(PortableAccountDataCodec.checked(
+            rule.recordId(account), "ARTIST_EXCLUSION", rule.document(),
+        )))
+        assertNotNull(portable.exclusionPage(account, profile.value))
+        val list = MomentPlaylist(profile.value, "list", "Sets", "SETS", 45, 1)
+        val clip = MomentEntry(profile.value, "clip", list.id, "track", null, "sha256:${"a".repeat(64)}", 5000, 15000, 1, 2)
+        for (scope in listOf(profile, otherProfile)) {
+            db.artistExclusions().put(DeviceArtistExclusion(scope.value, "local", null, null, "Artist", 1, true))
+            db.momentDao().put(list.copy(profile = scope.value))
+            db.momentDao().put(clip.copy(profile = scope.value))
+        }
         val pending = pending(1)
         db.journalDao().insert(pending)
         val own = UserTrackRefEntity("owned", null, null, null, "UNRESOLVED", "Song", null, null, null,
@@ -262,6 +282,13 @@ class SyncCoordinatorAcceptanceTest {
         assertTrue(recovered.journalEpoch != binding.journalEpoch)
         assertEquals(recovered.journalEpoch?.value, db.syncDao().cursor(profile.value)?.journalEpoch)
         assertNull(db.journalDao().event(pending.eventId))
+        assertNull(portable.exclusionPage(account, profile.value))
+        assertTrue(db.artistExclusions().rules(profile.value).isEmpty())
+        assertEquals("local", db.artistExclusions().rules(otherProfile.value).single().artistId)
+        assertNull(db.momentDao().playlist(profile.value, list.id))
+        assertNull(db.momentDao().entry(profile.value, clip.id))
+        assertEquals(list.copy(profile = otherProfile.value), db.momentDao().playlist(otherProfile.value, list.id))
+        assertEquals(clip.copy(profile = otherProfile.value), db.momentDao().entry(otherProfile.value, clip.id))
         assertNull(db.libraryDao().trackRef("owned"))
         assertNotNull(db.libraryDao().trackRef("other"))
         assertNull(db.libraryDao().waveQuestionDisplay(profile.value))

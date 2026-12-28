@@ -24,6 +24,7 @@ import app.autplay.ui.queue.QueueEditorUiActions
 import app.autplay.ui.queue.QueueEditorUiState
 
 internal data class NowPlayingRouteActions(
+    val voiceControls: @Composable () -> Unit = {},
     val togglePlayPause: () -> Unit,
     val recoveryBinding: ClientEventBinding? = null,
     val toggleShuffle: () -> Unit,
@@ -90,6 +91,7 @@ internal fun NowPlayingRouteRenderer(
             ?: flowOf(emptyList())
     }.collectAsState(initial = emptyList())
     NowPlayingScreen(
+        voiceControls = actions.voiceControls,
         state = state,
         onRecoverAudio = if (recoveryName != null && binding != null && trackId != null) ({
             TrackAudioRecoveryWork.enqueue(context, binding, trackId)

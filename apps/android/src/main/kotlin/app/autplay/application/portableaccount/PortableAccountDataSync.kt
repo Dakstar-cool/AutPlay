@@ -113,6 +113,45 @@ class PortableAccountDataSync(
             repository.acknowledgeLikeDatePage(accountId, profileId, page.throughRevision)
             pages++
         }
+        if (!repository.moments.transfer(accountId, profileId, scopes, transport, ::exhausted) { pages++ })
+            return PortableAccountDataSyncOutcome.CONTINUE
+        // Probe only after ordinary data has drained. Old servers and read-only rollbacks
+        // keep the separate exclusion outbox intact without delaying ordinary ACKs.
+        if (transport.artistExclusionsSupported == false) {
+            // A newly confirmed MBID can already be retained while waiting for the server upgrade.
+            repository.bindExclusions(accountId, profileId)
+        } else try {
+            val source = PortableAccountDataCodec.EXCLUSIONS_SOURCE
+            while (true) {
+                val state = repository.cursor(accountId, profileId, "remote:$source")
+                if (state.complete) break
+                if (exhausted()) return PortableAccountDataSyncOutcome.CONTINUE
+                val page = transport.download(accountId, source, PortableDataCursor(state.cursorTime, state.cursorId))
+                coroutineContext.ensureActive()
+                repository.applyPage(accountId, profileId, source, page)
+                pages++
+            }
+            // A new WorkManager pass can resume after the last GET. Recheck capability
+            // before sending private rules to a server that may have rolled back.
+            if (transport.artistExclusionsSupported == null) {
+                val state = repository.cursor(accountId, profileId, "remote:$source")
+                val page = transport.download(accountId, source, PortableDataCursor(state.cursorTime, state.cursorId))
+                coroutineContext.ensureActive()
+                repository.applyPage(accountId, profileId, source, page)
+                if (page.next != null) return PortableAccountDataSyncOutcome.CONTINUE
+            }
+            if (transport.artistExclusionsSupported == true) repository.bindExclusions(accountId, profileId)
+            while (transport.artistExclusionsSupported == true) {
+                val page = repository.exclusionPage(accountId, profileId) ?: break
+                if (exhausted()) return PortableAccountDataSyncOutcome.CONTINUE
+                val winners = transport.uploadExclusions(accountId, page.records)
+                coroutineContext.ensureActive()
+                repository.acknowledgeExclusions(accountId, profileId, page, winners)
+                pages++
+            }
+        } catch (error: PortableAccountDataException) {
+            if (error.transient || error.code != "account_request_invalid") throw error
+        }
         repository.finishPass(accountId, profileId)
         return PortableAccountDataSyncOutcome.COMPLETE
     }

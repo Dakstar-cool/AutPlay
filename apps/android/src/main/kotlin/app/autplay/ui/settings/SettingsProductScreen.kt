@@ -81,15 +81,18 @@ internal fun SettingsProductScreen(
                 SettingsProfileAvatar(settings)
                 ProfileNavigationCard(profileName) { onNavigate(UiDestination.Profile) }
             }
-            if (editArtistChoices != null) {
+            if (editArtistChoices != null || !settings.accountSignedOut) {
                 Text(
                     stringResource(R.string.settings_recommendations),
                     modifier = Modifier.padding(top = 12.dp).semantics { heading() },
                     style = MaterialTheme.typography.titleMedium,
                 )
-                OutlinedButton(onClick = editArtistChoices, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.settings_edit_artist_choices))
+                if (editArtistChoices != null) {
+                    OutlinedButton(onClick = editArtistChoices, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.settings_edit_artist_choices))
+                    }
                 }
+                if (!settings.accountSignedOut) app.autplay.voice.RecommendationExclusions(settings)
             }
             val pages = listOf(UiDestination.SettingsPlayback, UiDestination.SettingsMusic, UiDestination.Downloads,
                 UiDestination.SettingsAppearance, UiDestination.SettingsAccount, UiDestination.PrivacyAndData,

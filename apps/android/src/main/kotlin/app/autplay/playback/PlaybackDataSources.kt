@@ -86,15 +86,23 @@ class RoutingPlaybackDataSource(
 object PlaybackMediaSourceFactory {
     // Closing a partial HTTP/2 response cancels only that stream. Reuse the
     // connection across ranges, while Vault resolves the grant for every open.
-    internal fun streamHttp(): HttpDataSource.Factory = OkHttpDataSource.Factory(
-        OkHttpClient.Builder()
+    internal fun streamClient(): OkHttpClient =
+        StreamConnectBudget().install(OkHttpClient.Builder())
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .retryOnConnectionFailure(false)
-            .build(),
-    )
+            .build()
+
+    internal fun streamHttp(
+        early: Boolean = false,
+        client: OkHttpClient = streamClient(),
+        coldStart: Boolean = false,
+    ): HttpDataSource.Factory {
+        require(!early || !coldStart)
+        return if (early || coldStart) EarlyStreamHttp(client, coldStart) else OkHttpDataSource.Factory(client)
+    }
 
     internal fun cachedVault(
         context: Context,
@@ -112,7 +120,10 @@ object PlaybackMediaSourceFactory {
         vaultSources: DataSource.Factory = cachedVault(context),
     ): androidx.media3.exoplayer.source.MediaSource.Factory {
         val streamCache = MediaDownloadComponents.get(context.applicationContext).streamCache
-        val economyVault = VaultPlaybackDataSource.productionFactory(context, streamHttp(), playback = true)
+        val application = context.applicationContext
+        val economyVault by startupResource(overlapPlaybackStartup) {
+            VaultPlaybackDataSource.productionFactory(application, streamHttp(), playback = true)
+        }
         val economy = DataSource.Factory { EconomyDataSource(economyVault.createDataSource()) }
         val local = DefaultDataSource.Factory(context, DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(false).setConnectTimeoutMs(10_000).setReadTimeoutMs(15_000))

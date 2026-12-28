@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from pathlib import Path
+from uuid import uuid4, uuid5
 
 import pytest
 from alembic import command
 from alembic.script import ScriptDirectory
 from autplay.adapters.postgresql.readiness import EXPECTED_MIGRATION_HEAD
+from autplay.application.portable_account_data import validate_portable_record
+from psycopg.types.json import Jsonb
 from sqlalchemy.exc import DBAPIError
 
 from .conftest import SERVER_ROOT, DatabaseHarness
@@ -78,7 +83,7 @@ def test_clean_upgrade_downgrade_and_upgrade_again(
     scripts = ScriptDirectory.from_config(config)
     heads = scripts.get_heads()
 
-    assert heads == ["0097_wave_answers"]
+    assert heads == ["0099_portable_kinds"]
     assert heads == [EXPECTED_MIGRATION_HEAD]
     # 0096 adds the playlist cache, 0097 adds private answers and receipts.
     expected_tables = 201 + 1 + 2
@@ -288,8 +293,108 @@ def test_every_revision_has_one_linear_predecessor(database_harness: DatabaseHar
         "0095_artist_subscription",
         "0096_playlist_themes",
         "0097_wave_answers",
+        "0098_moments",
+        "0098_artist_exclusions",
+        "0099_portable_kinds",
     ]
     assert all(not isinstance(revision.down_revision, tuple) for revision in revisions)
+
+
+def _portable_check(harness: DatabaseHarness, name: str) -> set[str]:
+    with harness.connect(name) as conn:
+        row = conn.execute(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid='account.portable_record'::regclass "
+            "AND conname='portable_record_kind_check' AND convalidated"
+        ).fetchone()
+    assert row is not None
+    return set(re.findall(r"'([A-Z_]+)'", row[0]))
+
+
+@pytest.mark.parametrize(
+    ("origin", "extra"),
+    [
+        ("0097_wave_answers", set()),
+        ("0098_moments", {"MOMENT_LIST", "MOMENT_ENTRY"}),
+        ("0098_artist_exclusions", {"ARTIST_EXCLUSION"}),
+    ],
+)
+def test_portable_upgrade_from_populated_release_and_both_qa_checks(
+    database_harness: DatabaseHarness, empty_database_name: str, origin: str, extra: set[str]
+) -> None:
+    """Keep cursor order, payloads, tombstones and hashes across the two old stamps."""
+    db, name = database_harness, empty_database_name
+    base = {"LISTENING", "PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY", "TASTE", "ARTIST_PREFERENCE"}
+    combined = base | {"MOMENT_LIST", "MOMENT_ENTRY", "ARTIST_EXCLUSION"}
+    db.upgrade(name, origin)
+    assert _portable_check(db, name) == base | extra
+
+    owner, artist = uuid4(), f"mb:{uuid4()}"
+    cases = SERVER_ROOT.parent / "tests/fixtures/portable-account/v1/moment-record-cases.json"
+    moments = json.loads(cases.read_text(encoding="utf-8"))["valid"]
+    assert moments[-1]["kind"] == "MOMENT_ENTRY"
+    moments[-1]["document"]["deleted"] = True
+    removal = {
+        "record_id": str(uuid5(owner, "artist-exclusion:" + artist)),
+        "kind": "ARTIST_EXCLUSION",
+        "document": {"version": 1, "artist_id": artist, "counter": 2, "excluded": False},
+    }
+    ordinary = {
+        "record_id": str(uuid4()),
+        "kind": "PLAYLIST",
+        "document": {
+            "version": 1,
+            "updated_at_ms": 1000,
+            "name": "Ordinary",
+            "description": None,
+            "deleted": False,
+        },
+    }
+    rows = [validate_portable_record(r) for r in [ordinary, *moments, removal]]
+    insert = (
+        "INSERT INTO account.portable_record "
+        "(user_id,record_id,kind,document,content_hash,created_at,updated_at) "
+        "VALUES (%s,%s,%s,%s,%s,now(),now())"
+    )
+    query = "SELECT * FROM account.portable_record ORDER BY updated_at, record_id"
+    with db.connect(name) as conn:
+        conn.execute(
+            "INSERT INTO account.user_account (user_id,display_name) VALUES (%s,'Owner')", (owner,)
+        )
+        for key, kind, document, digest in rows:
+            if kind in base | extra:
+                conn.execute(insert, (owner, key, kind, Jsonb(document), digest))
+        before = conn.execute(query).fetchall()
+        conn.commit()
+    db.upgrade(name)
+    assert _portable_check(db, name) == combined
+    with db.connect(name) as conn:
+        assert conn.execute(query).fetchall() == before
+
+    # A downgrade to the exact source is safe until the other family arrives.
+    db.downgrade(name, origin)
+    assert _portable_check(db, name) == base | extra
+    db.upgrade(name)
+    if extra:
+        # A removal alone must stop rollback, even with no active exclusion left.
+        with pytest.raises(DBAPIError, match="portable_record_kind_check"):
+            db.downgrade(name, "0097_wave_answers")
+        assert _current_revision(db, name) == EXPECTED_MIGRATION_HEAD
+    with db.connect(name) as conn:
+        assert conn.execute(query).fetchall() == before
+        for key, kind, document, digest in rows:
+            if kind not in base | extra:
+                conn.execute(insert, (owner, key, kind, Jsonb(document), digest))
+        after = conn.execute(query).fetchall()
+        conn.commit()
+    assert len(after) == len(rows)
+    for target in ("0098_moments", "0098_artist_exclusions", "0097_wave_answers"):
+        with pytest.raises(DBAPIError, match="portable_record_kind_check"):
+            db.downgrade(name, target)
+        assert _current_revision(db, name) == EXPECTED_MIGRATION_HEAD
+        assert _portable_check(db, name) == combined
+        with db.connect(name) as conn:
+            assert conn.execute(query).fetchall() == after
 
 
 def test_artist_sync_downgrade_refuses_durable_catalog_events(

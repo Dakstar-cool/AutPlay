@@ -436,6 +436,8 @@ data class QueueEntryEntity(
     @ColumnInfo(name = "source_audio_policy") val sourceAudioPolicy: String,
     @ColumnInfo(name = "created_at_ms") val createdAtMs: Long,
     @ColumnInfo(name = "recommendation_attribution_json") val recommendationAttributionJson: String? = null,
+    val moment: String? = null,
+    @ColumnInfo(name = "automatic", defaultValue = "0") val automatic: Boolean = false,
 )
 
 /** No bearer token, URL or media bytes are persisted in Wave state. */
@@ -579,6 +581,8 @@ data class ListeningEventEntity(
     @ColumnInfo(name = "wave_session_id") val waveSessionId: String? = null,
     @ColumnInfo(name = "wave_metadata_revision") val waveMetadataRevision: Long? = null,
     @ColumnInfo(name = "wave_end_reason") val waveEndReason: String? = null,
+    @ColumnInfo(name = "moment_range") val momentRange: String? = null,
+    @ColumnInfo(name = "moment_end") val momentEnd: String? = null,
 )
 
 @Entity(

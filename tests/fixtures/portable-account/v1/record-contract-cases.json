@@ -137,9 +137,41 @@
         "interaction": "LIKE",
         "weight": 100
       }
+    },
+    {
+      "record_id": "fc141f30-d928-59a3-b384-a09d6f57a958",
+      "kind": "ARTIST_EXCLUSION",
+      "document": {
+        "version": 1,
+        "artist_id": "mb:458a5c4c-f705-43d9-b1fa-17bcc996fdfd",
+        "counter": 1,
+        "excluded": true
+      }
     }
   ],
   "invalid": [
+    {
+      "case": "an exclusion cannot carry a name or transcript",
+      "record": {
+        "record_id": "fc141f30-d928-59a3-b384-a09d6f57a958",
+        "kind": "ARTIST_EXCLUSION",
+        "document": {
+          "version": 1,
+          "artist_id": "mb:458a5c4c-f705-43d9-b1fa-17bcc996fdfd",
+          "counter": 2,
+          "excluded": false,
+          "name": "untrusted"
+        }
+      }
+    },
+    {
+      "case": "an exclusion has a positive counter and confirmed identity",
+      "record": {
+        "record_id": "fc141f30-d928-59a3-b384-a09d6f57a958",
+        "kind": "ARTIST_EXCLUSION",
+        "document": {"version": 1, "artist_id": "tag:local", "counter": 0, "excluded": true}
+      }
+    },
     {
       "case": "activity for an excluded listen",
       "record": {
