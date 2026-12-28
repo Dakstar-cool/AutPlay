@@ -80,12 +80,15 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
     suspend fun beginPass(accountId: String, profileId: String): Unit = database.withWriteTransaction {
         val marker = dao.cursor(accountId, profileId, PASS)
         if (marker == null || marker.complete) {
-            dao.cursors(accountId, profileId).filter { it.source.startsWith("local:") || it.source.startsWith("remote:") }
-                .forEach { old ->
+            for (old in dao.cursors(accountId, profileId)) {
+                // Only restart stages we still capture. Keep legacy local TASTE cursors intact.
+                if (old.source.startsWith("local:") && old.source.substringAfterLast(':') in localKinds) {
+                    dao.putCursor(old.copy(cursorId = "", complete = false))
+                } else if (old.source.startsWith("remote:")) {
                     if (old.source == "remote:history" && old.complete) markHistoryAvailable(accountId, profileId)
-                    dao.putCursor(if (old.source.startsWith("local:")) old.copy(cursorId = "", complete = false)
-                        else old.copy(complete = false))
+                    dao.putCursor(old.copy(complete = false))
                 }
+            }
             dao.putCursor(PortableAccountCursorEntity(accountId, profileId, PASS))
         }
     }
@@ -129,7 +132,7 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         if (state.complete) return@withWriteTransaction true
         val after = state.cursorId.takeUnless { it == PortableAccountDataCodec.ZERO_ID }.orEmpty()
         val since = scope.ownerSinceMs
-        val page: List<Pair<String, PortableDataRecord?>> = when (kind) {
+        val page: List<Pair<String, PortableDataRecord>> = when (kind) {
             "LISTENING" -> dao.localListeningPage(scope.profileId, since, after, 32).map { it.eventId to PortableAccountDataCodec.listening(it) }
             "PREFERENCE" -> dao.localPreferencePage(scope.profileId, since, after, 32).map { row ->
                 row.id to PortableAccountDataCodec.checked(stableId(accountId, "preference:v1:" + row.trackKey), kind, buildJsonObject {
@@ -152,23 +155,9 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
                     put("position_key", row.positionKey); put("deleted", row.deleted)
                 })
             }
-            "TASTE" -> dao.localTastePage(scope.profileId, since, after, 32).map { row ->
-                // Unknown recommendation payloads remain intact in their original table.
-                val p = Json.parseToJsonElement(row.payloadJson) as? JsonObject
-                val recommendation = p?.get("recommendation") as? JsonObject
-                val key = (recommendation?.get("recording_id") as? JsonPrimitive)?.contentOrNull
-                val feedback = (p?.get("feedback_type") as? JsonPrimitive)?.contentOrNull
-                val interaction = when (feedback) { "SELECTED" -> "LIKE"; "DISMISSED" -> "DISLIKE"; else -> null }
-                row.eventId to if (row.eventType == "RECOMMENDATION_FEEDBACK_RECORDED" && key != null && interaction != null) {
-                    PortableAccountDataCodec.checked(row.eventId, kind, buildJsonObject {
-                        put("version", 1); put("updated_at_ms", row.createdAtMs); put("track_key", key); put("interaction", interaction)
-                        put("weight", if (feedback == "SELECTED") 1000 else -1000)
-                    })
-                } else null
-            }
             else -> error("ACCOUNT_DATA_INVALID")
         }
-        page.mapNotNull { it.second }.forEach { upsert(accountId, it) }
+        page.forEach { (_, record) -> upsert(accountId, record) }
         if (kind == "LISTENING" && page.isNotEmpty()) dao.removeCapturedListens(scope.profileId, page.map { it.first })
         val complete = page.size < 32
         dao.putCursor(state.copy(cursorId = page.lastOrNull()?.first ?: state.cursorId, complete = complete))
@@ -381,7 +370,9 @@ class PortableAccountDataRepository(private val database: AutPlayDatabase) {
         private const val ARTIST_UPLOAD: String = "artist-upload"
         private const val EXCLUSION_UPLOAD = "exclusion-upload"
         private const val ARTIST_BACKFILL: String = "artist-preference-backfill"
-        val localKinds: List<String> = listOf("LISTENING", "PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY", "TASTE")
+        // SELECTED and DISMISSED stay in the recommendation journal. Explicit ratings travel
+        // as PREFERENCE. Existing TASTE records still round-trip through the account cache.
+        val localKinds: List<String> = listOf("LISTENING", "PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY")
         fun decode(row: PortableAccountRecordEntity): PortableDataRecord = PortableAccountDataCodec.checked(row.recordId, row.kind, Json.parseToJsonElement(row.documentJson).jsonObject)
 
         /** RFC4122 UUIDv5, using the same account namespace as server legacy exports. */

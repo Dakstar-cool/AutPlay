@@ -1,0 +1,7 @@
+# Optional operator overlay. Append after all production overlays only in a reviewed
+# cutover window. Keep the UTC pin constant across restarts and rollback.
+services:
+  mobile-api:
+    environment:
+      AUTPLAY_NATIVE_RECOMMENDATION_CAPTURE_ENABLED: "${AUTPLAY_R15_CAPTURE_ENABLED:-false}"
+      AUTPLAY_NATIVE_HISTORY_START_UTC: "${AUTPLAY_R15_HISTORY_START_UTC:?set the approved R15 UTC cutover instant}"

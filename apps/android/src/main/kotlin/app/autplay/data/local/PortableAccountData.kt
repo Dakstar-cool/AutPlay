@@ -14,7 +14,6 @@ import androidx.room3.migration.Migration
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.execSQL
 import app.autplay.data.local.entity.PlaylistEntity
-import app.autplay.data.local.entity.RecommendationInteractionFactEntity
 
 /** Ownership aliases are immutable; disconnecting a server never removes an account's records. */
 @Entity(tableName = "portable_account_scope", indices = [Index(value = ["account_id"])])
@@ -247,8 +246,6 @@ interface PortableAccountDao {
         AND p.created_at_ms>=:since AND e.added_at_ms>=:since AND e.local_playlist_entry_id>:after
         ORDER BY e.local_playlist_entry_id LIMIT :limit""")
     suspend fun localEntryPage(profile: String, since: Long, after: String, limit: Int): List<PortableLocalEntryRow>
-    @Query("SELECT * FROM recommendation_interaction_fact WHERE server_profile_id=:profile AND created_at_ms>=:since AND event_id>:after ORDER BY event_id LIMIT :limit")
-    suspend fun localTastePage(profile: String, since: Long, after: String, limit: Int): List<RecommendationInteractionFactEntity>
 }
 
 object PortableAccountDataMigration : Migration(17, 18) {

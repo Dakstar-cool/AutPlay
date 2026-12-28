@@ -24,7 +24,7 @@ class LanguageRegressionTest {
     }
     @After fun finish(): Unit = runBlocking {
         activity?.close()
-        InstrumentationRegistry.getInstrumentation().runOnMainSync { synchronizeFrameworkAppLanguage(context, AppLanguage.English) }
+        InstrumentationRegistry.getInstrumentation().runOnMainSync { synchronizeFrameworkAppLanguage(context, AppLanguage.Russian) }
         applicationNonSecretSettingsStore(context).update(NonSecretSettings(onboardingRevision = CURRENT_ONBOARDING_REVISION, pendingPublicId = "language_fixture"))
         AutPlayRuntime.closeDatabaseForTests()
         context.deleteDatabase("autplay.db")
@@ -32,6 +32,7 @@ class LanguageRegressionTest {
     }
     @Test fun languageSwitchRecreationAndColdActivityLaunchRetainAllOwners() {
         activity = ActivityScenario.launch(MainActivity::class.java)
+        awaitNavigation(AppLanguage.Russian)
         for (language in listOf(AppLanguage.English, AppLanguage.Russian, AppLanguage.English)) {
             runBlocking {
                 applicationNonSecretSettingsStore(context).update(NonSecretSettings(appLanguage = language.storedValue, onboardingRevision = CURRENT_ONBOARDING_REVISION, pendingPublicId = "language_fixture"))

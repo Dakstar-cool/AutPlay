@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 
 internal const val CURRENT_ONBOARDING_REVISION: Int = 1
+private const val DEFAULT_APP_LANGUAGE = "RU"
 internal val ONBOARDING_REVISION_KEY = intPreferencesKey("onboarding_revision")
 
 /**
@@ -56,7 +57,7 @@ data class NonSecretSettings(
     /** Stream service origin. It may differ from the API origin in local deployments. */
     val streamBaseUrl: String? = null,
     val downloadOnMeteredNetwork: Boolean = false,
-    val appLanguage: String = "EN",
+    val appLanguage: String = DEFAULT_APP_LANGUAGE,
     val appearanceMode: String = "DARK",
     val interfaceAnimationsEnabled: Boolean = true,
     val accentPalette: String = "CORAL",
@@ -294,7 +295,7 @@ class DataStoreNonSecretSettingsStore(
         streamBaseUrl = preferences[STREAM_SERVICE_BASE_URL] ?: legacyOrigin ?: apiOrigin,
         downloadOnMeteredNetwork = preferences[DOWNLOAD_ON_METERED_NETWORK]
             ?: preferences[LEGACY_SYNC_ON_METERED_NETWORK] ?: false,
-        appLanguage = preferences[APP_LANGUAGE] ?: "EN",
+        appLanguage = preferences[APP_LANGUAGE] ?: DEFAULT_APP_LANGUAGE,
         developerMode = preferences[DEVELOPER_MODE] ?: false,
         appearanceMode = preferences[APPEARANCE_MODE] ?: "DARK",
         interfaceAnimationsEnabled = preferences[INTERFACE_ANIMATIONS] ?: true,

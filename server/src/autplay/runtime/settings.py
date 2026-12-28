@@ -13,6 +13,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
+from datetime import datetime
 from enum import StrEnum
 from ipaddress import IPv4Address, ip_address, ip_network
 from pathlib import Path
@@ -88,6 +89,7 @@ _API_ENV_FIELDS: Final = {
     "account_deletion_enabled": "ACCOUNT_DELETION_ENABLED",
     "shared_training_consent_enabled": "SHARED_TRAINING_CONSENT_ENABLED",
     "native_recommendation_capture_enabled": "NATIVE_RECOMMENDATION_CAPTURE_ENABLED",
+    "native_history_start_utc": "NATIVE_HISTORY_START_UTC",
     "direct_vault_upload_enabled": "DIRECT_VAULT_UPLOAD_ENABLED",
     "admin_web_origin": "ADMIN_WEB_ORIGIN",
     "admin_api_metrics_peers": "ADMIN_API_METRICS_PEERS",
@@ -370,6 +372,8 @@ class ApiSettings(_ExplicitSettings):
     account_deletion_enabled: bool = False
     shared_training_consent_enabled: bool = False
     native_recommendation_capture_enabled: bool = False
+    # Opt-in UTC start of an independently reviewed V2 collection period.
+    native_history_start_utc: str | None = None
     # Transitional compatibility path for deployments whose reviewed resource
     # budget has not been initialized yet. It restores the pre-admission Vault
     # writer only when an operator opts in explicitly.
@@ -451,6 +455,14 @@ class ApiSettings(_ExplicitSettings):
             raise ValueError("portable accounts require a persistent profile identity")
         if self.native_recommendation_capture_enabled and not self.shared_training_consent_enabled:
             raise ValueError("native capture requires shared training consent enabled")
+        if self.native_history_start_utc is not None:
+            start = self.native_history_start_utc
+            # Keep the pin inert when capture is switched off during rollback.
+            if (
+                not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", start)
+                or datetime.fromisoformat(start).year < 1970
+            ):
+                raise ValueError("native history start requires a UTC instant")
         if self.shared_training_consent_enabled and self.training_consent_ledger_path is None:
             raise ValueError("shared training requires independent consent evidence")
         if self.account_deletion_enabled and not self.account_recovery_enabled:

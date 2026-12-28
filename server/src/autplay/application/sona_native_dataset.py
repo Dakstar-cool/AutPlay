@@ -26,6 +26,7 @@ from autplay.application.adaptive_recommendations import (
 from autplay.application.recommendations import (
     RecommendationPipelineRunner,
     baseline_pipeline_definition,
+    candidate_scores_document,
     recommendation_availability_snapshot_document,
     recommendation_input_snapshot_document,
     recommendation_policy_snapshot_document,
@@ -211,6 +212,61 @@ def decode_native_capture(
         raise CaptureRejected("INVALID_CAPTURE_DOCUMENT", position) from None
 
 
+def _validate_history_scope(
+    doc: dict[str, Any], facts: tuple[dict[str, Any], ...], cutoff: datetime
+) -> None:
+    scope = doc["history_scope"]
+    error = "INVALID_HISTORY_SCOPE"
+    _require(
+        doc["schema"] == "AUTPLAY_P11_NATIVE_COLLECTION_V2"
+        and isinstance(scope, dict)
+        and set(scope) == {"policy", "start_utc", "prior_sync", "prior_portable"}
+        and scope["policy"] == "SERVER_ACCEPTANCE_UTC_V1"
+        and isinstance(scope["start_utc"], str),
+        error,
+    )
+    start = datetime.fromisoformat(scope["start_utc"])
+    _require(
+        start.tzinfo is not None
+        and start.isoformat(timespec="seconds").replace("+00:00", "Z") == scope["start_utc"]
+        and scope["start_utc"].endswith("Z")
+        and start <= cutoff,
+        error,
+    )
+    _integer(scope["prior_sync"])
+    _integer(scope["prior_portable"])
+    for fact in facts:
+        accepted = datetime.fromisoformat(fact["created_at"])
+        if fact.get("kind") == "PORTABLE":
+            accepted = max(accepted, datetime.fromisoformat(fact["updated_at"]))
+        _require(start <= accepted <= cutoff, "FACT_OUTSIDE_HISTORY_SCOPE")
+
+
+def _validate_v2_receipt(fact: dict[str, Any]) -> None:
+    receipt = fact.get("command_receipt")
+    ack = receipt.get("ack") if isinstance(receipt, dict) else None
+    _require(
+        isinstance(receipt, dict)
+        and receipt.get("request_sha256") == _digest(fact["source_request_sha256"])
+        and isinstance(ack, dict)
+        and ack.get("event_id") == fact["event_id"]
+        and type(ack.get("device_sequence")) is int
+        and ack["device_sequence"] == fact["device_sequence"]
+        and ack.get("outcome") == "APPLIED"
+        and ack.get("aggregate_server_id") == fact["aggregate_id"],
+        "COMMAND_RECEIPT_MISMATCH",
+    )
+    if fact["event_type"] == "USER_TRACK_PREFERENCE_SET":
+        binding = fact.get("preference_binding")
+        recording = fact["payload"].get("accepted_recording_id")
+        _require(
+            isinstance(binding, dict)
+            and isinstance(recording, str)
+            and binding.get("recording_id") == recording == str(UUID(recording)),
+            "PREFERENCE_BINDING_MISMATCH",
+        )
+
+
 def _decode_capture(
     row: NativeCaptureRow,
     position: _ReadPosition,
@@ -235,11 +291,18 @@ def _decode_capture(
             position.version = f"v{version}"
     position.stage = "contract"
     _require(isinstance(doc, dict) and rfc8785.dumps(doc) == row.payload, "NONCANONICAL_CAPTURE")
+    schema_name = position.read(doc, "schema")
+    is_v2 = schema_name == "AUTPLAY_P11_NATIVE_COLLECTION_V2"
     _require(
-        position.read(doc, "schema") == "AUTPLAY_P11_NATIVE_COLLECTION_V1"
+        (is_v2 or schema_name == "AUTPLAY_P11_NATIVE_COLLECTION_V1")
         and position.read(doc, "producer") == "ORIGINAL_REQUEST_TRANSACTION"
         and position.read(doc, "quality_eligible") is False
-        and position.read(doc, "admission_blocker") == "TEMPORAL_SCHEMA2_DATASET_ADAPTER_REQUIRED",
+        and position.read(doc, "admission_blocker")
+        == (
+            "SCOPED_HISTORY_REVIEW_REQUIRED"
+            if "history_scope" in doc
+            else "TEMPORAL_SCHEMA2_DATASET_ADAPTER_REQUIRED"
+        ),
         "UNSUPPORTED_CAPTURE_CONTRACT",
     )
     _require(
@@ -370,9 +433,17 @@ def _decode_capture(
         for key in _FACT_IDENTITY_FIELDS:
             position.read(fact, key)
         _require(isinstance(position.read(fact, "payload"), dict), "INVALID_CAPTURE_DOCUMENT")
+        if is_v2 and fact.get("provenance_matches") is True:
+            position.field = "command_receipt"
+            _validate_v2_receipt(fact)
     status = position.read(doc, "collection_status")
     _require(status in {"COLLECTED", "SOURCE_LIMIT", "SOURCE_PROVENANCE_GAP"}, "UNKNOWN_STATUS")
     blockers: set[str] = set()
+    if "history_scope" in doc:
+        position.field = "history_scope"
+        _validate_history_scope(doc, facts, row.created_at)
+        # A prospective capture is diagnostic evidence, not a full history.
+        blockers.add("SCOPED_HISTORY_REVIEW_REQUIRED")
     if status == "SOURCE_LIMIT":
         blockers.add("SOURCE_LIMIT")
     else:
@@ -388,12 +459,24 @@ def _decode_capture(
         blockers.add("PORTABLE_DEDUPLICATION_REQUIRED")
     position.stage, position.field = "replay", "ranking"
     authority = RecommendationPipelineRunner()
-    ranking = recommendation_ranking_document(authority.run(query, baseline, pipeline))
+    scored = authority.candidate_pool(query, baseline, pipeline)
+    ranking = recommendation_ranking_document(authority.rank(query, scored, pipeline))
     _require(
         rfc8785.dumps(ranking) == rfc8785.dumps(position.read(doc, "ranking")),
         "RANKING_REPLAY_MISMATCH",
     )
-    count = len(authority.filter_snapshot_tracks(query, baseline))
+    eligible = authority.filter_snapshot_tracks(query, baseline)
+    count = len(eligible)
+    if is_v2:
+        scores = position.read(doc, "candidate_scores")
+        _require(
+            rfc8785.dumps(scores) == rfc8785.dumps(candidate_scores_document(scored)),
+            "CANDIDATE_SCORES_MISMATCH",
+        )
+        if len(scored) != count or {s.candidate.recording_id for s in scored} != {
+            t.recording_id for t in eligible
+        }:
+            blockers.add("INCOMPLETE_SCORE_COVERAGE")
     if not ranking["items"]:
         blockers.add("EMPTY_RANKING")
     if not count:
@@ -779,6 +862,7 @@ def build_native_training_cases(
                 if (
                     later.row.owner_user_id != capture.row.owner_user_id
                     or later.row.created_at <= capture.row.created_at
+                    or "history_scope" in later.document
                 ):
                     continue
                 for fact in later.facts:

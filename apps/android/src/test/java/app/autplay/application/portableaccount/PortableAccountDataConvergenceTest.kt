@@ -6,6 +6,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PortableAccountDataConvergenceTest {
+    @Test fun onlyExplicitPreferencesAreCapturedLocallyAndLegacyTastesStillRoundTrip() {
+        assertTrue("PREFERENCE" in PortableAccountDataRepository.localKinds)
+        assertFalse("TASTE" in PortableAccountDataRepository.localKinds)
+        assertTrue("tastes" in PortableAccountDataCodec.sources)
+        for ((index, interaction) in listOf("LIKE", "DISLIKE", "SKIP", "COMPLETE", "EXCLUDE").withIndex()) {
+            val original = PortableDataRecord(id(30 + index), "TASTE", buildJsonObject {
+                put("version", 1); put("updated_at_ms", 7); put("track_key", id(20))
+                put("interaction", interaction); put("weight", if (interaction == "LIKE") 1000 else -1000)
+            })
+            val imported = PortableAccountDataCodec.decode(original.wire())
+            assertEquals(original, imported)
+            assertEquals(original, PortableAccountDataCodec.merge(original, imported))
+        }
+    }
+
     @Test fun activitySurvivesLegacyAliasesButNeverOverridesAnExclusion() {
         val row = PortableLocalListeningRow(id(10), id(20), id(30), null, null, null, 1, 1000, null,
             false, "WAVE", "GENERAL", 1001, "sleep", id(31), 7, "MANUAL_NEXT")

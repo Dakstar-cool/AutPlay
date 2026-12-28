@@ -71,9 +71,23 @@ def test_native_capture_is_opt_in_and_requires_consent_authority(tmp_path: Path)
         "auth_signing_secret": AUTH_SECRET,
         "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
     }
-    assert not load_api_settings(
-        overrides=overrides, environ={}
-    ).native_recommendation_capture_enabled
+    default = load_api_settings(overrides=overrides, environ={})
+    assert not default.native_recommendation_capture_enabled
+    assert default.native_history_start_utc is None
+    boundary = "2026-11-01T00:00:00Z"
+    key = "AUTPLAY_NATIVE_HISTORY_START_UTC"
+    rollback = load_api_settings(overrides=overrides, environ={key: boundary})
+    assert rollback.native_history_start_utc == boundary
+    assert not rollback.native_recommendation_capture_enabled
+    for bad in (
+        "2026-11-01",
+        "2026-02-29T00:00:00Z",
+        "2026-11-01T01:00:00+01:00",
+        "2026-11-01T00:00:00.001Z",
+        "1969-12-31T23:59:59Z",
+    ):
+        with pytest.raises(SettingsLoadError):
+            load_api_settings(overrides=overrides, environ={key: bad})
     with pytest.raises(SettingsLoadError):
         load_api_settings(
             overrides=overrides,
@@ -84,6 +98,7 @@ def test_native_capture_is_opt_in_and_requires_consent_authority(tmp_path: Path)
     settings = load_api_settings(
         overrides=overrides,
         environ={
+            key: boundary,
             "AUTPLAY_NATIVE_RECOMMENDATION_CAPTURE_ENABLED": "true",
             "AUTPLAY_SHARED_TRAINING_CONSENT_ENABLED": "true",
             "AUTPLAY_TRAINING_CONSENT_LEDGER_PATH": str(tmp_path / "consent.sqlite3"),
@@ -92,6 +107,7 @@ def test_native_capture_is_opt_in_and_requires_consent_authority(tmp_path: Path)
         },
     )
     assert settings.native_recommendation_capture_enabled
+    assert settings.native_history_start_utc == boundary
 
 
 @pytest.mark.parametrize(

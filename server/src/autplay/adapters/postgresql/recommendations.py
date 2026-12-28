@@ -41,6 +41,7 @@ from autplay.domain.recommendations import (
     RecommendationResponse,
     RecommendationSnapshotRef,
     RecommendationSurface,
+    ScoredCandidate,
     SnapshotTrack,
     decode_recommendation_exclusions,
 )
@@ -389,7 +390,10 @@ class SqlAlchemyRecommendationRuntime:
         query: RecommendationQuery,
         *,
         retained_until: datetime,
-        serve: Callable[[RecommendationInputSnapshot], RecommendationResponse],
+        serve: Callable[
+            [RecommendationInputSnapshot],
+            tuple[RecommendationResponse, tuple[ScoredCandidate, ...]],
+        ],
         include_short_term_interest: bool = False,
     ) -> RecommendationResponse:
         """A failure leaves no original-request trace or partial capture behind."""
@@ -409,7 +413,7 @@ class SqlAlchemyRecommendationRuntime:
                 offline_pack=query.surface is RecommendationSurface.OFFLINE_PACK,
                 excluded_recording_ids=query.excluded_recording_ids,
             )
-            response = serve(captured.snapshot)
+            response, scored = serve(captured.snapshot)
             self._save_in_session(session, response)
             if capture is not None and revision is not None:
                 capture.save(
@@ -418,6 +422,7 @@ class SqlAlchemyRecommendationRuntime:
                     captured.snapshot,
                     revision,
                     canonical_input=captured.canonical_input,
+                    scored=scored,
                 )
             return response
 

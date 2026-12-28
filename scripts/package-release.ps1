@@ -53,6 +53,7 @@ $composeMetadataWorker = Join-Path $repoRoot "deploy\compose\compose.metadata-wo
 $composeDispatchB = Join-Path $repoRoot "deploy\compose\compose.dispatch-b.yaml"
 $composeDispatchMetadataB = Join-Path $repoRoot "deploy\compose\compose.dispatch-metadata-b.yaml"
 $composeDiscogs = Join-Path $repoRoot "deploy\compose\compose.discogs.yaml"
+$composeR15Capture = Join-Path $repoRoot "deploy\compose\compose.r15-capture.yaml"
 $caddyfilePublicEdge = Join-Path $repoRoot "deploy\compose\Caddyfile.public-edge"
 $releaseNotes = Join-Path $repoRoot "docs\release\RELEASE_NOTES_$releaseVersion.md"
 $installGuide = Join-Path $repoRoot "docs\operations\INSTALL_AND_PAIR.md"
@@ -82,6 +83,7 @@ foreach ($requiredPath in @(
     $composeDispatchB,
     $composeDispatchMetadataB,
     $composeDiscogs,
+    $composeR15Capture,
     $caddyfilePublicEdge,
     $releaseNotes,
     $installGuide,
@@ -301,6 +303,7 @@ try {
         $composeDispatchB,
         $composeDispatchMetadataB,
         $composeDiscogs,
+        $composeR15Capture,
         $caddyfilePublicEdge
     )) {
         Copy-Item -LiteralPath $composeInput -Destination (Join-Path $installerStaging (Split-Path -Leaf $composeInput))

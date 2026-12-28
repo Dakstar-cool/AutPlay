@@ -7,7 +7,7 @@ versioned dataset adapter must resolve attribution and produce temporal schema 2
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID
 
@@ -15,13 +15,17 @@ import rfc8785
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from autplay.application.recommendations import recommendation_snapshot_limit
+from autplay.application.recommendations import (
+    candidate_scores_document,
+    recommendation_snapshot_limit,
+)
 from autplay.application.sona_shadow import recommendation_ranking_document
 from autplay.application.training_consent import TrainingConsentService
 from autplay.domain.recommendations import (
     JsonValue,
     RecommendationInputSnapshot,
     RecommendationResponse,
+    ScoredCandidate,
 )
 
 MAX_SOURCE_FACTS = 10_000
@@ -30,7 +34,11 @@ CAPTURE_RETENTION = timedelta(days=180)
 
 # Retain both sides of provenance, including mismatches, rather than silently
 # dropping an event through an inner join. No current-state reconstruction.
-_SOURCES = """
+_SYNC_TYPES = """('LISTENING_EVENT_RECORDED','RECOMMENDATION_FEEDBACK_RECORDED',
+ 'RECOMMENDATION_IMPRESSION_RECORDED','USER_TRACK_PREFERENCE_SET')"""
+_PORTABLE_TYPES = "('LISTENING','PREFERENCE','TASTE')"
+_SYNC_SOURCE = (
+    """
 SELECT jsonb_build_object(
  'kind', 'SYNC', 'event_id', s.event_id, 'event_type', s.event_type,
  'server_sequence', s.server_sequence, 'schema_version', s.schema_version,
@@ -40,17 +48,35 @@ SELECT jsonb_build_object(
  'device_sequence', i.device_sequence, 'occurred_at', i.occurred_at,
  'received_at', i.received_at, 'source_request_sha256', encode(i.request_hash,'hex'),
  'listening_projection', to_jsonb(listen), 'interaction_projection', to_jsonb(interaction),
- 'preference_binding', CASE WHEN preference_ref.user_track_ref_id IS NULL THEN NULL ELSE
-   jsonb_build_object('user_track_ref_id',preference_ref.user_track_ref_id,
-     'recording_id',preference_ref.recording_id,
-     'resolution_status',preference_ref.resolution_status,
-     'deleted_at',preference_ref.deleted_at) END,
+ 'command_receipt',jsonb_build_object('request_sha256', encode(i.request_hash,'hex'),
+     'ack',i.terminal_ack),
+ 'preference_binding', CASE WHEN s.event_type='USER_TRACK_PREFERENCE_SET'
+     AND s.payload->>'accepted_recording_id' IS NOT NULL
+     AND NOT (i.payload ? 'accepted_recording_id')
+     THEN jsonb_build_object('user_track_ref_id',s.payload->>'server_user_track_ref_id',
+       'recording_id',s.payload->>'accepted_recording_id','deleted_at',NULL)
+     ELSE NULL END,
  'recording_context', jsonb_build_object('recording_id',recording.recording_id,
    'artist_key',recording.artist_credit_id,'release_key',release.release_id),
  'provenance_matches', COALESCE(i.user_id=s.user_id AND
    i.device_id=s.origin_device_id AND i.event_type=s.event_type AND
    i.schema_version=s.schema_version AND i.aggregate_type=s.aggregate_type AND
-   i.aggregate_id=s.aggregate_id AND i.payload=s.payload AND
+   i.aggregate_id=s.aggregate_id AND
+   CASE WHEN s.event_type='USER_TRACK_PREFERENCE_SET' THEN
+      s.payload->>'accepted_recording_id' IS NOT NULL AND NOT (i.payload ? 'accepted_recording_id')
+      AND (i.payload->>'server_user_track_ref_id' IS NULL OR
+        i.payload->>'server_user_track_ref_id'=s.payload->>'server_user_track_ref_id')
+      AND (i.payload - ARRAY['server_user_track_ref_id','rating','updated_at_ms','liked_at_ms']) =
+          (s.payload - ARRAY['accepted_recording_id','server_user_track_ref_id',
+                             'rating','updated_at_ms','liked_at_ms'])
+   WHEN s.event_type='LISTENING_EVENT_RECORDED' THEN
+      (i.payload=s.payload OR (i.payload->>'server_user_track_ref_id' IS NULL
+       AND i.payload-'server_user_track_ref_id'=s.payload-'server_user_track_ref_id'
+       AND s.payload->>'server_user_track_ref_id'=listen.user_track_ref_id::text))
+   ELSE i.payload=s.payload END AND
+   i.terminal_ack->>'outcome'='APPLIED' AND i.terminal_ack->>'event_id'=s.event_id::text AND
+   i.terminal_ack->>'device_sequence'=i.device_sequence::text AND
+   i.terminal_ack->>'aggregate_server_id'=s.aggregate_id::text AND
    i.apply_status='APPLIED' AND i.device_sequence>=1 AND
    octet_length(i.request_hash)=32, false)
 ) AS document, 'SYNC' AS kind, s.server_sequence AS ordinal, s.event_id AS identity
@@ -61,12 +87,11 @@ LEFT JOIN library.listening_event listen
  AND listen.listening_event_id=s.event_id AND listen.user_id=s.user_id
 LEFT JOIN library.user_interaction_event interaction
  ON interaction.interaction_id=s.event_id AND interaction.user_id=s.user_id
-LEFT JOIN library.user_track_ref preference_ref
- ON s.event_type='USER_TRACK_PREFERENCE_SET' AND preference_ref.user_id=s.user_id
- AND preference_ref.user_track_ref_id::text=COALESCE(
-   s.payload->>'server_user_track_ref_id',s.payload->>'local_user_track_ref_id')
 LEFT JOIN catalog.recording recording ON recording.recording_id=COALESCE(
- listen.recording_id,interaction.recording_id,preference_ref.recording_id)
+ listen.recording_id,interaction.recording_id,
+ CASE WHEN s.event_type='USER_TRACK_PREFERENCE_SET' AND NOT (i.payload ? 'accepted_recording_id')
+   AND pg_input_is_valid(s.payload->>'accepted_recording_id','uuid')
+   THEN (s.payload->>'accepted_recording_id')::uuid END)
 LEFT JOIN LATERAL (
  SELECT rel.release_id FROM catalog.release_track rt
  JOIN catalog.medium medium ON medium.medium_id=rt.medium_id
@@ -76,8 +101,11 @@ LEFT JOIN LATERAL (
  ORDER BY rel.release_date DESC NULLS LAST,rel.release_id LIMIT 1
 ) release ON true
 WHERE s.user_id=:owner AND s.server_sequence<=:watermark
- AND s.event_type IN ('LISTENING_EVENT_RECORDED','RECOMMENDATION_FEEDBACK_RECORDED',
- 'RECOMMENDATION_IMPRESSION_RECORDED','USER_TRACK_PREFERENCE_SET')
+ AND s.event_type IN """
+    + _SYNC_TYPES
+)
+_PORTABLE_SOURCE = (
+    """
 UNION ALL
 SELECT jsonb_build_object('kind','PORTABLE','record_id',p.record_id,
  'record_kind',p.kind,'document',p.document,'content_sha256',encode(p.content_hash,'hex'),
@@ -93,15 +121,40 @@ LEFT JOIN library.portable_taste_signal taste
 LEFT JOIN library.user_track_ref ref ON ref.user_id=taste.user_id
  AND ref.user_track_ref_id=taste.user_track_ref_id
 WHERE p.user_id=:owner
- AND p.kind IN ('LISTENING','PREFERENCE','TASTE')
-"""
+ AND p.kind IN """
+    + _PORTABLE_TYPES
+)
+
+# Terminal observations still search by exact originating request. Only the frozen
+# pre-request history gets a prospective lower bound. Never filter by proof or label.
+_SOURCES = _SYNC_SOURCE + _PORTABLE_SOURCE
+_SCOPED_SOURCES = (
+    _SYNC_SOURCE
+    + " AND s.created_at >= :history_start "
+    + _PORTABLE_SOURCE
+    + " AND greatest(p.created_at,p.updated_at) >= :history_start "
+)
+_PRIOR_COUNTS = text(
+    "SELECT (SELECT count(*) FROM sync.sync_event WHERE user_id=:owner "
+    "AND server_sequence<=:watermark AND created_at<:history_start AND event_type IN "
+    + _SYNC_TYPES
+    + "), (SELECT count(*) FROM account.portable_record WHERE user_id=:owner "
+    "AND greatest(created_at,updated_at)<:history_start AND kind IN " + _PORTABLE_TYPES + ")"
+)
 
 
 class SqlAlchemySonaNativeCapture:
     """Write only within the original recommendation transaction and proven grant."""
 
-    def __init__(self, consent: TrainingConsentService) -> None:
+    def __init__(
+        self, consent: TrainingConsentService, *, history_start: datetime | None = None
+    ) -> None:
         self._consent = consent
+        if history_start is not None and (
+            history_start.utcoffset() != timedelta(0) or history_start.microsecond
+        ):
+            raise ValueError("history start must be a whole UTC second")
+        self._history_start = history_start
 
     def grant(self, session: Session, owner: UUID) -> int | None:
         return self._consent.capture_grant(session, owner)
@@ -114,19 +167,35 @@ class SqlAlchemySonaNativeCapture:
         revision: int,
         *,
         canonical_input: bytes,
+        scored: tuple[ScoredCandidate, ...],
     ) -> None:
         trace = response.request
-        params = {
+        params: dict[str, object] = {
             "owner": trace.query.user_id,
             "watermark": snapshot.reference.interaction_watermark,
             "limit": MAX_SOURCE_FACTS + 1,
         }
+        cutoff = session.scalar(text("SELECT transaction_timestamp()"))
+        if not isinstance(cutoff, datetime):
+            raise RuntimeError("native capture database clock unavailable")
+        source = _SOURCES
+        scope: dict[str, JsonValue] | None = None
+        if self._history_start is not None and cutoff >= self._history_start:
+            params["history_start"] = self._history_start
+            source = _SCOPED_SOURCES
+            prior_sync, prior_portable = session.execute(_PRIOR_COUNTS, params).one()
+            scope = {
+                "policy": "SERVER_ACCEPTANCE_UTC_V1",
+                "start_utc": self._history_start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+                "prior_sync": prior_sync,
+                "prior_portable": prior_portable,
+            }
         # Check size before fetching payloads into the CPU process. The limit is
         # diagnostic and explicit; it never becomes a silently truncated dataset.
         count, source_bytes = session.execute(
             text(
                 "SELECT count(*), COALESCE(sum(octet_length(document::text)),0) FROM ("
-                "SELECT document FROM (" + _SOURCES + ") facts LIMIT :limit) bounded"
+                "SELECT document FROM (" + source + ") facts LIMIT :limit) bounded"
             ),
             params,
         ).one()
@@ -138,9 +207,7 @@ class SqlAlchemySonaNativeCapture:
             facts = list(
                 session.scalars(
                     text(
-                        "SELECT document FROM ("
-                        + _SOURCES
-                        + ") facts ORDER BY kind,ordinal,identity"
+                        "SELECT document FROM (" + source + ") facts ORDER BY kind,ordinal,identity"
                     ),
                     params,
                 )
@@ -152,11 +219,9 @@ class SqlAlchemySonaNativeCapture:
                 for fact in facts
             ):
                 status = "SOURCE_PROVENANCE_GAP"
-        cutoff = session.scalar(text("SELECT transaction_timestamp()"))
-        if not isinstance(cutoff, datetime):
-            raise RuntimeError("native capture database clock unavailable")
         document: dict[str, JsonValue] = {
-            "schema": "AUTPLAY_P11_NATIVE_COLLECTION_V1",
+            "schema": "AUTPLAY_P11_NATIVE_COLLECTION_V2",
+            "candidate_scores": candidate_scores_document(scored),
             "producer": "ORIGINAL_REQUEST_TRANSACTION",
             "quality_eligible": False,
             "admission_blocker": "TEMPORAL_SCHEMA2_DATASET_ADAPTER_REQUIRED",
@@ -177,6 +242,10 @@ class SqlAlchemySonaNativeCapture:
             "candidate_policy_cap": recommendation_snapshot_limit(snapshot.policy_version),
             "source_fact_cap": MAX_SOURCE_FACTS,
         }
+        if scope is not None:
+            # Older V2 readers require the old admission marker and will fail closed.
+            document["admission_blocker"] = "SCOPED_HISTORY_REVIEW_REQUIRED"
+            document["history_scope"] = scope
         payload = _capture_payload(document, canonical_input)
         if len(payload) > MAX_CAPTURE_BYTES:
             # Preserve the full P11 universe and an explicit rejected-source marker.

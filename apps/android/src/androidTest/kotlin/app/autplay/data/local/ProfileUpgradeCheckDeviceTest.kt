@@ -287,7 +287,7 @@ class ProfileUpgradeCheckDeviceTest {
                 val local = PortableAccountDataRepository.localKinds.map { kind ->
                     requireNotNull(dao.cursor(account, profile, "local:$profile:$kind"))
                 }
-                check(local.size == 5 && local.all { it.complete })
+                check(local.size == 4 && local.all { it.complete })
                 if (missingLocal) {
                     val active = requireNotNull(session)
                     val listens = local.single { it.source == "local:$profile:LISTENING" }

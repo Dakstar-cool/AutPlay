@@ -864,13 +864,20 @@ class RecommendationService:
         if self._atomic_writer is not None:
             self._traces.ensure_pipeline(pipeline)
             request_id = self._ids()
+
+            def serve(
+                snapshot: RecommendationInputSnapshot,
+            ) -> tuple[RecommendationResponse, tuple[ScoredCandidate, ...]]:
+                scored = self._runner.candidate_pool(query, snapshot, pipeline)
+                return self._serve(
+                    query, pipeline, snapshot, request_id, now, persist=False, scored=scored
+                ), scored
+
             return self._atomic_writer.serve_atomic(
                 query,
                 retained_until=now + self._snapshot_retention,
                 include_short_term_interest=include_short_term_interest,
-                serve=lambda snapshot: self._serve(
-                    query, pipeline, snapshot, request_id, now, persist=False
-                ),
+                serve=serve,
             )
         snapshot = self._snapshots.capture(
             query.user_id,
@@ -1011,6 +1018,7 @@ class RecommendationService:
         created_at: datetime,
         *,
         persist: bool,
+        scored: tuple[ScoredCandidate, ...] | None = None,
     ) -> RecommendationResponse:
         canonical_request = request_document(query, pipeline, snapshot.reference)
         request_sha256 = sha256(_canonical_bytes(canonical_request)).hexdigest()
@@ -1023,11 +1031,23 @@ class RecommendationService:
             canonical_request,
             created_at,
         )
-        response = RecommendationResponse(trace, self._runner.run(query, snapshot, pipeline))
+        items = (
+            self._runner.run(query, snapshot, pipeline)
+            if scored is None
+            else self._runner.rank(query, scored, pipeline)
+        )
+        response = RecommendationResponse(trace, items)
         if persist:
             self._traces.ensure_pipeline(pipeline)
             self._traces.save(response)
         return response
+
+
+def candidate_scores_document(scored: Sequence[ScoredCandidate]) -> list[JsonValue]:
+    """Original CPU scores before diversity and truncation, in deterministic pool order."""
+    return [
+        {"recording_id": str(item.candidate.recording_id), "score": item.score} for item in scored
+    ]
 
 
 def request_document(

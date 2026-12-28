@@ -1064,6 +1064,8 @@ class PortableAccountDataService:
                 JOIN playlist.playlist p ON p.playlist_id=e.playlist_id
                 JOIN library.user_track_ref u ON u.user_track_ref_id=e.user_track_ref_id
                 WHERE p.owner_user_id=:owner AND u.user_id=:owner""",
+            # Selecting or dismissing a recommendation is not a rating. Keep existing
+            # v1 signals intact: they carry no provenance for inferring a card action.
             "tastes": f"""SELECT t.record_id AS id,t.updated_at AS time,
                 t.user_track_ref_id AS track_id,'TASTE' AS kind,
                 jsonb_build_object('interaction',t.interaction,'weight',t.weight) AS document
@@ -1083,18 +1085,7 @@ class PortableAccountDataService:
                 FROM library.listening_event e WHERE e.user_id=:owner AND
                     (e.explicit_feedback<>'NONE' OR e.excluded_from_taste
                     OR ((e.completion_ratio>=0.9 OR e.played_ms BETWEEN 1 AND 29999)
-                    AND {GENERAL_LISTEN}))
-                UNION ALL SELECT i.interaction_id AS id,i.created_at AS time,
-                NULL::uuid AS track_id,'TASTE' AS kind,
-                jsonb_build_object('track_key',i.recording_id::text,
-                    'interaction',CASE WHEN i.payload->>'feedback_type'='SELECTED'
-                        THEN 'LIKE' ELSE 'DISLIKE' END,
-                    'weight',CASE WHEN i.payload->>'feedback_type'='SELECTED'
-                        THEN 1000 ELSE -1000 END) AS document
-                FROM library.user_interaction_event i WHERE i.user_id=:owner
-                    AND i.event_type='RECOMMENDATION_FEEDBACK_RECORDED'
-                    AND i.recording_id IS NOT NULL
-                    AND i.payload->>'feedback_type' IN ('SELECTED','DISMISSED')""",
+                    AND {GENERAL_LISTEN}))""",
         }
         if source not in queries:
             raise ValueError("record source")

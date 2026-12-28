@@ -29,26 +29,36 @@ from autplay.application.recommendations import (
     StaticRecommendationVersionRegistry,
 )
 from autplay.application.sona_shadow import recommendation_ranking_document
+from autplay.application.sync import SyncService, _aggregate, _server_event
 from autplay.domain.recommendations import JsonValue, RecommendationQuery, RecommendationSurface
 from autplay.domain.training_consent import TrainingConsentEvidenceError
+from psycopg import Connection
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from .conftest import DatabaseHarness
 from .test_adaptive_recommendation_runtime import _recording
+from .test_core_invariants import (
+    _append_applied_auto_match,
+    _insert_recording,
+    _insert_user,
+    _insert_user_track_ref,
+    _prepare_active_policy,
+)
 from .test_recommendation_runtime import _seed_many_candidates, _vault_recording
 from .test_social_s1c import _principal
+from .test_sync_runtime import _bind, _event, _rehash
 from .test_training_consent import PairingHarness, command, service
 from .test_training_consent import base_pair as base_pair
 from .test_training_consent import pair as pair
 
 
 def _runtime(
-    pair: PairingHarness, *, enabled: bool = True
+    pair: PairingHarness, *, enabled: bool = True, history_start: datetime | None = None
 ) -> tuple[RecommendationService, SqlAlchemySonaNativeCapture]:
     sessions = sessionmaker(pair.engine, expire_on_commit=False)
-    capture = SqlAlchemySonaNativeCapture(service(pair))
+    capture = SqlAlchemySonaNativeCapture(service(pair), history_start=history_start)
     runtime = SqlAlchemyRecommendationRuntime(sessions, native_capture=capture if enabled else None)
     return RecommendationService(
         snapshots=runtime,
@@ -108,12 +118,18 @@ def _fact(
                     occurred_at=datetime.now(UTC),
                     apply_status="APPLIED",
                     request_hash=b"s" * 32,
+                    terminal_ack={
+                        "event_id": str(identifier),
+                        "device_sequence": sequence,
+                        "outcome": "APPLIED",
+                        "aggregate_server_id": str(identifier),
+                    },
                 )
             )
     return identifier
 
 
-def test_preference_capture_uses_owner_scoped_server_reference(pair: PairingHarness) -> None:
+def test_current_reference_cannot_repair_a_missing_preference_binding(pair: PairingHarness) -> None:
     owner = pair.actor.user_id
     local, server, foreign = uuid4(), uuid4(), uuid4()
     with Session(pair.engine) as session, session.begin():
@@ -145,12 +161,7 @@ def test_preference_capture_uses_owner_scoped_server_reference(pair: PairingHarn
         for document in documents:
             # Binding alone cannot replace a missing inbox event.
             assert document["provenance_matches"] is False
-            explicit_id = document["payload"].get("server_user_track_ref_id")
-            binding = document["preference_binding"]
-            if explicit_id in (str(server), None):
-                assert binding["user_track_ref_id"] == (explicit_id or str(local))
-            else:
-                assert binding is None
+            assert document["preference_binding"] is None
 
 
 def _documents(pair: PairingHarness) -> list[dict[str, Any]]:
@@ -176,6 +187,8 @@ def test_original_inputs_and_all_surfaces_are_collected(
     response = recommendations.recommend(RecommendationQuery(pair.actor.user_id, surface, limit=3))
     [document] = _documents(pair)
     assert document["collection_status"] == "COLLECTED"
+    assert document["schema"] == "AUTPLAY_P11_NATIVE_COLLECTION_V2"
+    assert "history_scope" not in document
     assert document["surface"] == surface.value
     assert document["quality_eligible"] is False
     assert document["candidate_count"] == 1
@@ -188,6 +201,9 @@ def test_original_inputs_and_all_surfaces_are_collected(
     # This fixture has a Vault copy only: offline P11 correctly excludes it.
     expected = [] if surface is RecommendationSurface.OFFLINE_PACK else [recording]
     assert [item.recording_id for item in response.items] == expected
+    assert [score["recording_id"] for score in document["candidate_scores"]] == [
+        str(item) for item in expected
+    ]
     assert document["source_facts"][0]["event_id"] == str(event_id)
     assert (
         recommendations.exact_replay(
@@ -196,6 +212,124 @@ def test_original_inputs_and_all_surfaces_are_collected(
         == response.items
     )
     assert len(_documents(pair)) == 1
+
+
+def test_history_start_is_inclusive_and_never_rewrites_prior_facts(pair: PairingHarness) -> None:
+    service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    prior = _fact(pair, proven=False)
+    current = _fact(pair, sequence=2)
+    with Session(pair.engine) as db, db.begin():
+        start: datetime = db.execute(text("SELECT date_trunc('second', now())")).scalar_one()
+        db.execute(
+            text("UPDATE sync.sync_event SET created_at=:ts WHERE event_id=:event"),
+            [
+                {"ts": start - timedelta(microseconds=1), "event": prior},
+                {"ts": start, "event": current},
+            ],
+        )
+    query = RecommendationQuery(pair.actor.user_id, RecommendationSurface.HOME)
+    future, _ = _runtime(pair, history_start=start + timedelta(days=1))
+    future.recommend(query)
+    [original] = _documents(pair)
+    assert "history_scope" not in original
+    assert original["collection_status"] == "SOURCE_PROVENANCE_GAP"
+    assert len(original["source_facts"]) == 2
+    scoped, _ = _runtime(pair, history_start=start)
+    scoped.recommend(query)
+    docs = _documents(pair)
+    assert original in docs
+    [document] = [doc for doc in docs if "history_scope" in doc]
+    assert document["history_scope"] == {
+        "policy": "SERVER_ACCEPTANCE_UTC_V1",
+        "start_utc": start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "prior_sync": 1,
+        "prior_portable": 0,
+    }
+    assert document["admission_blocker"] == "SCOPED_HISTORY_REVIEW_REQUIRED"
+    assert document["quality_eligible"] is False
+    assert document["collection_status"] == "COLLECTED"
+    assert [fact["event_id"] for fact in document["source_facts"]] == [str(current)]
+    assert document["ranking"] == original["ranking"]
+    with Session(pair.engine) as session:
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        report = audit_native_dataset(
+            session,
+            consent=service(pair),
+            history=pair.consent_ledger.read(),
+            train_end_ms=1,
+            validation_end_ms=2,
+        )
+    assert report["capture_count"] == 2
+    assert report["capture_decode_rejections"] == {}
+    counts = report["rejection_counts"]
+    assert isinstance(counts, dict) and counts["SCOPED_HISTORY_REVIEW_REQUIRED"] == 1
+    assert report["training_started"] is False
+
+
+def test_preference_binding_is_server_only_and_survives_ref_deletion(
+    pair: PairingHarness, database_connection: Connection[Any]
+) -> None:
+    service(pair).decide(pair.actor, command(pair, "GRANTED"))
+    owner = pair.actor.user_id
+    recording = _track(pair)
+    db = database_connection
+    ref = _insert_user_track_ref(db, owner)
+    matcher, calibrator, threshold = _prepare_active_policy(db, _insert_user(db, role="OWNER"))
+    _append_applied_auto_match(
+        db,
+        user_id=owner,
+        user_track_ref_id=ref,
+        selected_recording_id=recording,
+        second_recording_id=_insert_recording(db, "other"),
+        matcher=matcher,
+        calibrator=calibrator,
+        threshold=threshold,
+    )
+    db.commit()
+    sync = SyncService(pair.engine, cursor_secret=b"test-only-sync-secret-with-32-bytes")
+    binding = _bind(sync, pair.actor, uuid4())
+
+    def push(sequence: int, **extra: str) -> dict[str, Any]:
+        event = _event(
+            pair.actor,
+            uuid4(),
+            sequence,
+            "USER_TRACK_PREFERENCE_SET",
+            "USER_TRACK_PREFERENCE",
+            {
+                "local_user_track_ref_id": str(ref),
+                "preference": "LIKED",
+                "excluded_from_taste": False,
+                **extra,
+            },
+        )
+        event["server_profile_id"] = binding["server_profile_id"]
+        _rehash(event)
+        ack: dict[str, Any] = sync.push(pair.actor, {**binding, "events": [event]}, uuid4())[
+            "acks"
+        ][0]
+        return ack
+
+    assert push(1, accepted_recording_id=str(recording))["outcome"] == "REJECTED"
+    ack = push(2)
+    assert ack["outcome"] == "APPLIED"
+    with Session(pair.engine) as session, session.begin():
+        row = session.query(SyncEventRow).filter_by(event_id=UUID(ack["event_id"])).one()
+        assert "accepted_recording_id" not in _server_event(row)["payload"]
+        assert "accepted_recording_id" not in _aggregate(row)["payload"]
+        assert isinstance(row.payload, dict)
+        assert row.payload["accepted_recording_id"] == str(recording)
+        reference = session.get(UserTrackRefRow, ref)
+        assert reference is not None
+        reference.deleted_at = datetime.now(UTC)
+    recommendations, _ = _runtime(pair)
+    recommendations.recommend(RecommendationQuery(owner, RecommendationSurface.HOME))
+    [document] = _documents(pair)
+    [fact] = document["source_facts"]
+    assert fact["provenance_matches"] is True
+    assert fact["command_receipt"]["ack"] == ack
+    assert fact["preference_binding"]["recording_id"] == str(recording)
+    assert fact["preference_binding"]["user_track_ref_id"] == str(ref)
 
 
 @pytest.mark.parametrize("decision", [None, "DENIED", "WITHDRAWN"])

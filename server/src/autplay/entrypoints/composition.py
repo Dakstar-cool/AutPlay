@@ -1032,7 +1032,14 @@ def build_recommendation_service(
         consent = build_training_consent_service(settings, engine)
         if consent is None:
             raise ValueError("native capture requires shared training consent authority")
-        capture = SqlAlchemySonaNativeCapture(consent)
+        capture = SqlAlchemySonaNativeCapture(
+            consent,
+            history_start=(
+                datetime.fromisoformat(settings.native_history_start_utc)
+                if settings.native_history_start_utc is not None
+                else None
+            ),
+        )
     runtime = SqlAlchemyRecommendationRuntime(
         sessions, native_capture=capture, snapshot_policy_version="6"
     )

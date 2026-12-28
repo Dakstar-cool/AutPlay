@@ -903,8 +903,15 @@ class SyncService:
             else event["payload"]
         )
         if isinstance(row, UserTrackPreferenceRow) and operation == "UPSERT":
+            # Freeze the owner-verified identity at acceptance, before a library rebind.
+            reference = session.get(UserTrackRefRow, row.user_track_ref_id)
+            if reference is None or reference.user_id != principal.user_id:
+                raise ValueError("preference reference lost")
             published_payload = {
                 **published_payload,
+                "accepted_recording_id": str(reference.recording_id)
+                if reference.recording_id
+                else None,
                 "server_user_track_ref_id": str(row.user_track_ref_id),
                 "rating": row.rating,
                 "liked_at_ms": row.liked_at_ms,
@@ -1157,6 +1164,8 @@ class SyncService:
                 row.row_version += 1
             return row, "UPSERT", ()
         if kind == "USER_TRACK_PREFERENCE_SET":
+            if "accepted_recording_id" in payload:
+                raise ValueError("reserved preference field")
             ref_id = _resolve_track_ref(session, principal, event).user_track_ref_id
             preference = _enum(payload, "preference", {"NEUTRAL", "LIKED", "DISLIKED"})
             excluded_from_taste = _boolean(payload, "excluded_from_taste")
@@ -2055,6 +2064,17 @@ def _duplicate(ack: Any, event: dict[str, Any]) -> dict[str, Any]:
     return duplicate
 
 
+def _client_payload(row: SyncEventRow) -> object:
+    # The accepted binding is server-side provenance, outside the sync wire contract.
+    if (
+        row.event_type == "USER_TRACK_PREFERENCE_SET"
+        and isinstance(row.payload, dict)
+        and "accepted_recording_id" in row.payload
+    ):
+        return {key: value for key, value in row.payload.items() if key != "accepted_recording_id"}
+    return row.payload
+
+
 def _server_event(
     row: SyncEventRow,
     tombstone: TombstoneRow | None = None,
@@ -2071,7 +2091,7 @@ def _server_event(
         "aggregate_server_id": str(row.aggregate_id),
         "server_row_version": row.server_row_version,
         "operation": row.operation,
-        "payload": row.payload,
+        "payload": _client_payload(row),
         "created_at": _iso(row.created_at),
     }
     if (
@@ -2096,7 +2116,7 @@ def _aggregate(row: SyncEventRow) -> dict[str, Any]:
         "aggregate_type": row.aggregate_type,
         "aggregate_server_id": str(row.aggregate_id),
         "server_row_version": row.server_row_version or 1,
-        "payload": row.payload,
+        "payload": _client_payload(row),
     }
 
 

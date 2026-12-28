@@ -16,6 +16,7 @@ from autplay.application.adaptive_recommendations import canonical_sha256
 from autplay.application.recommendations import (
     RecommendationPipelineRunner,
     baseline_pipeline_definition,
+    candidate_scores_document,
     recommendation_availability_snapshot_document,
     recommendation_input_snapshot_document,
     recommendation_policy_snapshot_document,
@@ -64,6 +65,7 @@ def capture(
     policy_version: str = "1",
     pipeline_version: str | None = None,
     seed: int = 0,
+    collection_v2: bool = False,
 ) -> NativeCaptureRow:
     created = START + timedelta(days=days)
     tracks = tuple(
@@ -139,6 +141,11 @@ def capture(
         "candidate_policy_cap": recommendation_snapshot_limit(policy_version),
         "source_fact_cap": 10000,
     }
+    if collection_v2:
+        doc["schema"] = "AUTPLAY_P11_NATIVE_COLLECTION_V2"
+        doc["candidate_scores"] = candidate_scores_document(
+            RecommendationPipelineRunner().candidate_pool(query, baseline, pipeline)
+        )
     payload = rfc8785.dumps(doc)
     return NativeCaptureRow(
         UUID(int=number),
@@ -153,6 +160,55 @@ def capture(
 
 def decode(row: NativeCaptureRow) -> NativeCapture:
     return decode_native_capture(row, current_revision=1, now=NOW)
+
+
+def test_v2_scores_are_checked_even_when_the_payload_hash_matches() -> None:
+    row = capture([], collection_v2=True, policy_version="6", pipeline_version="5")
+    assert not decode(row).blockers
+    doc = json.loads(row.payload)
+    doc["candidate_scores"][0]["score"] += 1
+    payload = rfc8785.dumps(doc)
+    with pytest.raises(CaptureRejected, match="CANDIDATE_SCORES_MISMATCH"):
+        decode(replace(row, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+
+def test_scoped_v2_history_is_not_used_to_label_an_older_v1_request() -> None:
+    first = capture([])
+    later = capture(facts_for(first), number=10, days=1, collection_v2=True)
+    doc = json.loads(later.payload)
+    doc["admission_blocker"] = "SCOPED_HISTORY_REVIEW_REQUIRED"
+    doc["history_scope"] = {
+        "start_utc": START.isoformat().replace("+00:00", "Z"),
+        "prior_sync": 0,
+        "prior_portable": 0,
+        "policy": "SERVER_ACCEPTANCE_UTC_V1",
+    }
+
+    def replay() -> NativeCapture:
+        payload = rfc8785.dumps(doc)
+        return decode(replace(later, payload=payload, payload_sha256=sha256(payload).hexdigest()))
+
+    with pytest.raises(CaptureRejected, match="COMMAND_RECEIPT_MISMATCH"):
+        replay()
+    for fact in doc["source_facts"]:
+        fact["command_receipt"] = {
+            "request_sha256": fact["source_request_sha256"],
+            "ack": {
+                "event_id": fact["event_id"],
+                "device_sequence": fact["device_sequence"],
+                "outcome": "APPLIED",
+                "aggregate_server_id": fact["aggregate_id"],
+            },
+        }
+    scoped = replay()
+    assert scoped.blockers == ("SCOPED_HISTORY_REVIEW_REQUIRED",)
+    cases, _ = build_native_training_cases(
+        [decode(first), scoped], train_end_ms=TRAIN_END, validation_end_ms=VALIDATION_END
+    )
+    assert not cases
+    doc["history_scope"]["start_utc"] = later.created_at.isoformat().replace("+00:00", "Z")
+    with pytest.raises(CaptureRejected, match="FACT_OUTSIDE_HISTORY_SCOPE"):
+        replay()
 
 
 def test_v2_native_capture_replays_owner_verified_provisional_universe() -> None:

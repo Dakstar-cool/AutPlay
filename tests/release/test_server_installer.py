@@ -177,6 +177,7 @@ def test_release_overlay_is_last_in_installer_compose_order() -> None:
         assert "AUTPLAY_INSTALLER_DISPATCH_PROFILE" in script
         assert "sona-static-v1" in script
         assert script.index("compose.dispatch-b.yaml") < script.index("compose.release.yaml")
+        assert "compose.r15-capture.yaml" not in script
         if script_name.startswith("server-control"):
             assert "AUTPLAY_RELEASE_TAG" in script
             assert "AUTPLAY_SOURCE_COMMIT" in script
@@ -226,8 +227,14 @@ def test_release_packager_emits_both_apks_and_the_server_installer() -> None:
     assert "installer.zip" in packager
     assert "compose.public-edge.yaml" in packager
     assert "compose.discogs.yaml" in packager
+    assert "compose.r15-capture.yaml" in packager
     installer_copy_loop = packager.split("foreach ($composeInput in @(", 1)[1]
-    for overlay in ("$composeDiscogs,", "$composeDispatchB,", "$composeDispatchMetadataB,"):
+    for overlay in (
+        "$composeDiscogs,",
+        "$composeDispatchB,",
+        "$composeDispatchMetadataB,",
+        "$composeR15Capture,",
+    ):
         assert overlay in installer_copy_loop.split("))", 1)[0]
     assert "Caddyfile.public-edge" in packager
     assert "RELEASE_NOTES_$releaseVersion.md" in packager
