@@ -22,8 +22,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, access, device, self, sync, history]
+        shard: [core, access, device, self, sync, history, media, concurrency]
     runs-on: ubuntu-24.04
+    env:
+      SERVER_SHARD: ${{ matrix.shard }}
     # D1/B1 history and migration qualification runs the complete PostgreSQL suite.
     timeout-minutes: 120
     steps:
@@ -42,15 +44,16 @@ jobs:
             uv.lock
             server/uv.lock
 
-      - name: Install pinned Playwright Chromium
-        run: uv run --project server --frozen playwright install --with-deps chromium
+      - name: Install pinned Playwright Chromium for browser tests
+        run: |
+          if [[ "$SERVER_SHARD" == core ]]; then
+            uv run --project server --frozen playwright install --with-deps chromium
+          fi
 
       - name: Install pinned ffmpeg and ffprobe
         run: bash scripts/install-ci-ffmpeg.sh
 
       - name: Run server checks for this shard
-        env:
-          SERVER_SHARD: ${{ matrix.shard }}
         run: bash scripts/check.sh --server-shard "$SERVER_SHARD"
 
   server-linux:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -67,16 +68,25 @@ def test_pending_requests_refresh_preserve_names_and_submit_under_csp(tmp_path: 
             )
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.goto(f"{origin}/admin/connection-requests?lang=ru")
+            now = datetime.now(UTC)
+            page.clock.install(time=now - timedelta(minutes=1))
+            page.clock.pause_at(now)
+            pending_url = f"{origin}/admin/connection-requests?lang=ru"
+            page.goto(pending_url)
             assert page.locator(".pending-device").count() == 0
             admission.visible = True
+            with page.expect_response(pending_url) as refresh:
+                page.clock.run_for(5_000)
+            assert refresh.value.status == 200
             name = page.locator('input[name="device_name"]')
-            name.wait_for(state="visible", timeout=12000)
+            name.wait_for(state="visible")
             name.fill("Kitchen phone")
             page.evaluate("document.activeElement.blur()")
             before_edit = admission.reads
-            page.wait_for_timeout(5500)
-            assert admission.reads == before_edit
+            # A request could be in flight before the server-side counter increments.
+            requests: list[str] = []
+            page.on("request", lambda request: requests.append(request.url))
+            page.clock.run_for(5_500)
             assert name.input_value() == "Kitchen phone"
             assert page.locator('input[name="review_locator"]').count() == 0
             for width in (1440, 390):
@@ -85,6 +95,9 @@ def test_pending_requests_refresh_preserve_names_and_submit_under_csp(tmp_path: 
                     "document.documentElement.scrollWidth === document.documentElement.clientWidth"
                 )
                 page.screenshot(path=evidence / f"pending-devices-ru-{width}.png", full_page=True)
+            assert pending_url not in requests
+            assert admission.reads == before_edit
+            page.clock.resume()
             with page.expect_response(lambda response: response.request.method == "POST") as posted:
                 page.locator('.pending-device button[type="submit"]').first.click()
             assert posted.value.status == 303, (page.url, posted.value.status, admission.calls)

@@ -9,12 +9,19 @@ from pathlib import Path
 import pytest
 
 POSTGRESQL_TESTS = Path(__file__).parent / "postgresql"
-CI_SHARDS = ("core", "access", "device", "self", "sync", "history")
-ACCESS_PREFIXES = (
-    "test_portable_",
-    "test_public_access_",
+CI_SHARDS = ("core", "access", "device", "self", "sync", "history", "media", "concurrency")
+MEDIA_PREFIXES = (
+    "test_catalog_",
+    "test_discovery_",
+    "test_dispatch_",
+    "test_ingest_",
+    "test_internet_",
     "test_media_source",
+    "test_metadata",
+    "test_provider_",
     "test_resource_",
+    "test_track_",
+    "test_upload_",
     "test_vault_",
 )
 
@@ -39,17 +46,20 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def _ci_shard(path: Path) -> str:
     """Keep whole files together and spread the slowest PostgreSQL suites across runners."""
     name = path.name
-    if path.parent != POSTGRESQL_TESTS or name.endswith("_browser.py"):
+    # Only core installs Chromium. Keep browser tests ahead of all prefix matches.
+    if path.parent != POSTGRESQL_TESTS or name.endswith(("_browser.py", "_playwright.py")):
         return "core"
-    if name in {
-        "test_sync_binding_v2.py",
-        "test_sync_binding_v2_deletion_history.py",
-        "test_sync_binding_v2_protocol.py",
-    }:
+    if name in {"test_sync_binding_v2_concurrency.py", "test_device_self_v2_authority_recheck.py"}:
+        return "concurrency"
+    if name == "test_sync_binding_v2_deletion_history.py":
         return "history"
     if name.startswith("test_sync_binding_v2"):
         return "sync"
-    if name == "test_device_admission_v2.py" or name.startswith(ACCESS_PREFIXES):
+    if name.startswith(MEDIA_PREFIXES):
+        return "media"
+    if name == "test_device_admission_v2.py" or name.startswith(
+        ("test_portable_", "test_public_access_")
+    ):
         return "access"
     if name.startswith(("test_device_self_", "test_device_recovery_")):
         return "self"

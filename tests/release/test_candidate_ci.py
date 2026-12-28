@@ -78,6 +78,8 @@ def test_reuses_only_verified_attempts_between_two_snapshots() -> None:
             "Server tests / Linux / self",
             "Server tests / Linux / sync",
             "Server tests / Linux / history",
+            "Server tests / Linux / media",
+            "Server tests / Linux / concurrency",
             "Server / Linux",
         },
         "ci-acquisition.yml": {"Acquisition / Linux"},
@@ -127,12 +129,17 @@ def test_rejects_missing_job_even_when_count_matches(file: str, missing: str) ->
 
 
 @pytest.mark.parametrize(
-    ("name", "missing"),
-    [(job, step) for job, steps in ci.REQUIRED["ci-android.yml"].items() for step in steps],
+    ("file", "name", "missing"),
+    [
+        (file, job, step)
+        for file in MATRIX_WORKFLOWS
+        for job, steps in ci.REQUIRED[file].items()
+        for step in steps
+    ],
 )
-def test_rejects_missing_android_step_in_successful_job(name: str, missing: str) -> None:
+def test_rejects_missing_step_in_successful_job(file: str, name: str, missing: str) -> None:
     api = Actions()
-    jobs = api.by_workflow["ci-android.yml"]["jobs"]
+    jobs = api.by_workflow[file]["jobs"]
     job = next(item for item in jobs if item["name"] == name)
     job["steps"] = [step for step in job["steps"] if step["name"] != missing]
     with pytest.raises(ValueError, match="Unverified job or test step"):

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: bash scripts/check.sh [--android-only|--android-shard {debug|release}|--server-only|--server-shard {core|access|device|self|sync|history}]" >&2
+  echo "usage: bash scripts/check.sh [--android-only|--android-shard {debug|release}|--server-only|--server-shard {core|access|device|self|sync|history|media|concurrency}]" >&2
   exit 2
 }
 
@@ -21,7 +21,7 @@ case "$mode" in
   --server-shard)
     [[ $# -eq 2 ]] || usage
     case "$shard" in
-      core|access|device|self|sync|history) ;;
+      core|access|device|self|sync|history|media|concurrency) ;;
       *) usage ;;
     esac
     ;;
