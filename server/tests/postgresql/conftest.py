@@ -144,7 +144,8 @@ class DatabaseHarness:
         """Build an Alembic config without writing a machine-local URL to disk."""
         if not ALEMBIC_CONFIG_PATH.is_file():
             raise RuntimeError(f"missing Alembic configuration: {ALEMBIC_CONFIG_PATH}")
-        config = Config(str(ALEMBIC_CONFIG_PATH))
+        # In-process migrations must preserve pytest capture and the application's loggers.
+        config = Config(str(ALEMBIC_CONFIG_PATH), attributes={"configure_logger": False})
         config.set_main_option(
             "sqlalchemy.url", self.database_url(database_name).replace("%", "%%")
         )

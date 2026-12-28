@@ -4,20 +4,18 @@
 <input type="hidden" name="operation_id" value="{{ operation }}">
 <input type="hidden" name="expected_global_revision" value="{{ view.policy.global_revision }}">
 {% endmacro %}
+{% block head %}{% if not view.target and view.dispatch is defined and view.dispatch %}<script src="/admin/static/dispatch-status-v1.js" defer></script>{% endif %}{% endblock %}
 {% block content %}
 <header class="page-heading"><div><h1>{{ t("nav_quotas") }}{% if view.target %}: {{ view.target.display_name }}{% endif %}</h1><p class="page-summary">{{ t("quota_intro") }}</p></div></header>
 {% if view.target %}<p><a href="/admin/quotas?lang={{ locale }}">{{ t("quota_back") }}</a></p>{% endif %}
-<section aria-labelledby="usage-title">
-  <h2 id="usage-title">{{ t("quota_usage") }}</h2>
-  <dl class="facts">
-    <div><dt>{{ t("quota_devices") }}</dt><dd>{{ format_count(view.usage.devices) }}{% if view.target %} / {{ format_count(view.policy.effective.devices) }}{% endif %}</dd></div>
-    {% for name in ("playbacks", "transfers") %}
-    <div><dt>{{ t("quota_" ~ name) }}</dt><dd>{{ format_count(view.usage|attr(name)) }} / {% if view.target %}{{ format_count(view.policy.effective|attr(name)) }}{% elif (view.policy|attr("global_" ~ name)) is not none %}{{ format_count(view.policy|attr("global_" ~ name)) }}{% else %}{{ t("quota_unconfigured") }}{% endif %}</dd></div>
-    <div><dt>{{ t("quota_waiting_" ~ name) }}</dt><dd>{{ format_count(view.usage|attr("waiting_" ~ name)) }}</dd></div>
-    {% endfor %}
-  </dl>
-  <p>{{ t("quota_draining") }}</p>
-</section>
+{% if not view.target and view.dispatch is defined and view.dispatch %}
+<div data-dispatch-refresh="/admin/quotas?lang={{ locale }}&amp;fragment=dispatch" data-stale="{{ t('dispatch_stale') }}" data-reopen="{{ t('dispatch_reopen') }}">
+  <p class="notice" role="status" data-dispatch-notice hidden></p>
+  <div data-dispatch-readings>{% include "quota_readings.html" %}</div>
+</div>
+{% else %}
+{% include "quota_readings.html" %}
+{% endif %}
 <section class="section-card" aria-labelledby="limits-title">
   <h2 id="limits-title">{{ t("quota_override" if view.target else "quota_defaults") }}</h2>
   <p>{{ t("quota_inheritance" if view.target else "quota_defaults_intro") }}</p>

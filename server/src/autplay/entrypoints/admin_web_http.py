@@ -15,6 +15,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 
 from autplay.application.backup_control import BackupControlService
+from autplay.application.follow_admin import FollowAdmin
+from autplay.application.follow_policy import FollowPolicy
 from autplay.application.sona_collection import SonaCollectionService
 from autplay.application.vault_name_jobs import VaultNameJobs
 from autplay.application.web_admin import LoginChallenge
@@ -45,6 +47,7 @@ from autplay.runtime.web_security import (
     require_exact_origin,
     source_rate_key,
 )
+from autplay.web.job_selection import parse_selection, sign_selection
 from autplay.web.presentation import (
     NavigationItem,
     api_traffic_context,
@@ -80,6 +83,7 @@ class AdminViewsHttp(Protocol):
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        hide_completed: bool = False,
     ) -> AdminPage: ...
     def status(self, actor: WebActor, surface: str) -> object: ...
 
@@ -88,6 +92,7 @@ class AdminCommandsHttp(Protocol):
     """Narrow command surface; the HTTP adapter never accesses persistence directly."""
 
     def cancel_enrollment_invitation(self, command: AdminCommand) -> dict[str, object]: ...
+    def job_selection(self, command: AdminCommand) -> dict[str, object]: ...
     def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]: ...
     def revoke_android_device(self, command: AdminCommand) -> dict[str, object]: ...
     def revoke_android_session(self, command: AdminCommand) -> dict[str, object]: ...
@@ -252,6 +257,7 @@ def create_admin_web_router(
     acquisition_enabled: bool = False,
     discovery_automation_enabled: bool = False,
     sona_collection: SonaCollectionService | None = None,
+    follow_admin: FollowAdmin | None = None,
     name_jobs: VaultNameJobs | None = None,
     device_admission: DeviceAdmissionWebHttp | None = None,
     passkeys_enabled: bool = False,
@@ -272,6 +278,7 @@ def create_admin_web_router(
             surface,
             discovery_enabled=discovery_enabled,
             acquisition_enabled=acquisition_enabled,
+            artist_releases_enabled=follow_admin is not None,
             discovery_automation_enabled=discovery_automation_enabled,
             passkeys_enabled=passkeys_enabled,
             users_enabled=users_enabled and actor.role is AccountRole.OWNER,
@@ -284,6 +291,8 @@ def create_admin_web_router(
             request.headers.get("accept-language") if request is not None else None,
         )
         path = request.url.path if request is not None else "/admin/"
+        if template == "job_selection.html":
+            path = "/admin/jobs"
         base = {
             "page_title": "Admin",
             "authenticated": False,
@@ -337,6 +346,10 @@ def create_admin_web_router(
     @router.get("/static/pending-devices-v1.js")
     def static_pending_devices() -> Response:
         return javascript("pending-devices-v1.js")
+
+    @router.get("/static/dispatch-status-v1.js")
+    def static_dispatch_status() -> Response:
+        return javascript("dispatch-status-v1.js")
 
     @router.get("/static/dashboard-health-v1.js")
     def static_dashboard_health() -> Response:
@@ -753,6 +766,115 @@ def create_admin_web_router(
             value = apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
             cookies.clear_session(value)
             return value
+
+    def release_page(
+        request: Request,
+        authenticated: AuthenticatedWebSession,
+        *,
+        before: UUID | None = None,
+        notice: str | None = None,
+        status: int = 200,
+    ) -> Response:
+        if follow_admin is None:
+            return admission_unavailable()
+        try:
+            page = follow_admin.page(authenticated.actor, before)
+        except WebAdminError as exc:
+            if exc.code == "follow_page_expired":
+                return release_page(request, authenticated, notice=exc.code)
+            return error("forbidden", 403)
+        except ValueError:
+            return error("forbidden", 403)
+        value = response(
+            render(
+                "artist_releases.html",
+                request,
+                authenticated=True,
+                navigation=admin_navigation("artist-releases", authenticated.actor),
+                page=page,
+                notice=notice,
+                older=before is not None,
+                csrf_token=encode_request_integrity_token(authenticated.csrf),
+                operation_id=str(uuid4()),
+            ),
+            status,
+        )
+        if authenticated.rotated_bearer is not None:
+            cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
+        return value
+
+    @router.get("/artist-releases")
+    def artist_releases(request: Request) -> Response:
+        if follow_admin is None:
+            return admission_unavailable()
+        authenticated = admission_safe_get(request)
+        if isinstance(authenticated, Response):
+            return authenticated
+        cursor = request.query_params.get("before")
+        try:
+            before = UUID(cursor) if cursor is not None else None
+        except ValueError:
+            return error("request_validation_failed", 400)
+        return release_page(request, authenticated, before=before)
+
+    @router.post("/artist-releases")
+    async def set_artist_releases(request: Request) -> Response:
+        if follow_admin is None:
+            return admission_unavailable()
+        try:
+            require_exact_origin(request.scope, origin)
+            form = parse_urlencoded_form(
+                request.headers.get("content-type"),
+                await request.body(),
+                allowed_fields=frozenset(
+                    {
+                        "csrf_token",
+                        "operation_id",
+                        "revision",
+                        "provider",
+                        "enabled",
+                        "include_guests",
+                        "include_reissues",
+                    }
+                ),
+            )
+            operation = UUID(form["operation_id"])
+            authenticated = web.authenticate(
+                request.cookies.get(cookies.session_name, "").encode(), mutation=True
+            )
+            web.validate_csrf(
+                authenticated.actor, decode_request_integrity_token(form["csrf_token"]), operation
+            )
+        except ValueError, WebAdminError:
+            return error("admin_command_unavailable", 403)
+        options = {"on": True, "off": False}
+        try:
+            change = FollowPolicy(
+                enabled=options[form["enabled"]],
+                include_guests=options[form["include_guests"]],
+                include_reissues=options[form["include_reissues"]],
+                provider=form["provider"],
+                revision=int(form["revision"]),
+            )
+            await run_in_threadpool(
+                follow_admin.save,
+                authenticated.actor,
+                operation,
+                canonical_form_request_hash("POST", request.url.path, form),
+                change,
+            )
+        except KeyError, ValueError:
+            return error("request_validation_failed", 422)
+        except WebAdminError as exc:
+            if exc.code in ("follow_conflict", "follow_invalid"):
+                return release_page(
+                    request,
+                    authenticated,
+                    notice=exc.code,
+                    status=409 if exc.code == "follow_conflict" else 422,
+                )
+            return error("forbidden", 403)
+        return release_page(request, authenticated, notice="follow_saved")
 
     schedule_zone = timezone(timedelta(hours=3))
 
@@ -1279,6 +1401,58 @@ def create_admin_web_router(
             cookies.set_session(value, authenticated.rotated_bearer.decode(), max_age=1800)
         return value
 
+    @router.post("/jobs/selection")
+    async def job_selection(request: Request) -> Response:
+        try:
+            require_exact_origin(request.scope, origin)
+            authenticated = web.authenticate(
+                request.cookies.get(cookies.session_name, "").encode(), mutation=True
+            )
+            actor = authenticated.actor
+            if actor.role not in (AccountRole.OWNER, AccountRole.ADMIN):
+                return error("forbidden", 403)
+            command, csrf = parse_selection(
+                request.headers.get("content-type"), await request.body(), actor, source_secret
+            )
+            web.validate_csrf(actor, csrf, command.operation_id)
+            result = await run_in_threadpool(commands.job_selection, command)
+            selection = command.selection
+            assert selection is not None
+            if selection.digest is None:
+                digest = str(result["digest"])
+                return response(
+                    render(
+                        "job_selection.html",
+                        request,
+                        authenticated=True,
+                        navigation=admin_navigation("jobs", actor),
+                        csrf_token=encode_request_integrity_token(csrf),
+                        operation_id=command.operation_id,
+                        selection=selection,
+                        counts=result,
+                        proof=sign_selection(
+                            source_secret, actor, command.operation_id, selection, digest
+                        ),
+                    )
+                )
+            locale = resolve_locale(
+                request.query_params.get("lang"), request.headers.get("accept-language")
+            )
+            return apply_admin_security_headers(
+                RedirectResponse(
+                    "/admin/jobs?" + urlencode({"lang": locale, "applied": selection.mode}),
+                    status_code=303,
+                )
+            )
+        except ValueError:
+            return response(render("job_selection.html", request, problem="job_bad_selection"), 400)
+        except WebAdminError as exc:
+            if exc.code == "operation_conflict":
+                return response(render("job_selection.html", request, problem="job_outdated"), 409)
+            return error("forbidden", 403)
+        except SQLAlchemyError:
+            return error("database_unavailable", 503, retry_after=3)
+
     @router.get("/{surface}")
     def page(surface: str, request: Request) -> Response:
         try:
@@ -1319,7 +1493,10 @@ def create_admin_web_router(
             else:
                 after = request.query_params.get("after")
                 session_filters = AdminSessionFilters()
-                if surface == "sessions":
+                hide_completed = surface == "jobs" and request.query_params.get("hide") == "1"
+                if hide_completed:
+                    page_value = views.page(actor, surface, after=after, hide_completed=True)
+                elif surface == "sessions":
                     session_filters = AdminSessionFilters(
                         state=request.query_params.get("state", "all"),
                         expires=request.query_params.get("expires", "all"),
@@ -1336,6 +1513,13 @@ def create_admin_web_router(
                         page_value,
                         locale=locale,
                         live=after is None and request.query_params.get("live") == "1",
+                        hide_completed=hide_completed,
+                    )
+                    context.update(
+                        csrf_token=encode_request_integrity_token(authenticated.csrf),
+                        operation_id=uuid4(),
+                        applied=request.query_params.get("applied"),
+                        show_history=acquisition_enabled and actor.role is AccountRole.OWNER,
                     )
                     template = "jobs.html"
                 elif surface == "job-queue":

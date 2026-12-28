@@ -3,36 +3,41 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
-import unicodedata
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .acquisition_policy import album_edit_conflict
+from .acoustic_gate import HitmoCheck, current_check, valid_duration_evidence
+from .acquisition_policy import (
+    MAX_TRACK_SECONDS,
+    album_edit_conflict,
+    track_duration_allowed,
+    track_review_reasons,
+)
 from .download_index import DownloadIndex
-from .edge_silence import trim_download_edges
-from .matching import candidate_matches
+from .matching import candidate_matches, hitmo_match_rank, reference_spelling
 from .models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMiss
 from .normalization import normalize_items
 from .orchestrator import DownloadSession, PlaylistDownloadError
 from .playlist import (
     CATALOGUE_HEADER,
     MAX_IMPORT_BYTES,
+    SHARED_HEADER,
     normalize_numbered_collection,
     parse_playlist,
 )
 from .provider_cache import CachedProvider, ProviderMissCache
 from .providers.base import AcquisitionProvider
+from .publication import configured_owner, stored_receipt
+from .publication import track_key as _key
 from .queue_store import (
     audio_receipt,
     exclusive_lock,
@@ -44,16 +49,6 @@ from .queue_store import (
     write_json,
 )
 from .source_metadata import bounded_source_metadata
-
-
-def _key(item: PlaylistItem) -> str:
-    identity = [
-        " ".join(unicodedata.normalize("NFKC", field or "").casefold().split())
-        for field in (item.artist, item.title, item.album)
-    ]
-    if item.catalogue_id is not None:
-        identity += [item.catalogue_id, str(item.expected_duration_seconds)]
-    return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
 
 
 def _directory(path: Path) -> Path:
@@ -71,14 +66,18 @@ def enqueue(
     *,
     normalize: bool = False,
     normalization_catalog: Path | None = None,
+    auto_durations: bool = False,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any]:
     with input_file.open("rb") as handle:
         payload = handle.read(MAX_IMPORT_BYTES + 1)
-    if normalize and not payload.startswith((CATALOGUE_HEADER + "\n").encode()):
+    if normalize and not payload.startswith(
+        ((CATALOGUE_HEADER + "\n").encode(), (SHARED_HEADER + "\n").encode())
+    ):
         payload, _stats = normalize_numbered_collection(payload)
     parsed = parse_playlist(payload)
     changes: list[dict[str, Any]]
-    if parsed.rows[0].catalogue_id is not None:
+    if parsed.rows[0].pass_id is not None:
         rows, changes = parsed.rows, []
     else:
         rows, changes = normalize_items(parsed.rows, catalog_path=normalization_catalog)
@@ -88,6 +87,8 @@ def enqueue(
             item_data.pop("expected_duration_seconds", None)
         if item_data.get("catalogue_id") is None:
             item_data.pop("catalogue_id", None)
+        if item_data.get("request_id") is None:
+            item_data.pop("request_id", None)
     if not jobs:
         raise PlaylistDownloadError("queue_has_no_valid_tracks")
     root, output = _directory(root), _directory(output)
@@ -102,8 +103,24 @@ def enqueue(
     }
     with exclusive_lock(root / "queue.lock"):
         manifest = root / "queue.json"
-        if manifest.exists():
-            if read_json(manifest, max_bytes=32 * 1024 * 1024) != document:
+        saved = read_json(manifest, max_bytes=32 * 1024 * 1024) if manifest.exists() else None
+        if (saved and saved.get("auto_durations")) or (
+            auto_durations
+            and saved is None
+            and any("expected_duration_seconds" not in j for j in jobs.values())
+        ):
+            from .duration_lookup import enrich
+
+            if saved and (
+                saved.get("playlist_sha256") != document["playlist_sha256"]
+                or not isinstance(saved.get("jobs"), dict)
+                or saved["jobs"].keys() != jobs.keys()
+            ):
+                raise PlaylistDownloadError("queue_input_changed_use_new_queue_directory")
+            enrich(root, jobs, resume=saved is not None, stop=stop)
+            document["auto_durations"] = True
+        if saved is not None:
+            if saved != document:
                 raise PlaylistDownloadError("queue_input_changed_use_new_queue_directory")
         else:
             write_json(manifest, document)
@@ -165,21 +182,34 @@ def queue_status(root: Path) -> dict[str, Any]:
         "duplicates": document["duplicates"],
         "malformed": document["malformed"],
         **counts,
-        "next_retry_unix": next_retry,
+        "next_retry_unix": None if (root / "cancelled").exists() else next_retry,
+        "cancel_requested": (root / "cancelled").exists(),
         "paused": (root / "pause").exists(),
         "imported_to_autplay": False,
     }
 
 
-def _source_matches(item: PlaylistItem, fields: dict[str, Any], duration: object) -> bool:
-    return (
-        fields.get("mb_recording_id", item.catalogue_id) == item.catalogue_id
-        and not album_edit_conflict(fields.get("album"), item.title, item.album)
-        and candidate_matches(
-            {"track": fields.get("title"), "artist": fields.get("artist")},
-            artist=item.artist,
-            title=item.title,
+def _source_matches(
+    item: PlaylistItem, fields: dict[str, Any], duration: object, *, provider: object = None
+) -> bool:
+    artist, title = fields.get("artist"), fields.get("title")
+    if provider == "hitmo":
+        if not isinstance(artist, str) or not isinstance(title, str):
+            return False
+        identity_ok = hitmo_match_rank(item.artist, item.title, artist, title) > 0 or (
+            reference_spelling(item.artist, item.title, artist, title)
         )
+    else:
+        identity_ok = candidate_matches(
+            {"track": title, "artist": artist}, artist=item.artist, title=item.title
+        )
+    return (
+        (
+            item.catalogue_id is None
+            or fields.get("mb_recording_id", item.catalogue_id) == item.catalogue_id
+        )
+        and not album_edit_conflict(fields.get("album"), item.title, item.album)
+        and identity_ok
         and item.expected_duration_seconds is not None
         and isinstance(duration, (int, float))
         and not isinstance(duration, bool)
@@ -192,16 +222,27 @@ def _source_matches(item: PlaylistItem, fields: dict[str, Any], duration: object
 def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[str, dict[str, Any]]:
     document = _load(root)
     output = output if output is not None else Path(document["output"])
-    result = {}
+    result: dict[str, dict[str, Any]] = {}
     for key, raw in document["jobs"].items():
         item = PlaylistItem(**raw)
-        if item.catalogue_id is None or _state(root, key)["state"] != "downloaded":
+        if item.pass_id is None:
             continue
-        # The file/Vault bridge verifies the exact bytes independently before publication.
+        state = _state(root, key)
+        if state["state"] == "needs_review":
+            result[item.pass_id] = {"needs_review": True}
+            continue
+        if state["state"] != "downloaded":
+            continue
+        directory = output / "tracks" / key
         try:
-            receipt = inspect_receipt(output / "tracks" / key, key)
+            stored = stored_receipt(directory, key)
+            receipt = stored or inspect_receipt(directory, key)
         except (OSError, ValueError, PlaylistDownloadError):
+            # A previously completed job with unavailable evidence is not a provider miss.
+            result[item.pass_id] = {"needs_review": True}
             continue
+        if stored:
+            result[item.pass_id] = {"needs_review": True}
         evidence = receipt.get("source_metadata")
         fields = evidence.get("fields") if isinstance(evidence, dict) else None
         if not isinstance(fields, dict):
@@ -209,15 +250,19 @@ def catalogue_pass_receipts(root: Path, *, output: Path | None = None) -> dict[s
         if not all(isinstance(fields.get(name), str) for name in ("title", "artist")):
             continue
         measured = receipt.get("source_duration_seconds", receipt.get("duration_seconds"))
-        if not isinstance(measured, (float, int)) or not _source_matches(item, fields, measured):
+        if not isinstance(measured, (float, int)) or not _source_matches(
+            item, fields, measured, provider=receipt.get("provider")
+        ):
             continue
-        result[item.catalogue_id] = {
+        result[item.pass_id] = {
             "sha256": receipt["sha256"],
             "provider": receipt["provider"],
             "title": fields["title"],
             "artist": fields["artist"],
             "duration_ms": round(measured * 1000),
         }
+        if stored:
+            result[item.pass_id]["stored_in_vault"] = True
     return result
 
 
@@ -233,37 +278,67 @@ class _VerifiedProvider:
     def acquire(self, item: PlaylistItem, output_directory: Path) -> AcquiredArtifact:
         directory = output_directory / self.name
         make_directory(directory)
-        artifact = self.provider.acquire(item, directory)
+        check = (
+            HitmoCheck(allow_alternate=item.pass_id is None and not item.album)
+            if self.name == "hitmo"
+            else None
+        )
+        token = current_check.set(check)
+        try:
+            artifact = self.provider.acquire(item, directory)
+        finally:
+            current_check.reset(token)
         try:
             receipt = audio_receipt(
                 directory,
                 max_bytes=self.max_bytes,
                 expected_seconds=item.expected_duration_seconds
                 or artifact.expected_duration_seconds,
+                **({"decoded_digest": check.decoded} if check and check.decoded else {}),
             )
+            # The provider's own declared duration cannot vouch for a long recording.
+            actual_seconds = float(str(receipt["duration_seconds"]))
+            if actual_seconds > MAX_TRACK_SECONDS:
+                reasons = track_review_reasons(
+                    actual_seconds, item.title, item.album, reference=item.expected_duration_seconds
+                )
+                if reasons:
+                    raise ProviderMiss(self.name, reasons[0])
+            if check and check.evidence is not None:
+                if not item.expected_duration_seconds or not valid_duration_evidence(
+                    check.evidence,
+                    receipt["sha256"],
+                    item.expected_duration_seconds,
+                    float(str(receipt["duration_seconds"])),
+                ):
+                    raise PlaylistDownloadError("queue_reference_duration_mismatch")
+                receipt["duration_evidence"] = check.evidence
             if artifact.provider != self.name or artifact.artifact_ref != (
                 f"sha256:{str(receipt['sha256'])[:12]}"
             ):
                 raise PlaylistDownloadError("queue_provider_artifact_mismatch")
             evidence = bounded_source_metadata(artifact.source_metadata, provider=self.name)
-            if item.catalogue_id is not None:
+            if item.pass_id is not None:
                 fields = evidence.get("fields") if evidence is not None else None
                 duration = receipt["duration_seconds"]
-                if not isinstance(fields, dict) or not _source_matches(item, fields, duration):
+                if not isinstance(fields, dict) or not _source_matches(
+                    item, fields, duration, provider=self.name
+                ):
                     raise ProviderMiss(self.name, "exact_match_not_found")
-            path = directory / str(receipt["filename"])
-            if trim_download_edges(path, self.max_bytes):
-                source_receipt = receipt
-                receipt = audio_receipt(directory, max_bytes=self.max_bytes)
-                receipt["source_sha256"] = source_receipt["sha256"]
-                receipt["source_duration_seconds"] = source_receipt["duration_seconds"]
-                artifact = replace(artifact, artifact_ref="sha256:" + str(receipt["sha256"])[:12])
+            # Keep the verified bytes and duration intact, including silent boundaries.
+            item_data = asdict(item)
+            owner = configured_owner()
+            if owner:
+                # Legacy Sona readers predate request_id on ordinary playlist items.
+                if item.request_id is None:
+                    item_data.pop("request_id")
+                receipt["vault_handoff_owner"] = owner
             receipt.update(
                 {
                     "schema_version": 1,
                     "key": _key(item),
                     "provider": self.name,
-                    "item": asdict(item),
+                    "item": item_data,
                     "identity_version": artifact.identity_version,
                 }
             )
@@ -272,13 +347,13 @@ class _VerifiedProvider:
             write_json(output_directory / "receipt.json", receipt)
         except PlaylistDownloadError as error:
             raise ProviderFailure(self.name, str(error)) from error
-        except (ValueError, OSError, subprocess.SubprocessError) as error:
-            raise ProviderFailure(self.name, "download_trim_failed") from error
+        except (ValueError, OSError) as error:
+            raise ProviderFailure(self.name, "queue_receipt_failed") from error
         return artifact
 
 
 class StandaloneDownloadProvider(_VerifiedProvider):
-    """Apply the same validation and trim before publishing into the flat CLI output."""
+    """Apply the same validation before publishing into the flat CLI output."""
 
     def acquire(self, item: PlaylistItem, output_directory: Path) -> AcquiredArtifact:
         from .providers.hitmo import _publish_exclusive
@@ -324,13 +399,52 @@ def _staging_root(root: Path, output: Path, key: str) -> Path:
     return output / ".acquire" / namespace / key
 
 
-def _reconcile(root: Path, output: Path, key: str, index: DownloadIndex) -> dict[str, Any]:
+def _check_cached_duration(receipt: dict[str, Any], expected: float | None) -> None:
+    # The same TXT identity can later acquire a reviewed reference. Old queue keys
+    # must stay readable, but a different edition may not satisfy this request.
+    actual_file = receipt.get("duration_seconds")
+    if (
+        isinstance(actual_file, (int, float))
+        and actual_file > MAX_TRACK_SECONDS
+        and not track_duration_allowed(actual_file, expected)
+    ):
+        raise PlaylistDownloadError("queue_reference_duration_mismatch")
+    if expected is None or receipt.get("provider") not in {"hitmo", "soundcloud"}:
+        return
+    actual = receipt.get("source_duration_seconds", receipt.get("duration_seconds"))
+    if (
+        not isinstance(actual, (int, float))
+        or isinstance(actual, bool)
+        or not math.isfinite(actual)
+        or (
+            abs(actual - expected) > 2
+            and not (
+                receipt["provider"] == "hitmo"
+                and valid_duration_evidence(
+                    receipt.get("duration_evidence"), receipt.get("sha256"), expected, actual
+                )
+            )
+        )
+    ):
+        raise PlaylistDownloadError("queue_reference_duration_mismatch")
+
+
+def _reconcile(
+    root: Path, output: Path, key: str, index: DownloadIndex, expected: float | None = None
+) -> dict[str, Any]:
     state = _state(root, key)
     before = state.copy()
     destination = output / "tracks" / key
     try:
-        if destination.exists():
-            index.verify(key, force=state["state"] == "needs_review")
+        published = stored_receipt(destination, key)
+        if published:
+            _check_cached_duration(published, expected)
+            state.update(state="downloaded", error_code=None, stored_in_vault=True)
+        elif destination.exists():
+            _check_cached_duration(
+                index.verify(key, force=state["state"] == "needs_review"), expected
+            )
+            state.pop("stored_in_vault", None)
             state.update(state="downloaded", error_code=None)
         else:
             prepared = sorted(_staging_root(root, output, key).glob("*/receipt.json"))
@@ -338,6 +452,7 @@ def _reconcile(root: Path, output: Path, key: str, index: DownloadIndex) -> dict
                 # Recover a prepared receipt written by the earlier queue format.
                 prepared = sorted((output / ".acquire" / key).glob("*/receipt.json"))
             if prepared:
+                _check_cached_duration(inspect_receipt(prepared[0].parent, key), expected)
                 _publish(prepared[0].parent, destination, key)
                 index.verify(key)
                 state.update(state="downloaded", error_code=None)
@@ -362,10 +477,24 @@ def _process(
     retry_seconds: int,
     max_bytes: int,
     index: DownloadIndex,
+    turn: int,
 ) -> None:
     key = _key(item)
     state = _state(root, key)
     state_path = root / "jobs" / f"{key}.json"
+    # Another output directory can finish publication while this item waits
+    # behind earlier downloads. Check again before spending a provider attempt.
+    try:
+        published = stored_receipt(output / "tracks" / key, key)
+        if published:
+            _check_cached_duration(published, item.expected_duration_seconds)
+            state.update(state="downloaded", error_code=None, stored_in_vault=True)
+            write_json(state_path, state)
+            return
+    except PlaylistDownloadError as error:
+        state.update(state="needs_review", error_code=str(error))
+        write_json(state_path, state)
+        return
     used_attempts = state["attempts"] - state.get("attempt_budget_reset", 0)
     if used_attempts >= max_attempts:
         state.update(state="failed", error_code="attempts_exhausted")
@@ -393,7 +522,7 @@ def _process(
     state.update(state="running", attempts=next_attempt, updated_unix=now)
     write_json(state_path, state)
     make_directory(stage)
-    outcome = session.download(item, stage)
+    outcome = session.download(item, stage, turn=turn)
     state.update(error_code=outcome.error_code, provider=outcome.provider, updated_unix=time.time())
     if outcome.status == "downloaded":
         _publish(stage, output / "tracks" / key, key)
@@ -435,6 +564,7 @@ def run_queue(
     provider_concurrency: Mapping[str, int] | None = None,
     miss_cache_ttl_seconds: int = 0,
     miss_cache_namespace: str | None = None,
+    source_order: str = "ordered",
 ) -> dict[str, Any]:
     if not 1 <= max_workers <= 4 or not 1 <= max_attempts <= 10 or not 1 <= retry_seconds <= 3600:
         raise PlaylistDownloadError("queue_policy_invalid")
@@ -459,6 +589,7 @@ def run_queue(
         rights_confirmed,
         cooldown_seconds=retry_seconds,
         provider_concurrency=provider_concurrency,
+        source_order=source_order,
     )
     root = _directory(root)
     document = _load(root)
@@ -470,13 +601,32 @@ def run_queue(
         exclusive_lock(output / ".acquisition.lock"),
         closing(DownloadIndex(output, recheck_seconds=index_recheck_seconds)) as index,
     ):
+        if (root / "cancelled").exists():
+            return queue_status(root)
         ready: list[PlaylistItem] = []
         for key, item in document["jobs"].items():
-            state = _reconcile(root, output, key, index)
+            state = _reconcile(root, output, key, index, item.get("expected_duration_seconds"))
             if state["state"] == "pending" or (
                 state["state"] == "retry" and state.get("next_retry", 0) <= time.time()
             ):
                 ready.append(PlaylistItem(**item))
+        # JSON keys are sorted by hash on disk. Assign turns in playlist order
+        # before dispatch, never by the order in which worker threads wake up.
+        if source_order != "ordered":
+            ready.sort(key=lambda row: row.row_number)
+        # Phone, playlist and release submissions each have their own one-row queue.
+        # Their common output lock serializes the cursor across launcher processes.
+        cursor = output / ".source-turn.json"
+        turn = 0
+        if ready and session.rotation_size > 1 and cursor.exists():
+            # A damaged scheduling hint must not make a valid queue unrecoverable.
+            try:
+                saved = read_json(cursor, max_bytes=1024)
+            except PlaylistDownloadError:
+                saved = {}
+            if saved.get("mode") == source_order and type(saved.get("next")) is int:
+                turn = saved["next"] % session.rotation_size
+        initial_turn = turn
         items = iter(ready)
         with ThreadPoolExecutor(
             max_workers=max_workers, thread_name_prefix="server-acquire"
@@ -485,7 +635,12 @@ def run_queue(
             exhausted = False
             while active or not exhausted:
                 while len(active) < max_workers and not exhausted:
-                    if stop.is_set() or (root / "pause").exists() or not session.available:
+                    if (
+                        stop.is_set()
+                        or (root / "pause").exists()
+                        or (root / "cancelled").exists()
+                        or not session.available
+                    ):
                         exhausted = True
                         break
                     item = next(items, None)
@@ -503,12 +658,16 @@ def run_queue(
                             retry_seconds=retry_seconds,
                             max_bytes=max_bytes,
                             index=index,
+                            turn=turn,
                         )
                     )
+                    turn += 1
                 if active:
                     done, active = wait(active, return_when=FIRST_COMPLETED)
                     for future in done:
                         future.result()
+        if session.rotation_size > 1 and turn != initial_turn:
+            write_json(cursor, {"mode": source_order, "next": turn % session.rotation_size})
         write_json(
             root / "runtime.json",
             {
@@ -516,6 +675,7 @@ def run_queue(
                 "finished_unix": time.time(),
                 "elapsed_seconds": round(time.monotonic() - started, 3),
                 "workers": max_workers,
+                "source_order": source_order,
                 "providers": session.metrics(),
                 "index": index.summary(),
                 "miss_cache": cache.summary()
@@ -529,6 +689,8 @@ def run_queue(
 def retry_unsuccessful(root: Path, *, include_not_found: bool = False) -> dict[str, Any]:
     document = _load(root)
     with exclusive_lock(root / "queue.lock"):
+        if (root / "cancelled").exists():
+            raise PlaylistDownloadError("queue_cancelled")
         for key in document["jobs"]:
             state = _state(root, key)
             if state["state"] in {"failed", "retry"} or (
@@ -546,16 +708,16 @@ def retry_unsuccessful(root: Path, *, include_not_found: bool = False) -> dict[s
     return queue_status(root)
 
 
-def verify_downloads(root: Path) -> dict[str, Any]:
-    """Force byte verification and refresh this queue's index without network calls."""
+def verify_downloads(root: Path, *, output: Path | None = None) -> dict[str, Any]:
+    """Verify local bytes or the operator's durable handoff without network calls."""
     root = _directory(root)
     document = _load(root)
-    output = _directory(Path(document["output"]))
+    output = _directory(output if output is not None else Path(document["output"]))
     with (
         exclusive_lock(root / "queue.lock"),
         exclusive_lock(output / ".acquisition.lock"),
         closing(DownloadIndex(output, recheck_seconds=0)) as index,
     ):
-        for key in document["jobs"]:
-            _reconcile(root, output, key, index)
+        for key, item in document["jobs"].items():
+            _reconcile(root, output, key, index, item.get("expected_duration_seconds"))
         return {**queue_status(root), "index": index.summary()}

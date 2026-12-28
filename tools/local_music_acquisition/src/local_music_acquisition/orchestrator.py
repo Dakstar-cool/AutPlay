@@ -20,7 +20,7 @@ from .models import (
 )
 from .normalization import normalize_items
 from .playlist import PlaylistParseError, normalize_numbered_collection, parse_playlist
-from .providers.base import AcquisitionProvider
+from .providers.base import AcquisitionProvider, queue_source_order
 
 MAX_PLAYLIST_TRACKS = 500
 MAX_WORKERS = 4
@@ -67,6 +67,8 @@ class _ProviderLane:
     cooldown_seconds: float | None = None
     opened_at: float = 0.0
     requests: int = 0
+    first_requests: int = 0
+    first_downloaded: int = 0
     misses: int = 0
     downloaded: int = 0
     deferred: int = 0
@@ -77,7 +79,7 @@ class _ProviderLane:
     def __post_init__(self) -> None:
         self.slots = threading.BoundedSemaphore(self.parallelism)
 
-    def invoke(self, item: PlaylistItem, output_directory: Path) -> _Attempt:
+    def invoke(self, item: PlaylistItem, output_directory: Path, *, first: bool) -> _Attempt:
         cached = getattr(self.provider, "cached_miss", None)
         if callable(cached) and cached(item):
             with self.lock:
@@ -103,11 +105,13 @@ class _ProviderLane:
                     self.probe_active = True
                 epoch = self.epoch
                 self.requests += 1
+                self.first_requests += int(first)
             started = time.monotonic()
             try:
                 attempt = self._acquire(item, output_directory)
                 with self.lock:
                     self._record(attempt, probe=probe, epoch=epoch)
+                    self.first_downloaded += int(first and attempt.status == "downloaded")
                 return attempt
             finally:
                 with self.lock:
@@ -170,6 +174,7 @@ class DownloadSession:
         failure_threshold: int = 2,
         cooldown_seconds: float = 60,
         provider_concurrency: Mapping[str, int] | None = None,
+        source_order: str = "ordered",
     ) -> None:
         if not providers:
             raise PlaylistDownloadError("providers_empty")
@@ -192,6 +197,11 @@ class DownloadSession:
             for provider in providers
         ):
             raise PlaylistDownloadError("provider_concurrency_invalid")
+        self.rotation_size = 1
+        if source_order != "ordered":
+            order = queue_source_order(names, source_order)
+            providers = tuple(sorted(providers, key=lambda p: order.index(p.name)))
+            self.rotation_size = len(names)
         self.lanes = tuple(
             _ProviderLane(
                 provider,
@@ -210,14 +220,23 @@ class DownloadSession:
             for lane in self.lanes
         )
 
-    def download(self, item: PlaylistItem, output_directory: Path) -> TrackOutcome:
-        return _download_item(item, output_directory, self.lanes, continue_on_provider_failure=True)
+    def download(
+        self, item: PlaylistItem, output_directory: Path, *, turn: int = 0
+    ) -> TrackOutcome:
+        # Rotate references, keeping the same semaphores, circuit breakers and counters.
+        start = turn % self.rotation_size
+        lanes = self.lanes
+        if start:
+            lanes = lanes[start:] + lanes[:start]
+        return _download_item(item, output_directory, lanes, continue_on_provider_failure=True)
 
     def metrics(self) -> dict[str, dict[str, int | float | bool]]:
         """Aggregate only: no track metadata, URLs, credentials or exception text."""
         return {
             lane.provider.name: {
                 "requests": lane.requests,
+                "first_requests": lane.first_requests,
+                "first_downloaded": lane.first_downloaded,
                 "misses": lane.misses,
                 "downloaded": lane.downloaded,
                 "failures": lane.terminal_failures,
@@ -262,6 +281,7 @@ def _download_item(
         item.expected_duration_seconds if item.expected_duration_seconds is not None else 1,
         item.title,
         item.album,
+        reference=item.expected_duration_seconds,
     )
     if reasons:
         return TrackOutcome(item.row_number, "invalid_input", None, False, reasons[0])
@@ -272,7 +292,7 @@ def _download_item(
     for index, lane in enumerate(lanes):
         if stop is not None and stop.is_set():
             return TrackOutcome(item.row_number, "failed", None, False, "download_interrupted")
-        attempt = lane.invoke(item, output_directory)
+        attempt = lane.invoke(item, output_directory, first=index == 0)
         if attempt.status == "deferred":
             last_deferred = attempt
             continue

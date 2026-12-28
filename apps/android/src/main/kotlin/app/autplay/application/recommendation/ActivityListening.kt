@@ -61,7 +61,7 @@ internal object ActivityListening {
 internal suspend fun AutPlayDatabase.rankActivityTracks(
     profile: String, activity: String?, candidates: List<String>, now: Long,
 ): List<String> {
-    if (activity == null || WaveActivities.fromTag(activity) != activity || candidates.size < 2) return candidates
+    if (activity == null || !WaveActivities.isHistoryId(activity) || candidates.size < 2) return candidates
     val rows = historyDao().activityListens(profile, now - ActivityListening.WINDOW_MS, now, activity)
     return ActivityListening.rank(candidates, ActivityListening.penalties(rows, activity, now))
 }

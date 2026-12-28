@@ -305,7 +305,63 @@ data class UserTrackPreferenceEntity(
 )
 
 @Entity(tableName = "playlist", indices = [Index(value = ["server_profile_id", "server_playlist_id"], unique = true), Index(value = ["server_profile_id"])])
-data class PlaylistEntity(@PrimaryKey @ColumnInfo(name = "local_playlist_id") val localPlaylistId: String, @ColumnInfo(name = "server_playlist_id") val serverPlaylistId: String?, val name: String, val description: String?, val visibility: String, @ColumnInfo(name = "playlist_type") val playlistType: String, @ColumnInfo(name = "smart_rule_version") val smartRuleVersion: Long?, @ColumnInfo(name = "smart_rule_json") val smartRuleJson: String?, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "server_row_version") val serverRowVersion: Long?, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "created_at_ms") val createdAtMs: Long, @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long, @ColumnInfo(name = "deleted_at_ms") val deletedAtMs: Long?, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped")
+data class PlaylistEntity(@PrimaryKey @ColumnInfo(name = "local_playlist_id") val localPlaylistId: String, @ColumnInfo(name = "server_playlist_id") val serverPlaylistId: String?, val name: String, val description: String?, val visibility: String, @ColumnInfo(name = "playlist_type") val playlistType: String, @ColumnInfo(name = "smart_rule_version") val smartRuleVersion: Long?, @ColumnInfo(name = "smart_rule_json") val smartRuleJson: String?, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "server_row_version") val serverRowVersion: Long?, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "created_at_ms") val createdAtMs: Long, @ColumnInfo(name = "updated_at_ms") val updatedAtMs: Long, @ColumnInfo(name = "deleted_at_ms") val deletedAtMs: Long?, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped",
+    @ColumnInfo(name = "owner_named", defaultValue = "0") val ownerNamed: Boolean = false,
+    @ColumnInfo(name = "wave_analysis_json") val waveAnalysisJson: String? = null,
+)
+
+enum class WaveFit { STRONG, PARTIAL, NO, UNSURE }
+
+/** A missing row is different from an explicit UNSURE. Older binary answers lack event metadata. */
+@Entity(tableName = "wave_suitability", primaryKeys = ["server_profile_id", "local_user_track_ref_id", "theme"],
+    foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"],
+        childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index(value = ["local_user_track_ref_id"])])
+data class WaveSuitabilityEntity(
+    @ColumnInfo(name = "server_profile_id") val profile: String,
+    @ColumnInfo(name = "local_user_track_ref_id") val refId: String,
+    val theme: String,
+    val choice: WaveFit,
+    @ColumnInfo(name = "recording_key") val recordingKey: String? = null,
+    @ColumnInfo(name = "event_id") val eventId: String? = null,
+    @ColumnInfo(name = "answered_at_ms") val answeredAtMs: Long? = null,
+    @ColumnInfo(name = "shown_at_ms") val shownAtMs: Long? = null,
+    @ColumnInfo(name = "algorithm_version") val algorithmVersion: String? = null,
+    @ColumnInfo(name = "queue_position") val queuePosition: Int? = null,
+)
+
+/** Only the last visible recording per profile. Never included in the answer or listening journal. */
+@Entity(tableName = "wave_question_display",
+    foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"],
+        childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index(value = ["local_user_track_ref_id"])])
+data class WaveQuestionDisplayEntity(
+    @PrimaryKey @ColumnInfo(name = "server_profile_id") val profile: String,
+    @ColumnInfo(name = "local_user_track_ref_id") val refId: String,
+    @ColumnInfo(name = "recording_key") val recordingKey: String,
+) {
+    override fun toString() = "WaveQuestionDisplayEntity(<redacted>)"
+}
+
+/** Keep only the current pilot slot and aggregate cadence counters for each local profile. */
+@Entity(tableName = "wave_question",
+    foreignKeys = [ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"],
+        childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.CASCADE)],
+    indices = [Index(value = ["local_user_track_ref_id"])])
+data class WaveQuestionEntity(
+    @PrimaryKey @ColumnInfo(name = "server_profile_id") val profile: String,
+    @ColumnInfo(name = "queue_snapshot_id") val snapshot: String,
+    @ColumnInfo(name = "eligible_queues") val eligibleQueues: Long,
+    @ColumnInfo(name = "shown_count") val shownCount: Long,
+    @ColumnInfo(name = "answered_count") val answeredCount: Long,
+    @ColumnInfo(name = "queue_entry_id") val entry: String?,
+    @ColumnInfo(name = "local_user_track_ref_id") val refId: String?,
+    @ColumnInfo(name = "recording_key") val recordingKey: String?,
+    val theme: String,
+    @ColumnInfo(name = "queue_position") val position: Int?,
+    @ColumnInfo(name = "shown_at_ms") val shownAtMs: Long? = null,
+    val dismissed: Boolean = false,
+)
 
 @Entity(tableName = "playlist_entry", foreignKeys = [ForeignKey(entity = PlaylistEntity::class, parentColumns = ["local_playlist_id"], childColumns = ["local_playlist_id"], onDelete = ForeignKey.RESTRICT), ForeignKey(entity = UserTrackRefEntity::class, parentColumns = ["local_user_track_ref_id"], childColumns = ["local_user_track_ref_id"], onDelete = ForeignKey.RESTRICT)], indices = [Index(value = ["server_profile_id", "server_playlist_entry_id"], unique = true), Index(value = ["local_playlist_id", "active_position_key"], unique = true), Index(value = ["local_user_track_ref_id"]), Index(value = ["server_profile_id"])])
 data class PlaylistEntryEntity(@PrimaryKey @ColumnInfo(name = "local_playlist_entry_id") val localPlaylistEntryId: String, @ColumnInfo(name = "server_playlist_entry_id") val serverPlaylistEntryId: String?, @ColumnInfo(name = "local_playlist_id") val localPlaylistId: String, @ColumnInfo(name = "local_user_track_ref_id") val localUserTrackRefId: String, @ColumnInfo(name = "position_key") val positionKey: String, @ColumnInfo(name = "active_position_key") val activePositionKey: String?, @ColumnInfo(name = "source_position") val sourcePosition: Long?, @ColumnInfo(name = "added_at_ms") val addedAtMs: Long, @ColumnInfo(name = "sync_state") val syncState: String, @ColumnInfo(name = "server_row_version") val serverRowVersion: Long?, @ColumnInfo(name = "last_local_sequence") val lastLocalSequence: Long, @ColumnInfo(name = "removed_at_ms") val removedAtMs: Long?, @ColumnInfo(name = "server_profile_id") val serverProfileId: String = "legacy-unscoped")
@@ -380,6 +436,8 @@ data class QueueEntryEntity(
     @ColumnInfo(name = "source_audio_policy") val sourceAudioPolicy: String,
     @ColumnInfo(name = "created_at_ms") val createdAtMs: Long,
     @ColumnInfo(name = "recommendation_attribution_json") val recommendationAttributionJson: String? = null,
+    val moment: String? = null,
+    @ColumnInfo(name = "automatic", defaultValue = "0") val automatic: Boolean = false,
 )
 
 /** No bearer token, URL or media bytes are persisted in Wave state. */
@@ -523,6 +581,8 @@ data class ListeningEventEntity(
     @ColumnInfo(name = "wave_session_id") val waveSessionId: String? = null,
     @ColumnInfo(name = "wave_metadata_revision") val waveMetadataRevision: Long? = null,
     @ColumnInfo(name = "wave_end_reason") val waveEndReason: String? = null,
+    @ColumnInfo(name = "moment_range") val momentRange: String? = null,
+    @ColumnInfo(name = "moment_end") val momentEnd: String? = null,
 )
 
 @Entity(

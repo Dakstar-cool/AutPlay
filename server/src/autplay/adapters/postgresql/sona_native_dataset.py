@@ -13,6 +13,7 @@ from autplay.adapters.postgresql.models.sona_native_capture import SonaNativeCap
 from autplay.application.sona_native_dataset import (
     MAX_BATCH_BYTES,
     MAX_CAPTURES,
+    CaptureRejected,
     NativeCapture,
     NativeCaptureRow,
     NativeDatasetRejected,
@@ -60,6 +61,7 @@ def audit_native_dataset(
     }
     approved_ids = [m.request_id for m in metadata if revisions[m.user_id] == m.consent_revision]
     rejected: Counter[str] = Counter()
+    diagnostics: Counter[str] = Counter()
     if len(approved_ids) != len(metadata):
         rejected["CURRENT_CONSENT_UNPROVEN"] += len(metadata) - len(approved_ids)
     captures: list[NativeCapture] = []
@@ -84,10 +86,9 @@ def audit_native_dataset(
                     now=now,
                 )
             )
-        except NativeDatasetRejected as error:
+        except CaptureRejected as error:
             rejected[str(error)] += 1
-        except ValueError, TypeError, KeyError, OverflowError:
-            rejected["INVALID_CAPTURE_DOCUMENT"] += 1
+            diagnostics[error.diagnostic] += 1
     _, report = build_native_training_cases(
         captures,
         train_end_ms=train_end_ms,
@@ -97,6 +98,7 @@ def audit_native_dataset(
     report["stored_capture_count"] = count
     report["stored_capture_bytes"] = size
     report["capture_decode_rejections"] = dict(sorted(rejected.items()))
+    report["capture_decode_diagnostics"] = dict(sorted(diagnostics.items()))
     report["inspected_at_utc"] = now.isoformat()
     report["owner_payload_exported"] = False
     return report

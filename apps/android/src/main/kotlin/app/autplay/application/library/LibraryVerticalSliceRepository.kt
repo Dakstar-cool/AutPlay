@@ -12,6 +12,7 @@ import app.autplay.application.sync.PlaylistOrderChoice
 import app.autplay.application.sync.PlaylistOrderConflict
 import app.autplay.application.sync.RemotePlaylistPosition
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.MomentReleaseListen
 import app.autplay.data.local.entity.JournalLineageEntity
 import app.autplay.data.local.entity.LibraryEntryEntity
 import app.autplay.application.recommendation.variationSurface
@@ -86,6 +87,7 @@ class LibraryVerticalSliceRepository(
             markMaterializedDomain(source.eventType, source.aggregateType, source.aggregateLocalId, source.payloadJson, sequence, binding.serverProfileId.value)
             if (source.eventType == "LISTENING_EVENT_RECORDED") {
                 database.historyDao().moveCompactedRecommendation(source.aggregateLocalId, binding.serverProfileId.value, now)
+                database.historyDao().moveMomentReleaseListen(source.aggregateLocalId, binding.serverProfileId.value, now)
                 database.syncDao().markApplied(app.autplay.data.local.entity.AppliedServerEventEntity(
                     binding.serverProfileId.value, eventId.value, null, now,
                 ))
@@ -124,6 +126,10 @@ class LibraryVerticalSliceRepository(
         // Read both values in the same write transaction as the row and Journal event.
         val previous = database.libraryDao().preference(trackRefId.value)
         val resolvedExcluded = excluded ?: previous?.excludedFromTaste ?: false
+        if (excluded == null && (previous?.preference ?: "NEUTRAL") == preference) {
+            ensureOwned(binding, (database.libraryDao().trackRef(trackRefId.value) ?: missing()).serverProfileId)
+            return SliceMutationResult(changeId, false, null)
+        }
         val likedAtMs = when {
             preference != "LIKED" -> null
             previous?.preference == "LIKED" -> previous.likedAtMs
@@ -147,7 +153,7 @@ class LibraryVerticalSliceRepository(
                 UserTrackPreferenceEntity(
                     trackRefId.value,
                     preference,
-                    null,
+                    previous?.rating,
                     resolvedExcluded,
                     sync(bound),
                     sequence,
@@ -167,15 +173,16 @@ class LibraryVerticalSliceRepository(
         preference: String,
         attributionJson: String?,
         now: Long,
-    ): SliceMutationResult = changePreference(
-        binding = binding,
-        trackRefId = trackRefId,
-        changeId = changeId,
-        preference = preference,
-        excluded = null,
-        attributionJson = attributionJson,
-        now = now,
-    )
+        onlyIfLiked: Boolean = false,
+    ): SliceMutationResult = database.withWriteTransaction {
+        if (onlyIfLiked && database.libraryDao().preference(trackRefId.value)?.preference != "LIKED") {
+            return@withWriteTransaction SliceMutationResult(changeId, false, null)
+        }
+        writePreference(binding, trackRefId, changeId, preference, null, attributionJson, now)
+    }.also { saved ->
+        // The committed journal event must still wake sync after the controls are dismissed.
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { scheduleSync(binding, saved) }
+    }
 
     suspend fun createPlaylist(binding: ClientEventBinding?, playlistId: LocalId, changeId: LocalId, name: String, description: String?, now: Long): SliceMutationResult =
         database.withWriteTransaction { writePlaylist(binding, playlistId, changeId, name, description, now) }
@@ -223,7 +230,7 @@ class LibraryVerticalSliceRepository(
                 ensureOwned(binding, existing.serverProfileId)
                 return@withWriteTransaction SliceMutationResult(change(0), binding != null, existing.lastLocalSequence)
             }
-            val created = writePlaylist(binding, playlistId, change(0), snapshot.name, snapshot.description, now)
+            val created = writePlaylist(binding, playlistId, change(0), snapshot.name, snapshot.description, now, ownerNamed = false)
             val knownByLabel = if (snapshot.shareToken == null) {
                 snapshot.tracks.mapNotNull { it.title }.distinct().chunked(400)
                     .flatMap { database.libraryDao().tracksByImportTitles(profile, it) }
@@ -276,14 +283,14 @@ class LibraryVerticalSliceRepository(
         return playlistId
     }
 
-    private suspend fun writePlaylist(binding: ClientEventBinding?, playlistId: LocalId, changeId: LocalId, name: String, description: String?, now: Long): SliceMutationResult {
+    private suspend fun writePlaylist(binding: ClientEventBinding?, playlistId: LocalId, changeId: LocalId, name: String, description: String?, now: Long, ownerNamed: Boolean = true): SliceMutationResult {
         val metadata = validatedPlaylistMetadata(name, description)
         return writeMutation(binding, changeId, "PLAYLIST_CREATED", "PLAYLIST", playlistId, now, { "{\"description\":${metadata.description?.let(::q) ?: "null"},\"name\":${q(metadata.name)}}" }) { sequence, bound ->
             database.playlistDao().insertPlaylist(
                 PlaylistEntity(
                     playlistId.value, null, metadata.name, metadata.description, "PRIVATE", "MANUAL", null, null,
                     sync(bound), null, sequence, now, now, null,
-                    binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID,
+                    binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID, ownerNamed,
                 ),
             )
         }
@@ -294,7 +301,10 @@ class LibraryVerticalSliceRepository(
         return mutate(binding, changeId, "PLAYLIST_METADATA_PATCHED", "PLAYLIST", playlistId, now, "{\"description\":${metadata.description?.let(::q) ?: "null"},\"name\":${q(metadata.name)}}") { sequence, bound ->
             val row = database.playlistDao().playlist(playlistId.value) ?: missing()
             ensureOwned(binding, row.serverProfileId)
-            database.playlistDao().upsertPlaylist(row.copy(name = metadata.name, description = metadata.description, updatedAtMs = now, syncState = sync(bound), lastLocalSequence = sequence))
+            database.playlistDao().upsertPlaylist(row.copy(name = metadata.name, description = metadata.description,
+                ownerNamed = row.ownerNamed || row.name != metadata.name,
+                waveAnalysisJson = row.waveAnalysisJson?.takeIf { row.name == metadata.name },
+                updatedAtMs = now, syncState = sync(bound), lastLocalSequence = sequence))
         }
     }
 
@@ -493,6 +503,9 @@ class LibraryVerticalSliceRepository(
         waveSessionId: String? = null,
         waveMetadataRevision: Long? = null,
         waveEndReason: String? = null,
+        momentRange: String? = null,
+        momentEnd: String? = null,
+        allowMomentReleaseActivity: Boolean = false,
     ): SliceMutationResult {
         require(playedMs in 0..604_800_000 && (durationMs == null || durationMs in 1..604_800_000))
         require(startedAtMs in 0..now)
@@ -514,7 +527,7 @@ class LibraryVerticalSliceRepository(
         val kind = surface?.let { database.libraryDao().waveRecordings(track.serverProfileId, listOf(trackRefId.value))
             .singleOrNull()?.let { row -> waveVersion(row).kind } }
         val variationFields = buildString {
-            WaveActivitySignal.from(origin, excluded, waveActivityId, waveSessionId, waveMetadataRevision, waveEndReason)
+            WaveActivitySignal.fromLocal(origin, excluded, waveActivityId, waveSessionId, waveMetadataRevision, waveEndReason)
                 ?.let { append(",\"wave_activity\":").append(it.wire()) }
             if (surface != null) append(",\"variation_surface\":" + q(surface))
             if (kind != null) append(",\"variation_kind\":" + q(kind))
@@ -546,8 +559,18 @@ class LibraryVerticalSliceRepository(
                     binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID,
                     surface, kind,
                     waveActivityId, waveSessionId, waveMetadataRevision, waveEndReason,
+                    momentRange, momentEnd,
                 ),
             )
+            val profile = binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID
+            database.historyDao().expireMomentReleaseListens(profile, now)
+            // Only the original recording can supply the 80% denominator. Never use the clip window.
+            if (momentRange != null && allowMomentReleaseActivity &&
+                (playedMs >= 30_000L || track.rawDurationMs?.let { it > 0 && playedMs * 5 >= it * 4 } == true)) {
+                database.historyDao().insertMomentReleaseListen(
+                    MomentReleaseListen(listeningEventId.value, profile, trackRefId.value, startedAtMs),
+                )
+            }
         }
     }
 

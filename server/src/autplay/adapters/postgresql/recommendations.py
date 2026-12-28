@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 
+from autplay.adapters.postgresql.listening_context import GENERAL_LISTEN
 from autplay.application.recommendations import (
     RECOMMENDATION_MAX_SNAPSHOT_TRACKS,
     pipeline_manifest_document,
@@ -40,6 +41,7 @@ from autplay.domain.recommendations import (
     RecommendationResponse,
     RecommendationSnapshotRef,
     RecommendationSurface,
+    ScoredCandidate,
     SnapshotTrack,
     decode_recommendation_exclusions,
 )
@@ -388,7 +390,10 @@ class SqlAlchemyRecommendationRuntime:
         query: RecommendationQuery,
         *,
         retained_until: datetime,
-        serve: Callable[[RecommendationInputSnapshot], RecommendationResponse],
+        serve: Callable[
+            [RecommendationInputSnapshot],
+            tuple[RecommendationResponse, tuple[ScoredCandidate, ...]],
+        ],
         include_short_term_interest: bool = False,
     ) -> RecommendationResponse:
         """A failure leaves no original-request trace or partial capture behind."""
@@ -408,7 +413,7 @@ class SqlAlchemyRecommendationRuntime:
                 offline_pack=query.surface is RecommendationSurface.OFFLINE_PACK,
                 excluded_recording_ids=query.excluded_recording_ids,
             )
-            response = serve(captured.snapshot)
+            response, scored = serve(captured.snapshot)
             self._save_in_session(session, response)
             if capture is not None and revision is not None:
                 capture.save(
@@ -417,6 +422,7 @@ class SqlAlchemyRecommendationRuntime:
                     captured.snapshot,
                     revision,
                     canonical_input=captured.canonical_input,
+                    scored=scored,
                 )
             return response
 
@@ -802,7 +808,7 @@ def _canonical_bytes(value: dict[str, JsonValue]) -> bytes:
         raise ValueError("recommendation persistence document is invalid") from error
 
 
-_SNAPSHOT_CATALOG_SQL = """
+_SNAPSHOT_CATALOG_SQL = f"""
 WITH portable_preferences AS (
     SELECT DISTINCT ON (ref.recording_id)
            ref.recording_id, signal.updated_at,
@@ -828,8 +834,9 @@ WITH portable_preferences AS (
                WHERE NOT excluded_from_taste AND event_origin = 'RECOMMENDED'
            ) AS recommended_play_count,
            max(started_at) FILTER (WHERE NOT excluded_from_taste) AS last_played_at
-    FROM library.listening_event
+    FROM library.listening_event e
     WHERE user_id = :user_id AND recording_id IS NOT NULL
+      AND {GENERAL_LISTEN}
     GROUP BY recording_id
 ), release_metadata AS (
     SELECT DISTINCT ON (rt.recording_id)

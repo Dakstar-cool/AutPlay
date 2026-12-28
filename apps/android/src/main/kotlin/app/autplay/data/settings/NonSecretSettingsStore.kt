@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 
 internal const val CURRENT_ONBOARDING_REVISION: Int = 1
+private const val DEFAULT_APP_LANGUAGE = "RU"
 internal val ONBOARDING_REVISION_KEY = intPreferencesKey("onboarding_revision")
 
 /**
@@ -44,6 +45,8 @@ internal class OnboardingRevisionMigration(
     override suspend fun cleanUp(): Unit = Unit
 }
 
+enum class StreamQuality { ORIGINAL, ECONOMY }
+
 /** Non-secret, device-local connection preferences. Credentials belong in [CredentialStore]. */
 data class NonSecretSettings(
     val activeServerProfileId: ServerProfileId? = null,
@@ -54,7 +57,7 @@ data class NonSecretSettings(
     /** Stream service origin. It may differ from the API origin in local deployments. */
     val streamBaseUrl: String? = null,
     val downloadOnMeteredNetwork: Boolean = false,
-    val appLanguage: String = "EN",
+    val appLanguage: String = DEFAULT_APP_LANGUAGE,
     val appearanceMode: String = "DARK",
     val interfaceAnimationsEnabled: Boolean = true,
     val accentPalette: String = "CORAL",
@@ -63,6 +66,7 @@ data class NonSecretSettings(
     val libraryRootTreeUri: String? = null,
     val wavePrefetchMode: String = "NEXT",
     val smoothTrackTransitions: Boolean = false,
+    val streamQuality: StreamQuality = StreamQuality.ORIGINAL,
     /** Device-local DSP preferences; audio files and server metadata remain unchanged. */
     val playbackAudio: PlaybackAudioSettings = PlaybackAudioSettings(),
     /** Device-local playback dismissal checkpoint; never exported or synced. */
@@ -143,6 +147,10 @@ data class M5TrustEvidence(
  */
 interface NonSecretSettingsStore {
     val settings: Flow<NonSecretSettings>
+    val playerControls: Flow<PlayerControls> get() = kotlinx.coroutines.flow.emptyFlow()
+    suspend fun editPlayerControls(transform: (PlayerControls) -> PlayerControls) {
+        error("PLAYER_SETTINGS_UNAVAILABLE")
+    }
 
     suspend fun update(settings: NonSecretSettings)
 
@@ -156,6 +164,22 @@ interface NonSecretSettingsStore {
 class DataStoreNonSecretSettingsStore(
     private val dataStore: DataStore<Preferences>,
 ) : NonSecretSettingsStore {
+    // Keep these keys out of whole-settings writes. A stale connection form cannot unmute playback.
+    override val playerControls = dataStore.data.map(::readPlayerControls)
+    override suspend fun editPlayerControls(transform: (PlayerControls) -> PlayerControls) {
+        dataStore.edit { prefs ->
+            val before = readPlayerControls(prefs)
+            val requested = transform(before)
+            val after = if (requested.voiceEnabled) requested else requested.copy(seriesEnabled = false)
+            prefs[volumePercent] = after.volume.percent
+            prefs[volumeMuted] = after.volume.muted
+            prefs[volumeStep] = after.volume.step
+            prefs[voiceEnabled] = after.voiceEnabled
+            prefs[seriesEnabled] = after.seriesEnabled
+            if (before != after) prefs[controlsRevision] = before.revision + 1
+        }
+    }
+
     override val settings: Flow<NonSecretSettings> = dataStore.data
         .catch { error ->
             if (error is IOException) emit(emptyPreferences()) else throw error
@@ -197,6 +221,7 @@ class DataStoreNonSecretSettingsStore(
         preferences[INTERFACE_ANIMATIONS] = settings.interfaceAnimationsEnabled
         preferences[ACCENT_PALETTE] = settings.accentPalette
         preferences[SMOOTH_TRACK_TRANSITIONS] = settings.smoothTrackTransitions
+        preferences[STREAM_QUALITY] = settings.streamQuality.name
         preferences[REPLAY_GAIN_MODE] = settings.playbackAudio.replayGainMode
         preferences[REPLAY_GAIN_PREAMP] = settings.playbackAudio.preampDb
         preferences[REPLAY_GAIN_PREVENT_CLIPPING] = settings.playbackAudio.preventClipping
@@ -270,12 +295,14 @@ class DataStoreNonSecretSettingsStore(
         streamBaseUrl = preferences[STREAM_SERVICE_BASE_URL] ?: legacyOrigin ?: apiOrigin,
         downloadOnMeteredNetwork = preferences[DOWNLOAD_ON_METERED_NETWORK]
             ?: preferences[LEGACY_SYNC_ON_METERED_NETWORK] ?: false,
-        appLanguage = preferences[APP_LANGUAGE] ?: "EN",
+        appLanguage = preferences[APP_LANGUAGE] ?: DEFAULT_APP_LANGUAGE,
         developerMode = preferences[DEVELOPER_MODE] ?: false,
         appearanceMode = preferences[APPEARANCE_MODE] ?: "DARK",
         interfaceAnimationsEnabled = preferences[INTERFACE_ANIMATIONS] ?: true,
         accentPalette = preferences[ACCENT_PALETTE] ?: "CORAL",
         smoothTrackTransitions = preferences[SMOOTH_TRACK_TRANSITIONS] ?: false,
+        streamQuality = StreamQuality.entries.firstOrNull { it.name == preferences[STREAM_QUALITY] }
+            ?: StreamQuality.ORIGINAL,
         playbackAudio = PlaybackAudioSettings(
             replayGainMode = preferences[REPLAY_GAIN_MODE] ?: "OFF",
             preampDb = (preferences[REPLAY_GAIN_PREAMP] ?: 0).coerceIn(-12, 12),
@@ -417,6 +444,7 @@ class DataStoreNonSecretSettingsStore(
         val INTERFACE_ANIMATIONS = booleanPreferencesKey("interface_animations_enabled")
         val ACCENT_PALETTE = stringPreferencesKey("accent_palette")
         val SMOOTH_TRACK_TRANSITIONS = booleanPreferencesKey("smooth_track_transitions")
+        val STREAM_QUALITY = stringPreferencesKey("stream_quality")
         val REPLAY_GAIN_MODE = stringPreferencesKey("replay_gain_mode")
         val REPLAY_GAIN_PREAMP = intPreferencesKey("replay_gain_preamp_db")
         val REPLAY_GAIN_PREVENT_CLIPPING = booleanPreferencesKey("replay_gain_prevent_clipping")

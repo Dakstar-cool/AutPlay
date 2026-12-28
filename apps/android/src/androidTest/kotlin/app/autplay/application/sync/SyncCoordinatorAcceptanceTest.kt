@@ -7,6 +7,9 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.DeviceArtistExclusion
+import app.autplay.data.local.MomentEntry
+import app.autplay.data.local.MomentPlaylist
 import app.autplay.data.local.entity.JournalLineageEntity
 import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.data.local.entity.SyncBootstrapStateEntity
@@ -14,6 +17,8 @@ import app.autplay.data.local.entity.OfflineJournalEventEntity
 import app.autplay.data.local.entity.PlaylistEntity
 import app.autplay.data.local.entity.TrackSearchContentEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
+import app.autplay.data.local.entity.WaveQuestionDisplayEntity
+import app.autplay.data.local.entity.WaveQuestionEntity
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionRequiredException
 import app.autplay.application.library.AddLocalTrackCommand
@@ -28,8 +33,11 @@ import app.autplay.application.search.LocalTrackSearchRepository
 import app.autplay.application.search.SafeFtsQueryBuilder
 import app.autplay.application.recommendation.selectSongRefs
 import app.autplay.application.recommendation.ActivityListening
+import app.autplay.application.recommendation.PlaylistWaveWeights
 import app.autplay.application.recommendation.rankActivityTracks
 import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.application.portableaccount.ArtistExclusionRule
+import app.autplay.application.portableaccount.PortableAccountDataCodec
 import app.autplay.application.portableaccount.PortableDataPage
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
@@ -135,8 +143,8 @@ class SyncCoordinatorAcceptanceTest {
                 assertEquals(!excluded, fact.payloadJson.contains("\"wave_activity\""))
                 events += RemoteEvent(fact.eventId, fact.deviceSequence, fact.eventType, fact.schemaVersion, fact.payloadJson)
             }
+            listen("sleep", "MANUAL_NEXT", 4_000)
             listen("sleep", "MANUAL_NEXT", 0)
-            listen("sleep", "MANUAL_NEXT", 5_000)
             listen("sleep", "SLEEP_TIMER", 2_000)
             listen("calm", "AUTO", 160_000)
             listen("sleep", "MANUAL_NEXT", 1_000, excluded = true)
@@ -161,9 +169,13 @@ class SyncCoordinatorAcceptanceTest {
                 val reply = PullPage(UUID.randomUUID().toString(), false, page)
                 assertTrue(SyncCoordinator(db, FakeTransport(pull = reply)).run(binding))
             }
-            pull(events.take(1))
+            repeat(2) {
+                pull(events.take(2))
+                assertTrue(db.libraryDao().recentlyPlayedWaveRecordings(profile.value, 0, now, "", 10).isEmpty())
+                assertEquals(2, db.historyDao().activityListens(profile.value, 0, now, "sleep").size)
+                assertEquals(null, db.libraryDao().preference(target.value))
+            }
             assertEquals(17L, db.historyDao().event(events.first().eventId)?.waveMetadataRevision)
-            assertEquals(1, db.historyDao().activityListens(profile.value, 0, now, null).size)
             repeat(2) {
                 incoming.applyPage(account, profile.value, "records", PortableDataPage(account, records, null, null))
                 compare()
@@ -215,12 +227,33 @@ class SyncCoordinatorAcceptanceTest {
 
     @Test fun aRemoteMusicResetClearsTheOfflineJournalBeforeAcknowledging() = runBlocking {
         seed(profile, "before-reset")
+        val account = binding.userId.value
+        val portable = PortableAccountDataRepository(db)
+        portable.persistOwnership(account, profile.value)
+        val rule = ArtistExclusionRule("mb:458a5c4c-f705-43d9-b1fa-17bcc996fdfd", 1, true)
+        portable.mergeRecords(account, listOf(PortableAccountDataCodec.checked(
+            rule.recordId(account), "ARTIST_EXCLUSION", rule.document(),
+        )))
+        assertNotNull(portable.exclusionPage(account, profile.value))
+        val list = MomentPlaylist(profile.value, "list", "Sets", "SETS", 45, 1)
+        val clip = MomentEntry(profile.value, "clip", list.id, "track", null, "sha256:${"a".repeat(64)}", 5000, 15000, 1, 2)
+        for (scope in listOf(profile, otherProfile)) {
+            db.artistExclusions().put(DeviceArtistExclusion(scope.value, "local", null, null, "Artist", 1, true))
+            db.momentDao().put(list.copy(profile = scope.value))
+            db.momentDao().put(clip.copy(profile = scope.value))
+        }
         val pending = pending(1)
         db.journalDao().insert(pending)
         val own = UserTrackRefEntity("owned", null, null, null, "UNRESOLVED", "Song", null, null, null,
             null, "LOCAL_ONLY", null, 0, 1, 1, null, profile.value)
         db.libraryDao().upsertTrackRef(own)
         db.libraryDao().upsertTrackRef(own.copy(localUserTrackRefId = "other", serverProfileId = otherProfile.value))
+        for ((scope, ref) in listOf(profile.value to "owned", otherProfile.value to "other")) {
+            db.libraryDao().setWaveQuestionDisplay(WaveQuestionDisplayEntity(scope, ref, "r:$ref"))
+            // A quiet queue has no track FK, so deleting user_track_ref alone is insufficient.
+            db.libraryDao().setWaveQuestion(WaveQuestionEntity(
+                scope, "quiet", 3, 1, 0, null, null, null, "running", null))
+        }
         db.useWriterConnection { connection ->
             connection.usePrepared("""
                 INSERT INTO recommendation_listen (server_profile_id,listening_event_id,local_user_track_ref_id,
@@ -249,8 +282,19 @@ class SyncCoordinatorAcceptanceTest {
         assertTrue(recovered.journalEpoch != binding.journalEpoch)
         assertEquals(recovered.journalEpoch?.value, db.syncDao().cursor(profile.value)?.journalEpoch)
         assertNull(db.journalDao().event(pending.eventId))
+        assertNull(portable.exclusionPage(account, profile.value))
+        assertTrue(db.artistExclusions().rules(profile.value).isEmpty())
+        assertEquals("local", db.artistExclusions().rules(otherProfile.value).single().artistId)
+        assertNull(db.momentDao().playlist(profile.value, list.id))
+        assertNull(db.momentDao().entry(profile.value, clip.id))
+        assertEquals(list.copy(profile = otherProfile.value), db.momentDao().playlist(otherProfile.value, list.id))
+        assertEquals(clip.copy(profile = otherProfile.value), db.momentDao().entry(otherProfile.value, clip.id))
         assertNull(db.libraryDao().trackRef("owned"))
         assertNotNull(db.libraryDao().trackRef("other"))
+        assertNull(db.libraryDao().waveQuestionDisplay(profile.value))
+        assertNull(db.libraryDao().waveQuestion(profile.value))
+        assertEquals("other", db.libraryDao().waveQuestionDisplay(otherProfile.value)?.refId)
+        assertEquals("quiet", db.libraryDao().waveQuestion(otherProfile.value)?.snapshot)
         db.useWriterConnection { connection ->
             connection.usePrepared("SELECT server_profile_id FROM recommendation_listen") { rows ->
                 assertTrue(rows.step())
@@ -1222,6 +1266,43 @@ class SyncCoordinatorAcceptanceTest {
         assertTrue(repository.observePlaylistOrderConflicts(profile.value).first().isEmpty())
     }
 
+    @Test fun replayAndRemovalPreserveOnlyTheRemainingPlaylistSignals(): Unit = runBlocking {
+        seed(profile, "before")
+        fun id() = UUID.randomUUID().toString()
+        val track = id()
+        val gym = id()
+        val run = id()
+        val gymEntry = id()
+        val runEntry = id()
+        fun playlist(seq: Long, list: String, entry: String, title: String) = listOf(
+            RemoteEvent(id(), seq, "PLAYLIST_CREATED", 1, """{"name":"Imported"}""", "PLAYLIST", list, 1),
+            RemoteEvent(id(), seq + 1, "PLAYLIST_METADATA_PATCHED", 1, """{"name":"$title"}""", "PLAYLIST", list, 2),
+            RemoteEvent(id(), seq + 2, "PLAYLIST_ENTRY_UPSERTED", 1,
+                """{"server_playlist_id":"$list","server_user_track_ref_id":"$track","position_key":"00000000:$entry"}""",
+                "PLAYLIST_ENTRY", entry, 1),
+        )
+        fun remove(seq: Long, entry: String) = RemoteEvent(id(), seq, "AGGREGATE_DELETED", 1,
+            "{}", "PLAYLIST_ENTRY", entry, 2, "DELETE", id(), Long.MAX_VALUE)
+        suspend fun pull(cursor: String, events: List<RemoteEvent>): Map<String, Double> {
+            val transport = FakeTransport(pull = PullPage(cursor, false, events))
+            assertTrue(SyncCoordinator(db, transport).run(binding))
+            val ref = requireNotNull(db.libraryDao().trackRefByServerId(profile.value, track))
+            return PlaylistWaveWeights.load(db, profile.value).byTrack[ref.localUserTrackRefId].orEmpty()
+        }
+        val events = listOf(RemoteEvent(id(), 1, "USER_TRACK_REF_CREATED", 1,
+            """{"title":"Test song"}""", "USER_TRACK_REF", track, 1)) +
+            playlist(2, gym, gymEntry, "Тренировка") + playlist(5, run, runEntry, "Для бега")
+        val direct = pull("both", events)
+        assertEquals(1.0, direct["workout"])
+        assertEquals(1.0, direct["running"])
+        assertEquals(direct, pull("replay", events))
+        assertEquals(2, db.playlistDao().waveMembers(profile.value).size)
+        val adjacent = pull("gym", listOf(remove(8, runEntry)))
+        assertEquals(1.0, adjacent["workout"])
+        assertEquals(.55, adjacent.getValue("running"), .0001)
+        assertTrue(pull("empty", listOf(remove(9, gymEntry))).isEmpty())
+    }
+
     @Test fun playlistDescriptionCanBeClearedWithoutClearingMissingFields() = runBlocking {
         seed(profile, "before")
         val id = "aaaaaaaa-0000-4000-8000-000000000004"
@@ -1234,6 +1315,13 @@ class SyncCoordinatorAcceptanceTest {
         val playlist = db.playlistDao().playlistByServerId(profile.value, id)!!
         assertEquals("Playlist", playlist.name)
         assertEquals(null, playlist.description)
+        assertFalse(playlist.ownerNamed)
+        val rename = patch.copy(eventId = UUID.randomUUID().toString(), sequence = 3, serverRowVersion = 3,
+            payloadJson = """{"name":"Тренировка"}""")
+        for (cursor in listOf("three", "replay")) {
+            assertTrue(SyncCoordinator(db, FakeTransport(pull = PullPage(cursor, false, listOf(rename)))).run(binding))
+            assertEquals("Тренировка", db.playlistDao().ownerNamed(profile.value).single().name)
+        }
     }
 
     @Test fun invalidTextRollsBackTheWholePageIncludingSearchAndCursor() = runBlocking {

@@ -166,7 +166,7 @@ class PlaybackServiceLifecycleTest {
         } finally { fixture.close() }
     }
 
-    @Test fun personalWaveKeepsNotificationNextAndNeverReplaysAfterExhaustion() = runBlocking {
+    @Test fun personalWaveKeepsNotificationNextAndReusesTheOnlyPlayableSongAfterExhaustion() = runBlocking {
         val fixture = Fixture(2)
         val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL")
         try {
@@ -201,14 +201,46 @@ class PlaybackServiceLifecycleTest {
                 fixture.main { fixture.controller?.currentMediaItemIndex == 1 && fixture.controller?.isPlaying == true }
             }
             fixture.main { fixture.controller?.let { it.seekTo(it.duration - 250L) } }
-            fixture.await("wave exhausted") { fixture.main { fixture.controller?.playbackState == Player.STATE_ENDED } }
-            platform.transportControls.play()
-            delay(600)
-            fixture.main {
-                assertEquals(Player.STATE_ENDED, fixture.controller?.playbackState)
-                assertEquals(1, fixture.controller?.currentMediaItemIndex)
+            fixture.await("wave continues with a new occurrence") {
+                fixture.main { fixture.controller?.currentMediaItemIndex == 2 && fixture.controller?.isPlaying == true }
             }
+            val entries = fixture.database.queueDao().entries(snapshot, 10)
+            assertEquals(fixture.tracks[1], entries[2].localUserTrackRefId)
+            assertTrue(entries[1].queueEntryId != entries[2].queueEntryId)
+            assertEquals("WAVE", entries[2].sourceOrigin)
             assertEquals(snapshot, fixture.database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+        } finally { fixture.close() }
+    }
+
+    @Test fun largeQueuesKeepAppTimelineAndPlatformControlsThenRestoreTheShortList() = runBlocking {
+        val fixture = Fixture(2)
+        try {
+            fixture.start(listOf("readable", "readable"))
+            val platform = fixture.platformController()
+            fixture.await { platform.queue?.size == 2 }
+            val snapshot = LocalId.random()
+            val entries = List(PlaybackNotification.MAX_PLATFORM_QUEUE_SIZE + 1) { index ->
+                NewPlaybackQueueEntry(LocalId.random(), LocalId(fixture.tracks[index % 2]), "ORGANIC", "LOCAL_THEN_VAULT")
+            }
+            fixture.rememberSnapshot(snapshot)
+            PlaybackPersistenceRepository(fixture.database).activateQueue(
+                snapshot, entries, "USER", null, null, "GENERAL", System.currentTimeMillis(),
+            )
+            fixture.owner.dispatch(PlaybackCommand.StartQueue(snapshot))
+            fixture.await("full in-app timeline without a large platform list") {
+                platform.queue.isNullOrEmpty() && fixture.main {
+                    fixture.controller?.let { it.isPlaying && it.mediaItemCount == entries.size &&
+                        it.getMediaItemAt(entries.lastIndex).mediaId == entries.last().queueEntryId.value } == true
+                }
+            }
+            platform.transportControls.skipToNext()
+            fixture.await("next from platform") {
+                fixture.main { fixture.controller?.currentMediaItem?.mediaId == entries[1].queueEntryId.value }
+            }
+            fixture.owner.dispatch(PlaybackCommand.StartQueue(fixture.activate(listOf(0, 1))))
+            fixture.await("platform list restored") {
+                platform.queue?.size == 2 && fixture.main { fixture.controller?.mediaItemCount == 2 }
+            }
         } finally { fixture.close() }
     }
 
@@ -816,6 +848,32 @@ class PlaybackServiceLifecycleTest {
         } finally { fixture.close() }
     }
 
+    @Test fun personalWaveRechecksPreloadedAudioWhenAnotherCopyIsDisliked() = runBlocking {
+        val fixture = Fixture(4)
+        val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL")
+        try {
+            val library = fixture.database.libraryDao()
+            val alias = fixture.tracks[3]
+            fixture.start(List(3) { "readable" }, sourceContextId = wave.queueContext(null), sourceOrigin = "WAVE") {
+                val track = requireNotNull(library.trackRef(fixture.tracks[1])).copy(serverRecordingId = LocalId.random().value)
+                library.upsertTrackRef(track)
+                library.upsertTrackRef(track.copy(localUserTrackRefId = alias))
+            }
+            suspend fun nextExtra(key: String) = fixture.main {
+                fixture.controller?.takeIf { it.mediaItemCount > 1 }?.getMediaItemAt(1)
+                    ?.mediaMetadata?.extras?.getString(key)
+            }
+            fixture.await("preloaded wave audio") { nextExtra("selected_source") == "LOCAL_URI" }
+            val veto = app.autplay.data.local.entity.UserTrackPreferenceEntity(
+                alias, "DISLIKED", null, false, "CLEAN", 0, 1, "legacy-unscoped")
+            library.upsertPreference(veto)
+            fixture.await("preloaded copy removed") { nextExtra("unavailable_reason") == WAVE_EXCLUDED }
+            library.upsertPreference(veto.copy(preference = "NEUTRAL"))
+            fixture.await("preloaded copy restored") { nextExtra("selected_source") == "LOCAL_URI" }
+            assertEquals(0, fixture.main { fixture.controller?.currentMediaItemIndex })
+        } finally { fixture.close() }
+    }
+
     @Test fun personalWaveSkipsAStaleMissingTrackAndPlaysTheNextEntry() = runBlocking {
         val fixture = Fixture(2)
         val wave = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL")
@@ -905,6 +963,35 @@ class PlaybackServiceLifecycleTest {
         } finally { fixture.close() }
     }
 
+    @Test fun explicitStartCanPlayBeforeFirstControllerAndAcceptLateControls() = runBlocking {
+        val fixture = Fixture(1)
+        try {
+            fixture.bindOnStart = false
+            fixture.start(listOf("readable"))
+            val entryId = fixture.entries.single().value
+            fixture.await("playback before a controller binds") {
+                val state = PlaybackRuntimeState.state.value
+                // The runtime snapshot may still report position zero until the
+                // 15-second checkpoint. Read elapsed media time from Media3 below.
+                state.queueEntryId == entryId && state.isPlaying && state.isPrepared
+            }
+            fixture.connect()
+            fixture.await("late controller sees the same playing entry") {
+                fixture.main {
+                    val controller = requireNotNull(fixture.controller)
+                    controller.currentMediaItem?.mediaId == entryId && controller.isPlaying &&
+                        controller.currentPosition > 0
+                }
+            }
+            fixture.main { requireNotNull(fixture.controller).pause() }
+            fixture.await("late controller pauses the service") {
+                !PlaybackRuntimeState.state.value.isPlaying && fixture.main {
+                    fixture.controller?.isPlaying == false
+                }
+            }
+        } finally { fixture.close() }
+    }
+
     @Test fun destroyWithHeldRoomWriterKeepsMainResponsiveAndOrdersSuccessorRestore() = runBlocking {
         val fixture = Fixture()
         val releaseWriter = CompletableDeferred<Unit>()
@@ -962,6 +1049,7 @@ class PlaybackServiceLifecycleTest {
         val remoteEntered = CountDownLatch(1)
         val remoteRelease = CountDownLatch(1)
         var controller: MediaController? = null
+        var bindOnStart = true
 
         suspend fun remoteServer() {
             original = settings.settings.first()
@@ -1051,7 +1139,7 @@ class PlaybackServiceLifecycleTest {
             )
             beforePlayback()
             owner.dispatch(PlaybackCommand.StartQueue(snapshot))
-            connect()
+            if (bindOnStart) connect()
         }
 
         suspend fun activate(indices: List<Int>, queueType: String = "USER", sourceContextId: String? = null,

@@ -45,13 +45,25 @@ is_private_ipv4() {
     (( 10#${octets[0]} == 172 && 10#${octets[1]} >= 16 && 10#${octets[1]} <= 31 ))
 }
 is_private_ipv4 "$state_bind_host" || { echo "STATE_ORIGIN_MISMATCH" >&2; exit 1; }
+dispatch_profile="default"
+if [[ -f "$env_file" ]]; then
+  mapfile -t profiles < <(sed -n 's/^AUTPLAY_INSTALLER_DISPATCH_PROFILE=//p' "$env_file")
+  if (( ${#profiles[@]} > 1 )); then echo "STATE_DISPATCH_PROFILE_INVALID" >&2; exit 1; fi
+  if (( ${#profiles[@]} == 1 )); then dispatch_profile="${profiles[0]}"; fi
+fi
+case "$dispatch_profile" in
+  default|sona-static-v1) ;;
+  *) echo "STATE_DISPATCH_PROFILE_INVALID" >&2; exit 1 ;;
+esac
 compose=(docker compose --project-name "$project_name" --env-file "$env_file"
   --file "$bundle_root/compose.yaml"
   --file "$bundle_root/compose.runtime.yaml"
   --file "$bundle_root/compose.admin-local.yaml"
-  --file "$bundle_root/compose.installer-database.yaml"
-  --file "$bundle_root/compose.release.yaml"
-  --profile runtime)
+  --file "$bundle_root/compose.installer-database.yaml")
+if [[ "$dispatch_profile" == sona-static-v1 ]]; then
+  compose+=(--file "$bundle_root/compose.dispatch-b.yaml")
+fi
+compose+=(--file "$bundle_root/compose.release.yaml" --profile runtime)
 core_services=(postgres vault-init migrate api stream mobile-api admin-init music-po-token)
 
 case "$action" in

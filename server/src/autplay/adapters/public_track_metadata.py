@@ -1037,34 +1037,73 @@ class MusicBrainzMetadataProvider:
             f"https://coverartarchive.org/release/{identity}/front-500", artwork=True
         )
 
-    def acoustid(self, fingerprint: str, duration_seconds: int, key: str) -> tuple[str, ...]:
-        try:
-            return self._acoustid(fingerprint, duration_seconds, key)
-        except (TypeError, ValueError, KeyError, AttributeError) as error:
-            raise MetadataProviderError("metadata_response_invalid", retryable=False) from error
+    def acoustid(
+        self, fingerprint: str, duration_seconds: int, key: str, *, user_key: str = ""
+    ) -> tuple[str, ...]:
+        matches = self.acoustid_matches(fingerprint, duration_seconds, key, user_key=user_key)
+        # A fingerprint can point to several masters. Keep the existing review-only
+        # behaviour and retain the strongest group first when bounding the list.
+        identities: dict[str, float] = {}
+        for match in matches:
+            if match["score"] >= 0.98:
+                for recording in match["recordings"]:
+                    identities.setdefault(recording["id"], match["score"])
+        return tuple(sorted(identities, key=lambda uid: (-identities[uid], uid)))[:5]
 
-    def _acoustid(self, fingerprint: str, duration_seconds: int, key: str) -> tuple[str, ...]:
+    def acoustid_matches(
+        self, fingerprint: str, duration_seconds: int, key: str, *, user_key: str = ""
+    ) -> list[dict[str, Any]]:
+        """Return recording evidence only. Never expose the request or echo the response."""
         if not key:
-            return ()
-        body = urlencode(
-            {
-                "client": key,
-                "duration": duration_seconds,
-                "fingerprint": fingerprint,
-                "meta": "recordings",
-                "format": "json",
-            }
-        ).encode()
-        data = self.http.json("https://api.acoustid.org/v2/lookup", post=body)
+            return []
+        params = {
+            "client": key,
+            "duration": str(duration_seconds),
+            "fingerprint": fingerprint,
+            "meta": "recordings isrcs",
+            "format": "json",
+        }
+        if user_key:
+            params["user"] = user_key
+        data = self.http.json("https://api.acoustid.org/v2/lookup", post=urlencode(params).encode())
         if data.get("status") != "ok":
             raise MetadataProviderError("metadata_acoustid_unavailable", retryable=False)
-        identities = {
-            str(UUID(recording["id"]))
-            for match in data.get("results", [])
-            if float(match.get("score", 0)) >= 0.98
-            for recording in match.get("recordings", [])
-        }
-        return tuple(sorted(identities))[:5]
+        try:
+            matches: list[dict[str, Any]] = []
+            for hit in data["results"]:
+                score = float(hit["score"])
+                if not 0 <= score <= 1:
+                    raise ValueError
+                recordings = [
+                    {
+                        "id": str(UUID(row["id"])),
+                        "title": str(row.get("title", ""))[:500],
+                        "artists": [str(a["name"])[:500] for a in row.get("artists", [])],
+                        "duration": row.get("duration"),
+                        "isrcs": [
+                            x
+                            for x in row.get("isrcs", [])
+                            if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{3}[0-9]{7}", x)
+                        ],
+                    }
+                    for row in hit.get("recordings", [])
+                ]
+                for item in recordings:
+                    seconds = item["duration"]
+                    if seconds is not None and (
+                        type(seconds) not in (int, float) or not 0 <= seconds < 86400
+                    ):
+                        raise ValueError
+                matches.append(
+                    {
+                        "id": str(UUID(hit["id"])) if hit.get("id") else None,
+                        "score": score,
+                        "recordings": recordings,
+                    }
+                )
+            return sorted(matches, key=lambda m: m["score"], reverse=True)
+        except (TypeError, ValueError, KeyError, AttributeError) as error:
+            raise MetadataProviderError("metadata_response_invalid", retryable=False) from error
 
 
 def retry_after_seconds(value: str | None) -> int:

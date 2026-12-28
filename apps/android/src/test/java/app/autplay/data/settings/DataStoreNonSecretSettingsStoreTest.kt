@@ -37,6 +37,27 @@ class DataStoreNonSecretSettingsStoreTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
+    @Test fun missingLanguageDefaultsToRussianAndSavedLanguagesSurviveUpgrade() = runBlocking {
+        assertEquals("RU", NonSecretSettings().appLanguage)
+        for (saved in listOf(null, "EN", "RU")) {
+            val file = temporaryFolder.root.resolve("language-$saved.preferences_pb")
+            val initial = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val store = hostPreferenceStore(initial, file)
+                assertEquals("RU", store.settings.first().appLanguage)
+                if (saved != null) store.mutate { it.copy(appLanguage = saved) }
+            } finally { initial.coroutineContext[Job]?.cancelAndJoin() }
+
+            val reopened = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val store = hostPreferenceStore(reopened, file)
+                assertEquals(saved ?: "RU", store.settings.first().appLanguage)
+                store.mutate { it.copy(downloadOnMeteredNetwork = true) }
+                assertEquals(saved ?: "RU", store.settings.first().appLanguage)
+            } finally { reopened.coroutineContext[Job]?.cancelAndJoin() }
+        }
+    }
+
     @Test fun audioPreferencesSurviveRecreationAndUnrelatedMutations() = runBlocking {
         val file = temporaryFolder.root.resolve("audio.preferences_pb")
         val expected = PlaybackAudioSettings("ALBUM", -3, true, true, listOf(-2, 3, 0, -4, 1))
@@ -65,6 +86,8 @@ class DataStoreNonSecretSettingsStoreTest {
         try {
             val store = hostPreferenceStore(firstScope, file)
             assertFalse(store.settings.first().smoothTrackTransitions)
+            assertEquals(StreamQuality.ORIGINAL, store.settings.first().streamQuality)
+            store.mutate { it.copy(streamQuality = StreamQuality.ECONOMY) }
             val checkpoint = MiniPlayerDismissalCheckpoint(store)
             assertFalse(checkpoint.restore())
             checkpoint.persist(true)
@@ -77,6 +100,7 @@ class DataStoreNonSecretSettingsStoreTest {
             val checkpoint = MiniPlayerDismissalCheckpoint(store)
             assertTrue(checkpoint.restore())
             assertTrue(store.settings.first().smoothTrackTransitions)
+            assertEquals(StreamQuality.ECONOMY, store.settings.first().streamQuality)
             assertEquals("BLUE", store.settings.first().accentPalette)
             store.mutate { it.copy(smoothTrackTransitions = false) }
             assertFalse(store.settings.first().smoothTrackTransitions)

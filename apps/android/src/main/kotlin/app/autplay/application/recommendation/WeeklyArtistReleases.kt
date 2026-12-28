@@ -5,6 +5,8 @@ import app.autplay.application.artist.displayArtists
 import java.time.LocalDate
 import java.time.format.DateTimeParseException
 
+private const val RELEASE_ARTIST_THRESHOLD = 3
+
 internal fun recommendedReleaseArtists(items: List<HomeRecommendationItem>,
                                       activity: List<app.autplay.data.local.dao.ReleaseArtistActivity>): Set<String> {
     val liked = mutableMapOf<String, MutableSet<String>>()
@@ -14,7 +16,9 @@ internal fun recommendedReleaseArtists(items: List<HomeRecommendationItem>,
         signal.likedTrack?.let { liked.getOrPut(artist) { mutableSetOf() }.add(it) }
         if (signal.day >= 0) days.getOrPut(artist) { mutableSetOf() }.add(signal.day)
     }
-    val qualified = (liked.keys + days.keys).filter { liked[it].orEmpty().size >= 3 || days[it].orEmpty().size >= 3 }.toSet()
+    val qualified = (liked.keys + days.keys).filter {
+        liked[it].orEmpty().size >= RELEASE_ARTIST_THRESHOLD || days[it].orEmpty().size >= RELEASE_ARTIST_THRESHOLD
+    }.toSet()
     val recommended = items.sortedBy { it.displayPosition }.flatMap { displayArtists(it.artist) }
         .map(::artistSearchKey).filter { it in qualified }.distinct()
     return recommended.ifEmpty {

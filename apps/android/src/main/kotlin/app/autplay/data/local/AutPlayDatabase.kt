@@ -80,7 +80,12 @@ import kotlinx.coroutines.Dispatchers
         PortableListeningAliasEntity::class,
         PortableAccountCursorEntity::class,
         PortableAccountStatisticsEntity::class,
+        DeviceArtistExclusion::class,
         app.autplay.data.local.entity.TrackMetadataEntity::class,
+        app.autplay.data.local.entity.WaveSuitabilityEntity::class,
+        app.autplay.data.local.entity.WaveQuestionEntity::class,
+        app.autplay.data.local.entity.WaveQuestionDisplayEntity::class,
+        WaveAnswerQueueEntity::class,
         app.autplay.data.local.entity.MetadataArtworkEntity::class,
         RecordingProjectionEntity::class,
         ReleaseProjectionEntity::class,
@@ -106,6 +111,7 @@ import kotlinx.coroutines.Dispatchers
         ListeningEventEntity::class,
         ListeningTrackTotals::class,
         RecommendationListen::class,
+        MomentReleaseListen::class,
         PortableListeningPending::class,
         JournalLineageEntity::class,
         OfflineJournalEventEntity::class,
@@ -137,12 +143,16 @@ import kotlinx.coroutines.Dispatchers
         GuestRoomProjectionEntity::class,
         GuestWavePreflightEntity::class,
         GuestWaveQueueProjectionEntity::class,
+        MomentPlaylist::class,
+        MomentEntry::class,
     ],
-    version = 28,
+    version = 36,
     exportSchema = true,
 )
 abstract class AutPlayDatabase : RoomDatabase() {
+    abstract fun momentDao(): MomentDao
     abstract fun portableAccountDao(): PortableAccountDao
+    abstract fun artistExclusions(): ArtistExclusionDao
     abstract fun trackMetadataDao(): app.autplay.data.local.dao.TrackMetadataDao
     abstract fun catalogProjectionDao(): CatalogProjectionDao
 
@@ -167,6 +177,7 @@ abstract class AutPlayDatabase : RoomDatabase() {
 
     abstract fun importReviewDao(): ImportReviewDao
     abstract fun waveDao(): WaveDao
+    abstract fun waveAnswerQueueDao(): WaveAnswerQueueDao
     abstract fun guestRoomDao(): GuestRoomDao
     abstract fun serverFeatureProjectionDao(): ServerFeatureProjectionDao
 
@@ -180,6 +191,18 @@ abstract class AutPlayDatabase : RoomDatabase() {
         val MIGRATION_22_23: Migration = ListeningHistorySequenceMigration
         val MIGRATION_24_25: Migration = RecommendationHistoryMigration
         val MIGRATION_27_28: Migration = WaveHistoryMigration
+        val MIGRATION_28_29: Migration = PlaylistNameMigration
+        val MIGRATION_30_31: Migration = WaveQuestionMigration
+        val MIGRATION_31_32: Migration = WaveAnswerQueueMigration
+        val MIGRATION_32_33: Migration = WaveQuestionDisplayMigration
+        val MIGRATION_33_34: Migration = MomentMigration
+        val MIGRATION_34_35: Migration = ArtistExclusionMigration
+        val MIGRATION_35_36: Migration = MomentReleaseMigration
+        val MIGRATION_29_30: Migration = object : Migration(29, 30) {
+            override suspend fun migrate(connection: SQLiteConnection) {
+                connection.execSQL("ALTER TABLE playlist ADD COLUMN wave_analysis_json TEXT")
+            }
+        }
         val MIGRATION_26_27: Migration = object : Migration(26, 27) {
             override suspend fun migrate(connection: SQLiteConnection) {
                 connection.execSQL("ALTER TABLE queue_snapshot ADD COLUMN active_wave_metadata_revision INTEGER")
@@ -253,10 +276,12 @@ abstract class AutPlayDatabase : RoomDatabase() {
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .setQueryCoroutineContext(Dispatchers.IO)
                 .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18)
-                .addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28)
+                .addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28, MIGRATION_28_29)
+                .addMigrations(MIGRATION_29_30, MIGRATION_30_31, MIGRATION_31_32, MIGRATION_32_33)
+                .addMigrations(MIGRATION_33_34, MIGRATION_34_35, MIGRATION_35_36)
                 .apply {
                     if (check != null) {
-                        addMigrations(object : Migration(24, 28) {
+                        addMigrations(object : Migration(24, 33) {
                             override suspend fun migrate(connection: SQLiteConnection) {
                                 check.observe { capture(connection) }
                                 // Keep all actual migration work outside the optional diagnostic guard.
@@ -264,6 +289,11 @@ abstract class AutPlayDatabase : RoomDatabase() {
                                 MIGRATION_25_26.migrate(connection)
                                 MIGRATION_26_27.migrate(connection)
                                 MIGRATION_27_28.migrate(connection)
+                                MIGRATION_28_29.migrate(connection)
+                                MIGRATION_29_30.migrate(connection)
+                                MIGRATION_30_31.migrate(connection)
+                                MIGRATION_31_32.migrate(connection)
+                                MIGRATION_32_33.migrate(connection)
                                 check.observe { compare(connection) }
                             }
                         })

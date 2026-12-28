@@ -6,8 +6,10 @@
 | --- | --- | --- |
 | `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across three parallel jobs, each with disposable PostgreSQL cleanup |
 | `ci-android.yml` | Pull request, `master`, manual | Android lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
-| `ci-android-connected.yml` | Manual, twice-weekly schedule | Android API 26 lifecycle, WorkManager, Room and process-death checks with seven-day test evidence |
+| `ci-android-connected.yml` | Manual, twice-weekly schedule | Full connected suite and process-death checks on API 26, gapless audio on API 33, seven-day test evidence |
+| `ci-acquisition.yml` | Pull request, `master`, manual | Acquisition dependency lock, static checks and Linux tests |
 | `ci-gpu-static.yml` | GPU/server-path pull request/`master`, manual | Isolated GPU lock/lint/format/type/unit checks on a CPU runner |
+| `ci-training.yml` | Pull request, `master`, manual | Sona training dependencies, static checks and tests in the Linux CUDA environment without hardware claims |
 | `release-candidate.yml` | Version tag or manual selection of an existing tag | Unsigned APK, CPU Docker image archive, commit/artifact-bound release-audit package and SHA-256 manifest retained for 14 days |
 
 `Server / Linux` requires all three server jobs to pass. The `core` job runs contract/release
@@ -49,6 +51,14 @@ GitHub Release, push an image, read a signing/deployment secret or deploy.
 
 ## Release-audit gate
 
+For a separately authorized local development RC, `scripts/build-p14-rc.ps1` uses
+`uv run --frozen --offline --no-sync` with the project Python environment to run the same
+Android device checks as the audit. Prepare the interpreter and environment before building.
+The checks bind the development APK hash to installation, foreground and background
+observations, package permissions, process termination and a fresh launch. Missing device
+observations cannot establish a physical A55 pass. The signed release still needs clean
+installation, an upgrade, and the full playback scenarios on both target phones.
+
 `scripts/release_audit_gate.py` turns the credential-free collectors in
 `scripts/p14_release_audit.py` into a fresh, independently verifiable evidence package. Generation
 creates CycloneDX 1.5 SBOMs, clean `uv audit` results, the complete Python/Android license
@@ -64,6 +74,14 @@ validates the semantic PASS conditions, and rejects future-dated, expired, malfo
 path-escaping evidence. Generation and verification need dependency metadata/network access for
 the audits, but no signing key, production credential, live deployment or physical device.
 
+Generation and independent verification both reject empty component inventories, audits
+covering zero packages, findings that contradict a clean summary and scans with zero files
+or bytes. Each of the six license inventories must contain identified dependencies with
+license evidence. The reported counts and publication review obligations must match those
+entries. Each installed Python package must appear in its project's CycloneDX inventory,
+including the project component. A platform-specific package may be in the lock without
+being installed on the audit host.
+
 Both supported release paths invoke `generate` and then `verify` before writing their outer
 manifest/checksum. `package-release.ps1` binds the unsigned, development-signed and trusted-LAN
 APKs, development certificate, CPU server archive and installer ZIP. `release-candidate.yml` binds
@@ -75,9 +93,10 @@ manifest and `SHA256SUMS`.
 | Action | Exact commit | Upstream release |
 | --- | --- | --- |
 | `actions/checkout` | `3d3c42e5aac5ba805825da76410c181273ba90b1` | `v7.0.1` |
-| `astral-sh/setup-uv` | `68559e99cc807c1eb7e9238fd43a15bba460eec2` | `v10.3.3` |
-| `actions/setup-java` | `b843ebf9b913146b38da2eaa7aeddf76074ae1ad` | `v6.1.0` |
+| `astral-sh/setup-uv` | `36300bab3f61b84e19f32b6bd26b7897f3c7e951` | `v10.4.2` |
+| `actions/setup-java` | `d1374f8ac74474200d16ef8ecee22c7ae7a51880` | `v6.3.0` |
 | `actions/upload-artifact` | `cf430e030ddbb5b0abf93d22962f4752f3646cd9` | `v7.0.2` |
+| `ReactiveCircus/android-emulator-runner` | `a421e43855164a8197daf9d8d40fe71c6996bb0d` | `v2.38.0` |
 
 The action commits were resolved from official upstream tags and verified commits. The hosted Linux
 jobs download the versioned Microsoft OpenJDK `17.0.20+8-LTS` x64 archive from the official
@@ -157,6 +176,110 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
+<a id="rehearsing-the-118-upgrade-and-recovery"></a>
+
+## Rehearsing the 1.1.9 upgrade and recovery
+
+Upgrade directly from 1.1.7 to 1.1.9. No intermediate release or tag is required.
+Use the [candidate notes](../release/RELEASE_NOTES_1.1.9.md) and record the exact commit,
+APK hash, server image digest and backup generation for each rehearsal.
+
+The designated release operator owns the stop decision and the recovery log. Record the
+operator and the owner approving the switch under the [deployment gate](DEPLOYMENT.md).
+Keep one writer. Treat the following as a rehearsal on isolated copies until the exact
+signed client, images and target have passed their own checks.
+
+1. Record Android package, signer, build 56 and Room 28, the 1.1.7 server head
+   `0090_track_liked_at`, agent and bridge hashes, queue positions, leases and receipts.
+   Pause intake, drain writers and retain the original installation. Check free space
+   separately for the database and WAL, Vault, temporary working files and the recovery
+   copy. Verify a [backup generation](BACKUP_RESTORE.md#isolated-restore) and retain the
+   independent deletion and consent ledgers.
+2. With workers stopped, migrate the isolated copy once from `0090_track_liked_at` to the single
+   [expected head](../../server/src/autplay/adapters/postgresql/readiness.py)
+   `0099_portable_kinds`. The chain passes through `0097_wave_answers`,
+   `0098_moments` and `0098_artist_exclusions` in that order. Use the full revision
+   IDs since the numeric prefix is shared. Compare the resulting schema with a fresh
+   install. Check existing portable records and cursors, then verify both moment entries
+   and artist exclusions on the upgraded copy. Verify that both new tables for
+   [private answers](../design/AutPlay_Wave_Answers_v1.md) start empty. Confirm that
+   a previous client never starts this exchange and that an unsupported server leaves
+   the QA client's local decisions intact. Revision 0096 adds a private cache for
+   [nightly playlist analysis](../../gpu/README.md#playlist-themes).
+   Revision 0095 includes artist subscriptions, follow settings and publication history. Reject the
+   earlier unnumbered QA database. Never deploy a rehearsal database. After an object-only
+   restore, run [vault-init and verify the Vault layout](BACKUP_RESTORE.md#isolated-restore)
+   before starting Stream. Check that the restored object hashes and modification times
+   are unchanged. Start the matching API and Stream with admission configured
+   in verified static B. Drain direct reads and writes before activating budgets.
+   Check the [entry points and pool limits](RESOURCE_MEASUREMENT.md#маршруты-и-пулы-бд-в-118).
+   Keep external work paused. Reconcile unfinished jobs and
+   any pending grants before admitting new work.
+3. Start the compatible acquisition agent first. Verify its fresh heartbeat and
+   `catalogue_cancel_version=1` before allowing cancellations. Check bridge version,
+   receipt hashes and existing publication checkpoints before resuming the bridge
+   and workers. A 1.1.7 agent understands pause only. Keep cancelled queues isolated
+   from legacy resume commands, including requests already in the spool.
+4. Check the previous client against the approved server contract before opening access.
+   Verify that clients without support for moments or artist exclusions receive only
+   compatible records and cannot overwrite the new data. Check each capability separately.
+   Upgrade `app.autplay` in place with the same signer from 1.1.7 (56) to 1.1.9 (58).
+   Verify [Room 28 → 29 → 30 → 31 → 32 → 33 → 34 → 35 → 36](../../apps/android/src/main/kotlin/app/autplay/data/local/AutPlayDatabase.kt).
+   Reopen the populated database and verify playlists, tracks, pending mutations and
+   foreign keys. Record the separate `app.autplay.qa` migration tests independently
+   from the production package update.
+   Also cover the [upgrade from a QA database at 30](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/ListeningHistoryRetentionTest.kt).
+   Check that prior wave choices survive without fabricated events or timestamps.
+   Verify the [31 → 32 migration](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/WaveAnswerQueueTest.kt)
+   and confirm the private outbox starts empty. In the QA pilot, verify that a lost
+   acknowledgement survives restart, an edit on another phone requires a decision
+   and music reset removes both decisions and pending receipts.
+   Verify [32 → 33](../../apps/android/src/main/kotlin/app/autplay/data/local/WaveQuestionDisplayMigration.kt)
+   from a displayed question, a quiet queue and an unseen slot. Check the last
+   displayed recording across a restart and an intervening unseen question.
+   Confirm that deleting the recording, resetting music or unlinking the account
+   clears the local marker and that it never enters the outbox.
+   Verify moment ranges and transitions at 34, manual queue entries and artist exclusions
+   at 35, and the separate qualified listening history at 36. Check both
+   [populated QA schemas at 34](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/JointReleaseUpgradeTest.kt).
+   Do not infer listening days from pre-upgrade clips. Check that pauses between clips
+   contribute no listening time.
+   Verify playlist ownership and eligibility for analysis, queue
+   identity and position, local bytes and permissions, manual edits, subscriptions,
+   current consent and a new write. Keep automatic work paused on any mismatch.
+
+### Choosing a recovery path
+
+- **Policy failure.** On stale metrics, lost coordination or unconfirmed quotas, stop
+  expansion and select B. Verify the applied mode and real service limits before
+  resuming background work. Drain in-flight operations without restarting Stream.
+- **Code failure.** On failed readiness, repeated startup failure or a playback or
+  authorization regression, freeze writes and drain workers. Before new writes, the
+  previous intact installation can take over after the candidate stops. After new
+  writes, retain the current generation. Use a compatible build or a forward fix.
+  An isolated 0090 clone can test the previous code. Never downgrade a live database,
+  bypass the migration guards or start 1.1.7 on any schema other than 0090.
+  Preserve moment entries, artist exclusions, tombstones and cursors. A narrower
+  portable-record constraint can reject a downgrade. Never delete rows to force it.
+  Keep the Android database intact and use a compatible forward fix after migration.
+  On an isolated clone, reverting 0097 refuses to discard personal answers or receipts,
+  even after an explicit withdrawal. Reverting 0096 drops the derived playlist cache. Reverting
+  0095 refuses to discard subscriptions, follow settings or publication history.
+  Preserve the current database and restore
+  a verified pre-upgrade backup if required.
+- **Data failure.** On corruption, missing bytes or unreconciled writes, keep both
+  installations offline for writes. Restore the verified generation to a fresh
+  database and Vault. Reconcile later changes and both independent ledgers before
+  admitting traffic. Preserve every newer write and withdrawal. A failed comparison
+  keeps the restored copy offline.
+
+After any switch, the operator records readiness, authorized playback and denied access,
+decoded audio, queue age and attempts, active slots, CPU and I/O pressure, available
+space and sync status. Check a fresh process against the same state and verify that
+cancelled work stays stopped and published receipts remain unique. Reopen intake in
+stages only after the owner accepts the results. Recheck audio and pressure under load
+before enabling dynamic limits.
+
 ## Upgrading Sona from 1.1.6 to 1.1.7
 
 The 1.1.6 readiness check expects `0089_account_music_reset`. Version 1.1.7 expects
@@ -182,7 +305,12 @@ client. This guard only covers those data formats. It does not certify a rollbac
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. The Android and Sona release set applies to AutPlay 1.1.5, 1.1.6 and 1.1.7.
+accompanies versions released on macOS. For `v1.1.9`, upload exactly
+`autplay-1.1.9-production.apk` and `autplay-server-v1.1.9.docker.tar.gz`.
+Before publication, verify that the default branch contains the matching two-file rule in
+[`scripts/github_release.py`](../../scripts/github_release.py). The
+[release download check](../../.github/workflows/release-downloads.yml) reads that branch
+on publication and edits.
 GitHub supplies the ZIP and tar.gz source archives from the version tag. The publisher labels the
 server download and links it separately in the release notes.
 

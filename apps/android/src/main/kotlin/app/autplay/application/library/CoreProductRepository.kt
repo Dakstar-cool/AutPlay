@@ -174,12 +174,18 @@ class CoreProductRepository(
             )
         }
 
-    fun releases(profileId: String?, limit: Int = 200): Flow<List<CoreReleaseSummary>> {
+    fun releases(profileId: String?, limit: Int = HOME_RELEASE_LIMIT): Flow<List<CoreReleaseSummary>> {
         require(limit in 1..500)
         return releaseSummaries(profileId, limit)
     }
 
     internal fun releaseSummaries(profileId: String?, limit: Int): Flow<List<CoreReleaseSummary>> =
+        orderedReleases(profileId, limit).map { it.take(limit) }
+
+    internal fun homeReleaseWindow(profileId: String?): Flow<HomeReleaseWindow> =
+        orderedReleases(profileId, HOME_RELEASE_LIMIT).map { homeReleaseWindowOf(it) }
+
+    private fun orderedReleases(profileId: String?, limit: Int): Flow<List<CoreReleaseSummary>> =
         combine(database.catalogProjectionDao().releasesForProfile(effectiveProfile(profileId), limit),
             metadataAlbums.observe(profileId), database.catalogProjectionDao().libraryEditionTracks(effectiveProfile(profileId))) { canonical, groups, tracks ->
             val editions = tracks.groupBy { it.releaseId }
@@ -198,7 +204,7 @@ class CoreProductRepository(
                 summaries + canonical.filterNot { it.release.serverReleaseId in editions }.map { (release, artworkTrackId) ->
                     CoreReleaseSummary(release.localReleaseId, release.title, release.displayArtist, release.releaseDateText, artworkTrackId = artworkTrackId)
                 }).sortedWith(compareByDescending<CoreReleaseSummary> { it.releaseDateText }
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }.thenBy { it.stableId }).take(limit)
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title }.thenBy { it.stableId })
         }
 
     suspend fun artistReleases(profile: String, trackIds: Set<String>): List<CoreReleaseSummary> {
@@ -599,7 +605,34 @@ class CoreProductRepository(
 data class CoreReleaseSummary(val stableId: String, val title: String, val artistName: String?,
     val releaseDateText: String? = null, val ownedTrackCount: Int? = null,
     val artworkTrackId: String? = null, val mbid: String? = null, val releaseGroup: String? = null,
-    val catalogueOnly: Boolean = false)
+    val catalogueOnly: Boolean = false, val fromSubscription: Boolean = false)
+
+private const val HOME_RELEASE_LIMIT = 200
+
+internal data class HomeReleaseWindow(
+    val visible: List<CoreReleaseSummary> = emptyList(),
+    val ownedIds: Map<String, String> = emptyMap(),
+)
+
+/** Keep only routing IDs outside the visible window. Never pick an edition by list order. */
+internal fun ownedReleaseIds(rows: List<CoreReleaseSummary>): Map<String, String> {
+    val ids = mutableMapOf<String, String>()
+    val ambiguous = mutableSetOf<String>()
+    for (row in rows) {
+        val mbid = row.mbid
+        if (row.catalogueOnly || mbid.isNullOrBlank() || mbid in ambiguous) continue
+        val previous = ids.put(mbid, row.stableId)
+        if (previous != null && previous != row.stableId) {
+            ids.remove(mbid)
+            ambiguous.add(mbid)
+        }
+    }
+    return ids
+}
+
+internal fun homeReleaseWindowOf(ordered: List<CoreReleaseSummary>) =
+    HomeReleaseWindow(ordered.take(HOME_RELEASE_LIMIT), ownedReleaseIds(ordered))
+
 internal fun withoutPortablePreferenceReplays(
     entries: List<CoreLibraryEntrySummary>, ownerUserId: String?,
 ): List<CoreLibraryEntrySummary> {
@@ -682,6 +715,8 @@ data class CoreAlbumTrackIdentity(
     val trackRefId: String,
     val localRecordingId: String? = null,
     val serverRecordingId: String? = null,
+    val snapshotId: String? = null,
+    val queueEntryId: String? = null,
 ) {
     internal fun findIn(tracks: List<CoreReleaseDetailTrack>): CoreReleaseDetailTrack? =
         tracks.firstOrNull { it.localUserTrackRefId == trackRefId }

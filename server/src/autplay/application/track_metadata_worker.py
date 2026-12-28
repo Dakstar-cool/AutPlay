@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -60,6 +60,17 @@ def _review_document(candidate: MetadataCandidate) -> dict[str, Any]:
     return document
 
 
+@dataclass(slots=True)
+class _MetadataAttempt:
+    acquisition_digest: str | None = None
+    delay_seconds: int = 0
+
+    def observe(self, error: MetadataProviderError) -> None:
+        # A retry repeats the whole lookup. A later fallback must not shorten a prior wait.
+        if error.retryable:
+            self.delay_seconds = max(self.delay_seconds, error.retry_after_seconds)
+
+
 class TrackMetadataHandler:
     def __init__(
         self,
@@ -70,18 +81,20 @@ class TrackMetadataHandler:
         audio: MetadataAudioTarget | None,
         freeze_renewals: Callable[[], None],
         acoustid_key: str = "",
+        acoustid_user_key: str = "",
     ) -> None:
         self.service, self.work, self.provider = service, work, provider
         self.audio, self.freeze_renewals, self.acoustid_key = audio, freeze_renewals, acoustid_key
+        self.acoustid_user_key = acoustid_user_key
 
     def __call__(self, context: JobExecutionContext, lease: JobLease) -> None:
         ref_id = UUID(str(lease.payload["user_track_ref_id"]))
         generation = int(str(lease.payload["generation"]))
-        self._acquisition_sha256: str | None = None
+        attempt = _MetadataAttempt()
         try:
-            self._run(context, ref_id, generation)
+            self._run(context, ref_id, generation, lease.retry_attempt_no, attempt)
         except MetadataProviderError as error:
-            retry = error.retryable and context.fence.attempt_no < 6
+            retry = error.retryable and lease.retry_attempt_no < 6
             self.freeze_renewals()
             self.service.apply_worker(
                 ref_id,
@@ -89,11 +102,12 @@ class TrackMetadataHandler:
                 context,
                 state="RETRY" if retry else "FAILED",
                 error_code=error.code,
-                expected_acquisition_sha256=self._acquisition_sha256,
+                expected_acquisition_sha256=attempt.acquisition_digest,
             )
             if retry:
+                attempt.observe(error)
                 raise RetryableJobError(
-                    error.code, {"retry_after_seconds": error.retry_after_seconds}
+                    error.code, {"retry_after_seconds": attempt.delay_seconds}
                 ) from error
             raise TerminalJobError(error.code) from error
         except MediaValidationError as error:
@@ -104,18 +118,25 @@ class TrackMetadataHandler:
                 context,
                 state="FAILED",
                 error_code="metadata_media_unreadable",
-                expected_acquisition_sha256=self._acquisition_sha256,
+                expected_acquisition_sha256=attempt.acquisition_digest,
             )
             raise TerminalJobError("metadata_media_unreadable") from error
         except RetryableJobError:
             self.freeze_renewals()
             raise
 
-    def _run(self, context: JobExecutionContext, ref_id: UUID, generation: int) -> None:
+    def _run(
+        self,
+        context: JobExecutionContext,
+        ref_id: UUID,
+        generation: int,
+        retry_attempt: int,
+        attempt: _MetadataAttempt,
+    ) -> None:
         with self.service.sessions.begin() as session:
             ref, row = self.service.locked_job(session, ref_id, generation, context)
             doc = document_from(row)
-            self._acquisition_sha256 = acquisition_sha256(row.document)
+            attempt.acquisition_digest = acquisition_sha256(row.document)
             raw_native = row.document.get("acquisition_evidence")
             native = parse_source_metadata(raw_native) if raw_native else None
             # Specific acquisition or interactive refresh only. Old and sweep jobs have no
@@ -203,7 +224,7 @@ class TrackMetadataHandler:
             ref_id,
             generation,
             context,
-            expected_acquisition_sha256=self._acquisition_sha256,
+            expected_acquisition_sha256=attempt.acquisition_digest,
         )
         measured_duration_ms: int | None = None
         if self.audio is not None:
@@ -212,7 +233,7 @@ class TrackMetadataHandler:
                 generation,
                 context,
                 audio_variant_id=self.audio.audio_variant_id,
-                expected_acquisition_sha256=self._acquisition_sha256,
+                expected_acquisition_sha256=attempt.acquisition_digest,
             )
             embedded = self.work.read_audio(analyze_moods=analyze_audio)
             discovery_labels = (
@@ -234,6 +255,7 @@ class TrackMetadataHandler:
                 context,
                 audio_variant_id=self.audio.audio_variant_id,
                 loudness=embedded.loudness,
+                playback_window=embedded.playback_window,
                 inferred_moods=embedded.inferred_moods if analyze_audio else None,
                 catalogue_moods=(
                     "mtg_jamendo_audio",
@@ -245,7 +267,7 @@ class TrackMetadataHandler:
                 fields=embedded.fields,
                 evidence=evidence,
                 artwork=embedded.artwork,
-                expected_acquisition_sha256=self._acquisition_sha256,
+                expected_acquisition_sha256=attempt.acquisition_digest,
             )
             artwork_exists = artwork_exists or embedded.artwork is not None
         native_group: dict[str, object] | None = None
@@ -272,7 +294,7 @@ class TrackMetadataHandler:
                 else None,
                 evidence=native_evidence,
                 album_group=native_group,
-                expected_acquisition_sha256=self._acquisition_sha256,
+                expected_acquisition_sha256=attempt.acquisition_digest,
             )
             if (
                 not artwork_exists
@@ -297,7 +319,7 @@ class TrackMetadataHandler:
                                 context,
                                 evidence=native_evidence,
                                 artwork=self.work.normalize_artwork(payload),
-                                expected_acquisition_sha256=self._acquisition_sha256,
+                                expected_acquisition_sha256=attempt.acquisition_digest,
                             )
                             artwork_exists = True
                             break
@@ -388,7 +410,7 @@ class TrackMetadataHandler:
                         generation,
                         context,
                         catalogue_moods=("acousticbrainz", effective_recording, moods),
-                        expected_acquisition_sha256=self._acquisition_sha256,
+                        expected_acquisition_sha256=attempt.acquisition_digest,
                     )
 
             if (
@@ -406,7 +428,7 @@ class TrackMetadataHandler:
                         generation,
                         context,
                         performance=performance,
-                        expected_acquisition_sha256=self._acquisition_sha256,
+                        expected_acquisition_sha256=attempt.acquisition_digest,
                     )
             need_cover = need_cover and not (fallback_cover_exists or edition_locked or selection)
             portrait_exists = bool(saved_portrait) and label(
@@ -433,7 +455,7 @@ class TrackMetadataHandler:
                         generation,
                         context,
                         public_images=result,
-                        expected_acquisition_sha256=self._acquisition_sha256,
+                        expected_acquisition_sha256=attempt.acquisition_digest,
                     )
 
             def image(url: str | None, *, is_cover: bool = False) -> bytes | None:
@@ -448,6 +470,7 @@ class TrackMetadataHandler:
                     return self.work.normalize_artwork(data) if data else None
                 except MetadataProviderError as error:
                     if error.retryable:
+                        attempt.observe(error)
                         pending_error = error
                 except MediaValidationError:
                     pass
@@ -498,6 +521,7 @@ class TrackMetadataHandler:
                     )
                 except MetadataProviderError as error:
                     if error.retryable:
+                        attempt.observe(error)
                         pending_error = error
                     continue
                 if not match:
@@ -516,11 +540,7 @@ class TrackMetadataHandler:
                     result = (match, cover, face)
                     need_cover = need_cover and cover is None
                     need_portrait = need_portrait and face is None
-            if (
-                need_cover
-                and not original_exists
-                and (not pending_error or context.fence.attempt_no >= 3)
-            ):
+            if need_cover and not original_exists and (not pending_error or retry_attempt >= 3):
                 context.raise_if_cancelled()
                 try:
                     match = self.provider.find_original_artwork(
@@ -532,8 +552,9 @@ class TrackMetadataHandler:
                         need_cover = False
                 except MetadataProviderError as error:
                     if error.retryable:
+                        attempt.observe(error)
                         pending_error = error
-            if pending_error and (need_cover or need_portrait) and context.fence.attempt_no < 3:
+            if pending_error and (need_cover or need_portrait) and retry_attempt < 3:
                 save_result()
                 raise pending_error
             return result
@@ -551,6 +572,7 @@ class TrackMetadataHandler:
             except MetadataProviderError as error:
                 if not error.retryable:
                     raise
+                attempt.observe(error)
                 search_error, candidates = error, ()
             if not candidates and self.audio is not None and self.acoustid_key:
                 fingerprint = self.work.fingerprint()
@@ -558,6 +580,7 @@ class TrackMetadataHandler:
                     fingerprint.payload.decode("ascii"),
                     fingerprint.duration_ms // 1000,
                     self.acoustid_key,
+                    user_key=self.acoustid_user_key,
                 )
                 found: dict[str, MetadataCandidate] = {}
                 for recording in recordings:
@@ -572,7 +595,7 @@ class TrackMetadataHandler:
                         generation,
                         context,
                         public_images=images,
-                        expected_acquisition_sha256=self._acquisition_sha256,
+                        expected_acquisition_sha256=attempt.acquisition_digest,
                     )
                 raise search_error
             chosen = automatic_candidate(query, candidates)
@@ -587,7 +610,7 @@ class TrackMetadataHandler:
                 state="REVIEW" if candidates else "NOT_FOUND",
                 candidates=[_review_document(item) for item in candidates],
                 album_group=native_group,
-                expected_acquisition_sha256=self._acquisition_sha256,
+                expected_acquisition_sha256=attempt.acquisition_digest,
             )
             return
         if not chosen.release_hydrated or (selection and not chosen.release_members):
@@ -603,7 +626,7 @@ class TrackMetadataHandler:
                 public_images=images,
                 candidates=[_review_document(chosen)],
                 album_group=native_group,
-                expected_acquisition_sha256=self._acquisition_sha256,
+                expected_acquisition_sha256=attempt.acquisition_digest,
             )
             return
         evidence = FieldEvidence(
@@ -631,7 +654,7 @@ class TrackMetadataHandler:
             album_group=group_document,
             catalog_candidate=chosen,
             clear_album_group=True,
-            expected_acquisition_sha256=self._acquisition_sha256,
+            expected_acquisition_sha256=attempt.acquisition_digest,
         )
         artwork = None
         group_artwork = False
@@ -659,6 +682,7 @@ class TrackMetadataHandler:
                     context.raise_if_cancelled()
                     artwork = self.work.normalize_artwork(cover)
             except MetadataProviderError as error:
+                attempt.observe(error)
                 artwork_error = error
             except MediaValidationError:
                 artwork_error = MetadataProviderError(
@@ -691,7 +715,7 @@ class TrackMetadataHandler:
                     generation,
                     context,
                     public_images=(group_match, artwork, None),
-                    expected_acquisition_sha256=self._acquisition_sha256,
+                    expected_acquisition_sha256=attempt.acquisition_digest,
                 )
                 artwork_exists = True
             artwork = None
@@ -711,11 +735,11 @@ class TrackMetadataHandler:
             album_group=group_document,
             catalog_candidate=chosen,
             error_code=artwork_error.code if artwork_error else None,
-            expected_acquisition_sha256=self._acquisition_sha256,
+            expected_acquisition_sha256=attempt.acquisition_digest,
             clear_album_group=True,
         )
-        if artwork_error is not None and artwork_error.retryable and context.fence.attempt_no < 3:
+        if artwork_error is not None and artwork_error.retryable and retry_attempt < 3:
             # Confirmed description is already visible while optional art retries.
             raise RetryableJobError(
-                artwork_error.code, {"retry_after_seconds": artwork_error.retry_after_seconds}
+                artwork_error.code, {"retry_after_seconds": attempt.delay_seconds}
             )

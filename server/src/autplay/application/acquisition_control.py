@@ -2,27 +2,61 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import UUID
+from typing import Any
+from uuid import UUID, uuid4
 
+from autplay.domain.acquisition_policy import MAX_REFERENCE_SECONDS
 from autplay.domain.auth import AccountRole, Principal
 from autplay.domain.web_admin import WebActor, WebAdminError
 
 MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
 MAX_CATALOGUE_ROWS = 10_000
 _CATALOGUE_HEADER = "recording_mbid\tartist\ttitle\talbum\tduration_ms"
+_SHARED_HEADER = "request_id\tartist\ttitle\talbum\tduration_ms\trecording_mbid"
 _IDENTITY = re.compile(r"^[^\x00-\x1f\x7f]{1,200}$")
 _ACTIONS = frozenset({"run", "pause", "resume", "retry", "retry_not_found", "verify"})
 _COUNTS = ("pending", "running", "retry", "downloaded", "not_found", "failed", "needs_review")
-_PROVIDERS = frozenset({"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex"})
+DIRECT_HTTP_SOURCES = ("zvyki", "zvukofon", "lightaudio", "morsmusic")
+_PROVIDERS = frozenset(
+    {"jamendo", "hitmo", "yt_dlp", "soundcloud", "bandcamp", "yandex", *DIRECT_HTTP_SOURCES}
+)
 _PROVIDER_COUNTS = ("requests", "downloaded", "misses", "failures", "deferred")
+CATALOGUE_CAPABILITIES = (
+    "catalogue_version",
+    "catalogue_execution_version",
+    "catalogue_cancel_version",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogueAgentStatus:
+    sources: tuple[str, ...]
+    missing: tuple[str, ...]
+    authorized_sources: tuple[str, ...] = ()
+    shared_supported: bool = False
+    declared_sources: tuple[str, ...] = ()
+    direct_http_sources: tuple[str, ...] = ()
+    search_bar: bool = False
+    source_order: str = "ordered"
+
+    @property
+    def shared_ready(self) -> bool:
+        return self.ready and self.shared_supported and bool(self.authorized_sources)
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.sources) and not self.missing
 
 
 def _valid_identity(value: str) -> bool:
@@ -67,7 +101,7 @@ class CatalogueAcquisitionTrack:
                 len(text) <= 1000 and (not text or text.isprintable())
                 for text in (self.artist, self.title, self.album or "")
             )
-            and 1 <= self.duration_ms <= 20 * 60 * 1000
+            and 1 <= self.duration_ms <= MAX_REFERENCE_SECONDS * 1000
         ):
             raise ValueError("catalogue_acquisition_track_invalid")
         return "\t".join(
@@ -87,7 +121,7 @@ class AcquisitionControlService:
         self._catalogue_owner = catalogue_owner
         names: tuple[str, ...] = ("requests", "playlists", "status")
         if catalogue_owner is not None:
-            names += ("catalogue-results",)
+            names += ("catalogue-results", "search")
         for name in names:
             directory = root / name
             if directory.is_symlink() or directory.is_junction():
@@ -106,7 +140,15 @@ class AcquisitionControlService:
                 value = self._read(path)
                 counts = {key: self._number(value.get(key), 0, 10_000) for key in _COUNTS}
                 state = value.get("state")
-                if state not in {"queued", "running", "paused", "finished", "failed"}:
+                if state not in {
+                    "queued",
+                    "running",
+                    "paused",
+                    "finished",
+                    "failed",
+                    "cancelling",
+                    "cancelled",
+                }:
                     raise ValueError("invalid state")
                 raw_error = value.get("last_error")
                 last_error = (
@@ -159,20 +201,25 @@ class AcquisitionControlService:
         return self._online_agent() is not None
 
     def _online_agent(self) -> dict[str, object] | None:
-        path = self._root / "agent.json"
-        if not path.is_file():
-            return None
+        return self.read_heartbeat(self._root)
+
+    @classmethod
+    def read_heartbeat(cls, root: Path) -> dict[str, object] | None:
+        path = root / "agent.json"
         try:
-            document = self._read(path)
+            if not path.is_file() or path.is_symlink():
+                return None
+            document = cls._read(path)
             seen = document.get("last_seen_unix")
             if (
-                document.get("schema_version") == 1
+                type(document.get("schema_version")) is int
+                and document["schema_version"] == 1
                 and isinstance(seen, int | float)
                 and not isinstance(seen, bool)
                 and 0 <= time.time() - seen <= 30
             ):
                 return document
-        except OSError, ValueError, TypeError:
+        except OSError, ValueError, TypeError, OverflowError:
             pass
         return None
 
@@ -187,28 +234,206 @@ class AcquisitionControlService:
             not isinstance(values, list)
             or not 1 <= len(values) <= len(_PROVIDERS)
             or any(not isinstance(name, str) or name not in _PROVIDERS for name in values)
+            or len(set(values)) != len(values)
         ):
             return ()
         return tuple(values)
 
+    @classmethod
+    def catalogue_status(cls, root: Path) -> CatalogueAgentStatus:
+        """Read only. Use the same negotiation for rollout checks and live requests."""
+        agent = cls.read_heartbeat(root)
+        if agent is None:
+            return CatalogueAgentStatus((), ("heartbeat",))
+        missing = tuple(
+            key
+            for key in CATALOGUE_CAPABILITIES
+            if type(agent.get(key)) is not int or agent[key] != 1
+        )
+        sources = cls._agent_sources(agent)
+        version = agent.get("shared_acquisition_version")
+        supported = type(version) is int and version == 1
+        authorized = cls._agent_sources({"sources": agent.get("authorized_sources")})
+        declared = cls._agent_sources({"sources": agent.get("declared_sources", list(authorized))})
+        direct_http = cls._agent_sources({"sources": agent.get("direct_http_sources")})
+        if (
+            not supported
+            or not set(authorized).issubset(sources)
+            or not set(authorized).issubset(declared)
+            or set(direct_http) != set(sources).intersection(DIRECT_HTTP_SOURCES)
+        ):
+            authorized = ()
+        return CatalogueAgentStatus(
+            sources,
+            missing if sources else (*missing, "sources"),
+            authorized,
+            supported,
+            declared,
+            direct_http,
+            type(agent.get("search_bar_version")) is int and agent["search_bar_version"] == 1,
+            "round-robin" if agent.get("source_order") == "round-robin" else "ordered",
+        )
+
+    def search_sources(
+        self,
+        actor: Principal,
+        query: str,
+        sources: tuple[str, ...],
+        *,
+        progress: Callable[[dict[str, list[dict[str, Any]]]], None] | None = None,
+        artwork_only: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """One short-lived owner request. Never pass URLs or credentials to the API."""
+        self._require_catalogue_owner(actor)
+        status = self.catalogue_status(self._root)
+        if not status.shared_ready or not status.search_bar or not _valid_identity(query):
+            return {}
+        names = [s for s in status.authorized_sources if s != "yt_dlp" and s in sources]
+        if not names or (
+            artwork_only and (names not in (["soundcloud"], ["lightaudio"]) or progress is not None)
+        ):
+            return {}
+        directory = self._root / "search"
+        if directory.is_symlink() or directory.is_junction():
+            return {}
+        # A visible cover must never occupy the inbox for a new search.
+        request = directory / (str(uuid4()) + (".cover" if artwork_only else ".query"))
+        reply = request.with_suffix(".thumb" if artwork_only else ".reply")
+        budget = 3.8 if artwork_only else 5.0
+        deadline = time.monotonic() + budget
+        try:
+            self._write_new(
+                request,
+                json.dumps(
+                    {
+                        "version": 1,
+                        "query": query,
+                        "sources": names,
+                        **({"progressive": True} if progress else {}),
+                        **({"artwork_only": True} if artwork_only else {}),
+                        "expires": time.time() + budget,
+                    }
+                ).encode(),
+            )
+            seen: set[str] = set()
+            eager_until = time.monotonic() + 0.4
+            revision = None
+            while time.monotonic() < deadline:
+                # The agent atomically replaces a cumulative page. Poll for a new
+                # revision without repeatedly decoding the same (up to 1 MiB) JSON.
+                try:
+                    info = reply.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    current = None
+                else:
+                    if not stat.S_ISREG(info.st_mode):
+                        break
+                    current = (info.st_ino, info.st_mtime_ns, info.st_size)
+                if current is not None and current != revision:
+                    revision = current
+                    document = self._read(reply, max_bytes=1024**2)
+                    results = document.get("results")
+                    if document.get("version") != 1 or not isinstance(results, dict):
+                        break
+                    page = {
+                        name: [row for row in rows[:25] if isinstance(row, dict)]
+                        for name, rows in results.items()
+                        if name in names and isinstance(rows, list)
+                    }
+                    if document.get("pending") is not True:
+                        return page
+                    if progress and page.keys() - seen:
+                        seen.update(page)
+                        progress(page)
+                if not request.exists():
+                    break
+                eager = not seen and time.monotonic() < eager_until
+                time.sleep((0.012 if eager else 0.02) if progress else 0.05)
+        except OSError, ValueError, WebAdminError:
+            return {}
+        finally:
+            request.unlink(missing_ok=True)
+            reply.unlink(missing_ok=True)
+        return {}
+
+    def search_cover(self, actor: Principal, source: str, ref: str) -> bytes | None:
+        self._require_catalogue_owner(actor)
+        status = self.catalogue_status(self._root)
+        directory = self._root / "search"
+        if (
+            not status.shared_ready
+            or not status.search_bar
+            or source not in status.authorized_sources
+            or source == "yt_dlp"
+            or not re.fullmatch("[0-9a-f]{64}", ref)
+            or directory.is_symlink()
+            or directory.is_junction()
+        ):
+            return None
+        request = directory / f"{uuid4()}.cover"
+        reply = request.with_suffix(".thumb")
+        deadline = time.monotonic() + 5.5
+        try:
+            self._write_new(
+                request,
+                json.dumps(
+                    {
+                        "version": 1,
+                        "source": source,
+                        "ref": ref,
+                        "expires": time.time() + 5.5,
+                    }
+                ).encode(),
+            )
+            while time.monotonic() < deadline and request.is_file():
+                if reply.is_file():
+                    doc = self._read(reply, max_bytes=720000)
+                    data = doc.get("data")
+                    if (
+                        doc.get("version") == 1
+                        and doc.get("ref") == ref
+                        and isinstance(data, str)
+                        and data
+                    ):
+                        return base64.b64decode(data, validate=True)
+                    break
+                time.sleep(0.06)
+        except OSError, ValueError, WebAdminError:
+            return None
+        finally:
+            request.unlink(missing_ok=True)
+            reply.unlink(missing_ok=True)
+        return None
+
     def catalogue_available(self, actor: Principal) -> bool:
-        if actor.user_id != self._catalogue_owner or actor.role is not AccountRole.OWNER:
-            return False
-        agent = self._online_agent()
-        return bool(agent and agent.get("catalogue_version") == 1 and self._agent_sources(agent))
+        return (
+            actor.user_id == self._catalogue_owner
+            and actor.role is AccountRole.OWNER
+            and self.catalogue_status(self._root).ready
+        )
 
     def submit_catalogue(
         self,
         actor: Principal,
         queue: UUID,
         tracks: list[CatalogueAcquisitionTrack],
+        *,
+        shared: bool = False,
+        recording_mbid: UUID | None = None,
     ) -> bool:
         self._require_catalogue_owner(actor)
-        if not self.catalogue_available(actor) or not 1 <= len(tracks) <= MAX_CATALOGUE_ROWS:
+        agent = self.catalogue_status(self._root)
+        if not agent.ready or not 1 <= len(tracks) <= MAX_CATALOGUE_ROWS:
             return False
-        payload = (
-            "\n".join([_CATALOGUE_HEADER, *(track.line() for track in tracks)]) + "\n"
-        ).encode()
+        if shared:
+            if not agent.shared_ready or len(tracks) != 1:
+                return False
+            line = tracks[0].line() + "\t" + (str(recording_mbid) if recording_mbid else "")
+            payload = f"{_SHARED_HEADER}\n{line}\n".encode()
+        else:
+            payload = (
+                "\n".join([_CATALOGUE_HEADER, *(track.line() for track in tracks)]) + "\n"
+            ).encode()
         if len(payload) > MAX_PLAYLIST_BYTES:
             return False
         playlist = self._root / "playlists" / f"{queue}.txt"
@@ -225,12 +450,26 @@ class AcquisitionControlService:
             self._write_new(playlist, payload)
         options = {"workers": 2, "yt_dlp_concurrency": 1, "soundcloud_concurrency": 1}
         if not status.exists():
-            self._write_new(status, self._queued_status(options, catalogue=True))
-        elif self._read(status).get("catalogue") is not True:
-            raise WebAdminError("operation_conflict")
+            self._write_new(
+                status,
+                self._queued_status(
+                    options, catalogue=True, authorized=agent.authorized_sources if shared else ()
+                ),
+            )
+        else:
+            previous = self._read(status)
+            if previous.get("catalogue") is not True or ("shared_sources" in previous) != shared:
+                raise WebAdminError("operation_conflict")
         if not (command.exists() or (self._root / "handled" / command.name).exists()):
-            self._write_new(command, self._submit_command(queue, options))
+            self._write_new(command, self._submit_command(queue, options, shared=shared))
         return True
+
+    def submitted_sources(self, actor: Principal, queue: UUID) -> tuple[str, ...]:
+        self._require_catalogue_owner(actor)
+        status = self._read(self._root / "status" / f"{queue}.json")
+        if status.get("catalogue") is not True:
+            return ()
+        return self._agent_sources({"sources": status.get("shared_sources")})
 
     def catalogue_progress(self, actor: Principal, queue: UUID) -> dict[str, int] | None:
         self._require_catalogue_owner(actor)
@@ -273,14 +512,29 @@ class AcquisitionControlService:
         if actor.user_id != self._catalogue_owner or actor.role is not AccountRole.OWNER:
             raise WebAdminError("forbidden")
 
+    def catalogue_cancelled(self, actor: Principal, queue: UUID) -> bool:
+        self._require_catalogue_owner(actor)
+        status = self._read(self._root / "status" / f"{queue}.json")
+        if status.get("catalogue") is not True:
+            raise WebAdminError("acquisition_queue_missing")
+        return status.get("state") == "cancelled" and status.get("cancel_version") == 1
+
     def control_catalogue(self, actor: Principal, request: UUID, queue: UUID, action: str) -> None:
         self._require_catalogue_owner(actor)
-        if action not in {"pause", "resume"}:
+        if action not in {"pause", "resume", "cancel"}:
             raise WebAdminError("acquisition_action_invalid")
         status = self._root / "status" / f"{queue}.json"
         if self._read(status).get("catalogue") is not True:
             raise WebAdminError("acquisition_queue_missing")
+        if action != "cancel":
+            self._require_open_queue(queue)
         command = self._root / "requests" / f"{request}.json"
+        if action == "cancel":
+            if self.catalogue_cancelled(actor, queue):
+                return
+            agent = self._online_agent()
+            if not agent or agent.get("catalogue_cancel_version") != 1:
+                raise WebAdminError("acquisition_cancel_unsupported")
         if not (command.exists() or (self._root / "handled" / command.name).exists()):
             self._write_new(
                 command,
@@ -291,7 +545,9 @@ class AcquisitionControlService:
             )
 
     @staticmethod
-    def _queued_status(options: dict[str, int], *, catalogue: bool = False) -> bytes:
+    def _queued_status(
+        options: dict[str, int], *, catalogue: bool = False, authorized: tuple[str, ...] = ()
+    ) -> bytes:
         return json.dumps(
             {
                 "state": "queued",
@@ -301,14 +557,20 @@ class AcquisitionControlService:
                 **options,
                 "last_error": None,
                 **({"catalogue": True} if catalogue else {}),
+                **({"shared_sources": authorized} if authorized else {}),
             },
             separators=(",", ":"),
         ).encode("ascii")
 
     @staticmethod
-    def _submit_command(queue: UUID, options: dict[str, int]) -> bytes:
+    def _submit_command(queue: UUID, options: dict[str, int], *, shared: bool = False) -> bytes:
         return json.dumps(
-            {"schema_version": 1, "action": "submit", "queue_id": str(queue), **options},
+            {
+                "schema_version": 2 if shared else 1,
+                "action": "submit",
+                "queue_id": str(queue),
+                **options,
+            },
             separators=(",", ":"),
         ).encode("ascii")
 
@@ -399,12 +661,20 @@ class AcquisitionControlService:
             soundcloud_concurrency=soundcloud_concurrency,
         )
 
+    def _require_open_queue(self, queue_id: UUID) -> None:
+        path = self._root / "status" / f"{queue_id}.json"
+        try:
+            state = self._read(path).get("state")
+        except (OSError, ValueError) as error:
+            raise WebAdminError("acquisition_queue_missing") from error
+        if state in {"cancelling", "cancelled"}:
+            raise WebAdminError("acquisition_action_invalid")
+
     def action(self, actor: WebActor, operation_id: UUID, queue_id: UUID, action: str) -> None:
         self._owner(actor)
         if action not in _ACTIONS:
             raise WebAdminError("acquisition_action_invalid")
-        if not (self._root / "status" / f"{queue_id}.json").is_file():
-            raise WebAdminError("acquisition_queue_missing")
+        self._require_open_queue(queue_id)
         self._write_new(
             self._root / "requests" / f"{operation_id}.json",
             json.dumps(
@@ -424,8 +694,7 @@ class AcquisitionControlService:
         soundcloud_concurrency: int,
     ) -> None:
         self._owner(actor)
-        if not (self._root / "status" / f"{queue_id}.json").is_file():
-            raise WebAdminError("acquisition_queue_missing")
+        self._require_open_queue(queue_id)
         self._number(workers, 1, 4)
         self._number(yt_dlp_concurrency, 1, 2)
         self._number(soundcloud_concurrency, 1, 2)
@@ -474,7 +743,10 @@ class AcquisitionControlService:
                     os.fchmod(handle.fileno(), 0o660)
                 handle.write(payload)
                 handle.flush()
-                os.fsync(handle.fileno())
+                # Only short-lived search IPC can be lost on reboot. Queue
+                # commands, submissions and playlists must remain durable.
+                if path.parent.name != "search" or path.suffix not in {".query", ".cover"}:
+                    os.fsync(handle.fileno())
             os.link(temporary, path)
         except OSError as error:
             raise WebAdminError("acquisition_control_unavailable") from error

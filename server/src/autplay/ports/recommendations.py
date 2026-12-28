@@ -35,7 +35,10 @@ class AtomicRecommendationWriter(Protocol):
         query: RecommendationQuery,
         *,
         retained_until: datetime,
-        serve: Callable[[RecommendationInputSnapshot], RecommendationResponse],
+        serve: Callable[
+            [RecommendationInputSnapshot],
+            tuple[RecommendationResponse, tuple[ScoredCandidate, ...]],
+        ],
         include_short_term_interest: bool = False,
     ) -> RecommendationResponse: ...
 

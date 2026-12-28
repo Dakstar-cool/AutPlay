@@ -506,6 +506,11 @@
     <string name="settings_scan_folder">Просканировать папку снова</string>
     <string name="settings_folder_privacy">Папка используется для обновления медиатеки. Поиск музыки на телефоне запрашивает отдельный доступ к аудиофайлам. Разрешения можно отозвать в настройках Android.</string>
     <string name="settings_metered_downloads">Скачивать треки через мобильный интернет</string>
+    <string name="settings_stream_quality">Качество по сети</string>
+    <string name="settings_stream_original">Максимальное качество</string>
+    <string name="settings_stream_original_hint">Слушайте оригинал. Если сеть подведёт, до конца трека включится экономия трафика.</string>
+    <string name="settings_stream_economy">Экономия трафика</string>
+    <string name="settings_stream_economy_hint">Поток Opus 128 кбит/с. Скачанные треки и файлы на телефоне сохраняют исходное качество.</string>
     <string name="settings_smooth_track_transitions">Предзагрузка следующего трека</string>
     <string name="settings_transfer">Перенос настроек</string>
     <string name="settings_export">Сохранить настройки в файл</string>
@@ -677,9 +682,6 @@
     <string name="variation_skips_count">%1$d / %2$d</string>
     <string name="detail_collection_listen">Слушать</string>
     <string name="detail_artist_popular">Вы слушали у этого исполнителя</string>
-    <string name="artist_track_heard">Вы слушали</string>
-    <string name="artist_public_plays">Прослушивания в ListenBrainz · %1$,d</string>
-    <string name="artist_personal_plays">Ваши прослушивания · %1$,d</string>
     <string name="detail_finish_edit">Готово</string>
     <string name="detail_open_artist">Открыть исполнителя</string>
     <string name="personal_library_search">Поиск в моей музыке</string>

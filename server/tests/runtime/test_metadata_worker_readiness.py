@@ -8,7 +8,7 @@ from autplay.entrypoints import metadata_worker
 from sqlalchemy import create_engine
 
 
-@pytest.mark.parametrize("workload_version,expected", [(3, 0), (1, 3)])
+@pytest.mark.parametrize("workload_version,expected", [(3, 0), (2, 0), (1, 3)])
 def test_readiness_requires_metadata_budget_without_starting_work(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -35,6 +35,9 @@ def test_readiness_requires_metadata_budget_without_starting_work(
         lambda *_args, **_kwargs: pytest.fail("readiness started worker runtime"),
     )
 
+    if workload_version == 1:
+        assert metadata_worker.main(["--once"]) == 3
+        assert "metadata_budget_unconfigured" in capsys.readouterr().err
     assert metadata_worker.main(["--check-readiness"]) == expected
     output = capsys.readouterr()
     if expected == 0:

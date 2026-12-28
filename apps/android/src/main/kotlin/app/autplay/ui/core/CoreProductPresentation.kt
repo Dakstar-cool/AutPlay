@@ -117,7 +117,7 @@ internal fun buildHomeScreenUiState(
     releases = releases.map {
         HomeReleaseUiItem(it.stableId, it.title, it.artistName ?: unknownArtist, it.releaseDateText,
             releaseMbid = it.mbid, artworkTrackId = it.artworkTrackId, inLibrary = (it.ownedTrackCount ?: 0) > 0,
-            catalogueOnly = it.catalogueOnly)
+            catalogueOnly = it.catalogueOnly, fromSubscription = it.fromSubscription)
     },
     recommendations = recommendations,
     continueListening = continueListening?.takeIf { it.localUserTrackRefId in playableTrackIds }?.let { queue ->

@@ -33,6 +33,15 @@ dropped callback count alongside these figures. On Android 12 and newer the
 frame budget comes from the window. Older versions in this probe use a fixed
 60 Hz budget. The debug runs include the instrumentation process and Android accessibility polling during the open sample. Use them to reproduce relative changes on the same environment.
 
+To measure browsing during import, add `-e playlistImport true` to the instrument
+command and omit `playlistOpeningOnly`. After the baseline visits, the probe
+reopens the 5,200-entry playlist and swipes while importing audio from the test
+APK through the local library repository. The importer waits 100 ms between
+writes and leaves playlist membership unchanged. The `browse-import` segment
+requires both visible movement and at least one committed import during the
+swipes. Record `importedDuringSwipes` alongside the frame metrics. Use a fresh
+disposable installation for the next comparison.
+
 ## Galaxy M52 and A55
 
 Run the debug probe once on each phone as a fixture check. Keep its app data for

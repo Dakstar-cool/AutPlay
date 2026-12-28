@@ -13,6 +13,111 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PortableAccountDataTransportTest {
+    @Test fun dedicatedRecordKindsCannotCrossSourcesEvenWhenBothFeaturesAreAdvertised(): Unit = runBlocking {
+        val account = id(1)
+        val profile = ServerProfileId(id(2))
+        val rule = ArtistExclusionRule("mb:" + id(7), 1, true)
+        val exclusion = PortableAccountDataCodec.checked(rule.recordId(account), "ARTIST_EXCLUSION", rule.document())
+        val moment = app.autplay.data.local.MomentPlaylist(profile.value, id(8), "List", "SETS", 45, 99).portable()
+        val cursor = PortableDataCursor("1970-01-01T00:00:00Z", id(0))
+        fun page(record: PortableDataRecord) = MockResponse()
+            .setHeader("X-AutPlay-Moments", "1")
+            .setHeader("X-AutPlay-Artist-Exclusions", "1")
+            .setBody(buildJsonObject {
+                put("account_id", account)
+                put("records", JsonArray(listOf(record.wire())))
+                put("cursor", buildJsonObject {
+                    put("time", "2026-01-01T00:00:00Z")
+                    put("id", record.recordId)
+                })
+                put("next", JsonNull)
+            }.toString())
+        MockWebServer().use { server ->
+            server.start()
+            val transport = OkHttpPortableAccountDataTransport(server.url("/api/v1").toString(), profile, credentials(profile))
+            for ((source, record) in listOf("records" to exclusion, "records" to moment,
+                "moments_v1" to exclusion, "artist_exclusions" to moment)) {
+                server.enqueue(page(record))
+                val error = runCatching { transport.download(account, source, cursor) }.exceptionOrNull()
+                assertEquals("ACCOUNT_DATA_RESPONSE_INVALID", error?.message)
+            }
+            for ((source, record) in listOf("moments_v1" to moment, "artist_exclusions" to exclusion)) {
+                server.enqueue(page(record))
+                assertEquals(record, transport.download(account, source, cursor).records.single())
+            }
+            assertTrue(runCatching { transport.upload(account, listOf(exclusion, moment)) }.isFailure)
+            assertEquals(6, server.requestCount)
+        }
+    }
+
+    @Test fun exclusionPostKeepsTheGenerationObservedBeforeSending(): Unit = runBlocking {
+        val account = id(1)
+        val profile = ServerProfileId(id(2))
+        val rule = ArtistExclusionRule("mb:" + id(7), 1, true)
+        val key = rule.recordId(account)
+        val sent = PortableAccountDataCodec.checked(key, "ARTIST_EXCLUSION", rule.document())
+        val header = "X-AutPlay-Artist-Exclusions-Reset"
+        val cursor = PortableDataCursor("1970-01-01T00:00:00Z", id(0))
+        fun page(generation: String) = MockResponse()
+            .setHeader("X-AutPlay-Artist-Exclusions", "1")
+            .setHeader(header, generation)
+            .setBody("""{"account_id":"$account","records":[],"cursor":null,"next":null}""")
+        MockWebServer().use { server ->
+            server.start()
+            val transport = OkHttpPortableAccountDataTransport(server.url("/api/v1").toString(), profile, credentials(profile))
+            server.enqueue(page(id(12)))
+            server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":{"code":"account_music_reset_required"}}"""))
+            server.enqueue(page(id(13)))
+            transport.download(account, "records", cursor)
+            val rejected = runCatching { transport.uploadExclusions(account, listOf(sent)) }.exceptionOrNull()
+            assertEquals("account_music_reset_required", (rejected as PortableAccountDataException).code)
+            assertNull(server.takeRequest().getHeader(header))
+            assertEquals(id(12), server.takeRequest().getHeader(header))
+            val switched = runCatching { transport.download(account, "artist_exclusions", cursor) }.exceptionOrNull()
+            assertEquals("account_music_reset_required", (switched as PortableAccountDataException).code)
+            assertEquals(3, server.requestCount)
+        }
+    }
+
+    @Test fun artistExclusionsRequireCapabilityAndTheirOwnCompleteWinnerAck(): Unit = runBlocking {
+        val account = id(1)
+        val profile = ServerProfileId(id(2))
+        val artist = "mb:" + id(7)
+        val key = PortableAccountDataRepository.exclusionId(account, artist)
+        fun rule(excluded: Boolean) = PortableAccountDataCodec.checked(key, "ARTIST_EXCLUSION", buildJsonObject {
+            put("version", 1)
+            put("artist_id", artist)
+            put("counter", 2)
+            put("excluded", excluded)
+        })
+        MockWebServer().use { server ->
+            server.start()
+            val transport = OkHttpPortableAccountDataTransport(server.url("/api/v1").toString(), profile, credentials(profile))
+            val after = PortableDataCursor("2026-10-07T12:00:00Z", id(0))
+            val empty = """{"account_id":"$account","records":[],"cursor":null,"next":null}"""
+            server.enqueue(MockResponse().setBody(empty))
+            transport.download(account, "records", after)
+            assertEquals(false, transport.artistExclusionsSupported)
+            assertTrue(runCatching { transport.upload(account, listOf(rule(true))) }.isFailure)
+            server.enqueue(MockResponse().setHeader("X-AutPlay-Artist-Exclusions", "1").setBody(empty))
+            transport.download(account, "artist_exclusions", after)
+            assertEquals(true, transport.artistExclusionsSupported)
+            server.takeRequest()
+            assertEquals("artist_exclusions", server.takeRequest().requestUrl!!.queryParameter("source"))
+            fun ack(winner: PortableDataRecord) = buildJsonObject {
+                put("account_id", account)
+                put("accepted", JsonArray(listOf(JsonPrimitive(key))))
+                put("artist_exclusions", JsonArray(listOf(winner.wire())))
+            }.toString()
+            server.enqueue(MockResponse().setBody(ack(rule(true))))
+            assertEquals(listOf(rule(true)), transport.uploadExclusions(account, listOf(rule(false))))
+            val body = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+            assertEquals(rule(false).wire(), body.getValue("records").jsonArray.single())
+            server.enqueue(MockResponse().setBody(ack(rule(false))))
+            assertTrue(runCatching { transport.uploadExclusions(account, listOf(rule(true))) }.isFailure)
+        }
+    }
+
     @Test fun boundedLargePagesEncodedCursorAndOwnerValidationShareTheAuthenticatedTransport() = runBlocking {
         val account = id(1); val profile = ServerProfileId(id(2))
         val records = (10..41).map { number -> PortableAccountDataCodec.listening(
@@ -38,6 +143,7 @@ class PortableAccountDataTransportTest {
             assertEquals("no-store", get.getHeader("Cache-Control"))
             assertEquals("1", get.getHeader("X-AutPlay-Liked-At-Ms"))
             assertEquals("1", get.getHeader("X-AutPlay-Wave-Activity"))
+            assertEquals("1", get.getHeader("X-AutPlay-Wave-Mixes"))
             assertEquals("Bearer synthetic-test-access", get.getHeader("Authorization"))
             assertFalse(get.path!!.contains("synthetic-test-access"))
             transport.upload(account, records)

@@ -664,6 +664,78 @@ class PlaybackPersistenceRepositoryTest {
         assertEquals(listOf(uuid(1), uuid(2)), restored.entries.map { it.localUserTrackRefId })
     }
 
+    @Test fun exhaustedOfflineWaveReusesOnlyPlayedEntriesAndRechecksExclusionsAfterRestore() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val wave = PersonalWaveSession.start("GENERAL")
+        val dao = database.libraryDao()
+        val initial = (1..3).map { i ->
+            dao.upsertTrackRef(track(id(i), uuid(i + 10)).copy(serverUserTrackRefId = uuid(i + 20), rawTitle = "Song $i"))
+            dao.upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(uuid(30 + i), null, uuid(i),
+                1, "LOCAL", "LOCAL", "CLEAN", null, 0, null, 1))
+            database.localAudioDao().upsertState(app.autplay.data.local.entity.LocalAudioStateEntity(
+                uuid(40 + i), uuid(i), null, null, "content://media/audio/$i", true, null,
+                null, null, null, null, null, null, null, null, 1000, "AVAILABLE", "USER_IMPORT",
+                null, null, null, 1, 1))
+            NewPlaybackQueueEntry(id(100 + i), id(i), "WAVE", "LOCAL_THEN_VAULT")
+        }
+        repo.activateQueue(wave.id, initial, "USER", wave.queueContext(null), null, "GENERAL", 1,
+            startEntryId = id(102))
+        val restored = requireNotNull(repo.restoreActive())
+        val tail = restored.entries.last().queueEntryId
+        val more = repo.extendWave(wave.id.value, tail, 3, null, false)
+        assertEquals(listOf(uuid(1)), more.map { it.localUserTrackRefId })
+        assertTrue(more.single().queueEntryId != uuid(101))
+        assertEquals(uuid(102), repo.restoreActive()?.snapshot?.currentEntryId)
+        assertTrue(repo.extendWave(wave.id.value, more.single().queueEntryId, 4, null, false).isEmpty())
+        suspend fun block(i: Int) = dao.upsertPreference(
+            UserTrackPreferenceEntity(uuid(i), "DISLIKED", null, false, "CLEAN", 0, 1, "legacy-unscoped"))
+        block(2)
+        block(3)
+        val live = more.single().queueEntryId
+        val one = repo.extendWave(wave.id.value, live, 4, null, false, playingEntryId = live)
+        assertEquals(listOf(uuid(1)), one.map { it.localUserTrackRefId })
+        block(1)
+        val last = one.single().queueEntryId
+        assertTrue(repo.extendWave(wave.id.value, last, 5, null, false, playingEntryId = last).isEmpty())
+    }
+
+    @Test fun onlineOfflineOnlineRefillUsesTheRestoredTailAndKeepsSourceRanks() = runBlocking {
+        val repo = PlaybackPersistenceRepository(database)
+        val profile = uuid(550)
+        val binding = ClientEventBinding(UserId(uuid(551)), DeviceId(uuid(552)), ServerProfileId(profile))
+        val cursor = SyncBindingInitializer(database).ensure(binding)
+        val owner = binding.copy(journalEpoch = LocalId(cursor.journalEpoch))
+        val dao = database.libraryDao()
+        for ((i, artist) in listOf("A", "A feat. Guest", "B", "A", "C").withIndex()) {
+            dao.upsertTrackRef(track(id(i + 1), uuid(i + 11), profile).copy(
+                serverUserTrackRefId = uuid(i + 21), rawTitle = "Song $i", rawArtist = artist, syncState = "CLEAN",
+            ))
+            if (i == 1 || i == 2) {
+                dao.upsertEntry(app.autplay.data.local.entity.LibraryEntryEntity(uuid(30 + i), null, uuid(i + 1),
+                    1, "LOCAL", "LOCAL", "CLEAN", null, 0, null, 1, serverProfileId = profile))
+                database.localAudioDao().upsertState(app.autplay.data.local.entity.LocalAudioStateEntity(
+                    uuid(40 + i), uuid(i + 1), null, null, "content://media/audio/$i", true, null,
+                    null, null, null, null, null, null, null, null, 1000, "AVAILABLE", "USER_IMPORT",
+                    null, null, null, 1, 1))
+            }
+        }
+        fun response(request: Int, vararg recordings: Int) = ServerRecommendationResult(uuid(request), "served",
+            recordings.mapIndexed { i, rec -> ServerRecommendationItem(uuid(rec), i + 1, 1.0, "LIKED_TRACK", "recommendations") })
+        val queue = PersonalWaveQueue(database)
+        val snapshot = requireNotNull(queue.start(owner, OrdinaryQueueReplacementGuard(null, null, profile), true,
+            { true }) { _, _ -> response(101, 11) })
+        val first = requireNotNull(repo.restoreActive()).entries.single()
+        assertEquals("RECOMMENDED", first.sourceOrigin)
+        val offline = repo.extendWave(snapshot.value, first.queueEntryId, 1, owner, false)
+        assertEquals(listOf(uuid(3), uuid(2)), offline.map { it.localUserTrackRefId })
+        assertTrue(offline.all { it.sourceOrigin == "WAVE" })
+        val tail = requireNotNull(repo.restoreActive()).entries.last()
+        val online = repo.extendWave(snapshot.value, tail.queueEntryId, 3, owner, true, response(102, 14, 15))
+        assertEquals(listOf(uuid(5), uuid(4)), online.map { it.localUserTrackRefId })
+        assertTrue(online.all { it.recommendationRequestId == uuid(102) })
+        assertTrue(requireNotNull(online.first().recommendationAttributionJson).contains("\"source_rank\":2"))
+    }
+
     @Test fun waveContinuationExcludesTheEntireQueueAndKeepsServerAttribution() = runBlocking {
         val repo = PlaybackPersistenceRepository(database)
         val profile = uuid(550)

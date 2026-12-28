@@ -30,8 +30,10 @@ from autplay.adapters.postgresql.controlled_discovery import PostgresControlledD
 from autplay.adapters.postgresql.discovery_automation_runtime import (
     SqlAlchemyDiscoveryAutomationRepository,
 )
+from autplay.adapters.postgresql.internal_io import internal_io_policy
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
 from autplay.adapters.postgresql.readiness import PostgreSQLReadinessProbe
+from autplay.adapters.postgresql.resource_limits import require_unmeasured_vault
 from autplay.adapters.postgresql.runtime_database import (
     create_resource_control_engine,
     create_runtime_engine,
@@ -323,7 +325,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 + "\n"
             )
             return 3
+        if runtime_settings.direct_vault_ingest_enabled:
+            with Session(engine) as preflight:
+                require_unmeasured_vault(preflight)
         if namespace.check_readiness:
+            if not runtime_settings.direct_vault_ingest_enabled:
+                # The probe runs outside the worker's private process tree. Verify
+                # the same database budget as startup without creating a runtime.
+                with Session(engine) as preflight:
+                    internal_io_policy(preflight)
             sys.stdout.write('{"status":"ready","service":"autplay-worker-cpu"}\n')
             return 0
 
@@ -452,7 +462,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 )
             )
         worker = build_cpu_worker(
-            uow_factory=SqlAlchemyJobUnitOfWorkFactory(sessions),
+            uow_factory=SqlAlchemyJobUnitOfWorkFactory(
+                sessions, direct_vault=runtime_settings.direct_vault_ingest_enabled
+            ),
             ids=Uuid7Generator(),
             handlers=handlers,
             worker_id=runtime_settings.worker_id,

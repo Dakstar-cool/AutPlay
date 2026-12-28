@@ -9,6 +9,9 @@ from autplay.ports.track_metadata import MetadataProviderError
 
 PREVIEW_SIZE = 25
 RELEASE_OVERLAP = timedelta(days=7)
+# Home can show a liked artist's release on its fourteenth day. This is a
+# metadata lookback only, independent of subscription acquisition authority.
+HOME_RELEASE_AGE = timedelta(days=14)
 BASELINE_LIFETIME = timedelta(days=30)
 
 
@@ -35,12 +38,27 @@ def _latest(
     by_id = {str(row["release_id"]): row for row in rows + additions}
     dated = [(day, row) for row in by_id.values() if (day := _release_day(row)) and day <= today]
     dated.sort(key=lambda item: (item[0], str(item[1]["release_id"])), reverse=True)
+    # Month/year dates sort by their first day, but cannot establish feed eligibility.
+    # Prefer an exact edition only within its group, preserving the inter-group order.
+    exact_groups = {
+        str(row["release_group_id"])
+        for day, row in dated
+        if row.get("release_group_id") and row["release_date"] == day.isoformat()
+    }
     groups: dict[str, dict[str, object]] = {}
-    for _, row in dated:
-        groups.setdefault(str(row.get("release_group_id") or row["release_id"]), row)
+    for day, row in dated:
+        group = str(row.get("release_group_id") or row["release_id"])
+        if group in exact_groups and row["release_date"] != day.isoformat():
+            continue
+        groups.setdefault(group, row)
         if len(groups) == PREVIEW_SIZE:
             break
     return list(groups.values())
+
+
+def release_window(checked: date, latest: date | None = None) -> date:
+    start = checked - RELEASE_OVERLAP
+    return min(start, latest) if latest else start
 
 
 def build_artist_overview(
@@ -63,22 +81,22 @@ def build_artist_overview(
             data["checked_day"] = today.isoformat()
             data["delta_offset"] = None
             return data
-        # Anything newer than the newest dated edition in the browse preview can affect the hero.
+        # A newer preview must not hide a different release indexed late.
         start = _release_day(albums[0]) if albums else None
-        data["delta_start"] = (start or date.min).isoformat()
+        data["delta_start"] = min(start or date.min, today - HOME_RELEASE_AGE).isoformat()
         data["delta_end"] = today.isoformat()
         data["delta_offset"] = 0
         # Publish the first screen before scanning a prolific artist's release history.
         return data
 
     if not pending:
-        start = date.fromisoformat(str(data["checked_day"])) - RELEASE_OVERLAP
         latest = data["latest"]
         assert isinstance(latest, list)
-        if latest and (day := _release_day(latest[0])):
-            # A newly indexed edition can predate our last successful provider query.
-            start = min(start, day)
-        data["delta_start"] = start.isoformat()
+        start = release_window(
+            date.fromisoformat(str(data["checked_day"])),
+            _release_day(latest[0]) if latest else None,
+        )
+        data["delta_start"] = min(start, today - HOME_RELEASE_AGE).isoformat()
         data["delta_end"] = today.isoformat()
         data["delta_offset"] = 0
     if not isinstance(provider, DatedArtistReleases):

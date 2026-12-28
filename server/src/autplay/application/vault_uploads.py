@@ -16,6 +16,7 @@ from autplay.domain.vault import (
     VaultCapacityError,
     VaultLimits,
 )
+from autplay.domain.vault_rules import BRIDGE_BATCH_CHUNKS
 from autplay.ports.vault import ReconciledChunkWriter
 
 
@@ -206,6 +207,62 @@ class VaultUploadService:
             byte_size=len(payload),
             sha256=payload_sha256,
         )
+
+    def append_bridge_batch(
+        self,
+        principal: VaultPrincipal,
+        info: UploadInfo,
+        *,
+        offset: int,
+        chunk_index: int,
+        payload: bytes,
+        payload_sha256: Sha256Digest,
+    ) -> ChunkWriteResult:
+        """One locked local write, with the original per-chunk durable receipts.
+
+        The caller holds the upload row throughout and commits all receipts under
+        one live execution fence. A rollback leaves only an uncommitted file tail,
+        reconciled to received_size by the next admitted writer.
+        """
+        size = info.chunk_size
+        if (
+            info.state != "OPEN"
+            or size < 1
+            or offset != info.received_size
+            or offset % size
+            or chunk_index != offset // size
+            or not size < len(payload) <= size * BRIDGE_BATCH_CHUNKS
+            or offset + len(payload) > info.expected_size
+            or (len(payload) % size and offset + len(payload) != info.expected_size)
+        ):
+            raise UploadStateError()
+        if self._chunk_writer is None:
+            raise ResourceAdmissionError("capability_missing")
+        upload_id = info.upload_session_id
+        key = self._repository.staging_key_for_owned(principal, upload_id)
+        written = self._chunk_writer.append_reconciled_chunk(
+            key,
+            committed_size=offset,
+            expected_size=info.expected_size,
+            offset=offset,
+            payload=payload,
+            payload_sha256=payload_sha256,
+        )
+        if written.next_offset != offset + len(payload) or written.idempotent:
+            raise UploadStateError()
+        for index, start in enumerate(range(0, len(payload), size)):
+            part = memoryview(payload)[start : start + size]
+            receipt = self._repository.record_chunk(
+                principal,
+                upload_id,
+                offset=offset + start,
+                chunk_index=chunk_index + index,
+                byte_size=len(part),
+                sha256=Sha256Digest(hashlib.sha256(part).digest()),
+            )
+            if receipt.idempotent or receipt.next_offset != offset + start + len(part):
+                raise UploadStateError()
+        return written
 
     def complete(self, principal: VaultPrincipal, upload_session_id: UUID) -> UploadInfo:
         """Seal a fully received upload and enqueue the unique ingest job."""

@@ -659,9 +659,10 @@ object OfflineTemporalDeltaCodec {
         return UUID(high, low).toString()
     }
 
+    // Data-class equality compares ByteArray references. Check the bytes first, then all other fields.
     private fun LocalTemporalJournalRow.sameValue(other: LocalTemporalJournalRow): Boolean =
-        copy(sourceRequestSha256 = byteArrayOf()) == other.copy(sourceRequestSha256 = byteArrayOf()) &&
-            sourceRequestSha256.contentEquals(other.sourceRequestSha256)
+        sourceRequestSha256.contentEquals(other.sourceRequestSha256) &&
+            this == other.copy(sourceRequestSha256 = sourceRequestSha256)
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
 

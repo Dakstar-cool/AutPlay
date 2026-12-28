@@ -13,6 +13,14 @@ from urllib.parse import urlsplit
 
 import httpx2
 
+CHART_PAGES = {
+    "zvyki": "https://zvyki.com/",
+    "zvukofon": "https://muz.zvukofon.com/",
+    # The canonical landing page currently linked by lightaudio.ru.
+    "lightaudio": "https://web.ligaudio.ru/",
+    "morsmusic": "https://ruo.morsmusic.org/",
+}
+
 SOURCE_HOSTS = frozenset(
     {
         "rss.marketingtools.apple.com",
@@ -89,6 +97,15 @@ class PublicReleaseHttp:
         self.blocked: dict[str, ReleaseSourceError] = {}
         self.cache: dict[str, dict[str, Any]] = {}
 
+    def chart(self, source: str) -> str:
+        # Fixed root pages only. Never accept a URL, query, credentials or a media path.
+        if source not in CHART_PAGES:
+            raise ReleaseSourceError("url_rejected")
+        url = CHART_PAGES[source]
+        return self._request(url, {"Accept": "text/html"}, None, chart=True).decode(
+            "utf-8", "replace"
+        )
+
     def close(self) -> None:
         self.client.close()
 
@@ -113,17 +130,34 @@ class PublicReleaseHttp:
             or parsed.fragment
         ):
             raise ReleaseSourceError("url_rejected")
-        if host in self.blocked:
-            raise self.blocked[host]
         if body is None and url in self.cache:
             return self.cache[url]
+        request_headers = dict(headers or {})
+        if body is not None:
+            request_headers["Content-Type"] = content_type
+        payload = self._request(url, request_headers, body)
+        try:
+            value = json.loads(payload)
+        except ValueError, UnicodeError:
+            raise ReleaseSourceError("schema_invalid") from None
+        if not isinstance(value, dict):
+            raise ReleaseSourceError("schema_invalid")
+        if body is None:
+            self.cache[url] = value
+        return value
+
+    def _request(
+        self, url: str, request_headers: dict[str, str], body: bytes | None, *, chart: bool = False
+    ) -> bytearray:
+        host = urlsplit(url).hostname or ""
+        if self.stop():
+            raise ReleaseSourceError("stopping")
+        if host in self.blocked:
+            raise self.blocked[host]
         if self.remaining <= 0:
             raise ReleaseSourceError("request_budget_exhausted")
         self.remaining -= 1
         self.sleep(max(0, self.next_at.get(host, 0) - self.clock()))
-        request_headers = dict(headers or {})
-        if body is not None:
-            request_headers["Content-Type"] = content_type
         try:
             with self.client.stream(
                 "POST" if body is not None else "GET",
@@ -144,6 +178,12 @@ class PublicReleaseHttp:
                     raise error
                 if response.status_code != 200:
                     raise ReleaseSourceError("endpoint_unavailable")
+                if (
+                    chart
+                    and response.headers.get("content-type", "").split(";")[0].strip().lower()
+                    != "text/html"
+                ):
+                    raise ReleaseSourceError("schema_invalid")
                 result = bytearray()
                 deadline = self.clock() + 15
                 for chunk in response.iter_bytes(65536):
@@ -154,12 +194,7 @@ class PublicReleaseHttp:
                         raise ReleaseSourceError("response_too_large")
                     if self.clock() > deadline:
                         raise ReleaseSourceError("response_timeout")
-                value = json.loads(result)
-                if not isinstance(value, dict):
-                    raise ReleaseSourceError("schema_invalid")
-                if body is None:
-                    self.cache[url] = value
-                return value
+                return result
         except httpx2.HTTPError, OSError:
             raise ReleaseSourceError("network_unavailable") from None
         except ValueError, UnicodeError:

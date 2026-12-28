@@ -10,6 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request, R
 from pydantic import BaseModel, ConfigDict, Field
 
 from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
+from autplay.application.artist_subscriptions import ArtistSubscriptions
 from autplay.application.catalog_downloads import CatalogDownloads
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.domain.auth import Principal
@@ -18,12 +19,19 @@ from autplay.entrypoints.music_http import MusicRoute
 from autplay.runtime.http import ApiError
 
 
+class ArtistSubscriptionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subscribed: bool = Field(strict=True)
+    expected: UUID | None = None
+
+
 class CatalogDownloadBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     operation_id: UUID
     target_kind: Literal["recording", "release", "artist"]
     entity_id: UUID
     alternatives: bool = False
+    deep_check: bool = False
 
 
 class YandexArtistQuery(BaseModel):
@@ -46,6 +54,8 @@ def create_music_discovery_router(
     enabled: bool = False,
     yandex_artist_lookup: bool = False,
     downloads: CatalogDownloads | None = None,
+    subscriptions: ArtistSubscriptions | None = None,
+    follow_refresh: Callable[[Principal, UUID], None] | None = None,
     portraits: ArtistPortraitOverrides | None = None,
 ) -> APIRouter:
     router = APIRouter(
@@ -65,6 +75,25 @@ def create_music_discovery_router(
             raise RuntimeError("authenticated request is missing its principal")
         return value
 
+    def follows() -> ArtistSubscriptions:
+        if not enabled or subscriptions is None:
+            raise ApiError("subscriptions_disabled", "Subscriptions unavailable.", 404)
+        return subscriptions
+
+    @router.get("/artist-subscriptions")
+    def followed(request: Request, after: UUID | None = None) -> dict[str, object]:
+        return follows().page(principal(request), after)
+
+    @router.get("/artist-subscriptions/{artist}")
+    def subscription(request: Request, artist: UUID) -> dict[str, object]:
+        return follows().state(principal(request), artist)
+
+    @router.put("/artist-subscriptions/{artist}")
+    def follow(request: Request, artist: UUID, body: ArtistSubscriptionBody) -> dict[str, object]:
+        return follows().state(
+            principal(request), artist, subscribe=body.subscribed, expected=body.expected
+        )
+
     def download_service() -> CatalogDownloads:
         if not enabled or downloads is None:
             raise ApiError("music_discovery_disabled", "Catalogue downloads are unavailable.", 503)
@@ -78,6 +107,7 @@ def create_music_discovery_router(
             body.target_kind,
             body.entity_id,
             body.alternatives,
+            **({"deep_check": True} if body.deep_check else {}),
         )
 
     @router.get("/downloads/{operation}")
@@ -257,9 +287,12 @@ def create_music_discovery_router(
         background_tasks: BackgroundTasks,
         baseline: UUID | None = None,
     ) -> dict[str, object]:
-        return available().artist_overview(
-            principal(request), artist_id, background_tasks.add_task, baseline
-        )
+        actor = principal(request)
+        page = available().artist_overview(actor, artist_id, background_tasks.add_task, baseline)
+        if subscriptions is not None and follow_refresh is not None:
+            # Run after D01 commits its new page. Only the server can authorize additions.
+            background_tasks.add_task(follow_refresh, actor, artist_id)
+        return page
 
     @router.get("/artists/{artist_id}/releases")
     def artist_releases(

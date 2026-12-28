@@ -43,6 +43,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     mode.add_argument("--check-readiness", action="store_true")
     mode.add_argument("--once", action="store_true")
     mode.add_argument("--serve-sona-shadow", action="store_true")
+    mode.add_argument("--playlist-themes", action="store_true")
     namespace = parser.parse_args(arguments)
     try:
         gpu = load_gpu_settings()
@@ -154,6 +155,17 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 }
             )
         sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
+        if namespace.playlist_themes:
+            from .playlist_themes import run_playlist_worker
+
+            run_playlist_worker(
+                sessions,
+                gpu.model_cache_root / "playlist-e5",
+                selection.device.index,
+                gpu.playlist_night_hour_utc,
+            )
+            return 0
+
         from .worker import GpuWorkerCompositionError, compose_gpu_worker, run_gpu_worker
 
         try:

@@ -1,0 +1,42 @@
+{% if not view.target and view.dispatch is defined and view.dispatch %}
+{% set d = view.dispatch %}
+<div data-dispatch-ttl="{{ d.ttl_ms }}">
+<section class="section-card" aria-labelledby="dispatch-title">
+  <h2 id="dispatch-title">{{ t("dispatch_title") }}</h2>
+  <p class="page-summary">{{ t("dispatch_observed") }} · {{ d.observed }}</p>
+  {% if not d.host_confirmed %}<p role="status" class="notice">{{ t("dispatch_unconfirmed") }}</p>{% endif %}
+  {% if d.reason in ("expired", "missing", "out_of_order") %}<p role="status" class="notice">{{ t("dispatch_expired") }}</p>{% endif %}
+  <dl class="facts">
+    <div><dt>{{ t("dispatch_selected") }}</dt><dd>{{ d.selected }}</dd></div>
+    <div><dt>{{ t("dispatch_actual") }}</dt><dd>{{ d.actual }}</dd></div>
+    <div><dt>{{ t("dispatch_reason") }}</dt><dd>{{ d.reason }} · {{ d.changed }}</dd></div>
+    <div><dt>{{ t("dispatch_version") }}</dt><dd>{{ d.profile }} / {{ d.version }}</dd></div>
+    <div><dt>{{ t("dispatch_age") }}</dt><dd>{{ d.age if d.age is not none else "—" }}</dd></div>
+  </dl>
+  {% if d.failure %}<p role="status">{{ t("dispatch_failed") }} {{ d.failure }}</p>{% endif %}
+  <ul>{% for service, result in d.services|dictsort %}<li>{{ service }} · {{ result }}</li>{% endfor %}</ul>
+  <div class="table-scroll"><table>
+    <caption>{{ t("dispatch_slots") }}</caption>
+    <thead><tr>{% for key in ("class","limit","busy","waiting","blocked") %}<th scope="col">{{ t("dispatch_" ~ key) }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for name, limit, used, waiting, cause in d.rows %}
+      <tr><th scope="row">{{ name }}</th><td data-label="{{ t('dispatch_limit') }}">{{ limit }}</td><td data-label="{{ t('dispatch_busy') }}">{{ used }}</td><td data-label="{{ t('dispatch_waiting') }}">{{ waiting }}</td><td data-label="{{ t('dispatch_blocked') }}">
+        {% if cause.startswith("worker:") %}{{ t("dispatch_worker_busy") }} · {{ cause[7:] }}
+        {% elif cause == "queue" %}{{ t("dispatch_in_queue") }}
+        {% else %}{{ cause }}{% endif %}
+      </td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+</section>
+{% endif %}
+<section aria-labelledby="usage-title">
+  <h2 id="usage-title">{{ t("quota_usage") }}</h2>
+  <dl class="facts">
+    <div><dt>{{ t("quota_devices") }}</dt><dd>{{ format_count(view.usage.devices) }}{% if view.target %} / {{ format_count(view.policy.effective.devices) }}{% endif %}</dd></div>
+    {% for name in ("playbacks", "transfers") %}
+    <div><dt>{{ t("quota_" ~ name) }}</dt><dd>{{ format_count(view.usage|attr(name)) }} / {% if view.target %}{{ format_count(view.policy.effective|attr(name)) }}{% elif (view.policy|attr("global_" ~ name)) is not none %}{{ format_count(view.policy|attr("global_" ~ name)) }}{% else %}{{ t("quota_unconfigured") }}{% endif %}</dd></div>
+    <div><dt>{{ t("quota_waiting_" ~ name) }}</dt><dd>{{ format_count(view.usage|attr("waiting_" ~ name)) }}</dd></div>
+    {% endfor %}
+  </dl>
+  <p>{{ t("quota_draining") }}</p>
+</section>
+{% if not view.target and view.dispatch is defined and view.dispatch %}</div>{% endif %}

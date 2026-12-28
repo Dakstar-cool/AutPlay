@@ -5,6 +5,9 @@ name. A newer date does not automatically make a report authoritative for a diff
 
 ## Current entry points
 
+- The [latest stable release](https://github.com/Dakstar-cool/AutPlay/releases/latest) lists the available Android APK and Sona server package.
+- [AutPlay 1.1.9](RELEASE_NOTES_1.1.9.md) covers the Pulse interface, Voice, Moments, network audio quality, discovery, subscriptions, Sona and fixes since 1.1.7. [Direct upgrade and recovery](../operations/CI_RELEASE.md#rehearsing-the-119-upgrade-and-recovery).
+- [AutPlay 1.1.7](RELEASE_NOTES_1.1.7.md) is the starting point for the direct upgrade to 1.1.9.
 - [AutPlay 1.1.6](RELEASE_NOTES_1.1.6.md) covers the Android player, library and rooms and the corresponding Sona changes. [Plan and device checks](../design/explorations/AutPlay_1.1.6_Plan.md).
 
 - [AutPlay 1.1.1](RELEASE_NOTES_1.1.1.md) covers the Android library, playlist editing, account history, Sona import and Jamendo downloads. The developer section records changes that affect integration and deployment.

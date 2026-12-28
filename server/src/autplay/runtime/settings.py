@@ -13,6 +13,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
+from datetime import datetime
 from enum import StrEnum
 from ipaddress import IPv4Address, ip_address, ip_network
 from pathlib import Path
@@ -52,8 +53,14 @@ _COMMON_ENV_FIELDS: Final = {
 _API_ENV_FIELDS: Final = {
     "discogs_token": "DISCOGS_TOKEN",
     "catalog_cgroup_root": "CATALOG_CGROUP_ROOT",
+    "dispatch_metrics": "DISPATCH_METRICS",
+    "dispatch_shadow": "DISPATCH_SHADOW",
+    "dispatch_audio_sample": "DISPATCH_AUDIO_SAMPLE",
+    "dispatch_host_sample": "DISPATCH_HOST_SAMPLE",
     "acoustid_client_key": "ACOUSTID_CLIENT_KEY",
     "metadata_proxy": "METADATA_PROXY",
+    "artist_subscriptions_enabled": "ARTIST_SUBSCRIPTIONS_ENABLED",
+    "artist_release_approvals_path": "ARTIST_RELEASE_APPROVALS_PATH",
     "internet_music_enabled": "INTERNET_MUSIC_ENABLED",
     "yandex_artist_lookup": "YANDEX_ARTIST_LOOKUP",
     "host": "API_HOST",
@@ -67,6 +74,7 @@ _API_ENV_FIELDS: Final = {
     "refresh_token_ttl_seconds": "REFRESH_TOKEN_TTL_SECONDS",
     "password_login_enabled": "PASSWORD_LOGIN_ENABLED",
     "portable_accounts_enabled": "PORTABLE_ACCOUNTS_ENABLED",
+    "artist_exclusion_writes": "ARTIST_EXCLUSION_WRITES",
     "device_compatibility_v2_enabled": "DEVICE_COMPATIBILITY_V2_ENABLED",
     "sync_binding_v2_enabled": "SYNC_BINDING_V2_ENABLED",
     "media_source_snapshot_v1_enabled": "MEDIA_SOURCE_SNAPSHOT_V1_ENABLED",
@@ -81,6 +89,7 @@ _API_ENV_FIELDS: Final = {
     "account_deletion_enabled": "ACCOUNT_DELETION_ENABLED",
     "shared_training_consent_enabled": "SHARED_TRAINING_CONSENT_ENABLED",
     "native_recommendation_capture_enabled": "NATIVE_RECOMMENDATION_CAPTURE_ENABLED",
+    "native_history_start_utc": "NATIVE_HISTORY_START_UTC",
     "direct_vault_upload_enabled": "DIRECT_VAULT_UPLOAD_ENABLED",
     "admin_web_origin": "ADMIN_WEB_ORIGIN",
     "admin_api_metrics_peers": "ADMIN_API_METRICS_PEERS",
@@ -111,6 +120,7 @@ _WORKER_ENV_FIELDS: Final = {
     "account_purge_enabled": "ACCOUNT_PURGE_ENABLED",
     "direct_vault_ingest_enabled": "DIRECT_VAULT_INGEST_ENABLED",
     "acoustid_client_key": "ACOUSTID_CLIENT_KEY",
+    "acoustid_user_key": "ACOUSTID_USER_KEY",
     "metadata_proxy": "METADATA_PROXY",
     "worker_cgroup_root": "WORKER_CGROUP_ROOT",
     "worker_id": "WORKER_ID",
@@ -144,11 +154,12 @@ _SECRET_FIELDS: Final = frozenset(
         "jamendo_client_id",
         "jamendo_download_proxy",
         "acoustid_client_key",
+        "acoustid_user_key",
         "metadata_proxy",
     }
 )
 _FILE_ONLY_SECRET_FIELDS: Final = frozenset(
-    {"jamendo_client_id", "acoustid_client_key", "discogs_token"}
+    {"jamendo_client_id", "acoustid_client_key", "acoustid_user_key", "discogs_token"}
 )
 
 
@@ -317,9 +328,15 @@ class ApiSettings(_ExplicitSettings):
     """Validated settings available only to the HTTP API process."""
 
     discogs_token: SecretStr = Field(default=SecretStr(""), repr=False)
+    artist_subscriptions_enabled: bool = False
+    artist_release_approvals_path: Path | None = Field(default=None, repr=False)
     internet_music_enabled: bool = False
     yandex_artist_lookup: bool = True
     catalog_cgroup_root: Path | None = None
+    dispatch_metrics: bool = False
+    dispatch_shadow: bool = False
+    dispatch_audio_sample: Path | None = None
+    dispatch_host_sample: Path | None = None
     acoustid_client_key: SecretStr = Field(default=SecretStr(""), repr=False)
     metadata_proxy: SecretStr | None = Field(default=None, repr=False)
 
@@ -334,6 +351,7 @@ class ApiSettings(_ExplicitSettings):
     refresh_token_ttl_seconds: int = Field(default=2_592_000, ge=3_600, le=7_776_000)
     password_login_enabled: bool = False
     portable_accounts_enabled: bool = False
+    artist_exclusion_writes: bool = True
     device_compatibility_v2_enabled: bool = False
     sync_binding_v2_enabled: bool = False
     media_source_snapshot_v1_enabled: bool = False
@@ -354,6 +372,8 @@ class ApiSettings(_ExplicitSettings):
     account_deletion_enabled: bool = False
     shared_training_consent_enabled: bool = False
     native_recommendation_capture_enabled: bool = False
+    # Opt-in UTC start of an independently reviewed V2 collection period.
+    native_history_start_utc: str | None = None
     # Transitional compatibility path for deployments whose reviewed resource
     # budget has not been initialized yet. It restores the pre-admission Vault
     # writer only when an operator opts in explicitly.
@@ -422,10 +442,27 @@ class ApiSettings(_ExplicitSettings):
 
     @model_validator(mode="after")
     def _validate_auth_contract(self) -> Self:
+        approvals = self.artist_release_approvals_path
+        if approvals is not None and (
+            not self.artist_subscriptions_enabled
+            or not self.internet_music_enabled
+            or not approvals.is_absolute()
+            or ".." in approvals.parts
+            or approvals.resolve().is_relative_to(self.vault_root.resolve())
+        ):
+            raise ValueError("release approvals require subscriptions and a path outside Vault")
         if self.portable_accounts_enabled and self.profile_identity_private_key_pem is None:
             raise ValueError("portable accounts require a persistent profile identity")
         if self.native_recommendation_capture_enabled and not self.shared_training_consent_enabled:
             raise ValueError("native capture requires shared training consent enabled")
+        if self.native_history_start_utc is not None:
+            start = self.native_history_start_utc
+            # Keep the pin inert when capture is switched off during rollback.
+            if (
+                not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", start)
+                or datetime.fromisoformat(start).year < 1970
+            ):
+                raise ValueError("native history start requires a UTC instant")
         if self.shared_training_consent_enabled and self.training_consent_ledger_path is None:
             raise ValueError("shared training requires independent consent evidence")
         if self.account_deletion_enabled and not self.account_recovery_enabled:
@@ -537,6 +574,7 @@ class WorkerSettings(_ExplicitSettings):
 
     acoustid_client_key: SecretStr = Field(default=SecretStr(""), repr=False)
     metadata_proxy: SecretStr | None = Field(default=None, repr=False)
+    acoustid_user_key: SecretStr = Field(default=SecretStr(""), repr=False)
     worker_id: str | None = Field(default=None, min_length=1, max_length=300)
     worker_cgroup_root: Path | None = None
     vault_tool_timeout_seconds: float = Field(default=60.0, ge=1.0, le=300.0)
@@ -812,6 +850,26 @@ def _merge_secret_files(
         else:
             continue
         merged[field_name] = _read_secret(secret_path)
+
+
+def audit_acoustid_keys() -> tuple[SecretStr, SecretStr]:
+    """Load only explicitly selected AcoustID files, without requiring a database."""
+    data: dict[str, object] = {}
+    try:
+        _merge_secret_files(
+            data,
+            environment=os.environ,
+            env_fields={k: v for k, v in _WORKER_ENV_FIELDS.items() if k.startswith("acoustid_")},
+            config_directory=None,
+            explicit={},
+        )
+        client = str(data.get("acoustid_client_key", ""))
+        user = str(data.get("acoustid_user_key", ""))
+        if not client or not user or client == user:
+            raise ValueError("two different keys required")
+        return SecretStr(client), SecretStr(user)
+    except ValueError, OSError:
+        raise SettingsLoadError() from None
 
 
 def _read_secret(path: Path) -> str:

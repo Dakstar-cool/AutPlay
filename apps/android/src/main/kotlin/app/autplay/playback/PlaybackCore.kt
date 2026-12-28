@@ -68,7 +68,10 @@ enum class PlaybackUnavailableReason {
     NO_AUDIO_SOURCE,
 }
 
+internal const val WAVE_EXCLUDED = "WAVE_EXCLUDED"
+
 internal fun String?.isMissingPlaybackAudio(): Boolean = when (this) {
+    WAVE_EXCLUDED,
     PlaybackUnavailableReason.NO_AUDIO_SOURCE.name,
     PlaybackUnavailableReason.LOCAL_MISSING_AND_VAULT_UNAVAILABLE.name,
     PlaybackUnavailableReason.LOCAL_PERMISSION_REVOKED_AND_VAULT_UNAVAILABLE.name,

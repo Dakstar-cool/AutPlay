@@ -26,6 +26,9 @@ import app.autplay.application.sync.ClientEventBinding
 import app.autplay.artistOverviewCacheKey
 import app.autplay.artistRankingCacheKey
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.ListeningEventEntity
+import app.autplay.data.local.entity.TrackMetadataEntity
+import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.security.AndroidKeystoreCredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
@@ -85,7 +88,17 @@ class DiscoveryHttpDeviceTest {
             check(current.activeServerProfileId == profile && current.activeUserId == owner.userId &&
                 current.deviceId == owner.deviceId && current.serverBaseUrl == origin)
         }
-        val dao = AutPlayRuntime.database(context).catalogProjectionDao()
+        val db = AutPlayRuntime.database(context)
+        if (fresh) runBlocking {
+            val now = System.currentTimeMillis()
+            db.libraryDao().upsertTrackRef(UserTrackRefEntity(id(51), null, null, null, "UNRESOLVED",
+                "Saved Northbound", artistTitle, null, 183_000, null, "CLEAN", 1, 0, 1, 1, null, profile.value))
+            val metadata = """{"revision":1,"state":"READY","fields":{"mb_recording_id":"${id(11)}"}}"""
+            db.trackMetadataDao().upsert(TrackMetadataEntity(profile.value, id(51), 1, metadata, null, now))
+            db.historyDao().insert(ListeningEventEntity(id(61), id(51), null, now, 45_000, 183_000, null,
+                "ORGANIC", "GENERAL", null, "NONE", false, "CLEAN", now, serverProfileId = profile.value))
+        }
+        val dao = db.catalogProjectionDao()
         val user = owner.userId.value
         val keys = listOf("$user:search:artist:0:Nova", "$user:search:album:0:Nova",
             app.autplay.artistCatalogCacheKey(user, artist, true, 0),
@@ -172,18 +185,17 @@ class DiscoveryHttpDeviceTest {
 
     private fun verifyPreviewAndFullList() {
         val list = compose.onNodeWithTag("collection-details")
-        val expected = listOf("Northbound" to 8300L, "Daybreak" to 1200L, "After Hours" to null)
+        val expected = listOf("Northbound", "Daybreak", "After Hours")
         fun checkRows() {
-            val positions = expected.mapIndexed { i, (title, count) ->
+            val positions = expected.mapIndexed { i, title ->
                 val tag = "artist-track-${id(listOf(41, 42, 13)[i])}"
                 val row = compose.onNodeWithTag(tag).assertIsDisplayed().fetchSemanticsNode()
-                val label = count?.let { context.getString(R.string.artist_public_plays, it) }
                 // A catalogue-only row has no play action to merge its descendants.
                 val texts = compose.onAllNodes(hasAnyAncestor(hasTestTag(tag)) and
                     SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
                     .fetchSemanticsNodes().flatMap { node -> node.config[SemanticsProperties.Text].map { it.text } }
                     .filterNot { it == context.getString(R.string.ui_library_refresh_track_actions) }
-                assertEquals(listOfNotNull(title, artistTitle, label), texts)
+                assertEquals(listOf(title, artistTitle), texts)
                 row.positionInRoot.y
             }
             assertTrue(positions.zipWithNext().all { (first, next) -> first < next })
@@ -217,19 +229,26 @@ class DiscoveryHttpDeviceTest {
     }
 
     private fun verifyRanking() {
-        for ((key, plays) in listOf(11 to 8300L, 12 to 1200L)) {
-            val card = hasTestTag("catalogue-card-musicbrainz:recording:${id(key)}")
-            val count = hasText(context.getString(R.string.artist_public_plays, plays))
-            waitFor(count and hasAnyAncestor(card))
-            compose.onNode(card).performScrollTo()
-            compose.onNode(count and hasAnyAncestor(card), useUnmergedTree = true).assertIsDisplayed()
-        }
+        // Make sure Room has supplied the matching history before checking for redundant badges.
+        waitFor(hasText(context.getString(R.string.detail_artist_popular)))
+        waitFor(hasText("Saved Northbound"))
+        compose.onNodeWithText("Saved Northbound").performScrollTo().assertIsDisplayed()
+        // The overview can arrive before the ranking. The fixture returns the reverse order.
+        val expected = listOf("Northbound", "Daybreak", "After Hours")
         val songs = compose.onAllNodes(hasText("Northbound") or hasText("Daybreak") or hasText("After Hours"),
             useUnmergedTree = true)
-        songs.assertCountEquals(3)
-        songs[0].assertTextEquals("Northbound")
-        songs[1].assertTextEquals("Daybreak")
-        songs[2].assertTextEquals("After Hours")
+        compose.waitUntil(20_000) {
+            songs.fetchSemanticsNodes().map { it.config[SemanticsProperties.Text].single().text } == expected
+        }
+        for ((index, title) in expected.withIndex()) {
+            val card = hasTestTag("catalogue-card-musicbrainz:recording:${id(11 + index)}")
+            compose.onNode(card).performScrollTo()
+            compose.onNode(hasText(title) and hasAnyAncestor(card), useUnmergedTree = true).assertIsDisplayed()
+            val metadata = compose.onAllNodes(hasAnyAncestor(card) and
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) and !hasAnyAncestor(hasClickAction()),
+                useUnmergedTree = true).fetchSemanticsNodes().map { it.config[SemanticsProperties.Text].single().text }
+            assertEquals(listOf(title, artistTitle), metadata.filterNot { it == "2025" })
+        }
     }
 
     private fun verifyEdition() {

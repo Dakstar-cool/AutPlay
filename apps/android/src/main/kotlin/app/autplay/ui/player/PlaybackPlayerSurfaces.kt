@@ -1,6 +1,7 @@
 package app.autplay.ui.player
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
@@ -56,8 +57,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Brush
+import app.autplay.ui.mistBackground
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -101,6 +104,8 @@ import app.autplay.ui.rememberArtworkPainter
 import app.autplay.ui.rememberTrackOrArtistArtworkBitmap
 import app.autplay.ui.rememberTrackArtwork
 import app.autplay.ui.rememberInterfaceAnimationsEnabled
+import app.autplay.ui.PlaybackMotion
+import app.autplay.ui.playbackPress
 import app.autplay.ui.HomeSwipeTargets
 import app.autplay.ui.homeCarouselGestures
 import app.autplay.ui.rememberHomeCarouselMotion
@@ -117,6 +122,7 @@ import app.autplay.ui.TrackDisplayInfo
 import app.autplay.ui.downloads.DownloadProgressRing
 import app.autplay.ui.downloads.liveTransferProgress
 import app.autplay.ui.downloads.progressPercent
+import app.autplay.ui.downloads.pendingDownloadLabel
 import app.autplay.ui.downloads.transferredSize
 
 public enum class PlaybackPreferenceUiState {
@@ -205,7 +211,7 @@ public fun PlaybackMiniPlayer(
                 PreferenceIconButton(
                     if (liked) AutPlayIcon.FavoriteFilled else AutPlayIcon.Favorite,
                     if (liked) R.string.action_liked else R.string.action_like,
-                    liked, likeEnabled, onLike,
+                    liked, likeEnabled && !trackMotion.awaitingPlayback, onLike,
                     modifier = Modifier.testTag("mini-player-like"),
                     background = miniColors.secondaryContainer,
                     unselectedTint = miniColors.onSecondaryContainer,
@@ -237,6 +243,7 @@ public fun NowPlayingScreen(
     feedbackEnabled: Boolean,
     onObservingChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    voiceControls: @Composable () -> Unit = {},
     onPrevious: () -> Unit = {},
     onNext: () -> Unit = {},
     preference: PlaybackPreferenceUiState = PlaybackPreferenceUiState.Neutral,
@@ -265,6 +272,7 @@ public fun NowPlayingScreen(
     onOpenSettings: (() -> Unit)? = null,
     onOpenFallbackArtist: (() -> Unit)? = null,
     onOpenAlbum: (() -> Unit)? = null,
+    onSeekCancel: () -> Unit = {},
 ) {
     DisposableEffect(Unit) {
         onObservingChanged(true)
@@ -295,13 +303,20 @@ public fun NowPlayingScreen(
                 AutPlayStateSurface(kind, stringResource(if (kind == AutPlayStateKind.Loading)
                     R.string.player_preparing else R.string.player_nothing_playing))
             }
-            PlayerTopBar(collapse, onOpenSettings, Modifier.align(Alignment.TopStart))
+            PlayerTopBar(collapse, onOpenSettings, Modifier.align(Alignment.TopStart)) { voiceControls() }
         }
         return
     }
     val artwork = rememberTrackOrArtistArtworkBitmap(state.localTrackRefId, state.artist, artists.firstOrNull())
     val artworkPainter = rememberArtworkPainter(artwork)
-    val backdrop = rememberPlayerArtworkBackdrop(artwork)
+    val backdrop = rememberArtworkPalette(artwork)
+    val scheme = MaterialTheme.colorScheme
+    val dark = scheme.background.luminance() < .5f
+    val accent by androidx.compose.animation.animateColorAsState(
+        backdrop?.let { lerp(it.dominant, scheme.onSurface, if (dark) .62f else .52f) } ?: scheme.primary,
+        androidx.compose.animation.core.tween(if (rememberInterfaceAnimationsEnabled()) PlaybackMotion.MistMs else 0),
+        label = "player-accent",
+    )
     val collapseMotion = rememberPlayerCollapseMotion()
     val animations = rememberInterfaceAnimationsEnabled()
     val contentScroll = rememberScrollState()
@@ -310,7 +325,7 @@ public fun NowPlayingScreen(
     var collapseCoverBounds by remember { mutableStateOf(Rect.Zero) }
     var coverOnScreen by remember { mutableStateOf(Rect.Zero) }
     var viewingArtwork by rememberSaveable { mutableStateOf(false) }
-    val trackSwipe = rememberHomeCarouselMotion(mediaId)
+    val trackSwipe = rememberHomeCarouselMotion(mediaId, state.localTrackRefId)
     val previousAction by rememberUpdatedState(onPrevious)
     val nextAction by rememberUpdatedState(onNext)
     var localArtistPicker by rememberSaveable(mediaId) { mutableStateOf(false) }
@@ -337,7 +352,7 @@ public fun NowPlayingScreen(
             tonalElevation = 0.dp,
         ) {
             if (queueOpen) {
-                Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Column(Modifier.fillMaxWidth().mistBackground(backdrop).padding(20.dp)) {
                     if (onOpenHistory != null) androidx.compose.material3.TextButton(onClick = { sheet = null; onOpenHistory() }) {
                         Text(stringResource(R.string.nav_history))
                     }
@@ -378,11 +393,12 @@ public fun NowPlayingScreen(
         BoxWithConstraints(
             Modifier.fillMaxSize()
                 .graphicsLayer { translationY = collapseMotion.offset }
-                .background(backdrop.surface)
+                .mistBackground(backdrop, prominent = true)
                 .testTag("now-playing-panel"),
         ) {
             val density = LocalDensity.current
             val coverWidth = minOf(maxWidth * 0.77f, 440.dp)
+            val rowGap = ((maxHeight - 660.dp) * .10f).coerceIn(0.dp, 24.dp)
             val collapseTravel = with(density) {
                 (collapseTargetTop ?: (maxHeight - 88.dp)).coerceIn(0.dp, maxHeight).toPx()
             }
@@ -391,25 +407,25 @@ public fun NowPlayingScreen(
                 PlayerTopBar(
                     onCollapse = collapse?.let { action -> { collapseMotion.collapse(animations, action) } },
                     onOpenSettings = onOpenSettings,
-                    modifier = Modifier.background(backdrop.header)
+                    modifier = Modifier
                         .onGloballyPositioned { collapseHeaderBounds = it.boundsInRoot() },
                 ) {
+                    voiceControls()
                     IconButton(onClick = { sheet = PlayerSheet.Queue }, modifier = Modifier.testTag("player-open-queue")) {
                         AutPlayPlatformIcon(AutPlayIcon.Playlist, stringResource(R.string.queue_editor_title))
                     }
                 }
-                val wash = remember(backdrop) { Brush.verticalGradient(listOf(backdrop.header, backdrop.surface)) }
                 // The artwork, metadata and buttons share track gestures. The seek bar owns its drags.
                 val trackGestures = Modifier.homeCarouselGestures(
                     motion = trackSwipe, enabled = trackSwipeEnabled, targets = swipeTargets,
                     animations = animations, onPrevious = { previousAction() }, onNext = { nextAction() },
                 )
                 Column(
-                    modifier = Modifier.weight(1f).fillMaxWidth().background(wash),
-                    verticalArrangement = Arrangement.SpaceEvenly,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(rowGap, Alignment.CenterVertically),
                 ) {
                     PlayerBody(
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f),
                         scroll = contentScroll,
                         artworkModifier = trackGestures,
                         artwork = {
@@ -459,18 +475,20 @@ public fun NowPlayingScreen(
                                     }
                                 }),
                             )
-                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate) { onSeekCommit() }
+                            PlaybackTimeline(state, onSeekBegin, onSeekUpdate, accent, onSeekCancel) { onSeekCommit() }
                             DirectControlMessage(state)
+                            if (onToggleRoomPlayback == null) app.autplay.ui.playlist.MomentButton(state)
                             if (state.audioMissing && onRecoverAudio != null) {
-                                val pending = downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
+                                val pending = pendingDownloadLabel(downloadState)
                                 OutlinedButton(
                                     onClick = onRecoverAudio,
-                                    enabled = !pending && downloadState != "COMPLETED",
+                                    enabled = pending == null && downloadState != "COMPLETED",
                                     modifier = Modifier.testTag("player-recover-audio"),
                                 ) {
                                     Text(stringResource(when {
-                                        pending -> R.string.download_state_queued
+                                        pending != null -> pending
                                         downloadState == "COMPLETED" -> R.string.music_saved_offline
+                                        downloadState == "FAILED" -> R.string.download_retry_inline
                                         else -> R.string.music_download_track
                                     }))
                                 }
@@ -481,8 +499,8 @@ public fun NowPlayingScreen(
                         }
                     }
                     PlayerTransportControls(state, swipeTargets, onPrevious, onNext, onTogglePlayPause,
-                        preference, feedbackEnabled, onLike, onDislike, onClearPreference, onToggleRoomPlayback,
-                        modifier = trackGestures)
+                        preference, feedbackEnabled && !trackSwipe.busy, onLike, onDislike, onClearPreference, onToggleRoomPlayback,
+                        accent = accent, modifier = trackGestures)
                     PlayerSecondaryControls(state, serverConnection, downloadState, transferId, onDownload, onToggleShuffle, onCycleRepeat,
                         sleepTimerRemainingMinutes, stopAfterCurrentTrackActive, onTimer = { sheet = PlayerSheet.Timer },
                         modifier = trackGestures)
@@ -559,9 +577,10 @@ private fun PlayerBody(
             val controls = info.measure(bounds.copy(minHeight = 0))
             val maxCoverHeight = (viewportHeight - controls.height).coerceAtLeast(48.dp.roundToPx())
             val cover = art.measure(bounds.copy(minHeight = 0, maxHeight = maxCoverHeight))
-            layout(bounds.maxWidth, cover.height + controls.height) {
-                cover.placeRelative(0, 0)
-                controls.placeRelative(0, cover.height)
+            val slack = (viewportHeight - cover.height - controls.height).coerceAtLeast(0)
+            layout(bounds.maxWidth, cover.height + controls.height + slack) {
+                cover.placeRelative(0, slack / 2)
+                controls.placeRelative(0, slack / 2 + cover.height)
             }
         }
     }
@@ -601,10 +620,11 @@ private fun PlayerTransportControls(
     onDislike: () -> Unit,
     onClearPreference: () -> Unit,
     onToggleRoomPlayback: (() -> Unit)?,
+    accent: Color,
     modifier: Modifier,
 ) {
     Row(
-        modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).testTag("player-transport-controls"),
+        modifier.fillMaxWidth().padding(horizontal = 28.dp).testTag("player-transport-controls"),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -616,6 +636,7 @@ private fun PlayerTransportControls(
             enabled = (swipeTargets.previous != null || state.previousMediaId != null) && state.canNavigateQueue)
         val pause = if (onToggleRoomPlayback != null) state.isPlaying else state.hasPlayIntent
         PrimaryTransportButton(
+            accent = accent,
             icon = if (pause) AutPlayIcon.Pause else AutPlayIcon.Play,
             labelRes = if (pause) R.string.action_pause else R.string.action_play,
             onClick = onToggleRoomPlayback ?: onTogglePlayPause,
@@ -643,7 +664,7 @@ private fun PlayerSecondaryControls(
     onTimer: () -> Unit,
     modifier: Modifier,
 ) {
-    Row(modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+    Row(modifier.fillMaxWidth().padding(start = 28.dp, end = 28.dp, bottom = 28.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         PlayerModeButton(
             icon = AutPlayIcon.Repeat,
@@ -657,13 +678,13 @@ private fun PlayerSecondaryControls(
         )
         if (!state.audioMissing && serverConnection != PlayerServerConnection.Offline) {
             val saved = downloadState == "COMPLETED" || state.source == PlaybackSourcePresentation.Download
-            val pending = downloadState in setOf("REQUESTED", "QUEUED", "DOWNLOADING", "PAUSED")
+            val pendingLabel = pendingDownloadLabel(downloadState)
+            val pending = pendingLabel != null
             val transfer = if (pending && !saved) liveTransferProgress(transferId) else null
             val description = stringResource(when {
                 saved -> R.string.music_saved_offline
-                downloadState == "PAUSED" -> R.string.download_state_paused
-                downloadState == "QUEUED" || downloadState == "REQUESTED" -> R.string.download_state_queued
-                pending -> R.string.music_downloading
+                pendingLabel != null -> pendingLabel
+                downloadState == "FAILED" -> R.string.download_retry_inline
                 else -> R.string.music_download_track
             })
             val progressLabel = transfer?.let { it.fraction?.let { fraction -> progressPercent(fraction) } ?: transferredSize(it) }
@@ -672,7 +693,8 @@ private fun PlayerSecondaryControls(
                 active = saved || pending, enabled = serverConnection == PlayerServerConnection.Connected &&
                     !saved && !pending && state.source == PlaybackSourcePresentation.Vault,
                 onClick = onDownload, tag = "player-download-track", iconContent = if (pending && !saved) ({
-                    DownloadProgressRing(transfer?.fraction, Modifier.size(42.dp), running = downloadState == "DOWNLOADING")
+                    DownloadProgressRing(transfer?.fraction, Modifier.size(42.dp),
+                        running = downloadState == "DOWNLOADING", paused = downloadState == "PAUSED")
                 }) else null)
         } else if (!state.audioMissing) {
             PlayerModeButton(AutPlayIcon.Shuffle, stringResource(R.string.player_shuffle),
@@ -722,7 +744,7 @@ private fun PlayerModeButton(
             },
         ) {
             Box(contentAlignment = Alignment.Center) {
-                if (iconContent != null) iconContent() else AutPlayPlatformIcon(icon, null, Modifier.size(24.dp), tint = tint)
+                if (iconContent != null) iconContent() else AutPlayPlatformIcon(icon, null, Modifier.size(22.dp), tint = tint)
                 if (one) Text("1", Modifier.background(MaterialTheme.colorScheme.primaryContainer),
                     style = MaterialTheme.typography.labelSmall, color = tint)
             }
@@ -818,24 +840,24 @@ private fun SleepTimerSheet(
 
 @Composable
 private fun PrimaryTransportButton(
+    accent: Color,
     icon: AutPlayIcon,
     @androidx.annotation.StringRes labelRes: Int,
     onClick: () -> Unit,
     enabled: Boolean,
 ) {
     val label = stringResource(labelRes)
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.primaryFixedDim,
-        contentColor = MaterialTheme.colorScheme.onPrimaryFixed,
-        shadowElevation = 8.dp,
+    val press = remember { MutableInteractionSource() }
+    IconButton(
+        interactionSource = press,
+        onClick = onClick, enabled = enabled,
+        modifier = Modifier.size(64.dp).semantics { contentDescription = label },
     ) {
-        IconButton(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = Modifier.size(64.dp).semantics { contentDescription = label },
-        ) {
-            AutPlayPlatformIcon(icon = icon, contentDescription = null, modifier = Modifier.size(30.dp))
+        Surface(shape = CircleShape, color = accent,
+            contentColor = MaterialTheme.colorScheme.background, shadowElevation = 6.dp) {
+            Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
+                AutPlayPlatformIcon(icon = icon, contentDescription = null, modifier = Modifier.size(26.dp).playbackPress(press))
+            }
         }
     }
 }

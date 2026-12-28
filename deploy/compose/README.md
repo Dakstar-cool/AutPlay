@@ -103,6 +103,10 @@ synthetic test values in a persistent deployment. The report format and command 
 in [`docs/design/AutPlay_Resource_Measurement_Report_v1.md`](../../docs/design/AutPlay_Resource_Measurement_Report_v1.md).
 Only after both commands succeed should the complete runtime be started.
 
+For the opt-in [nightly playlist worker](../../gpu/README.md#playlist-themes), add
+`compose.playlist.yaml` after the release overlay on the Sona GPU host. Its `playlist`
+profile uses both production ledgers and a read-only model directory.
+
 The separate metadata consumer is opt-in through `compose.metadata-worker.yaml`, its `metadata`
 profile and an explicitly reviewed `AUTPLAY_METADATA_WORKER_IMAGE` after those same measured-policy gates. See
 [`docs/operations/METADATA_WORKER.md`](../../docs/operations/METADATA_WORKER.md) for the exact
@@ -214,6 +218,16 @@ Set at least one approved source explicitly before starting the agent:
 file where your download rights permit it.
 Unset source switches default to disabled in this agent.
 
+The 1.1.8 agent rotates the starting source across eligible providers for each track.
+The first turn starts at Hitmo when enabled. Admin receives the base order. Set
+`ACQUISITION_SOURCE_ORDER=ordered` for fixed order. The independent search bar
+uses the private `search` subdirectory of the control root. Set
+`ACQUISITION_SEARCH_BAR=0` to disable that lookup on the agent.
+Update the agent, launcher and downloader image together. The queue runs without
+a browser or a custom Chromium seccomp profile. For reference durations on TXT imports,
+set `ACQUISITION_NORMALIZATION_CATALOG` on the agent. See the
+[queue guide](../../tools/local_music_acquisition/SERVER_QUEUE.md).
+
 ```sh
 cd tools/local_music_acquisition
 uv run --frozen local-music-acquire-admin-agent \
@@ -245,8 +259,22 @@ enabled in its existing operator policy, in its configured order. Sona checks th
 recording evidence and the owner's playable Vault entry before counting a file as saved.
 The agent resumes due catalogue retries from the durable queue, including after a restart.
 Sona waits for the completed source pass and then sends unresolved tracks through the native
-Internet lookup. Other accounts use the native path. Older agents retain the existing
-download path until they advertise `catalogue_version`.
+Internet lookup. Other accounts use the native path. The catalogue requires a fresh
+heartbeat with integer version 1 for `catalogue_version`, `catalogue_execution_version`
+and `catalogue_cancel_version`. An older agent keeps the native path.
+
+Before switching 1.1.8 traffic, run `python -m autplay.entrypoints.check_acquisition_agent`
+in the candidate API environment with the existing control directory mounted. This
+read-only check fails for stale or incompatible agents and missing rollout sources.
+For 1.1.8 use `--require-round-robin --require-search-bar` and one `--require-source`
+for each of `zvyki`, `zvukofon`, `lightaudio` and `morsmusic`.
+Add `--require-yandex` for optional Yandex access. A successful check
+establishes protocol support. Verify cancellation and replay with a fixture as well.
+For phone, playlist and release jobs, see the [shared acquisition rollout](../../docs/operations/SHARED_ACQUISITION.md).
+Check the worker and bridge mounts separately. Configure `ACQUISITION_AUTHORIZED_SOURCES`
+on the host agent for sources covered by the operator's permissions. The preflight
+requires the owner UUID, shared protocol and all five source authorizations. The API
+does not maintain per-track grants for this queue.
 
 Update the agent package, queue launcher and downloader image before enabling the overlay.
 The operator retains the existing controls for provider enablement and credential files.

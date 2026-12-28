@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -71,7 +72,7 @@ def create_resource_policy_web_router(
         key, status = "quota_error_values", 400
         if isinstance(error, (WebAdminError, WebRequestRejected)):
             key, status = "quota_error_authority", 403
-        elif isinstance(error, DBAPIError) or (
+        elif isinstance(error, (DBAPIError, PoolTimeout)) or (
             isinstance(error, ResourceAdmissionError)
             and error.code in {"resource_budget_unconfigured", "resource_admission_unavailable"}
         ):
@@ -97,13 +98,16 @@ def create_resource_policy_web_router(
         return response
 
     def get_page(request: Request, target: UUID | None) -> Response:
+        fragment = target is None and request.query_params.get("fragment") == "dispatch"
         try:
             authenticated = web.authenticate_safe_get(
-                request.cookies.get(cookies.session_name, "").encode()
+                request.cookies.get(cookies.session_name, "").encode(),
+                # A passive refresh must not rotate credentials under an open edit form.
+                head=fragment,
             )
         except WebAdminError:
             return apply_admin_security_headers(RedirectResponse("/admin/login", status_code=303))
-        except DBAPIError as error:
+        except (DBAPIError, PoolTimeout) as error:
             return problem(request, error)
         try:
             cursor = request.query_params.getlist("after")
@@ -111,6 +115,14 @@ def create_resource_policy_web_router(
                 raise ValueError("duplicate cursor")
             after = _uuid(cursor[0]) if cursor else None
             view = policy.editor(authenticated.actor, target)
+            if fragment:
+                return apply_admin_security_headers(
+                    HTMLResponse(
+                        renderer.render(
+                            "quota_readings.html", locale=locale(request), context={"view": view}
+                        )
+                    )
+                )
             accounts = policy.accounts(authenticated.actor, after) if target is None else None
             response = apply_admin_security_headers(
                 HTMLResponse(
@@ -128,7 +140,13 @@ def create_resource_policy_web_router(
                     )
                 )
             )
-        except (ValueError, ResourceAdmissionError, WebAdminError, DBAPIError) as error:
+        except (
+            ValueError,
+            ResourceAdmissionError,
+            WebAdminError,
+            DBAPIError,
+            PoolTimeout,
+        ) as error:
             response = problem(request, error)
         if authenticated.rotated_bearer is not None:
             cookies.set_session(response, authenticated.rotated_bearer.decode(), max_age=1800)
@@ -196,7 +214,14 @@ def create_resource_policy_web_router(
                     status_code=303,
                 )
             )
-        except (ValueError, KeyError, ResourceAdmissionError, WebAdminError, DBAPIError) as error:
+        except (
+            ValueError,
+            KeyError,
+            ResourceAdmissionError,
+            WebAdminError,
+            DBAPIError,
+            PoolTimeout,
+        ) as error:
             return problem(request, error)
 
     async def post(request: Request, action: str, target: UUID | None = None) -> Response:

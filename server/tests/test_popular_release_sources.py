@@ -21,6 +21,7 @@ from autplay.adapters.popular_release_sources import (
 from autplay.adapters.release_source_http import PublicReleaseHttp, ReleaseSourceError, retry_after
 from autplay.application.popular_releases import PopularReleaseWatcher
 from autplay.domain.popular_releases import (
+    PUBLIC_CHARTS,
     RELEASE_SOURCES,
     ReleasePolicy,
     ReleaseSignal,
@@ -46,7 +47,26 @@ def streaming_link(url: str, **changes: Any) -> dict[str, Any]:
     }
 
 
+CHARTS = {
+    "zvyki": """<li class="track"><em><a href="/unused">skip</a> 03:00</em>
+                <span class="cartist">Artist</span><span class="ctitle">Song</span></li>""",
+    "zvukofon": """<li class="topcharts__item mustoggler">
+            <span class="topcharts__item-title-artist">Artist</span>
+            <span class="topcharts__item-title-track">Song</span>
+            <div class="topcharts__item-info-time_total">03:00</div></li>""",
+    "lightaudio": """<div class="item" itemprop="track"><div class="title">
+            <span class="title">Song</span><span class="autor"><a>Artist</a></span></div>
+            <span class="d">3:00</span><a href="/unused">ignore</a></div>""",
+    "morsmusic": """<div class="track mustoggler"><a class="media-name">Song</a>
+            <div class="media-artist"><a>Artist</a></div>
+            <div class="track__fulltime">03:00</div></div>""",
+}
+
+
 class SourceFixture:
+    def chart(self, source: str) -> str:
+        return CHARTS[source]
+
     def __init__(self) -> None:
         self.calls: list[str] = []
 
@@ -181,7 +201,7 @@ def credentials() -> ReleaseCredentials:
     return ReleaseCredentials("fixture-lastfm", "fixture-id", "fixture-secret", "fixture-refresh")
 
 
-def test_all_seven_adapters_merge_independent_evidence_without_downloads() -> None:
+def test_all_adapters_merge_independent_evidence_without_downloads() -> None:
     fixture = SourceFixture()
     policy = ReleasePolicy(countries=("us",), source_limit=10)
     result = PopularReleaseSources(fixture, policy, credentials()).scan(TODAY)
@@ -189,7 +209,7 @@ def test_all_seven_adapters_merge_independent_evidence_without_downloads() -> No
     assert len(result.tracks) == 1
     [track] = result.tracks
     assert {signal.source for signal in track.signals} == set(RELEASE_SOURCES)
-    assert track.score == 4  # Apple, ListenBrainz, Deezer, Last.fm.
+    assert track.score == 4 + len(PUBLIC_CHARTS)  # Mirrors still count only once.
     assert policy.reason(track, TODAY) == "eligible"
     assert track.verified_youtube_ids == (YOUTUBE_ID,)
     assert policy.queue_reason(track, TODAY) == "eligible"
@@ -255,6 +275,72 @@ def test_musicbrainz_cooldown_during_source_recording_lookup_survives_restart(
     followup = watcher().tick(now=now + timedelta(hours=12))
     assert followup and followup["sources"]["musicbrainz"]["state"] == "cooldown"
     assert reader.calls and not any("musicbrainz.org" in url for url in reader.calls)
+
+
+@pytest.mark.parametrize(
+    ("limited", "code"),
+    [
+        ("musicbrainz", "rate_limited"),
+        ("musicbrainz", "temporarily_unavailable"),
+        ("listenbrainz", "rate_limited"),
+    ],
+)
+def test_release_expansion_cooldown_belongs_to_the_failing_provider(
+    tmp_path: Path, limited: str, code: str
+) -> None:
+    detail = "/ws/2/release/" + RELEASE
+    failing = detail if limited == "musicbrainz" else "/1/explore/fresh-releases/"
+    missing = str(uuid4())
+
+    class Limited(SourceFixture):
+        blocked = True
+
+        def json(self, url: str, **kwargs: Any) -> dict[str, Any]:
+            path = urlsplit(url).path
+            if self.blocked and path == failing:
+                self.calls.append(url)
+                raise ReleaseSourceError(code, retry_after=86400)
+            document = super().json(url, **kwargs)
+            if path == detail:
+                document["media"][0]["tracks"][0]["recording"].update(id=missing, title="Missed")
+            return document
+
+    config, report_path = tmp_path / "config.toml", tmp_path / "report.json"
+    config.write_text('[popular_releases]\nsources=["listenbrainz","musicbrainz"]\n')
+    reader = Limited()
+    queue = Mock()
+    now = datetime(TODAY.year, TODAY.month, TODAY.day, tzinfo=UTC)
+
+    def poll(hours: int) -> dict[str, Any]:
+        reader.calls.clear()
+        report = PopularReleaseWatcher(
+            config,
+            report_path,
+            queue,
+            lambda: None,
+            scan=lambda settings, day: PopularReleaseSources(reader, settings.policy).scan(day),
+        ).tick(now=now + timedelta(hours=hours))
+        assert report is not None
+        return report
+
+    first = poll(0)
+    other = "musicbrainz" if limited == "listenbrainz" else "listenbrainz"
+    assert first["sources"][limited]["retry_at"] == (now + timedelta(days=1)).isoformat()
+    assert "retry_at" not in first["sources"][other]
+    assert [row["recording_mbid"] for row in first["candidates"]] == [RECORDING]
+    if limited == "musicbrainz":
+        assert [urlsplit(u).path for u in reader.calls if "musicbrainz.org" in u] == [detail]
+    reader.blocked = False
+    second = poll(12)
+    assert second["sources"][limited]["state"] == "cooldown"
+    assert reader.calls and all(other + ".org" in url for url in reader.calls)
+    assert [row["recording_mbid"] for row in second["candidates"]] == [RECORDING]
+    recovered = poll(24)
+    assert [row["recording_mbid"] for row in recovered["candidates"]] == [RECORDING, missing]
+    # The fixture returns the same release in several overlapping weekly pages.
+    assert sum("fresh-releases" in url for url in reader.calls) > 1
+    assert sum(urlsplit(url).path == detail for url in reader.calls) == 1
+    queue.enqueue.assert_not_called()
 
 
 def test_spotify_artist_mode_uses_configured_market_without_new_releases() -> None:
@@ -487,5 +573,43 @@ def test_retry_after_and_stopping() -> None:
     try:
         with pytest.raises(ReleaseSourceError, match="stopping"):
             http.json("https://api.deezer.com/chart")
+    finally:
+        http.close()
+
+
+@pytest.mark.parametrize("source", PUBLIC_CHARTS)
+def test_chart_is_metadata_only_and_rejects_untrusted_paths(source: str) -> None:
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, text=CHARTS[source] * 2, headers={"content-type": "text/html"})
+
+    http = PublicReleaseHttp(client=httpx2.Client(transport=httpx2.MockTransport(respond)))
+    policy = ReleasePolicy(sources=(source,))
+    try:
+        result = PopularReleaseSources(http, policy).scan(TODAY)
+        [song] = result.tracks
+        assert song.duration_ms == 180000 and song.artist == "Artist" and song.title == "Song"
+        assert not song.recording_mbid and song.first_released_on is None
+        assert policy.queue_reason(song, TODAY) == "date_unknown"
+        assert "unused" not in json.dumps(song.document())
+        with pytest.raises(ReleaseSourceError, match="url_rejected"):
+            http.chart(source + "/anything")
+        assert len(requests) == 1 and requests[0].url.path == "/"
+        assert requests[0].headers["accept"] == "text/html"
+    finally:
+        http.close()
+
+
+@pytest.mark.parametrize("content", ["audio/mpeg", "text/html"])
+def test_changed_chart_or_media_fails_closed(content: str) -> None:
+    def respond(_: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, text="<div>no chart</div>", headers={"content-type": content})
+
+    http = PublicReleaseHttp(client=httpx2.Client(transport=httpx2.MockTransport(respond)))
+    try:
+        result = PopularReleaseSources(http, ReleasePolicy(sources=("morsmusic",))).scan(TODAY)
+        assert not result.tracks and result.sources["morsmusic"]["state"] == "schema_invalid"
     finally:
         http.close()

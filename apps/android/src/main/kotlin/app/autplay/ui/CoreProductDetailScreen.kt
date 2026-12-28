@@ -104,6 +104,7 @@ public data class CoreProductDetailUiState(
     public val artistAppearances: List<ArtistAppearance> = emptyList(),
     public val subjectArtistCredits: List<ArtistCredit> = emptyList(),
     public val collectionLiked: Boolean? = null,
+    public val artistSubscription: ArtistSubscriptionUi? = null,
     public val artistPlaybackTracks: List<String> = emptyList(),
     public val playArtistTracks: (artistId: String, name: String, trackIds: List<String>) -> Unit = { _, _, _ -> },
     public val albumPlayback: app.autplay.AlbumPlaybackActions? = null,
@@ -263,19 +264,16 @@ public fun CoreProductDetailScreen(
         val represented = linkedTracks.values.mapTo(hashSetOf()) { it.localReleaseTrackId }
         releaseTracks.filterNot { it.localReleaseTrackId in represented }
     }
-    val focusedLocal = state.albumFocusTrack?.findIn(releaseTracks)
-    val focusedOnline = focusedLocal?.let { focus ->
-        linkedTracks.entries.firstOrNull { it.value.localReleaseTrackId == focus.localReleaseTrackId }?.key
+    val focused = remember(state.albumFocusTrack, releaseTracks, albumTracklist?.result) {
+        state.albumFocusTrack?.matchAlbumRow(releaseTracks, albumTracklist?.result, linkedTracks)
     }
-    val playingLocal = state.playingAlbumTrack?.findIn(releaseTracks)
-    val onlinePositions = albumTracklist?.result?.tracks.orEmpty()
-    val playingOnline = if (playingLocal != null) {
-        linkedTracks.entries.firstOrNull { it.value.localReleaseTrackId == playingLocal.localReleaseTrackId }?.key
-    } else {
-        state.playingAlbumTrack?.serverRecordingId?.let { recordingId ->
-            onlinePositions.withIndex().filter { it.value.recording == recordingId }.singleOrNull()?.index
-        }
+    val playing = remember(state.playingAlbumTrack, releaseTracks, albumTracklist?.result) {
+        state.playingAlbumTrack?.matchAlbumRow(releaseTracks, albumTracklist?.result, linkedTracks)
     }
+    val focusedLocal = focused?.local
+    val focusedOnline = focused?.online
+    val playingLocal = playing?.local
+    val playingOnline = playing?.online
     val focusTarget = if (!state.loading && !state.error && state.release != null && focusedLocal != null) {
         val result = albumTracklist?.result
         val headerCount = 1 + if (showCatalogueActions && state.release.releaseMbid != null) 1 else 0
@@ -564,12 +562,6 @@ public fun CoreProductDetailScreen(
                     val performers = row.local?.performers.orEmpty()
                     AutPlayTrackRow(row.title ?: stringResource(R.string.detail_artist_recording), row.card?.artist ?: performers.joinToString(", ") { it.name }.ifBlank { detail.summary.name },
                         track?.localUserTrackRefId, track?.let { { onPlayTrack(it.localUserTrackRefId) } },
-                        detail = when {
-                            section != "personal" && row.publicCount != null ->
-                                stringResource(R.string.artist_public_plays, row.publicCount)
-                            row.personalCount != null -> stringResource(R.string.artist_personal_plays, requireNotNull(row.personalCount))
-                            else -> null
-                        },
                         modifier = modifier.testTag("$section-track-${row.displayKey}"),
                         showPlayIcon = section != "artist" || collaborations,
                         artworkReleaseMbid = row.card?.releaseId,

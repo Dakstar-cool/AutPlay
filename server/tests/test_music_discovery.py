@@ -129,7 +129,7 @@ def test_discography_uses_the_next_matching_audio_if_the_first_source_disappears
     assert item["state"] == "available" and "acquisition" not in item
     service._download(actor, operation, state)
     sources.select.assert_called_once_with(
-        actor, search, "second", recording_mbid=recording, bulk=True
+        actor, search, "second", recording_mbid=recording, bulk=True, catalog_operation=operation
     )
     assert item["state"] == "vault"
 
@@ -231,6 +231,44 @@ def test_discography_waits_for_exact_operator_audio_then_falls_back_to_native_se
     assert cards[str(exact)]["state"] == "vault"
     assert cards[str(exact)]["operator_ref"] == str(reference)
     control.submit_catalogue.assert_called_once()
+
+
+@pytest.mark.parametrize("outcome", ["stored", "removed", "review"])
+def test_archived_operator_track_never_restarts_provider_search(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    owner = Principal(uuid4(), uuid4(), uuid4(), AccountRole.OWNER)
+    recording, reference = uuid4(), uuid4()
+    card = CatalogueTrackCard(
+        CatalogueContextEntity.RECORDING, recording, recording, "Song", "Artist", duration_ms=100000
+    )
+    item: dict[str, Any] = {
+        "state": "available",
+        "source_title": "Song",
+        "operator_card": card.document(),
+    }
+    receipt = (
+        {"needs_review": True}
+        if outcome == "review"
+        else {
+            "stored_in_vault": True,
+            "title": "Song",
+            "artist": "Artist",
+            "duration_ms": 100000,
+            "sha256": "a" * 64,
+        }
+    )
+    control, sources = Mock(), Mock()
+    control.catalogue_receipts.return_value = (1.0, {str(recording): receipt})
+    service = CatalogDownloads(Mock(), Mock(), Mock(), sources, catalogue_acquisition=control)
+    ready = Mock(return_value=reference if outcome == "stored" else None)
+    monkeypatch.setattr(service, "_operator_ready_ref", ready)
+    state = {"operator_submitted": True, "recordings": {str(recording): item}}
+    assert not service._operator_pass(owner, uuid4(), state)
+    assert item["state"] == ("vault" if outcome == "stored" else "failed")
+    assert "operator_card" not in item and "operator_tried" not in item
+    assert ready.call_count == int(outcome != "review")
+    sources.search.assert_not_called()
 
 
 def test_discography_checks_each_recording_only_once_in_vault() -> None:
@@ -435,11 +473,13 @@ def test_ranking_failure_preserves_artist_identity_and_skips_unrelated_recording
 
     service = MusicDiscoveryService(lambda _: nullcontext(Provider()), cache, read_public)
     ranked = service.artist_ranking(owner, artist)
+    assert ranked["artist_mbid_confirmed"] is True
     assert ranked["counts"] == {str(internal): 19}
     assert ranked["library_recordings"] == {str(recording): str(internal)}
     assert ranked["recording_counts"] == {str(recording): 19, str(unrelated): 90}
     service.read_public = lambda *_: None
     unavailable = service.artist_ranking(owner, artist)
+    assert unavailable["artist_mbid_confirmed"] is True
     assert unavailable["artist_mbid"] == str(artist) and unavailable["ranking_available"] is False
 
 
@@ -466,12 +506,14 @@ def test_artist_name_fallback_requires_one_exact_match_and_a_complete_result() -
     def resolve() -> dict[str, object]:
         return service.artist_ranking(principal, local, "Ice Nine Kills")
 
-    assert resolve()["artist_mbid"] == str(group)
+    fallback = resolve()
+    assert fallback["artist_mbid"] == str(group)
+    assert fallback["artist_mbid_confirmed"] is False
     rows[0]["name"] = "ICE NINE KILLS"
     assert "artist_mbid" not in resolve()
-    assert service.artist_ranking(principal, local, "Ice Nine Kills", "US")["artist_mbid"] == str(
-        group
-    )
+    regional = service.artist_ranking(principal, local, "Ice Nine Kills", "US")
+    assert regional["artist_mbid"] == str(group)
+    assert regional["artist_mbid_confirmed"] is False
     doc["count"] = 51
     assert "artist_mbid" not in resolve()
 
@@ -507,6 +549,88 @@ def test_late_indexed_album_newer_than_last_release_enters_an_existing_overview(
         str(new),
         str(old),
     ]
+
+
+def test_artist_overview_keeps_fourteen_day_boundary_even_with_a_newer_edition() -> None:
+    artist, newest, boundary = uuid4(), uuid4(), uuid4()
+    today = date(2026, 12, 24)
+    cutoff = today - timedelta(days=14)
+
+    def card(identity: UUID, day: date) -> MusicDiscoveryCard:
+        return MusicDiscoveryCard(
+            MusicDiscoveryEntity.RELEASE,
+            identity,
+            "Release",
+            release_id=identity,
+            release_date=day.isoformat(),
+        )
+
+    class LateEdition(Provider):
+        def artist_releases(
+            self, artist_id: object, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            return MusicDiscoveryPage((card(newest, today),), limit, offset, 2, 1)
+
+        def recent_artist_releases(
+            self, artist_id: UUID, start: date, end: date, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            assert start <= cutoff and end == today and offset == 0
+            return MusicDiscoveryPage((card(boundary, cutoff),), limit, offset, 1, 1)
+
+    provider = LateEdition()
+    preview = build_artist_overview(provider, artist, None, today)
+    assert preview["delta_start"] == cutoff.isoformat()
+    for saved in (preview, {**preview, "checked_day": today.isoformat(), "delta_offset": None}):
+        refreshed = build_artist_overview(provider, artist, saved, today)
+        assert [
+            row["release_id"] for row in cast(list[dict[str, object]], refreshed["latest"])
+        ] == [
+            str(newest),
+            str(boundary),
+        ]
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+@pytest.mark.parametrize("today", [date(2026, 12, 14), date(2026, 12, 6)])
+def test_artist_overview_keeps_exact_boundary_when_an_edition_has_only_a_month(
+    today: date, incremental: bool
+) -> None:
+    artist, group = uuid4(), uuid4()
+
+    def card(day: str, family: UUID | None = None) -> MusicDiscoveryCard:
+        identity = uuid4()
+        return MusicDiscoveryCard(
+            MusicDiscoveryEntity.RELEASE,
+            identity,
+            "Album",
+            release_id=identity,
+            release_group_id=family,
+            release_date=day,
+        )
+
+    boundary = card("2026-11-30", group)  # D-14 for likes, D-6 for subscriptions.
+    incomplete = card("2026-12", group)
+    newest, other_month, older = card(today.isoformat()), card("2026-12"), card("2026-11-29")
+
+    class Editions(Provider):
+        def artist_releases(
+            self, artist_id: object, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            rows: tuple[MusicDiscoveryCard, ...] = (older, other_month, boundary, newest)
+            if not incremental:
+                rows += (incomplete,)
+            return MusicDiscoveryPage(rows, limit, offset, len(rows), len(rows))
+
+        def recent_artist_releases(
+            self, artist_id: UUID, start: date, end: date, *, limit: int, offset: int
+        ) -> MusicDiscoveryPage:
+            return MusicDiscoveryPage((incomplete,), limit, offset, 1, 1)
+
+    provider = Editions()
+    data = build_artist_overview(provider, artist, None, today)
+    if incremental:
+        data = build_artist_overview(provider, artist, data, today)
+    assert data["latest"] == [row.view() for row in (newest, other_month, boundary, older)]
 
 
 def test_recent_release_index_failure_resumes_from_edition_browse() -> None:
@@ -570,7 +694,7 @@ def test_artist_snapshot_updates_latest_without_rereading_tracks_or_replacing_ed
     first = build_artist_overview(provider, artist, base, today)
     assert first["delta_offset"] == 1 and first["checked_day"] == base["checked_day"]
     final = build_artist_overview(provider, artist, first, today)
-    assert calls == [(date(2026, 11, 17), today, 0), (date(2026, 11, 17), today, 1)]
+    assert calls == [(date(2026, 11, 11), today, 0), (date(2026, 11, 11), today, 1)]
     assert len(provider.calls) == 2
     assert final["tracks"] == base["tracks"] and final["releases"] == base["releases"]
     patch = artist_overview_view(final, token)

@@ -23,8 +23,10 @@ from autplay.adapters.popular_release_sources import (
 from autplay.adapters.release_source_http import PublicReleaseHttp
 from autplay.application.job_worker import JobExecutionContext
 from autplay.application.playlist_vault import choose_candidates
+from autplay.application.shared_acquisition import AgentRecording, SharedAcquisition
+from autplay.domain.auth import Principal
 from autplay.domain.jobs import JobKey, JobLease, RetryableJobError, TerminalJobError
-from autplay.domain.popular_releases import ReleasePolicy, ReleaseTrack
+from autplay.domain.popular_releases import RELEASE_SOURCES, ReleasePolicy, ReleaseTrack
 
 POPULAR_RELEASE_JOB = JobKey("music.popular-release.track", 1)
 
@@ -91,6 +93,50 @@ class PopularReleaseQueue(Protocol):
     ) -> dict[str, str]: ...
 
 
+def _replace_json(path: Path, document: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(document, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _retry_at(value: object) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(UTC)
+        except ValueError, OverflowError:
+            pass
+    return None
+
+
+def _read_deadlines(path: Path) -> dict[str, datetime]:
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(4097)
+    except FileNotFoundError:
+        return {}
+    if len(raw) > 4096:
+        raise ValueError("release_retry_state_invalid")
+    values = json.loads(raw)
+    if not isinstance(values, dict):
+        raise ValueError("release_retry_state_invalid")
+    result = {}
+    for source, value in values.items():
+        until = _retry_at(value)
+        if source not in RELEASE_SOURCES or until is None:
+            raise ValueError("release_retry_state_invalid")
+        result[source] = until
+    return result
+
+
 class PopularReleaseWatcher:
     """One bridge-owned scanner; PostgreSQL owns the budget and enqueue idempotency."""
 
@@ -102,10 +148,12 @@ class PopularReleaseWatcher:
         authorize: Callable[[], object],
         scan: Callable[[ReleaseSettings, date], ReleaseScan] = scan_releases,
         downloads_enabled: Callable[[], bool] = lambda: True,
+        agent: SharedAcquisition | None = None,
     ) -> None:
         self.config, self.report, self.queue = config, report, queue
         self.authorize, self.scan = authorize, scan
         self.downloads_enabled = downloads_enabled
+        self.agent = agent
         self.stage = "idle"
         self.last_success_at: datetime | None = None
 
@@ -147,19 +195,29 @@ class PopularReleaseWatcher:
                 previous = {}
         self.stage = "authorize"
         self.authorize()
+        # Older installations only recorded deadlines in the last successful report.
+        retry_path = self.report.with_name(self.report.name + ".retry.json")
+        stored = _read_deadlines(retry_path)
+        deadlines: dict[str, datetime] = {}
         paused: dict[str, dict[str, Any]] = {}
         prior_sources = previous.get("sources", {})
         if not isinstance(prior_sources, dict):
             prior_sources = {}
-        for source, status in prior_sources.items():
-            if source not in settings.policy.sources or not isinstance(status, dict):
+        for source in RELEASE_SOURCES:
+            prior = prior_sources.get(source)
+            status = prior if isinstance(prior, dict) else {}
+            reported = _retry_at(status.get("retry_at"))
+            until = max(stored.get(source, now), reported or now)
+            if until <= now:
                 continue
-            try:
-                until = datetime.fromisoformat(status["retry_at"])
-                if until.tzinfo is not None and until > now:
-                    paused[source] = {**status, "state": "cooldown", "observed": 0}
-            except ValueError, TypeError, KeyError:
-                pass
+            deadlines[source] = until
+            if source in settings.policy.sources:
+                paused[source] = {
+                    **(status if reported == until else {}),
+                    "state": "cooldown",
+                    "observed": 0,
+                    "retry_at": until.isoformat(),
+                }
         active = tuple(source for source in settings.policy.sources if source not in paused)
         self.stage = "sources"
         if active:
@@ -168,12 +226,43 @@ class PopularReleaseWatcher:
         else:
             result = ReleaseScan()
         now = now if fixed_time else datetime.now(UTC)
-        for status in result.sources.values():
+        for source, status in result.sources.items():
             if status.get("error") in {"rate_limited", "temporarily_unavailable"}:
                 seconds = min(86400, max(1, int(status.get("retry_after", 60))))
-                status["retry_at"] = (now + timedelta(seconds=seconds)).isoformat()
+                until = now + timedelta(seconds=seconds)
+                status["retry_at"] = until.isoformat()
+                if source in active:
+                    deadlines[source] = until
+        # A failed queue transaction must leave the previous report intact. Persist
+        # only provider deadlines before any further calls to the bridge or queue.
+        if deadlines != stored:
+            _replace_json(retry_path, {key: value.isoformat() for key, value in deadlines.items()})
         result.sources.update(paused)
+        # A discovery feed cannot select an execution route or grant access.
+        shared = (
+            self.agent is not None
+            and self.agent.control.catalogue_status(self.agent.root).shared_ready
+        )
+        result.tracks = [
+            replace(
+                t,
+                agent_route=bool(
+                    shared
+                    and t.recording_mbid
+                    and AgentRecording.from_metadata(
+                        t.artist, t.title, t.duration_ms, mbid=t.recording_mbid
+                    )
+                ),
+            )
+            for t in result.tracks
+        ]
         document = scan_document(result, settings.policy, now.date())
+        if self.agent is not None:
+            for candidate in document["candidates"]:
+                if candidate["decision"] == "eligible" and not candidate.get("agent_route"):
+                    candidate["decision"] = (
+                        "agent_unavailable" if not shared else "insufficient_match_evidence"
+                    )
         eligible = [
             track
             for track in result.tracks
@@ -192,6 +281,9 @@ class PopularReleaseWatcher:
             self.stage = "authorize"
             self.authorize()
             self.stage = "enqueue"
+            if self.agent is not None:
+                # Never silently fall back to a native download after source denial.
+                eligible = [track for track in eligible if track.agent_route]
             document["queue"] = self.queue.enqueue(eligible, settings.policy, now)
         else:
             document["queue"] = {}
@@ -206,16 +298,7 @@ class PopularReleaseWatcher:
         self.stage = "write_report"
         last_success = now if useful else self.last_success_at
         document["last_success_at"] = last_success.isoformat() if last_success else None
-        self.report.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        descriptor, name = tempfile.mkstemp(dir=self.report.parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(document, stream, ensure_ascii=False)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(name, self.report)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        _replace_json(self.report, document)
         self.last_success_at = last_success
         self.stage = "idle"
         return document
@@ -260,10 +343,12 @@ class PopularReleaseHandler:
         enabled: Callable[[], bool],
         policy: Callable[[], ReleasePolicy] = ReleasePolicy,
         today: Callable[[], date] = lambda: datetime.now(UTC).date(),
+        agent: SharedAcquisition | None = None,
     ) -> None:
         self.owner, self.search, self.acquire = owner, search, acquire
         self.present, self.authorize, self.enabled = present, authorize, enabled
         self.policy, self.today = policy, today
+        self.agent = agent
 
     def __call__(self, context: JobExecutionContext, lease: JobLease) -> None:
         if lease.user_id != self.owner:
@@ -285,6 +370,30 @@ class PopularReleaseHandler:
             return
         if self.present(track):
             context.checkpoint({"result": "ALREADY_PRESENT"})
+            return
+        if track.agent_route:
+            if self.agent is None or self.agent.owner != self.owner or not track.recording_mbid:
+                raise TerminalJobError("agent_recording_not_authorized")
+            item = AgentRecording.from_metadata(
+                track.artist, track.title, track.duration_ms, mbid=track.recording_mbid
+            )
+            actor = self.authorize()
+            if not isinstance(actor, Principal):
+                raise TerminalJobError("agent_recording_not_authorized")
+            if item is None:
+                self.agent.cancel(actor, lease.fence.job_id, UUID(track.recording_mbid))
+                raise TerminalJobError("agent_recording_not_authorized")
+            if not self.enabled():
+                raise RetryableJobError("popular_release.downloads_disabled")
+            result = self.agent.acquire(actor, context, item, waits=lease.resource_wait_count)
+            context.raise_if_cancelled()
+            context.checkpoint(
+                {
+                    "result": "PUBLISHED",
+                    "recording_id": str(result.recording),
+                    "provider": result.provider,
+                }
+            )
             return
         query = f"{track.artist} {track.title}"
         if len(query) > 200 or track.duration_ms is None:

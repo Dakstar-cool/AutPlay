@@ -123,6 +123,27 @@ def _deduplicate(items: list[MusicDiscoveryCard]) -> tuple[MusicDiscoveryCard, .
     return tuple(result)
 
 
+def _track_members(track: dict[str, Any], recording: dict[str, Any]) -> tuple[dict[str, str], ...]:
+    # A display-only track label does not override structured recording identities.
+    return _credit_members(track.get("artist-credit")) or _credit_members(
+        recording.get("artist-credit")
+    )
+
+
+def _credited_on_track(release: dict[str, Any], artist_id: UUID) -> bool:
+    """A compilation can credit the requested artist only on an embedded track."""
+    remaining = MAX_RELEASE_TRACKS
+    for medium in _rows(release.get("media", []), 1000):
+        tracks = _rows(medium.get("tracks", []), remaining)
+        remaining -= len(tracks)
+        for track in tracks:
+            recording = track.get("recording") or {}
+            members = _track_members(track, recording)
+            if any(member["mbid"] == str(artist_id) for member in members):
+                return True
+    return False
+
+
 class MusicBrainzDiscoveryProvider:
     def __init__(
         self,
@@ -228,7 +249,7 @@ class MusicBrainzDiscoveryProvider:
             rows = _rows(document.get("releases"), limit)
             count = _count(document.get("release-count"))
             _source_progress(document, "release-offset", offset, count, len(rows))
-            return self._release_page(rows, limit, offset, count)
+            return self._release_page(artist_id, rows, limit, offset, count)
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise MetadataProviderError("metadata_response_invalid", retryable=False) from error
 
@@ -244,17 +265,24 @@ class MusicBrainzDiscoveryProvider:
             rows = _rows(document["releases"], limit)
             count = _count(document["count"])
             _source_progress(document, "offset", offset, count, len(rows))
-            return self._release_page(rows, limit, offset, count)
+            return self._release_page(artist_id, rows, limit, offset, count)
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise MetadataProviderError("metadata_response_invalid", retryable=False) from error
 
     @staticmethod
     def _release_page(
-        rows: list[dict[str, Any]], limit: int, offset: int, count: int
+        artist_id: UUID, rows: list[dict[str, Any]], limit: int, offset: int, count: int
     ) -> MusicDiscoveryPage:
         items = []
         for row in rows:
             if str(row.get("status", "")).lower() != "official":
+                continue
+            members = _credit_members(row.get("artist-credit"))
+            if (
+                members
+                and not any(member["mbid"] == str(artist_id) for member in members)
+                and not _credited_on_track(row, artist_id)
+            ):
                 continue
             identity = UUID(row["id"])
             group = row.get("release-group") or {}
@@ -371,6 +399,7 @@ class MusicBrainzDiscoveryProvider:
                         raise ValueError("invalid recording")
                     number = _positive(row.get("position"), 10000)
                     identity = UUID(row["id"])
+                    members = _track_members(row, recording)
                     ordered.append(
                         (
                             disc or 1001,
@@ -381,8 +410,11 @@ class MusicBrainzDiscoveryProvider:
                                 _title(row.get("title") or recording.get("title")),
                                 artist=_credit(row.get("artist-credit"))
                                 or _credit(recording.get("artist-credit")),
-                                artist_members=_credit_members(
-                                    row.get("artist-credit") or recording.get("artist-credit")
+                                artist_members=members,
+                                guest_artist_ids=tuple(
+                                    UUID(member["mbid"])
+                                    for member in members
+                                    if member["role"] == "FEATURED"
                                 ),
                                 release_id=release_id,
                                 recording_id=UUID(recording["id"]),

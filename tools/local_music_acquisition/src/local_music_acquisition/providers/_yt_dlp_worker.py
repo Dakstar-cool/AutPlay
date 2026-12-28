@@ -326,43 +326,6 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
         if request.get("proxy_url")
         else "bestaudio"
     )
-    search_options = _options(request.get("proxy_url")) | {
-        "extract_flat": "in_playlist",
-        "playlistend": SEARCH_LIMIT,
-        "skip_download": True,
-    }
-    if source_url is None:
-        # Select the actual audio stream in metadata without probing media URLs.
-        search_options.update({"format": audio_format, "check_formats": False})
-    try:
-        with YoutubeDL(search_options) as ydl:
-            if isinstance(source_url, str):
-                selected = _find_url(ydl, source_url, artist=artist, title=title)
-            else:
-                search = ydl.extract_info(
-                    "https://music.youtube.com/search?"
-                    + urlencode({"q": f"{artist} - {title}"})
-                    + "#songs",
-                    download=False,
-                )
-                selected = _find_with_metadata(
-                    ydl,
-                    search.get("entries") if isinstance(search, dict) else None,
-                    artist=artist,
-                    title=title,
-                    expected_duration_seconds=request.get("expected_duration_seconds"),
-                    recording_mbid=recording_mbid,
-                    album=album,
-                )
-    except DownloadError:
-        return {"status": "failed", "code": "search_failed"}
-    if selected is None:
-        return {"status": "miss", "code": "exact_match_not_found"}
-    if selected.get("has_drm"):
-        return {"status": "miss", "code": "drm_protected"}
-
-    video_id = str(selected["id"])
-    expected = request.get("expected_duration_seconds") or selected.get("duration")
     output_directory = Path(output_value)
     try:
         output_directory.mkdir(parents=True, exist_ok=True)
@@ -372,6 +335,10 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
         temporary = Path(temporary_value)
         download_options = _options(request.get("proxy_url")) | {
             "format": audio_format,
+            "extract_flat": "in_playlist",
+            "playlistend": SEARCH_LIMIT,
+            "skip_download": True,
+            "check_formats": False,
             "outtmpl": str(temporary / "%(id)s.%(ext)s"),
             "max_filesize": max_bytes,
             "overwrites": False,
@@ -385,11 +352,41 @@ def _download_track(request: dict[str, object]) -> dict[str, object]:
                 }
             ],
         }
+        # Select audio before the first extraction, including reviewed URLs.
+        # Keep the same transport and cookie jar for the signed media request.
+        stage = "search_failed"
         try:
             with YoutubeDL(download_options) as ydl:
+                if isinstance(source_url, str):
+                    selected = _find_url(ydl, source_url, artist=artist, title=title)
+                else:
+                    search = ydl.extract_info(
+                        "https://music.youtube.com/search?"
+                        + urlencode({"q": f"{artist} - {title}"})
+                        + "#songs",
+                        download=False,
+                    )
+                    selected = _find_with_metadata(
+                        ydl,
+                        search.get("entries") if isinstance(search, dict) else None,
+                        artist=artist,
+                        title=title,
+                        expected_duration_seconds=request.get("expected_duration_seconds"),
+                        recording_mbid=recording_mbid,
+                        album=album,
+                    )
+                if selected is None:
+                    return {"status": "miss", "code": "exact_match_not_found"}
+                if selected.get("has_drm"):
+                    return {"status": "miss", "code": "drm_protected"}
+
+                video_id = str(selected["id"])
+                expected = request.get("expected_duration_seconds") or selected.get("duration")
+                stage = "download_failed"
+                ydl.params["skip_download"] = False
                 downloaded_info = ydl.process_ie_result(selected, download=True)
         except DownloadError:
-            return {"status": "failed", "code": "download_failed"}
+            return {"status": "failed", "code": stage}
         if recording_mbid is not None and (
             not isinstance(downloaded_info, dict)
             or downloaded_info.get("id") != video_id

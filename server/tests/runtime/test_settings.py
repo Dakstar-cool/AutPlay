@@ -10,6 +10,7 @@ from autplay.runtime.settings import (
     RuntimeProfile,
     SettingsLoadError,
     WorkerSettings,
+    audit_acoustid_keys,
     load_api_settings,
     load_worker_settings,
 )
@@ -27,6 +28,10 @@ def test_artist_lookup_can_be_disabled_independently(tmp_path: Path) -> None:
         "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
     }
     default = load_api_settings(overrides=overrides, environ={})
+    assert not default.artist_subscriptions_enabled
+    assert load_api_settings(
+        overrides=overrides, environ={"AUTPLAY_ARTIST_SUBSCRIPTIONS_ENABLED": "1"}
+    ).artist_subscriptions_enabled
     assert not default.internet_music_enabled and default.yandex_artist_lookup
     config = tmp_path / "api.toml"
     config.write_text("[api]\ninternet_music_enabled = true\nyandex_artist_lookup = false\n")
@@ -66,9 +71,23 @@ def test_native_capture_is_opt_in_and_requires_consent_authority(tmp_path: Path)
         "auth_signing_secret": AUTH_SECRET,
         "public_access_source_hmac_secret": PUBLIC_SOURCE_SECRET,
     }
-    assert not load_api_settings(
-        overrides=overrides, environ={}
-    ).native_recommendation_capture_enabled
+    default = load_api_settings(overrides=overrides, environ={})
+    assert not default.native_recommendation_capture_enabled
+    assert default.native_history_start_utc is None
+    boundary = "2026-11-01T00:00:00Z"
+    key = "AUTPLAY_NATIVE_HISTORY_START_UTC"
+    rollback = load_api_settings(overrides=overrides, environ={key: boundary})
+    assert rollback.native_history_start_utc == boundary
+    assert not rollback.native_recommendation_capture_enabled
+    for bad in (
+        "2026-11-01",
+        "2026-02-29T00:00:00Z",
+        "2026-11-01T01:00:00+01:00",
+        "2026-11-01T00:00:00.001Z",
+        "1969-12-31T23:59:59Z",
+    ):
+        with pytest.raises(SettingsLoadError):
+            load_api_settings(overrides=overrides, environ={key: bad})
     with pytest.raises(SettingsLoadError):
         load_api_settings(
             overrides=overrides,
@@ -79,6 +98,7 @@ def test_native_capture_is_opt_in_and_requires_consent_authority(tmp_path: Path)
     settings = load_api_settings(
         overrides=overrides,
         environ={
+            key: boundary,
             "AUTPLAY_NATIVE_RECOMMENDATION_CAPTURE_ENABLED": "true",
             "AUTPLAY_SHARED_TRAINING_CONSENT_ENABLED": "true",
             "AUTPLAY_TRAINING_CONSENT_LEDGER_PATH": str(tmp_path / "consent.sqlite3"),
@@ -87,6 +107,7 @@ def test_native_capture_is_opt_in_and_requires_consent_authority(tmp_path: Path)
         },
     )
     assert settings.native_recommendation_capture_enabled
+    assert settings.native_history_start_utc == boundary
 
 
 @pytest.mark.parametrize(
@@ -613,6 +634,31 @@ def test_worker_jamendo_is_explicit_and_uses_secret_file(tmp_path: Path) -> None
     assert settings.jamendo_download_proxy is not None
     assert settings.jamendo_download_proxy.get_secret_value() == proxy
     assert "j-test-credential" not in repr(settings)
+
+
+def test_acoustid_keys_are_distinct_file_only_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = {"AUTPLAY_DATABASE_URL": DATABASE_URL}
+    for kind in ("CLIENT", "USER"):
+        name = f"AUTPLAY_ACOUSTID_{kind}_KEY"
+        key_file = tmp_path / kind
+        key_file.write_text(f"fixture-{kind}\n", encoding="utf-8")
+        config[name + "_FILE"] = str(key_file)
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name + "_FILE", str(key_file))
+    settings = load_worker_settings(environ=config, overrides={"vault_root": tmp_path})
+    assert audit_acoustid_keys() == (settings.acoustid_client_key, settings.acoustid_user_key)
+    assert settings.acoustid_user_key.get_secret_value() == "fixture-USER"
+    assert "fixture-" not in repr(settings)
+    with pytest.raises(SettingsLoadError):
+        load_worker_settings(
+            environ=config | {"AUTPLAY_ACOUSTID_USER_KEY": "inline"},
+            overrides={"vault_root": tmp_path},
+        )
+    monkeypatch.setenv("AUTPLAY_ACOUSTID_USER_KEY_FILE", config["AUTPLAY_ACOUSTID_CLIENT_KEY_FILE"])
+    with pytest.raises(SettingsLoadError):
+        audit_acoustid_keys()
 
 
 def test_worker_automation_gate_is_explicit_and_requires_provider(tmp_path: Path) -> None:

@@ -12,7 +12,8 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from .orchestrator import PlaylistDownloadError, download_playlist
-from .providers.base import AcquisitionProvider
+from .providers.base import HTTP_SOURCES, SOURCE_ORDERS, AcquisitionProvider, queue_source_order
+from .providers.direct_http import DirectHttpProvider
 from .providers.hitmo_provider import HitmoProvider
 from .providers.jamendo_provider import JamendoProvider
 from .providers.music_sites import BandcampProvider, SoundCloudProvider
@@ -39,7 +40,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Download an authorized TXT playlist through Jamendo, Hitmo, yt-dlp, "
-            "and optional SoundCloud, Bandcamp and Yandex contours."
+            "optional SoundCloud, Bandcamp, Yandex and direct HTTP providers."
         )
     )
     parser.add_argument("input", type=Path, help="UTF-8 or CP1251 TXT playlist.")
@@ -49,9 +50,19 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--jamendo-limit", type=_bounded_integer(1, 50), default=10)
     parser.add_argument("--jamendo-timeout", type=_bounded_integer(5, 15), default=10)
     parser.add_argument("--disable-hitmo", action="store_true")
-    parser.add_argument("--hitmo-cdp-endpoint", default="http://127.0.0.1:9222")
+    parser.add_argument(
+        "--hitmo-cdp-endpoint", help="Opt into legacy browser transfers via loopback CDP."
+    )
     parser.add_argument("--hitmo-timeout", type=float, default=45.0)
     parser.add_argument("--hitmo-rights-confirmed", action="store_true")
+    for name in HTTP_SOURCES:
+        parser.add_argument(f"--enable-{name}", action="store_true")
+        parser.add_argument(f"--{name}-rights-confirmed", action="store_true")
+    parser.add_argument(
+        "--hitmo-with-soundcloud",
+        action="store_true",
+        help="Use only Hitmo followed by SoundCloud. Both rights flags are required.",
+    )
     parser.add_argument("--disable-yt-dlp", action="store_true")
     parser.add_argument("--yt-dlp-timeout", type=float, default=90.0)
     parser.add_argument("--yt-dlp-rights-confirmed", action="store_true")
@@ -60,7 +71,7 @@ def _parser() -> argparse.ArgumentParser:
         parser.add_argument(f"--{site}-timeout", type=float, default=120.0)
         parser.add_argument(f"--{site}-rights-confirmed", action="store_true")
     parser.add_argument("--soundcloud-client-id-file", type=Path)
-    for provider in ("yt-dlp", "soundcloud", "bandcamp"):
+    for provider in ("yt-dlp", "soundcloud", "bandcamp", "jamendo"):
         parser.add_argument(f"--{provider}-requires-proxy", action="store_true")
     parser.add_argument("--xray-binary", type=Path, default=Path("/usr/local/bin/xray"))
     parser.add_argument("--xray-config", type=Path, default=Path("/usr/local/etc/xray/config.json"))
@@ -96,9 +107,20 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--provider-failure-threshold", type=_bounded_integer(1, 100), default=2)
     parser.add_argument("--queue-dir", type=Path, help="Use a durable per-track server queue.")
+    parser.add_argument("--source-order", choices=SOURCE_ORDERS, default="ordered")
+    parser.add_argument(
+        "--auto-durations",
+        action="store_true",
+        help="Look up missing durations via Apple's song catalog for new queues.",
+    )
     parser.add_argument("--queue-max-attempts", type=_bounded_integer(1, 10), default=3)
     parser.add_argument("--queue-retry-seconds", type=_bounded_integer(1, 3600), default=60)
     parser.add_argument("--index-recheck-seconds", type=_bounded_integer(0, 86400), default=86400)
+    parser.add_argument(
+        "--hitmo-concurrency",
+        type=_bounded_integer(1, 2),
+        help="Simultaneous independent Hitmo HTTP tracks in a standard queue (default: 2).",
+    )
     parser.add_argument("--yt-dlp-concurrency", type=_bounded_integer(1, 2), default=1)
     parser.add_argument("--soundcloud-concurrency", type=_bounded_integer(1, 2), default=1)
     parser.add_argument("--miss-cache-ttl-seconds", type=_bounded_integer(0, 86400), default=0)
@@ -132,12 +154,47 @@ def main(arguments: Sequence[str] | None = None) -> int:
     cleanup_failed = False
     try:
         options = _parser().parse_args(arguments)
+        if options.source_order != "ordered" and (
+            options.queue_dir is None
+            or options.expand_missing_from
+            or options.hitmo_with_soundcloud
+        ):
+            raise PlaylistDownloadError("source_order_requires_standard_queue")
+        if options.auto_durations and (options.queue_dir is None or options.expand_missing_from):
+            raise PlaylistDownloadError("auto_durations_requires_standard_queue")
+        if options.hitmo_with_soundcloud:
+            if (
+                options.disable_hitmo
+                or options.enable_bandcamp
+                or any(getattr(options, f"enable_{name}") for name in HTTP_SOURCES)
+                or options.yandex_token_file
+                or options.jamendo_client_id_file
+                or options.yt_dlp_requires_proxy
+                or options.jamendo_requires_proxy
+            ):
+                raise PlaylistDownloadError("hitmo_soundcloud_provider_conflict")
+            options.disable_jamendo = options.disable_yt_dlp = options.enable_soundcloud = True
         if options.queue_dir is None and (
             options.miss_cache_ttl_seconds
+            or options.hitmo_concurrency == 2
             or options.yt_dlp_concurrency != 1
             or options.soundcloud_concurrency != 1
         ):
             raise PlaylistDownloadError("performance_options_require_queue")
+        http_queue = (
+            options.queue_dir is not None
+            and not options.disable_hitmo
+            and options.hitmo_cdp_endpoint is None
+            and options.expand_missing_from is None
+        )
+        if options.hitmo_concurrency == 2 and not http_queue:
+            raise PlaylistDownloadError("hitmo_concurrency_requires_http_queue")
+        if options.hitmo_concurrency is None:
+            options.hitmo_concurrency = min(2, options.workers) if http_queue else 1
+        enabled_http = [name for name in HTTP_SOURCES if getattr(options, f"enable_{name}")]
+        for name in enabled_http:
+            if not options.check_runtime and not getattr(options, f"{name}_rights_confirmed"):
+                raise PlaylistDownloadError(f"{name}_rights_confirmation_required")
         catalog = options.normalization_catalog
         if catalog is None and (options.output_dir / "normalization-catalog.json").is_file():
             catalog = options.output_dir / "normalization-catalog.json"
@@ -157,7 +214,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         xray = None
         if any(
             getattr(options, f"{name}_requires_proxy")
-            for name in ("yt_dlp", "soundcloud", "bandcamp")
+            for name in ("yt_dlp", "soundcloud", "bandcamp", "jamendo")
         ):
             xray = XrayManager(
                 XrayConfig(
@@ -177,6 +234,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     options.jamendo_client_id_file,
                     limit=options.jamendo_limit,
                     timeout_seconds=options.jamendo_timeout,
+                    media_route=xray if options.jamendo_requires_proxy else None,
                     max_bytes=options.max_mib * 1024 * 1024,
                 )
             )
@@ -232,6 +290,18 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
             if options.yandex_rights_confirmed:
                 rights.add("yandex")
+        for name in enabled_http:
+            providers.append(
+                DirectHttpProvider(
+                    name,
+                    rights_confirmed=getattr(options, f"{name}_rights_confirmed"),
+                    max_bytes=options.max_mib * 1024 * 1024,
+                )
+            )
+            rights.add(name)
+        if options.queue_dir is not None:
+            order = queue_source_order(provider.name for provider in providers)
+            providers.sort(key=lambda provider: order.index(provider.name))
         stop = threading.Event()
         if threading.current_thread() is threading.main_thread():
             for signum in (signal.SIGINT, signal.SIGTERM):
@@ -299,7 +369,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 options.output_dir,
                 normalize=options.normalize_numbered,
                 normalization_catalog=catalog,
+                auto_durations=options.auto_durations,
+                stop=stop,
             )
+            if options.soundcloud_concurrency == 1 and not options.disable_hitmo:
+                for provider in providers:
+                    if isinstance(provider, SoundCloudProvider) and provider.name in rights:
+                        resources.enter_context(provider.warm_standby())
             summary = run_queue(
                 options.queue_dir,
                 providers=tuple(providers),
@@ -316,6 +392,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 },
                 miss_cache_ttl_seconds=options.miss_cache_ttl_seconds,
                 miss_cache_namespace=namespace,
+                source_order=options.source_order,
             )
         else:
             from .queue import StandaloneDownloadProvider

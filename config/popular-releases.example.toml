@@ -2,7 +2,11 @@
 # Set auto_download=true in the operator's private copy to enqueue Vault jobs.
 [popular_releases]
 auto_download = false
-sources = ["apple", "listenbrainz", "musicbrainz", "deezer", "lastfm", "spotify", "chartmetric"]
+sources = [
+  "apple", "listenbrainz", "musicbrainz", "deezer", "lastfm", "spotify", "chartmetric",
+  # Public chart metadata only. Media URLs are never collected.
+  "zvyki", "zvukofon", "lightaudio", "morsmusic",
+]
 countries = ["us", "gb", "ru"]
 days = 30
 daily_limit = 20

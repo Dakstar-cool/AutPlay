@@ -23,6 +23,7 @@ from autplay.domain.adaptive_recommendations import (
     TimeClassification,
 )
 from autplay.domain.recommendations import (
+    PipelineDefinition,
     RecommendationInputSnapshot,
     RecommendationQuery,
     RecommendationSnapshotRef,
@@ -413,3 +414,25 @@ def test_sona_manifest_shares_one_model_across_generation_and_ranking() -> None:
         ).manifest_sha256
     )
     assert baseline_pipeline_definition().pipeline_key == "cpu-baseline"
+
+
+def test_cpu5_shadow_uses_current_filters_and_group_limits_without_changing_v1() -> None:
+    def graph(*, current: bool) -> PipelineDefinition:
+        return sona_shadow_pipeline_definition(
+            tokenizer_manifest_sha256="d" * 64,
+            model_manifest_sha256="c" * 64,
+            baseline_version="5" if current else "1",
+        )
+
+    original = graph(current=False)
+    new = graph(current=True)
+    assert original.version == "1" and new.version == "2"
+    assert original.manifest_sha256 != new.manifest_sha256
+    assert new.lifecycle_status == "SHADOW"
+    expected = baseline_pipeline_definition("5")
+    assert [c for c in new.components if c.kind in {"filter", "reranker"}] == [
+        c for c in expected.components if c.kind in {"filter", "reranker"}
+    ]
+    assert original == sona_shadow_pipeline_definition(
+        tokenizer_manifest_sha256="d" * 64, model_manifest_sha256="c" * 64
+    )

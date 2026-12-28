@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import Protocol
+
+from autplay.domain.dispatch import STALE_SECONDS, STATIC_PROFILE
 
 _LOGGER = logging.getLogger("autplay.worker_health")
 
@@ -53,15 +54,18 @@ class CgroupWorkerSampler:
         return int(value) if value is not None and value.isdecimal() else None
 
     def cpu_limit(self) -> float | None:
+        # Affinity alone is only authoritative for an explicitly unlimited quota.
+        fields = (self._read("cpu.max") or "").split()
+        if len(fields) != 2:
+            return None
+        quota, period = fields
+        if not period.isdecimal() or not 0 < int(period) < 2**64:
+            return None
         limits: list[float] = []
-        quota = (self._read("cpu.max") or "").split()
-        if (
-            len(quota) == 2
-            and all(value.isdecimal() for value in quota)
-            and int(quota[0]) > 0
-            and int(quota[1]) > 0
-        ):
-            limits.append(int(quota[0]) / int(quota[1]))
+        if quota != "max":
+            if not quota.isdecimal() or not 0 < int(quota) < 2**64:
+                return None
+            limits.append(int(quota) / int(period))
         cpuset = self._read("cpuset.cpus.effective")
         if cpuset:
             try:
@@ -89,10 +93,9 @@ class CgroupWorkerSampler:
         if usage is not None and limit is not None:
             if self._previous is not None:
                 before, old_usage, old_limit = self._previous
-                if now > before and usage >= old_usage and limit == old_limit:
-                    percent = min(
-                        100.0, 100 * (usage - old_usage) / 1_000_000 / (now - before) / limit
-                    )
+                elapsed = now - before
+                if 0 < elapsed < STALE_SECONDS and usage >= old_usage and limit == old_limit:
+                    percent = min(100.0, 100 * (usage - old_usage) / 1_000_000 / elapsed / limit)
             self._previous = (now, usage, limit)
         else:
             self._previous = None
@@ -103,11 +106,8 @@ class CgroupWorkerSampler:
 
 
 def catalog_bulk_slots() -> int:
-    """Size a small background budget using CPU affinity and the container quota."""
-    available = os.process_cpu_count() or 1
-    quota = CgroupWorkerSampler().cpu_limit()
-    effective = min(available, quota) if quota is not None else available
-    return max(1, min(4, int(effective // 2)))
+    """Both API replicas share this single database slot, independent of CPU quota."""
+    return STATIC_PROFILE.catalog_steps
 
 
 class WorkerHealthReporter:

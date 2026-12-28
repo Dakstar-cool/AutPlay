@@ -32,6 +32,8 @@
     <string name="music_retry">Повторить</string>
     <string name="music_need_server">Подключите личный сервер для работы с Vault.</string>
     <string name="music_internet_title">В интернете</string>
+    <string name="music_original_cover_short">Оригинал</string>
+    <string name="music_original_cover">Обложка оригинала</string>
     <string name="music_search_internet">Искать в интернете</string>
     <string name="music_add_vault">Добавить в Vault</string>
     <string name="music_add_download">В Vault и на телефон</string>
@@ -63,6 +65,13 @@
     <string name="catalog_download_artist">Загрузить дискографию в Vault</string>
     <string name="catalog_download_artist_vault_label">В Vault</string>
     <string name="catalog_download_destination">Куда сохранить?</string>
+    <string name="discography_deep_check">Заново проверить все издания</string>
+    <plurals name="discography_comparison">
+        <item quantity="one">%1$d уже в Vault · %2$d новый</item>
+        <item quantity="few">%1$d уже в Vault · %2$d новых</item>
+        <item quantity="many">%1$d уже в Vault · %2$d новых</item>
+        <item quantity="other">%1$d уже в Vault · %2$d новых</item>
+    </plurals>
     <string name="catalog_download_artist_vault_only">Только в Vault</string>
     <string name="catalog_download_artist_vault_and_phone">В Vault и на телефон</string>
     <string name="catalog_download_artist_phone">Сохранить на телефон</string>
@@ -93,6 +102,7 @@
     <string name="download_catalog_found">Поиск в каталоге · найдено треков: %1$d</string>
     <string name="download_catalog_checked">Проверено треков: %1$d из %2$d</string>
     <string name="download_catalog_processed">Обработано треков: %1$d из %2$d</string>
+    <string name="download_catalog_cancelling">Ждём подтверждения отмены от сервера…</string>
     <string name="download_catalog_wait_turn">Ожидание очереди на обработку дискографии</string>
     <string name="download_catalog_wait_catalogue">Ожидание освобождения поиска по каталогу</string>
     <string name="download_catalog_wait_queue">Ожидание места в очереди загрузок</string>

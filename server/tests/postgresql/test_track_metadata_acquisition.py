@@ -72,7 +72,12 @@ from autplay.domain.vault import (
     Sha256Digest,
     VerifiedStagedFile,
 )
-from autplay.ports.track_metadata import EmbeddedMetadata, MetadataProviderError, TrackLoudness
+from autplay.ports.track_metadata import (
+    EmbeddedMetadata,
+    MetadataProviderError,
+    PlaybackWindow,
+    TrackLoudness,
+)
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -771,6 +776,77 @@ def test_acquisition_replacement_retains_unstarted_mood_analysis(
         engine.dispose()
 
 
+@pytest.mark.usefixtures("internal_io_budget")
+@pytest.mark.parametrize("workload_version", [1, 3])
+def test_six_provider_attempts_after_budget_waits(database_url: str, workload_version: int) -> None:
+    from autplay.adapters.postgresql.internal_io import PostgresInternalIoBudget, internal_io_usage
+    from autplay.adapters.postgresql.metadata_execution import PostgresMetadataExecutionRepository
+    from autplay.adapters.postgresql.provider_maintenance import (
+        PostgresProviderMaintenanceRepository,
+    )
+    from autplay.application.job_worker import JobResourceWait
+    from autplay.domain.jobs import RetryPolicy, TerminalJobError
+    from autplay.domain.resource_admission import ResourceAdmissionError
+
+    from .test_internal_io import inventory_ticket
+
+    engine, sessions, principal, ref_id, service = setup(database_url)
+    try:
+        # A legacy policy excludes metadata. Under v3 an inventory can occupy the last slot.
+        if workload_version == 3:
+            with sessions.begin() as session:
+                session.execute(text("UPDATE account.internal_io_policy SET workload_version=3"))
+            PostgresInternalIoBudget(sessions).set_limit(uuid4(), 2, 1)
+            maintenance = PostgresProviderMaintenanceRepository(sessions)
+            scanner = inventory_ticket()
+            maintenance.prepare(scanner)
+        assert service.enqueue_missing() == 1
+        provider = Provider()
+        provider.search_error = MetadataProviderError("provider_busy")
+        repository = PostgresMetadataExecutionRepository(sessions)
+        for delivery in range(1, 9):
+            lease, context = claim(sessions)
+            if delivery <= 2:
+                ticket = repository.plan(
+                    ref_id, int(str(lease.payload["generation"])), lease.fence, uuid4()
+                )
+                if workload_version == 3:
+                    with pytest.raises(ResourceAdmissionError, match="internal_io_busy"):
+                        repository.prepare(ticket)
+                with pytest.raises(JobResourceWait):
+                    repository.defer(ticket)
+                assert provider.query is None
+                if workload_version == 3 and delivery == 2:
+                    maintenance.confirm(
+                        scanner, ProcessExitEvidence(ExitKind.NOT_STARTED, b"n" * 32)
+                    )
+                    with sessions.begin() as session:
+                        assert internal_io_usage(session) == 0
+            elif delivery < 8:
+                assert lease.retry_attempt_no == delivery - 2
+                with pytest.raises(RetryableJobError, match="provider_busy") as retry:
+                    run(service, lease, context, provider)
+                with sessions.begin() as session:
+                    PostgresJobRepository(session).fail_retryable(
+                        lease.fence, retry.value.error, RetryPolicy(max_attempts=6)
+                    )
+            else:
+                assert lease.retry_attempt_no == 6
+                with pytest.raises(TerminalJobError, match="provider_busy") as terminal:
+                    run(service, lease, context, provider)
+                with sessions.begin() as session:
+                    PostgresJobRepository(session).fail_terminal(lease.fence, terminal.value.error)
+            with sessions.begin() as session:
+                session.execute(
+                    text("UPDATE jobs.job SET scheduled_at=now() WHERE job_id=:id"),
+                    {"id": lease.fence.job_id},
+                )
+        assert service.get(principal, ref_id)["state"] == "FAILED"
+        assert service.enqueue_missing() == 0
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("labels", [("calm",), ()])
 def test_provider_retry_reuses_mood_analysis_until_explicit_refresh(
     database_url: str, labels: tuple[str, ...]
@@ -1036,6 +1112,7 @@ def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
                 180000,
                 TrackLoudness(4.25, 0.12),
                 inferred_moods=("energy",),
+                playback_window=PlaybackWindow(2000, 177000, 180000),
             )
 
     provider = Provider()
@@ -1055,6 +1132,13 @@ def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
     assert view["fields"]["album"] == "Embedded" and view["album_group_v1"] is None
     assert view["provenance"]["album"]["source"] == "EMBEDDED"
     assert view["fields"]["moods"] == ["calm", "energy"]
+    assert view["playback_window_v1"] == {
+        "start_ms": 2000,
+        "end_ms": 177000,
+        "duration_ms": 180000,
+        "audio_variant_id": str(variant),
+        "sha256": (b"x" * 32).hex(),
+    }
     assert view["loudness_v1"] == {
         "gain_db": 4.25,
         "true_peak": 0.12,
@@ -1066,6 +1150,7 @@ def test_worker_uses_measured_audio_duration_and_preserves_embedded_priority(
     service.apply_worker(ref_id, generation, context, audio_variant_id=uuid4())
     assert service.get(principal, ref_id)["fields"]["moods"] == ["calm"]
     assert "loudness_v1" not in service.get(principal, ref_id)
+    assert "playback_window_v1" not in service.get(principal, ref_id)
     engine.dispose()
 
 

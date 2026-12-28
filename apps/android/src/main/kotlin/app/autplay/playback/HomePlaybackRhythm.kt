@@ -15,7 +15,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-internal data class PlaybackPulse(val level: Float = 0f, val bass: Float = 0f, val mid: Float = 0f, val phase: Float = 0f)
+internal data class PlaybackPulse(
+    val level: Float = 0f,
+    val bass: Float = 0f,
+    val mid: Float = 0f,
+    val phase: Float = 0f,
+    val bands: List<Float> = emptyList(),
+)
 
 internal object HomePlaybackRhythm {
     private val pulse = MutableStateFlow(PlaybackPulse())

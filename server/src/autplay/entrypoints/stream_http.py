@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable
+from threading import BoundedSemaphore
 from typing import Protocol
 from uuid import UUID
 
@@ -17,6 +18,7 @@ from autplay.application.vault_streaming import AuthorizedStream
 from autplay.domain.auth import OwnedObjectNotFoundError, Principal
 from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.domain.vault import ByteRange, VaultError
+from autplay.entrypoints.opus_http import opus_response
 from autplay.entrypoints.resource_admission_http import resource_admission_error
 from autplay.entrypoints.resource_io_http import require_resource_io_headers
 from autplay.entrypoints.resource_stream_http import ProcessStreamGateway
@@ -29,7 +31,9 @@ from autplay.runtime.resource_io_scope import resource_io_scope
 class StreamLookup(Protocol):
     """Application boundary that authorizes an audio variant before I/O."""
 
-    def resolve(self, principal: Principal, audio_variant_id: UUID) -> AuthorizedStream:
+    def resolve(
+        self, principal: Principal, audio_variant_id: UUID, *, direct_read: bool = False
+    ) -> AuthorizedStream:
         """Return an authorized immutable representation or a masked miss."""
 
 
@@ -43,18 +47,32 @@ def create_stream_router(
     """Build streaming routes; parsing never occurs before authorization."""
 
     router = APIRouter(dependencies=[Depends(authenticated)])
+    encoders = BoundedSemaphore(4)
 
     @router.api_route("/stream/audio-variants/{audio_variant_id}", methods=["GET", "HEAD"])
     async def stream_audio_variant(audio_variant_id: UUID, request: Request) -> Response:
         principal = _principal(request)
         try:
-            authorized = await run_in_threadpool(lookup.resolve, principal, audio_variant_id)
+            authorized = await run_in_threadpool(
+                lookup.resolve,
+                principal,
+                audio_variant_id,
+                direct_read=process_gateway is None and request.method == "GET",
+            )
+        except ResourceAdmissionError as error:
+            raise resource_admission_error(error.code) from None
+        except SQLAlchemyError:
+            raise resource_admission_error("resource_service_unavailable") from None
         except OwnedObjectNotFoundError as error:
             raise _not_found() from error
         except Exception as error:
             if getattr(error, "code", None) == "vault_resource_not_found":
                 raise _not_found() from error
             raise
+        if "autplay-audio" in request.headers or "autplay-start-ms" in request.headers:
+            return opus_response(
+                request, authorized, storage if process_gateway is None else None, encoders
+            )
         etag = f'"sha256-{authorized.sha256.hex}"'
         try:
             selected = select_range(
@@ -79,6 +97,7 @@ def create_stream_router(
             "Cache-Control": "private, no-store",
             "Content-Length": str(selected.length),
             "ETag": etag,
+            "Vary": "AutPlay-Audio, AutPlay-Start-Ms",
         }
         status_code = 206 if selected.partial else 200
         if selected.partial:
@@ -120,6 +139,10 @@ def create_stream_router(
                 verified_at=authorized.verified_at,
             )
         except ResourceAdmissionError as error:
+            # A previous range can still occupy a worker or permit during cleanup.
+            # Retrying the same GET is safe. Stale activations must still fail closed.
+            if error.code in {"resource_execution_busy", "resource_io_busy"}:
+                raise resource_admission_error("resource_service_unavailable") from None
             raise resource_admission_error(error.code) from None
         except SQLAlchemyError:
             raise resource_admission_error("resource_service_unavailable") from None

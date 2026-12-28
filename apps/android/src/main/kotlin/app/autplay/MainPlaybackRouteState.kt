@@ -43,15 +43,22 @@ internal fun rememberAlbumRouteFocus(ownerKey: String): AlbumRouteFocus = rememb
 internal fun rememberPlayingAlbumTrack(
     repository: CoreProductRepository,
     profileId: String?,
-    trackRefId: String?,
+    player: PlaybackPresentationState,
     albumVisible: Boolean,
 ): CoreAlbumTrackIdentity? {
-    if (!albumVisible || trackRefId == null) return null
+    val trackRefId = player.localTrackRefId ?: return null
+    if (!albumVisible) return null
     return key(repository, profileId, trackRefId) {
         produceState(CoreAlbumTrackIdentity(trackRefId)) {
             repository.albumTrackIdentity(trackRefId, profileId)?.let { value = it }
-        }.value
+        }.value.withOccurrence(player)
     }
+}
+
+private fun CoreAlbumTrackIdentity.withOccurrence(player: PlaybackPresentationState): CoreAlbumTrackIdentity {
+    val context = player.context as? ActiveQueueContext.Loaded ?: return this
+    if (context.currentEntryId == null || context.currentEntryId != player.mediaId) return this
+    return copy(snapshotId = context.snapshotId, queueEntryId = context.currentEntryId)
 }
 
 @Composable
@@ -96,7 +103,7 @@ internal fun rememberOpenPlayingAlbum(
                 if (isCurrent()) {
                     if (track != null && album != null) {
                         openDetail(DetailTarget(DetailKind.Release, album.localReleaseId))
-                        focus.set(album.localReleaseId, track)
+                        focus.set(album.localReleaseId, track.withOccurrence(player))
                     } else reportUnavailable()
                 }
             } catch (cancelled: CancellationException) {

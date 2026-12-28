@@ -21,7 +21,8 @@ from autplay.domain.resource_execution import (
 )
 from autplay.domain.vault import OpaqueStorageKey, Sha256Digest
 
-from .internal_io import require_internal_io_capacity
+from .dispatch_pending import closing, preparing, require_confirmed
+from .internal_io import lock_for_internal_io, require_internal_io_capacity
 from .models.orphan_object_claim import OrphanObjectClaimRow
 from .models.provider_maintenance import ProviderMaintenanceRow
 from .models.provider_staging import ProviderStagingRow
@@ -67,8 +68,8 @@ class PostgresProviderMaintenanceRepository:
         return row
 
     def prepare(self, ticket: MaintenanceTicket) -> MaintenanceStatus:
-        with self._sessions.begin() as session:
-            lock_resource_admission(session)
+        with preparing(self._sessions, "provider_maintenance", ticket.execution_id) as session:
+            check = lock_for_internal_io(session)
             existing = session.get(ProviderMaintenanceRow, ticket.execution_id)
             if existing is not None:
                 if self._status(existing).ticket != ticket:
@@ -124,7 +125,7 @@ class PostgresProviderMaintenanceRepository:
                     )
             if not eligible:
                 raise ResourceAdmissionError("maintenance_claim_stale")
-            require_internal_io_capacity(session)
+            require_internal_io_capacity(session, check=check, tier=4)
             row = ProviderMaintenanceRow(
                 execution_id=ticket.execution_id,
                 owner_run_id=ticket.owner_run_id,
@@ -152,6 +153,7 @@ class PostgresProviderMaintenanceRepository:
     def start(self, ticket: MaintenanceTicket, child: ProcessIdentity) -> MaintenanceStatus:
         with self._sessions.begin() as session:
             row = self._locked(session, ticket)
+            require_confirmed(session, "provider_maintenance", ticket.execution_id)
             current = self._status(row)
             if current.state == ExecutionState.RUNNING and current.child == child:
                 return current
@@ -180,7 +182,7 @@ class PostgresProviderMaintenanceRepository:
         return self._status(row)
 
     def confirm(self, ticket: MaintenanceTicket, proof: ProcessExitEvidence) -> MaintenanceStatus:
-        with self._sessions.begin() as session:
+        with closing(self._sessions, "provider_maintenance", ticket.execution_id) as session:
             row = self._locked(session, ticket)
             current = self._status(row)
             if current.child != proof.child or (

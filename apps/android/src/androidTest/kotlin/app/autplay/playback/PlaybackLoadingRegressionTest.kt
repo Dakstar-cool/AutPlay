@@ -15,6 +15,10 @@ import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.extractor.DefaultExtractorInput
 import androidx.media3.extractor.DiscardingTrackOutput
 import androidx.media3.extractor.Extractor
@@ -62,6 +66,134 @@ import org.junit.runner.RunWith
 @UnstableApi
 @RunWith(AndroidJUnit4::class)
 class PlaybackLoadingRegressionTest {
+    @Test fun onlyInitialPausedVaultPreparationLimitsReadAhead() {
+        val control = PlaybackTransitions.loadControl()
+        val id = PlayerId.UNSET
+        fun loading(scheme: String, bufferUs: Long, play: Boolean = false): Boolean {
+            val item = MediaItem.fromUri("$scheme://test/track")
+            val timeline = SinglePeriodTimeline(40_000_000L, true, false, false, null, item)
+            val period = MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0))
+            return control.shouldContinueLoading(LoadControl.Parameters(
+                id, timeline, period, 30_000_000L, bufferUs, 1f, play, false, C.TIME_UNSET, C.TIME_UNSET,
+            ))
+        }
+
+        val vault = AndroidPlaybackSourceResolver.VAULT_SCHEME
+        control.onPrepared(id)
+        try {
+            assertTrue(loading("content", 3_000_000L))
+            assertTrue(loading(vault, 1_999_999L))
+            assertFalse(loading(vault, 2_000_000L))
+            assertTrue(loading(vault, 3_000_000L, play = true))
+            assertTrue(loading(vault, 3_000_000L))
+            assertFalse(loading(vault, 51_000_000L, play = true))
+        } finally {
+            control.onReleased(id)
+        }
+    }
+
+    private class SeekProbe : java.io.Closeable {
+        var clockMs = 10_000L
+        val seek = VaultSeekBuffer { clockMs }
+        val item = MediaItem.Builder().setMediaId("entry")
+            .setUri("${AndroidPlaybackSourceResolver.VAULT_SCHEME}://profile/audio-variants/variant").build()
+        private val control = PlaybackTransitions.loadControl(seek)
+        private val id = PlayerId.UNSET
+
+        init { control.onPrepared(id) }
+
+        fun starts(
+            bufferUs: Long,
+            media: MediaItem = item,
+            positionUs: Long = 30_000_000L,
+            speed: Float = 1f,
+            play: Boolean = true,
+            rebuffer: Boolean = false,
+            live: Boolean = false,
+            lastRebufferMs: Long = C.TIME_UNSET,
+        ): Boolean {
+            val timeline = SinglePeriodTimeline(40_000_000L, true, live, live, null, media)
+            val period = MediaSource.MediaPeriodId(timeline.getUidOfPeriod(0))
+            return control.shouldStartPlayback(LoadControl.Parameters(
+                id, timeline, period, positionUs, bufferUs, speed, play, rebuffer,
+                if (live) 6_000_000L else C.TIME_UNSET, lastRebufferMs,
+            ))
+        }
+
+        fun prime(bufferUs: Long = 200_000L) {
+            seek.arm(item, 30_000L)
+            assertFalse(starts(bufferUs))
+        }
+
+        override fun close() { control.onReleased(id) }
+    }
+
+    @Test fun explicitVaultSeekStartsAtThreeHundredMsOnlyOnce() = SeekProbe().use { probe ->
+        with(probe) {
+            assertFalse(starts(999_999L))
+            assertTrue(starts(1_000_000L))
+            prime()
+            clockMs += 40
+            assertFalse(starts(299_999L))
+            clockMs += 10
+            assertTrue(starts(300_000L))
+            assertFalse(starts(500_000L))
+            prime()
+            clockMs += 25
+            seek.clear()
+            assertFalse(starts(350_000L))
+        }
+    }
+
+    @Test fun vaultSeekRequiresFreshFastBufferGrowth() = SeekProbe().use { probe ->
+        with(probe) {
+            prime(250_000L)
+            clockMs += 25
+            assertFalse(starts(349_999L))
+            prime()
+            clockMs += 51
+            assertFalse(starts(300_000L))
+            assertTrue(starts(1_000_000L))
+            seek.arm(item, 30_000L)
+            clockMs += 1_960
+            assertFalse(starts(200_000L))
+            clockMs += 41
+            assertFalse(starts(300_000L))
+            seek.arm(item, 30_000L)
+            clockMs += 1_960
+            assertFalse(starts(200_000L))
+            clockMs += 40
+            assertTrue(starts(300_000L))
+        }
+    }
+
+    @Test fun vaultSeekKeepsNormalThresholdOutsideItsTarget() = SeekProbe().use { probe ->
+        with(probe) {
+            fun rejected(second: () -> Boolean) {
+                prime()
+                clockMs += 30
+                assertFalse(second())
+            }
+            rejected { starts(350_000L, media = item.buildUpon().setMediaId("next").build()) }
+            rejected { starts(350_000L, media = item.buildUpon().setUri("content://local/audio").build()) }
+            rejected { starts(350_000L, media = item.buildUpon()
+                .setUri("${AndroidPlaybackSourceResolver.VAULT_SCHEME}://profile/audio-variants/other").build()) }
+            rejected { starts(350_000L, positionUs = 30_051_000L) }
+            rejected { starts(350_000L, positionUs = 29_949_000L) }
+            rejected { starts(350_000L, speed = 1.5f) }
+            rejected { starts(350_000L, play = false) }
+            rejected { starts(350_000L, live = true) }
+            rejected { starts(350_000L, rebuffer = true) }
+            rejected { starts(350_000L, lastRebufferMs = clockMs - 100) }
+            assertFalse(starts(1_999_999L, rebuffer = true))
+            assertTrue(starts(2_000_000L, rebuffer = true))
+            seek.arm(item, 0L)
+            assertFalse(starts(200_000L, positionUs = 0L))
+            clockMs += 30
+            assertFalse(starts(350_000L, positionUs = 0L))
+        }
+    }
+
     private data class CompletedRead(val reset: Int, val count: Int, val descriptor: Int)
 
     @Test fun xingWithoutTocDurationCorrectionDoesNotReprepareSmoothQueueForever() = runBlocking {
@@ -584,20 +716,63 @@ class PlaybackLoadingRegressionTest {
         }
     }
 
+    // A cold Vault item asks for its playback window and gain on the same endpoint
+    // as the optional description. Fail the measurement promptly, leaving Room cold.
+    // Resolution runs in parallel, so compare the order per entry, never across entries.
+    private class VaultMetadataProbe(private val paths: List<String>, audioIds: List<String>) {
+        private val streams = audioIds.map { "/api/v1/stream/audio-variants/$it" }
+        private val events = paths.map { mutableListOf<String>() }
+
+        @Synchronized
+        fun intercept(request: RecordedRequest): MockResponse? {
+            val path = request.requestUrl?.encodedPath ?: return null
+            val index = paths.indexOf(path)
+            if (index < 0) {
+                val audio = streams.indexOf(path)
+                // HEAD and subsequent range reads are not the first audio GET.
+                if (audio >= 0 && request.method == "GET" && "audio" !in events[audio]) {
+                    events[audio].add("audio")
+                }
+                return null
+            }
+            val trace = events[index]
+            if (request.method != "GET" || request.path != path) {
+                trace.add("unexpected request")
+                return MockResponse().setResponseCode(400)
+            }
+            if ("measurement" !in trace) {
+                trace.add("measurement")
+                return MockResponse().setResponseCode(404)
+            }
+            trace.add("description")
+            return null
+        }
+
+        @Synchronized
+        fun assertOrder(index: Int, descriptions: Int) {
+            val expected = listOf("measurement", "audio") + List(descriptions) { "description" }
+            assertEquals("Vault GET order at index $index", expected, events[index].toList())
+        }
+    }
+
     @Test fun metadataRestartsForTheSameTrackOnlyAfterItsProfileReturns() = runBlocking {
         val fixture = PlaybackServiceLifecycleTest.Fixture(1)
         val store = applicationNonSecretSettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
         val ref = UUID.randomUUID().toString()
         val path = "/api/v1/music/user-tracks/$ref/metadata"
+        val probe = VaultMetadataProbe(listOf(path), fixture.audioIds)
+        val oldReply = CountDownLatch(1)
         val requests = AtomicInteger()
         val bytes = fixtureBytes()
         try {
             fixture.vaultServer(object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    probe.intercept(request)?.let { return it }
                     if (request.path != path) return audioResponse(request, bytes)
                     if (requests.incrementAndGet() == 1) {
                         fixture.remoteEntered.countDown()
                         if (!fixture.remoteRelease.await(15, TimeUnit.SECONDS)) return MockResponse().setResponseCode(504)
+                        oldReply.countDown()
                         // Higher revision would overwrite the new title if the old request survived sign-out.
                         return MockResponse().setBody("""{"revision":3,"state":"READY","fields":{"title":"Old session"}}""")
                     }
@@ -607,6 +782,7 @@ class PlaybackLoadingRegressionTest {
             fixture.startVaultTracks(listOf(ref))
             assertTrue("first metadata request", fixture.remoteEntered.await(8, TimeUnit.SECONDS))
             fixture.awaitVaultListen(0)
+            probe.assertOrder(0, descriptions = 1)
             val owner = store.settings.first()
             val before = fixture.main { fixture.controller!!.currentPosition }
             fixture.disconnectProfile()
@@ -614,12 +790,14 @@ class PlaybackLoadingRegressionTest {
                 fixture.controller!!.let { it.isPlaying && it.currentPosition > before + 350 }
             } }
             assertEquals(1, requests.get())
+            probe.assertOrder(0, descriptions = 1)
             store.update(owner)
             fixture.await("metadata reloaded for the restored owner") { fixture.main {
                 fixture.controller!!.mediaMetadata.title?.toString() == "New session"
             } }
             val position = fixture.main { fixture.controller!!.currentPosition }
             fixture.remoteRelease.countDown()
+            assertTrue("old response released", oldReply.await(3, TimeUnit.SECONDS))
             fixture.await("old response cannot replace the restored title") { fixture.main {
                 fixture.controller!!.let {
                     it.isPlaying && it.currentPosition > position + 350 && it.mediaMetadata.title?.toString() == "New session"
@@ -627,6 +805,7 @@ class PlaybackLoadingRegressionTest {
             } }
             val profile = fixture.binding().serverProfileId.value
             assertEquals(2L, fixture.database.trackMetadataDao().get(profile, fixture.tracks.single())?.revision)
+            probe.assertOrder(0, descriptions = 2)
             assertEquals(2, requests.get())
         } finally {
             fixture.remoteRelease.countDown()
@@ -639,6 +818,7 @@ class PlaybackLoadingRegressionTest {
         val profile = fixture.binding().serverProfileId.value
         val refs = List(3) { UUID.randomUUID().toString() }
         val metadata = refs.map { "/api/v1/music/user-tracks/$it/metadata" }
+        val probe = VaultMetadataProbe(metadata, fixture.audioIds)
         val requests = CopyOnWriteArrayList<String>()
         val releaseMetadata = CountDownLatch(1)
         val replied = CountDownLatch(1)
@@ -646,6 +826,7 @@ class PlaybackLoadingRegressionTest {
         try {
             fixture.vaultServer(object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    probe.intercept(request)?.let { return it }
                     val path = request.requestUrl?.encodedPath.orEmpty()
                     if (path in metadata) {
                         requests += path
@@ -668,6 +849,7 @@ class PlaybackLoadingRegressionTest {
             fixture.await("waiting for first audio bytes") { fixture.main {
                 fixture.controller!!.let { it.playWhenReady && it.playbackState == Player.STATE_BUFFERING }
             } }
+            probe.assertOrder(0, descriptions = 0)
             assertTrue(requests.isEmpty())
             fixture.main { fixture.controller!!.seekToNextMediaItem() }
             fixture.await("manual skip while buffering") { fixture.main { fixture.controller!!.currentMediaItemIndex == 1 } }
@@ -678,6 +860,7 @@ class PlaybackLoadingRegressionTest {
                     it.currentMediaItemIndex == 1 && it.isPlaying && it.currentPosition > 250
                 }
             } }
+            probe.assertOrder(1, descriptions = 1)
             val listen = fixture.awaitVaultListen(1)
             platform.transportControls.seekTo(39_300)
             fixture.await("automatic transition and current description before the late response") { fixture.main {
@@ -696,6 +879,9 @@ class PlaybackLoadingRegressionTest {
                         it.mediaMetadata.title?.toString() == "Current audio" && title == "Current audio"
                 }
             } }
+            probe.assertOrder(0, descriptions = 0)
+            probe.assertOrder(1, descriptions = 1)
+            probe.assertOrder(2, descriptions = 1)
             assertEquals(listOf(metadata[1], metadata[2]), requests.toList())
             assertEquals(null, fixture.database.trackMetadataDao().get(profile, fixture.tracks[0]))
             fixture.await("second track finalized for its own profile") {

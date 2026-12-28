@@ -24,15 +24,17 @@ import app.autplay.ui.queue.QueueEditorUiActions
 import app.autplay.ui.queue.QueueEditorUiState
 
 internal data class NowPlayingRouteActions(
+    val voiceControls: @Composable () -> Unit = {},
     val togglePlayPause: () -> Unit,
     val recoveryBinding: ClientEventBinding? = null,
     val toggleShuffle: () -> Unit,
     val cycleRepeat: () -> Unit,
     val previous: () -> Unit = {},
     val next: () -> Unit = {},
-    val seekBegin: (Long) -> Unit,
+    val seekBegin: (PlaybackPresentationState, Long) -> Unit,
     val seekUpdate: (Long) -> Unit,
     val seekCommit: () -> Unit,
+    val seekCancel: () -> Unit,
     val like: () -> Unit,
     val dislike: () -> Unit,
     val clearPreference: () -> Unit,
@@ -89,6 +91,7 @@ internal fun NowPlayingRouteRenderer(
             ?: flowOf(emptyList())
     }.collectAsState(initial = emptyList())
     NowPlayingScreen(
+        voiceControls = actions.voiceControls,
         state = state,
         onRecoverAudio = if (recoveryName != null && binding != null && trackId != null) ({
             TrackAudioRecoveryWork.enqueue(context, binding, trackId)
@@ -110,9 +113,10 @@ internal fun NowPlayingRouteRenderer(
         onPrevious = onPrevious,
         onNext = onNext,
         swipeTargets = swipeTargets,
-        onSeekBegin = actions.seekBegin,
+        onSeekBegin = { target -> actions.seekBegin(state, target) },
         onSeekUpdate = actions.seekUpdate,
         onSeekCommit = actions.seekCommit,
+        onSeekCancel = actions.seekCancel,
         onLike = actions.like,
         onDislike = actions.dislike,
         preference = preference,

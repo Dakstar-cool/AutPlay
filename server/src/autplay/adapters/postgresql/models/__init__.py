@@ -33,6 +33,7 @@ from .catalog import (
 )
 from .catalog_execution import CatalogExecutionRow
 from .catalogue_context import (
+    ArtistSubscriptionRow,
     CatalogBrowsePageRow,
     CatalogDownloadRow,
     InternetCatalogueContextRow,
@@ -55,6 +56,7 @@ from .discovery import (
     PreservationRunRow,
     SourceAuthorizationRow,
 )
+from .follow_policy import FollowAdditionRow, FollowPolicyRow
 from .identity import (
     CalibratorReleaseRow,
     ExternalReferenceRow,
@@ -114,6 +116,7 @@ from .playlist import (
     ImportedTrackReferenceRow,
     PlaylistEntryRow,
     PlaylistRow,
+    PlaylistWaveAnalysisRow,
     SharedPlaylistSnapshotRow,
     SmartPlaylistRuleRow,
 )
@@ -150,6 +153,8 @@ from .public_access import (
 from .public_id import PublicIdRegistrationRow
 from .resource_admission import (
     AccountQuotaOverrideRow,
+    DispatchControlRow,
+    DispatchPendingRow,
     QuotaOperationReceiptRow,
     ResourceAdmissionRow,
     ResourceGrantCursorRow,
@@ -224,6 +229,7 @@ from .wave import (
     WaveRoomRow,
     WaveTimingReportRow,
 )
+from .wave_answer import WaveAnswerReceiptRow, WaveAnswerRow
 from .web_admin import (
     WebLoginChallengeRow,
     WebLoginRateWindowRow,
@@ -236,6 +242,8 @@ from .web_passkeys import WebPasskeyCeremonyRow, WebPasskeyRevocationRow, WebPas
 from .worker_health import WorkerHealthRow
 
 MAPPED_ROWS: tuple[type[Base], ...] = (
+    WaveAnswerReceiptRow,
+    WaveAnswerRow,
     SonaNativeCaptureRow,
     DeviceCapabilityRevisionRow,
     PortableAccountRow,
@@ -268,6 +276,8 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     OrphanObjectClaimRow,
     UploadCleanupClaimRow,
     ProviderMaintenanceRow,
+    DispatchControlRow,
+    DispatchPendingRow,
     ResourceQuotaPolicyRow,
     AccountQuotaOverrideRow,
     ResourceGrantCursorRow,
@@ -285,6 +295,9 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     TrackMetadataRevisionRow,
     TrackMetadataRow,
     InternetSearchRow,
+    FollowAdditionRow,
+    FollowPolicyRow,
+    ArtistSubscriptionRow,
     CatalogBrowsePageRow,
     CatalogDownloadRow,
     InternetCatalogueContextRow,
@@ -389,6 +402,7 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     LibraryEntryRow,
     UserTrackPreferenceRow,
     PlaylistRow,
+    PlaylistWaveAnalysisRow,
     ImportedTrackReferenceRow,
     SharedPlaylistSnapshotRow,
     PlaylistEntryRow,
@@ -454,6 +468,7 @@ __all__ = (
     "ArtistPolicyRevisionRow",
     "ArtistPolicyRow",
     "ArtistRow",
+    "ArtistSubscriptionRow",
     "AudioFingerprintRow",
     "AudioVariantRow",
     "AuditEventRow",
@@ -482,6 +497,8 @@ __all__ = (
     "DiscoveryRunCandidateRow",
     "DiscoveryRunPageRow",
     "DiscoveryRunRow",
+    "DispatchControlRow",
+    "DispatchPendingRow",
     "EmbeddingBenchmarkReportRow",
     "EmbeddingModelActivationRow",
     "EmbeddingModelRow",
@@ -489,6 +506,8 @@ __all__ = (
     "EnrollmentExchangeReceiptRow",
     "EnrollmentInvitationRow",
     "ExternalReferenceRow",
+    "FollowAdditionRow",
+    "FollowPolicyRow",
     "FriendRequestPushDeliveryRow",
     "FriendRequestRow",
     "FriendRoomInvitationRow",
@@ -528,6 +547,7 @@ __all__ = (
     "OrphanObjectClaimRow",
     "PlaylistEntryRow",
     "PlaylistRow",
+    "PlaylistWaveAnalysisRow",
     "PortableAccountChallengeRow",
     "PortableAccountRecordRow",
     "PortableAccountRow",
@@ -607,6 +627,8 @@ __all__ = (
     "UserTrackRefRow",
     "VaultObjectRow",
     "VaultReplicaRow",
+    "WaveAnswerReceiptRow",
+    "WaveAnswerRow",
     "WaveShareRow",
     "WebImportOperationReceiptRow",
     "WebLoginChallengeRow",

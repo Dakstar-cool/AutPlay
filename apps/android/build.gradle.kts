@@ -1,4 +1,7 @@
 import javax.inject.Inject
+import java.net.URI
+import java.security.DigestInputStream
+import java.security.MessageDigest
 
 import org.gradle.api.configuration.BuildFeatures
 
@@ -16,6 +19,10 @@ interface InjectedBuildFeatures {
 
 val qaSideBySide = providers.gradleProperty("autplay.qaSideBySide").orNull == "true"
 val qaAppLinksHost = providers.gradleProperty("autplay.qaAppLinksHost").orNull
+val earlyStreamConnect = qaSideBySide && qaAppLinksHost == null &&
+    providers.gradleProperty("autplay.streamConnect").orNull == "early"
+val coldStreamConnect = qaSideBySide && qaAppLinksHost == null &&
+    providers.gradleProperty("autplay.streamConnect").orNull == "cold"
 if (qaAppLinksHost != null) {
     require(qaSideBySide && qaAppLinksHost.matches(Regex("[a-z0-9-]+(?:[.][a-z0-9-]+)+"))) {
         "A staging App Links host requires a valid hostname and a side-by-side QA build"
@@ -56,6 +63,41 @@ if (productionRelease && !releaseSigningEnabled) {
     throw GradleException("Production release requires production signing inputs")
 }
 
+// Only the build machine may fetch the pinned model. The installed player never downloads speech assets.
+abstract class PrepareVoiceModel : DefaultTask() {
+    @get:InputFile @get:Optional @get:PathSensitive(PathSensitivity.NONE)
+    abstract val archive: RegularFileProperty
+    @get:OutputDirectory abstract val assets: DirectoryProperty
+
+    @TaskAction
+    fun prepare() {
+        val name = "vosk-model-small-ru-0.22.zip"
+        val output = assets.file(name).get().asFile
+        val temp = temporaryDir.resolve(name)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val source = archive.orNull?.asFile?.inputStream()
+            ?: URI("https://alphacephei.com/vosk/models/$name").toURL().openConnection().apply {
+                connectTimeout = 15000
+                readTimeout = 60000
+            }.getInputStream()
+        DigestInputStream(source, digest).use { input ->
+            temp.outputStream().use { input.copyTo(it) }
+        }
+        check(digest.digest().joinToString("") { "%02x".format(it) } ==
+            "961d5ff98a17f4aa6de69864d0aa71fa5bac682301d2b5d17a3f24c5c99a46d4")
+        output.parentFile.mkdirs()
+        temp.copyTo(output, overwrite = true)
+    }
+}
+
+val prepareVoiceModel = tasks.register<PrepareVoiceModel>("prepareVoiceModel") {
+    archive.set(layout.file(providers.gradleProperty("autplay.voiceModel").map { file(it) }))
+    assets.set(layout.buildDirectory.dir("generated/voiceAssets"))
+}
+androidComponents.onVariants { variant ->
+    variant.sources.assets?.addGeneratedSourceDirectory(prepareVoiceModel, PrepareVoiceModel::assets)
+}
+
 android {
     namespace = "app.autplay"
     compileSdk {
@@ -72,10 +114,15 @@ android {
             else -> "app.autplay"
         }
         manifestPlaceholders["musicShareHost"] = qaAppLinksHost ?: "api.autplay.win"
+        buildConfigField("boolean", "EARLY_STREAM_CONNECT", earlyStreamConnect.toString())
+        buildConfigField("boolean", "COLD_STREAM_CONNECT", coldStreamConnect.toString())
         minSdk = 26
         targetSdk = 36
-        versionCode = 56
-        versionName = "1.1.7"
+        versionCode = 58
+        versionName = "1.1.9"
+        val overlapPlaybackStartup = qaSideBySide && qaAppLinksHost == null &&
+            providers.gradleProperty("autplay.coldPreparation").orNull == "overlap"
+        buildConfigField("boolean", "OVERLAP_PLAYBACK_STARTUP", overlapPlaybackStartup.toString())
         releaseVersionCodeOverride?.let { versionCode = it }
         releaseVersionNameOverride?.let { versionName = it }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -128,6 +175,13 @@ android {
         buildConfig = true
     }
 
+    // JNA also ships obsolete ABIs without a matching recognizer or SQLite runtime.
+    packaging.jniLibs.excludes += setOf(
+        "lib/armeabi/libjnidispatch.so",
+        "lib/mips/libjnidispatch.so",
+        "lib/mips64/libjnidispatch.so",
+    )
+
     bundle {
         language {
             // The in-app language picker must retain every bundled translation at runtime.
@@ -178,8 +232,10 @@ dependencies {
     implementation(libs.androidx.media3.common)
     implementation(libs.androidx.media3.database)
     implementation(libs.androidx.media3.datasource)
+    implementation(libs.androidx.media3.okhttp)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.session)
+    implementation(libs.vosk.android)
     implementation(libs.squareup.okhttp)
     implementation(libs.zxing.core)
     implementation(libs.androidx.camera.camera2)

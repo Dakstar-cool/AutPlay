@@ -7,10 +7,12 @@ import hashlib
 import http.server
 import importlib
 import random
+import subprocess
 import sys
 import threading
 import urllib.parse
 from collections.abc import Iterator
+from functools import cache, partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import ClassVar
@@ -25,9 +27,35 @@ def tool(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     try:
         module = importlib.import_module("local_music_acquisition.providers.hitmo")
         monkeypatch.setattr(module, "_MODERN_SITES", ())
+        monkeypatch.setattr(
+            module,
+            "download_hitmo_tracks",
+            partial(module.download_hitmo_tracks, browser="firefox"),
+        )
         return module
     finally:
         sys.path.remove(source)
+
+
+@cache
+def _fixture_audio() -> bytes:
+    return subprocess.check_output(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=226",
+            "-b:a",
+            "32k",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ]
+    )
 
 
 class _FixtureHandler(http.server.BaseHTTPRequestHandler):
@@ -43,7 +71,7 @@ class _FixtureHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/download/test.mp3":
-            payload = b"ID3\x04\x00\x00\x00\x00\x00\x00" + (b"\x00" * 4096)
+            payload = _fixture_audio()
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
             self.send_header("Content-Disposition", 'attachment; filename="test.mp3"')
@@ -191,7 +219,7 @@ class _QueueFixtureHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path.startswith("/download/"):
             name = Path(parsed.path).name
             self.download_order.append(name)
-            payload = b"ID3\x04\x00\x00\x00\x00\x00\x00" + (name.encode() * 512)
+            payload = _fixture_audio()
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
             self.send_header("Content-Disposition", f'attachment; filename="{name}"')
@@ -620,6 +648,62 @@ def test_earliest_exact_match_wins_when_provider_returns_duplicates(
         result = tool.download_hitmo_tracks(timeout_seconds=15)
     assert result["matched"] == 1
     assert result["results"][0]["position"] == 2
+
+
+def test_http_selection_rechecks_visible_row_before_local_transfer(
+    tool: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from local_music_acquisition.providers.hitmo import _SearchSite
+
+    calls: list[str] = []
+
+    class Site(_FixtureHandler):
+        def do_GET(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if path != "/search":
+                if path == "/download/test.mp3":
+                    calls.append(path)
+                return super().do_GET()
+            calls.append(path)
+            body = (
+                b"<html><body><section class='track-list'><h2>Tracks</h2>"
+                b"<div class='track-item'><span class='artist'>Beyonce</span>"
+                b"<span class='title'>Halo</span><span class='duration'>03:46</span>"
+                b"<a class='download' download href='/download/test.mp3'>Download</a>"
+                b"</div></section></body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    _set_run(tool, monkeypatch, tmp_path / "evidence")
+    with _browser_site(Site) as url:
+        site = _SearchSite(
+            url.rstrip("/"),
+            ".track-list .track-item",
+            ".title",
+            ".artist",
+            ".duration",
+            "a.download",
+            "",
+        )
+        monkeypatch.setattr(tool, "_MODERN_SITES", (site,))
+        monkeypatch.setattr(tool, "_retry_site_at", {tool._START_URL: float("inf")})
+        result = tool.download_hitmo_tracks(
+            artist="Beyoncé",
+            title="Halo",
+            download_dir=tmp_path / "music",
+            download=True,
+            rights_confirmed=True,
+            expected_seconds=226,
+            timeout_seconds=15,
+        )
+    assert calls == ["/search", "/search", "/download/test.mp3"]
+    assert result["downloaded"] == 1
+    assert result["results"][0]["matched_artist"] == "Beyonce"
+    assert result["results"][0]["expected_duration_seconds"] == 226
 
 
 def test_authorized_download_waits_and_publishes_audio(

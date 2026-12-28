@@ -14,6 +14,9 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import app.autplay.AutPlayRuntime
 import app.autplay.R
+import app.autplay.albumEntryId
+import app.autplay.slot
+import app.autplay.application.library.CoreAlbumTrackIdentity
 import app.autplay.application.library.CoreReleaseDetailTrack
 import app.autplay.application.server.AlbumEditionChoice
 import app.autplay.application.server.CATALOG_PAGE_FRESH_MS
@@ -113,7 +116,11 @@ internal fun localEditionRows(result: AlbumTracklist?, local: List<CoreReleaseDe
     return buildMap {
         result.tracks.forEachIndexed { index, row ->
             val identified = row.recording?.let { byId[it] }.orEmpty()
-            val candidates = identified.ifEmpty {
+            val atPosition = identified.filter { track ->
+                (track.mediumPosition ?: 1) == (row.disc ?: 1) &&
+                    (track.numberText ?: track.sequenceNo?.toString()) == row.position
+            }
+            val candidates = atPosition.ifEmpty { identified }.ifEmpty {
                 byName[musicSearchKey(row.title) to musicSearchKey(row.artist.orEmpty())].orEmpty().filter { track ->
                     val position = track.numberText ?: track.sequenceNo?.toString()
                     !position.isNullOrBlank() && position == row.position &&
@@ -125,6 +132,29 @@ internal fun localEditionRows(result: AlbumTracklist?, local: List<CoreReleaseDe
             (candidates.singleOrNull() ?: candidates.singleOrNull { it.localUserTrackRefId != null })?.let { put(index, it) }
         }
     }
+}
+
+internal data class AlbumRowMatch(val local: CoreReleaseDetailTrack?, val online: Int?)
+
+internal fun CoreAlbumTrackIdentity.matchAlbumRow(
+    tracks: List<CoreReleaseDetailTrack>,
+    result: AlbumTracklist?,
+    linked: Map<Int, CoreReleaseDetailTrack>,
+): AlbumRowMatch {
+    fun matches(slot: String) = snapshotId != null && queueEntryId != null &&
+        albumEntryId(snapshotId, slot).value == queueEntryId
+    val exactLocal = tracks.firstOrNull { it.localUserTrackRefId == trackRefId && matches(it.localReleaseTrackId) }
+    val local = exactLocal ?: findIn(tracks)
+    if (result == null) return AlbumRowMatch(local, null)
+    val candidates = result.tracks.indices.filter { index ->
+        linked[index]?.localUserTrackRefId == trackRefId ||
+            (serverRecordingId != null && result.tracks[index].recording == serverRecordingId)
+    }
+    val exact = candidates.firstOrNull { matches(result.slot(it)) }
+    if (exact != null) return AlbumRowMatch(linked[exact] ?: local, exact)
+    val online = if (local == null) candidates.singleOrNull() else
+        linked.entries.firstOrNull { it.value.localReleaseTrackId == local.localReleaseTrackId }?.key
+    return AlbumRowMatch(local, online)
 }
 
 internal fun LazyListScope.albumTracklistItems(state: AlbumTracklistState, local: Map<Int, CoreReleaseDetailTrack>,

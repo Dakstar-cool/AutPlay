@@ -47,6 +47,7 @@ class AdminViewService:
         limit: int = 100,
         after: str | None = None,
         session_filters: AdminSessionFilters | None = None,
+        hide_completed: bool = False,
     ) -> AdminPage:
         self._authorize(actor)
         if not 1 <= limit <= 200:
@@ -60,7 +61,7 @@ class AdminViewService:
         if surface == "sessions":
             return self._views.sessions(actor, limit=limit, after=after, filters=session_filters)
         if surface == "jobs":
-            return self._views.jobs(actor, limit=limit, after=after)
+            return self._views.jobs(actor, limit=limit, after=after, hide_completed=hide_completed)
         if surface == "job-queue":
             return self._views.waiting_jobs(actor, limit=limit, after=after)
         if surface == "imports":

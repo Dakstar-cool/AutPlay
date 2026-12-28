@@ -9,3 +9,9 @@ final_runs
 *.log
 dist
 build
+native/target
+native/.venv
+native/dist
+**/.env*
+**/*.pem
+**/*.key

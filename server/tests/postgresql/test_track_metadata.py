@@ -310,6 +310,66 @@ def test_terminal_job_reconciliation_and_retry_after(database_url: str) -> None:
     engine.dispose()
 
 
+@pytest.mark.parametrize("entry", ["http", "default", "oversized"])
+def test_missing_metadata_discovery_is_bounded_and_resumable(database_url: str, entry: str) -> None:
+    from autplay.entrypoints.metadata_http import create_metadata_router
+    from fastapi import FastAPI, Request
+    from starlette.testclient import TestClient
+
+    engine, sessions, principal, first, service = setup(database_url)
+    try:
+        foreign = owner(sessions)
+        expected = {first}
+        with sessions.begin() as session:
+            for index in range(11):
+                account = foreign if index == 10 else principal
+                ref = UserTrackRefRow(
+                    user_id=account.user_id,
+                    raw_title=f"Track {index}",
+                    raw_artist="Artist",
+                    resolution_status="UNRESOLVED",
+                )
+                session.add(ref)
+                session.flush()
+                session.add(
+                    LibraryEntryRow(
+                        user_id=ref.user_id,
+                        user_track_ref_id=ref.user_track_ref_id,
+                        source="IMPORT",
+                        availability_status="LOCAL",
+                    )
+                )
+                if account == principal:
+                    expected.add(ref.user_track_ref_id)
+
+        if entry == "http":
+
+            def authenticate(request: Request) -> None:
+                request.state.principal = principal
+
+            app = FastAPI()
+            app.include_router(create_metadata_router(service, authenticated=authenticate))
+            with TestClient(app) as client:
+                for count in (10, 1, 0):
+                    response = client.post("/music/metadata/backfill")
+                    assert response.status_code == 200
+                    assert response.json() == {"queued": count}
+        elif entry == "default":
+            assert [service.enqueue_missing(principal.user_id) for _ in range(3)] == [10, 1, 0]
+        else:
+            assert service.enqueue_missing(principal.user_id, limit=100) == 10
+            assert service.enqueue_missing(principal.user_id, limit=1) == 1
+            assert service.enqueue_missing(principal.user_id, limit=100) == 0
+
+        with sessions() as session:
+            rows = list(session.scalars(select(TrackMetadataRow)))
+            assert {row.user_track_ref_id for row in rows} == expected
+            assert all(row.generation == 1 and row.job_id is not None for row in rows)
+            assert len({row.job_id for row in rows}) == 11
+    finally:
+        engine.dispose()
+
+
 def test_interactive_refresh_runs_before_backfill(database_url: str) -> None:
     engine, sessions, _principal, _ref_id, service = setup(database_url)
     service.enqueue_missing()

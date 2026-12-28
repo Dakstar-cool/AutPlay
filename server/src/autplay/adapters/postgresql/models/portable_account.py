@@ -214,7 +214,7 @@ class PortableAccountRecordRow(Base):
     __table_args__ = (
         CheckConstraint(
             "kind IN ('LISTENING','PREFERENCE','PLAYLIST','PLAYLIST_ENTRY',"
-            "'TASTE','ARTIST_PREFERENCE')",
+            "'TASTE','ARTIST_PREFERENCE','MOMENT_LIST','MOMENT_ENTRY','ARTIST_EXCLUSION')",
             name="portable_record_kind_check",
         ),
         CheckConstraint(

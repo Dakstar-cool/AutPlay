@@ -9,7 +9,7 @@ internal object HomeWheelTags {
     private val labelPattern = Regex("""[\p{L}\p{N}][\p{L}\p{M}\p{N} &+.'’()/\-]{0,99}""")
     private val separators = Regex("""[\s_\p{Pd}]+""")
     private val unknown = setOf("unknown", "unknown genre", "other", "misc", "none", "n/a", "неизвестно", "прочее")
-    private val aliases = mapOf(
+    val aliases = mapOf(
         "метал" to "metal", "металл" to "metal", "металкор" to "metalcore", "metal core" to "metalcore",
         "дэткор" to "deathcore", "деткор" to "deathcore", "death core" to "deathcore",
         "альтернативный рок" to "alternative rock", "поп рок" to "pop rock", "хард рок" to "hard rock",

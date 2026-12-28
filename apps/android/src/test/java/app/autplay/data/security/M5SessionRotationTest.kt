@@ -1,15 +1,18 @@
 package app.autplay.data.security
 
+import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.single
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -27,6 +30,93 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class M5SessionRotationTest {
+    @Test
+    fun expiredAccessRotatesThenSearchReusesConnectionWithoutSharingHeaders() = runBlocking {
+        assertSearchTransport(expired = true)
+    }
+
+    @Test
+    fun currentAccessSearchesDirectlyWithoutRotation() = runBlocking {
+        assertSearchTransport(expired = false)
+    }
+
+    private suspend fun assertSearchTransport(expired: Boolean) {
+        val operation = "10000000-0000-4000-8000-000000000008"
+        val rotatePath = "/api/v1/account/sessions/rotate"
+        val searchPath = "/api/v1/music/internet/search"
+        val expiresAt = if (expired) 1L else 4_102_444_800L
+        val payload = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("""{"exp":$expiresAt}""".toByteArray(StandardCharsets.UTF_8))
+        val initial = currentEnvelope().copy(accessToken = "fixture.$payload.test")
+        val store = MutableStore(SessionCredentialEnvelopeCodec.encode(initial))
+        val server = MockWebServer()
+        server.dispatcher = object : MockWebServerDispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl?.encodedPath) {
+                rotatePath -> {
+                    val body = Json.parseToJsonElement(request.body.clone().readUtf8()).jsonObject
+                    successResponse(body.getValue("rotation_id").jsonPrimitive.content)
+                        .setHeader("Set-Cookie", "rotation_fixture=1; Path=/")
+                }
+                searchPath -> MockResponse()
+                    .setHeader("Content-Type", "application/x-ndjson")
+                    .setBody(
+                        """{"contract_version":"internet-music-v1","search_id":"$operation","complete":true,"candidates":[]}""" + "\n",
+                    )
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val origin = server.url("/").toString()
+            // Use both production defaults. Injecting a shared test client would mask a split pool.
+            val rotation = M5SessionRotationClient(
+                contexts = object : M5RotationContextResolver {
+                    override suspend fun resolve(profileId: ServerProfileId) =
+                        M5RotationContext(origin, SERVER_INSTANCE_ID, 1, DEVICE_ID, "test-key")
+                    override suspend fun persistSuccessor(
+                        profileId: ServerProfileId,
+                        successor: SessionCredentialEnvelope,
+                    ) = Unit
+                },
+                keys = FakeKeys(),
+            )
+            val repository = ServerFeatureRepository(origin, origin, PROFILE, store, m5Rotation = rotation)
+            val result = repository.internetSearchPages("local test", operation).single()
+            assertTrue(result.complete)
+            assertEquals(operation, result.id)
+            assertEquals(if (expired) 2 else 1, server.requestCount)
+
+            fun take() = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            if (expired) {
+                val rotate = take()
+                assertEquals(0, rotate.sequenceNumber)
+                assertEquals("POST", rotate.method)
+                assertEquals(rotatePath, rotate.path)
+                assertNull(rotate.getHeader("Authorization"))
+                assertEquals("no-store", rotate.getHeader("Cache-Control"))
+                assertEquals("no-cache", rotate.getHeader("Pragma"))
+                assertEquals(SUCCESSOR_SESSION_ID, store.decoded().sessionId)
+            } else {
+                assertEquals(initial, store.decoded())
+            }
+            val search = take()
+            assertEquals(if (expired) 1 else 0, search.sequenceNumber)
+            assertEquals("POST", search.method)
+            assertEquals(searchPath, search.requestUrl?.encodedPath)
+            assertEquals("true", search.requestUrl?.queryParameter("progressive"))
+            val expectedAccess = if (expired) ACCESS_TOKEN else initial.accessToken
+            assertEquals(listOf("Bearer $expectedAccess"), search.headers.values("Authorization"))
+            assertEquals("no-store", search.getHeader("Cache-Control"))
+            assertNull(search.getHeader("Pragma"))
+            assertNull(search.getHeader("Cookie"))
+            val body = Json.parseToJsonElement(search.body.readUtf8()).jsonObject
+            assertEquals(setOf("query", "operation_id"), body.keys)
+            assertEquals(operation, body.getValue("operation_id").jsonPrimitive.content)
+        } finally {
+            server.shutdown()
+        }
+    }
+
     @Test
     fun ambiguousResponseReplaysExactRequestThenPersistsSuccessorAndCheckpoint() = runBlocking {
         val server = MockWebServer()
@@ -72,6 +162,7 @@ class M5SessionRotationTest {
             val first = server.takeRequest().body.readUtf8()
             val pending = store.decoded()
             assertTrue(pending.refreshPending)
+            assertNull(pending.m5PreviousSessionId)
             assertEquals(first, pending.m5PendingRotationRequest)
             val rotationId = Json.parseToJsonElement(first).jsonObject
                 .getValue("rotation_id").jsonPrimitive.content
@@ -98,10 +189,23 @@ class M5SessionRotationTest {
             val successor = store.decoded()
             assertFalse(successor.refreshPending)
             assertEquals(SUCCESSOR_SESSION_ID, successor.sessionId)
+            assertEquals(PARENT_SESSION_ID, successor.m5PreviousSessionId)
             assertEquals(1L, successor.sessionGeneration)
             assertEquals(43, successor.refreshToken?.length)
             assertNotEquals(CURRENT_REFRESH, successor.refreshToken)
             assertEquals(successor, persistedSuccessor)
+            // No foreground queue observer between the two completed rotations.
+            val secondId = "10000000-0000-4000-8000-000000000008"
+            val next = rotation.prepare(PROFILE, successor)
+            server.enqueue(successResponse(requireNotNull(next.m5PendingRotationId), SUCCESSOR_SESSION_ID, secondId, 2))
+            val renewed = rotation.execute(PROFILE, next)
+            val restored = SessionCredentialEnvelopeCodec.decode(SessionCredentialEnvelopeCodec.encode(renewed))
+            assertEquals(secondId, restored.sessionId)
+            assertEquals(SUCCESSOR_SESSION_ID, restored.m5PreviousSessionId)
+            val expected = if (app.autplay.application.recommendation.WaveQuestions.pilot) {
+                listOf(PARENT_SESSION_ID)
+            } else emptyList()
+            assertEquals(expected, restored.m5EarlierParents)
         } finally {
             server.shutdown()
         }
@@ -173,11 +277,14 @@ class M5SessionRotationTest {
         sessionGeneration = 0,
     )
 
-    private fun successResponse(rotationId: String) = MockResponse()
+    private fun successResponse(
+        rotationId: String, parent: String = PARENT_SESSION_ID,
+        child: String = SUCCESSOR_SESSION_ID, generation: Int = 1,
+    ) = MockResponse()
         .setHeader("Cache-Control", "no-store")
         .setHeader("Pragma", "no-cache")
         .setBody(
-            """{"contract_version":"v1","schema_version":1,"rotation_id":"$rotationId","parent_session_id":"$PARENT_SESSION_ID","session_id":"$SUCCESSOR_SESSION_ID","family_id":"$SESSION_FAMILY_ID","generation":1,"access_token":"$ACCESS_TOKEN","expires_at":"2099-01-01T00:00:00Z"}""",
+            """{"contract_version":"v1","schema_version":1,"rotation_id":"$rotationId","parent_session_id":"$parent","session_id":"$child","family_id":"$SESSION_FAMILY_ID","generation":$generation,"access_token":"$ACCESS_TOKEN","expires_at":"2099-01-01T00:00:00Z"}""",
         )
 
     private class MutableStore(initial: ByteArray) : CredentialStore {

@@ -6,7 +6,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from autplay.adapters.postgresql.models import (
@@ -52,12 +52,20 @@ def _identity(session: Session, owner: UUID, now: datetime) -> None:
     )
 
 
-def _records(session: Session, owner: UUID, now: datetime, count: int = 5) -> set[UUID]:
+def _records(session: Session, owner: UUID, now: datetime, count: int = 6) -> set[UUID]:
     track, playlist = str(uuid4()), str(uuid4())
     identifiers: set[UUID] = set()
     for index in range(count):
         identifier = uuid4()
-        kind = ("LISTENING", "PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY", "TASTE")[index % 5]
+        kinds = (
+            "LISTENING",
+            "PREFERENCE",
+            "PLAYLIST",
+            "PLAYLIST_ENTRY",
+            "TASTE",
+            "ARTIST_EXCLUSION",
+        )
+        kind = kinds[index % len(kinds)]
         document: dict[str, Any] = {"version": 1, "updated_at_ms": 1000 + index}
         if kind == "LISTENING":
             document.update(
@@ -73,6 +81,10 @@ def _records(session: Session, owner: UUID, now: datetime, count: int = 5) -> se
                 event_origin="ORGANIC",
                 context="GENERAL",
             )
+        elif kind == "ARTIST_EXCLUSION":
+            artist_id = f"mb:{uuid4()}"
+            identifier = uuid5(owner, "artist-exclusion:" + artist_id)
+            document = {"version": 1, "artist_id": artist_id, "excluded": True, "counter": 1}
         elif kind == "PREFERENCE":
             document.update(
                 track_key=track,
@@ -189,6 +201,7 @@ def test_export_pages_exclude_passport_receipts_and_other_owner_and_revalidate_s
         "PLAYLIST",
         "PLAYLIST_ENTRY",
         "TASTE",
+        "ARTIST_EXCLUSION",
     }
     serialized = json.dumps([first, second])
     assert all(str(identifier) not in serialized for identifier in foreign)

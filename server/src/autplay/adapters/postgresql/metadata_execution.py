@@ -19,7 +19,14 @@ from autplay.domain.resource_execution import (
 )
 from autplay.domain.vault import OpaqueStorageKey, Sha256Digest, VerifiedStagedFile
 
-from .internal_io import internal_io_policy, internal_io_wait_required, require_internal_io_capacity
+from .dispatch_pending import closing, preparing, require_confirmed
+from .internal_io import (
+    internal_io_policy,
+    internal_io_wait_required,
+    lock_for_internal_io,
+    prepare_internal_io,
+    require_internal_io_capacity,
+)
 from .jobs_runtime import PostgresJobRepository
 from .metadata_authority import lock_metadata_job, metadata_audio
 from .models.jobs import JobRow
@@ -153,8 +160,8 @@ class PostgresMetadataExecutionRepository:
             )
 
     def prepare(self, ticket: MetadataExecutionTicket) -> MetadataStatus:
-        with self._sessions.begin() as session:
-            lock_resource_admission(session)
+        with preparing(self._sessions, "metadata_execution", ticket.execution_id) as session:
+            check = lock_for_internal_io(session)
             old = session.get(MetadataExecutionRow, ticket.execution_id)
             if old is not None:
                 if _status(old).ticket != ticket:
@@ -173,7 +180,7 @@ class PostgresMetadataExecutionRepository:
                 raise ResourceAdmissionError("metadata_execution_busy")
             if internal_io_policy(session).workload_version < 2:
                 raise ResourceAdmissionError("metadata_budget_unconfigured")
-            require_internal_io_capacity(session)
+            require_internal_io_capacity(session, check=check, job_id=ticket.fence.job_id)
             row = MetadataExecutionRow(
                 execution_id=ticket.execution_id,
                 owner_run_id=ticket.owner_run_id,
@@ -207,6 +214,7 @@ class PostgresMetadataExecutionRepository:
         with self._sessions.begin() as session:
             job = _authority(session, ticket)
             row = _locked(session, ticket)
+            require_confirmed(session, "metadata_execution", ticket.execution_id)
             if row.state == "PREPARED":
                 row.state, row.started_at = "RUNNING", _now(session)
                 row.child_pid, row.child_identity_sha256 = child.pid, child.identity_sha256
@@ -242,7 +250,7 @@ class PostgresMetadataExecutionRepository:
     def confirm(
         self, ticket: MetadataExecutionTicket, proof: ProcessExitEvidence
     ) -> MetadataStatus:
-        with self._sessions.begin() as session:
+        with closing(self._sessions, "metadata_execution", ticket.execution_id) as session:
             lock_resource_admission(session)
             row = _locked(session, ticket)
             current = _status(row)
@@ -300,18 +308,32 @@ class PostgresMetadataExecutionRepository:
                 gate.next_request_at, _now(session) + timedelta(milliseconds=1100)
             )
 
-    def defer(self, ticket: MetadataExecutionTicket) -> None:
-        deferred = False
+    def defer(
+        self, ticket: MetadataExecutionTicket, *, refusal: ResourceAdmissionError | None = None
+    ) -> None:
+        """Account for denied admission even if the last slot has since reopened."""
+        if refusal is not None and refusal.code not in {
+            "metadata_execution_busy",
+            "metadata_budget_unconfigured",
+            "internal_io_busy",
+            "internal_io_budget_unconfigured",
+            "internal_io_budget_mismatch",
+        }:
+            return
         with self._sessions.begin() as session:
-            _, _, job = lock_metadata_job(
-                session, ticket.user_track_ref_id, ticket.generation, ticket.fence
-            )
-            deferred = (
-                internal_io_wait_required(session)
+            check = prepare_internal_io(session)
+            job = _authority(session, ticket)
+            receipt = session.get(MetadataExecutionRow, ticket.execution_id)
+            if receipt is not None:
+                if _status(receipt).ticket != ticket:
+                    raise JobLeaseLost
+                if receipt.closure_kind != ExitKind.NOT_STARTED:
+                    # A reservation still held or an actual execution cannot be a free wait.
+                    return
+            # The recheck controls queue priority. It cannot retroactively admit this attempt.
+            still_waiting = (
+                internal_io_wait_required(session, check, job_id=ticket.fence.job_id)
                 or internal_io_policy(session).workload_version < 2
-            )
-            deferred = (
-                deferred
                 or session.scalar(
                     select(MetadataExecutionRow.execution_id)
                     .where(
@@ -322,16 +344,16 @@ class PostgresMetadataExecutionRepository:
                 )
                 is not None
             )
-            if deferred:
-                PostgresJobRepository(session)._finish(
-                    ticket.fence,
-                    outcome=JobAttemptOutcome.RESOURCE_WAIT,
-                    state=JobState.RETRY_WAIT,
-                    error=None,
-                    retry_delay=timedelta(seconds=2),
-                )
-                session.refresh(job)
-                job.resource_wait_count += 1
-                job.resource_waiting = True
-        if deferred:
-            raise JobResourceWait()
+            if not still_waiting and refusal is None:
+                return
+            PostgresJobRepository(session)._finish(
+                ticket.fence,
+                outcome=JobAttemptOutcome.RESOURCE_WAIT,
+                state=JobState.RETRY_WAIT,
+                error=None,
+                retry_delay=timedelta(seconds=2),
+            )
+            session.refresh(job)
+            job.resource_wait_count += 1
+            job.resource_waiting = still_waiting
+        raise JobResourceWait()

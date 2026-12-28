@@ -20,6 +20,8 @@ from autplay.adapters.postgresql.discovery_runtime import (
     DISCOVERY_ACQUIRE_JOB,
     PostgresBulkDiscoveryRepository,
 )
+from autplay.adapters.postgresql.dispatch_limits import admission_tier, job_counts
+from autplay.adapters.postgresql.dispatch_origin import recover_origin
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
 from autplay.adapters.postgresql.models import (
     AcquisitionAttemptRow,
@@ -163,7 +165,7 @@ def test_retry_rebinds_one_operation_and_hands_off_once(
                         else "resource_execution_busy"
                     )
                 operation = present(session.scalar(select(ResourceAdmissionRow)))
-                assert operation.state != "RELEASED"
+                assert operation.state == "EXPIRED"
                 original_operation = operation.operation_id
             settle(coordinator)
             due(admission, queued.job)
@@ -178,6 +180,23 @@ def test_retry_rebinds_one_operation_and_hands_off_once(
             assert candidate.current_acquisition_attempt_id == queued.attempt
             upload = present(session.scalar(select(UploadSessionRow)))
             assert upload.source_acquisition_attempt_id == queued.attempt
+            assert session.get_one(JobRow, queued.job).priority == 2
+            assert upload.job_id is not None
+            assert session.get_one(JobRow, upload.job_id).priority == 1
+            child = session.get_one(JobRow, upload.job_id)
+            child.priority = 3
+            session.flush()
+            assert recover_origin(session, child.job_id, apply=True) == "manual"
+            session.flush()
+            assert job_counts(session)[1] == (0, 1)
+            assert (
+                session.scalar(
+                    select(admission_tier())
+                    .select_from(ResourceAdmissionRow)
+                    .join(JobRow, JobRow.job_id == ResourceAdmissionRow.job_id)
+                )
+                == 1
+            )
             assert upload.expected_size == len(PAYLOAD)
             assert (tmp_path / "staging" / upload.staging_key).read_bytes() == PAYLOAD
             receipts = session.scalars(select(ProviderStagingRow)).all()

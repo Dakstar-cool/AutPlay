@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from typing import Any
 from uuid import UUID
 
+PUBLIC_CHARTS = ("zvyki", "zvukofon", "lightaudio", "morsmusic")
 RELEASE_SOURCES = (
     "apple",
     "listenbrainz",
@@ -20,6 +21,7 @@ RELEASE_SOURCES = (
     "lastfm",
     "spotify",
     "chartmetric",
+    *PUBLIC_CHARTS,
 )
 _YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 _MAX_GROUP_SIZE = 100
@@ -68,6 +70,7 @@ class ReleaseTrack:
     explicit: bool | None = None
     verified_youtube_ids: tuple[str, ...] = ()
     ambiguous: bool = False
+    agent_route: bool = False
 
     def __post_init__(self) -> None:
         for value in (self.artist, self.title, self.source_id):
@@ -91,6 +94,8 @@ class ReleaseTrack:
             raise ValueError("release_isrc_invalid")
         if type(self.ambiguous) is not bool:
             raise ValueError("release_ambiguity_invalid")
+        if type(self.agent_route) is not bool or (self.agent_route and not self.recording_mbid):
+            raise ValueError("release_route_invalid")
         if (
             len(self.verified_youtube_ids) > 25
             or (self.verified_youtube_ids and not self.recording_mbid)
@@ -130,6 +135,8 @@ class ReleaseTrack:
         result["signals"] = [asdict(signal) for signal in self.signals]
         result["isrcs"] = list(self.isrcs)
         result["verified_youtube_ids"] = list(self.verified_youtube_ids)
+        if not self.agent_route:
+            result.pop("agent_route")
         result["released_on"] = self.released_on.isoformat() if self.released_on else None
         result["first_released_on"] = (
             self.first_released_on.isoformat() if self.first_released_on else None
@@ -150,6 +157,7 @@ class ReleaseTrack:
             isrcs=tuple(value.get("isrcs", ())),
             explicit=value.get("explicit"),
             verified_youtube_ids=tuple(value.get("verified_youtube_ids", ())),
+            agent_route=value.get("agent_route", False),
             ambiguous=value.get("ambiguous", False),
         )
 
@@ -291,6 +299,6 @@ class ReleasePolicy:
         reason = self.reason(track, today)
         return (
             "source_recording_unverified"
-            if reason == "eligible" and not track.verified_youtube_ids
+            if reason == "eligible" and not (track.verified_youtube_ids or track.agent_route)
             else reason
         )

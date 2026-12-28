@@ -1,21 +1,39 @@
 package app.autplay.application.server
 
 import app.autplay.decodeArtistOverview
+import app.autplay.application.recommendation.HomeRecommendationItem
+import app.autplay.application.recommendation.recommendedReleaseArtists
+import app.autplay.data.local.dao.ReleaseArtistActivity
+import app.autplay.data.local.dao.RecentRelevantReleaseRow
+import app.autplay.data.local.CollectionPreferenceEvent
+import app.autplay.data.local.entity.CatalogPage
+import app.autplay.LikedReleaseWindow
+import app.autplay.likedReleaseArtists
+import app.autplay.loadHomeCatalogueReleases
+import app.autplay.loadLikedArtistReleases
+import app.autplay.application.library.CoreReleaseSummary
+import app.autplay.application.library.editionTargetId
+import app.autplay.application.library.homeReleaseWindowOf
 import app.autplay.homeCatalogueReleaseCards
 import app.autplay.mergeHomeWeeklyReleases
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 import app.autplay.application.search.LibrarySearchKind
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.data.security.SessionRequiredException
 import app.autplay.domain.ServerProfileId
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -31,10 +49,14 @@ import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
+import okio.ForwardingSource
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -45,6 +67,37 @@ import org.junit.Test
 
 /** Loopback-only HTTP proofs. No provider, production server, Room or Android UI is used. */
 class InternetMetadataTransportTest {
+    @Test
+    fun searchPreparationIsAnonymousBoundedAndConfinedToTheActiveHttpsOrigin() = runBlocking {
+        val requests = mutableListOf<okhttp3.Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests.add(request)
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(302).message("Found").header("Location", "https://other.invalid/")
+                .body(Buffer().asResponseBody()).build()
+        }.build()
+        var active = true
+        var checked = 0
+        fun repository(url: String) = ServerFeatureRepository(url, "https://streams.invalid", PROFILE,
+            Store(ACCESS.toByteArray()), client, beforeRequest = { checked++; check(active) })
+        val repo = repository("https://server.invalid:9443")
+        repo.prepareSearchConnection()
+        val probe = requests.single()
+        assertEquals("HEAD", probe.method)
+        assertEquals("https://server.invalid:9443/.well-known/assetlinks.json", probe.url.toString())
+        assertEquals(0, probe.headers.size)
+        assertNull(probe.body)
+        active = false
+        assertTrue(runCatching { repo.prepareSearchConnection() }.exceptionOrNull() is IllegalStateException)
+        for (url in listOf("http://server.invalid", "https://server.invalid/other",
+            "https://user@server.invalid", "https://server.invalid/?q=private")) {
+            repository(url).prepareSearchConnection()
+        }
+        assertEquals(2, checked)
+        assertEquals(1, requests.size)
+    }
+
     @Test
     fun discoverySearchUsesExplicitKindsPagingAndPrivateHeaders() = runBlocking {
         withRepository { server, repository ->
@@ -110,6 +163,547 @@ class InternetMetadataTransportTest {
     }
 
     @Test
+    fun followedReleaseUsesTheEleventhArtistIdWithoutHistoryAndKeepsLocalNavigation() = runBlocking {
+        withRepository { server, repository ->
+            val rows = (1..11).map { i ->
+                HomeRecommendationItem("pack", "request", "$i", "$i", "Track", "Artist $i",
+                    i, i, i, "FOR_YOU", "HOME", "offline_pack", "TEST")
+            }
+            val activity = (1..11).flatMap { i -> (1..3).map { ReleaseArtistActivity("Artist $i", "$i-$it", -1) } }
+            val ranked = recommendedReleaseArtists(rows, activity)
+            assertEquals(10, ranked.size)
+            assertTrue("artist 11" !in ranked)
+            val today = LocalDate.parse("2026-12-09")
+            fun overview(id: String, date: String) = buildJsonObject {
+                put("contract_version", "artist-overview-v1")
+                put("artist_mbid", id)
+                put("baseline_id", OPERATION)
+                put("tracks", Json.parseToJsonElement(RECORDINGS_PAGE))
+                put("releases", Json.parseToJsonElement(ALBUM_PAGE))
+                put("latest", Json.parseToJsonElement(ALBUM_PAGE.replace("2001", date)
+                    .replace("Example Artist", "Artist 11")))
+                put("latest_complete", true)
+                put("refreshing", false)
+            }
+            server.enqueue(success("""{"artists":["$ARTIST"],"next":null}"""))
+            val follow = repository.subscribedArtists().single()
+            assertGet(take(server), "/api/v1/music/discovery/artist-subscriptions")
+            server.enqueue(success(overview(follow, "2026-12-03").toString()))
+            val saved = repository.artistOverview(follow, null)
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertTrue(homeCatalogueReleaseCards(saved, ranked, today).isEmpty())
+            val noHistory = recommendedReleaseArtists(rows, emptyList())
+            assertTrue(noHistory.isEmpty())
+            val card = homeCatalogueReleaseCards(saved, noHistory, today, follow).single()
+            assertTrue(card.fromSubscription && card.catalogueOnly)
+            assertEquals(card, homeCatalogueReleaseCards(saved, ranked, today, follow).single())
+            assertTrue(runCatching { homeCatalogueReleaseCards(saved, ranked, today, OTHER_OPERATION) }.isFailure)
+            for (day in listOf("2026-12-02", "2026-12-10", "2026-12", "2026")) {
+                assertTrue(homeCatalogueReleaseCards(overview(follow, day), emptySet(), today, follow).isEmpty())
+            }
+            val shared = homeCatalogueReleaseCards(overview(OTHER_OPERATION, "2026-12-03"), noHistory, today, OTHER_OPERATION)
+            val local = card.copy(stableId = OTHER_RELEASE, ownedTrackCount = 1, catalogueOnly = false, fromSubscription = false)
+            val ordinary = card.copy(fromSubscription = false)
+            assertEquals(card, mergeHomeWeeklyReleases(emptyList(), listOf(ordinary), shared + card).single())
+            assertEquals(local.copy(fromSubscription = true),
+                mergeHomeWeeklyReleases(emptyList(), listOf(ordinary), shared + card, listOf(local)).single())
+            server.enqueue(success("""{"artists":[],"next":null}"""))
+            assertTrue(repository.subscribedArtists().isEmpty())
+            assertEquals(local, mergeHomeWeeklyReleases(listOf(local), emptyList()).single())
+        }
+    }
+
+    @Test
+    fun artistLikeBypassesActivityButNeverActsAsASubscription() = runBlocking {
+        withRepository { server, repository ->
+            val favorite = CollectionPreferenceEvent(owner = "owner", kind = "artist", target = "mb:$ARTIST", liked = true)
+            val favorites = listOf(favorite, favorite, favorite.copy(owner = "other", target = "mb:$OTHER_OPERATION"),
+                favorite.copy(kind = "album", target = "mb:$RELEASE"), favorite.copy(target = "mb:bad"))
+            val artists = likedReleaseArtists("owner", favorites)
+            assertEquals(ARTIST, artists.single().mbid)
+            assertTrue(likedReleaseArtists("owner", listOf(favorite.copy(liked = false))).isEmpty())
+            val today = LocalDate.parse("2026-12-24")
+            fun overview(day: String, id: String = ARTIST, refreshing: Boolean = false) = buildJsonObject {
+                put("contract_version", "artist-overview-v1")
+                put("artist_mbid", id)
+                put("baseline_id", OPERATION)
+                put("tracks", Json.parseToJsonElement(RECORDINGS_PAGE))
+                put("releases", Json.parseToJsonElement(ALBUM_PAGE))
+                put("latest", Json.parseToJsonElement(ALBUM_PAGE.replace("2001", day)))
+                put("latest_complete", !refreshing)
+                put("refreshing", refreshing)
+            }
+            for (age in listOf(0L, 6L, 7L, 13L, 14L)) {
+                val doc = overview(today.minusDays(age).toString())
+                val liked = homeCatalogueReleaseCards(doc, emptySet(), today, likedArtist = ARTIST).single()
+                assertFalse(liked.fromSubscription)
+                assertTrue(liked.catalogueOnly)
+                val subscribed = homeCatalogueReleaseCards(doc, emptySet(), today, followedArtist = ARTIST)
+                assertEquals(age <= 6, subscribed.isNotEmpty())
+                val local = liked.copy(stableId = OTHER_RELEASE, catalogueOnly = false, ownedTrackCount = 1)
+                val merged = mergeHomeWeeklyReleases(emptyList(), emptyList(), subscribed, listOf(local), listOf(liked, liked))
+                assertEquals(local.copy(fromSubscription = age <= 6), merged.single())
+            }
+            for (day in listOf("2026-12-09", "2026-12-25", "2026-12", "2026")) {
+                assertTrue(homeCatalogueReleaseCards(overview(day), emptySet(), today, likedArtist = ARTIST).isEmpty())
+            }
+            assertTrue(runCatching {
+                homeCatalogueReleaseCards(overview("2026-12-24", OTHER_OPERATION), emptySet(), today, likedArtist = ARTIST)
+            }.isFailure)
+
+            val cache = mutableMapOf<String, CatalogPage>()
+            var cards = emptyList<CoreReleaseSummary>()
+            suspend fun load(day: LocalDate, online: Boolean = true) = loadLikedArtistReleases(
+                artists, "owner", "profile", read = { cache[it] }, save = { cache[it.pageKey] = it },
+                discard = { cache.remove(it.pageKey, it) },
+                server = { if (online) repository else null },
+                window = LikedReleaseWindow({ day.atStartOfDay().toInstant(ZoneOffset.UTC) }) { cards = it },
+            )
+            server.enqueue(success(overview("2026-10-01", refreshing = true).toString()))
+            assertTrue(load(today))
+            assertTrue(cards.isEmpty())
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            val key = artists.single().cacheKey("owner")
+            assertNotEquals(key, artists.single().cacheKey("other"))
+            cache[key] = cache.getValue(key).copy(observedAtMs = 0)
+            server.enqueue(success(overview("2026-12-10").toString()))
+            assertFalse(load(today))
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertEquals(RELEASE, cards.single().stableId)
+            load(today, online = false)
+            assertEquals(RELEASE, cards.single().stableId)
+            load(today.plusDays(1), online = false)
+            assertTrue(cards.isEmpty())
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test
+    fun lateLikedOverviewUsesPublicationDayAndExpiresEarlierCards() = runBlocking {
+        for (day in listOf("2026-12-06", "2026-12-21")) withRepository { server, repository ->
+            val pages = cachedLikes("mb:$ARTIST", "mb:$OTHER_OPERATION")
+            val second = pages.artists.last().cacheKey("owner")
+            pages.cache.remove(second)
+            var now = Instant.parse("2026-12-20T23:59:59Z")
+            val snapshots = mutableListOf<List<String>>()
+            val window = LikedReleaseWindow({ now }) { rows -> snapshots += rows.map { it.stableId } }
+            val fresh = homeOverview(false, OTHER_RELEASE, OTHER_OPERATION).replace("2026-12-06", day)
+            server.enqueue(success(fresh))
+            val pending = loadLikedArtistReleases(
+                pages.artists, "owner", "profile", read = { pages.cache[it] },
+                save = { pages.cache[it.pageKey] = it }, discard = { error("No alias") },
+                server = { now = now.plusSeconds(1); repository }, window = window,
+            )
+            assertFalse(pending)
+            val expected = if (day == "2026-12-06") emptyList() else listOf(OTHER_RELEASE)
+            assertEquals(listOf(listOf(RELEASE), expected), snapshots)
+            assertEquals(1, server.requestCount)
+            assertGet(take(server), "/api/v1/music/discovery/artists/$OTHER_OPERATION/overview")
+            assertEquals(fresh, pages.cache.getValue(second).document)
+        }
+    }
+
+    @Test
+    fun openLikedWindowRollsOverAtUtcMidnightWithoutReloadingOrSurvivingCancellation() = runBlocking {
+        val pages = cachedLikes("mb:$ARTIST", "mb:$OTHER_OPERATION")
+        val key = pages.artists.last().cacheKey("owner")
+        pages.cache[key] = pages.cache.getValue(key).copy(document =
+            homeOverview(false, OTHER_RELEASE, OTHER_OPERATION).replace("2026-12-06", "2026-12-07"))
+        var now = Instant.parse("2026-12-20T23:59:59.875Z")
+        val snapshots = mutableListOf<List<String>>()
+        val window = LikedReleaseWindow({ now }) { rows -> snapshots += rows.map { it.stableId } }
+        var reads = 0
+        val pending = loadLikedArtistReleases(
+            pages.artists, "owner", "profile", read = { reads++; pages.cache[it] },
+            save = { error("Fresh cache") }, discard = { error("No alias") },
+            server = { error("No network") }, window = window,
+        )
+        assertFalse(pending)
+        val nextWait = CompletableDeferred<Long>()
+        val ticker = async {
+            window.watchUtcDay { ms ->
+                if (now == Instant.parse("2026-12-20T23:59:59.875Z")) {
+                    assertEquals(125L, ms)
+                    now = now.plusMillis(ms)
+                } else {
+                    nextWait.complete(ms)
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            }
+        }
+        assertEquals(86_400_000L, withTimeout(5_000) { nextWait.await() })
+        ticker.cancelAndJoin()
+        assertTrue(ticker.isCancelled)
+        assertEquals(listOf(listOf(RELEASE, OTHER_RELEASE), listOf(OTHER_RELEASE)), snapshots)
+        assertEquals(2, reads)
+    }
+
+    private fun homeOverview(
+        pending: Boolean, release: String? = RELEASE, artist: String = ARTIST,
+    ): String {
+        val album = Json.parseToJsonElement(ALBUM_PAGE.replace("2001", "2026-12-06")
+            .replace(RELEASE, release ?: RELEASE)).jsonObject
+        val latest = if (release != null) album else JsonObject(album + mapOf(
+            "items" to JsonArray(emptyList()), "total_count" to JsonPrimitive(0),
+        ))
+        return buildJsonObject {
+            put("contract_version", "artist-overview-v1")
+            put("artist_mbid", artist)
+            put("baseline_id", OPERATION)
+            put("tracks", Json.parseToJsonElement(RECORDINGS_PAGE))
+            put("releases", Json.parseToJsonElement(ALBUM_PAGE))
+            put("latest", latest)
+            put("latest_complete", !pending)
+            put("refreshing", pending)
+        }.toString()
+    }
+
+    private class HomePages {
+        var clock = 5_000_000L
+        val cache = mutableMapOf<String, CatalogPage>()
+        val waits = mutableListOf<Long>()
+        var cards = emptyList<CoreReleaseSummary>()
+
+        suspend fun load(
+            repository: ServerFeatureRepository, followed: Boolean = true,
+            artists: List<String> = listOf(if (followed) ARTIST else "example artist"),
+            waiting: () -> Unit = {},
+        ) {
+            loadHomeCatalogueReleases(
+                artists, followed, "owner", "profile", { LocalDate.parse("2026-12-09") },
+                read = { cache[it] }, save = { cache[it.pageKey] = it }, server = { repository },
+                discard = { cache.remove(it.pageKey, it) },
+                publish = { cards = it },
+                waitForRefresh = { ms ->
+                    check(waits.size < 3)
+                    waits += ms
+                    waiting()
+                    clock += ms
+                },
+                now = { clock },
+            )
+        }
+    }
+
+    @Test
+    fun homeRefreshesEmptyPendingRecommendationsAndSubscriptionsWithoutReopening() = runBlocking {
+        for (followed in listOf(false, true)) withRepository { server, repository ->
+            val pages = HomePages()
+            if (!followed) server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
+            server.enqueue(success(homeOverview(pending = true, release = null)))
+            server.enqueue(success(homeOverview(pending = false)))
+            if (!followed) server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
+            server.enqueue(success(homeOverview(pending = false, release = OTHER_RELEASE)))
+            pages.load(repository, followed) {
+                assertTrue(pages.cards.isEmpty())
+                assertEquals(if (followed) 1 else 2, server.requestCount)
+            }
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(followed, pages.cards.single().fromSubscription)
+            val count = if (followed) 2 else 3
+            assertEquals(count, server.requestCount)
+            if (!followed) {
+                val identity = take(server)
+                assertGet(identity, "/api/v1/music/discovery/artist-identity")
+                assertQuery(identity, mapOf("name" to "example artist"))
+            }
+            repeat(2) { assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview") }
+
+            pages.clock += 3_599_999L
+            pages.load(repository, followed)
+            assertEquals(count, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            pages.clock++
+            pages.load(repository, followed)
+            assertEquals(count + if (followed) 1 else 2, server.requestCount)
+            if (!followed) assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
+            assertEquals(listOf(30_000L), pages.waits)
+        }
+    }
+
+    @Test
+    fun homeWaitsOnlyForTheRemainingPendingTtlAndKeepsOtherArtistsReady() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            val pending = "owner:home-follow-v1:$ARTIST"
+            val ready = "owner:home-follow-v1:$OTHER_OPERATION"
+            pages.cache[pending] = CatalogPage("profile", pending, homeOverview(true, null), pages.clock - 12_000)
+            val previous = CatalogPage("profile", ready, homeOverview(false, OTHER_RELEASE, OTHER_OPERATION), pages.clock)
+            pages.cache[ready] = previous
+            server.enqueue(success(homeOverview(false)))
+            server.enqueue(errorResponse(403, "forbidden", false))
+            pages.load(repository, artists = listOf(ARTIST, OTHER_OPERATION)) {
+                assertEquals(0, server.requestCount)
+                assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
+            }
+            assertEquals(listOf(18_000L), pages.waits)
+            assertEquals(1, server.requestCount)
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertEquals(previous, pages.cache[ready])
+            assertEquals(listOf(RELEASE, OTHER_RELEASE).sorted(), pages.cards.map { requireNotNull(it.mbid) }.sorted())
+        }
+    }
+
+    @Test
+    fun homeStopsAfterThreePendingOverviews() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            repeat(3) { server.enqueue(success(homeOverview(true, null))) }
+            server.enqueue(success(homeOverview(false)))
+            pages.load(repository)
+            assertEquals(listOf(30_000L, 30_000L), pages.waits)
+            assertEquals(3, server.requestCount)
+            assertTrue(pages.cards.isEmpty())
+        }
+    }
+
+    @Test
+    fun cancellingHomeDuringRefreshWaitCannotSendAnotherRequest() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success(homeOverview(true)))
+            server.enqueue(success(homeOverview(false, OTHER_RELEASE)))
+            val failure = runCatching { pages.load(repository) { throw CancellationException("Left Home") } }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(1, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+        }
+    }
+
+    @Test
+    fun homeStopsOnRateLimitOrAccessDenialWithoutLosingAPendingCard() = runBlocking {
+        for (status in listOf(429, 403)) withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success(homeOverview(true)))
+            server.enqueue(errorResponse(status, "music_discovery_unavailable", status == 429))
+            server.enqueue(success(homeOverview(false, OTHER_RELEASE)))
+            pages.load(repository)
+            assertEquals(2, server.requestCount)
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(homeOverview(true), pages.cache.values.single().document)
+        }
+    }
+
+    @Test
+    fun rejectedHomeSessionStopsBeforeRequestingTheNextArtist() = runBlocking {
+        val ids = listOf(ARTIST, OTHER_OPERATION)
+        val liked = likedReleaseArtists("owner", ids.map {
+            CollectionPreferenceEvent(owner = "owner", kind = "artist", target = "mb:$it", liked = true)
+        })
+        assertEquals(2, liked.size)
+        for (likes in listOf(false, true)) {
+            for (status in listOf(403, 429)) withRepository { server, repository ->
+                val pages = HomePages()
+                val key = if (likes) liked.first().cacheKey("owner") else "owner:home-follow-v1:$ARTIST"
+                val previous = CatalogPage("profile", key, homeOverview(true), 0)
+                pages.cache[key] = previous
+                server.enqueue(errorResponse(status, "music_discovery_unavailable", status == 429))
+                server.enqueue(success(homeOverview(false, OTHER_RELEASE, OTHER_OPERATION)))
+                if (likes) {
+                    val retry = loadLikedArtistReleases(
+                        liked, "owner", "profile",
+                        read = { pages.cache[it] }, save = { pages.cache[it.pageKey] = it },
+                        discard = { pages.cache.remove(it.pageKey, it) },
+                        server = { repository },
+                        window = LikedReleaseWindow({ Instant.parse("2026-12-09T00:00:00Z") }) { pages.cards = it },
+                    )
+                    assertFalse(retry)
+                } else {
+                    pages.load(repository, artists = ids)
+                }
+                assertEquals(1, server.requestCount)
+                assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+                assertEquals(RELEASE, pages.cards.single().mbid)
+                assertEquals(mapOf(key to previous), pages.cache)
+                assertTrue(pages.waits.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun legacyArtistLikesRequireResolvedIdentitiesAndSkipAmbiguousNames() = runBlocking {
+        withRepository { server, repository ->
+            val tag = CollectionPreferenceEvent(owner = "me", kind = "artist", target = "tag:example artist", liked = true)
+            val artists = likedReleaseArtists("me", listOf(tag, tag.copy(target = OTHER_OPERATION, label = "Example Artist")))
+            server.enqueue(success("""{"artist_mbid":null}"""))
+            assertNull(artists.first().resolve(repository))
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            server.enqueue(success("""{"source":"ListenBrainz","artist_mbid":"$ARTIST"}"""))
+            assertEquals(ARTIST, artists.last().resolve(repository))
+            assertGet(take(server), "/api/v1/music/discovery/library-artists/$OTHER_OPERATION/ranking")
+        }
+    }
+
+    @Test
+    fun ambiguousLikedTagStopsShowingTheLastResolvedNamesake() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist")
+            server.enqueue(success("""{"artist_mbid":null}"""))
+            pages.reload(repository)
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            assertEquals(1, server.requestCount)
+            assertTrue(pages.cards.isEmpty())
+            assertTrue(pages.cache.isEmpty())
+            pages.reload(null)
+            assertTrue(pages.cards.isEmpty())
+        }
+    }
+
+    @Test
+    fun changedLibraryIdentityReplacesItsEarlierReleasesAndPersistsTheNewPage() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes(OPERATION)
+            server.enqueue(success("""{"source":"ListenBrainz","artist_mbid":"$OTHER_OPERATION"}"""))
+            val updated = homeOverview(false, OTHER_RELEASE, OTHER_OPERATION)
+            server.enqueue(success(updated))
+            pages.reload(repository)
+            assertGet(take(server), "/api/v1/music/discovery/library-artists/$OPERATION/ranking")
+            assertGet(take(server), "/api/v1/music/discovery/artists/$OTHER_OPERATION/overview")
+            assertEquals(listOf(OTHER_RELEASE), pages.cards.map { it.mbid })
+            assertEquals(updated, pages.cache.values.single().document)
+            pages.reload(null)
+            assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
+        }
+    }
+
+    @Test
+    fun changedLikedTagCannotRestoreTheOldArtistWhenTheNewOverviewFails() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist")
+            server.enqueue(success("""{"artist_mbid":"$OTHER_OPERATION"}"""))
+            server.enqueue(errorResponse(503, "music_discovery_unavailable", true))
+            pages.reload(repository)
+            assertEquals(2, server.requestCount)
+            assertTrue(pages.cards.isEmpty())
+            assertTrue(pages.cache.isEmpty())
+            pages.reload(null)
+            assertTrue(pages.cards.isEmpty())
+        }
+    }
+
+    @Test
+    fun resolvingOneLikedTagNeverRevokesASeparateExplicitArtistLike() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist", "mb:$ARTIST")
+            val explicitKey = pages.artists.last().cacheKey("owner")
+            val saved = pages.cache.getValue(explicitKey)
+            server.enqueue(success("""{"artist_mbid":null}"""))
+            pages.reload(repository)
+            assertEquals(1, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(mapOf(explicitKey to saved), pages.cache)
+        }
+    }
+
+    @Test
+    fun unavailableArtistLookupDoesNotEraseAPreviouslyResolvedLikedTag() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist")
+            val old = pages.cache.toMap()
+            server.enqueue(errorResponse(503, "music_discovery_unavailable", true))
+            pages.reload(repository)
+            assertEquals(1, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(old, pages.cache)
+            pages.reload(null)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+        }
+    }
+
+    private fun cachedLikes(vararg targets: String) = CachedLikes(targets.toList())
+
+    private inner class CachedLikes(targets: List<String>) {
+        val artists = likedReleaseArtists("owner", targets.map {
+            CollectionPreferenceEvent(owner = "owner", kind = "artist", target = it, liked = true, label = "Example Artist")
+        })
+        val cache = artists.associate { artist ->
+            val key = artist.cacheKey("owner")
+            val observed = if (artist.mbid == null) 0L else System.currentTimeMillis()
+            key to CatalogPage("profile", key, homeOverview(false), observed)
+        }.toMutableMap()
+        var cards = emptyList<CoreReleaseSummary>()
+
+        suspend fun reload(repository: ServerFeatureRepository?) {
+            val pending = loadLikedArtistReleases(
+                artists, "owner", "profile",
+                read = { cache[it] }, save = { cache[it.pageKey] = it },
+                discard = { cache.remove(it.pageKey, it) },
+                server = { repository },
+                window = LikedReleaseWindow({ Instant.parse("2026-12-09T00:00:00Z") }) { cards = it },
+            )
+            assertFalse(pending)
+        }
+    }
+
+    @Test
+    fun incompleteArtistResponseCannotInvalidateACachedLike() = runBlocking {
+        withRepository { server, repository ->
+            val pages = cachedLikes("tag:example artist")
+            val prior = pages.cache.toMap()
+            server.enqueue(success("{}"))
+            pages.reload(repository)
+            assertEquals(1, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            assertEquals(prior, pages.cache)
+        }
+    }
+
+    @Test
+    fun expiredRecommendationStopsUsingAnAmbiguousNameButRetainsTheCardOnOutage() = runBlocking {
+        for (outage in listOf(false, true)) withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
+            server.enqueue(success(homeOverview(false)))
+            pages.load(repository, followed = false)
+            assertEquals(2, server.requestCount)
+            assertEquals(RELEASE, pages.cards.single().mbid)
+            val before = pages.cache.toMap()
+            pages.clock += 3_600_000L
+            server.enqueue(if (outage) errorResponse(503, "music_discovery_unavailable", true)
+                else success("""{"artist_mbid":null}"""))
+            pages.load(repository, followed = false)
+            assertEquals(3, server.requestCount)
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            assertGet(take(server), "/api/v1/music/discovery/artists/$ARTIST/overview")
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            if (outage) {
+                assertEquals(RELEASE, pages.cards.single().mbid)
+                assertEquals(before, pages.cache)
+            } else {
+                assertTrue(pages.cards.isEmpty())
+                assertTrue(pages.cache.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun expiredRecommendationRevokesTheOldIdentityBeforeRetryingANewPendingOverview() = runBlocking {
+        withRepository { server, repository ->
+            val pages = HomePages()
+            server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
+            server.enqueue(success(homeOverview(false)))
+            pages.load(repository, followed = false)
+            pages.clock += 3_600_000L
+            server.enqueue(success("""{"artist_mbid":"$OTHER_OPERATION"}"""))
+            server.enqueue(success(homeOverview(true, null, OTHER_OPERATION)))
+            server.enqueue(success(homeOverview(false, OTHER_RELEASE, OTHER_OPERATION)))
+            pages.load(repository, followed = false) { assertTrue(pages.cards.isEmpty()) }
+            assertEquals(5, server.requestCount)
+            assertEquals(listOf(30_000L), pages.waits)
+            assertEquals(OTHER_RELEASE, pages.cards.single().mbid)
+            assertEquals(homeOverview(false, OTHER_RELEASE, OTHER_OPERATION), pages.cache.values.single().document)
+            repeat(2) { take(server) }
+            assertGet(take(server), "/api/v1/music/discovery/artist-identity")
+            repeat(2) { assertGet(take(server), "/api/v1/music/discovery/artists/$OTHER_OPERATION/overview") }
+        }
+    }
+
+    @Test
     fun homeCatalogueSuppliesANewAlbumWithoutALocalLibraryEntry() = runBlocking {
         withRepository { server, repository ->
             server.enqueue(success("""{"artist_mbid":"$ARTIST"}"""))
@@ -141,6 +735,106 @@ class InternetMetadataTransportTest {
             assertEquals(listOf(recent), mergeHomeWeeklyReleases(emptyList(), listOf(recent)))
             assertEquals(listOf(local), mergeHomeWeeklyReleases(listOf(local), listOf(recent)))
         }
+    }
+
+    @Test
+    fun recommendedReleaseOpensTheOwnedEditionEvenWhenItsLocalDateIsIncomplete() {
+        val card = CoreReleaseSummary(
+            RELEASE, "New", "Example Artist", "2026-12-06", mbid = RELEASE, catalogueOnly = true,
+        )
+        val album = CoreReleaseSummary(
+            OTHER_RELEASE, "Saved album", "Saved credit", ownedTrackCount = 4,
+            artworkTrackId = OPERATION, mbid = card.mbid,
+        )
+        for (date in listOf(null, "2026", "2026-12", "2025-12-06")) {
+            val saved = album.copy(releaseDateText = date)
+            val result = mergeHomeWeeklyReleases(emptyList(), listOf(card, card), library = listOf(saved))
+            assertEquals(listOf(album.copy(releaseDateText = card.releaseDateText)), result)
+            assertEquals(date, saved.releaseDateText)
+        }
+        assertTrue(mergeHomeWeeklyReleases(emptyList(), emptyList(), library = listOf(album)).isEmpty())
+    }
+
+    @Test
+    fun releaseRoutingRejectsAmbiguousEditionsAndNeverMatchesByTitleOrGroup() {
+        val card = CoreReleaseSummary(
+            RELEASE, "Same", "Same", "2026-12-06", mbid = RELEASE, releaseGroup = ARTIST, catalogueOnly = true,
+        )
+        val owned = card.copy(stableId = OPERATION, releaseDateText = null, catalogueOnly = false)
+        val duplicate = owned.copy(stableId = OTHER_OPERATION)
+        for (library in listOf(
+            listOf(owned.copy(mbid = null)), listOf(owned.copy(mbid = OTHER_RELEASE)),
+            listOf(owned, duplicate), listOf(duplicate, owned), listOf(owned.copy(catalogueOnly = true)),
+        )) {
+            assertEquals(listOf(card), mergeHomeWeeklyReleases(emptyList(), listOf(card), library = library))
+        }
+        val followed = card.copy(fromSubscription = true)
+        assertEquals(listOf(followed),
+            mergeHomeWeeklyReleases(emptyList(), listOf(card), listOf(followed), listOf(owned, duplicate)))
+    }
+
+    @Test
+    fun releaseRoutingKeepsWeeklyLocalPriorityAndSubscriptionProvenance() {
+        val recent = CoreReleaseSummary(RELEASE, "New", "Name", "2026-12-06", mbid = RELEASE, catalogueOnly = true)
+        val local = recent.copy(stableId = OPERATION, title = "Local", releaseDateText = "2026-12-05", catalogueOnly = false)
+        val followed = recent.copy(fromSubscription = true)
+        assertEquals(listOf(local), mergeHomeWeeklyReleases(listOf(local), listOf(recent), library = listOf(local)))
+        assertEquals(listOf(local.copy(fromSubscription = true, releaseDateText = recent.releaseDateText)),
+            mergeHomeWeeklyReleases(listOf(local), listOf(recent), listOf(followed), listOf(local), listOf(recent)))
+        assertEquals(listOf(local.copy(releaseDateText = recent.releaseDateText)),
+            mergeHomeWeeklyReleases(emptyList(), listOf(recent), library = listOf(local, local), liked = listOf(recent)))
+    }
+
+    @Test
+    fun hiddenEditionStillRoutesLocallyButCannotMakeAnAmbiguousVisibleMatchLookUnique() {
+        val card = CoreReleaseSummary(RELEASE, "New", "Name", "2026-12-06", mbid = RELEASE, catalogueOnly = true)
+        val saved = card.copy(stableId = OPERATION, releaseDateText = null, catalogueOnly = false)
+        val first = List(200) { CoreReleaseSummary("other-$it", "Other", null) }
+        val window = homeReleaseWindowOf(first + saved)
+        assertEquals(first, window.visible)
+        assertEquals(mapOf(RELEASE to OPERATION), window.ownedIds)
+        for (follow in listOf(false, true)) {
+            val followed = if (follow) listOf(card.copy(fromSubscription = true)) else emptyList()
+            val merged = mergeHomeWeeklyReleases(emptyList(), listOf(card), followed, window.visible, ownedIds = window.ownedIds)
+            assertEquals(listOf(saved.copy(releaseDateText = card.releaseDateText, fromSubscription = follow)), merged)
+        }
+        val conflict = homeReleaseWindowOf(listOf(saved) + first + saved.copy(stableId = OTHER_OPERATION) + saved)
+        assertTrue(saved in conflict.visible)
+        assertTrue(conflict.ownedIds.isEmpty())
+        assertEquals(listOf(card), mergeHomeWeeklyReleases(
+            emptyList(), listOf(card), library = conflict.visible, ownedIds = conflict.ownedIds,
+        ))
+        assertTrue(homeReleaseWindowOf(first).ownedIds.isEmpty())
+    }
+
+    @Test
+    fun hiddenWeeklyEditionHasOneNavigationKeyAfterResolvingACatalogueCard() {
+        val local = CoreReleaseSummary(OPERATION, "Local", "Name", "2026-12-05")
+        val card = CoreReleaseSummary(RELEASE, "New", "Name", "2026-12-06", mbid = RELEASE, catalogueOnly = true)
+        val weekly = RecentRelevantReleaseRow("profile", OPERATION, "Local", "Name", "2026-12-05", null, 1L, OTHER_RELEASE)
+        for (target in listOf(OPERATION, editionTargetId(OTHER_RELEASE))) {
+            val owned = mapOf(RELEASE to target)
+            val results = mergeHomeWeeklyReleases(listOf(local), listOf(card), ownedIds = owned, weekly = listOf(weekly))
+            assertEquals(listOf(local), results)
+            val followed = mergeHomeWeeklyReleases(
+                listOf(local), listOf(card), listOf(card.copy(fromSubscription = true)),
+                liked = listOf(card), ownedIds = owned, weekly = listOf(weekly),
+            )
+            assertEquals(listOf(local.copy(mbid = RELEASE, releaseDateText = card.releaseDateText, fromSubscription = true)), followed)
+        }
+    }
+
+    @Test
+    fun onlyAServerEditionLinkCanJoinTwoLocalReleaseKeys() {
+        val local = CoreReleaseSummary(OPERATION, "Same", "Same", "2026-12-06")
+        val edition = local.copy(stableId = editionTargetId(OTHER_RELEASE), mbid = RELEASE)
+        val weekly = RecentRelevantReleaseRow("profile", OPERATION, "Same", "Same", "2026-12-06", null, 1L)
+        val both = listOf(local, edition)
+        for (id in listOf(null, "", OTHER_OPERATION)) {
+            assertEquals(both, mergeHomeWeeklyReleases(both, emptyList(), weekly = listOf(weekly.copy(serverReleaseId = id))))
+        }
+        val same = weekly.copy(serverReleaseId = OTHER_RELEASE)
+        assertEquals(listOf(local), mergeHomeWeeklyReleases(both, emptyList(), weekly = listOf(same)))
     }
 
     @Test
@@ -241,6 +935,180 @@ class InternetMetadataTransportTest {
                 assertPost(take(server), "/api/v1/music/discovery/contexts")
             }
             assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test
+    fun progressiveBarReadsSnapshotsAndAcceptsLegacyJson() = runBlocking {
+        withRepository { server, repository ->
+            fun frame(count: Int, done: Boolean) = internetSearchResponse(OPERATION, count).dropLast(1) +
+                ",\"complete\":$done}\n"
+            fun stream(text: String) = success(text).setHeader("Content-Type", "application/x-ndjson")
+            server.enqueue(stream(frame(1, false) + frame(3, false) + frame(4, true)))
+            val pages = repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList()
+            assertEquals(listOf(1, 3, 4), pages.map { it.candidates.size })
+            assertEquals(listOf(false, false, true), pages.map { it.complete })
+            assertTrue(pages.flatMap { it.candidates }.all { it.actionSearchId == null })
+            assertQuery(take(server), mapOf("limit" to "25", "search_bar" to "true",
+                "progressive" to "true", "early_actions" to "true"))
+            server.enqueue(success(internetSearchResponse(OPERATION, 2)))
+            assertTrue(repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList().single().complete)
+            take(server)
+            for (bad in listOf(frame(1, false), frame(1, false) + frame(1, false),
+                frame(1, true).replace(OPERATION, OTHER_SEARCH))) {
+                server.enqueue(stream(bad))
+                assertTrue(runCatching { repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList() }.isFailure)
+                take(server)
+            }
+        }
+    }
+
+    @Test
+    fun originalCoverHintsAreLocalToTheFinalBarPageAndNeverChangeSelection() = runBlocking {
+        fun agent(number: Int) = "agent-" + number.toString(16).padStart(32, '0')
+        fun row(id: String, hint: JsonElement? = null, cover: JsonElement = JsonPrimitive(true)) = buildJsonObject {
+            put("candidate_id", id)
+            put("title", "Song"); put("artist", "Artist"); put("provider", "Hitmo"); put("duration_ms", 180000)
+            put("has_cover", cover)
+            put("action_search_id", SEARCH)
+            if (hint != null) put("original_cover_candidate_id", hint)
+        }
+        fun frame(complete: Boolean, vararg rows: JsonObject) = buildJsonObject {
+            put("contract_version", "internet-music-v1"); put("search_id", OPERATION)
+            put("complete", complete); put("candidates", JsonArray(rows.toList()))
+        }.toString()
+        val version = row(agent(1), JsonPrimitive(agent(2)))
+        val original = row(agent(2))
+        val last = frame(true, version, original)
+        withRepository { server, repository ->
+            val first = frame(false, version, original)
+            server.enqueue(success("$first\n$last\n").setHeader("Content-Type", "application/x-ndjson"))
+            val pages = repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList()
+            take(server)
+            assertTrue(pages.first().candidates.all { it.originalCoverCandidateId == null && it.actionSearchId == SEARCH })
+            val finalPage = pages.last()
+            assertEquals(listOf(agent(2), null), finalPage.candidates.map { it.originalCoverCandidateId })
+            assertTrue(finalPage.candidates.all { it.actionSearchId == null && it.hasCover })
+            server.enqueue(success("""{"contract_version":"internet-music-v1","acquisition_id":"$OTHER_SEARCH","state":"QUEUED"}"""))
+            repository.selectInternetMusic(finalPage.id, finalPage.candidates.first().id)
+            assertEquals(buildJsonObject { put("search_id", OPERATION); put("candidate_id", agent(1)) }, body(take(server)))
+
+            server.enqueue(success(last))
+            val ordinary = repository.searchInternetMusic(LOOKUP_QUERY, OPERATION, null)
+            assertTrue(ordinary.candidates.all { it.originalCoverCandidateId == null })
+            take(server)
+
+            val invalid = listOf(
+                version, // Original missing from this page.
+                row(agent(3), JsonPrimitive(agent(3))),
+                row(agent(4), JsonPrimitive(agent(5))), row(agent(5), JsonPrimitive(agent(4))),
+                row(agent(6), JsonPrimitive(agent(7))), row(agent(7), JsonPrimitive(agent(8))), row(agent(8)),
+                row(agent(9), JsonPrimitive(agent(10))), row(agent(10), cover = JsonPrimitive(false)),
+                row(agent(11), JsonPrimitive(agent(8)), JsonPrimitive(false)),
+                row(agent(12), JsonPrimitive("legacy")), row("legacy", JsonPrimitive(agent(8))),
+                row(agent(13), JsonPrimitive(8)), row(agent(14), JsonArray(emptyList())),
+                row(agent(15), JsonPrimitive(agent(16))), row(agent(16)), row(agent(16)),
+                row(agent(17), JsonPrimitive(agent(8)), JsonPrimitive("true")),
+            )
+            server.enqueue(success(frame(true, *invalid.toTypedArray())))
+            val page = repository.searchInternetFromBar(LOOKUP_QUERY, OPERATION)
+            assertEquals(invalid.size, page.candidates.size)
+            assertTrue(page.candidates.all { it.originalCoverCandidateId == null })
+            assertEquals(agent(1), page.candidates.first().id)
+            assertTrue(page.candidates.first().hasCover)
+            take(server)
+        }
+    }
+
+    @Test
+    fun earlyCoverAndSelectionDoNotWaitForTheEndOfTheSearchStream() = runBlocking {
+        val candidate = "agent-0123456789abcdef0123456789abcdef"
+        val row = internetSearchResponse(OPERATION, 1).replace("candidate01", candidate)
+            .replace("\"provider\"", "\"action_search_id\":\"$SEARCH\",\"has_cover\":true,\"provider\"")
+        val first = row.dropLast(1) + ",\"complete\":false}\n"
+        val last = row.dropLast(1) + ",\"complete\":true}\n"
+        val releaseFinal = CountDownLatch(1)
+        // Keep the search call open until both other requests finish. No timing sleeps.
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.body.contentType()?.subtype != "x-ndjson") response else {
+                val source = object : ForwardingSource(response.body.source()) {
+                    var left = first.toByteArray().size.toLong()
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        if (left <= 0) {
+                            check(releaseFinal.await(10, TimeUnit.SECONDS))
+                            return super.read(sink, byteCount)
+                        }
+                        return super.read(sink, minOf(byteCount, left)).also { left -= it }
+                    }
+                }
+                response.newBuilder().body(source.buffer().asResponseBody(response.body.contentType())).build()
+            }
+        }.build()
+        withRepository(client) { server, repository ->
+            server.enqueue(success(first + last).setHeader("Content-Type", "application/x-ndjson"))
+            server.enqueue(success("art").setHeader("Content-Type", "image/jpeg"))
+            server.enqueue(success("""{"contract_version":"internet-music-v1","acquisition_id":"$OTHER_SEARCH","state":"QUEUED"}"""))
+            var completed = false
+            repository.internetSearchPages(LOOKUP_QUERY, OPERATION).collect { page ->
+                val result = page.candidates.single()
+                if (!page.complete) {
+                    try {
+                        assertPost(take(server), "/api/v1/music/internet/search")
+                        val receipt = checkNotNull(result.actionSearchId)
+                        assertEquals(SEARCH, receipt)
+                        assertTrue(result.hasCover)
+                        org.junit.Assert.assertArrayEquals("art".toByteArray(), repository.internetSearchCover(receipt, result.id))
+                        assertGet(take(server), "/api/v1/music/internet/search/$SEARCH/covers/$candidate")
+                        assertEquals("QUEUED", repository.selectInternetMusic(receipt, result.id).state)
+                        val selection = take(server)
+                        assertPost(selection, "/api/v1/music/internet/acquisitions")
+                        assertEquals(buildJsonObject { put("search_id", SEARCH); put("candidate_id", candidate) }, body(selection))
+                    } finally {
+                        releaseFinal.countDown()
+                    }
+                } else {
+                    assertNull(result.actionSearchId)
+                    completed = true
+                }
+            }
+            assertTrue(completed)
+        }
+    }
+
+    @Test
+    fun invalidEarlyReceiptsAreNeverSentToTheWorker() = runBlocking {
+        withRepository { server, repository ->
+            for (invalid in listOf(OPERATION, "../covers")) {
+                val first = internetSearchResponse(OPERATION, 1)
+                    .replace("candidate01", "agent-0123456789abcdef0123456789abcdef")
+                    .replace("\"provider\"", "\"action_search_id\":\"$invalid\",\"provider\"")
+                    .dropLast(1) + ",\"complete\":false}\n"
+                val last = internetSearchResponse(OPERATION).dropLast(1) + ",\"complete\":true}\n"
+                server.enqueue(success(first + last).setHeader("Content-Type", "application/x-ndjson"))
+                val pages = mutableListOf<InternetMusicSearch>()
+                assertTrue(runCatching { repository.internetSearchPages(LOOKUP_QUERY, OPERATION).toList(pages) }.isFailure)
+                assertTrue(pages.isEmpty())
+                take(server)
+            }
+        }
+    }
+
+    @Test
+    fun onlyTheSearchBarRequestsMultipleSources() = runBlocking {
+        withRepository { server, repository ->
+            server.enqueue(success(internetSearchResponse(SEARCH, candidateCount = 1).replace("YouTube", "Hitmo")))
+            val result = repository.searchInternetFromBar(LOOKUP_QUERY, OPERATION)
+            val request = take(server)
+            assertPost(request, "/api/v1/music/internet/search")
+            assertQuery(request, mapOf("limit" to "25", "search_bar" to "true"))
+            assertEquals(buildJsonObject { put("query", LOOKUP_QUERY); put("operation_id", OPERATION) }, body(request))
+            assertEquals("Hitmo", result.candidates.single().provider)
+            for (context in listOf(null, CONTEXT)) {
+                server.enqueue(success(internetSearchResponse(OTHER_SEARCH)))
+                repository.searchInternetMusic(LOOKUP_QUERY, OTHER_OPERATION, context)
+                assertQuery(take(server), mapOf("limit" to "25"))
+            }
         }
     }
 

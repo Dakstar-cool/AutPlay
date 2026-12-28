@@ -1,5 +1,8 @@
 package app.autplay.application.server
 
+import app.autplay.data.network.SearchTiming
+import app.autplay.data.network.ServerHttpClients
+
 import app.autplay.application.library.ArtistWelcomeStatus
 import app.autplay.application.library.WelcomeArtist
 import app.autplay.application.library.ExternalCollection
@@ -22,6 +25,7 @@ import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.network.readCancellable
 import app.autplay.domain.ServerProfileId
 import app.autplay.playback.PlaybackNetworkPriority
+import app.autplay.playback.VaultPlaybackAdmission
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -30,6 +34,8 @@ import java.time.Duration
 import java.time.Instant
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
@@ -47,6 +53,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -205,11 +212,17 @@ class ServerFeatureRepository(
     streamBaseUrl: String,
     private val profileId: ServerProfileId,
     private val credentials: CredentialStore,
-    client: OkHttpClient = sharedClient,
+    client: OkHttpClient = ServerHttpClients.api,
     private val m5Rotation: M5SessionRotationClient? = null,
     private val beforeRequest: suspend () -> Unit = {},
 ) : InternetMetadataDiscoveryPort {
     private val client = client.withAutPlayRedirectPolicy()
+    // Let the worker check cancellation and the server offset before resending audio.
+    private val uploadChunkClient by lazy { this.client.newBuilder().retryOnConnectionFailure(false).build() }
+    // A status read may have borrowed another connection that the peer just closed.
+    private val freshChunkClient by lazy {
+        uploadChunkClient.newBuilder().connectionPool(ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS)).build()
+    }
     // Resolving an album can require several sequential catalogue lookups before the first byte.
     private val albumTracklistClient by lazy {
         this.client.newBuilder().readTimeout(REQUEST_TIMEOUT).callTimeout(REQUEST_TIMEOUT).build()
@@ -221,6 +234,21 @@ class ServerFeatureRepository(
     private val streamRoot = streamBaseUrl.trimEnd('/')
     private val apiBaseUrl = "$serverRoot/api/v1"
     private val sessionCredentials = RefreshingSessionCredentials(apiBaseUrl, credentials, client, m5Rotation = m5Rotation, beforeRequest = beforeRequest)
+
+    /** Best effort only. Never resolve a session or send the search text before submission. */
+    internal suspend fun prepareSearchConnection() = withContext(Dispatchers.IO) {
+        val origin = serverRoot.toHttpUrl()
+        if (!origin.isHttps || origin.encodedPath != "/" || origin.username.isNotEmpty() ||
+            origin.password.isNotEmpty() || origin.query != null || origin.fragment != null ||
+            client.connectionPool.idleConnectionCount() > 0) return@withContext
+        val request = Request.Builder()
+            .url(origin.newBuilder().encodedPath("/.well-known/assetlinks.json").build())
+            .head().build()
+        val probe = client.newBuilder().retryOnConnectionFailure(false)
+            .callTimeout(Duration.ofSeconds(3)).build()
+        beforeRequest()
+        SearchTiming.measured(probe, warming = true).newCall(request).readCancellable { Unit }
+    }
 
     suspend fun checkAccountConnection() {
         page("/library/entries", 1)
@@ -350,17 +378,105 @@ class ServerFeatureRepository(
             .requiredString("audio_variant_id", UUID_TEXT_LENGTH)
     }
 
-    override suspend fun searchInternetMusic(query: String, operationId: String, catalogueContextId: String?): InternetMusicSearch {
+    override suspend fun searchInternetMusic(query: String, operationId: String, catalogueContextId: String?): InternetMusicSearch =
+        internetSearch(query, operationId, catalogueContextId, fromBar = false)
+
+    override suspend fun searchInternetFromBar(query: String, operationId: String): InternetMusicSearch =
+        internetSearch(query, operationId, null, fromBar = true)
+
+    override fun internetSearchPages(query: String, operationId: String): Flow<InternetMusicSearch> = channelFlow {
+        SearchTiming.mark("flow")
+        val body = buildJsonObject { put("query", query); put("operation_id", operationId) }
+        val request = Request.Builder()
+            .url("$apiBaseUrl/music/internet/search?limit=25&search_bar=true&progressive=true&early_actions=true")
+            .header("Accept", "application/x-ndjson, application/json")
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
+        authorizedRaw(request, expectBody = false, requestClient = SearchTiming.measured(client), onSuccess = { response ->
+            val stream = response.contentType()?.subtype == "x-ndjson"
+            if (!stream) {
+                val root = Json.parseToJsonElement(response.readBoundedUtf8(MAX_RESPONSE_BYTES)).jsonObject
+                check(trySend(decodeInternetSearch(root, true)).isSuccess)
+            } else {
+                val source = response.source()
+                var remaining = MAX_RESPONSE_BYTES.toLong()
+                var previous = 0
+                var complete = false
+                while (!complete) {
+                    val end = source.indexOf(10.toByte(), 0, remaining)
+                    SearchTiming.mark("line")
+                    check(end > 0) { "SERVER_RESPONSE_INVALID" }
+                    val root = Json.parseToJsonElement(source.readUtf8(end)).jsonObject
+                    source.skip(1)
+                    remaining -= end + 1
+                    complete = root.requiredBoolean("complete")
+                    val page = decodeInternetSearch(root, fromBar = true, complete = complete)
+                    check(page.id == operationId && (complete || page.candidates.size > previous)) {
+                        "SERVER_RESPONSE_INVALID"
+                    }
+                    previous = page.candidates.size
+                    SearchTiming.mark(if (complete) "decoded_final" else "decoded_preview")
+                    check(trySend(page).isSuccess)
+                }
+            }
+        })
+    }
+
+    override suspend fun internetSearchCover(searchId: String, candidateId: String): ByteArray? {
+        requireUuidLike(searchId)
+        require(AGENT_CANDIDATE.matches(candidateId))
+        val url = "$apiBaseUrl/music/internet/search/$searchId/covers/$candidateId"
+        return artwork(Request.Builder().url(url).get().build()).bytes
+    }
+
+    private suspend fun internetSearch(query: String, operationId: String, catalogueContextId: String?, fromBar: Boolean): InternetMusicSearch {
         catalogueContextId?.let(::catalogueUuid)
-        val root = musicPost("/music/internet/search?limit=25", buildJsonObject {
+        val scope = if (fromBar) "&search_bar=true" else ""
+        val root = musicPost("/music/internet/search?limit=25$scope", buildJsonObject {
             put("query", query); put("operation_id", operationId)
             catalogueContextId?.let { put("catalogue_context_id", it) }
         })
+        return decodeInternetSearch(root, fromBar)
+    }
+
+    private fun decodeInternetSearch(root: JsonObject, fromBar: Boolean, complete: Boolean = true): InternetMusicSearch {
         check(root.requiredString("contract_version", 40) == "internet-music-v1")
-        return InternetMusicSearch(root.requiredString("search_id", UUID_TEXT_LENGTH), root.requiredArray("candidates", 25).map {
-            InternetMusicCandidate(it.requiredString("candidate_id", 40), it.requiredString("title", 500),
-                it.requiredString("artist", 500), it.requiredString("provider", 40), it.requiredLong("duration_ms"))
-        })
+        val searchId = root.requiredString("search_id", UUID_TEXT_LENGTH)
+        val rows = root.requiredArray("candidates", 25)
+        val candidates = rows.map {
+            val id = it.requiredString("candidate_id", 40)
+            // Until the final page, only a separate committed receipt enables a selection.
+            val actionId = if (fromBar && !complete && AGENT_CANDIDATE.matches(id)) {
+                it.optionalString("action_search_id", UUID_TEXT_LENGTH)?.also { receipt ->
+                    requireUuidLike(receipt)
+                    check(!receipt.equals(searchId, ignoreCase = true)) { "SERVER_RESPONSE_INVALID" }
+                }
+            } else null
+            InternetMusicCandidate(id, it.requiredString("title", 500),
+                  it.requiredString("artist", 500), it.requiredString("provider", 40), it.requiredLong("duration_ms"),
+                  fromBar && (it["has_cover"] as? JsonPrimitive)?.booleanOrNull == true, actionId)
+        }
+        if (!fromBar || !complete) return InternetMusicSearch(searchId, candidates, complete)
+
+        // A cover hint is local to this final page. Never follow it through another hint.
+        val idCounts = candidates.groupingBy { it.id }.eachCount()
+        val eligible = candidates.mapIndexedNotNull { index, candidate ->
+            candidate.id.takeIf { id ->
+                idCounts[id] == 1 && AGENT_CANDIDATE.matches(id) && rows[index]["has_cover"] == JsonPrimitive(true)
+            }
+        }.toSet()
+        val links = candidates.mapIndexedNotNull { index, candidate ->
+            val hint = rows[index]["original_cover_candidate_id"] as? JsonPrimitive
+            if (candidate.id in eligible && hint?.isString == true && hint.content in eligible) {
+                candidate.id to hint.content
+            } else null
+        }.toMap()
+        val linked = candidates.map { candidate ->
+            val original = links[candidate.id]
+            if (original != null && original !in links && candidate.id !in links.values) {
+                candidate.copy(originalCoverCandidateId = original)
+            } else candidate
+        }
+        return InternetMusicSearch(searchId, linked, complete)
     }
 
     suspend fun selectInternetMusic(searchId: String, candidateId: String): InternetMusicAcquisition = decodeMusicAcquisition(
@@ -388,6 +504,10 @@ class ServerFeatureRepository(
     suspend fun finishArtistWelcome(selected: List<String>, requireMinimum: Boolean) {
         musicPost("/artist-onboarding/finish", WelcomeArtist.choices(selected, requireMinimum))
     }
+
+    internal suspend fun playlistThemes(titles: JsonObject): JsonObject =
+        musicPost("/artist-onboarding/playlist-themes", buildJsonObject { put("titles", titles) })
+            .getValue("playlists").jsonObject
 
     internal suspend fun wheelProfile(): JsonObject = try {
         authorized(Request.Builder().url("$apiBaseUrl/artist-onboarding/wheel-profile").get().build()).jsonObject
@@ -577,8 +697,9 @@ class ServerFeatureRepository(
     internal suspend fun discoveryArtistIdentity(name: String): String? {
         val url = "$apiBaseUrl/music/discovery/artist-identity".toHttpUrl().newBuilder()
             .addQueryParameter("name", name.take(500)).build()
-        return authorized(Request.Builder().url(url).get().build()).jsonObject
-            .optionalString("artist_mbid", UUID_TEXT_LENGTH)?.let(::catalogueUuid)
+        val response = authorized(Request.Builder().url(url).get().build()).jsonObject
+        check("artist_mbid" in response) { "SERVER_RESPONSE_INVALID" }
+        return response.optionalString("artist_mbid", UUID_TEXT_LENGTH)?.let(::catalogueUuid)
     }
 
     override suspend fun discoveryArtistReleases(id: String, limit: Int, offset: Int): InternetMetadataDiscoveryPage =
@@ -626,11 +747,13 @@ class ServerFeatureRepository(
         }
     }
 
-    suspend fun catalogDownloadPreview(operation: String, kind: String, id: String, alternatives: Boolean): JsonObject {
+    suspend fun catalogDownloadPreview(operation: String, kind: String, id: String, alternatives: Boolean,
+        deepCheck: Boolean = false): JsonObject {
         catalogueUuid(operation)
         catalogueUuid(id)
         return musicPost("/music/discovery/downloads/preview", buildJsonObject {
             put("operation_id", operation); put("target_kind", kind); put("entity_id", id); put("alternatives", alternatives)
+            if (deepCheck) put("deep_check", true)
         })
     }
 
@@ -642,6 +765,47 @@ class ServerFeatureRepository(
             "start", "advance", "pause", "resume", "cancel" -> musicPost("$path/$action", buildJsonObject {})
             else -> error("Unknown catalogue operation")
         }
+    }
+
+    internal suspend fun artistSubscription(
+        artist: String, subscribe: Boolean? = null, expected: String? = null,
+    ): String? {
+        val id = catalogueUuid(artist)
+        val request = Request.Builder().url("$apiBaseUrl/music/discovery/artist-subscriptions/$id")
+        if (subscribe != null) {
+            val command = buildJsonObject {
+                put("subscribed", subscribe)
+                if (!subscribe) put("expected", catalogueUuid(requireNotNull(expected)))
+            }
+            request.put(command.toString().toRequestBody(JSON_MEDIA_TYPE))
+        }
+        val response = authorized(request.build()).jsonObject
+        require(response.getValue("artist_mbid") == JsonPrimitive(id))
+        val current = response.getValue("subscription_id")
+        val version = if (current == JsonNull) null else catalogueUuid(current.jsonPrimitive.content)
+        require(subscribe == null || subscribe == (version != null))
+        return version
+    }
+
+    internal suspend fun subscribedArtists(): List<String> {
+        val result = mutableListOf<String>()
+        var after: String? = null
+        do {
+            val url = "$apiBaseUrl/music/discovery/artist-subscriptions".toHttpUrl().newBuilder()
+            after?.let { url.addQueryParameter("after", it) }
+            val response = authorized(Request.Builder().url(url.build()).build()).jsonObject
+            val page = response.getValue("artists").jsonArray
+            require(page.size <= 100)
+            for (entry in page) {
+                val id = catalogueUuid(entry.jsonPrimitive.content)
+                require(id > result.lastOrNull().orEmpty())
+                result.add(id)
+            }
+            val cursor = response.getValue("next")
+            after = if (cursor == JsonNull) null else catalogueUuid(cursor.jsonPrimitive.content)
+            require(after == null || (page.size == 100 && after == result.last()))
+        } while (after != null)
+        return result
     }
 
     suspend fun artistOverview(artistId: String, baseline: String?): JsonObject {
@@ -902,15 +1066,43 @@ class ServerFeatureRepository(
         )
     }
 
-    suspend fun appendVaultUpload(
+    internal suspend fun openUploadAdmission(
+        context: android.content.Context,
+        binding: String,
+        intentId: String,
+        uploadId: String,
+        onWait: () -> Unit,
+    ): VaultPlaybackAdmission.Lease? {
+        var rejected: Long? = null
+        while (true) {
+            beforeResourceRequest()
+            val access = if (rejected == null) sessionCredentials.access(profileId)
+                else sessionCredentials.refreshAfterRejection(profileId, rejected)
+            try {
+                return VaultPlaybackAdmission.openTransfer(
+                    context, profileId.value, serverRoot, binding, access.token.toString(StandardCharsets.UTF_8),
+                    VaultPlaybackAdmission.Purpose.UPLOAD_INTENT, intentId, uploadId, onWait,
+                )
+            } catch (error: VaultPlaybackAdmission.Rejected) {
+                if (error.status != 401 || rejected != null) throw ServerFeatureHttpException.from(error.status, null)
+                rejected = access.generation
+            } finally {
+                access.close()
+            }
+        }
+    }
+
+    internal suspend fun appendVaultUpload(
         uploadId: String,
         offset: Long,
         chunkIndex: Long,
         chunk: ByteArray,
+        admission: VaultPlaybackAdmission.Lease? = null,
+        freshConnection: Boolean = false,
     ): Long {
         requireUuidLike(uploadId)
         require(offset >= 0 && chunkIndex >= 0 && chunk.isNotEmpty() && chunk.size <= MAX_UPLOAD_CHUNK_BYTES)
-        return appendUpload(uploadId, offset, chunkIndex, chunk)
+        return appendUpload(uploadId, offset, chunkIndex, chunk, admission, freshConnection)
     }
 
     suspend fun completeVaultUpload(uploadId: String): VaultUploadResult {
@@ -1083,22 +1275,12 @@ class ServerFeatureRepository(
         excludedRecordingIds: List<String>? = null,
     ): ServerRecommendationResult {
         require(limit in 1..100)
-        suspend fun post(includeCalendar: Boolean): JsonObject = authorized(
+        // P11 has no wave_session capability. Keep the calendar on the device.
+        val root = authorized(
             Request.Builder().url("$apiBaseUrl/recommendations")
-                .post(recommendationBody(limit, wave, includeCalendar, excludedRecordingIds).toRequestBody(JSON_MEDIA_TYPE))
+                .post(recommendationBody(limit, wave, excludedRecordingIds).toRequestBody(JSON_MEDIA_TYPE))
                 .build(),
         ).jsonObject
-        val root = if (excludedRecordingIds != null) {
-            post(includeCalendar = false)
-        } else {
-            try {
-                post(includeCalendar = true)
-            } catch (error: ServerFeatureHttpException) {
-                if (wave == null || error.status != 422) throw error
-                // Pre-pilot P11 accepts the same context, seed and limit in its original request shape.
-                post(includeCalendar = false)
-            }
-        }
         if (wave != null) {
             val requestId = root.requiredString("recommendation_request_id", UUID_TEXT_LENGTH)
             require(root.requiredArray("items", limit).all {
@@ -1109,14 +1291,13 @@ class ServerFeatureRepository(
     }
 
     private fun recommendationBody(
-        limit: Int, wave: PersonalWaveSession? = null, includeCalendar: Boolean = true,
+        limit: Int, wave: PersonalWaveSession? = null,
         excludedRecordingIds: List<String>? = null,
     ): String = buildJsonObject {
         put("context", wave?.mode ?: "GENERAL")
-        if (wave != null && includeCalendar) put("wave_session", wave.requestContext())
         put("limit", limit)
         put("exploration", 0.2)
-        put("seed", wave?.id?.value?.hashCode() ?: 0)
+        put("seed", wave?.seed ?: 0)
         put("pipeline_key", "cpu-baseline")
         put("pipeline_version", JsonNull)
         put("shadow", false)
@@ -1241,6 +1422,8 @@ class ServerFeatureRepository(
         offset: Long,
         chunkIndex: Long,
         chunk: ByteArray,
+        admission: VaultPlaybackAdmission.Lease?,
+        freshConnection: Boolean,
     ): Long {
         val result = authorizedRaw(
             Request.Builder()
@@ -1248,9 +1431,11 @@ class ServerFeatureRepository(
                 .header("Upload-Offset", offset.toString())
                 .header("Upload-Chunk-Index", chunkIndex.toString())
                 .header("X-Chunk-SHA256", sha256(chunk))
+                .apply { admission?.headers?.forEach { (key, value) -> header(key, value) } }
                 .patch(chunk.toRequestBody(OFFSET_MEDIA_TYPE))
                 .build(),
             expectBody = false,
+            requestClient = if (freshConnection) freshChunkClient else uploadChunkClient,
         )
         return result.headers.entries
             .firstOrNull { (name, _) -> name.equals("Upload-Offset", ignoreCase = true) }
@@ -1306,18 +1491,22 @@ class ServerFeatureRepository(
         expectBody: Boolean,
         binary: Boolean = false,
         requestClient: OkHttpClient = client,
+        onSuccess: ((okhttp3.ResponseBody) -> Unit)? = null,
     ): HttpResult =
         withContext(Dispatchers.IO) {
+            if (onSuccess != null) SearchTiming.mark("check")
             beforeResourceRequest()
+            if (onSuccess != null) SearchTiming.mark("credentials")
             var access = sessionCredentials.access(profileId)
+            if (onSuccess != null) SearchTiming.mark("access")
             try {
-                var result = executeOnce(requestClient, request, access, expectBody, binary)
+                var result = executeOnce(requestClient, request, access, expectBody, binary, onSuccess)
                 if (result.status == 401) {
                     val rejectedGeneration = access.generation
                     access.close()
                     beforeResourceRequest()
                     access = sessionCredentials.refreshAfterRejection(profileId, rejectedGeneration)
-                    result = executeOnce(requestClient, request, access, expectBody, binary)
+                    result = executeOnce(requestClient, request, access, expectBody, binary, onSuccess)
                 }
                 if (result.status == 401 || result.status == 403) throw SessionRequiredException()
                 if (result.status !in 200..299) throw ServerFeatureHttpException.from(result.status, result.body,
@@ -1334,15 +1523,18 @@ class ServerFeatureRepository(
         access: SessionAccess,
         expectBody: Boolean,
         binary: Boolean,
+        onSuccess: ((okhttp3.ResponseBody) -> Unit)?,
     ): HttpResult {
         val authorized = request.newBuilder()
             .header("Authorization", "Bearer ${access.token.toString(StandardCharsets.UTF_8)}")
             .header("Cache-Control", "no-store")
             .build()
         suspend fun read() = requestClient.newCall(authorized).readCancellable { response ->
+            if (response.isSuccessful) onSuccess?.invoke(response.body)
             HttpResult(
                 response.code,
-                if (expectBody && !binary) response.body.readBoundedUtf8(MAX_RESPONSE_BYTES) else null,
+                if ((expectBody || onSuccess != null && !response.isSuccessful) && !binary)
+                    response.body.readBoundedUtf8(MAX_RESPONSE_BYTES) else null,
                 response.headers.toMap(),
                 if (expectBody && binary) response.body.readBoundedBytes(MAX_RESPONSE_BYTES) else null,
             )
@@ -1445,12 +1637,11 @@ class ServerFeatureRepository(
 
     private companion object {
         val REQUEST_TIMEOUT = Duration.ofSeconds(45)
-        // Per-request credentials stay on the request. Connections can span repository instances.
-        val sharedClient = OkHttpClient.Builder().callTimeout(REQUEST_TIMEOUT).build()
         val JSON_MEDIA_TYPE = "application/json".toMediaType()
         val OFFSET_MEDIA_TYPE = "application/offset+octet-stream".toMediaType()
         val UUID_REGEX = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
         val SHA256_REGEX = Regex("[0-9a-f]{64}")
+        val AGENT_CANDIDATE = Regex("agent-[0-9a-f]{32}")
         const val UUID_TEXT_LENGTH = 36
         const val MAX_SHORT_TEXT = 200
         const val MAX_DISPLAY_TEXT = 4_096

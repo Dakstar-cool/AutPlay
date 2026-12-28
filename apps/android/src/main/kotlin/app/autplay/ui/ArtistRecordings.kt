@@ -12,6 +12,10 @@ import app.autplay.application.artist.ArtistLocalTarget
 import app.autplay.application.importing.LEGACY_PROFILE_ID
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.local.dao.ArtistPlaybackRef
+import app.autplay.data.local.dao.ArtistPlaybackSource
+import app.autplay.download.MediaDownloadComponents
+import androidx.media3.exoplayer.offline.Download
+import java.io.IOException
 import app.autplay.networkAvailability
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.Dispatchers
@@ -91,6 +95,24 @@ internal fun artistPlaybackTrackIds(
     }.distinctBy { it.mbid ?: it.trackId }.sortedByDescending { it.downloaded }.map { it.trackId }
 }
 
+internal fun availableArtistRefs(sources: List<ArtistPlaybackSource>, completed: Set<String>): List<ArtistPlaybackRef> =
+    sources.groupBy { it.trackId }.mapNotNull { (id, copies) ->
+        val downloaded = copies.any { it.downloadId in completed }
+        if (downloaded || copies.any { it.fallback }) ArtistPlaybackRef(id, copies.first().mbid, downloaded) else null
+    }
+
+// A completed Room intent can outlive a removed Media3 file. Check the index
+// once per change, before choosing among equivalent copies of the recording.
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun completedDownloads(context: Context): Set<String> = try {
+    val index = MediaDownloadComponents.get(context).downloadManager.downloadIndex
+    index.getDownloads(Download.STATE_COMPLETED).use { cursor ->
+        buildSet { while (cursor.moveToNext()) add(cursor.download.request.id) }
+    }
+} catch (_: IOException) {
+    emptySet()
+}
+
 @Composable
 internal fun rememberArtistPlaybackTracks(context: Context, binding: ClientEventBinding?, state: CoreProductDetailUiState): List<String> {
     val network = remember(context) { context.getSystemService(ConnectivityManager::class.java) }
@@ -113,7 +135,11 @@ internal fun rememberArtistPlaybackTracks(context: Context, binding: ClientEvent
                 dao.artistPlaybackRefs(profile, refs.getOrElse(i) { emptyList() }, knownMbids.getOrElse(i) { emptyList() }, vault)
             }
             if (sources.isEmpty()) flowOf(emptyList())
-            else combine(sources) { pages -> pages.flatMap { it } }.flowOn(Dispatchers.Default)
+            else combine(sources) { pages ->
+                val candidates = pages.flatMap { it }
+                val completed = if (candidates.any { it.downloadId != null }) completedDownloads(context) else emptySet()
+                availableArtistRefs(candidates, completed)
+            }.flowOn(Dispatchers.IO)
         }.collectAsState(initial = emptyList()).value
     }
     return remember(rows, available, state.publicCounts) { artistPlaybackTrackIds(rows, available, state.publicCounts) }

@@ -1,0 +1,39 @@
+# Optional host unit. Requires systemd >= 253, pre-provisioned dedicated leaves,
+# a confirmed service-to-group mapping and group write to stream/cpu.max only.
+# Add the metadata-worker OpenFile in a drop-in when enabled. See design notes.
+[Unit]
+Description=AutPlay Sona quota supervisor
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=autplay-dispatch
+Group=autplay-dispatch
+Environment=AUTPLAY_DATABASE_URL_FILE=%d/database-url
+LoadCredential=database-url:/etc/autplay/dispatch-database-url
+OpenFile=/sys/fs/cgroup/autplay/stream:stream:read-only
+OpenFile=/sys/fs/cgroup/autplay/api:api:read-only
+OpenFile=/sys/fs/cgroup/autplay/mobile-api:mobile-api:read-only
+OpenFile=/sys/fs/cgroup/autplay/worker-cpu:worker-cpu:read-only
+OpenFile=/sys/fs/cgroup/autplay/music-worker:music-worker:read-only
+OpenFile=/sys/fs/cgroup/autplay/collection-worker:collection-worker:read-only
+ExecStart=/opt/autplay/.venv/bin/python -I -B -m autplay.entrypoints.dispatch supervise --systemd
+Restart=always
+RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

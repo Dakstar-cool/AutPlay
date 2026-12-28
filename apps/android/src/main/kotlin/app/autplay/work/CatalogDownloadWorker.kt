@@ -55,10 +55,12 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                 return downloadFiles(binding, server, id, summary.unavailable, resultOperation = operation)
             }
             if (kind == "library_artist") return Result.failure()
+            val observeOnly = inputData.getBoolean("observeCancellation", false) ||
+                (kind == "artist" && batches.artistPhase(operation) == "cancelling")
             var state = try {
                 server.catalogDownload(operation, "status")
             } catch (failure: ServerFeatureHttpException) {
-                if (failure.errorCode != "catalog_download_missing") throw failure
+                if (observeOnly || failure.errorCode != "catalog_download_missing") throw failure
                 val name = inputData.getString("artist_name")
                 val target = if (name == null) id else {
                     val ranking = server.artistRanking(id, name, inputData.getString("country"), inputData.getString("note"))
@@ -66,12 +68,16 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                         ?: return Result.failure(workDataOf("error" to "catalog_artist_unresolved"))
                 }
                 checkBinding(binding)
-                server.catalogDownloadPreview(operation, kind, target, inputData.getBoolean("alternatives", false))
+                server.catalogDownloadPreview(operation, kind, target, inputData.getBoolean("alternatives", false),
+                    deepCheck = inputData.getBoolean("deepCheck", false))
             }
             val startedAt = SystemClock.elapsedRealtime()
             while (advances < 45 && SystemClock.elapsedRealtime() - startedAt < 360_000L) {
                 val progress = CatalogDownloadProgress.from(state)
                 if (progress != null && progress != lastProgress) {
+                    if (start && progress.phase !in setOf("complete", "cancelled")) {
+                        batches.rememberProgress(operation, progress.checkpoint())
+                    }
                     setProgress(progress.asData())
                     lastProgress = progress
                 }
@@ -79,6 +85,10 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                 if (phase == "paused" || phase == "cancelled") {
                     if (kind == "artist") batches.setArtistPhase(operation, phase)
                     return Result.success(progress?.asData() ?: Data.EMPTY)
+                }
+                if (phase == "cancelling" || observeOnly) {
+                    if (kind == "artist") batches.setArtistPhase(operation, "cancelling")
+                    return continueOperation(operation, start, progress, delaySeconds = 30)
                 }
                 val retryAfter = progress?.retryAfterSeconds ?: 0
                 if (retryAfter > 15) return continueOperation(operation, start, lastProgress, retryAfter.toLong())
@@ -98,7 +108,7 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                                 if (summary.saved > 0 && batches.phoneRequested(operation)) {
                                     enqueuePhone(applicationContext, profile.value, user.value, operation, catalogue = true).await()
                                 }
-                                Result.success()
+                                Result.success(summary.asData())
                             } else downloadFiles(binding, server, operation, summary.unavailable)
                             AutPlayRuntime.database(applicationContext).catalogProjectionDao()
                                 .expireVaultPages(profile.value, "${user.value}:RELEASE:")
@@ -111,7 +121,7 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
                     "downloading" -> if (retryAfter == 0 && state["counts"]?.jsonObject?.get("available")?.jsonPrimitive?.int == 0) delay(4_000)
                 }
                 if (applicationNonSecretSettingsStore(applicationContext).settings.first().let {
-                    it.activeServerProfileId != profile || it.activeUserId != user
+                    it.activeServerProfileId != profile || it.activeUserId != user || it.deviceId != device
                 }) return Result.failure()
                 state = server.catalogDownload(operation, "advance")
                 advances++
@@ -294,6 +304,14 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
             .setInputData(data)
             .setBackoffCriteria(BackoffPolicy.LINEAR, Duration.ofSeconds(30))
 
+        internal fun observeCancellation(context: Context, profile: String, user: String,
+                                         operation: String, artist: String): Operation {
+            val data = workDataOf("profile" to profile, "user" to user, "operation" to operation,
+                "kind" to "artist", "id" to artist, "start" to true, "observeCancellation" to true)
+            return WorkManager.getInstance(context).enqueueUniqueWork(workName(operation, true),
+                ExistingWorkPolicy.REPLACE, request(data).build())
+        }
+
         internal fun enqueuePhone(context: Context, profile: String, user: String, vaultOperation: String, catalogue: Boolean): Operation {
             val operation = CollectionDownloadStore(context).phoneOperation(vaultOperation)
             val kind = if (catalogue) "catalog_phone" else "library_phone"
@@ -302,10 +320,10 @@ class CatalogDownloadWorker(context: Context, parameters: WorkerParameters) : Co
 
         fun enqueue(context: Context, profile: String, user: String, operation: String, kind: String, id: String,
                     alternatives: Boolean, start: Boolean, resolveArtist: app.autplay.application.artist.ArtistSummary? = null,
-                    vaultStage: Boolean = false): Operation {
+                    vaultStage: Boolean = false, deepCheck: Boolean = false): Operation {
             val data = workDataOf("profile" to profile, "user" to user, "operation" to operation,
                 "kind" to kind, "id" to id, "alternatives" to alternatives, "start" to start, "vaultStage" to vaultStage,
-                "artist_name" to resolveArtist?.name, "country" to resolveArtist?.countryCode, "note" to resolveArtist?.disambiguation)
+                "deepCheck" to deepCheck, "artist_name" to resolveArtist?.name, "country" to resolveArtist?.countryCode, "note" to resolveArtist?.disambiguation)
             val manager = WorkManager.getInstance(context)
             val download = manager.enqueueUniqueWork(workName(operation, start), ExistingWorkPolicy.KEEP, request(data).build())
             if (start && kind == "artist") {

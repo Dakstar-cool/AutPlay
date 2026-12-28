@@ -20,21 +20,21 @@ internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String
     val counts = if (versions.values.any { it.kind != null }) variationSkips(profile, now)
         .filter { it.surface == surface }.associateBy { it.kind } else emptyMap()
     val pending = versions.values.filter { it.alternate }.mapNotNull { it.song }.toMutableSet()
+    // Keep scanning for a second owner of a matching name, including later pages.
+    val textSongs = pending.filterIsInstance<WaveSongKey>().toSet()
+    pending.removeAll(textSongs)
     val unlocked = mutableSetOf<WaveOrigin>()
     val likedSources = mutableListOf<WaveRecordingRow>()
     var after = ""
-    while (pending.isNotEmpty()) {
+    while (pending.isNotEmpty() || textSongs.isNotEmpty()) {
         val page = likedWaveRecordings(profile, after, 200)
         for (row in page) {
             val liked = waveVersion(row)
             if (liked.alternate) continue
-            for (key in listOfNotNull(liked.song, liked.performance, row.recordingMbid?.let(::MusicBrainzRecording),
-                liked.performance?.work?.let(::MusicBrainzWork))) {
-                if (pending.remove(key)) {
-                    unlocked.add(key)
-                    likedSources.add(row)
-                }
-            }
+            val matches = listOfNotNull(liked.performance, row.recordingMbid?.let(::MusicBrainzRecording),
+                liked.performance?.work?.let(::MusicBrainzWork)).filter { pending.remove(it) }
+            unlocked.addAll(matches)
+            if (matches.isNotEmpty() || liked.song in textSongs) likedSources.add(row)
         }
         if (page.size < 200) break
         after = page.last().refId
@@ -47,6 +47,11 @@ internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String
         if (page.size < 200) break
         after = page.last().recording.refId
     } while (true)
+    val identities = WaveArtistIdentities(rows.values + queued + likedSources + history.map { it.recording })
+    for (row in likedSources) {
+        val liked = waveVersion(row)
+        if (liked.song in textSongs) identities.song(row, liked)?.let(unlocked::add)
+    }
     val eligible = ids.distinct().mapNotNull { id ->
         val version = versions[id] ?: return@mapNotNull null
         val row = rows.getValue(id)
@@ -54,7 +59,7 @@ internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String
         if (reduce && !retainedVariation(row.catalogRecordingId ?: id, now)) return@mapNotNull null
         // A server-confirmed relationship can arrive in a pack before metadata sync reaches this phone.
         if (row.catalogRecordingId in confirmedVariationRecordings && row.performanceRole !in variationRoles) return@mapNotNull null
-        row.takeIf { !version.alternate || version.song in unlocked }
+        row.takeIf { !version.alternate || identities.song(row, version) in unlocked }
     }
     if (!wave) return selectSongs(eligible, history.map { it.recording } + queued, false, likedSources)
     val favoriteCandidates = eligible.filter { row ->
@@ -70,10 +75,15 @@ internal suspend fun LibraryDao.selectSongRefs(profile: String, ids: List<String
     val crowded = generalWave && eligible.mapNotNull { artists[it.refId] }
         .groupingBy { it }.eachCount().values.any { it > 2 }
     val policy = WaveRepeatPolicy(history.map { it.recording to it.lastPlayedAtMs }, favorites, now, queueSize,
-        balanceArtists || crowded, artists)
+        balanceArtists || crowded, artists, allowRecentFallback = generalWave)
     val selected = selectSongs(eligible, queued, true, likedSources, repeatPolicy = policy)
-    if (!generalWave || selected.size <= WAVE_PREVIEW_SIZE || history.isEmpty()) return selected
-    val cooldown = recentArtistRun(recentWaveListens(profile, now - WAVE_DAY_MS, now), artists, now) ?: return selected
+    if (!generalWave || selected.size <= WAVE_PREVIEW_SIZE) return selected
+    // Keep an imbalanced local sample provisional. The next refill can see
+    // newly available alternatives instead of committing the entire tail.
+    val batch = if (balanceArtists && selected.mapNotNull(artists::get).groupingBy { it }
+            .eachCount().values.any { it * 2 > selected.size + 1 }) selected.take(WAVE_PREVIEW_SIZE) else selected
+    if (history.isEmpty()) return batch
+    val cooldown = recentArtistRun(recentWaveListens(profile, now - WAVE_DAY_MS, now), artists, now) ?: return batch
     val reserved = favorites + versions.filterValues { it.alternate }.keys
-    return cooldown.space(selected, artists, reserved, queued.lastOrNull()?.let { artists[it.refId] })
+    return cooldown.space(selected, artists, reserved, queued.lastOrNull()?.let { artists[it.refId] }).take(batch.size)
 }

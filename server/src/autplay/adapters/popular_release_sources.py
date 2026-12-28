@@ -1,4 +1,4 @@
-"""Seven independent catalogue adapters. Feed position is a rank only for actual charts."""
+"""Independent metadata adapters. Feed position is a rank only for actual charts."""
 
 from __future__ import annotations
 
@@ -14,9 +14,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID
 
+from autplay.adapters.public_charts import chart_tracks
 from autplay.adapters.release_source_http import ReleaseHttp, ReleaseSourceError
 from autplay.domain.music_discovery import source_title
 from autplay.domain.popular_releases import (
+    PUBLIC_CHARTS,
     RELEASE_SOURCES,
     ReleasePolicy,
     ReleaseSignal,
@@ -175,6 +177,10 @@ def youtube_recording_links(document: dict[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(ids))[:25]
 
 
+class _ExpansionCooldown(ReleaseSourceError):
+    """MusicBrainz requested a delay while expanding a ListenBrainz release."""
+
+
 class PopularReleaseSources:
     def __init__(
         self,
@@ -190,22 +196,43 @@ class PopularReleaseSources:
 
     def scan(self, today: date) -> ReleaseScan:
         result = ReleaseScan()
+        musicbrainz_cooldown: str | None = None
         for source in RELEASE_SOURCES:
             if source not in self.policy.sources:
                 result.sources[source] = {"state": "disabled", "observed": 0}
+                continue
+            if source == "musicbrainz" and musicbrainz_cooldown is not None:
+                # The weekly feed already observed Retry-After on the same host.
                 continue
             before = len(result.tracks)
             try:
                 if source in self.credentials.errors:
                     raise ReleaseSourceError(self.credentials.errors[source])
-                reader = getattr(self, source)
-                for track in reader(today):
-                    result.tracks.append(track)
+                if source in PUBLIC_CHARTS:
+                    chart = getattr(self.http, "chart", None)
+                    if chart is None:
+                        raise ReleaseSourceError("endpoint_unavailable")
+                    result.tracks.extend(
+                        chart_tracks(source, chart(source), self.policy.source_limit)
+                    )
+                else:
+                    reader = getattr(self, source)
+                    for track in reader(today):
+                        result.tracks.append(track)
                 count = len(result.tracks) - before
                 result.sources[source] = {"state": "ok" if count else "empty", "observed": count}
             except ReleaseSourceError as error:
                 count = len(result.tracks) - before
-                result.sources[source] = {
+                failed = source
+                if isinstance(error, _ExpansionCooldown):
+                    result.sources[source] = {"state": "partial", "observed": count}
+                    failed, count = "musicbrainz", 0
+                if failed == "musicbrainz" and error.code in {
+                    "rate_limited",
+                    "temporarily_unavailable",
+                }:
+                    musicbrainz_cooldown = error.code
+                result.sources[failed] = {
                     "state": "partial" if count else error.code,
                     "observed": count,
                     "error": error.code,
@@ -219,7 +246,7 @@ class PopularReleaseSources:
                 }
         result.tracks = merge_tracks(result.tracks)
         enriched, attempted = [], 0
-        enrichment_error = None
+        enrichment_error = musicbrainz_cooldown
         for track in result.tracks:
             # Never look up obvious old/future chart entries or unranked catalogue bulk.
             released = track.first_released_on or track.released_on
@@ -415,11 +442,16 @@ class PopularReleaseSources:
                 if not identity or identity in inspected:
                     continue
                 inspected.add(identity)
-                detail = self.get(
-                    "https://musicbrainz.org/ws/2/release/" + identity,
-                    inc="recordings+artist-credits",
-                    fmt="json",
-                )
+                try:
+                    detail = self.get(
+                        "https://musicbrainz.org/ws/2/release/" + identity,
+                        inc="recordings+artist-credits",
+                        fmt="json",
+                    )
+                except ReleaseSourceError as error:
+                    if error.code not in {"rate_limited", "temporarily_unavailable"}:
+                        raise
+                    raise _ExpansionCooldown(error.code, retry_after=error.retry_after) from error
                 for medium in items(detail, "media"):
                     for row in items(medium, "tracks"):
                         if remaining <= 0:

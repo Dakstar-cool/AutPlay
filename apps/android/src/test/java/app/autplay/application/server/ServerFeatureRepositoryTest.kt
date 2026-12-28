@@ -6,6 +6,7 @@ import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
 import app.autplay.domain.ServerProfileId
 import app.autplay.playback.PlaybackNetworkPriority
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
@@ -19,12 +20,69 @@ import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ServerFeatureRepositoryTest {
+    @Test
+    fun artistSubscriptionHasAnIndependentAuthenticatedIdentity() = runBlocking {
+        MockWebServer().use { server ->
+            val off = """{"artist_mbid":"$DISCOVERY_ARTIST","subscription_id":null}"""
+            val on = """{"artist_mbid":"$DISCOVERY_ARTIST","subscription_id":"$DECISION"}"""
+            for (body in listOf(off, on, on, off, on.replace(DISCOVERY_ARTIST, DECISION))) {
+                server.enqueue(MockResponse().setBody(body))
+            }
+            server.start()
+            val one = repository(server, MutableStore("first".toByteArray()))
+            val two = repository(server, MutableStore("second".toByteArray()))
+            assertNull(one.artistSubscription(DISCOVERY_ARTIST))
+            assertEquals(DECISION, one.artistSubscription(DISCOVERY_ARTIST, true))
+            assertEquals(DECISION, two.artistSubscription(DISCOVERY_ARTIST))
+            assertNull(two.artistSubscription(DISCOVERY_ARTIST, false, DECISION))
+            assertTrue(runCatching { one.artistSubscription(DISCOVERY_ARTIST) }.isFailure)
+            val requests = List(5) { server.takeRequest() }
+            assertTrue(requests.all { it.path == "/api/v1/music/discovery/artist-subscriptions/$DISCOVERY_ARTIST" })
+            assertEquals(listOf("GET","PUT","GET","PUT","GET"), requests.map { it.method })
+            assertEquals("Bearer second", requests[2].getHeader("Authorization"))
+            assertEquals("""{"subscribed":true}""", requests[1].body.readUtf8())
+            assertEquals("""{"subscribed":false,"expected":"$DECISION"}""", requests[3].body.readUtf8())
+        }
+    }
+
+    @Test
+    fun subscriptionsFollowCursorBeyondFirstHundred() = runBlocking {
+        MockWebServer().use { server ->
+            val ids = (1..101).map { java.util.UUID(0, it.toLong()).toString() }
+            val items = ids.take(100).joinToString(",") { "\"$it\"" }
+            server.enqueue(MockResponse().setBody("""{"artists":[$items],"next":"${ids[99]}"}"""))
+            server.enqueue(MockResponse().setBody("""{"artists":["${ids.last()}"],"next":null}"""))
+            server.start()
+            val result = repository(server, MutableStore("access".toByteArray())).subscribedArtists()
+            assertEquals(ids, result)
+            server.takeRequest()
+            assertTrue(server.takeRequest().path!!.endsWith("?after=${ids[99]}"))
+        }
+    }
+
+    @Test
+    fun lostChunkReplyReturnsControlBeforeTheSameAudioCanBeSentAgain() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+            server.enqueue(MockResponse().setResponseCode(204).setHeader("Upload-Offset", "3"))
+            server.start()
+            val repository = repository(server, MutableStore("access".toByteArray()))
+            val error = runCatching { repository.appendVaultUpload(UPLOAD, 0, 0, byteArrayOf(1, 2, 3)) }.exceptionOrNull()
+            assertTrue(error is IOException)
+            assertEquals(1, server.requestCount)
+            val request = server.takeRequest()
+            assertEquals("PATCH", request.method)
+            assertEquals(3L, request.bodySize)
+        }
+    }
+
     @Test
     fun artistLookupSendsOnlyTheNameAndKeepsHomonymsSeparate() = runBlocking {
         MockWebServer().use { server ->
@@ -266,42 +324,56 @@ class ServerFeatureRepositoryTest {
     }
 
     @Test
-    fun olderP11ReceivesTheSameModeAndSeedWithoutTheNewCalendarFields() = runBlocking {
-        val server = MockWebServer()
-        server.enqueue(MockResponse().setResponseCode(422))
-        server.enqueue(MockResponse().setBody(recommendationJson()))
-        server.start()
-        try {
+    fun invalidRankingIsNotRetriedWithoutCalendar() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(422).setBody("""{"detail":[{"loc":["body","limit"]}]}"""))
+            server.enqueue(MockResponse().setBody(recommendationJson()))
+            server.start()
             val wave = app.autplay.application.recommendation.PersonalWaveSession.start("WORK")
-            repository(server, MutableStore("access".toByteArray())).recommendations(wave = wave)
-            fun body() = kotlinx.serialization.json.Json.parseToJsonElement(server.takeRequest().body.readUtf8())
-                as kotlinx.serialization.json.JsonObject
-            val first = body()
-            assertEquals(wave.requestContext(), first["wave_session"])
-            assertEquals(first - "wave_session", body())
-        } finally {
-            server.shutdown()
+            val repo = repository(server, MutableStore("access".toByteArray()))
+            val failure = runCatching { repo.startWave(wave) }.exceptionOrNull()
+            assertEquals(422, (failure as ServerFeatureHttpException).status)
+            assertEquals(1, server.requestCount)
         }
     }
 
     @Test
-    fun personalWaveUsesTheFrozenLocalCalendarOnEveryRequest() = runBlocking {
-        val server = MockWebServer()
-        repeat(2) { server.enqueue(MockResponse().setBody(recommendationJson())) }
-        server.start()
-        try {
-            val repository = repository(server, MutableStore("access".toByteArray()))
+    fun waveStartPreparationRoomAndContinuationUseOneP11RequestEach() = runBlocking {
+        MockWebServer().use { server ->
+            repeat(4) { server.enqueue(MockResponse().setBody(recommendationJson())) }
+            server.start()
+            val repo = repository(server, MutableStore("access".toByteArray()))
             val wave = app.autplay.application.recommendation.PersonalWaveSession.start(
                 "SLEEP", java.time.LocalDateTime.parse("2026-11-15T23:59:00"),
-            )
-            repeat(2) { repository.recommendations(wave = wave) }
-            val actual = server.takeRequest().body.readUtf8()
-            assertEquals(actual, server.takeRequest().body.readUtf8())
-            val json = kotlinx.serialization.json.Json.parseToJsonElement(actual) as kotlinx.serialization.json.JsonObject
-            assertEquals(wave.requestContext(), json["wave_session"])
-            assertEquals(kotlinx.serialization.json.JsonPrimitive("SLEEP"), json["context"])
-        } finally {
-            server.shutdown()
+            ).copy(id = app.autplay.domain.LocalId("e3e70682-c209-4cac-a29f-6fbed82c07cd"))
+            val restored = requireNotNull(app.autplay.application.recommendation.PersonalWaveSession.restore(
+                wave.queueContext(null), null))
+            assertEquals(wave, restored)
+            assertEquals(-2040805797, restored.seed)
+            val room = app.autplay.application.recommendation.PersonalWaveSession.start("GENERAL")
+            val excluded = listOf("cd613e30-d8f1-4adf-91b7-584a2265b1f5")
+            withTimeout(4_000) {
+                repo.startWave(wave)
+                repo.startWave(restored)
+                repo.startWave(room)
+                repo.continueWave(restored, excluded)
+            }
+            assertEquals(4, server.requestCount)
+            fun posted() = server.takeRequest().let {
+                assertEquals("/api/v1/recommendations", it.path)
+                Json.parseToJsonElement(it.body.readUtf8()).jsonObject
+            }
+            val first = posted()
+            assertEquals(setOf("context", "limit", "exploration", "seed", "pipeline_key", "pipeline_version", "shadow"), first.keys)
+            assertEquals(kotlinx.serialization.json.JsonPrimitive("SLEEP"), first["context"])
+            assertEquals(kotlinx.serialization.json.JsonPrimitive(-2040805797), first["seed"])
+            assertEquals(first, posted())
+            val shared = posted()
+            assertEquals(first.keys, shared.keys)
+            assertEquals(kotlinx.serialization.json.JsonPrimitive("GENERAL"), shared["context"])
+            val next = posted()
+            assertEquals(first, next - "exclude_recording_ids")
+            assertEquals(Json.parseToJsonElement("""["${excluded.single()}"]"""), next["exclude_recording_ids"])
         }
     }
 

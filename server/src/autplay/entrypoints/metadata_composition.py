@@ -63,6 +63,7 @@ class MetadataWorkerRuntime:
                 repository,
                 self.work,
                 acoustid_key=settings.acoustid_client_key.get_secret_value(),
+                acoustid_user_key=settings.acoustid_user_key.get_secret_value(),
                 stop_requested=stop_requested,
             )
         except BaseException:

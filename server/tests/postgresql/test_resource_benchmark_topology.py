@@ -55,5 +55,14 @@ def test_only_matching_named_database_and_configured_v3_policy_can_start(
             }.items():
                 with pytest.raises(BenchmarkTopologyError, match="identity_or_policy_mismatch"):
                     require_benchmark_topology(settings, {**values, field: wrong})
+            for statement in (
+                "INSERT INTO alembic_version(version_num) VALUES ('unexpected_branch')",
+                "DELETE FROM alembic_version WHERE version_num!='unexpected_branch'",
+                "DELETE FROM alembic_version",
+            ):
+                with psycopg.connect(dsn) as db:
+                    db.execute(statement)
+                with pytest.raises(BenchmarkTopologyError, match="identity_or_policy_mismatch"):
+                    require_benchmark_topology(settings, values)
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))

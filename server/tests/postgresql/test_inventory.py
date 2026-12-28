@@ -12,10 +12,25 @@ from .schema_contract import (
     EXPECTED_FUNCTION_COUNT,
     EXPECTED_TABLE_COUNT,
     EXPECTED_TRIGGER_COUNT,
+    REFERENCE_SCHEMAS,
     parse_reference_names,
     snapshot_schema,
 )
 
+WAVE_RUNTIME_TABLES = frozenset(
+    {
+        ("wave", "room"),
+        ("wave", "member"),
+        ("wave", "invitation"),
+        ("wave", "queue_entry"),
+        ("wave", "command"),
+        ("wave", "preflight"),
+        ("wave", "timing_report"),
+    }
+)
+WAVE_RUNTIME_INDEXES = frozenset(
+    {"ix_wave_room_expiry", "ix_wave_member_presence", "ix_wave_preflight_room_recording"}
+)
 PORTABLE_TABLES = frozenset(
     {
         ("account", "portable_identity"),
@@ -223,6 +238,7 @@ S1D_TRIGGERS = frozenset(
         "trg_social_guest_account_retire",
         "trg_social_guest_device_retire",
         "trg_social_guest_user_session_retire",
+        "trg_social_guest_room_retire",
     }
 )
 PA2_TABLES = frozenset(
@@ -282,6 +298,8 @@ POST_0030_TABLES = frozenset(
         ("account", "account_quota_override"),
         ("account", "account_recovery_credential"),
         ("account", "account_recovery_operation"),
+        ("account", "dispatch_control"),
+        ("account", "dispatch_pending"),
         ("account", "internal_io_policy"),
         ("account", "quota_operation_receipt"),
         ("account", "resource_admission"),
@@ -398,6 +416,7 @@ POST_0030_FUNCTIONS = frozenset(
         "protect_upload_cleanup_owner",
         "protect_upload_maintenance_target",
         "queue_ingest_cleanup",
+        "verify_dispatch_commit",
     }
 )
 POST_0030_TRIGGERS = frozenset(
@@ -408,6 +427,7 @@ POST_0030_TRIGGERS = frozenset(
         "advance_training_cleanup_claim",
         "check_account_deletion",
         "check_deletion_account",
+        "dispatch_extra_commit",
         "finalized_ingest_upload_guard",
         "guard_catalog_actor_erasure",
         "guard_deletion_request",
@@ -502,9 +522,17 @@ def test_migrated_database_has_exact_named_inventory(
     assert len(table_names) == EXPECTED_TABLE_COUNT
     assert len(index_names) == EXPECTED_EXPLICIT_INDEX_COUNT
     assert len(function_names) == EXPECTED_FUNCTION_COUNT
-    # Trigger names are table-scoped and four names are intentionally reused;
+    # Trigger names are table-scoped and some names are intentionally reused;
     # the contract count covers catalog rows while the set below covers names.
     assert len(snapshot.triggers) == EXPECTED_TRIGGER_COUNT
+    assert {(row[0], row[1]) for row in snapshot.triggers if row[2] == "dispatch_extra_commit"} == {
+        ("account", "resource_admission"),
+        ("vault", "ingest_execution"),
+        ("vault", "ingest_cleanup_execution"),
+        ("vault", "provider_maintenance"),
+        ("library", "metadata_execution"),
+        ("ml", "training_execution"),
+    }
     assert table_names == (
         expected.tables
         | A1B_TABLES
@@ -518,6 +546,9 @@ def test_migrated_database_has_exact_named_inventory(
         | {
             ("ml", "sona_collection_window"),
             ("catalog", "browse_page"),
+            ("discovery", "artist_subscription"),
+            ("discovery", "follow_policy"),
+            ("discovery", "follow_addition"),
             ("discovery", "catalog_download"),
             ("importing", "collection_import"),
             ("discovery", "preservation_case"),
@@ -525,6 +556,9 @@ def test_migrated_database_has_exact_named_inventory(
             ("discovery", "preservation_run"),
             ("playlist", "shared_snapshot"),
             ("playlist", "imported_track_reference"),
+            ("playlist", "wave_analysis"),
+            ("wave", "answer"),
+            ("wave", "answer_receipt"),
             ("social", "friend_request_push_delivery"),
             ("account", "online_playback"),
         }
@@ -532,6 +566,7 @@ def test_migrated_database_has_exact_named_inventory(
         | PORTABLE_TABLES
         | NATIVE_CAPTURE_TABLES
         | DEVICE_V2_TABLES
+        | WAVE_RUNTIME_TABLES
     )
     assert index_names == (
         expected.indexes
@@ -545,10 +580,13 @@ def test_migrated_database_has_exact_named_inventory(
         | POST_0030_INDEXES
         | PORTABLE_INDEXES
         | NATIVE_CAPTURE_INDEXES
+        | WAVE_RUNTIME_INDEXES
         | {
+            "ix_wave_analysis_due",
             "self_pairing_v2_binding_commit",
             "ix_deletion_proof_user",
             "catalog_download_owner_idx",
+            "follow_addition_owner_time",
             "collection_import_owner_collection",
             "preservation_pending",
             "ix_friend_request_push_ready",
@@ -561,6 +599,7 @@ def test_migrated_database_has_exact_named_inventory(
         | R1B_FUNCTIONS
         | POST_0030_FUNCTIONS
         | DEVICE_V2_FUNCTIONS
+        | {"reset_wave_answers"}
     )
     assert trigger_names == (
         expected.triggers
@@ -572,6 +611,7 @@ def test_migrated_database_has_exact_named_inventory(
         | PORTABLE_TRIGGERS
         | NATIVE_CAPTURE_TRIGGERS
         | DEVICE_V2_TRIGGERS
+        | {"reset_wave_answers"}
     )
     assert ("importing", "match_candidate") not in table_names
     assert activation_count == 0
@@ -587,7 +627,13 @@ def test_migration_schema_has_no_unexplained_reference_ddl_drift(
     """Compare catalog structure from migrations and normative reference DDL."""
     database_harness.downgrade(database_name, "0019_m6_web_admin_runtime")
     with database_harness.connect(database_name) as migrated_connection:
-        migrated = snapshot_schema(migrated_connection)
+        # Wave was created by 0015 but is outside the frozen reference SQL.
+        # Verify its exact historical inventory independently of that comparison.
+        full = snapshot_schema(migrated_connection)
+        assert {row for row in full.tables if row[0] == "wave"} == WAVE_RUNTIME_TABLES
+        assert {row[1] for row in full.explicit_indexes if row[0] == "wave"} == WAVE_RUNTIME_INDEXES
+        assert not any(row[0] == "wave" for row in full.triggers)
+        migrated = snapshot_schema(migrated_connection, module_schemas=REFERENCE_SCHEMAS)
     with database_harness.connect(reference_database_name) as reference_connection:
         reference = snapshot_schema(reference_connection)
 

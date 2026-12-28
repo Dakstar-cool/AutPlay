@@ -8,6 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from multiprocessing import get_context
+from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -26,6 +27,7 @@ from autplay.adapters.postgresql.models.resource_admission import ResourceAdmiss
 from autplay.adapters.postgresql.resource_admission import (
     SqlAlchemyResourceAdmissionUnitOfWorkFactory,
 )
+from autplay.adapters.postgresql.resource_authority import ResourceAuthorityGate
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.application.music_library import MusicLibraryService
 from autplay.application.resource_admission import ResourceAdmissionService
@@ -39,6 +41,7 @@ from autplay.domain.resource_admission import (
     ResourceRequest,
 )
 from sqlalchemy import Engine, create_engine, func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 
@@ -198,6 +201,63 @@ def fence(status: AdmissionStatus) -> ActivationFence:
     result = status.operation.fence
     assert status.operation.state == AdmissionState.ACTIVE and result is not None
     return result
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("lock_rows", [False, True])
+def test_authority_matches_owner_and_takes_only_requested_locks(
+    admission: AdmissionHarness, legacy: bool, lock_rows: bool
+) -> None:
+    actor = admission.actor(legacy=legacy)
+    other = admission.actor()
+    now = datetime.now(UTC)
+    with admission.sessions.begin() as session:
+        lock_resource_admission(session)
+        gate = ResourceAuthorityGate(session, automatic_acquisition_enabled=False)
+        authority = gate.authenticate(actor, now, lock_rows=lock_rows)
+        assert authority.session_mode == ("LEGACY" if legacy else "V2")
+        assert authority.session_family_id == actor.session_id
+        assert authority.user_id == actor.user_id and authority.device_id == actor.device_id
+        for key, expected in (
+            (UserAccountRow.user_id, actor.user_id),
+            (DeviceRow.device_id, actor.device_id),
+            (UserSessionRow.session_id, actor.session_id),
+        ):
+            query = select(key).where(key == expected).with_for_update(nowait=True)
+            with admission.sessions() as contender:
+                if lock_rows:
+                    with pytest.raises(DBAPIError) as error:
+                        contender.scalar(query)
+                    assert getattr(error.value.orig, "sqlstate", None) == "55P03"
+                else:
+                    assert contender.scalar(query) == expected
+
+        for mismatch in (
+            replace(actor, user_id=other.user_id),
+            replace(actor, device_id=other.device_id),
+            replace(actor, session_id=other.session_id),
+        ):
+            with pytest.raises(ResourceAdmissionError):
+                gate.authenticate(mismatch, now, lock_rows=lock_rows)
+
+        # A session can expire while waiting for the authority rows.
+        with (
+            patch.object(gate, "_now", return_value=now + timedelta(days=100)),
+            pytest.raises(ResourceAdmissionError),
+        ):
+            gate.authenticate(actor, now, lock_rows=lock_rows)
+
+
+def test_factory_configures_admission_before_first_session() -> None:
+    sessions = Mock(spec=sessionmaker, side_effect=AssertionError("unexpected session"))
+    registry = ResourceAdmissionRow.registry
+    # Other tests may already have used the ORM in this process.
+    with patch.object(registry, "configure", wraps=registry.configure) as configure:
+        SqlAlchemyResourceAdmissionUnitOfWorkFactory(sessions)
+        configure.assert_called_once_with()
+    assert ResourceAdmissionRow.__mapper__.configured
+    SqlAlchemyResourceAdmissionUnitOfWorkFactory(sessions)
+    sessions.assert_not_called()
 
 
 def test_budget_required_then_exact_acquire_never_renews_and_binds_authority(

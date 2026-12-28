@@ -462,9 +462,11 @@ private class Reader(
         check(one("SELECT count(*)=0$cursors AND complete=0 AND source IN ('wave-activity-retry','like-date-retry')"))
         check(one("SELECT count(*)=0 FROM portable_account_scope s WHERE s.account_id=?1 AND (SELECT count(*)" +
             "$cursors AND complete=1 AND source IN ('local:'||s.profile_id||':LISTENING','local:'||s.profile_id||':PREFERENCE'," +
-            "'local:'||s.profile_id||':PLAYLIST','local:'||s.profile_id||':PLAYLIST_ENTRY','local:'||s.profile_id||':TASTE'))<>5"))
+            "'local:'||s.profile_id||':PLAYLIST','local:'||s.profile_id||':PLAYLIST_ENTRY'))<>4"))
         check(one("SELECT count(*)=0 FROM portable_account_record r WHERE r.account_id=?1 AND r.revision > coalesce(" +
-            "(SELECT uploaded_revision$cursors AND source=CASE WHEN r.kind='ARTIST_PREFERENCE' THEN 'artist-upload' ELSE 'upload' END),0)"))
+            "(SELECT uploaded_revision$cursors AND source=CASE WHEN r.kind='ARTIST_PREFERENCE' THEN 'artist-upload' " +
+            "WHEN r.kind='ARTIST_EXCLUSION' THEN 'exclusion-upload' " +
+            "WHEN r.kind IN ('MOMENT_LIST','MOMENT_ENTRY') THEN 'upload:moments_v1' ELSE 'upload' END),0)"))
         check(one("SELECT count(*)=0 FROM portable_listening_pending WHERE server_profile_id=?2 " +
             "AND created_at_ms >= (SELECT owner_since_ms$scoped)"))
         if (old.wave != null) verifyWave(old.wave, requireAddition = false)

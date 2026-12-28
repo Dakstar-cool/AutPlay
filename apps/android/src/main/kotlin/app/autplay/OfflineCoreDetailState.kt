@@ -34,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
@@ -44,6 +45,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val DETAIL_READ_TIMEOUT_MS = 8_000L
+private const val TRACK_REFRESH_INTERVAL_MS = 500L
 
 internal data class OfflineDetailRequestKey(
     val generation: Long,
@@ -226,7 +228,6 @@ internal class OfflineCoreDetailState(
         }
         var viewportJob: Job? = null
         suspend fun refresh() {
-            viewportJob?.cancelAndJoin()
             try {
                 val preview = if (playlist == null) {
                     val firstPage = readPlaylistPage { repository.playlistBrowse(target.stableId, profileId, completeOrder = false) }
@@ -238,6 +239,9 @@ internal class OfflineCoreDetailState(
                     repository.playlistBrowse(target.stableId, profileId, completeOrder = true,
                         viewport = playlistViewport.value, previewRows = preview?.rowsById.orEmpty())
                 }
+                // Continue serving scroll requests from the current order until its replacement is ready.
+                if (viewportJob?.isActive == true && current == playlist) return
+                viewportJob?.cancelAndJoin()
                 present(current)
                 if (current == null) return
                 viewportJob = launch { observePlaylistRows(repository, current, profileId, reportError, ::present) }
@@ -251,7 +255,14 @@ internal class OfflineCoreDetailState(
         // Opening the playlist must not wait for Room's invalidation observer to subscribe.
         // The observer's initial event then refreshes any updates made during the first read.
         refresh()
-        repository.playlistChanges().conflate().collect { refresh() }
+        repository.playlistChanges().conflate().collect { tables ->
+            refresh()
+            // An import invalidates all track references, even if none belongs to this playlist.
+            // Keep the first refresh immediate and conflate bursts without starving the final update.
+            if (tables.singleOrNull() == "user_track_ref" && playlist?.let { it.totalEntries > it.entries.size } == true) {
+                delay(TRACK_REFRESH_INTERVAL_MS)
+            }
+        }
     }
 
     private suspend fun readPlaylistPage(read: suspend () -> CorePlaylistDetail?): CorePlaylistDetail? {

@@ -1,0 +1,51 @@
+theme	tags	examples
+workout	workout|training|gym|тренировка|спортзал	Музыка для силовой тренировки в спортзале|Качалка, штанга и гантели|Треня в зале|Жим штанги лёжа|Gym workout lifting weights|Powerlifting and strength training
+running	running|run|бег|для бега	На пробежку, бежать марафон|Running and jogging
+sport	sport|sports|спорт	Спорт и соревнования|Sports competition
+dance	dance|танцы|для танцев	Потанцевать, танцпол|Dance all night
+party	party|вечеринка	Тусовка с друзьями, вечеринка|House party
+sleep	sleep|bedtime|сон|перед сном	Пора спать, засыпаю под музыку|Спокойной ночи, сладких снов|Falling asleep at bedtime
+meditation	meditation|meditative|медитация	Йога и медитация|Meditation and mindfulness
+focus	focus|concentration|концентрация|сосредоточиться	Сосредоточиться на учёбе или работе|Deep focus for studying and coding
+wake_up	wake up|пробуждение	Проснуться утром, будильник|Wake up in the morning
+evening	evening|вечер	Вечерние посиделки|Evening music
+energy	energy|energetic|энергия|энергичное	Бодрая музыка для драйва, заряд энергии|На полной скорости по трассе|High energy music
+calm	calm|relaxing|спокойствие|спокойный	Расслабиться и отдохнуть после работы|Calm relaxing music
+mellow	mellow|безмятежность	Мягкая и безмятежная музыка|Mellow music
+melancholy	melancholy|melancholic|меланхолия	Тоска, одиночество и меланхолия|Melancholy
+sad	sad|sadness|грусть|грустное	Погрустить и поплакать|Грустно в дождливый день|Crying and sadness
+happy	happy|joy|радость	Радость, счастье|Happy songs
+fun	fun|веселое|веселье	Веселиться с друзьями|Fun songs
+humor	humor|funny|шутливое	Приколы, посмеяться|Funny songs
+aggressive	aggressive|агрессивное	Выплеснуть ярость и злость|Angry aggressive music
+dark	dark|мрачное	Мрачная тёмная музыка|Dark music
+romance	romance|romantic|love|романтика	Любовь и романтическое свидание|Love and romance
+sultry	sultry|sexy|чувственное	Чувственная музыка для двоих|Sensual music
+dreamy	dreamy|dream|мечтательное	Помечтать, витать в облаках|Daydreaming music
+hope	hope|hopeful|надежда	Надежда на лучшее|Hopeful songs
+inspiration	inspiration|inspiring|вдохновение	Поиск творческого вдохновения|Creative inspiration
+uplift	uplift|uplifting|воодушевление	Поднять настроение, воодушевиться|Uplifting songs
+positive	positive|позитивное	Позитивное настроение|Positive vibes
+emotional	emotional|эмоциональное	Сильные эмоции|Emotional songs
+motivation	motivation|motivational|мотивация	Мотивация и движение к цели|Motivational music
+rock	rock|рок	Рок музыка|Rock music
+pop	pop|поп	Поп музыка|Pop music
+hip_hop	hip hop|rap|хип хоп|рэп	Хип-хоп и рэп|Hip hop and rap
+electronic	electronic|электроника|edm	Электронная музыка|Electronic music
+classical	classical|классика	Классическая музыка, симфонический оркестр|Classical music
+jazz	jazz|джаз	Джазовая музыка|Jazz music
+tag:metal	metal|метал|металл|heavy metal	Тяжёлый метал|Heavy metal
+tag:r&b	r&b|rnb	Ритм энд блюз|R&B music
+tag:ambient	ambient|эмбиент	Атмосферный эмбиент|Ambient music
+tag:latin	latin|латина	Латиноамериканская музыка|Latin music
+tag:country	country|кантри	Музыка кантри|Country music
+tag:folk	folk|фолк	Народная музыка, фольклор|Folk music
+tag:blues	blues|блюз	Блюзовая музыка|Blues music
+tag:reggae	reggae|регги	Регги|Reggae music
+tag:punk	punk|панк	Панк музыка|Punk music
+tag:alternative rock	alternative rock|альтернативный рок	Альтернативный рок|Alternative rock music
+tag:alternative	alternative|альтернатива	Альтернативная музыка|Alternative music
+tag:dance	dance music|танцевальная музыка	Танцевальная музыка|Dance music
+tag:funk	funk|фанк	Фанк музыка|Funk music
+tag:soul	soul|соул	Соул музыка|Soul music
+_	любимое|любимые|мои любимые|избранное|мое|музыка|мой плейлист|favorites|favourites|my playlist|разное|новое	Мои любимые песни|Плейлист номер один|Сборник разной музыки|My favorite songs|Music collection|Случайные записи

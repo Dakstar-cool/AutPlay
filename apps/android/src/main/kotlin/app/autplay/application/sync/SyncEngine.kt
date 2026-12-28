@@ -452,7 +452,8 @@ class SyncCoordinator(
             else -> null
         }
         if (playlistId != null && database.syncDao().tombstoneByServerId(profile, "PLAYLIST", playlistId) != null) return true
-        val local = localIdFor(binding.serverProfileId.value, event.aggregateType, serverId) ?: adoptServerAggregate(binding, event) ?: return false
+        val existing = localIdFor(binding.serverProfileId.value, event.aggregateType, serverId)
+        val local = existing ?: adoptServerAggregate(binding, event) ?: return false
         val dirty = isDirty(event.aggregateType, local)
         if (event.aggregateType == "PLAYLIST_ENTRY" && event.operation == "UPSERT") {
             val current = database.playlistDao().entry(local)?.serverRowVersion
@@ -471,7 +472,8 @@ class SyncCoordinator(
             database.syncDao().upsertConflict(SyncConflictEntity(conflictId(profile, event.eventId), profile, event.aggregateType, local, null, event.eventId, if (event.operation == "DELETE") "DELETE_VS_EDIT" else "STALE_VERSION", null, event.payloadJson, "OPEN", null, nowMs(), null))
             return true
         }
-        if (event.operation == "UPSERT" && !applyPayloadProjection(event.aggregateType, local, event.payloadJson)) return false
+        val rename = existing != null && event.eventType == "PLAYLIST_METADATA_PATCHED"
+        if (event.operation == "UPSERT" && !applyPayloadProjection(event.aggregateType, local, event.payloadJson, rename)) return false
         updateCleanVersion(event.aggregateType, local, event.serverRowVersion)
         return true
     }
@@ -810,7 +812,7 @@ class SyncCoordinator(
             "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { database.playlistDao().upsertEntry(it.copy(serverRowVersion = version, syncState = "CLEAN")) }
         }
     }
-    private suspend fun applyPayloadProjection(type: String, local: String, payload: String): Boolean {
+    private suspend fun applyPayloadProjection(type: String, local: String, payload: String, rename: Boolean = false): Boolean {
         val root = runCatching { Json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return false
         when (type) {
             "LIBRARY_ENTRY" -> {
@@ -847,8 +849,12 @@ class SyncCoordinator(
                 database.refreshTrackSearch(local)
             }
             "PLAYLIST" -> database.playlistDao().playlist(local)?.let { row ->
+                val name = root.projectRequiredText("name", row.name)
                 database.playlistDao().upsertPlaylist(row.copy(
-                    name = root.projectRequiredText("name", row.name),
+                    name = name,
+                    // Snapshots include imported titles. Only a change to a known name proves a rename.
+                    ownerNamed = if (row.name == name) row.ownerNamed else rename,
+                    waveAnalysisJson = row.waveAnalysisJson?.takeIf { row.name == name },
                     description = root.projectNullableText("description", row.description),
                 ))
             }

@@ -15,6 +15,15 @@ import app.autplay.R
 /** Notification navigation is consumed once, including launches into an existing Activity. */
 @UnstableApi
 internal object PlaybackNotification {
+    // Media3 republishes the complete platform queue through Binder on every timeline update.
+    const val MAX_PLATFORM_QUEUE_SIZE = 500
+
+    fun playerCommands(queueSize: Int): Player.Commands {
+        val commands = androidx.media3.session.MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+        return if (queueSize <= MAX_PLATFORM_QUEUE_SIZE) commands
+            else commands.buildUpon().remove(Player.COMMAND_GET_TIMELINE).build()
+    }
+
     const val ACTION_OPEN_PLAYER = "app.autplay.action.OPEN_PLAYER"
     const val ACTION_LIKE = "app.autplay.playback.LIKE"
     const val ACTION_DISLIKE = "app.autplay.playback.DISLIKE"

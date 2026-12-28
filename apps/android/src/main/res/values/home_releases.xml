@@ -2,4 +2,9 @@
 <resources>
     <string name="home_release_feed_title">New releases for you</string>
     <string name="home_release_feed_all">All new releases</string>
+    <string name="artist_subscribe">Subscribe</string>
+    <string name="artist_unsubscribe">Unsubscribe</string>
+    <string name="artist_subscription_retry">Check subscription</string>
+    <string name="subscription_release">Following</string>
+    <string name="subscription_release_info">Following · This catalogue provides metadata only</string>
 </resources>

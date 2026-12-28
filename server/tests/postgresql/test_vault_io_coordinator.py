@@ -73,6 +73,7 @@ def assert_closed(harness: AdmissionHarness, coordinator: VaultIoCoordinator) ->
         assert session.scalar(select(func.count()).select_from(ResourceIoPermitRow)) == 0
 
 
+@pytest.mark.parametrize("resource_type", ["PLAY_INSTANCE", "DOWNLOAD_INTENT"])
 @pytest.mark.parametrize(
     ("phase", "held_attempts", "hold_pool"),
     [
@@ -84,9 +85,10 @@ def assert_closed(harness: AdmissionHarness, coordinator: VaultIoCoordinator) ->
         ("open_io", 2, True),
     ],
 )
-def test_playback_start_retries_a_transient_database_wait_once(
+def test_stream_start_retries_a_transient_database_wait_once(
     admission: AdmissionHarness,
     monkeypatch: pytest.MonkeyPatch,
+    resource_type: str,
     phase: str,
     held_attempts: int,
     hold_pool: bool,
@@ -96,8 +98,14 @@ def test_playback_start_retries_a_transient_database_wait_once(
     variant_id = admission.variant(actor)
     with admission.sessions() as session:
         recording_id = present(session.get(AudioVariantRow, variant_id)).recording_id
-    active = fence(admission.service.acquire(actor, play()))
-    admission.service.attach(actor, active, 0, recording_id, None)
+    request = (
+        play()
+        if resource_type == "PLAY_INSTANCE"
+        else ResourceRequest(uuid4(), ResourceKind.TRANSFER, resource_type, uuid4(), variant_id)
+    )
+    active = fence(admission.service.acquire(actor, request))
+    if resource_type == "PLAY_INSTANCE":
+        admission.service.attach(actor, active, 0, recording_id, None)
 
     runtime = ResourceIoRuntime(
         StreamSettings(
@@ -135,7 +143,7 @@ def test_playback_start_retries_a_transient_database_wait_once(
         runtime.start()
         try:
             opening = runtime.coordinator.open(
-                actor, active, resource_type="PLAY_INSTANCE", target_id=variant_id
+                actor, active, resource_type=resource_type, target_id=variant_id
             )
             if held_attempts == 2:
                 with pytest.raises(PoolTimeout if hold_pool else DBAPIError):
@@ -191,6 +199,7 @@ def test_coordinator_owns_real_upload_transaction_and_confirmed_cleanup(
 
 def test_cancelled_http_waiter_cannot_release_a_still_running_upload_transaction(
     admission: AdmissionHarness,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     coordinator, actor, active, upload_id = setup(admission)
     entered, allow_exit = threading.Event(), threading.Event()
@@ -220,11 +229,18 @@ def test_cancelled_http_waiter_cannot_release_a_still_running_upload_transaction
             with pytest.raises(DBAPIError), admission.sessions.begin() as contender:
                 contender.get(UploadSessionRow, upload_id, with_for_update={"nowait": True})
             assert coordinator.pending()
+            # Let the first cleanup attempt observe the transaction still in flight.
+            await eventually(lambda: io.reconciliation_code == "resource_execution_unconfirmed")
+            assert admission.service.poll(actor, active.operation_id).usage.server == 1
+            allow_exit.set()
+            # Worker completion must wake cleanup before the one-second polling retry.
+            assert not await coordinator.shutdown(timeout=0.75)
         finally:
             allow_exit.set()
             assert not await coordinator.shutdown()
 
     asyncio.run(scenario())
+    assert "exception in shielded future" not in caplog.text
     assert_closed(admission, coordinator)
     with admission.sessions() as session:
         assert present(session.get(UploadSessionRow, upload_id)).received_size == 0

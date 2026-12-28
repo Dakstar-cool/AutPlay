@@ -38,6 +38,7 @@ from autplay.application.sona_evaluation import (
     SonaPerformanceEvidence,
     SonaSafetyEvidence,
     SonaSafetyGateEvidence,
+    _gate_verdict,
     _verify_onnx_model_structure,
     build_paired_ranking_case,
     compute_sona_contract_policy_sha256,
@@ -692,6 +693,7 @@ def _approval_documents(
     scenarios: tuple[DirectionalScenarioEvidence, ...],
     safety: SonaSafetyEvidence,
     performance: SonaPerformanceEvidence,
+    approved_catalog_count: int = 4,
     case_bundle_override: str | None = None,
     test_request_set_override: tuple[str, ...] | None = None,
     candidate_root: Path | None = None,
@@ -722,7 +724,7 @@ def _approval_documents(
         "catalog_snapshot_sha256": "3" * 64,
         "owner_lineage_key_id": "r1b-test",
         "owner_count": 1,
-        "recording_count": 4,
+        "recording_count": approved_catalog_count,
         "request_count": len(cases),
         "request_set_sha256": "4" * 64,
         "recording_set_sha256": "5" * 64,
@@ -876,6 +878,8 @@ def _approval_documents(
 def _evaluate(
     cases: tuple[PairedRankingCaseEvidence, ...],
     *,
+    catalog_recording_count: int = 4,
+    approved_catalog_count: int = 4,
     scenarios: tuple[DirectionalScenarioEvidence, ...] | None = None,
     safety: SonaSafetyEvidence | None = None,
     performance: SonaPerformanceEvidence | None = None,
@@ -895,10 +899,11 @@ def _evaluate(
         scenarios=selected_scenarios,
         safety=selected_safety,
         performance=selected_performance,
+        approved_catalog_count=approved_catalog_count,
     )
     return evaluate_paired_rankings(
         cases,
-        catalog_recording_count=4,
+        catalog_recording_count=catalog_recording_count,
         source_approval_document=source_document,
         dataset_approval_document=dataset_document,
         evaluation_approval_document=evaluation_document,
@@ -955,6 +960,19 @@ def test_paired_report_passes_exact_quality_safety_and_latency_gates() -> None:
     assert report.sona.signal_metrics["skip"].exposure_at_10 == 0.25
     assert report.sona_latency_p95_ms == 120.0
     assert report.latency_ratio_p95 == 1.2
+
+
+@pytest.mark.parametrize("count", (5, 4.0))
+def test_paired_coverage_requires_the_approved_catalog_count(count: int) -> None:
+    with pytest.raises(ValueError, match="catalog count"):
+        _evaluate((_case(),), catalog_recording_count=count)
+
+
+def test_paired_coverage_allows_an_approved_catalog_larger_than_the_test_split() -> None:
+    report = _evaluate((_case(),), catalog_recording_count=8, approved_catalog_count=8)
+    assert report.baseline.coverage_at_10 == 0.5
+    assert report.sona.coverage_at_10 == 0.5
+    assert report.sona.decoder_coverage == 0.5
 
 
 def test_evaluator_parses_canonical_raw_safety_and_performance_artifacts() -> None:
@@ -1573,3 +1591,51 @@ def test_latency_ratio_uses_full_precision_at_frozen_boundary() -> None:
 
     assert "LATENCY_RATIO" not in exact.verdict.failures
     assert "LATENCY_RATIO" in above.verdict.failures
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"),
+    [
+        (-1, ()),
+        (0, ()),
+        (
+            1,
+            (
+                "NDCG_REGRESSION",
+                "DIVERSITY_REGRESSION",
+                "ARTIST_CONCENTRATION_INCREASE",
+                "REPEAT_RATE_INCREASE",
+            ),
+        ),
+    ],
+    ids=["inside", "exact", "outside"],
+)
+def test_quality_limits_follow_reported_decimal_values_without_tolerance(
+    direction: int, expected: tuple[str, ...]
+) -> None:
+    report = _evaluate((_case(),))
+    baseline = replace(
+        report.baseline,
+        positive_ndcg_at_10=0.80,
+        artist_diversity_at_10=0.80,
+        artist_concentration_hhi_at_10=0.78,
+        repeat_rate_at_10=0.78,
+    )
+    sona = replace(
+        report.sona,
+        positive_ndcg_at_10=math.nextafter(0.79, 0.79 - direction),
+        artist_diversity_at_10=math.nextafter(0.78, 0.78 - direction),
+        artist_concentration_hhi_at_10=math.nextafter(0.80, 0.80 + direction),
+        repeat_rate_at_10=math.nextafter(0.80, 0.80 + direction),
+    )
+    verdict = _gate_verdict(
+        baseline,
+        sona,
+        safety=report.safety,
+        directional_passed=report.directional_scenarios_passed,
+        directional_total=report.directional_scenarios_total,
+        sona_latency_p95_ms=report.sona_latency_p95_ms,
+        latency_ratio_p95=report.latency_ratio_p95,
+    )
+    assert verdict.failures == expected
+    assert verdict.eligible == (not expected)

@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.PortableLocalListeningRow
+import app.autplay.data.local.entity.RecommendationInteractionFactEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.application.library.AddLocalTrackCommand
@@ -56,6 +57,57 @@ class PortableAccountDataSyncTest {
         context.deleteDatabase("${name}.second")
     }
 
+    @Test fun recommendationActionsDoNotCreateOrOverwriteAccountRatings(): Unit = runBlocking {
+        val repository = PortableAccountDataRepository(db)
+        val account = id(1); val profile = id(2); val track = id(3); val recording = id(4)
+        repository.persistOwnership(account, profile)
+        db.libraryDao().upsertTrackRef(UserTrackRefEntity(track, null, null, recording, "UNRESOLVED",
+            "Song", null, null, null, null, "CLEAN", 1, 0, 1, 1, null, profile))
+        for ((index, type) in listOf("SELECTED", "DISMISSED").withIndex()) {
+            val payload = buildJsonObject {
+                put("feedback_type", type)
+                put("recommendation", buildJsonObject { put("recording_id", recording) })
+            }
+            db.syncDao().insertInteractionFact(RecommendationInteractionFactEntity(
+                profile, id(10 + index), "RECOMMENDATION_FEEDBACK_RECORDED", payload.toString(), 10,
+            ))
+        }
+        suspend fun capture() {
+            assertEquals(PortableAccountDataSyncOutcome.COMPLETE, repository.captureLocal(account, deadlineMs = 60_000))
+        }
+        capture()
+        assertNull(repository.uploadPage(account, profile))
+
+        // An older version completed its local TASTE stage before the upgrade.
+        val destination = PortableAccountDataRepository.stableId(account, "local-cache:v1")
+        val oldCursor = repository.cursor(account, destination, "local:$profile:TASTE")
+            .copy(cursorId = id(11), complete = true)
+        db.portableAccountDao().putCursor(oldCursor)
+
+        // Even a matching event ID cannot establish the provenance of a stored rating.
+        val historical = PortableAccountDataCodec.checked(id(10), "TASTE", buildJsonObject {
+            put("version", 1); put("updated_at_ms", 2); put("track_key", recording)
+            put("interaction", "DISLIKE"); put("weight", -1000)
+        })
+        repeat(2) { repository.mergeRecords(account, listOf(historical)) }
+        for ((index, state) in listOf("LIKED", "DISLIKED", "NEUTRAL").withIndex()) {
+            db.libraryDao().upsertPreference(UserTrackPreferenceEntity(
+                track, state, null, false, "CLEAN", 0, 20L + index, profile,
+            ))
+            capture()
+            assertEquals(oldCursor, db.portableAccountDao().cursor(account, destination, oldCursor.source))
+            val records = checkNotNull(repository.uploadPage(account, profile)).records
+            assertEquals(2, records.size)
+            assertEquals(historical, records.single { it.kind == "TASTE" })
+            val preference = records.single { it.kind == "PREFERENCE" }.document
+            assertEquals(recording, preference.getValue("track_key").jsonPrimitive.content)
+            assertEquals(state, preference.getValue("preference").jsonPrimitive.content)
+        }
+    }
+
+    // One artist download, one page per local kind and one per remote source on a repeat pass.
+    private val pagesThroughLastGet = 1 + PortableAccountDataRepository.localKinds.size + PortableAccountDataCodec.sources.size
+
     @Test fun upgradeResendsOnlyMissingWaveActivityEvenIfLastGetExhaustsWorkerBudget(): Unit = runBlocking {
         val account = id(1)
         val profile = id(2)
@@ -81,7 +133,7 @@ class PortableAccountDataSyncTest {
         }
         assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(false, 32))
         assertTrue(received.isEmpty())
-        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(true, 12))
+        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(true, pagesThroughLastGet))
         assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(true, 1))
         assertEquals(listOf(wave), received)
         assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(true, 12))
@@ -127,9 +179,9 @@ class PortableAccountDataSyncTest {
         db = AutPlayDatabase.open(context, name)
         // The last GET ends this worker's budget. A fresh worker still encounters the
         // old server, so its successful fallback must not advance the replay cursor.
-        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(false, 12))
+        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(false, pagesThroughLastGet))
         assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(false, 1))
-        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(true, 13))
+        assertEquals(PortableAccountDataSyncOutcome.CONTINUE, runPass(true, pagesThroughLastGet + 1))
         assertEquals(dated.take(32), received)
         assertEquals(PortableAccountDataSyncOutcome.COMPLETE, runPass(true, 1))
         assertEquals(dated, received)
@@ -360,6 +412,46 @@ class PortableAccountDataSyncTest {
         assertTrue(ranking.first().isEmpty())
     }
 
+    @Test fun weeklyAndMonthlyLeadersMatchAfterHistoryTransfer() = runBlocking {
+        val account = id(1)
+        val profile = id(2)
+        val destination = id(3)
+        val now = java.time.Instant.parse("2026-03-20T12:00:00Z").toEpochMilli()
+        val week = 7 * 86_400_000L
+        val history = mutableListOf<PortableDataRecord>()
+        suspend fun play(artist: String, ageMs: Long, ms: Long) {
+            val event = id(10 + history.size)
+            val track = id(50 + history.size)
+            val started = now - ageMs
+            db.libraryDao().upsertTrackRef(UserTrackRefEntity(track, null, null, null, "UNRESOLVED",
+                "Track", artist, null, 60_000, null, "CLEAN", 1, 0, 1, 1, null, profile))
+            db.historyDao().insert(ListeningEventEntity(event, track, null, started, ms, 60_000,
+                null, "ORGANIC", "GENERAL", null, "NONE", false, "CLEAN", now, serverProfileId = profile))
+            history += PortableAccountDataCodec.listening(PortableLocalListeningRow(event, null, track,
+                "Track", artist, null, started, ms, 60_000, false, "ORGANIC", "GENERAL", now))
+        }
+        play("Lewis Del Mar", week, 55_000)
+        play("Two", 1, 22_000)
+        play("Two", 2, 23_000)
+        play("Three", 3, 35_000)
+        play("Four", 4, 25_000)
+        play("Five", 5, 15_000)
+        play("Six", 6, 5_000)
+        play("Six", week + 1, 58_000)
+        play("Previous month", 30 * 86_400_000L, 60_000)
+        PortableAccountDataRepository(db).mergeRecords(account, history)
+        val library = CoreProductRepository(db)
+        val weekly = listOf("Lewis Del Mar" to 55_000L, "Two" to 45_000L, "Three" to 35_000L,
+            "Four" to 25_000L, "Five" to 15_000L)
+        val monthly = listOf("Six" to 63_000L) + weekly.take(4)
+        for ((source, owner) in listOf(profile to null, destination to account)) {
+            suspend fun ranking(month: Boolean) = library.mostListenedArtists(source, owner, now, monthly = month)
+                .first().map { it.artistName to it.listenedMs }
+            assertEquals(weekly, ranking(false))
+            assertEquals(monthly, ranking(true))
+        }
+    }
+
     @Test fun libraryRankingUsesOnlyAccountHistoryAndComparesTwoWeeks() = runBlocking {
         val account = id(1)
         val day = 86_400_000L
@@ -430,9 +522,9 @@ class PortableAccountDataSyncTest {
                 else PortableDataPage(account, emptyList(), null, null)
             }
         }
-        // Artist download/backfill, ten local stages, one upload, and six sources: the last remote page exactly
+        // Artist download/backfill, eight local stages, one upload, and six sources: the last remote page exactly
         // consumes the budget. Its newly imported row still needs a final upload continuation.
-        assertTrue(runCatching { PortableAccountDataSync(repository, transport, maxPages = 19).run(account, profile) }.isFailure)
+        assertTrue(runCatching { PortableAccountDataSync(repository, transport, maxPages = 17).run(account, profile) }.isFailure)
         assertEquals(0L, repository.cursor(account, profile, "upload").uploadedRevision)
         assertEquals(PortableAccountDataSyncOutcome.CONTINUE, PortableAccountDataSync(repository, transport, maxPages = 7).run(account, profile))
         assertFalse(repository.cursor(account, profile, "pass").complete)

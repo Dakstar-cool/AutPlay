@@ -668,6 +668,14 @@ def _verify_historical_request_ancestry(
         raise ValueError("Sona historical P11 request hash is not canonical")
 
 
+class SourceFieldError(ValueError):
+    """Report a schema field chosen by the parser, never the source value."""
+
+    def __init__(self, field: str) -> None:
+        super().__init__(f"Sona historical {field} is invalid")
+        self.field = field
+
+
 def snapshot_track_from_document(value: object) -> SnapshotTrack:
     document = _source_object(value, "track")
     raw_ref = document.get("user_track_ref_id")
@@ -719,21 +727,21 @@ def snapshot_track_from_document(value: object) -> SnapshotTrack:
 
 def _source_object(value: object, field: str) -> dict[str, JsonValue]:
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise ValueError(f"Sona historical {field} is invalid")
+        raise SourceFieldError(field)
     return cast(dict[str, JsonValue], value)
 
 
 def _source_string(value: Mapping[str, JsonValue], field: str) -> str:
     candidate = value.get(field)
     if not isinstance(candidate, str):
-        raise ValueError(f"Sona historical {field} is invalid")
+        raise SourceFieldError(field)
     return candidate
 
 
 def _source_integer(value: Mapping[str, JsonValue], field: str) -> int:
     candidate = value.get(field)
     if isinstance(candidate, bool) or not isinstance(candidate, int):
-        raise ValueError(f"Sona historical {field} is invalid")
+        raise SourceFieldError(field)
     return candidate
 
 
@@ -747,14 +755,14 @@ def _source_optional_integer(value: Mapping[str, JsonValue], field: str) -> int 
 def _source_number(value: Mapping[str, JsonValue], field: str) -> float:
     candidate = value.get(field)
     if isinstance(candidate, bool) or not isinstance(candidate, int | float):
-        raise ValueError(f"Sona historical {field} is invalid")
+        raise SourceFieldError(field)
     return float(candidate)
 
 
 def _source_boolean(value: Mapping[str, JsonValue], field: str) -> bool:
     candidate = value.get(field)
     if not isinstance(candidate, bool):
-        raise ValueError(f"Sona historical {field} is invalid")
+        raise SourceFieldError(field)
     return candidate
 
 

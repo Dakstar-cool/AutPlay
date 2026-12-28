@@ -111,7 +111,13 @@ class PlaybackGaplessTest {
         }
     }
 
-    @Test fun twoCompletePcmTracksReachTheSinkWithoutMissingOrDuplicatedSamplesOrRebuffering() {
+    @Test fun twoCompletePcmTracksReachTheSinkWithoutMissingOrDuplicatedSamplesOrRebuffering() =
+        verifyPcmBoundary(null)
+
+    @Test fun clippedTimelineDoesNotCarryOverToTheNextUnclippedItem() =
+        verifyPcmBoundary(PlaybackWindow(200, 800, 1000))
+
+    private fun verifyPcmBoundary(window: PlaybackWindow?) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val samples = 48_000 // Two complete one-second tracks of a continuous 48 kHz tone.
@@ -154,7 +160,11 @@ class PlaybackGaplessTest {
                         }
                         override fun onPlayerError(failure: PlaybackException) { error.set(failure); ended.countDown() }
                     })
-                    it.setMediaItems(listOf("first", "second").map { id -> MediaItem.Builder().setMediaId(id).setUri(file.toURI().toString()).build() })
+                    it.setMediaItems(listOf("first", "second").map { id ->
+                        MediaItem.Builder().setMediaId(id).setUri(file.toURI().toString()).apply {
+                            if (id == "first" && window != null) setTag(PlaybackMeasurements(null, window))
+                        }.build()
+                    })
                     it.prepare()
                     it.play()
                 })
@@ -165,7 +175,10 @@ class PlaybackGaplessTest {
                 assertEquals(1, transitions)
                 assertEquals(0, rebuffers)
             }
-            assertArrayEquals(withAudioTrackStartupRamp(pcm.array() + pcm.array()), recording.received.toByteArray())
+            val first = if (window == null) pcm.array() else pcm.array().copyOfRange(
+                window.startMs.toInt() * 96, window.endMs.toInt() * 96,
+            )
+            assertArrayEquals(withAudioTrackStartupRamp(first + pcm.array()), recording.received.toByteArray())
             assertEquals("Gapless must reuse the real AudioTrack", 1, recording.outputsCreated)
         } finally {
             instrumentation.runOnMainSync { player.get()?.release() }

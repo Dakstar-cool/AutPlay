@@ -1,6 +1,7 @@
 package app.autplay.application.recommendation
 
 import androidx.room3.withWriteTransaction
+import androidx.room3.withReadTransaction
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.P04ClientEventHashInput
 import app.autplay.application.sync.P04ClientEventHasher
@@ -304,7 +305,7 @@ class OfflineRecommendationRepository(
         val library = database.libraryDao()
         val profile = binding.serverProfileId.value
         val recordings = if (orderedRefs.isEmpty()) emptyList() else library.waveRecordings(profile, orderedRefs)
-        val eligibleRefs = library.selectSongRefs(profile, orderedRefs, nowMs, wave = false, preloaded = recordings,
+        val eligibleRefs = database.eligibleRecordings(profile, orderedRefs, nowMs, wave = false, preloaded = recordings,
             confirmedVariationRecordings = confirmedVariations, lessFrequentRecordings = decoded.items.filter { currentSkipHints(decoded.createdAtMs, nowMs) && "FREQUENT_HOME_SKIPS" in it.reasonCodes }
                 .mapTo(mutableSetOf()) { it.recordingId }).toSet()
         val bestLocalByRecording = localRows.filter { it.localUserTrackRefId in eligibleRefs }
@@ -365,6 +366,9 @@ class OfflineRecommendationRepository(
             dao.deletePresentationsForProfile(profileId)
             dao.deleteDeltasForProfile(profileId)
             dao.deletePacksForProfile(profileId)
+            database.waveAnswerQueueDao().clearProfile(profileId)
+            database.libraryDao().clearWaveQuestionDisplay(profileId)
+            database.libraryDao().clearWaveQuestion(profileId)
         }
     }
 
@@ -491,19 +495,16 @@ class OfflineRecommendationRepository(
         database.journalDao().insert(journal(lineage, binding, eventId, sequence, payload, nowMs))
     }
 
-    /** Starts only the tapped, already presented item; no impression or continuation is invented. */
-    suspend fun activatePresentedPlayback(
+    internal suspend fun presentedAttribution(
         binding: ClientEventBinding,
         presentationId: LocalId,
         item: HomeRecommendationItem,
         impressionEventId: LocalId,
         nowMs: Long,
-        isBindingActive: suspend () -> Boolean,
-    ): LocalId = BindingAuthorityWriteGate.serialized {
-        check(isBindingActive()) { "RECOMMENDATION_PROFILE_NOT_ACTIVE" }
+    ): String {
         require(nowMs >= 0)
         validatePresentationItem(item)
-        database.withWriteTransaction {
+        return database.withReadTransaction {
             val dao = database.recommendationPackDao()
             val mapping = checkNotNull(dao.presentation(
                 binding.serverProfileId.value, binding.userId.value, presentationId.value,
@@ -555,7 +556,25 @@ class OfflineRecommendationRepository(
                 row.localUserTrackRefId == item.localUserTrackRefId && row.recordingId == item.recordingId &&
                     row.isLocallyAvailable && !row.excludedFromTaste && row.preference != "DISLIKED"
             }
-            check(eligible) { "RECOMMENDATION_ITEM_NO_LONGER_ELIGIBLE" }
+            check(eligible && app.autplay.application.artist.ArtistExclusions(database)
+                .blockedTracks(binding.serverProfileId.value, listOf(item.localUserTrackRefId)).isEmpty()
+            ) { "RECOMMENDATION_ITEM_NO_LONGER_ELIGIBLE" }
+            frozenAttribution
+        }
+    }
+
+    /** Starts only the tapped, already presented item; no impression or continuation is invented. */
+    suspend fun activatePresentedPlayback(
+        binding: ClientEventBinding,
+        presentationId: LocalId,
+        item: HomeRecommendationItem,
+        impressionEventId: LocalId,
+        nowMs: Long,
+        isBindingActive: suspend () -> Boolean,
+    ): LocalId = BindingAuthorityWriteGate.serialized {
+        check(isBindingActive()) { "RECOMMENDATION_PROFILE_NOT_ACTIVE" }
+        database.withWriteTransaction {
+            val frozenAttribution = presentedAttribution(binding, presentationId, item, impressionEventId, nowMs)
             val previous = database.queueDao().activeSnapshotOnce()
             check(isBindingActive()) { "RECOMMENDATION_PROFILE_NOT_ACTIVE" }
             val snapshotId = LocalId.random()

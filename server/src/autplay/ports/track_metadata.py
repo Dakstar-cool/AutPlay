@@ -26,12 +26,32 @@ class TrackLoudness:
 
 
 @dataclass(frozen=True)
+class PlaybackWindow:
+    """Offsets on the accepted source timeline. No media or identity field is replaced."""
+
+    start_ms: int
+    end_ms: int
+    duration_ms: int
+
+    def __post_init__(self) -> None:
+        if (
+            any(type(v) is not int for v in (self.start_ms, self.end_ms, self.duration_ms))
+            or not 0 <= self.start_ms < self.end_ms <= self.duration_ms <= 3_600_000
+            or (self.start_ms == 0 and self.end_ms == self.duration_ms)
+            or self.start_ms > 30_000
+            or self.duration_ms - self.end_ms > 30_000
+        ):
+            raise ValueError("invalid playback window")
+
+
+@dataclass(frozen=True)
 class EmbeddedMetadata:
     fields: MetadataFields
     artwork: bytes | None = None
     duration_ms: int | None = None
     loudness: TrackLoudness | None = None
     inferred_moods: tuple[str, ...] = ()
+    playback_window: PlaybackWindow | None = None
 
 
 class EmbeddedMetadataReader(Protocol):

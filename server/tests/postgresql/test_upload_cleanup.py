@@ -16,7 +16,11 @@ import pytest
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.adapters.filesystem.vault_process import RetainedVaultProcess
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
-from autplay.adapters.postgresql.models import ProviderMaintenanceRow, UploadSessionRow
+from autplay.adapters.postgresql.models import (
+    AuditEventRow,
+    ProviderMaintenanceRow,
+    UploadSessionRow,
+)
 from autplay.adapters.postgresql.models.upload_cleanup import UploadCleanupClaimRow
 from autplay.adapters.postgresql.provider_maintenance import PostgresProviderMaintenanceRepository
 from autplay.adapters.postgresql.upload_cleanup import (
@@ -559,6 +563,73 @@ def test_processing_upload_is_excluded_from_cleanup_queue(
     upload_id = processing_upload(admission)
     claims = PostgresUploadCleanupRepository(admission.sessions)
     assert claims.claim(upload_id) is None and not claims.pending(maximum=1)
+
+
+def test_unattended_expiry_waits_for_writer_exit_and_rechecks_deadline(
+    admission: AdmissionHarness, tmp_path: Path
+) -> None:
+    admission.budget()
+    actor = admission.actor()
+    ticket = upload_ticket(admission, actor)
+    admission.service.prepare_execution(actor, ticket)
+    busy = ticket.actual_target_id
+    fresh = admission.upload(actor)
+    other = admission.upload(admission.actor())
+    claims = PostgresUploadCleanupRepository(admission.sessions)
+    assert not claims.pending() and claims.claim(fresh) is None
+    FilesystemVaultStorage(tmp_path)
+    for uid in (busy, fresh, other):
+        (tmp_path / "staging" / uid.hex).write_bytes(b"partial")
+
+    def age(uid: UUID) -> None:
+        with admission.sessions.begin() as session:
+            upload = present(session.get(UploadSessionRow, uid))
+            upload.created_at = datetime.now(UTC) - timedelta(hours=2)
+            upload.expires_at = datetime.now(UTC) - timedelta(hours=1)
+
+    age(busy)
+    age(other)
+    assert set(claims.pending()) == {busy, other}
+    with admission.sessions.begin() as session:
+        present(session.get(UploadSessionRow, other)).expires_at = datetime.now(UTC) + timedelta(
+            hours=1
+        )
+    assert claims.claim(other) is None
+    age(other)
+    report = service(admission, tmp_path)[0].run(limit=1)
+    assert report.deferred == report.completed == 1 and report.pending
+    with admission.sessions() as session:
+        assert present(session.get(UploadSessionRow, busy)).state == "OPEN"
+        assert session.get(UploadCleanupClaimRow, busy) is None
+        assert present(session.get(UploadSessionRow, other)).state == "EXPIRED"
+    assert (tmp_path / "staging" / busy.hex).read_bytes() == b"partial"
+    admission.service.confirm_execution_exit(
+        ticket, ProcessExitEvidence(ExitKind.NOT_STARTED, b"n" * 32)
+    )
+    admission.service.close_io(ticket.permit)
+    report = service(admission, tmp_path)[0].run(limit=1)
+    assert report.completed == 1 and not report.deferred and not report.pending
+    assert not service(admission, tmp_path)[0].run().completed
+    with admission.sessions() as session:
+        assert present(session.get(UploadSessionRow, fresh)).state == "OPEN"
+        assert (tmp_path / "staging" / fresh.hex).read_bytes() == b"partial"
+        for uid in (busy, other):
+            claim = present(session.get(UploadCleanupClaimRow, uid))
+            assert claim.terminal_state == "EXPIRED" and claim.completed_at is not None
+            assert not (tmp_path / "staging" / uid.hex).exists()
+            key = UploadCleanupClaim(uid, OpaqueStorageKey(uid.hex)).quarantine_key
+            assert (tmp_path / "quarantine" / key.value).read_bytes() == b"partial"
+            assert (
+                session.scalar(
+                    select(func.count())
+                    .select_from(AuditEventRow)
+                    .where(
+                        AuditEventRow.target_id == uid,
+                        AuditEventRow.action == "vault.upload_expired",
+                    )
+                )
+                == 1
+            )
 
 
 pytestmark = pytest.mark.usefixtures("internal_io_budget")

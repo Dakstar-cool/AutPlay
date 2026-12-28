@@ -35,6 +35,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.device_platform_evidence import device_has_macos_evidence
+from autplay.adapters.postgresql.metadata_cancellation import cancel_removed_metadata
 from autplay.adapters.postgresql.models import (
     ArtistCreditNameRow,
     ArtistCreditRow,
@@ -844,6 +845,10 @@ class SyncService:
                 for related_entry in rebalanced_entries:
                     related_entry.updated_at = _now()
                 session.flush()
+                if (isinstance(row, LibraryEntryRow) and row.removed_at is not None) or (
+                    isinstance(row, UserTrackRefRow) and row.deleted_at is not None
+                ):
+                    cancel_removed_metadata(session, principal.user_id, row.user_track_ref_id)
                 # PostgreSQL owns row_version through BEFORE UPDATE triggers. A
                 # collision-free rebalance can require two physical updates, so
                 # refresh the final versions before constructing ACK/event facts.
@@ -898,8 +903,15 @@ class SyncService:
             else event["payload"]
         )
         if isinstance(row, UserTrackPreferenceRow) and operation == "UPSERT":
+            # Freeze the owner-verified identity at acceptance, before a library rebind.
+            reference = session.get(UserTrackRefRow, row.user_track_ref_id)
+            if reference is None or reference.user_id != principal.user_id:
+                raise ValueError("preference reference lost")
             published_payload = {
                 **published_payload,
+                "accepted_recording_id": str(reference.recording_id)
+                if reference.recording_id
+                else None,
                 "server_user_track_ref_id": str(row.user_track_ref_id),
                 "rating": row.rating,
                 "liked_at_ms": row.liked_at_ms,
@@ -1108,6 +1120,9 @@ class SyncService:
             row.updated_at, row.row_version = now, row.row_version + 1
             return row, "UPSERT", ()
         if kind == "LIBRARY_ENTRY_UPSERTED":
+            removed = payload.get("removed_at_ms")
+            if removed is not None and type(removed) is not int:
+                raise ValueError("removed")
             row = session.get(LibraryEntryRow, aggregate_id)
             ref_id = _uuid_optional_alias(payload, "user_track_ref_id", "local_user_track_ref_id")
             if row is None:
@@ -1116,10 +1131,12 @@ class SyncService:
                 if ref_id is None:
                     raise ValueError("missing ref")
                 ref = _owned_row(session, UserTrackRefRow, ref_id, principal)
+                cancel_removed_metadata(session, principal.user_id, ref.user_track_ref_id)
                 row = LibraryEntryRow(
                     library_entry_id=aggregate_id,
                     user_id=principal.user_id,
                     user_track_ref_id=ref.user_track_ref_id,
+                    removed_at=now if removed is not None else None,
                     source=_enum_default(
                         payload,
                         "source",
@@ -1140,14 +1157,15 @@ class SyncService:
             else:
                 _owner(row, principal)
                 _require_version(row, base)
-                removed = payload.get("removed_at_ms", _MISSING)
-                if removed is not _MISSING and removed is not None and not isinstance(removed, int):
-                    raise ValueError("removed")
-                row.removed_at = now if isinstance(removed, int) else None
+                if row.removed_at is not None and removed is None:
+                    cancel_removed_metadata(session, principal.user_id, row.user_track_ref_id)
+                row.removed_at = now if removed is not None else None
                 row.updated_at = now
                 row.row_version += 1
             return row, "UPSERT", ()
         if kind == "USER_TRACK_PREFERENCE_SET":
+            if "accepted_recording_id" in payload:
+                raise ValueError("reserved preference field")
             ref_id = _resolve_track_ref(session, principal, event).user_track_ref_id
             preference = _enum(payload, "preference", {"NEUTRAL", "LIKED", "DISLIKED"})
             excluded_from_taste = _boolean(payload, "excluded_from_taste")
@@ -2046,6 +2064,17 @@ def _duplicate(ack: Any, event: dict[str, Any]) -> dict[str, Any]:
     return duplicate
 
 
+def _client_payload(row: SyncEventRow) -> object:
+    # The accepted binding is server-side provenance, outside the sync wire contract.
+    if (
+        row.event_type == "USER_TRACK_PREFERENCE_SET"
+        and isinstance(row.payload, dict)
+        and "accepted_recording_id" in row.payload
+    ):
+        return {key: value for key, value in row.payload.items() if key != "accepted_recording_id"}
+    return row.payload
+
+
 def _server_event(
     row: SyncEventRow,
     tombstone: TombstoneRow | None = None,
@@ -2062,7 +2091,7 @@ def _server_event(
         "aggregate_server_id": str(row.aggregate_id),
         "server_row_version": row.server_row_version,
         "operation": row.operation,
-        "payload": row.payload,
+        "payload": _client_payload(row),
         "created_at": _iso(row.created_at),
     }
     if (
@@ -2087,7 +2116,7 @@ def _aggregate(row: SyncEventRow) -> dict[str, Any]:
         "aggregate_type": row.aggregate_type,
         "aggregate_server_id": str(row.aggregate_id),
         "server_row_version": row.server_row_version or 1,
-        "payload": row.payload,
+        "payload": _client_payload(row),
     }
 
 

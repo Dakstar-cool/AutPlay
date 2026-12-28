@@ -128,6 +128,9 @@ private class PcmSpectrum(private val rate: Int, private val frames: Int, privat
     private val imaginary = DoubleArray(size)
     private val energy = DoubleArray(channels)
 
+    private val edges = intArrayOf(32, 80, 160, 400, 1000, 2500, 6300, 16000)
+    private val powers = DoubleArray(edges.size - 1)
+
     fun measure(bytes: ByteArray): PlaybackPulse {
         val samples = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asShortBuffer()
         energy.fill(0.0)
@@ -156,16 +159,20 @@ private class PcmSpectrum(private val rate: Int, private val frames: Int, privat
             }
             width *= 2
         }
+        powers.fill(0.0)
+        var band = 0
         var bass = 0.0
         var mid = 0.0
         for (i in 1 until size / 2) {
             val hz = i.toDouble() * rate / size
-            if (hz >= 4000) break
+            if (hz >= edges.last()) break
+            while (hz >= edges[band + 1]) band++
             val power = real[i] * real[i] + imaginary[i] * imaginary[i]
-            if (hz >= 250) mid += power else if (hz >= 35) bass += power
+            if (hz >= edges.first()) powers[band] += power
+            if (hz >= 250 && hz < 4000) mid += power else if (hz >= 35 && hz < 250) bass += power
         }
         fun compress(power: Double) = (1 - exp(-4.0 * sqrt(power))).toFloat()
         return PlaybackPulse(compress(energy[channel] / frames), compress(bass * normalization),
-            compress(mid * normalization))
+            compress(mid * normalization), bands = powers.map { compress(it * normalization) })
     }
 }

@@ -6,8 +6,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -19,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.Role
@@ -78,6 +82,22 @@ private fun List<TransferProgress?>.transferShare(total: Int): Double? =
     if (total == 1 && isNotEmpty()) firstOrNull()?.fraction else sumOf { it?.fraction ?: 0.0 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+internal fun discographySummary(progress: CatalogDownloadProgress?): String? {
+    if (progress == null || progress.alreadyInVault <= 0 || progress.newTracks <= 0 ||
+        progress.alreadyInVault != progress.total - progress.newTracks) return null
+    return pluralStringResource(R.plurals.discography_comparison, progress.newTracks,
+        progress.alreadyInVault, progress.newTracks)
+}
+
+@Composable
+internal fun pausedCatalogLabel(progress: CatalogDownloadProgress?): String {
+    val paused = stringResource(R.string.download_state_paused)
+    if (progress == null || progress.total <= 0) return paused
+    val count = stringResource(R.string.download_catalog_processed, progress.processed, progress.total)
+    return "$paused · $count"
+}
+
 @Composable
 internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? = null, tracks: List<String?>? = null,
     libraryArtist: app.autplay.application.artist.ArtistSummary? = null, artistMbid: String? = null,
@@ -158,10 +178,14 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         val workerBusy = work != null && !work.state.isFinished || starting != null || (operation != null && workList == null)
         val busy = workerBusy || !vaultMode && activeIds.isNotEmpty()
         val complete = !busy && total > 0 && ready == total
-        val progress = work?.progress?.let(CatalogDownloadProgress::from)
-        val waitReason = CatalogDownloadProgress.currentWait(work, progress)
+        val liveProgress = work?.progress?.let(CatalogDownloadProgress::from)
+        val progress = if (phase == "cancelled") null else liveProgress
+            ?: operation?.let { CatalogDownloadProgress.restore(store.progress(it)) }
+            ?: work?.outputData?.let(CatalogDownloadProgress::from)
+        val comparison = if (artistDownload) discographySummary(progress) else null
+        val waitReason = CatalogDownloadProgress.currentWait(work, liveProgress)
         val estimate = if (vaultMode) {
-            collectionWaitLabel(operation, progress?.waitSample(waitReason).takeIf { phase != "paused" && busy })
+            collectionWaitLabel(operation, progress?.waitSample(waitReason).takeIf { phase != "paused" && phase != "cancelling" && busy })
         } else {
             downloadWaitText(if (device?.running == true) transferWaitMinutes(transfers) else null)
         }
@@ -173,9 +197,10 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
         val failed = phase == null && !busy && !complete && work?.state == WorkInfo.State.FAILED
         val partial = !busy && !complete && result != null && (vaultMode || device != null)
         val caption = when {
-            phase == "paused" -> stringResource(R.string.download_state_paused)
+            phase == "cancelling" || progress?.phase == "cancelling" -> stringResource(R.string.download_catalog_cancelling)
+            phase == "paused" -> pausedCatalogLabel(progress)
             failed -> stringResource(R.string.download_retry_inline)
-            complete && artistDownload -> stringResource(R.string.download_saved_count, ready, total)
+            complete && artistDownload -> comparison ?: stringResource(R.string.download_saved_count, ready, total)
             partial && total == 0 -> stringResource(R.string.music_internet_empty)
             partial && requested != null && ready == 0 && result.refs.isEmpty() && result.unavailable > 0 ->
                 stringResource(R.string.download_no_vault_audio)
@@ -189,6 +214,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                     stringResource(R.string.download_catalog_processed, it.processed, it.total)
                 },
             ).joinToString(" · ")
+            busy && comparison != null -> comparison
             busy && result == null && (requested == null || vaultMode) -> when (progress?.phase) {
                 "discovery" -> stringResource(R.string.download_catalog_found, progress.total)
                 "inspect", "preview" -> stringResource(R.string.download_catalog_checked, progress.processed, progress.total)
@@ -205,16 +231,16 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                 R.string.music_downloading else R.string.download_state_queued)
             else -> title
         }
-        val enabled = phase != "paused" && !busy && (!complete || vaultMode) && tracks?.isEmpty() != true && (refs.isEmpty() || device != null)
+        val enabled = phase != "paused" && phase != "cancelling" && !busy && (!complete || vaultMode) && tracks?.isEmpty() != true && (refs.isEmpty() || device != null)
         val description = listOfNotNull(label, itemTitle, caption, estimate).joinToString(" · ")
-        fun beginDownload(alsoOnPhone: Boolean) {
-            if (alsoOnPhone && complete && vaultMode && operation != null) {
+        fun beginDownload(alsoOnPhone: Boolean, deepCheck: Boolean) {
+            if (!artistDownload && alsoOnPhone && complete && vaultMode && operation != null) {
                 store.setPhoneRequested(operation, true)
                 CatalogDownloadWorker.enqueuePhone(context, profile, user, operation, catalogue)
                 return
             }
             val previousError = work?.outputData?.getString("error")
-            val resume = phase != "cancelled" && tracks == null && result == null &&
+            val resume = !deepCheck && phase != "cancelled" && tracks == null && result == null &&
                 previousError !in setOf("catalog_download_missing", "music_operation_conflict")
             val op = operation?.takeIf { resume } ?: UUID.randomUUID().toString()
             starting = op
@@ -223,7 +249,7 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                 artistFromCatalog = (libraryArtist == null).takeIf { kind == "artist" }, preserveOrder = kind == "playlist", vaultStage = true)
             store.setPhoneRequested(op, alsoOnPhone)
             CatalogDownloadWorker.enqueue(context, profile, user, op, kind, if (tracks == null) artistMbid ?: id else op, false, true,
-                resolveArtist = libraryArtist?.takeIf { artistMbid == null }, vaultStage = true)
+                resolveArtist = libraryArtist?.takeIf { artistMbid == null }, vaultStage = true, deepCheck = deepCheck)
         }
         Column {
             Row(modifier = Modifier.testTag("download-$kind-$id").semantics { contentDescription = description }
@@ -250,13 +276,26 @@ internal fun CatalogDownloadAction(kind: String, id: String, itemTitle: String? 
                 }
             }
             if (failed) work.outputData.getString("error")?.let { CatalogueErrorText(it) }
-            if (vaultMode && operation != null && phase != "cancelled") {
+            if (vaultMode && operation != null && phase != "cancelled" && phase != "cancelling") {
                 PhoneDownloadAction(profile, user, operation, result, phase == "paused", catalogue, iconOnly)
             }
         }
-        if (chooseDestination) DownloadDestinationDialog(onDismiss = { chooseDestination = false }) { alsoOnPhone ->
-            chooseDestination = false
-            beginDownload(alsoOnPhone)
+        if (chooseDestination) {
+            var deepCheck by rememberSaveable { mutableStateOf(false) }
+            DownloadDestinationDialog(onDismiss = { chooseDestination = false }, options = {
+                if (artistDownload && catalogue) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("discography-deep-check")
+                        .toggleable(value = deepCheck, role = Role.Checkbox) { deepCheck = it },
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = deepCheck, onCheckedChange = null)
+                        Text(stringResource(R.string.discography_deep_check))
+                    }
+                }
+            }) { alsoOnPhone ->
+                chooseDestination = false
+                beginDownload(alsoOnPhone, deepCheck)
+            }
         }
     }
 }
@@ -281,12 +320,14 @@ internal fun rememberTrackDownloadPicker(
 }
 
 @Composable
-internal fun DownloadDestinationDialog(onDismiss: () -> Unit, onSelect: (Boolean) -> Unit) {
+internal fun DownloadDestinationDialog(onDismiss: () -> Unit, options: @Composable () -> Unit = {},
+    onSelect: (Boolean) -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.catalog_download_destination)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                options()
                 OutlinedButton(modifier = Modifier.fillMaxWidth().testTag("download-target-vault"), onClick = {
                     onSelect(false)
                 }) { Text(stringResource(R.string.catalog_download_artist_vault_only)) }

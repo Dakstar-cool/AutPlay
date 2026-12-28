@@ -53,6 +53,8 @@ class PlaylistArtworkTest {
     private val playlist = LocalId.random().value
     private val entries = List(18) { LocalId.random().value }
     private val missing = 8
+    private val late = 5
+    private var delayedArtwork: TrackMetadataEntity? = null
     private val images = mutableListOf<String>()
 
     @Test fun coversStayWithTheirRowsAfterScrollingAndReopening(): Unit = runBlocking {
@@ -125,12 +127,13 @@ class PlaylistArtworkTest {
             val sha = repository.storeArtwork(profile, bytes)
             images += sha
             val payload = """{"revision":1,"state":"READY","fields":{},"artwork_sha256":"$sha"}"""
-            db.trackMetadataDao().upsert(TrackMetadataEntity(profile, track, 1, payload, sha, 1))
+            val metadata = TrackMetadataEntity(profile, track, 1, payload, sha, 1)
+            if (index == late) delayedArtwork = metadata else db.trackMetadataDao().upsert(metadata)
             Color(rgb)
         }
     }
 
-    private fun inspect(colors: List<Color?>, order: IntProgression) {
+    private suspend fun inspect(colors: List<Color?>, order: IntProgression) {
         val tile = compose.onNodeWithTag("library-playlist:$playlist")
         compose.waitUntil(15_000) { tile.isDisplayed() }
         tile.performClick()
@@ -145,6 +148,13 @@ class PlaylistArtworkTest {
             val disc = hasTestTag("artwork-placeholder") and hasAnyAncestor(row)
             val color = colors[index]
             list.performScrollToKey(entries[index])
+            if (index == late) delayedArtwork?.let { metadata ->
+                // Publish artwork only after this row is already on screen with its placeholder.
+                val placeholder = compose.onNode(disc, useUnmergedTree = true)
+                compose.waitUntil("Missing initial placeholder", 10_000) { placeholder.isDisplayed() }
+                AutPlayRuntime.database(context).trackMetadataDao().upsert(metadata)
+                delayedArtwork = null
+            }
             val artwork = compose.onNode(if (color == null) disc else cover, useUnmergedTree = true)
             compose.waitUntil("Wrong artwork for playlist row $index", 10_000) {
                 if (!artwork.isDisplayed()) return@waitUntil false

@@ -1,11 +1,33 @@
 package app.autplay.application.recommendation
 
+import androidx.room3.withWriteTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.autplay.application.playback.NewPlaybackQueueEntry
+import app.autplay.application.playback.PlaybackPersistenceRepository
+import app.autplay.application.playback.QueueEditorRepository
+import app.autplay.application.server.ServerFeatureRepository
+import app.autplay.voice.excludeGuest
+import app.autplay.data.local.entity.ArtistCreditNameProjectionEntity
+import app.autplay.data.local.entity.ArtistCreditProjectionEntity
+import app.autplay.data.local.entity.ArtistProjectionEntity
+import app.autplay.data.local.entity.CatalogArtistCreditLinkEntity
+import app.autplay.data.local.entity.CatalogArtistCreditLinkOwnerEntity
+import app.autplay.playback.PlaybackCommand
+import app.autplay.playback.PlaybackSessionOwner
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.library.LibraryVerticalSliceRepository
+import app.autplay.application.library.PlaylistImportFile
+import app.autplay.application.library.SharedPlaylistTrack
 import app.autplay.application.library.projectMetadata
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.CollectionPreferenceEvent
+import app.autplay.data.local.entity.CatalogPage
+import app.autplay.data.local.observeCollectionFavorites
+import app.autplay.application.portableaccount.PortableAccountDataRepository
+import app.autplay.LikedReleaseWindow
+import app.autplay.likedReleaseArtists
+import app.autplay.loadLikedArtistReleases
 import app.autplay.data.local.entity.LibraryEntryEntity
 import app.autplay.data.local.entity.LocalAudioStateEntity
 import app.autplay.data.local.entity.AggregateRedirectEntity
@@ -16,6 +38,9 @@ import app.autplay.data.local.entity.ReleaseProjectionEntity
 import app.autplay.data.local.entity.UserTrackRefEntity
 import app.autplay.data.local.entity.UserTrackPreferenceEntity
 import app.autplay.data.local.entity.TrackMetadataEntity
+import app.autplay.data.local.entity.WaveSuitabilityEntity
+import app.autplay.data.local.entity.WaveFit
+import app.autplay.data.security.CredentialStore
 import app.autplay.domain.DeviceId
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
@@ -27,9 +52,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.erdtman.jcs.JsonCanonicalizer
@@ -38,6 +65,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -316,6 +344,132 @@ class OfflineRecommendationRepositoryTest {
     }
 
     @Test
+    fun artistHeartUsesCachedServerOverviewUntilDayFourteenWithoutHistory(): Unit = runBlocking {
+        val artist = "aaaa0000-0000-4000-8000-000000000001"
+        val event = CollectionPreferenceEvent(owner = USER, kind = "artist", target = "mb:$artist", liked = true, label = "QA Duo")
+        val portable = PortableAccountDataRepository(database)
+        val dao = database.catalogProjectionDao()
+        val overview = InstrumentationRegistry.getInstrumentation().context.assets
+            .open("liked-artist-overview.json").bufferedReader().use { it.readText() }
+        dao.putCatalogPage(CatalogPage(PROFILE, app.autplay.artistOverviewCacheKey(USER, artist), overview, NOW))
+        suspend fun releases(day: String, owner: String = USER, profile: String = PROFILE): List<String> {
+            val saved = database.observeCollectionFavorites(owner, profile).first()
+            var ids = emptyList<String>()
+            loadLikedArtistReleases(likedReleaseArtists(owner, saved), owner, profile,
+                read = { dao.catalogPage(profile, it) }, save = { error("Offline") }, server = { null },
+                discard = { error("An offline read cannot invalidate an artist page") },
+                window = LikedReleaseWindow({ java.time.Instant.parse("${day}T00:00:00Z") }) { rows ->
+                    assertTrue(rows.all { it.catalogueOnly && !it.fromSubscription })
+                    ids = rows.map { it.stableId }
+                })
+            return ids
+        }
+        assertTrue(releases("2026-12-24").isEmpty())
+        portable.setArtistPreference(USER, event, NOW)
+        assertEquals(listOf(RELEASE), releases("2026-12-24"))
+        assertTrue(releases("2026-12-24", owner = OTHER_USER).isEmpty())
+        assertTrue(releases("2026-12-24", profile = OTHER_PROFILE).isEmpty())
+        assertTrue(releases("2026-12-25").isEmpty())
+        portable.setArtistPreference(USER, event.copy(liked = false), NOW + 1)
+        assertTrue(releases("2026-12-24").isEmpty())
+    }
+
+    @Test
+    fun artistNameRefreshDiscardsOnlyTheObservedPageInItsProfile(): Unit = runBlocking {
+        val dao = database.catalogProjectionDao()
+        val old = CatalogPage(PROFILE, "artist-alias", "first", NOW)
+        val other = old.copy(profile = OTHER_PROFILE)
+        val exact = old.copy(pageKey = "artist-exact")
+        for (page in listOf(old, other, exact)) dao.putCatalogPage(page)
+        suspend fun discard() = dao.discardUnchangedCatalogPage(PROFILE, old.pageKey, NOW, old.document)
+        for (newer in listOf(old.copy(document = "replacement"), old.copy(observedAtMs = NOW + 1))) {
+            dao.putCatalogPage(newer)
+            discard()
+            assertEquals(newer, dao.catalogPage(PROFILE, old.pageKey))
+        }
+        dao.putCatalogPage(old)
+        discard()
+        assertTrue(dao.catalogPage(PROFILE, old.pageKey) == null)
+        assertEquals(other, dao.catalogPage(OTHER_PROFILE, old.pageKey))
+        assertEquals(exact, dao.catalogPage(PROFILE, exact.pageKey))
+    }
+
+    @Test
+    fun releaseLikesCountRecordingsAcrossAliasesAndIgnoreExcludedRefs() = runBlocking {
+        val library = database.libraryDao()
+        val track = requireNotNull(library.trackRef(TRACK))
+        val like = UserTrackPreferenceEntity(TRACK, "LIKED", null, false, "SYNCED", 0, NOW, PROFILE)
+        suspend fun likedIds() = database.recommendationPackDao().releaseArtistActivity(PROFILE, 0, NOW)
+            .mapNotNull { it.likedTrack }
+        library.upsertPreference(like)
+        for (alias in listOf(track, track.copy(serverRecordingId = null))) {
+            val id = LocalId.random().value
+            library.upsertTrackRef(alias.copy(localUserTrackRefId = id))
+            library.upsertPreference(like.copy(localUserTrackRefId = id))
+        }
+        assertEquals(listOf(RECORDING), likedIds())
+
+        val local = LocalId.random().value
+        val catalog = database.catalogProjectionDao()
+        val projection = requireNotNull(catalog.recording(LOCAL_RECORDING))
+        catalog.upsertRecordings(listOf(projection.copy(localRecordingId = local, serverRecordingId = null)))
+        repeat(2) {
+            val id = LocalId.random().value
+            library.upsertTrackRef(track.copy(localUserTrackRefId = id, localRecordingId = local, serverRecordingId = null))
+            library.upsertPreference(like.copy(localUserTrackRefId = id))
+        }
+        val third = track.copy(localUserTrackRefId = LocalId.random().value, localRecordingId = null,
+            serverRecordingId = LocalId.random().value)
+        val thirdLike = like.copy(localUserTrackRefId = third.localUserTrackRefId)
+        library.upsertTrackRef(third)
+        library.upsertPreference(thirdLike.copy(excludedFromTaste = true))
+        assertEquals(setOf(RECORDING, local), likedIds().toSet())
+        library.upsertPreference(thirdLike)
+        assertEquals(3, likedIds().size)
+        library.upsertTrackRef(third.copy(deletedAtMs = NOW))
+        assertEquals(setOf(RECORDING, local), likedIds().toSet())
+    }
+
+    @Test
+    fun releaseDaysUseDistinctQualifyingListensWithinThirtyDaysWithoutAddingLikes() = runBlocking {
+        val repo = OfflineRecommendationRepository(database)
+        repo.storeVerifiedPack(pack(), BINDING, NOW)
+        val now = java.time.Instant.parse("2026-08-17T23:59:59.999Z").toEpochMilli()
+        val day = 86_400_000L
+        val since = now - 30 * day
+        val library = database.libraryDao()
+        val second = LocalId.random().value
+        seedLocalTrack(database, PROFILE, second, LocalId.random().value, LocalId.random().value,
+            entryId = LocalId.random().value)
+        val like = UserTrackPreferenceEntity(TRACK, "LIKED", null, false, "SYNCED", 0, now, PROFILE)
+        library.upsertPreference(like)
+        library.upsertPreference(like.copy(localUserTrackRefId = second))
+        suspend fun listen(at: Long, played: Long = 30_000L, duration: Long = 60_000L, excluded: Boolean = false) {
+            database.historyDao().insert(app.autplay.data.local.entity.ListeningEventEntity(
+                LocalId.random().value, TRACK, RECORDING, at, played, duration, played.toDouble() / duration,
+                "ORGANIC", "GENERAL", null, "NONE", excluded, "SYNCED", now, serverProfileId = PROFILE,
+            ))
+        }
+        suspend fun selected() = repo.loadHomeFeed(BINDING, now).releaseArtists
+        listen(now)
+        listen(now - 60_000)
+        assertTrue(selected().isEmpty())
+        listen(now - day, played = 8_000, duration = 10_000)
+        listen(since - 1)
+        listen(now + 1)
+        listen(now - 2 * day, played = 29_999)
+        listen(now - 3 * day, played = 7_999, duration = 10_000)
+        listen(now - 4 * day, excluded = true)
+        assertTrue(selected().isEmpty())
+        library.upsertPreference(like.copy(preference = "NEUTRAL"))
+        library.upsertPreference(like.copy(localUserTrackRefId = second, preference = "NEUTRAL"))
+        listen(since)
+        assertEquals(setOf("autplay artist"), selected())
+        library.upsertPreference(like.copy(preference = "DISLIKED"))
+        assertTrue(selected().isEmpty())
+    }
+
+    @Test
     fun relevantArtistReleaseDoesNotRequireOwningItsTracksAndRemainsProfileScoped() = runBlocking {
         OfflineRecommendationRepository(database).storeVerifiedPack(pack(), BINDING, NOW)
         database.catalogProjectionDao().upsertReleases(
@@ -343,10 +497,13 @@ class OfflineRecommendationRepositoryTest {
 
         val today = java.time.Instant.parse("2026-08-17T12:00:00Z").toEpochMilli()
         val repo = OfflineRecommendationRepository(database)
-        repeat(3) {
+        val like = UserTrackPreferenceEntity(TRACK, "LIKED", null, false, "SYNCED", 0, today, PROFILE)
+        database.libraryDao().upsertPreference(like)
+        repeat(2) {
+            assertTrue(repo.loadHomeFeed(BINDING, today).recentRelevantReleases.isEmpty())
             val ref = LocalId.random().value
             seedLocalTrack(database, PROFILE, ref, LocalId.random().value, LocalId.random().value, entryId = LocalId.random().value)
-            database.libraryDao().upsertPreference(UserTrackPreferenceEntity(ref, "LIKED", null, false, "SYNCED", 0, today, PROFILE))
+            database.libraryDao().upsertPreference(like.copy(localUserTrackRefId = ref))
         }
         val withoutPack = repo.loadHomeFeed(BINDING, today)
         assertEquals("NO_USABLE_OFFLINE_PACK", withoutPack.statusCode)
@@ -525,6 +682,23 @@ class OfflineRecommendationRepositoryTest {
         assertTrue(dao.selectSongRefs(PROFILE, listOf(TRACK), now, wave = false, lessFrequentRecordings = setOf(RECORDING)).isEmpty())
     }
 
+    @Test fun likedOriginalOnlyUnlocksTheMatchingNamesakesLiveVersion(): Unit = runBlocking {
+        val dao = database.libraryDao()
+        val like = UserTrackPreferenceEntity(TRACK, "LIKED", null, false, "SYNCED", 0, NOW, PROFILE)
+        dao.upsertPreference(like)
+        val original = requireNotNull(dao.waveRecordings(PROFILE, listOf(TRACK)).single())
+        val live = original.copy(refId = "live", recordingKind = "LIVE", recordingMbid = null,
+            catalogRecordingId = "live-recording", primaryArtistId = "two")
+        // Two known owners make the liked text alone ambiguous.
+        val other = live.copy(refId = "other", title = "Other title", primaryArtistId = "one")
+        suspend fun pick(rows: List<app.autplay.data.local.dao.WaveRecordingRow>) =
+            dao.selectSongRefs(PROFILE, listOf("live"), NOW, wave = false, preloaded = rows)
+        assertEquals(listOf("live"), pick(listOf(live)))
+        assertTrue(pick(listOf(live, other)).isEmpty())
+        dao.upsertPreference(like.copy(preference = "DISLIKED"))
+        assertTrue(pick(listOf(live)).isEmpty())
+    }
+
     @Test fun firstWaveAndRefillSpaceOneCatalogArtistAcrossAliasesAndIgnoreRecentTracks() = runBlocking {
         val library = database.libraryDao()
         val template = requireNotNull(library.trackRef(TRACK))
@@ -671,6 +845,49 @@ class OfflineRecommendationRepositoryTest {
         } finally { preparation.cancelAndJoin() }
     }
 
+    @Test fun recordingVetoAppliesToBothRefsAcrossLocalTaggedFreshAndStaleSelections() = runBlocking {
+        val dao = database.libraryDao()
+        val template = requireNotNull(dao.trackRef(TRACK))
+        val entry = requireNotNull(dao.entry(LIBRARY_ENTRY))
+        val sibling = LocalId.random().value
+        val namesake = LocalId.random().value
+        val foreign = LocalId.random().value
+        for (ref in listOf(sibling, namesake, foreign)) {
+            val profile = if (ref == foreign) OTHER_PROFILE else PROFILE
+            dao.upsertTrackRef(template.copy(localUserTrackRefId = ref, localRecordingId = null,
+                serverRecordingId = if (ref == namesake) LocalId.random().value else RECORDING, serverProfileId = profile))
+            dao.upsertEntry(entry.copy(localLibraryEntryId = LocalId.random().value,
+                localUserTrackRefId = ref, serverProfileId = profile))
+        }
+        listOf(TRACK, sibling, namesake, foreign).forEach { seedWaveAudio(it) }
+        val home = OfflineRecommendationRepository(database)
+        home.storeVerifiedPack(pack(), BINDING, NOW)
+        val both = listOf(TRACK, sibling)
+        for (veto in both) {
+            for (excluded in listOf(false, true)) {
+                val pref = UserTrackPreferenceEntity(veto, if (excluded) "NEUTRAL" else "DISLIKED",
+                    null, excluded, "CLEAN", 0, NOW, PROFILE)
+                dao.upsertPreference(pref)
+                for (synced in listOf(false, true)) {
+                    assertEquals(listOf(namesake), dao.playbackCandidates(PROFILE, synced, 10,
+                        includeSyncedCatalog = synced, requireWaveAudio = true))
+                    assertTrue(dao.playbackCandidates(PROFILE, synced, 10, requireWaveAudio = true,
+                        onlyTrackIds = both).isEmpty())
+                }
+                assertTrue(both.none { dao.wavePlaybackAllowed(PROFILE, it) })
+                assertTrue(dao.wavePlaybackAllowed(OTHER_PROFILE, foreign))
+                assertFalse(dao.wavePlaybackAllowed(OTHER_PROFILE, veto))
+                assertTrue(home.loadHomeFeed(BINDING, NOW).recommendationSections.isEmpty())
+                val stale = home.loadHomeFeed(BINDING, EXPIRES + 1)
+                assertTrue(stale.isStaleFallback)
+                assertTrue(stale.recommendationSections.isEmpty())
+                dao.upsertPreference(pref.copy(preference = "NEUTRAL", excludedFromTaste = false))
+                assertTrue(both.all { dao.wavePlaybackAllowed(PROFILE, it) })
+                assertEquals(RECORDING, home.loadHomeFeed(BINDING, NOW).recommendationSections.values.flatten().single().recordingId)
+            }
+        }
+    }
+
     @Test fun dislikeAfterPreparationStillExcludesTheTrackAtPlayTime() = runBlocking {
         seedWaveAudio(TRACK)
         app.autplay.application.sync.SyncBindingInitializer(database).ensure(BINDING)
@@ -687,6 +904,505 @@ class OfflineRecommendationRepositoryTest {
             assertEquals(null, database.queueDao().activeSnapshotOnce())
             assertEquals(0, database.journalDao().eventCount())
         } finally { preparation.cancelAndJoin() }
+    }
+
+    @Test fun skippedSleepTrackStillStartsInCalmAfterHistoryCompaction() = runBlocking {
+        val now = System.currentTimeMillis()
+        val others = List(2) { LocalId.random().value }
+        val candidates = listOf(TRACK) + others
+        val recordings = listOf(RECORDING, LocalId.random().value, LocalId.random().value)
+        for ((index, id) in candidates.withIndex()) {
+            if (index > 0) seedLocalTrack(database, PROFILE, id, LocalId.random().value, recordings[index],
+                "Song $index", LocalId.random().value)
+            seedWaveAudio(id)
+            val json = """{"revision":1,"state":"READY","fields":{"moods":["sleep","calm"]}}"""
+            database.trackMetadataDao().upsert(TrackMetadataEntity(PROFILE, id, 1, json, null, now))
+        }
+        val history = database.historyDao()
+        val library = database.libraryDao()
+        val first = app.autplay.data.local.entity.ListeningEventEntity(
+            LocalId.random().value, TRACK, RECORDING, now - 120_000, 0, 180_000, 0.0, "WAVE",
+            "GENERAL", null, "NONE", false, "SYNCED", now, serverProfileId = PROFILE,
+            waveActivityId = "sleep", waveSessionId = LocalId.random().value, waveEndReason = "MANUAL_NEXT",
+        )
+        suspend fun checkSelection() {
+            assertEquals(emptyList<String>(), library.recentlyPlayedWaveRecordings(PROFILE, 0, now, "", 200)
+                .map { it.recording.refId })
+            assertTrue(library.recentWaveListens(PROFILE, 0, now).isEmpty())
+            assertEquals(null, library.preference(TRACK))
+            assertTrue(database.rankActivityTracks(PROFILE, "sleep", candidates, now).indexOf(TRACK) > 0)
+            val calm = database.rankActivityTracks(PROFILE, "calm", candidates, now)
+            assertEquals(candidates, calm)
+            assertEquals(candidates.toSet(), library.selectSongRefs(PROFILE, calm, now, wave = true).toSet())
+        }
+        history.insert(first)
+        checkSelection()
+        history.insert(first.copy(listeningEventId = LocalId.random().value, waveSessionId = LocalId.random().value,
+            playedMs = 4_000, startedAtMs = now - 60_000, completionRatio = 4.0 / 180))
+        checkSelection()
+        repeat(100) {
+            history.insert(first.copy(listeningEventId = LocalId.random().value, startedAtMs = now - it,
+                excludedFromTaste = true, waveActivityId = null, waveSessionId = null, waveEndReason = null))
+        }
+        assertEquals(null, history.event(first.listeningEventId))
+        assertEquals(2, history.activityListens(PROFILE, 0, now, "sleep").size)
+        checkSelection()
+        val queue = PersonalWaveQueue(database)
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val mix = HomeWheelRanking.suggestions(database, PROFILE, null).mixes.getValue("calm")
+        val started = queue.start(BINDING, guard, false, { true }, mix) { _, _ -> error("unexpected fetch") }
+        val actual = database.queueDao().entries(requireNotNull(started).value, 10)
+        assertEquals(candidates.toSet(), actual.map { it.localUserTrackRefId }.toSet())
+    }
+
+    @Test fun onlyEarlyActivitySkipsStayOutOfGlobalRepeatHistory() = runBlocking {
+        val now = System.currentTimeMillis()
+        val history = database.historyDao()
+        val library = database.libraryDao()
+        val reasons = listOf("MANUAL_NEXT", "AUTO", "SLEEP_TIMER")
+        val samples = listOf(0L to 180_000L, 4_000L to 180_000L, 4_000L to 5_000L,
+            125_999L to 180_000L, 126_000L to 180_000L, 180_000L to 180_000L, 9_999L to null, 10_000L to null)
+        var at = now - 100
+        for (reason in reasons) for ((played, duration) in samples) {
+            val id = LocalId.random().value
+            history.insert(app.autplay.data.local.entity.ListeningEventEntity(id, TRACK, RECORDING, ++at,
+                played, duration, duration?.let { played.toDouble() / it }, "WAVE", "GENERAL", null, "NONE",
+                false, "SYNCED", now, serverProfileId = PROFILE, variationSurface = "personal_wave",
+                variationKind = "REMIX", waveActivityId = "sleep", waveSessionId = LocalId.random().value,
+                waveEndReason = reason))
+            val outcome = history.activityListens(PROFILE, at, at, "sleep").single()
+            val penalized = ActivityListening.penalty(outcome) > 0
+            val recent = library.recentlyPlayedWaveRecordings(PROFILE, at - 1, at, "", 10)
+            assertEquals("$reason $played/$duration", played > 0 && !penalized, recent.isNotEmpty())
+            if (reason != "MANUAL_NEXT") assertFalse(penalized)
+            assertTrue(library.variationOutcomes(PROFILE, at - 1, at, listOf(TRACK)).isEmpty())
+        }
+        assertEquals(null, library.preference(TRACK))
+    }
+
+    @Test fun ninetyMinutesInOneThemeDoNotBecomeGlobalFavoritesEvenAfterCompaction() = runBlocking {
+        val now = System.currentTimeMillis()
+        val history = database.historyDao()
+        val library = database.libraryDao()
+        val start = now - 90 * 60_000L
+        val sample = app.autplay.data.local.entity.ListeningEventEntity(
+            LocalId.random().value, TRACK, RECORDING, start, 180_000L, 180_000L, 1.0,
+            "WAVE", "GENERAL", null, "NONE", false, "SYNCED", now, serverProfileId = PROFILE,
+            variationSurface = "personal_wave", waveActivityId = "energy",
+            waveSessionId = LocalId.random().value, waveEndReason = "AUTO",
+        )
+        repeat(30) {
+            history.insert(sample.copy(listeningEventId = LocalId.random().value, startedAtMs = start + it * 180_000L))
+        }
+        suspend fun checkSession() {
+            assertEquals(30, history.activityListens(PROFILE, start - 1, now, "energy").size)
+            assertEquals(30, library.recentWaveListens(PROFILE, start - 1, now).size)
+            assertTrue(library.variationOutcomes(PROFILE, start - 1, now, listOf(TRACK)).isEmpty())
+            assertTrue(library.favoriteWaveRefs(PROFILE, start - 1, now, listOf(TRACK), true).isEmpty())
+            assertTrue(database.recommendationPackDao().releaseArtistActivity(PROFILE, start - 1, now).isEmpty())
+        }
+        checkSession()
+        repeat(100) {
+            history.insert(sample.copy(listeningEventId = LocalId.random().value, startedAtMs = now - it,
+                excludedFromTaste = true, waveActivityId = null, waveSessionId = null, waveEndReason = null))
+        }
+        checkSession()
+        LibraryVerticalSliceRepository(database).setPreference(
+            BINDING, LocalId(TRACK), LocalId(PREFERENCE_EVENT), "LIKED", false, null, now + 1,
+        )
+        assertEquals(RECORDING, database.recommendationPackDao().releaseArtistActivity(PROFILE, start - 1, now)
+            .single().likedTrack)
+    }
+
+    @Test fun namedMixRechecksExplicitEvidenceInPackLibraryAndRefill() = runBlocking {
+        assertEquals(NamedWaveMix.entries.toSet(), NamedWaveMix.available.values.toSet())
+        val now = System.currentTimeMillis()
+        val recordings = listOf(RECORDING) + List(6) { LocalId.random().value }
+        val refs = listOf(TRACK) + List(6) { LocalId.random().value }
+        suspend fun tag(i: Int, fields: String, extra: String = "") {
+            val payload = """{"revision":1,"state":"READY","fields":{"artist":"Performer $i",$fields}$extra}"""
+            database.trackMetadataDao().upsert(TrackMetadataEntity(PROFILE, refs[i], 1, payload, null, now))
+        }
+        for (i in refs.indices) {
+            if (i > 0) seedLocalTrack(database, PROFILE, refs[i], LocalId.random().value, recordings[i],
+                "Sample $i", LocalId.random().value)
+            seedWaveAudio(refs[i])
+        }
+        tag(0, """"genres":["Pop"]""")
+        tag(1, """"moods":["Energy"]""")
+        tag(2, """"genres":["Dance"]""")
+        tag(3, """"moods":["Calm"]""")
+        tag(4, """"moods":["Focus"],"genres":["Instrumental"]""")
+        tag(5, """"moods":["energy","calm"]""", ""","audio_moods_v1":["energy","calm"]""")
+        tag(6, """"genres":["Dance Pop"],"moods":["energy"]""")
+        val packs = OfflineRecommendationRepository(database)
+        packs.storeVerifiedPack(pack(expiresAtMs = now + 120_000, recordings = recordings), BINDING, now)
+        val feed = packs.loadHomeFeed(BINDING, now)
+        assertEquals(refs.toSet(), feed.recommendationSections.values.flatten().map { it.localUserTrackRefId }.toSet())
+        val choices = HomeWheelRanking.suggestions(database, PROFILE, feed)
+        val groove = choices.mixes.getValue("mix_groove_one")
+        val reading = HomeWheelRanking.suggestions(database, PROFILE, null).mixes.getValue("mix_reading_one")
+        assertEquals(feed.packId, groove.packId)
+        assertEquals(setOf(refs[0], refs[1], refs[2], refs[6]), groove.trackIds)
+        assertEquals(setOf(refs[3], refs[4]), reading.trackIds)
+        assertTrue(HomeWheelRanking.ring(11, choices.weights, choices.mixes.keys, choices.taste)
+            .containsAll(listOf(groove.genre, reading.genre)))
+        val queue = PersonalWaveQueue(database)
+        val playback = app.autplay.application.playback.PlaybackPersistenceRepository(database)
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val first = requireNotNull(queue.start(BINDING, guard, false, { true }, groove) { _, _ -> error("network") })
+        val entries = database.queueDao().entries(first.value, 10)
+        assertEquals(listOf(2, 0, 1, 6), entries.map { refs.indexOf(it.localUserTrackRefId) })
+        assertTrue(entries.all { it.sourceOrigin == "RECOMMENDED" })
+        val next = guard.copy(snapshotId = first.value, queueType = "USER")
+        val second = requireNotNull(queue.start(BINDING, next, false, { true }, reading) { _, _ -> error("network") })
+        val restored = requireNotNull(playback.restoreActive())
+        assertEquals(reading.genre, PersonalWaveSession.genreOf(restored.snapshot.sourceContextId))
+        assertEquals(NamedWaveMix.Reading.key, WaveActivities.categoryOf(restored.snapshot.sourceContextId))
+        assertEquals(listOf(refs[4], refs[3]), restored.entries.map { it.localUserTrackRefId })
+        tag(4, """"genres":["Instrumental"]""")
+        assertEquals(null, queue.start(BINDING, next.copy(snapshotId = second.value), false, { true }, reading) {
+            _, _ -> error("network")
+        })
+        assertEquals(second.value, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+        tag(0, """"moods":["focus"]""")
+        val more = playback.extendWave(second.value, restored.entries.last().queueEntryId, 2, BINDING, false)
+        assertEquals(listOf(refs[0]), more.map { it.localUserTrackRefId })
+    }
+
+    // U05 experiment. Only a single, resolved primary artist can seed an album continuation.
+    private suspend fun nextAlbumTrack(snapshot: String): Pair<String, String>? {
+        val library = database.libraryDao()
+        val entries = database.queueDao().entries(snapshot, 100)
+        val queued = library.queuedWaveRecordings(PROFILE, snapshot).associateBy { it.refId }
+        val album = entries.filter { it.sourceOrigin == "LIBRARY" }.map { it.localUserTrackRefId }
+        val artist = album.map { queued[it]?.primaryArtistId }.distinct().singleOrNull() ?: return null
+        val candidates = library.playbackCandidates(PROFILE, false, 200, randomOrder = false,
+            excludeSnapshot = snapshot, requireWaveAudio = true)
+        val byRef = library.waveRecordings(PROFILE, candidates).associateBy { it.refId }
+        val eligible = library.selectSongRefs(PROFILE, candidates, System.currentTimeMillis(), wave = true,
+            queued = entries.mapNotNull { queued[it.localUserTrackRefId] }, queueSize = entries.size)
+        eligible.firstOrNull { byRef[it]?.primaryArtistId == artist }?.let { return it to "PRIMARY_ARTIST_ID" }
+        val genres = database.trackMetadataDao().forTracks(PROFILE, album + eligible)
+            .associate { it.localUserTrackRefId to HomeWheelRanking.cardGenres(it.payloadJson) }
+        val seed = album.flatMap { genres[it].orEmpty() }.toSet()
+        for (ref in eligible) {
+            if (byRef[ref]?.primaryArtistId == null) continue
+            val shared = seed.intersect(genres[ref].orEmpty()).sorted().firstOrNull() ?: continue
+            return ref to "ALBUM_GENRE:$shared"
+        }
+        return null
+    }
+
+    @Test fun albumFollowsPrimaryIdentityThenSharedGenreOnTheActiveQueue() = runBlocking {
+        val catalog = database.catalogProjectionDao()
+        val now = System.currentTimeMillis()
+        val refs = listOf(TRACK) + List(6) { LocalId.random().value }
+        val artists = List(4) { LocalId.random().value }
+        val credits = List(4) { LocalId.random().value }
+        val names = listOf("Echo", "Echo", "Nova", "Dusk")
+        for (i in artists.indices) {
+            catalog.upsertArtists(listOf(ArtistProjectionEntity("a$i", PROFILE, artists[i], names[i],
+                null, null, null, null, "ACTIVE", 1, now)))
+            catalog.upsertArtistCredits(listOf(ArtistCreditProjectionEntity("c$i", PROFILE, credits[i], names[i], 1, now)))
+            catalog.upsertArtistCreditNames(listOf(ArtistCreditNameProjectionEntity("n$i", PROFILE,
+                credits[i], artists[i], 1, names[i], "", "PRIMARY")))
+        }
+        val performer = listOf(0, 0, 1, 2, 0, 3, 0)
+        val genres = listOf("Jazz", "Jazz", "Metal", "Jazz", "Rock", "Rock", "Jazz")
+        for (i in refs.indices) {
+            val recording = if (i == 0) RECORDING else LocalId.random().value
+            if (i > 0) seedLocalTrack(database, PROFILE, refs[i], LocalId.random().value, recording,
+                "Track $i", LocalId.random().value)
+            seedWaveAudio(refs[i])
+            val scope = i.toString().repeat(64)
+            catalog.upsertArtistCreditLinks(listOf(CatalogArtistCreditLinkEntity("l$i", PROFILE, "RECORDING",
+                recording, credits[performer[i]], scope, 1, 0, true, 1, 0, now)))
+            catalog.upsertArtistCreditLinkOwners(listOf(CatalogArtistCreditLinkOwnerEntity("o$i", PROFILE,
+                "RECORDING", recording, scope, recording)))
+            val artist = if (i == 4) "Echo Alias" else names[performer[i]]
+            val json = """{"revision":1,"state":"READY","fields":{"artist":"$artist","genres":["${genres[i]}"]}}"""
+            database.trackMetadataDao().upsert(TrackMetadataEntity(PROFILE, refs[i], 1, json, null, now))
+        }
+        database.libraryDao().upsertPreference(UserTrackPreferenceEntity(refs.last(), "DISLIKED", null,
+            false, "SYNCED", 0, now, PROFILE))
+        val session = PersonalWaveSession.start("GENERAL", album = AlbumWave("Fixture", "Echo"))
+        val playback = PlaybackPersistenceRepository(database)
+        fun entry(ref: String, origin: String) = NewPlaybackQueueEntry(LocalId.random(), LocalId(ref), origin, "LOCAL_THEN_VAULT")
+        playback.activateQueue(session.id, refs.take(2).map { entry(it, "LIBRARY") }, "USER",
+            session.queueContext(BINDING), PROFILE, "GENERAL", now)
+        val editor = QueueEditorRepository(database, object : PlaybackSessionOwner {
+            override suspend fun dispatch(command: PlaybackCommand) { assertTrue(command is PlaybackCommand.RefreshQueue) }
+        })
+        for ((i, reason) in listOf(4 to "PRIMARY_ARTIST_ID", 3 to "ALBUM_GENRE:jazz")) {
+            val selection = requireNotNull(nextAlbumTrack(session.id.value))
+            assertEquals(refs[i] to reason, selection)
+            editor.addToEnd(entry(selection.first, "WAVE"), PROFILE, session.id)
+        }
+        assertEquals(null, nextAlbumTrack(session.id.value))
+        val restored = requireNotNull(playback.restoreActive())
+        assertEquals(listOf(0, 1, 4, 3), restored.entries.map { refs.indexOf(it.localUserTrackRefId) })
+        assertEquals(session.album, PersonalWaveSession.albumOf(restored.snapshot.sourceContextId))
+    }
+
+    /** Opt in with an adb reverse port to a disposable M04 fixture. No device credentials. */
+    @Test fun nightlyGenreVotesFromLoopbackApi(): Unit = runBlocking {
+        val port = InstrumentationRegistry.getArguments().getString("playlistThemesQaPort")?.toIntOrNull()
+        assumeTrue(context.packageName == "app.autplay.qa.musicshare" && port != null && port in 1024..65535)
+        val origin = "http://127.0.0.1:$port"
+        val credentials = object : CredentialStore {
+            override suspend fun read(profileId: ServerProfileId) =
+                if (profileId == BINDING.serverProfileId) "qa-playlist-themes".toByteArray() else null
+            override suspend fun write(profileId: ServerProfileId, material: ByteArray) = error("Unexpected rotation")
+            override suspend fun clear(profileId: ServerProfileId) = error("Unexpected clear")
+        }
+        val api = ServerFeatureRepository(origin, origin, BINDING.serverProfileId, credentials)
+        val library = LibraryVerticalSliceRepository(database)
+        val second = "77777777-7777-4777-8777-777777777777"
+        val serverId = "44444444-4444-4444-8444-444444444444"
+        val list = LocalId.random()
+        val dao = database.playlistDao()
+        val tracks = database.libraryDao()
+        seedLocalTrack(database, PROFILE, second, LocalId.random().value, LocalId.random().value,
+            "Second song", LocalId.random().value)
+        library.createPlaylist(BINDING, list, LocalId.random(), "Синты 🎛️", null, NOW)
+        dao.upsertPlaylist(dao.playlist(list.value)!!.copy(serverPlaylistId = serverId))
+        val refs = listOf(TRACK, second)
+        for (ref in refs) {
+            tracks.upsertTrackRef(tracks.trackRef(ref)!!.copy(serverUserTrackRefId = ref))
+            library.addPlaylistEntry(BINDING, list, LocalId.random(), LocalId(ref), LocalId.random(), null, null, NOW)
+        }
+        val titles = PlaylistAnalysis.titles(database, PROFILE).first()
+        assertEquals(mapOf(serverId to "Синты 🎛️"), titles)
+        suspend fun refresh(): Map<String, Double> {
+            PlaylistAnalysis.refresh(database, PROFILE, titles, api::playlistThemes)
+            return PlaylistAnalysis.topics(dao.playlist(list.value)!!, refs, System.currentTimeMillis())
+        }
+        assertTrue(refresh().isEmpty()) // Registration
+        assertTrue(refresh().isEmpty()) // Electronic sound alone
+        assertEquals(mapOf("electronic" to .8), refresh()) // Two distinct genre votes
+        assertTrue(PlaylistAnalysis.topics(dao.playlist(list.value)!!, listOf(TRACK), System.currentTimeMillis()).isEmpty())
+        assertTrue(refresh().isEmpty()) // Genre removed on the following night
+        assertTrue(dao.playlist(list.value)!!.waveAnalysisJson == null)
+    }
+
+    @Test fun nightlyThemesSurviveOfflineButNeverApplyToAnotherRoster(): Unit = runBlocking {
+        val library = LibraryVerticalSliceRepository(database)
+        val list = LocalId.random()
+        val second = "77777777-7777-4777-8777-777777777777"
+        val title = "Качалочка 💪"
+        val now = System.currentTimeMillis()
+        seedLocalTrack(database, PROFILE, second, LocalId.random().value, LocalId.random().value,
+            "Second song", LocalId.random().value)
+        library.createPlaylist(BINDING, list, LocalId.random(), title, null, NOW)
+        val dao = database.playlistDao()
+        assertTrue(PlaylistAnalysis.titles(database, PROFILE).first().isEmpty())
+        dao.upsertPlaylist(dao.playlist(list.value)!!.copy(serverPlaylistId = list.value))
+        val last = LocalId.random()
+        val tracks = database.libraryDao()
+        for (ref in listOf(TRACK, second)) {
+            tracks.upsertTrackRef(tracks.trackRef(ref)!!.copy(serverUserTrackRefId = ref))
+            seedWaveAudio(ref)
+            library.addPlaylistEntry(BINDING, list, if (ref == second) last else LocalId.random(),
+                LocalId(ref), LocalId.random(), null, null, NOW)
+        }
+        val titles = PlaylistAnalysis.titles(database, PROFILE).first()
+        assertEquals(mapOf(list.value to title), titles)
+        assertTrue(PlaylistAnalysis.titles(database, OTHER_PROFILE).first().isEmpty())
+        val signature = "3033ebb1f38bab51d7a1f84aa0804a6db6c82995f997106401d149e0b478f716"
+        PlaylistAnalysis.refresh(database, PROFILE, titles) { proof ->
+            assertEquals(PlaylistAnalysis.digest(title), proof.getValue(list.value).jsonPrimitive.content)
+            Json.parseToJsonElement("""{"${list.value}":{"signature":"$signature",
+                "topics":{"workout":0.74},"expires_ms":${now + 120000}}}""").jsonObject
+        }
+        val saved = dao.playlist(list.value)!!
+        assertTrue(PlaylistAnalysis.topics(saved, listOf(TRACK, second), now + 120000).isEmpty())
+        assertTrue(PlaylistAnalysis.topics(saved, listOf(TRACK, second, null), now).isEmpty())
+        assertTrue(PlaylistAnalysis.topics(saved.copy(name = "123"), listOf(TRACK, second), now).isEmpty())
+        database.close()
+        database = AutPlayDatabase.open(context, name)
+        val weights = PlaylistWaveWeights.load(database, PROFILE)
+        assertEquals(.74, weights.forTheme("workout").getValue(TRACK), 0.0001)
+        assertTrue(weights.forTheme("running").getValue(second) in .01..0.73)
+        val mix = HomeWheelRanking.suggestions(database, PROFILE, null).mixes.getValue("workout")
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val started = requireNotNull(PersonalWaveQueue(database).start(BINDING, guard, false,
+            { true }, mix) { _, _ -> error("network") })
+        assertEquals(2, database.queueDao().entries(started.value, 10).size)
+        LibraryVerticalSliceRepository(database).removePlaylistEntry(BINDING, last, LocalId.random(), NOW)
+        assertTrue(PlaylistWaveWeights.load(database, PROFILE).forTheme("workout").isEmpty())
+    }
+
+    @Test fun playlistDictionaryFeedsTheActualWheelAndSearchWithoutCreatingFalsePairs(): Unit = runBlocking {
+        val library = LibraryVerticalSliceRepository(database)
+        val list = LocalId.random()
+        val second = LocalId.random().value
+        seedLocalTrack(database, PROFILE, second, LocalId.random().value, LocalId.random().value,
+            "Second song", LocalId.random().value)
+        val ids = setOf(TRACK, second)
+        library.createPlaylist(BINDING, list, LocalId.random(), "Мой список", null, NOW)
+        for (ref in ids) {
+            seedWaveAudio(ref)
+            library.addPlaylistEntry(BINDING, list, LocalId.random(), LocalId(ref), LocalId.random(), null, null, NOW)
+        }
+        val index = PlaylistThemes.Index(emptyMap())
+        val themes = PlaylistThemes.neighbors.keys + MueWheel.axes
+        val titles = themes.map { id ->
+            val title = when (id) {
+                "evening" -> "Вечер"
+                else -> requireNotNull(PlaylistThemes.label(id, true) ?: HomeWheelTags.customLabel(id)) { id }
+            }
+            assertEquals(title, setOf(id), index.direct(title))
+            title
+        } + listOf("Панк-рок", "Рок для бега", "Не для бега")
+        for (title in titles) {
+            library.updatePlaylistMetadata(BINDING, list, LocalId.random(), title, null, NOW)
+            val choices = HomeWheelRanking.suggestions(database, PROFILE, null)
+            val expected = index.weights(title)
+            assertEquals(title, expected.keys, choices.mixes.keys)
+            assertEquals(title, expected.keys.intersect(MueWheel.axes), MueWheel.roots(18, choices).toSet())
+            val names = PlaylistThemes.searchNames(choices.mixes.keys)
+            for ((theme, weight) in expected) {
+                assertEquals(title, ids, choices.mixes.getValue(theme).trackIds)
+                assertEquals(title, weight * 2, choices.weights.getValue(theme), .0001)
+                assertTrue(theme, theme in WaveActivities.search(names.getValue(theme).first(), names))
+                val selection = database.wheelSelection(PROFILE, theme, ids.toList())
+                assertEquals(theme, ids, ids.filter(selection::contains).toSet())
+            }
+        }
+        assertTrue(database.historyDao().recentForProfile(PROFILE, 1).first().isEmpty())
+    }
+
+    @Test fun playlistWavesRecheckOfflineMembershipOnStartRefillAndReopen(): Unit = runBlocking {
+        val library = LibraryVerticalSliceRepository(database)
+        val list = LocalId.random()
+        val second = LocalId.random().value
+        val third = LocalId.random().value
+        val recording = LocalId.random().value
+        val localSecond = LocalId.random().value
+        seedLocalTrack(database, PROFILE, second, localSecond, recording, "Second song", LocalId.random().value)
+        seedLocalTrack(database, PROFILE, third, LocalId.random().value, LocalId.random().value, "C", LocalId.random().value)
+        for ((local, server) in listOf(LOCAL_RECORDING to RECORDING, localSecond to recording)) {
+            val foreign = LocalId.random().value
+            val title = if (server == RECORDING) "Local recommendation" else "Second song"
+            seedLocalTrack(database, OTHER_PROFILE, foreign, local, server, title, LocalId.random().value)
+            seedWaveAudio(foreign)
+        }
+        listOf(TRACK, second, third).forEach { seedWaveAudio(it) }
+        library.createPlaylist(BINDING, list, LocalId.random(), "Тренировка", null, NOW)
+        suspend fun append(id: String) = library.addPlaylistEntry(BINDING, list, LocalId.random(),
+            LocalId(id), LocalId.random(), null, null, NOW)
+        append(TRACK)
+        assertTrue(HomeWheelRanking.suggestions(database, PROFILE, null).mixes.isEmpty())
+        val answer = WaveSuitabilityEntity(PROFILE, second, "running", WaveFit.NO)
+        database.libraryDao().setWaveSuitability(answer)
+        append(second)
+        val veto = HomeWheelRanking.suggestions(database, PROFILE, null)
+        assertFalse("running" in veto.mixes)
+        assertTrue(veto.mixes.keys.containsAll(setOf("workout", "sport")))
+        assertFalse(database.wheelSelection(PROFILE, "running", listOf(second)).contains(second))
+        database.libraryDao().setWaveSuitability(answer.copy(choice = WaveFit.STRONG))
+        assertTrue(PlaylistWaveWeights.load(database, PROFILE).forTheme("running").getValue(second) > 1.0)
+        database.libraryDao().clearWaveSuitability(PROFILE, second, "running")
+        val offline = HomeWheelRanking.suggestions(database, PROFILE, null)
+        assertEquals("workout", MueWheel.roots(18, offline).first())
+        assertTrue(HomeWheelRanking.suggestions(database, OTHER_PROFILE, null).mixes.isEmpty())
+        for (theme in listOf("running", "sport", "energy", "motivation")) {
+            assertEquals(setOf(TRACK, second), offline.mixes.getValue(theme).trackIds)
+            assertTrue(offline.weights.getValue(theme) < offline.weights.getValue("workout"))
+        }
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val queue = PersonalWaveQueue(database)
+        val mix = offline.mixes.getValue("workout")
+        val started = requireNotNull(queue.start(BINDING, guard, false, { true }, mix) { _, _ -> error("network") })
+        val first = database.queueDao().entries(started.value, 10)
+        assertEquals(setOf(TRACK, second), first.map { it.localUserTrackRefId }.toSet())
+        append(third)
+        assertEquals(first, database.queueDao().entries(started.value, 10))
+        val more = PlaybackPersistenceRepository(database).extendWave(started.value,
+            first.last().queueEntryId, first.size, BINDING, false, allowRecycling = false)
+        assertEquals(listOf(third), more.map { it.localUserTrackRefId })
+        library.updatePlaylistMetadata(BINDING, list, LocalId.random(), "Перед сном", null, NOW)
+        database.close()
+        database = AutPlayDatabase.open(context, name)
+        val fresh = HomeWheelRanking.suggestions(database, PROFILE, null)
+        assertEquals("sleep", MueWheel.roots(23, fresh).first())
+        assertTrue(offline.mixes.keys.intersect(fresh.mixes.keys).isEmpty())
+        for (theme in listOf("sleep", "calm", "meditation", "mellow")) {
+            assertEquals(setOf(TRACK, second, third), fresh.mixes.getValue(theme).trackIds)
+        }
+        val next = guard.copy(snapshotId = started.value, queueType = "USER")
+        assertEquals(null, PersonalWaveQueue(database).start(BINDING, next, false, { true }, mix) { _, _ -> error("network") })
+        assertEquals(started.value, database.queueDao().activeSnapshotOnce()?.queueSnapshotId)
+        assertEquals(first + more, database.queueDao().entries(started.value, 10))
+        assertTrue(HomeWheelRanking.suggestions(database, OTHER_PROFILE, null).mixes.isEmpty())
+    }
+
+    @Test fun playlistWavesRespectImportsRepeatedEntriesPackAndVetoes(): Unit = runBlocking {
+        val now = System.currentTimeMillis()
+        val second = LocalId.random().value
+        val recording = LocalId.random().value
+        seedLocalTrack(database, PROFILE, second, LocalId.random().value, recording, "Second", LocalId.random().value)
+        listOf(TRACK, second).forEach { seedWaveAudio(it) }
+        val library = LibraryVerticalSliceRepository(database)
+        val list = LocalId.random()
+        val snapshot = PlaylistImportFile("Тренировка", null, listOf(RECORDING, recording).map {
+            SharedPlaylistTrack(null, null, null, it)
+        }, listOf(0, 1, 0), null)
+        val liked = UserTrackPreferenceEntity(TRACK, "LIKED", null, false, "SYNCED", 0, now, PROFILE)
+        database.libraryDao().upsertPreference(liked)
+        val before = database.historyDao().recentForProfile(PROFILE, 10).first()
+        val metadata = database.trackMetadataDao().forTracks(PROFILE, listOf(TRACK, second))
+        library.saveImportedPlaylist(BINDING, list, snapshot, NOW)
+        library.updatePlaylistMetadata(BINDING, list, LocalId.random(), "Тренировка", "Описание", NOW)
+        assertTrue(PlaylistWaveWeights.load(database, PROFILE).byTrack.isEmpty())
+        library.updatePlaylistMetadata(BINDING, list, LocalId.random(), "Перед сном", null, NOW)
+        val repo = OfflineRecommendationRepository(database)
+        repo.storeVerifiedPack(pack(expiresAtMs = now + 120_000, recordings = listOf(RECORDING, recording)), BINDING, now)
+        val feed = repo.loadHomeFeed(BINDING, now)
+        val choices = HomeWheelRanking.suggestions(database, PROFILE, feed)
+        assertEquals(2.0, choices.weights.getValue("sleep"), 0.0)
+        assertEquals(liked, database.libraryDao().preference(TRACK))
+        assertEquals(before, database.historyDao().recentForProfile(PROFILE, 10).first())
+        assertEquals(metadata, database.trackMetadataDao().forTracks(PROFILE, listOf(TRACK, second)))
+        assertEquals(setOf("sleep", "calm", "meditation", "mellow"), MueWheel.roots(23, choices).toSet())
+        val mix = choices.mixes.getValue("meditation")
+        assertEquals(feed.packId, mix.packId)
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val started = requireNotNull(PersonalWaveQueue(database).start(BINDING, guard, false, { true }, mix) { _, _ -> error("network") })
+        val entries = database.queueDao().entries(started.value, 10)
+        assertEquals(setOf(TRACK, second), entries.map { it.localUserTrackRefId }.toSet())
+        assertTrue(entries.all { it.recommendationAttributionJson != null })
+        val other = LocalId.random()
+        library.createPlaylist(BINDING, other, LocalId.random(), "Медитация", null, NOW)
+        val entry = LocalId.random()
+        library.addPlaylistEntry(BINDING, other, entry, LocalId(TRACK), LocalId.random(), null, null, NOW)
+        suspend fun weight() = PlaylistWaveWeights.load(database, PROFILE).forTheme("meditation")[TRACK]
+        assertEquals(1.0, weight())
+        library.removePlaylistEntry(BINDING, entry, LocalId.random(), NOW)
+        assertTrue(requireNotNull(weight()) < 1.0)
+        val preference = UserTrackPreferenceEntity(TRACK, "LIKED", null, true, "SYNCED", 0, now, PROFILE)
+        database.libraryDao().upsertPreference(preference)
+        assertEquals(null, weight())
+        database.libraryDao().upsertPreference(preference.copy(preference = "DISLIKED", excludedFromTaste = false))
+        assertEquals(null, weight())
+        assertFalse("sleep" in HomeWheelRanking.suggestions(database, PROFILE, feed).mixes)
+        database.libraryDao().upsertPreference(preference.copy(excludedFromTaste = false))
+        assertTrue(requireNotNull(weight()) < 1.0)
+        val json = """{"revision":1,"state":"READY","fields":{"moods":["sleep"]}}"""
+        for (ref in listOf(TRACK, second)) {
+            database.trackMetadataDao().upsert(TrackMetadataEntity(PROFILE, ref, 1, json, null, now))
+        }
+        val manual = WaveSuitabilityEntity(PROFILE, TRACK, "sleep", WaveFit.NO)
+        database.libraryDao().setWaveSuitability(manual)
+        assertFalse("sleep" in HomeWheelRanking.suggestions(database, PROFILE, feed).mixes)
+        assertFalse(database.wheelSelection(PROFILE, "sleep", listOf(TRACK)).contains(TRACK))
+        database.libraryDao().clearWaveSuitability(PROFILE, TRACK, "sleep")
+        library.deletePlaylist(BINDING, list, LocalId.random(), NOW)
+        assertEquals(null, weight())
+        val tagged = HomeWheelRanking.suggestions(database, PROFILE, null)
+        assertEquals(setOf(TRACK, second), tagged.mixes.getValue("sleep").trackIds)
+        assertFalse("meditation" in tagged.mixes)
     }
 
     @Test fun wheelPrefersTaggedRecommendationsAndRechecksBeforeReplacingQueue() = runBlocking {
@@ -768,6 +1484,211 @@ class OfflineRecommendationRepositoryTest {
         assertEquals(requireNotNull(wave).value, restored.snapshot.queueSnapshotId)
         assertEquals(catalog.map { it.first }, restored.entries.map { it.localUserTrackRefId })
         assertEquals("OFF", restored.snapshot.repeatMode)
+    }
+
+    @Test fun delayedServerWaveFiltersGuestOnStartAndRefillAndKeepsSourceRanks() = runBlocking {
+        seedWaveAudio(TRACK)
+        val more = List(3) { index ->
+            val ref = LocalId.random().value
+            val recording = LocalId.random().value
+            seedLocalTrack(database, PROFILE, ref, LocalId.random().value, recording,
+                "Distinct song $index", LocalId.random().value)
+            seedWaveAudio(ref)
+            ref to recording
+        }
+        val server = okhttp3.mockwebserver.MockWebServer()
+        fun reply(request: String, songs: List<String>) {
+            val rows = songs.mapIndexed { i, recording ->
+                """{"recommendation_request_id":"$request","recording_id":"$recording","source_rank":${i + 1},"score":0.8,"reason_code":"BASELINE","section":"for_you"}"""
+            }.joinToString(",")
+            server.enqueue(okhttp3.mockwebserver.MockResponse().setBody(
+                """{"recommendation_request_id":"$request","replay":"served","items":[$rows]}"""))
+        }
+        server.start()
+        try {
+            val url = server.url("/").toString()
+            val http = ServerFeatureRepository(url, url, BINDING.serverProfileId, object : CredentialStore {
+                override suspend fun read(profileId: ServerProfileId) =
+                    if (profileId == BINDING.serverProfileId) "synthetic-session".toByteArray() else null
+                override suspend fun clear(profileId: ServerProfileId) = error("Unexpected clear")
+                override suspend fun write(profileId: ServerProfileId, material: ByteArray) = error("Unexpected rotation")
+            })
+            val player = PlaybackPersistenceRepository(database)
+            val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+            reply(REQUEST, listOf(RECORDING, more[0].second))
+            val snapshot = requireNotNull(PersonalWaveQueue(database).start(BINDING, guard, true, { true }) { _, wave ->
+                val response = http.startWave(wave)
+                database.excludeGuest(PROFILE, TRACK)
+                response
+            })
+            assertEquals("/api/v1/recommendations", server.takeRequest().path)
+            val queue = requireNotNull(player.restoreActive())
+            val first = queue.entries.single()
+            assertEquals(more[0].first, first.localUserTrackRefId)
+            val next = requireNotNull(player.prepareWaveContinuation(queue, BINDING))
+            val request = LocalId.random().value
+            reply(request, listOf(more[1].second, more[2].second))
+            val late = http.continueWave(next.session, next.excludedRecordingIds)
+            val sent = server.takeRequest()
+            assertEquals("/api/v1/recommendations", sent.path)
+            assertTrue(sent.body.readUtf8().contains(more[0].second))
+            database.excludeGuest(PROFILE, more[1].first)
+            val added = player.extendWave(snapshot.value, first.queueEntryId, 1, BINDING, true, late).single()
+            assertEquals(more[2].first, added.localUserTrackRefId)
+            assertTrue(player.extendWave(snapshot.value, first.queueEntryId, 1, BINDING, true, late).isEmpty())
+            for ((entry, expected) in listOf(first to REQUEST, added to request)) {
+                assertTrue(entry.automatic)
+                assertEquals("RECOMMENDED", entry.sourceOrigin)
+                val attribution = Json.parseToJsonElement(requireNotNull(entry.recommendationAttributionJson)).jsonObject
+                assertEquals(expected, attribution.getValue("recommendation_request_id").jsonPrimitive.content)
+                assertEquals("2", attribution.getValue("source_rank").jsonPrimitive.content)
+            }
+            assertEquals(listOf(first, added), database.queueDao().entries(snapshot.value, 10))
+            assertEquals(0, database.journalDao().eventCount())
+        } finally { server.shutdown() }
+    }
+
+    @Test fun banSurvivesPackAndLibraryFallbackAndEmptyWavePreservesQueue() = runBlocking {
+        seedWaveAudio(TRACK)
+        val second = LocalId.random().value
+        val recording = LocalId.random().value
+        seedLocalTrack(database, PROFILE, second, LocalId.random().value, recording, "Fallback", LocalId.random().value)
+        seedWaveAudio(second)
+        val now = System.currentTimeMillis()
+        val feed = OfflineRecommendationRepository(database)
+        feed.storeVerifiedPack(pack(expiresAtMs = now + 600_000, recordings = listOf(RECORDING, recording)), BINDING, now)
+        val denied = database.excludeGuest(PROFILE, TRACK)
+        assertEquals(listOf(second), feed.loadHomeFeed(BINDING, now).recommendationSections.values.flatten().map { it.localUserTrackRefId })
+        val player = PlaybackPersistenceRepository(database)
+        val wave = PersonalWaveQueue(database)
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val id = requireNotNull(wave.start(BINDING, guard, false, { true }) { _, _ -> error("Offline HTTP") })
+        val entry = database.queueDao().entries(id.value, 10).single()
+        assertTrue(entry.automatic)
+        assertEquals(second, entry.localUserTrackRefId)
+        val attr = Json.parseToJsonElement(requireNotNull(entry.recommendationAttributionJson)).jsonObject
+        assertEquals(PACK, attr.getValue("offline_pack_id").jsonPrimitive.content)
+        assertEquals("2", attr.getValue("source_rank").jsonPrimitive.content)
+        database.excludeGuest(PROFILE, second)
+        val previous = requireNotNull(player.restoreActive())
+        val replace = guard.copy(snapshotId = id.value, queueType = "USER")
+        val empty = servedTrack().copy(items = emptyList())
+        assertEquals(null, wave.start(BINDING, replace, true, { true }) { _, _ -> empty })
+        assertTrue(player.extendWave(id.value, entry.queueEntryId, 1, BINDING, false).isEmpty())
+        assertEquals(previous.snapshot, player.restoreActive()?.snapshot)
+        assertEquals(previous.entries, player.restoreActive()?.entries)
+        app.autplay.application.artist.ArtistExclusions(database).setExcluded(PROFILE, denied, false)
+        val newRef = LocalId.random().value
+        seedLocalTrack(database, PROFILE, newRef, LocalId.random().value, LocalId.random().value, "Library only", LocalId.random().value)
+        seedWaveAudio(newRef)
+        val library = player.extendWave(id.value, entry.queueEntryId, 1, BINDING, false)
+        assertEquals(setOf(TRACK, newRef), library.map { it.localUserTrackRefId }.toSet())
+        assertTrue(library.all { it.automatic && it.sourceOrigin == "WAVE" && it.recommendationAttributionJson == null })
+    }
+
+    @Test fun similarKeepsTheOriginalPresentationWithoutCreatingAnImpression(): Unit = runBlocking {
+        seedWaveAudio(TRACK)
+        val now = System.currentTimeMillis()
+        val home = OfflineRecommendationRepository(database)
+        home.storeVerifiedPack(pack(expiresAtMs = now + 600_000), BINDING, now)
+        val feed = home.loadHomeFeed(BINDING, now)
+        val item = feed.recommendationSections.values.flatten().single()
+        val source = LocalId.random()
+        seedLocalTrack(database, PROFILE, source.value, LocalId.random().value, LocalId.random().value,
+            "Source", LocalId.random().value)
+        val doc = """{"revision":1,"state":"READY","fields":{"genres":["punk rock"],"moods":["energy"]}}"""
+        database.withWriteTransaction {
+            for (ref in listOf(TRACK, source.value)) {
+                assertTrue(database.projectMetadata(PROFILE, ref, Json.parseToJsonElement(doc).jsonObject))
+            }
+        }
+        val snapshot = LocalId.random()
+        val origin = NewPlaybackQueueEntry(LocalId.random(), source, "LIBRARY", "LOCAL_THEN_VAULT")
+        val context = PersonalWaveSession.start("GENERAL").queueContext(BINDING)
+        PlaybackPersistenceRepository(database).activateQueue(snapshot, listOf(origin), "USER", context, PROFILE, "GENERAL", now)
+        val search = app.autplay.voice.SimilarTrackSearch(database, BINDING, feed, false)
+        val local = requireNotNull(search.choose(snapshot.value, source.value) { true })
+        assertEquals("WAVE", local.entry.sourceOrigin)
+        assertEquals(null, local.entry.recommendationAttributionJson)
+        assertEquals(0, database.journalDao().eventCount())
+        val impression = home.recordPresentation(BINDING, LocalId(PACK), item, now)
+        val selected = requireNotNull(search.choose(snapshot.value, source.value) { true })
+        val guard = app.autplay.application.playback.QueueEditGuard(origin.queueEntryId.value,
+            listOf(origin.queueEntryId.value)) { true }
+        val editor = QueueEditorRepository(database, object : PlaybackSessionOwner {
+            override suspend fun dispatch(command: PlaybackCommand) { assertTrue(command is PlaybackCommand.RefreshQueue) }
+        })
+        editor.addNext(selected.entry, PROFILE, snapshot, guard, selected.stillEligible)
+        val rows = database.queueDao().entries(snapshot.value, 10)
+        assertEquals(listOf(origin.queueEntryId.value, selected.entry.queueEntryId.value), rows.map { it.queueEntryId })
+        assertTrue(rows.last().automatic)
+        assertEquals("RECOMMENDED", rows.last().sourceOrigin)
+        assertEquals(context, database.queueDao().activeSnapshotOnce()?.sourceContextId)
+        val json = Json.parseToJsonElement(requireNotNull(rows.last().recommendationAttributionJson)).jsonObject
+        assertEquals(RECORDING, json.getValue("recording_id").jsonPrimitive.content)
+        assertEquals(REQUEST, json.getValue("recommendation_request_id").jsonPrimitive.content)
+        assertEquals(PACK, json.getValue("presentation_id").jsonPrimitive.content)
+        assertEquals(impression.impressionEventId.value, json.getValue("impression_event_local_id").jsonPrimitive.content)
+        assertEquals(1, database.journalDao().eventCount())
+    }
+
+    @Test fun voiceWaveFromIsolatedSona(): Unit = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("i17Loopback") == "1")
+        check(android.os.Build.HARDWARE in setOf("ranchu", "goldfish", "ranchu64"))
+        val url = "http://127.0.0.1:49187"
+        val http = ServerFeatureRepository(url, url, BINDING.serverProfileId, object : CredentialStore {
+            override suspend fun read(profileId: ServerProfileId) =
+                if (profileId == BINDING.serverProfileId) "synthetic-wave".toByteArray() else null
+            override suspend fun clear(profileId: ServerProfileId) = error("Unexpected clear")
+            override suspend fun write(profileId: ServerProfileId, material: ByteArray) = error("Unexpected rotation")
+        })
+        val player = PlaybackPersistenceRepository(database)
+        val guard = app.autplay.application.playback.OrdinaryQueueReplacementGuard(null, null, PROFILE)
+        val known = mutableMapOf<String, String>()
+        suspend fun project(recording: String): String {
+            known[recording]?.let { return it }
+            val ref = LocalId.random().value
+            seedLocalTrack(database, PROFILE, ref, LocalId.random().value, recording,
+                "Sona song ${known.size}", LocalId.random().value)
+            seedWaveAudio(ref)
+            known[recording] = ref
+            return ref
+        }
+        var firstRequest = ""
+        val id = requireNotNull(PersonalWaveQueue(database).start(BINDING, guard, true, { true }) { _, session ->
+            val response = http.startWave(session)
+            firstRequest = response.requestId
+            assertTrue(response.items.size >= 4)
+            val forbidden = project(response.items[0].recordingId)
+            project(response.items[1].recordingId)
+            database.excludeGuest(PROFILE, forbidden)
+            response
+        })
+        val active = requireNotNull(player.restoreActive())
+        val first = active.entries.single()
+        assertTrue(first.automatic)
+        val doc = Json.parseToJsonElement(requireNotNull(first.recommendationAttributionJson)).jsonObject
+        assertEquals(firstRequest, doc.getValue("recommendation_request_id").jsonPrimitive.content)
+        assertEquals("2", doc.getValue("source_rank").jsonPrimitive.content)
+        val request = requireNotNull(player.prepareWaveContinuation(active, BINDING))
+        assertEquals(listOf(doc.getValue("recording_id").jsonPrimitive.content), request.excludedRecordingIds)
+        val response = http.continueWave(request.session, request.excludedRecordingIds)
+        assertTrue(response.items.none { it.recordingId in request.excludedRecordingIds })
+        val newSongs = response.items.filterNot { it.recordingId in known }
+        assertTrue(newSongs.size >= 2)
+        for (song in newSongs) project(song.recordingId)
+        database.excludeGuest(PROFILE, known.getValue(newSongs.first().recordingId))
+        val added = player.extendWave(id.value, first.queueEntryId, 1, BINDING, true, response)
+        assertEquals(newSongs.drop(1).map { known.getValue(it.recordingId) }.toSet(),
+            added.map { it.localUserTrackRefId }.toSet())
+        for (entry in added) {
+            assertTrue(entry.automatic)
+            val attr = Json.parseToJsonElement(requireNotNull(entry.recommendationAttributionJson)).jsonObject
+            assertEquals(response.requestId, attr.getValue("recommendation_request_id").jsonPrimitive.content)
+            val song = newSongs.single { known[it.recordingId] == entry.localUserTrackRefId }
+            assertEquals(song.sourceRank.toString(), attr.getValue("source_rank").jsonPrimitive.content)
+        }
+        assertEquals(0, database.journalDao().eventCount())
     }
 
     private fun servedTrack() = app.autplay.application.server.ServerRecommendationResult(REQUEST, "served", listOf(

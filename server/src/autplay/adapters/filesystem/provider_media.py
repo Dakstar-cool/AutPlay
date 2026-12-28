@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from autplay.adapters.media.tools import SubprocessExecutableRunner
 from autplay.adapters.youtube_music_catalog import current_song_duration
 from autplay.domain.acquisition_policy import track_review_reasons
+from autplay.domain.music_variations import cover_evidence
 from autplay.domain.track_metadata import (
     MAX_SOURCE_METADATA_BYTES,
     publication_lyric_title,
@@ -151,6 +152,8 @@ MEDIA_ERROR_EXIT_CODES = {
     "provider_runtime_unsupported": 25,
     "provider_download_failed": 26,
     "provider_track_policy_rejected": 27,
+    "provider_rate_limited": 28,
+    "provider_network_error": 29,
 }
 
 
@@ -188,19 +191,23 @@ def po_token_url(*, required: bool = False) -> str | None:
 
 def classify_download_error(error: BaseException) -> str:
     message = str(error).lower().replace("\u2019", "'")
+    if getattr(error, "status", None) == 429 or re.search(r"\bhttp(?: error)? 429\b", message):
+        return "provider_rate_limited"
+    token_request = "po token" in message or "pot provider" in message
     if any(
         marker in message
         for marker in (
             "connection refused",
             "connection reset",
+            "incomplete read",
+            "incompleteread",
             "network is unreachable",
             "timed out",
             "temporary failure in name resolution",
             "failed to resolve",
-            "unable to fetch",
         )
-    ):
-        return "provider_token_unavailable"
+    ) or (token_request and "unable to fetch" in message):
+        return "provider_token_unavailable" if token_request else "provider_network_error"
     if any(
         marker in message
         for marker in (
@@ -434,10 +441,11 @@ def main() -> int:
     flags = sys.argv[2:]
     released_performance = "--released-performance" in flags
     default_clients = "--default-clients" in flags
+    exclude_covers = "--exclude-covers" in flags
     if (
         len(sys.argv) < 2
         or len(flags) != len(set(flags))
-        or set(flags) - {"--released-performance", "--default-clients"}
+        or set(flags) - {"--released-performance", "--default-clients", "--exclude-covers"}
         or re.fullmatch(r"[A-Za-z0-9_-]{11}", sys.argv[1]) is None
     ):
         return 2
@@ -447,11 +455,12 @@ def main() -> int:
             options(require_token_provider=True, default_clients=default_clients)
         ) as ydl:
             try:
-                catalog_seconds = (
-                    current_song_duration(sys.argv[1], released_performance=True)
-                    if released_performance
-                    else current_song_duration(sys.argv[1])
-                )
+                options_for_song = {}
+                if released_performance:
+                    options_for_song["released_performance"] = True
+                if exclude_covers:
+                    options_for_song["exclude_covers"] = True
+                catalog_seconds = current_song_duration(sys.argv[1], **options_for_song)
             except Exception as error:
                 raise ProviderMediaError("provider_download_failed") from error
             if catalog_seconds is None:
@@ -462,6 +471,8 @@ def main() -> int:
             if not isinstance(info, dict) or info.get("id") != sys.argv[1]:
                 raise ProviderMediaError("provider_track_policy_rejected")
             seconds = info.get("duration")
+            if exclude_covers and cover_evidence(info):
+                raise ProviderMediaError("provider_track_policy_rejected")
             if (
                 info.get("_type", "video") != "video"
                 or info.get("live_status") not in {None, "not_live"}

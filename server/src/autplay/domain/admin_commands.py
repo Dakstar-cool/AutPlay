@@ -25,6 +25,23 @@ MANAGED_ACCOUNT_RESTORED = "web.managed_account_restored"
 
 
 @dataclass(frozen=True, slots=True)
+class JobSelection:
+    mode: str
+    ids: tuple[UUID, ...]
+    digest: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.mode not in ("cancel", "retry")
+            or not 1 <= len(self.ids) <= 20
+            or len(set(self.ids)) != len(self.ids)
+        ):
+            raise ValueError("invalid job selection")
+        if self.digest is not None and len(self.digest) != 64:
+            raise ValueError("invalid job preview")
+
+
+@dataclass(frozen=True, slots=True)
 class AdminCommand:
     actor: WebActor
     operation_id: UUID
@@ -33,6 +50,7 @@ class AdminCommand:
     reason_code: str | None = None
     managed_user_id: UUID | None = None
     expected_account_version: int | None = None
+    selection: JobSelection | None = None
 
     def __post_init__(self) -> None:
         if len(self.request_sha256) != 32:

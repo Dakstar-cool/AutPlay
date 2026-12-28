@@ -6,6 +6,7 @@ requires-python = ">=3.14.7,<3.15"
 dependencies = [
     "autplay-server",
     "onnxruntime-gpu[cuda,cudnn]==1.26.0",
+    "tokenizers==1.0.0",
 ]
 
 [project.scripts]

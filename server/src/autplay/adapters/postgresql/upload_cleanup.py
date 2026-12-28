@@ -3,18 +3,39 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.application.upload_cleanup import UploadCleanupClaim
 from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.domain.vault import OpaqueStorageKey
 
+from .models.audit import AuditEventRow
 from .models.provider_maintenance import ProviderMaintenanceRow
 from .models.upload_cleanup import UploadCleanupClaimRow
 from .models.vault import UploadSessionRow
 from .resource_limits import lock_resource_admission
-from .resource_upload_guard import upload_has_unclosed_writer
+from .resource_upload_guard import require_upload_writer, upload_has_unclosed_writer
+
+
+def expire_locked_upload(session: Session, row: UploadSessionRow, now: datetime) -> None:
+    """Caller verified the deadline and holds the OPEN device upload FOR UPDATE."""
+    require_upload_writer(session, row.upload_session_id)
+    row.state = "EXPIRED"
+    row.error_code = "upload_session_expired"
+    row.completed_at = now
+    session.add(
+        AuditEventRow(
+            actor_type="WORKER",
+            actor_user_id=row.user_id,
+            actor_device_id=row.device_id,
+            action="vault.upload_expired",
+            target_type="UPLOAD_SESSION",
+            target_id=row.upload_session_id,
+            metadata_sanitized={"phase": "P06"},
+        )
+    )
+    session.flush()
 
 
 def eligible_upload(row: UploadSessionRow) -> bool:
@@ -87,11 +108,16 @@ class PostgresUploadCleanupRepository:
         with self._sessions.begin() as session:
             lock_resource_admission(session)
             upload = session.get(UploadSessionRow, upload_id, with_for_update=True)
-            if (
-                upload is None
-                or not eligible_upload(upload)
-                or upload_has_unclosed_writer(session, upload_id)
-            ):
+            if upload is None or upload_has_unclosed_writer(session, upload_id):
+                return None
+            # A revoked or disconnected device may never request its upload again.
+            # The page is only a hint. Recheck state and DB time after taking the lock.
+            if upload.actor_kind == "DEVICE" and upload.state == "OPEN":
+                now = session.scalar(select(func.clock_timestamp()))
+                if not isinstance(now, datetime) or upload.expires_at > now:
+                    return None
+                expire_locked_upload(session, upload, now)
+            if not eligible_upload(upload):
                 return None
             return self._receipt(queue_upload_cleanup(session, upload))
 
@@ -106,7 +132,13 @@ class PostgresUploadCleanupRepository:
             )
             .where(
                 UploadSessionRow.actor_kind == "DEVICE",
-                UploadSessionRow.state.in_(("CANCELLED", "EXPIRED")),
+                or_(
+                    UploadSessionRow.state.in_(("CANCELLED", "EXPIRED")),
+                    and_(
+                        UploadSessionRow.state == "OPEN",
+                        UploadSessionRow.expires_at <= func.statement_timestamp(),
+                    ),
+                ),
                 UploadSessionRow.vault_object_id.is_(None),
                 UploadSessionRow.audio_variant_id.is_(None),
                 UploadSessionRow.computed_sha256.is_(None),

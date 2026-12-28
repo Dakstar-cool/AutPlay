@@ -17,6 +17,7 @@ class AuthorizedStream:
     byte_size: int
     media_type: str
     verified_at: datetime
+    duration_ms: int | None = None
 
     @property
     def etag(self) -> str:

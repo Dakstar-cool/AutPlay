@@ -14,6 +14,7 @@ import pytest
 from autplay.adapters.filesystem.ingest_protocol import IngestChildSettings
 from autplay.adapters.filesystem.vault_process import RetainedVaultProcess, VaultProcessSupervisor
 from autplay.adapters.offline_process_evidence import OfflineProcessEvidenceProbe
+from autplay.adapters.postgresql.dispatch_control import choose
 from autplay.adapters.postgresql.ingest_execution import PostgresIngestExecutionRepository
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.models import JobRow, UploadSessionRow, UserAccountRow
@@ -29,7 +30,7 @@ from autplay.adapters.postgresql.vault_uow import (
     SqlAlchemyVaultUnitOfWorkFactory,
     TransactionalIngestRepository,
 )
-from autplay.application.job_worker import JobLeaseLost
+from autplay.application.job_worker import JobLeaseLost, JobResourceWait
 from autplay.domain.ingest_execution import IngestExecutionStatus, IngestExecutionTicket
 from autplay.domain.jobs import JobKey, TerminalJobError
 from autplay.domain.resource_admission import ResourceAdmissionError
@@ -594,3 +595,19 @@ def test_expiry_immediately_before_sql_write_cannot_extend_deadline(
 
 
 pytestmark = pytest.mark.usefixtures("internal_io_budget")
+
+
+@pytest.mark.usefixtures("internal_io_budget")
+def test_ingest_wait_when_class_closes_after_claim(ingest: IngestFixture) -> None:
+    repo = PostgresIngestExecutionRepository(ingest.sessions)
+    ticket = ticket_for(ingest)
+    with ingest.sessions.begin() as session:
+        choose(session, "B")
+    with pytest.raises(ResourceAdmissionError, match="internal_io_busy"):
+        repo.prepare(ticket)
+    with pytest.raises(JobResourceWait):
+        repo.defer(ticket.fence, ingest.upload_id, ())
+    with ingest.sessions() as session:
+        job = session.get_one(JobRow, ticket.fence.job_id)
+        assert job.state == "RETRY_WAIT" and job.resource_waiting
+        assert job.resource_wait_count == job.attempt_count == 1

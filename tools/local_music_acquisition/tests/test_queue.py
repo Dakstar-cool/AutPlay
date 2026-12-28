@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import shutil
 import threading
 import time
+import wave
 from pathlib import Path
 from uuid import uuid4
 
@@ -49,6 +51,61 @@ def setup_queue(tmp_path: Path, text: str = "Artist - Track\n") -> tuple[Path, P
     root, output = tmp_path / "queue", tmp_path / "music"
     queue.enqueue(playlist, root, output)
     return root, output
+
+
+def test_vault_handoff_requires_matching_owner_index_and_marker(tmp_path, audio, monkeypatch):
+    from local_music_acquisition.publication import receipt_digest
+
+    index = tmp_path / "index"
+    index.mkdir()
+    owner = str(uuid4())
+    write_json(index / "owner.json", dict(schema_version=1, owner=owner))
+    monkeypatch.setenv("ACQUISITION_VAULT_OWNER", owner)
+    monkeypatch.setenv("ACQUISITION_VAULT_INDEX", str(index))
+    root, output = setup_queue(tmp_path)
+    provider = Provider(audio)
+    assert queue.run_queue(root, providers=(provider,))["downloaded"] == 1
+    path = next(output.glob("tracks/*/receipt.json"))
+    doc = read_json(path)
+    assert doc["vault_handoff_owner"] == owner
+    assert "request_id" not in doc["item"]
+    proof = dict(
+        schema_version=1,
+        state="stored_in_vault",
+        owner=owner,
+        receipt=doc,
+        receipt_sha256=receipt_digest(doc),
+    )
+    record = index / (doc["key"] + ".json")
+    write_json(record, proof)
+    path.rename(path.with_name("stored.json"))
+    (path.parent / doc["provider"] / doc["filename"]).unlink()
+    assert queue.run_queue(root, providers=(provider,))["downloaded"] == 1
+    for corrupt in ({"owner": str(uuid4())}, {"receipt_sha256": "0" * 64}):
+        write_json(record, {**proof, **corrupt})
+        assert queue.run_queue(root, providers=(provider,))["needs_review"] == 1
+    record.unlink()
+    assert queue.run_queue(root, providers=(provider,))["needs_review"] == 1
+    assert provider.calls == 1
+
+
+def test_receipt_and_resume_keep_original_silent_edges(tmp_path: Path) -> None:
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        quiet = bytes(3 * 16000 * 2)
+        wav.writeframes(quiet + b"\x00\x10\x00\xf0" * (3 * 16000) + quiet)
+    source = stream.getvalue()
+    root, output = setup_queue(tmp_path)
+    provider = Provider(source)
+    first = queue.run_queue(root, providers=(provider,))
+    assert first["downloaded"] == 1
+    assert queue.run_queue(root, providers=(provider,)) == first
+    assert provider.calls == 1
+    receipt = read_json(next(output.glob("tracks/*/receipt.json")))
+    assert receipt["duration_seconds"] == 12
+    assert receipt["sha256"] == hashlib.sha256(source).hexdigest()
+    assert next(output.glob("tracks/*/*/*.wav")).read_bytes() == source
 
 
 def test_resume_deduplicates_rows_and_verifies_real_audio(tmp_path: Path, audio: bytes) -> None:
@@ -301,6 +358,18 @@ def test_pause_resume_and_read_only_status(tmp_path: Path, audio: bytes, capsys)
     assert json.loads(capsys.readouterr().out.splitlines()[-1])["downloaded"] == 1
 
 
+def test_cancel_is_terminal_even_if_pause_marker_was_removed(tmp_path: Path, audio: bytes) -> None:
+    root, _ = setup_queue(tmp_path)
+    provider = Provider(audio)
+    write_json(root / "cancelled", {"version": 1})
+    assert queue_main(["resume", "--queue-dir", str(root)]) == 2
+    with pytest.raises(PlaylistDownloadError, match="queue_cancelled"):
+        queue.retry_unsuccessful(root)
+    summary = queue.run_queue(root, providers=(provider,))
+    assert summary["cancel_requested"] and summary["next_retry_unix"] is None
+    assert provider.calls == 0
+
+
 def test_queue_over_500_tracks_is_durable_without_batch_scripts(tmp_path: Path) -> None:
     root, _output = setup_queue(tmp_path, "".join(f"Artist - Track {i}\n" for i in range(1001)))
     assert queue.queue_status(root)["unique_tracks"] == 1001
@@ -454,9 +523,9 @@ def test_parallel_waiters_do_not_spend_budget_when_circuit_opens(tmp_path, audio
     barrier = threading.Barrier(4)
     invoke = orchestrator._ProviderLane.invoke
 
-    def simultaneous(lane, item, directory):
+    def simultaneous(lane, item, directory, *, first):
         barrier.wait(timeout=5)
-        return invoke(lane, item, directory)
+        return invoke(lane, item, directory, first=first)
 
     monkeypatch.setattr(orchestrator._ProviderLane, "invoke", simultaneous)
     summary = queue.run_queue(root, providers=(provider,), max_workers=4, max_attempts=1)

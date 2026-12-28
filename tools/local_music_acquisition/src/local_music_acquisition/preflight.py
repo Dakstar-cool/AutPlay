@@ -10,6 +10,7 @@ import stat
 import subprocess
 from pathlib import Path
 
+from .providers.base import HTTP_SOURCES, queue_source_order
 from .xray import XrayConfig
 
 
@@ -51,7 +52,13 @@ def check_runtime(options: argparse.Namespace) -> dict[str, object]:
         "jamendo": "disabled"
         if options.disable_jamendo
         else _secret_status(options.jamendo_client_id_file),
-        "hitmo": "disabled" if options.disable_hitmo else "requires_running_local_cdp_browser",
+        "hitmo": "disabled"
+        if options.disable_hitmo
+        else (
+            "http_search_cdp_for_transfer"
+            if getattr(options, "hitmo_cdp_endpoint", None)
+            else "http_search_and_transfer"
+        ),
         "yt_dlp": "disabled" if options.disable_yt_dlp else node_status(),
         "soundcloud": (
             _secret_status(options.soundcloud_client_id_file)
@@ -65,9 +72,16 @@ def check_runtime(options: argparse.Namespace) -> dict[str, object]:
         if options.yandex_token_file is None
         else _secret_status(options.yandex_token_file),
     }
+    for name in HTTP_SOURCES:
+        if getattr(options, f"enable_{name}", False):
+            checks[name] = (
+                "http_search_and_transfer"
+                if getattr(options, f"{name}_rights_confirmed", False)
+                else "rights_confirmation_required"
+            )
     if any(
         getattr(options, f"{name}_requires_proxy", False)
-        for name in ("yt_dlp", "soundcloud", "bandcamp")
+        for name in ("yt_dlp", "soundcloud", "bandcamp", "jamendo")
     ):
         settings = XrayConfig(
             binary=options.xray_binary,
@@ -85,4 +99,22 @@ def check_runtime(options: argparse.Namespace) -> dict[str, object]:
             if settings.config.is_file() and os.access(settings.config, os.R_OK)
             else "unavailable"
         )
-    return {"runtime": checks, "provider_network_verified": False}
+    report: dict[str, object] = {"runtime": checks, "provider_network_verified": False}
+    if getattr(options, "queue_dir", None) is not None:
+        mode = getattr(options, "source_order", "ordered")
+        report["source_order"] = mode
+        enabled = (
+            name
+            for name in (
+                "jamendo",
+                "hitmo",
+                "yt_dlp",
+                "soundcloud",
+                "bandcamp",
+                "yandex",
+                *HTTP_SOURCES,
+            )
+            if checks.get(name, "disabled") not in {"disabled", "rights_confirmation_required"}
+        )
+        report["queue_sources"] = queue_source_order(enabled, mode)
+    return report

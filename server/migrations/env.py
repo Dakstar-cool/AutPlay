@@ -7,12 +7,13 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
+from alembic.runtime.environment import NameFilterParentNames
 from autplay.adapters.postgresql.metadata import metadata
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import Connection, engine_from_config, pool
 
 config = context.config
 
-if config.config_file_name is not None:
+if config.config_file_name is not None and config.attributes.get("configure_logger", True):
     fileConfig(config.config_file_name)
 
 REFERENCE_SCHEMAS = frozenset(
@@ -109,7 +110,7 @@ def _database_url() -> str:
 def _include_name(
     name: str | None,
     type_: str,
-    parent_names: dict[str, str | None],
+    parent_names: NameFilterParentNames,
 ) -> bool:
     """Limit reflection to the accepted product data schemas."""
     if type_ == "schema":
@@ -123,23 +124,20 @@ def _include_name(
     return True
 
 
-def _configure(connection: object | None, *, url: str | None = None) -> None:
-    options: dict[str, object] = {
-        "target_metadata": target_metadata,
-        "include_schemas": True,
-        "include_name": _include_name,
-        "compare_type": True,
-        "compare_server_default": True,
-        "version_table_schema": None,
-        "include_object": _include_object,
-    }
-    if connection is not None:
-        options["connection"] = connection
-    if url is not None:
-        options["url"] = url
-        options["literal_binds"] = True
-        options["dialect_opts"] = {"paramstyle": "named"}
-    context.configure(**options)
+def _configure(connection: Connection | None, *, url: str | None = None) -> None:
+    context.configure(
+        connection=connection,
+        url=url,
+        literal_binds=url is not None,
+        dialect_opts={"paramstyle": "named"} if url is not None else None,
+        target_metadata=target_metadata,
+        include_schemas=True,
+        include_name=_include_name,
+        compare_type=True,
+        compare_server_default=True,
+        version_table_schema=None,
+        include_object=_include_object,
+    )
 
 
 def run_migrations_offline() -> None:

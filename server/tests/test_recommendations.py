@@ -629,6 +629,49 @@ def test_evaluation_report_is_reproducible_and_includes_candidate_metrics() -> N
     assert first.component_versions
 
 
+def test_evaluation_coverage_uses_one_catalog_across_overlapping_snapshots() -> None:
+    user_id = uuid4()
+    common, left, right = uuid4(), uuid4(), uuid4()
+    dataset = EvaluationDataset(
+        dataset_id="overlap",
+        dataset_version="1",
+        split_id="temporal-1",
+        snapshot_sha256=HASH_A,
+        event_schema_version=1,
+        code_revision="test",
+        environment="cpu-fixture",
+        catalog_recording_count=3,
+        cases=tuple(
+            EvaluationCase(
+                _query(user_id),
+                _snapshot((_track(common), _track(other, artist="other"))),
+                frozenset({common}),
+            )
+            for other in (left, right)
+        ),
+    )
+    evaluator = DeterministicOfflineEvaluator(
+        RecommendationPipelineRunner(), StaticRecommendationVersionRegistry()
+    )
+    assert evaluator.evaluate(dataset, k=1).coverage == 1.0
+    assert evaluator.evaluate(replace(dataset, catalog_recording_count=4), k=1).coverage == 0.75
+    # Each snapshot fits independently. Together they contain three distinct recordings.
+    with pytest.raises(ValueError, match="catalog count"):
+        evaluator.evaluate(replace(dataset, catalog_recording_count=2), k=1)
+
+
+@pytest.mark.parametrize("count", (True, 0, -1, 1.0))
+def test_evaluation_rejects_invalid_catalog_count(count: int) -> None:
+    track = _track(uuid4())
+    case = EvaluationCase(_query(uuid4()), _snapshot((track,)), frozenset({track.recording_id}))
+    dataset = EvaluationDataset("fixture", "1", "split", HASH_A, 1, "test", "cpu", count, (case,))
+    evaluator = DeterministicOfflineEvaluator(
+        RecommendationPipelineRunner(), StaticRecommendationVersionRegistry()
+    )
+    with pytest.raises(ValueError, match="catalog count"):
+        evaluator.evaluate(dataset)
+
+
 def test_offline_pack_contract_preserves_source_rank_and_rejects_tamper_version_expiry() -> None:
     user_id = uuid4()
     runtime = _MemoryRuntime(_snapshot((_track(user_id, preference="LIKED"),)))

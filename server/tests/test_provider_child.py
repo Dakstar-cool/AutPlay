@@ -6,7 +6,9 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -28,6 +30,7 @@ from autplay.adapters.filesystem.provider_staging import FilesystemProviderStora
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.adapters.filesystem.vault_child import ChildProtocolError, decode_document
 from autplay.adapters.filesystem.vault_process import RetainedVaultProcess
+from autplay.adapters.media.tools import FfprobeInspector
 from autplay.adapters.windows_process_tree import WindowsJobTree
 from autplay.domain.resource_execution import ExecutionState, ExecutionStatus
 from autplay.domain.vault import (
@@ -41,6 +44,49 @@ from autplay.domain.vault import (
 from autplay.runtime.resource_io_deadline import ResourceIoDeadline
 from process_tree_support import provider_ticket, wait_tree_exit
 from provider_download_support import local_provider
+
+
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg required"
+)
+def test_provider_does_not_trim_audio_before_acceptance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = tmp_path / "input.ogg"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-af",
+            "adelay=2600:all=1,apad=pad_dur=2.3",
+            "-c:a",
+            "libopus",
+            str(fixture),
+        ],
+        check=True,
+    )
+    expected = fixture.read_bytes()
+    monkeypatch.setattr(
+        provider_child,
+        "youtube_arguments",
+        lambda candidate: [
+            sys.executable,
+            "-I",
+            "-c",
+            "import pathlib,sys;sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())",
+            str(fixture),
+        ],
+    )
+    path = download_youtube("abcdefghijk", tmp_path, 1024**2)
+    assert path.read_bytes() == expected
+    inspected = FfprobeInspector("ffprobe").inspect(path, single_audio=True)
+    assert inspected.duration_ms == pytest.approx(5900, abs=20)
 
 
 @pytest.mark.parametrize(
@@ -253,9 +299,10 @@ def test_downloader_output_is_read_with_a_hard_memory_bound(
     assert process.killed and process.stdout.closed
 
 
+@pytest.mark.parametrize("exclude_covers", [False, True])
 @pytest.mark.parametrize("partial", [False, True])
 def test_youtube_retries_a_refused_player_for_the_same_recording_before_audio(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool, exclude_covers: bool
 ) -> None:
     attempts: list[tuple[list[str], Path, float]] = []
 
@@ -270,14 +317,24 @@ def test_youtube_retries_a_refused_player_for_the_same_recording_before_audio(
     monkeypatch.setattr(provider_child, "_download_youtube_audio", download)
     if partial:
         with pytest.raises(ProviderChildError, match="provider_challenge_unresolved"):
-            download_youtube("abcdefghijk", tmp_path, 10_000, released_performance=True)
+            download_youtube(
+                "abcdefghijk",
+                tmp_path,
+                10_000,
+                released_performance=True,
+                exclude_covers=exclude_covers,
+            )
         assert len(attempts) == 1
         assert attempts[0][1].read_bytes() == b"partial audio"
         return
-    result = download_youtube("abcdefghijk", tmp_path, 10_000, released_performance=True)
+    result = download_youtube(
+        "abcdefghijk", tmp_path, 10_000, released_performance=True, exclude_covers=exclude_covers
+    )
 
     first, second = attempts
-    assert first[0][-3:] == ["abcdefghijk", "--released-performance", "--default-clients"]
+    flags = ["--exclude-covers"] if exclude_covers else []
+    expected = ["abcdefghijk", *flags, "--released-performance", "--default-clients"]
+    assert first[0][-len(expected) :] == expected
     assert second[0] == first[0][:-1]
     assert first[1].stat().st_size == 0
     assert result == second[1] == tmp_path / "audio-fallback.media"

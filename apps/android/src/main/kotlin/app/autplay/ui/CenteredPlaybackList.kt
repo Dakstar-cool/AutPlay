@@ -16,14 +16,16 @@ import kotlinx.coroutines.flow.first
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Position once per visit, after measuring the actual row. Only add edge space if scrolling is clamped. */
+/** Center the opening row as the sheet settles. Never follow playback or override a drag. */
 @Composable
 internal fun CenteredPlaybackList(
     currentIndex: Int, currentKey: String?, modifier: Modifier, spacing: Dp,
     state: LazyListState = rememberLazyListState(),
     content: LazyListScope.() -> Unit,
 ) {
-    var positioned by remember { mutableStateOf(false) }
+    var dragged by remember(state) { mutableStateOf(false) }
+    var anchor by remember(state) { mutableStateOf<String?>(null) }
+    val height by remember(state) { derivedStateOf { state.layoutInfo.viewportSize.height } }
     var before by remember { mutableIntStateOf(0) }
     var after by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
@@ -33,10 +35,13 @@ internal fun CenteredPlaybackList(
 
     LaunchedEffect(state) {
         state.interactionSource.interactions.first { it is DragInteraction.Start }
-        positioned = true
+        dragged = true
     }
-    LaunchedEffect(currentKey, currentIndex, positioned) {
-        if (positioned || currentKey == null || currentIndex < 0) return@LaunchedEffect
+    // A modal can first measure the list before applying the system bar insets.
+    // Recompute for its final viewport even when the current entry hasn't changed.
+    LaunchedEffect(state, currentKey, currentIndex, height, dragged) {
+        if (dragged || height == 0 || currentKey == null || currentIndex < 0) return@LaunchedEffect
+        if (anchor != null && anchor != currentKey) return@LaunchedEffect
         state.scrollToItem(currentIndex)
         repeat(3) {
             val delta = snapshotFlow {
@@ -47,12 +52,12 @@ internal fun CenteredPlaybackList(
             }.first { it != null } ?: return@LaunchedEffect
             val remaining = (delta - state.scrollBy(delta)).roundToInt()
             if (abs(remaining) <= 1) {
-                positioned = true
+                anchor = currentKey
                 return@LaunchedEffect
             }
             if (remaining < 0) before -= remaining else after += remaining
             snapshotFlow { state.layoutInfo }.first { it.beforeContentPadding == before && it.afterContentPadding == after }
         }
-        positioned = true
+        anchor = currentKey
     }
 }

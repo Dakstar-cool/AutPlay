@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from uuid import UUID
 
+from .acquisition_policy import MAX_REFERENCE_SECONDS
 from .models import PlaylistItem
 
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
@@ -20,6 +21,7 @@ MAX_ROW_BYTES = 64 * 1024
 MAX_FIELD_CHARS = 4_000
 _NUMBERED_LINE = re.compile(r"^\s*[1-9][0-9]{0,6}[.)]\s+(?P<track>.+?)\s*$")
 _SECTION_MARKER = re.compile(r"^={3,}.*={3,}$")
+SHARED_HEADER = "request_id\tartist\ttitle\talbum\tduration_ms\trecording_mbid"
 CATALOGUE_HEADER = "recording_mbid\tartist\ttitle\talbum\tduration_ms"
 
 
@@ -64,8 +66,8 @@ def parse_playlist(payload: bytes) -> ParsedPlaylist:
 
     text, encoding = _decode(payload)
     lines = text.splitlines()
-    if lines and lines[0] == CATALOGUE_HEADER:
-        return _parse_catalogue(lines[1:], encoding)
+    if lines and lines[0] in {CATALOGUE_HEADER, SHARED_HEADER}:
+        return _parse_catalogue(lines[1:], encoding, shared=lines[0] == SHARED_HEADER)
     rows: list[PlaylistItem] = []
     for number, raw_line in enumerate(lines, start=1):
         line = raw_line.strip()
@@ -109,19 +111,23 @@ def parse_playlist(payload: bytes) -> ParsedPlaylist:
     return ParsedPlaylist(encoding, tuple(rows))
 
 
-def _parse_catalogue(lines: list[str], encoding: str) -> ParsedPlaylist:
+def _parse_catalogue(lines: list[str], encoding: str, *, shared: bool) -> ParsedPlaylist:
     if encoding not in {"utf-8-sig", "utf-8"} or not 1 <= len(lines) <= MAX_IMPORT_ROWS:
         raise PlaylistParseError("import.catalogue_invalid")
     rows = []
     seen = set()
     for number, line in enumerate(lines, 2):
         try:
-            recording, artist, title, album, duration = line.split("\t")
+            fields = line.split("\t")
+            recording_mbid = fields.pop() if shared else ""
+            if recording_mbid and str(UUID(recording_mbid)) != recording_mbid:
+                raise ValueError
+            recording, artist, title, album, duration = fields
             if (
                 str(UUID(recording)) != recording
                 or recording in seen
                 or not re.fullmatch(r"[1-9][0-9]{0,6}", duration)
-                or int(duration) > 20 * 60 * 1000
+                or int(duration) > MAX_REFERENCE_SECONDS * 1000
                 or not artist.strip()
                 or not title.strip()
                 or any(len(field) > 1000 or not field.isprintable() for field in (artist, title))
@@ -139,7 +145,8 @@ def _parse_catalogue(lines: list[str], encoding: str) -> ParsedPlaylist:
                 title,
                 album or None,
                 expected_duration_seconds=int(duration) / 1000,
-                catalogue_id=recording,
+                catalogue_id=(recording_mbid or None) if shared else recording,
+                request_id=recording if shared else None,
             )
         )
     return ParsedPlaylist(encoding, tuple(rows))

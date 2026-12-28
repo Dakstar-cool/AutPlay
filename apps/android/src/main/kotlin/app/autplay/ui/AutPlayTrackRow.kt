@@ -24,12 +24,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -74,7 +76,9 @@ internal fun AutPlayTrackRow(
     showPlayIcon: Boolean = true,
     artistLinks: (@Composable () -> Unit)? = null,
     artworkReleaseMbid: String? = null,
+    searchArtwork: androidx.compose.ui.graphics.painter.Painter? = null,
     containerColor: Color = if (selected) MaterialTheme.colorScheme.primaryContainer else AutPlayTokens.colors.raisedSurface,
+    usesOriginalCover: Boolean = false,
     actions: (@Composable () -> Unit)? = null,
 ) {
     Surface(
@@ -92,14 +96,29 @@ internal fun AutPlayTrackRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = 48.dp,
-                trackId = trackId, catalogCoverId = artworkReleaseMbid)
+            val originalDescription = if (usesOriginalCover) stringResource(R.string.music_original_cover) else null
+            // At large font sizes keep the artwork column narrow so the controls still fit.
+            val captionBelowArt = originalDescription != null && LocalDensity.current.fontScale <= 1.2f
+            if (captionBelowArt) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = 48.dp, painter = searchArtwork)
+                    Text(stringResource(R.string.music_original_cover_short),
+                        modifier = Modifier.clearAndSetSemantics { contentDescription = originalDescription },
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface)
+                }
+            } else {
+                AutPlayArtwork(title, Modifier.clearAndSetSemantics {}, size = 48.dp,
+                    trackId = trackId, catalogCoverId = artworkReleaseMbid, painter = searchArtwork)
+            }
             Column(Modifier.weight(1f)) {
                 Text(musicDisplayTitle(title), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     fontWeight = if (selected) FontWeight.Bold else null,
                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
                 if (artistLinks != null) artistLinks() else Text(artist?.let(::musicDisplayCredit) ?: stringResource(R.string.library_unknown_artist), style = MaterialTheme.typography.bodyMedium,
                     color = AutPlayTokens.colors.mutedText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!captionBelowArt && originalDescription != null) {
+                    Text(originalDescription, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface)
+                }
                 if (!detail.isNullOrBlank()) {
                     Text(
                         detail,

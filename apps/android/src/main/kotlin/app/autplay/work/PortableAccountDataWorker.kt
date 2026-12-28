@@ -52,7 +52,8 @@ class PortableAccountDataWorker(context: Context, parameters: WorkerParameters) 
                 M5SessionRotationClient(SettingsM5RotationContextResolver(store), AndroidM5DeviceKeyStore()),
                 beforeRequest = {
                     val current = store.settings.first()
-                    check(authority.ownership()?.accountId == accountId && current.activeUserId?.value == accountId &&
+                    check(!current.accountSignedOut && authority.ownership()?.accountId == accountId &&
+                        current.activeUserId?.value == accountId &&
                         current.activeServerProfileId?.value == profileId && current.serverBaseUrl == captured.serverBaseUrl &&
                         current.deviceId == captured.deviceId && current.m5Binding?.bindingCommitId == binding.bindingCommitId) { "ACCOUNT_DATA_BINDING_CHANGED" }
                 },

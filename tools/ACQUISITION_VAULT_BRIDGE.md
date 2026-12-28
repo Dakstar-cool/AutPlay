@@ -70,6 +70,102 @@ user sessions, `LOCAL_BRIDGE`-only admissions, exact permit/execution cleanup an
 Use the normal disposable PostgreSQL fixture for
 `server/tests/postgresql/test_acquisition_bridge.py`.
 
+## Retiring a queue copy after publication
+
+`tools/acquisition_vault_handoff.py` is a separate operator process. It leaves the
+bridge's read-only acquisition mounts unchanged. Use the same version of the API,
+bridge, operator, host agent and queue worker. Stop older workers before enabling
+retirement. An older queue cannot understand a receipt without its audio.
+
+Run the operator in the server Python environment with `server/src` and
+`tools/local_music_acquisition/src` on `PYTHONPATH`, the existing API settings and
+the owner's bridge checkpoints. Vault and checkpoints need read access only.
+Use a private, persistent, empty index directory per owner, outside all other roots.
+Only the operator can write it. The agent and worker must be able to read it.
+Keep the index in backups. It contains receipt metadata and no audio.
+
+1. Review candidates with the default report. No audio, index, checkpoints or
+   database rows are changed. Each `--root` is an explicit queue output directory.
+   The flat legacy directory is unsupported. Avoid parallel scans.
+
+   ```sh
+   python tools/acquisition_vault_handoff.py --root /music --state /checkpoints \
+     --owner "$OWNER_UUID" --index /published --include-existing
+   ```
+
+2. Use `--index-only` to initialize the index and register valid publications
+   while keeping all audio. Add `--include-existing` for pre-upgrade receipts
+   only after reviewing the report. An older bridge may need to finish its
+   metadata handoff before a receipt qualifies. Do not edit its checkpoints.
+3. Configure the agent environment with `ACQUISITION_VAULT_INDEX` set to the
+   absolute host path of this index and `ACQUISITION_VAULT_OWNER` set to the
+   canonical owner UUID. The launcher binds just the index read-only. Keep
+   one shared output for jobs that could overlap before publication.
+4. Once reuse has been verified, `--apply --watch` checks new managed receipts
+   every minute and releases eligible queue audio after the active queue yields
+   its lock. An ordinary invocation without `--apply` never removes audio.
+   Keep `--include-existing` out of the continuous command. An explicit one-off
+   migration can use it with `--apply` after separate review. Keep a backup.
+
+The operator requires a regular single-link file, the correct queue key, exact
+source signature and SHA-256, published checkpoint, scheduled matching metadata,
+active owner and bridge device, matching committed or reused upload, current
+owner playback resolution to that upload and independent verification of the
+stored Vault object. For an identical recording the bridge skips metadata and
+upload work. The operator then requires a fresh, unique match in the owner's
+canonical library by identity, duration and exact digest. Upgrades must pass
+this match as well. A rejected alternative (`kept`) stays in staging.
+The operator checks for changes under the queue lock before release.
+Any conflict, missing evidence, policy hold or failed check keeps the source.
+The index is flushed before `receipt.json` becomes `stored.json`. Only the
+specific audio file can then be removed. Attribution and other files remain.
+A restart between those steps repeats verification before finishing the release.
+
+The queue reuses only the same normalized request key, including edition and
+catalogue constraints. A local marker alone cannot authorize reuse. `downloaded`
+remains the compatible job status with `stored_in_vault` on reconciled jobs.
+Queue verification checks the receipt against the owner index for retired files.
+The catalog separately checks live playback and reports missing or conflicting
+publications for review without requesting a replacement from a provider.
+If the index is lost, stop the worker and restore it from backup. Never replace
+it with an empty directory or delete the retained markers.
+
+To pause retirement, stop only the handoff process. Leave the read-only index
+available to all queues. Switching back to a pre-upgrade worker requires
+restoring its audio and original receipts first.
+
+
+### Automatic handoff on Sona
+
+The host runs `autplay-vault-handoff.service` separately from the bridge.
+The web queue mounts its owner's publication index read-only and writes
+`vault_handoff_owner` into new receipts. Only the eight bridge output roots
+listed in `acquisition_vault_sona.py` and the unit are enrolled. Standalone
+playlist jobs, pre-enrollment files and unmarked receipts stay outside the
+policy. Do not run a second handoff process against the same queues.
+
+The service checks for changes about every 30 seconds. A queue holding
+`.acquisition.lock` retains its files until it releases the lock. A reader
+detected by `fuser`, an uncertain result or a failed verification defers the
+operation. The service compares the source and local Vault object against
+the receipt, confirms the exact published upload and owner playback in a
+read-only transaction, then writes the index and a private recovery record.
+Only the matching download and its empty provider directory can be removed.
+A retained `stored.json` lets the worker reuse the verified publication.
+
+For Sona's older bridge, only the exact 11-field published checkpoint
+without metadata fields qualifies for the compatibility path. Any metadata
+field requires a matching scheduled metadata digest. The generic operator
+continues to require that digest for every release.
+
+Check `systemctl is-active autplay-vault-handoff.service` and the timestamp
+and counters in `/run/autplay-vault-handoff/status.json`. The released count
+covers the current process lifetime. Back up `published`, `backup/automatic`
+and `/etc/autplay-vault-handoff.json` with the original migration receipts.
+The private configuration pins the owner, enrollment time and hashes of
+the deployed worker, launcher and publication modules. A mismatch suspends
+retirement. Revalidate the queue and replay a test receipt before updating
+those hashes. Preserve the enrollment time across upgrades.
 
 ## Music Preservation Watcher
 

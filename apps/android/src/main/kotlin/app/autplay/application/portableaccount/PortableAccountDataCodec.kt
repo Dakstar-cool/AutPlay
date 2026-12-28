@@ -20,7 +20,21 @@ object PortableAccountDataCodec {
     const val ZERO_ID: String = "00000000-0000-0000-0000-000000000000"
     const val ARTIST_PREFERENCES_SOURCE: String = "artist_preferences"
     internal const val ARTIST_PREFERENCE: String = "ARTIST_PREFERENCE"
+    internal const val MOMENTS_SOURCE = "moments_v1"
+    internal const val MOMENT_LIST = "MOMENT_LIST"
+    internal const val MOMENT_ENTRY = "MOMENT_ENTRY"
+    internal fun isMoment(kind: String): Boolean = kind == MOMENT_LIST || kind == MOMENT_ENTRY
+    const val EXCLUSIONS_SOURCE = "artist_exclusions"
+    internal const val ARTIST_EXCLUSION = "ARTIST_EXCLUSION"
     val sources: List<String> = listOf("records", "history", "preferences", "playlists", "playlist_entries", "tastes")
+    // These sources have independent cursors and can be absent on older servers.
+    internal fun accepts(source: String, kind: String): Boolean = when (source) {
+        MOMENTS_SOURCE -> isMoment(kind)
+        EXCLUSIONS_SOURCE -> kind == ARTIST_EXCLUSION
+        ARTIST_PREFERENCES_SOURCE -> kind == ARTIST_PREFERENCE
+        else -> source in sources && !isMoment(kind) && kind != ARTIST_EXCLUSION && kind != ARTIST_PREFERENCE
+    }
+
     private val common = setOf("version", "updated_at_ms")
 
     fun uuid(value: String): String {
@@ -34,7 +48,12 @@ object PortableAccountDataCodec {
         val kind = text(value, "kind", 40)
         val d = value["document"] as? JsonObject ?: invalid()
         require(canonicalAccountRequest(d).size <= 16_384) { "ACCOUNT_DATA_INVALID" }
-        integer(d, "version", 1, 1); integer(d, "updated_at_ms", 0, 8_640_000_000_000_000)
+        integer(d, "version", 1, 1)
+        if (kind == ARTIST_EXCLUSION) {
+            ArtistExclusionRule.decode(d)
+            return PortableDataRecord(id, kind, d)
+        }
+        integer(d, "updated_at_ms", 0, 8_640_000_000_000_000)
         val keys = when (kind) {
             "LISTENING" -> {
                 val aliases = (d["event_ids"] as? JsonArray)?.map { uuid(it.jsonPrimitive.content) } ?: invalid()
@@ -88,6 +107,24 @@ object PortableAccountDataCodec {
                     fields + "artist_aliases"
                 } else fields
             }
+            MOMENT_LIST -> {
+                require(text(d, "name", 120).isNotBlank())
+                require(text(d, "mode", 10) in setOf("SETS", "CONTINUOUS", "INTERVAL"))
+                integer(d, "rest_seconds", 1, 3600)
+                flag(d, "deleted")
+                setOf("name", "mode", "rest_seconds", "deleted")
+            }
+            MOMENT_ENTRY -> {
+                uuid(text(d, "playlist_id", 36))
+                track(d)
+                checkedText(d["title"], 2000, true)
+                val start = integer(d, "start_ms", 0, 3_599_999)
+                val end = integer(d, "end_ms", start + 1, 3_600_000)
+                app.autplay.playback.MomentClip(text(d, "audio_version", 71), start, end)
+                integer(d, "position", 1, 8_640_000_000_000_000)
+                flag(d, "deleted")
+                setOf("playlist_id", "track_key", "title", "audio_version", "start_ms", "end_ms", "position", "deleted")
+            }
             "PLAYLIST" -> {
                 text(d, "name", 500); checkedText(d["description"], 2000, true); flag(d, "deleted")
                 setOf("name", "description", "deleted")
@@ -126,7 +163,7 @@ object PortableAccountDataCodec {
             put("genres", JsonArray(genres.map(::JsonPrimitive))); put("started_at_ms", row.startedAtMs); put("played_ms", row.playedMs)
             put("duration_ms", row.durationMs?.let(::JsonPrimitive) ?: JsonNull); put("excluded_from_taste", row.excluded)
             put("event_origin", row.origin); put("context", row.context)
-            WaveActivitySignal.from(row.origin, row.excluded, row.waveActivityId, row.waveSessionId,
+            WaveActivitySignal.fromLocal(row.origin, row.excluded, row.waveActivityId, row.waveSessionId,
                 row.waveMetadataRevision, row.waveEndReason)?.let { put(WaveActivitySignal.KEY, it.wire()) }
         })
     }
@@ -149,6 +186,12 @@ object PortableAccountDataCodec {
     /** Same LWW ordering as the server, with deterministic identity alias unions. */
     fun merge(old: PortableDataRecord, incoming: PortableDataRecord): PortableDataRecord {
         require(old.kind == incoming.kind) { "ACCOUNT_RECORD_IDENTITY_CONFLICT" }
+        if (old.kind == ARTIST_EXCLUSION) {
+            require(old.recordId == incoming.recordId) { "ACCOUNT_RECORD_IDENTITY_CONFLICT" }
+            val first = ArtistExclusionRule.decode(old.document)
+            val second = ArtistExclusionRule.decode(incoming.document)
+            return if (first.merge(second) == second) incoming else old
+        }
         if (old.kind != "LISTENING") {
             val first = old.document["updated_at_ms"]!!.jsonPrimitive.long
             val second = incoming.document["updated_at_ms"]!!.jsonPrimitive.long

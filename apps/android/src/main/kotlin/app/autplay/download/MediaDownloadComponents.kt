@@ -5,9 +5,13 @@ import android.os.SystemClock
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.exoplayer.offline.DefaultDownloadIndex
+import androidx.media3.exoplayer.offline.DefaultDownloaderFactory
+import androidx.media3.exoplayer.offline.DownloaderFactory
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.Download
 import java.io.File
@@ -58,15 +62,15 @@ object MediaDownloadComponents {
             .setAllowCrossProtocolRedirects(false)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
-        val upstream = VaultPlaybackDataSource.productionFactory(context, http)
         val executor = Executors.newFixedThreadPool(MAX_PARALLEL_DOWNLOADS)
-        val manager = DownloadManager(
-            context,
-            provider,
-            downloadCache,
-            upstream,
-            executor,
-        ).apply {
+        // The persisted request carries the local intent ID even after process restoration.
+        // Leave the stable URI and cache key independent of the current admission.
+        val downloaders = DownloaderFactory { request ->
+            val upstream = VaultPlaybackDataSource.productionFactory(context, http, downloadIntentId = request.id)
+            val cache = CacheDataSource.Factory().setCache(downloadCache).setUpstreamDataSourceFactory(upstream)
+            DefaultDownloaderFactory(cache, executor).createDownloader(request)
+        }
+        val manager = DownloadManager(context, DefaultDownloadIndex(provider), downloaders).apply {
             maxParallelDownloads = MAX_PARALLEL_DOWNLOADS
             // Restored requests remain Wi-Fi-only until the persisted preference is loaded.
             setRequirements(downloadNetworkRequirements(allowMeteredNetwork = false))

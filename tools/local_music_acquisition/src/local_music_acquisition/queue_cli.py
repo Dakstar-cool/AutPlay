@@ -1,4 +1,4 @@
-"""Local operator controls; no provider/network calls for status, pause, or retry."""
+"""Queue controls. Only init with explicit duration lookup can use the network."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--normalize-numbered", action="store_true")
     parser.add_argument("--normalization-catalog", type=Path)
+    parser.add_argument("--auto-durations", action="store_true")
     parser.add_argument("--include-not-found", action="store_true")
     options = parser.parse_args(arguments)
     try:
@@ -32,6 +33,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 options.queue_dir,
                 options.output_dir,
                 normalize=options.normalize_numbered,
+                auto_durations=options.auto_durations,
                 normalization_catalog=options.normalization_catalog
                 or (
                     options.output_dir / "normalization-catalog.json"
@@ -40,9 +42,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 ),
             )
         elif options.action == "verify":
-            summary = verify_downloads(options.queue_dir)
+            summary = verify_downloads(options.queue_dir, output=options.output_dir)
         else:
             summary = queue_status(options.queue_dir)
+            if options.action in {"resume", "retry", "pause"} and summary.get("cancel_requested"):
+                raise PlaylistDownloadError("queue_cancelled")
             if options.action == "pause":
                 write_json(options.queue_dir / "pause", {"paused": True})
             elif options.action == "resume":

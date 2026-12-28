@@ -1,0 +1,81 @@
+{
+  "contract_version": "artist-overview-v1",
+  "baseline_id": "bbbb0000-0000-4000-8000-000000000001",
+  "tracks": {
+    "contract_version": "music-discovery-v1",
+    "source": "MusicBrainz",
+    "source_scope": "INTERNET",
+    "availability": "METADATA_ONLY",
+    "acquisition_allowed": false,
+    "capabilities": {
+      "direct_acquisition": false,
+      "track_source_search": true
+    },
+    "items": [],
+    "limit": 25,
+    "offset": 0,
+    "total_count": 0,
+    "next_offset": null,
+    "truncated": false
+  },
+  "releases": {
+    "contract_version": "music-discovery-v1",
+    "source": "MusicBrainz",
+    "source_scope": "INTERNET",
+    "availability": "METADATA_ONLY",
+    "acquisition_allowed": false,
+    "capabilities": {
+      "direct_acquisition": false,
+      "track_source_search": true
+    },
+    "items": [],
+    "limit": 25,
+    "offset": 0,
+    "total_count": 0,
+    "next_offset": null,
+    "truncated": false
+  },
+  "latest": {
+    "contract_version": "music-discovery-v1",
+    "source": "MusicBrainz",
+    "source_scope": "INTERNET",
+    "availability": "METADATA_ONLY",
+    "acquisition_allowed": false,
+    "capabilities": {
+      "direct_acquisition": false,
+      "track_source_search": true
+    },
+    "items": [
+      {
+        "id": "musicbrainz:release:eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        "entity_type": "release",
+        "entity_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        "title": "Boundary",
+        "artist": "QA Duo",
+        "release_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        "recording_id": null,
+        "release_date": "2026-12-10",
+        "country": null,
+        "disambiguation": null,
+        "duration_ms": null,
+        "disc_number": null,
+        "track_number": null,
+        "recording_title": null,
+        "source": "MusicBrainz",
+        "availability": "METADATA_ONLY",
+        "acquisition_allowed": false,
+        "can_browse_tracks": true,
+        "download_search_query": null
+      }
+    ],
+    "limit": 25,
+    "offset": 0,
+    "total_count": 1,
+    "next_offset": null,
+    "truncated": false
+  },
+  "latest_complete": true,
+  "artist_mbid": "aaaa0000-0000-4000-8000-000000000001",
+  "library_artist_id": null,
+  "refreshing": false
+}

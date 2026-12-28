@@ -27,6 +27,7 @@ from autplay.adapters.filesystem.vault_child import (
     write_frame,
 )
 from autplay.domain.vault import (
+    InvalidStorageKeyError,
     OpaqueStorageKey,
     Sha256Digest,
     StorageSafetyError,
@@ -75,6 +76,7 @@ def child() -> Iterator[Child]:
             greeting = decode_document(payload)
             assert greeting["pid"] == process.pid
             assert isinstance(greeting["nonce"], str) and len(greeting["nonce"]) == 32
+            assert set(greeting["nonce"]) <= set("0123456789abcdef")
             yield instance
         finally:
             if process.poll() is None:
@@ -108,6 +110,51 @@ def upload_command(root: Path, key: str, payload: bytes, *, offset: int = 0) -> 
         "offset": offset,
         "payload_sha256": hashlib.sha256(payload).hexdigest(),
     }
+
+
+def test_bridge_batch_reconciles_one_uncommitted_tail(tmp_path: Path) -> None:
+    root = tmp_path / "objects-root"
+    payload = b"abcdefghij"
+    doc = upload_command(root, "batch", payload, offset=4)
+    doc.update(kind="BRIDGE_UPLOAD", max_chunk_bytes=4, batch_bytes=len(payload))
+    storage = FilesystemVaultStorage(root)
+    storage.prepare_upload_staging(OpaqueStorageKey("batch"), 0)
+    path = root / "staging" / "batch"
+    path.write_bytes(b"keep-uncommitted")
+    for _ in range(2):
+        source, destination = io.BytesIO(), io.BytesIO()
+        for start in range(0, len(payload), 4):
+            write_frame(source, b"D", payload[start : start + 4])
+        source.seek(0)
+        execute_command(doc, source, destination)
+        assert path.read_bytes() == b"keep" + payload
+        destination.seek(0)
+        tag, result = read_frame(destination)
+        assert tag == b"R" and decode_document(result) == {"next_offset": 14}
+
+
+@pytest.mark.parametrize("size", [0, 4, 33, 99])
+def test_bridge_batch_rejects_out_of_range_before_io(tmp_path: Path, size: int) -> None:
+    root = tmp_path / "unused"
+    doc = upload_command(root, "batch", b"a" * 100)
+    doc.update(kind="BRIDGE_UPLOAD", max_chunk_bytes=4, batch_bytes=size)
+    with pytest.raises(ChildProtocolError):
+        execute_command(doc, io.BytesIO(), io.BytesIO())
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("last", [b"", b"x", b"xyz"])
+def test_bridge_batch_does_not_store_partial_frames(tmp_path: Path, last: bytes) -> None:
+    root = tmp_path / "unused"
+    doc = upload_command(root, "batch", b"abcdef")
+    doc.update(kind="BRIDGE_UPLOAD", max_chunk_bytes=4, batch_bytes=6)
+    source = io.BytesIO()
+    write_frame(source, b"D", b"abcd")
+    write_frame(source, b"D", last)
+    source.seek(0)
+    with pytest.raises(ChildProtocolError):
+        execute_command(doc, source, io.BytesIO())
+    assert not root.exists()
 
 
 def test_no_storage_initialization_before_complete_go_and_payload(tmp_path: Path) -> None:
@@ -303,7 +350,21 @@ def test_bad_hash_never_truncates_existing_staging(tmp_path: Path) -> None:
     assert storage.staging_path_for_media(key).read_bytes() == b"keep"
 
 
-def test_range_is_pulled_one_block_at_a_time_and_preserves_requested_bytes(tmp_path: Path) -> None:
+def test_stream_never_provisions_a_missing_vault(tmp_path: Path) -> None:
+    root = tmp_path / "missing"
+    document = {
+        **command(root, "a" * 64, kind="STREAM"),
+        "start": 0,
+        "end": 0,
+        "expected_size": 1,
+        "verified_at": datetime.now(UTC).isoformat(),
+    }
+    with pytest.raises(StorageSafetyError):
+        execute_command(document, io.BytesIO(), io.BytesIO())
+    assert not root.exists()
+
+
+def _stream_command(tmp_path: Path) -> tuple[dict[str, object], bytes]:
     storage = FilesystemVaultStorage(tmp_path)
     key = OpaqueStorageKey("range-test")
     storage.create_staging(key)
@@ -315,13 +376,18 @@ def test_range_is_pulled_one_block_at_a_time_and_preserves_requested_bytes(tmp_p
         payload_sha256=Sha256Digest(hashlib.sha256(payload).digest()),
     )
     committed = storage.commit_staging(key, storage.verify_staging(key))
-    document = {
+    document: dict[str, object] = {
         **command(tmp_path, committed.storage_key.value, kind="STREAM"),
         "start": 2,
         "end": 10,
         "expected_size": len(payload),
         "verified_at": (datetime.now(UTC) + timedelta(seconds=1)).isoformat(),
     }
+    return document, payload
+
+
+def test_range_is_pulled_one_block_at_a_time_and_preserves_requested_bytes(tmp_path: Path) -> None:
+    document, payload = _stream_command(tmp_path)
     with child() as worker:
         worker.send(b"G", encode_document(document))
         assert worker.read() == (b"O", b"")
@@ -337,6 +403,85 @@ def test_range_is_pulled_one_block_at_a_time_and_preserves_requested_bytes(tmp_p
         worker.send(b"N", b"")
         assert worker.read() == (b"R", b"")
         assert worker.process.wait(timeout=5) == 0
+
+
+def test_stream_sends_hello_before_loading_reader_and_skips_full_models(tmp_path: Path) -> None:
+    # Observe the complete GO/read path in a fresh interpreter, not pytest's module cache.
+    document, payload = _stream_command(tmp_path)
+    commands = io.BytesIO()
+    write_frame(commands, b"G", encode_document(document))
+    for _ in range(4):
+        write_frame(commands, b"N", b"")
+    arguments, environment = vault_child_launch()
+    probe = """
+import sys
+before = set(sys.modules)
+from autplay.adapters.filesystem import vault_child
+
+write = vault_child.write_frame
+def watch(stream, tag, payload):
+    if tag == b"H":
+        early = (set(sys.modules) - before) & {"pathlib", "autplay.adapters.filesystem.vault_files"}
+        if early:
+            raise AssertionError(sorted(early))
+    write(stream, tag, payload)
+
+vault_child.write_frame = watch
+status = vault_child.main()
+heavy = {"typing", "uuid", "dataclasses", "inspect", "autplay.domain.vault", "autplay.ports.vault",
+         "autplay.adapters.filesystem.vault"}
+loaded = (set(sys.modules) - before) & heavy
+if loaded:
+    raise AssertionError(sorted(loaded))
+raise SystemExit(status)
+"""
+    result = subprocess.run(
+        [arguments[0], "-I", "-c", probe],
+        env=environment,
+        input=commands.getvalue(),
+        capture_output=True,
+        timeout=10,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr
+    replies = io.BytesIO(result.stdout)
+    assert read_frame(replies)[0] == b"H"
+    assert read_frame(replies) == (b"O", b"")
+    assert [read_frame(replies) for _ in range(3)] == [
+        (b"D", payload[2:6]),
+        (b"D", payload[6:10]),
+        (b"D", payload[10:11]),
+    ]
+    assert read_frame(replies) == (b"R", b"")
+    assert not replies.read()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("key", "../file", InvalidStorageKeyError),
+        ("max_chunk_bytes", 0, ValueError),
+        ("max_object_bytes", 1024, ValueError),
+        ("max_chunks", 0, ValueError),
+        ("io_block_bytes", 0, ValueError),
+        ("end", 1, ValueError),
+    ],
+)
+def test_stream_rejects_bad_values_before_opening_the_vault(
+    tmp_path: Path, field: str, value: object, error: type[Exception]
+) -> None:
+    root = tmp_path / "missing"
+    document = {
+        **command(root, "a" * 64, kind="STREAM"),
+        "start": 2,
+        "end": 10,
+        "expected_size": 16,
+        "verified_at": datetime.now(UTC).isoformat(),
+        field: value,
+    }
+    with pytest.raises(error):
+        execute_command(document, io.BytesIO(), io.BytesIO())
+    assert not root.exists()
 
 
 @pytest.mark.parametrize(

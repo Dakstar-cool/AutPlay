@@ -6,6 +6,8 @@ import tomllib
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CADDY_IMAGE = (
     "caddy:2.11.4-alpine@sha256:98eb57d882ccd5213d1688764db10c1ca2c58a1ca3a6717a3411ad798f7a423a"
@@ -29,7 +31,9 @@ def test_server_image_precreates_private_ledger_mountpoints_for_non_root_runtime
     assert "/var/lib/autplay/vault/quarantine" in dockerfile
 
 
-def _config(tmp_path: Path, *, discogs: bool = False) -> dict[str, object]:
+def _config(
+    tmp_path: Path, *, discogs: bool = False, r15: dict[str, str] | None = None
+) -> dict[str, object]:
     secret_names = (
         "AUTPLAY_RUNTIME_POSTGRES_PASSWORD_FILE",
         "AUTPLAY_RUNTIME_DATABASE_URL_FILE",
@@ -41,7 +45,12 @@ def _config(tmp_path: Path, *, discogs: bool = False) -> dict[str, object]:
         "AUTPLAY_RUNTIME_PRIVACY_LEDGER_KEY_FILE",
         "AUTPLAY_RUNTIME_TRAINING_CONSENT_LEDGER_KEY_FILE",
     )
-    environment = os.environ.copy()
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("AUTPLAY_", "COMPOSE_"))
+    }
+    environment["COMPOSE_DISABLE_ENV_FILE"] = "true"
     for index, name in enumerate(secret_names):
         path = tmp_path / f"secret-{index}.txt"
         path.write_text(chr(ord("a") + index) * 48, encoding="utf-8")
@@ -58,13 +67,17 @@ def _config(tmp_path: Path, *, discogs: bool = False) -> dict[str, object]:
     command = ["docker", "compose", "-p", "autplay-public-edge-test"]
     for compose_file in COMPOSE_FILES:
         command.extend(("-f", compose_file))
+    if discogs or r15 is not None:
+        environment["AUTPLAY_SERVER_IMAGE"] = "autplay-server:test"
+        command.extend(("-f", "deploy/compose/compose.release.yaml"))
     if discogs:
         secret = tmp_path / "catalog-credential"
         secret.write_text("test-catalog-token", encoding="utf-8")
         environment["AUTPLAY_RUNTIME_DISCOGS_TOKEN_FILE"] = str(secret)
-        environment["AUTPLAY_SERVER_IMAGE"] = "autplay-server:test"
-        command.extend(("-f", "deploy/compose/compose.release.yaml"))
         command.extend(("-f", "deploy/compose/compose.discogs.yaml"))
+    if r15 is not None:
+        environment.update(r15)
+        command.extend(("-f", "deploy/compose/compose.r15-capture.yaml"))
     command.extend(
         (
             "--profile",
@@ -101,6 +114,31 @@ def test_optional_discogs_file_only_reaches_the_two_api_services(tmp_path: Path)
         assert mounts == (previous | {name} if expected else previous)
         path = definition.get("environment", {}).get("AUTPLAY_DISCOGS_TOKEN_FILE")
         assert path == (f"/run/secrets/{name}" if expected else None)
+
+
+def test_r15_capture_switch_preserves_mobile_history_start(tmp_path: Path) -> None:
+    boundary = "2026-11-17T08:13:42Z"
+    pin = "AUTPLAY_NATIVE_HISTORY_START_UTC"
+    capture = "AUTPLAY_NATIVE_RECOMMENDATION_CAPTURE_ENABLED"
+    for switch in (None, "true", "false"):
+        inputs = {"AUTPLAY_R15_HISTORY_START_UTC": boundary}
+        if switch is not None:
+            inputs["AUTPLAY_R15_CAPTURE_ENABLED"] = switch
+        config = cast(dict[str, Any], _config(tmp_path, r15=inputs))
+        services = config["services"]
+        mobile = services["mobile-api"]["environment"]
+        assert mobile[pin] == boundary
+        assert mobile[capture] == (switch or "false")
+        assert mobile["AUTPLAY_SHARED_TRAINING_CONSENT_ENABLED"] == "true"
+        for name, service in services.items():
+            if name != "mobile-api":
+                assert {pin, capture}.isdisjoint(service.get("environment", {}))
+
+
+def test_r15_overlay_requires_an_explicit_history_start_even_when_disabled(tmp_path: Path) -> None:
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        _config(tmp_path, r15={})
+    assert "AUTPLAY_R15_HISTORY_START_UTC" in failure.value.stderr
 
 
 def test_music_token_service_matches_the_locked_plugin(tmp_path: Path) -> None:
@@ -159,6 +197,8 @@ def test_public_edge_is_the_only_non_loopback_listener(tmp_path: Path) -> None:
     assert mobile_api["environment"]["AUTPLAY_ACCOUNT_RECOVERY_ENABLED"] == "true"
     assert mobile_api["environment"]["AUTPLAY_ACCOUNT_DELETION_ENABLED"] == "true"
     assert mobile_api["environment"]["AUTPLAY_SHARED_TRAINING_CONSENT_ENABLED"] == "true"
+    assert "AUTPLAY_NATIVE_RECOMMENDATION_CAPTURE_ENABLED" not in mobile_api["environment"]
+    assert "AUTPLAY_NATIVE_HISTORY_START_UTC" not in mobile_api["environment"]
     assert "POSTGRES_PASSWORD" not in postgres["environment"]
     assert postgres["environment"]["POSTGRES_PASSWORD_FILE"] == (
         "/run/secrets/autplay-postgres-password"

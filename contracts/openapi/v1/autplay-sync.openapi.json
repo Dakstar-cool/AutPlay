@@ -67,7 +67,26 @@
     },
     "/stream/audio-variants/{audio_variant_id}": {
       "parameters": [{"name": "audio_variant_id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/Uuid"}}],
-      "get": {"operationId": "streamAudioVariant", "parameters": [{"name": "Range", "in": "header", "required": false, "schema": {"type": "string"}}, {"name": "If-Range", "in": "header", "required": false, "schema": {"type": "string"}}], "responses": {"200": {"$ref": "#/components/responses/AudioStream"}, "206": {"$ref": "#/components/responses/AudioStream"}, "401": {"$ref": "#/components/responses/Error"}, "404": {"$ref": "#/components/responses/Error"}, "416": {"$ref": "#/components/responses/Error"}}},
+      "get": {
+        "operationId": "streamAudioVariant",
+        "description": "Original immutable bytes by default. Opus is available only for playback without Range or If-Range. Each time seek starts a new Ogg stream. Never store these bytes as an original or use this mode for DOWNLOAD_INTENT.",
+        "parameters": [
+          {"name": "Range", "in": "header", "required": false, "schema": {"type": "string"}},
+          {"name": "If-Range", "in": "header", "required": false, "schema": {"type": "string"}},
+          {"name": "AutPlay-Audio", "in": "header", "required": false, "schema": {"const": "opus-128"}},
+          {"name": "AutPlay-Start-Ms", "in": "header", "required": false, "description": "Only for opus-128. Position in the original before any client clipping, strictly below its duration.", "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {
+          "200": {"$ref": "#/components/responses/PlaybackStream"},
+          "206": {"$ref": "#/components/responses/AudioStream"},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "406": {"$ref": "#/components/responses/Error"},
+          "416": {"$ref": "#/components/responses/Error"},
+          "503": {"$ref": "#/components/responses/Error"}
+        }
+      },
       "head": {"operationId": "headAudioVariant", "responses": {"200": {"$ref": "#/components/responses/AudioStream"}, "206": {"$ref": "#/components/responses/AudioStream"}, "401": {"$ref": "#/components/responses/Error"}, "404": {"$ref": "#/components/responses/Error"}, "416": {"$ref": "#/components/responses/Error"}}}
     },
     "/sync/push": {
@@ -218,6 +237,17 @@
       }
     },
     "responses": {
+      "PlaybackStream": {
+        "description": "Original audio with length and ETag, or short-lived Ogg Opus at 128 kbps with no ETag or content length. Verify the AutPlay-Audio response before interpreting a stream as transcoded.",
+        "headers": {
+          "Accept-Ranges": {"schema": {"enum": ["bytes", "none"]}},
+          "Content-Length": {"schema": {"type": "integer", "minimum": 1}},
+          "ETag": {"schema": {"type": "string"}},
+          "AutPlay-Audio": {"schema": {"const": "opus-128"}},
+          "AutPlay-Duration-Ms": {"description": "Full source duration, including when seeking.", "schema": {"type": "integer", "minimum": 1}}
+        },
+        "content": {"audio/*": {"schema": {"type": "string", "format": "binary"}}}
+      },
       "Upload": {"description": "Bounded upload session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Upload"}}}},
       "AudioStream": {"description": "Authorized immutable audio bytes", "headers": {"Accept-Ranges": {"schema": {"const": "bytes"}}, "Content-Length": {"schema": {"type": "integer", "minimum": 1}}, "ETag": {"schema": {"type": "string", "pattern": "^\\\"sha256-[a-f0-9]{64}\\\"$"}}, "Content-Range": {"schema": {"type": "string"}}}, "content": {"audio/*": {"schema": {"type": "string", "format": "binary"}}}},
       "Error": {

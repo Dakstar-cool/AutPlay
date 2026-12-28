@@ -14,7 +14,13 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.catalog_images import image_bytes, store_image
-from autplay.adapters.postgresql.models import CatalogBrowsePageRow
+from autplay.adapters.postgresql.models import (
+    AudioVariantRow,
+    CatalogBrowsePageRow,
+    RecordingCanonicalVariantRow,
+    VaultObjectRow,
+    VaultReplicaRow,
+)
 from autplay.adapters.postgresql.shared_catalog import (
     OWNER_AUDIO,
     PUBLISHED_AUDIO,
@@ -25,7 +31,9 @@ from autplay.domain.catalogue_context import (
     CatalogueTrackCard,
     parse_catalogue_card,
 )
+from autplay.domain.vault import ByteRange, OpaqueStorageKey, StorageSafetyError
 from autplay.ports.track_metadata import MetadataProviderError
+from autplay.ports.vault import VaultStorage
 
 # An owner can reach a catalogue artist through a recording or an album containing it.
 _VISIBLE_ARTIST = """
@@ -46,8 +54,11 @@ _VISIBLE_ARTIST = """
 
 
 class CatalogPageCache:
-    def __init__(self, sessions: sessionmaker[Session]) -> None:
+    def __init__(
+        self, sessions: sessionmaker[Session], *, storage: Callable[[], VaultStorage] | None = None
+    ) -> None:
         self.sessions = sessions
+        self.storage = storage
         self._backoff: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._guard = Lock()
 
@@ -160,6 +171,49 @@ class CatalogPageCache:
                 .tuples()
                 .all()
             )
+
+    def download_availability(self, owner: UUID, mbids: list[str]) -> tuple[set[str], set[str]]:
+        visible = self.available_recordings(owner, mbids)
+        if not visible or self.storage is None:
+            return set(visible), set()
+        # Check the same immutable object proof as streaming, without reading audio.
+        storage = self.storage()
+        canonical, variant = RecordingCanonicalVariantRow, AudioVariantRow
+        obj, replica = VaultObjectRow, VaultReplicaRow
+        with self.sessions() as session:
+            rows = session.execute(
+                select(
+                    canonical.recording_id,
+                    obj.sha256,
+                    obj.byte_size,
+                    replica.storage_key,
+                    replica.verified_at,
+                )
+                .join_from(
+                    canonical, variant, canonical.audio_variant_id == variant.audio_variant_id
+                )
+                .join(obj, obj.vault_object_id == variant.vault_object_id)
+                .join(replica, replica.vault_object_id == obj.vault_object_id)
+                .where(
+                    canonical.recording_id.in_([UUID(value) for value in visible.values()]),
+                    replica.storage_backend == "LOCAL_FILESYSTEM",
+                    replica.replica_status == "AVAILABLE",
+                    replica.verified_at.is_not(None),
+                )
+            ).all()
+        present = set()
+        for recording, digest, size, key, verified in rows:
+            if key != digest.hex() or verified is None:
+                continue
+            try:
+                storage.open_range(
+                    OpaqueStorageKey(key), ByteRange(0, 0), expected_size=size, verified_at=verified
+                ).close()
+            except StorageSafetyError:
+                continue
+            present.add(str(recording))
+        valid = {mbid for mbid, recording_id in visible.items() if recording_id in present}
+        return valid, set(visible) - valid
 
     def library_artist_id(self, owner: UUID, mbid: UUID) -> str | None:
         with self.sessions() as session:

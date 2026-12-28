@@ -1,0 +1,47 @@
+[Unit]
+Description=Retire verified AutPlay download copies after publication to Vault
+After=local-fs.target docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -B /srv/autplay/operator/acquisition/vault-queue-20261223/handoff/current/start.py
+Restart=on-failure
+RestartSec=30
+RuntimeDirectory=autplay-vault-handoff
+RuntimeDirectoryMode=0700
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=35%
+MemoryMax=320M
+TasksMax=64
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# fuser probes IP sockets even in file mode. Keep them inside an isolated
+# namespace with no external interfaces and prohibit all IP traffic.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/srv/autplay/operator/acquisition/vault-queue-20261223/published
+ReadWritePaths=/srv/autplay/operator/acquisition/vault-queue-20261223/backup/automatic
+ReadWritePaths=/srv/autplay/music-downloads-xray/tracks /srv/autplay/music-downloads-xray/.acquisition.lock
+ReadWritePaths=/srv/autplay/music-downloads-xray-b/tracks /srv/autplay/music-downloads-xray-b/.acquisition.lock
+ReadWritePaths=/srv/autplay/music-downloads-xray-c/tracks /srv/autplay/music-downloads-xray-c/.acquisition.lock
+ReadWritePaths=/srv/autplay/music-downloads-xray-d/tracks /srv/autplay/music-downloads-xray-d/.acquisition.lock
+ReadWritePaths=/srv/autplay/music-downloads-xray-e/tracks /srv/autplay/music-downloads-xray-e/.acquisition.lock
+ReadWritePaths=/srv/autplay/music-downloads-xray-f/tracks /srv/autplay/music-downloads-xray-f/.acquisition.lock
+ReadWritePaths=/srv/autplay/music-downloads-brutalizm/tracks /srv/autplay/music-downloads-brutalizm/.acquisition.lock
+ReadWritePaths=/srv/autplay/music-downloads-strykalo/tracks /srv/autplay/music-downloads-strykalo/.acquisition.lock
+
+[Install]
+WantedBy=multi-user.target

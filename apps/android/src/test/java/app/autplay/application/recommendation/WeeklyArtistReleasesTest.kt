@@ -1,28 +1,41 @@
 package app.autplay.application.recommendation
 
+import app.autplay.data.local.dao.ReleaseArtistActivity
 import java.time.LocalDate
 import org.junit.Assert.*
 import org.junit.Test
 
 class WeeklyArtistReleasesTest {
+    @Test fun requiresThreeDistinctRecordingsOrDaysWithOrWithoutRecommendations() {
+        val item = HomeRecommendationItem("pack", "request", "1", "1", "Track", "Artist 1",
+            1, 1, 1, "FOR_YOU", "HOME", "offline_pack", "TEST")
+        val likes = (1..3).map { ReleaseArtistActivity("Artist 1", "track-$it", -1) }
+        val listens = (1L..3L).map { ReleaseArtistActivity("ARTIST 1", null, it) }
+        for (rows in listOf(listOf(item), emptyList())) {
+            fun select(signals: List<ReleaseArtistActivity>) = recommendedReleaseArtists(rows, signals)
+            for (signals in listOf(likes, listens)) {
+                assertTrue(select(signals.take(1)).isEmpty())
+                assertTrue(select(signals.take(2)).isEmpty())
+                assertTrue(select(signals.take(2) + List(5) { signals.first() }).isEmpty())
+                assertEquals(setOf("artist 1"), select(signals))
+            }
+            assertTrue(select(likes.take(2) + listens.take(2)).isEmpty())
+            assertTrue(select(likes.take(2) + likes.last().copy(artist = "Artist 2")).isEmpty())
+        }
+    }
+
     @Test fun selectsTheFirstTenDistinctRecommendedArtistsAndSevenCompleteDates() {
         val rows = (1..13).reversed().map { i ->
             HomeRecommendationItem("pack", "request", "$i", "$i", "Track", if (i == 2) "Artist 1" else "Artist $i",
                 i, i, i, "FOR_YOU", "HOME", "offline_pack", "TEST")
         }
         val activity = (1..13).flatMap { i -> (1..3).map {
-            app.autplay.data.local.dao.ReleaseArtistActivity("Artist $i", "$i-$it", -1)
+            ReleaseArtistActivity("Artist $i", "$i-$it", -1)
         } }
-        assertTrue(recommendedReleaseArtists(rows, activity.take(2)).isEmpty())
-        val listens = (1L..3L).map { day ->
-            app.autplay.data.local.dao.ReleaseArtistActivity("Artist 1", null, day)
-        }
-        assertTrue(recommendedReleaseArtists(rows, List(5) { listens.first() }).isEmpty())
-        assertEquals(1, recommendedReleaseArtists(rows, listens).size)
-        assertEquals(setOf("artist 1"), recommendedReleaseArtists(emptyList(), listens))
-        assertTrue(recommendedReleaseArtists(emptyList(), listens.take(2)).isEmpty())
+        assertTrue(recommendedReleaseArtists(rows, emptyList()).isEmpty())
         val artists = recommendedReleaseArtists(rows, activity)
-        assertEquals(10, artists.size)
+        assertEquals((1..11).filter { it != 2 }.map { "artist $it" }, artists.toList())
+        assertEquals(10, recommendedReleaseArtists(emptyList(), activity).size)
         val today = LocalDate.parse("2026-11-25")
         fun matches(artist: String, date: String?) = isWeeklyArtistRelease(artist, date, artists, today)
         assertTrue(matches("Artist 11", "2026-11-19"))

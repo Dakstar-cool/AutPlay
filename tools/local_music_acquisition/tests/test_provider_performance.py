@@ -234,6 +234,7 @@ def test_old_success_cannot_erase_failure_after_recovery_probe(tmp_path: Path) -
 @pytest.mark.parametrize(
     "flag,value",
     [
+        ("--hitmo-concurrency", "2"),
         ("--yt-dlp-concurrency", "2"),
         ("--soundcloud-concurrency", "2"),
         ("--miss-cache-ttl-seconds", "60"),

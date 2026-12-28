@@ -13,6 +13,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, cast
 
+from autplay.domain.acquisition_policy import MAX_REFERENCE_SECONDS, REFERENCE_TOLERANCE
 from autplay.domain.vault import (
     AudioTechnicalMetadata,
     ChromaprintEvidence,
@@ -369,7 +370,8 @@ class ChromaprintTool:
         runner: ExecutableRunner | None = None,
         timeout_seconds: float = 120.0,
         max_output_bytes: int = 1024 * 1024,
-        max_duration_seconds: int = 3600,
+        # fpcalc reports the full duration even when -length truncates the fingerprint.
+        max_duration_seconds: int = MAX_REFERENCE_SECONDS + int(REFERENCE_TOLERANCE),
     ) -> None:
         if (
             not executable

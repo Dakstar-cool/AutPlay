@@ -217,7 +217,7 @@ class ProfileUpgradeCheckDeviceTest {
             }
             try {
                 db.useWriterConnection { c ->
-                    c.usePrepared("PRAGMA user_version") { row -> check(row.step() && row.getLong(0) == 28L) }
+                    c.usePrepared("PRAGMA user_version") { row -> check(row.step() && row.getLong(0) == 36L) }
                     c.usePrepared("PRAGMA foreign_key_check") { row -> check(!row.step()) }
                 }
                 check(callbacks == if (enabled) listOf("before", "after") else emptyList())
@@ -287,7 +287,7 @@ class ProfileUpgradeCheckDeviceTest {
                 val local = PortableAccountDataRepository.localKinds.map { kind ->
                     requireNotNull(dao.cursor(account, profile, "local:$profile:$kind"))
                 }
-                check(local.size == 5 && local.all { it.complete })
+                check(local.size == 4 && local.all { it.complete })
                 if (missingLocal) {
                     val active = requireNotNull(session)
                     val listens = local.single { it.source == "local:$profile:LISTENING" }

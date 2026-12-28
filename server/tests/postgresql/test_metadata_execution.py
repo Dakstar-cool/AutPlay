@@ -21,6 +21,7 @@ from autplay.adapters.filesystem.ingest_protocol import IngestChildSettings
 from autplay.adapters.filesystem.vault import FilesystemVaultStorage
 from autplay.adapters.filesystem.vault_child import ChildProtocolError
 from autplay.adapters.offline_process_evidence import OfflineProcessEvidenceProbe
+from autplay.adapters.postgresql.dispatch_control import choose
 from autplay.adapters.postgresql.internal_io import PostgresInternalIoBudget, internal_io_usage
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.jobs_uow import SqlAlchemyJobUnitOfWorkFactory
@@ -528,3 +529,18 @@ def test_actual_worker_once_reads_canonical_audio_inside_tree(
         assert execution.state == "CLOSED" and execution.exit_code == 0
         assert internal_io_usage(session) == 0
     assert storage.verify_object(OpaqueStorageKey(digest.hex)).sha256 == digest
+
+
+@pytest.mark.usefixtures("metadata_budget")
+def test_metadata_wait_when_class_closes_after_claim(metadata_work: MetadataFixture) -> None:
+    work = metadata_work
+    with work.sessions.begin() as session:
+        choose(session, "B")
+    with pytest.raises(ResourceAdmissionError, match="internal_io_busy"):
+        work.repository.prepare(work.ticket)
+    with pytest.raises(JobResourceWait):
+        work.repository.defer(work.ticket)
+    with work.sessions() as session:
+        job = session.get_one(JobRow, work.lease.fence.job_id)
+        assert job.state == "RETRY_WAIT" and job.resource_waiting
+        assert job.resource_wait_count == job.attempt_count == 1

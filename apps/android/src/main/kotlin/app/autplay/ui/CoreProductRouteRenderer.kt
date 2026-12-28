@@ -70,6 +70,7 @@ internal data class CoreProductRouteActions(
     val searchCategory: LibrarySearchCategory = LibrarySearchCategory.Track,
     val changeSearchCategory: (LibrarySearchCategory) -> Unit = {},
     val playWheelMix: (HomeWheelMix) -> Unit = {},
+    val waveQuestion: (@Composable () -> Unit)? = null,
     val startMyWave: () -> Unit = {},
     val startLibraryWave: () -> Unit = {},
     val libraryWaveStarting: Boolean = false,
@@ -79,7 +80,7 @@ internal data class CoreProductRouteActions(
     val searchPersonal: ((LibrarySection, LibraryFilter, String) -> kotlinx.coroutines.flow.Flow<LibraryScreenUiState>)? = null,
     val openHeroArtist: (() -> Unit)? = null,
     val playReleaseEntry: ((String) -> Unit)? = null,
-    val seekHome: (Long) -> Unit = {},
+    val seekHome: (PlaybackPresentationState, Long) -> Unit = { _, _ -> },
     val observeHomeTimeline: (Boolean) -> Unit = {},
     val heroArtists: List<ArtistSummary> = emptyList(),
     val playFavorite: (String) -> Unit = playTrack,
@@ -135,7 +136,7 @@ internal fun CoreProductRouteRenderer(
     if (showLibrarySearch && category.field != null) {
         LaunchedEffect(searchState.query, searchState.kind, searchState.vaultAvailable) {
             if (searchState.query.isNotBlank()) {
-                delay(400)
+                delay(if (category == LibrarySearchCategory.Track && searchState.query.trim().length >= 3) 240L else 400L)
                 if (!searchAlreadyStarted) actions.submitSearch()
             }
         }
@@ -181,7 +182,8 @@ internal fun CoreProductRouteRenderer(
             onContinueListening = actions.continueHomeQueue,
             onStartMyWave = actions.startMyWave,
             onPlayWheelMix = actions.playWheelMix,
-            onSeek = actions.seekHome,
+            waveQuestion = actions.waveQuestion,
+            onSeek = { target -> actions.seekHome(playerState, target) },
             onTimelineObserving = actions.observeHomeTimeline,
             myWaveAllowed = actions.myWaveAllowed,
             firstWaveGuide = actions.firstWaveGuide,

@@ -159,6 +159,28 @@ class HomeSwipeAnimationTest {
         compose.runOnIdle { assertEquals(0f, motion.offset, 0.5f) }
     }
 
+    @Test fun commandPrecedesAnimationAndFastAcknowledgementKeepsTheIncomingPosition() {
+        org.junit.Assume.assumeTrue(android.animation.ValueAnimator.areAnimatorsEnabled())
+        render(acknowledge = false)
+        drag(-210f)
+        compose.onNodeWithTag("home-track-carousel").performTouchInput { up() }
+        compose.runOnIdle {
+            assertEquals(1, next)
+            assertTrue(motion.busy)
+            current.value = "next"
+        }
+        compose.mainClock.advanceTimeBy(48)
+        compose.runOnIdle {
+            assertTrue(motion.offset > 0f && motion.offset < motion.width)
+            assertTrue(!motion.busy)
+        }
+        compose.mainClock.advanceTimeBy(240)
+        compose.runOnIdle {
+            assertEquals(0f, motion.offset, .5f)
+            assertEquals(1, next)
+        }
+    }
+
     @Test fun movingTheFingerDoesNotRecomposeTheScreenEveryFrame() {
         render()
         drag(-60f)

@@ -215,6 +215,33 @@ class WaveRoomLifecycleTest {
         assertEquals(1, player.pauses)
     }
 
+    @Test fun lateJoinLetsSynchronizedPlayerOwnTheOnlySeek() = runBlocking {
+        val transport = Transport(role = "MEMBER").apply {
+            queued = true
+            play(Instant.now().minusSeconds(2))
+        }
+        val fallback = Player()
+        val starts = mutableListOf<WavePlaybackAnchor>()
+        val player = object : WavePlaybackExecutor by fallback {
+            override suspend fun seekPreparedTo(positionMs: Long) {
+                error("Seeking before synchronized start can put the prepared player back into buffering")
+            }
+            override suspend fun synchronizePreparedPlayback(anchor: WavePlaybackAnchor, startPlayback: Boolean) {
+                if (startPlayback) starts.add(anchor)
+            }
+        }
+        val room = WaveCoordinator(
+            database, transport, player, WaveSourceProbe { WaveAvailability.LOCAL_READABLE }, scope = scope,
+        ).also { coordinator = it }
+        room.joinByCode("01ABCDEFGH")
+        room.recover(ROOM)
+        val start = starts.single()
+        assertTrue(start.startElapsedRealtimeMs < android.os.SystemClock.elapsedRealtime())
+        assertEquals(transport.sequence, start.commandSequence)
+        assertEquals(0, fallback.starts)
+        room.leave()
+    }
+
     @Test fun memberCanStartAPublishedTrackBeforeLibrarySync() = runBlocking {
         val remoteRecording = UUID(0, 711).toString()
         val remote = WaveCatalogTrack(UUID(0, 712).toString(), remoteRecording, "Published track", "Artist", 120_000L)
@@ -498,10 +525,10 @@ class WaveRoomLifecycleTest {
                 else -> this.command = command
             }
         }
-        fun play() {
+        fun play(effectiveAt: Instant = Instant.now().plusSeconds(2)) {
             sequence++
             val entryId = if (command?.payload?.contains(NEXT_ENTRY) == true) NEXT_ENTRY else ENTRY
-            command = WaveCommand(sequence, "PLAY", "{\"queue_entry_id\":\"$entryId\",\"effective_at\":\"${Instant.now().plusSeconds(2)}\"}")
+            command = WaveCommand(sequence, "PLAY", "{\"queue_entry_id\":\"$entryId\",\"effective_at\":\"$effectiveAt\"}")
         }
         override suspend fun start(roomId: String, queueEntryId: String, recordingId: String, queueVersion: Long, expectedSequence: Long): Boolean { play(); return true }
         override suspend fun clock(): WaveClockSample {

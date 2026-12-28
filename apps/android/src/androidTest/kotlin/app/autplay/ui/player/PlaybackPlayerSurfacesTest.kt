@@ -113,6 +113,98 @@ class PlaybackPlayerSurfacesTest {
         }
     }
 
+    @Test fun cancelledDragReturnsToLivePositionWithoutSeeking() {
+        interruptTimelineDrag(DragInterruption.Cancel)
+    }
+
+    @Test fun removingPlayerDuringDragClearsPreviewBeforeItReopens() {
+        interruptTimelineDrag(DragInterruption.Close)
+    }
+
+    @Test fun changingTrackWithTheSameDurationDoesNotTransferTheDrag() {
+        interruptTimelineDrag(DragInterruption.NewTrack)
+    }
+
+    private enum class DragInterruption { Cancel, Close, NewTrack }
+
+    private fun interruptTimelineDrag(reason: DragInterruption) {
+        val visible = androidx.compose.runtime.mutableStateOf(true)
+        val state = androidx.compose.runtime.mutableStateOf(ordinaryState())
+        var begins = 0
+        var cancellations = 0
+        val commits = mutableListOf<Long>()
+        val cancelSeek = {
+            cancellations++
+            state.value = state.value.copy(seekPreviewPositionMs = null)
+        }
+        composeRule.setContent {
+            AutPlayTheme {
+                Box(Modifier.width(280.dp)) {
+                    if (visible.value) {
+                        PlaybackTimeline(
+                            state = state.value,
+                            onSeekBegin = {
+                                begins++
+                                state.value = state.value.copy(seekPreviewPositionMs = it)
+                            },
+                            onSeekUpdate = { state.value = state.value.copy(seekPreviewPositionMs = it) },
+                            onSeekCancel = cancelSeek,
+                            onSeekCommit = { commits.add(it) },
+                        )
+                    }
+                }
+            }
+        }
+        val slider = composeRule.onNodeWithContentDescription(context.getString(R.string.player_seek_description))
+        slider.performTouchInput {
+            down(Offset(width * .24f, centerY))
+            moveTo(Offset(width * .56f, centerY))
+            moveTo(Offset(width * .82f, centerY))
+        }
+        composeRule.runOnIdle {
+            assertEquals(1, begins)
+            assertTrue(requireNotNull(state.value.seekPreviewPositionMs) > 90_000L)
+            state.value = state.value.copy(positionMs = 67_000L)
+        }
+        composeRule.runOnIdle {
+            assertEquals(0, cancellations)
+            assertTrue(commits.isEmpty())
+            when (reason) {
+                DragInterruption.Close -> visible.value = false
+                DragInterruption.NewTrack -> state.value = state.value.copy(
+                    mediaId = "entry-2",
+                    context = ActiveQueueContext.Loaded("queue", "entry-2", "USER"),
+                    seekPreviewPositionMs = null,
+                )
+                DragInterruption.Cancel -> Unit
+            }
+        }
+        when (reason) {
+            DragInterruption.Close -> {
+                slider.assertDoesNotExist()
+                composeRule.onRoot().performTouchInput { up() }
+                composeRule.runOnIdle { visible.value = true }
+            }
+            DragInterruption.NewTrack -> slider.performTouchInput {
+                moveTo(Offset(width * .36f, centerY))
+                up()
+            }
+            DragInterruption.Cancel -> slider.performTouchInput { cancel() }
+        }
+        composeRule.onNodeWithText("1:07").assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(1, cancellations)
+            assertTrue(state.value.seekPreviewPositionMs == null)
+            assertTrue(commits.isEmpty())
+        }
+        slider.performTouchInput { click(center) }
+        composeRule.runOnIdle {
+            assertEquals(2, begins)
+            assertEquals(1, cancellations)
+            assertTrue(commits.single() in 85_000L..95_000L)
+        }
+    }
+
     @Test fun unknownDurationShowsAdvancingElapsedTimeUntilTheSeekRangeArrives() {
         val state = androidx.compose.runtime.mutableStateOf(ordinaryState().copy(
             durationMs = null, positionMs = 134_000L, isSeekable = false, seekEnabled = false,
@@ -233,6 +325,7 @@ class PlaybackPlayerSurfacesTest {
 
     @Test fun missingAudioKeepsNavigationAndShowsDirectDownloadWithoutATimeline() {
         val calls = mutableListOf<String>()
+        val recovery = androidx.compose.runtime.mutableStateOf<String?>(null)
         composeRule.setContent { AutPlayTheme {
             NowPlayingScreen(
                 ordinaryState().copy(audioMissing = true, durationMs = null, isSeekable = false, seekEnabled = false,
@@ -241,6 +334,7 @@ class PlaybackPlayerSurfacesTest {
                 {}, {}, {}, {}, {}, {}, {}, {}, true, {},
                 onPrevious = { calls += "previous" }, onNext = { calls += "next" },
                 onRecoverAudio = { calls += "download" },
+                downloadState = recovery.value,
             )
         } }
         composeRule.onNodeWithText(context.getString(R.string.player_timeline_unknown)).assertDoesNotExist()
@@ -249,6 +343,14 @@ class PlaybackPlayerSurfacesTest {
         composeRule.onNodeWithContentDescription(context.getString(R.string.action_previous)).assertIsEnabled().performClick()
         composeRule.onNodeWithContentDescription(context.getString(R.string.action_next)).assertIsEnabled().performClick()
         composeRule.onNodeWithTag("player-recover-audio").performClick()
+        for ((state, label) in listOf(
+            "QUEUED" to R.string.download_state_queued,
+            "DOWNLOADING" to R.string.download_state_downloading,
+            "PAUSED" to R.string.download_state_paused,
+        )) {
+            composeRule.runOnIdle { recovery.value = state }
+            composeRule.onNodeWithText(context.getString(label)).assertIsNotEnabled()
+        }
         composeRule.runOnIdle { assertEquals(listOf("previous", "next", "download"), calls) }
     }
 
@@ -334,6 +436,9 @@ class PlaybackPlayerSurfacesTest {
             assertEquals(likeLeft, like.getUnclippedBoundsInRoot().left)
             assertEquals(count, calls.size)
             mini.performTouchInput { if (cancelGesture) cancel() else up() }
+            if (available && !cancelGesture && kotlin.math.abs(dp) == 100) {
+                assertEquals("Command must not wait for a frame", count + 1, calls.size)
+            }
             composeRule.mainClock.advanceTimeBy(480)
             assertEquals(origin, trackLeft(), 1f)
         }

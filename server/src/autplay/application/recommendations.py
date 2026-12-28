@@ -864,13 +864,20 @@ class RecommendationService:
         if self._atomic_writer is not None:
             self._traces.ensure_pipeline(pipeline)
             request_id = self._ids()
+
+            def serve(
+                snapshot: RecommendationInputSnapshot,
+            ) -> tuple[RecommendationResponse, tuple[ScoredCandidate, ...]]:
+                scored = self._runner.candidate_pool(query, snapshot, pipeline)
+                return self._serve(
+                    query, pipeline, snapshot, request_id, now, persist=False, scored=scored
+                ), scored
+
             return self._atomic_writer.serve_atomic(
                 query,
                 retained_until=now + self._snapshot_retention,
                 include_short_term_interest=include_short_term_interest,
-                serve=lambda snapshot: self._serve(
-                    query, pipeline, snapshot, request_id, now, persist=False
-                ),
+                serve=serve,
             )
         snapshot = self._snapshots.capture(
             query.user_id,
@@ -1011,6 +1018,7 @@ class RecommendationService:
         created_at: datetime,
         *,
         persist: bool,
+        scored: tuple[ScoredCandidate, ...] | None = None,
     ) -> RecommendationResponse:
         canonical_request = request_document(query, pipeline, snapshot.reference)
         request_sha256 = sha256(_canonical_bytes(canonical_request)).hexdigest()
@@ -1023,11 +1031,23 @@ class RecommendationService:
             canonical_request,
             created_at,
         )
-        response = RecommendationResponse(trace, self._runner.run(query, snapshot, pipeline))
+        items = (
+            self._runner.run(query, snapshot, pipeline)
+            if scored is None
+            else self._runner.rank(query, scored, pipeline)
+        )
+        response = RecommendationResponse(trace, items)
         if persist:
             self._traces.ensure_pipeline(pipeline)
             self._traces.save(response)
         return response
+
+
+def candidate_scores_document(scored: Sequence[ScoredCandidate]) -> list[JsonValue]:
+    """Original CPU scores before diversity and truncation, in deterministic pool order."""
+    return [
+        {"recording_id": str(item.candidate.recording_id), "score": item.score} for item in scored
+    ]
 
 
 def request_document(
@@ -1341,6 +1361,19 @@ class EvaluationReport:
     report_sha256: str
 
 
+def validate_evaluation_catalog(
+    catalog_recording_count: int, recording_ids: Iterable[UUID]
+) -> None:
+    """Coverage spans the union of snapshots, which can be a subset of the full catalog."""
+    if type(catalog_recording_count) is not int or catalog_recording_count <= 0:
+        raise ValueError("evaluation catalog count must be a positive integer")
+    seen: set[UUID] = set()
+    for recording_id in recording_ids:
+        seen.add(recording_id)
+        if len(seen) > catalog_recording_count:
+            raise ValueError("evaluation catalog count is inconsistent with its snapshots")
+
+
 class DeterministicOfflineEvaluator:
     """Run the serving pipeline on immutable cases and report fixed metrics."""
 
@@ -1356,6 +1389,10 @@ class DeterministicOfflineEvaluator:
     def evaluate(self, dataset: EvaluationDataset, *, k: int = 10) -> EvaluationReport:
         if not dataset.cases or not 1 <= k <= 100:
             raise ValueError("evaluation dataset and k must be bounded")
+        validate_evaluation_catalog(
+            dataset.catalog_recording_count,
+            (track.recording_id for case in dataset.cases for track in case.snapshot.tracks),
+        )
         pipeline = self._registry.resolve(DEFAULT_PIPELINE_KEY, DEFAULT_PIPELINE_VERSION)
         precision_values: list[float] = []
         recall_values: list[float] = []
@@ -1418,6 +1455,7 @@ class DeterministicOfflineEvaluator:
                 if len(artists) < 2
                 else sum(left == right for left, right in pairwise(artists)) / (len(artists) - 1)
             )
+        coverage = len(covered) / dataset.catalog_recording_count
         values: dict[str, JsonValue] = {
             "dataset_id": dataset.dataset_id,
             "dataset_version": dataset.dataset_version,
@@ -1446,7 +1484,7 @@ class DeterministicOfflineEvaluator:
             "ndcg": _mean(ndcg_values),
             "mrr": _mean(reciprocal_ranks),
             "hit_rate": _mean(hits),
-            "coverage": min(1.0, len(covered) / max(1, dataset.catalog_recording_count)),
+            "coverage": coverage,
             "diversity": _mean(diversities),
             "novelty": _mean(novelties),
             "repeat_rate": _mean(repeats),
@@ -1477,7 +1515,7 @@ class DeterministicOfflineEvaluator:
             ndcg=_mean(ndcg_values),
             mrr=_mean(reciprocal_ranks),
             hit_rate=_mean(hits),
-            coverage=min(1.0, len(covered) / max(1, dataset.catalog_recording_count)),
+            coverage=coverage,
             diversity=_mean(diversities),
             novelty=_mean(novelties),
             repeat_rate=_mean(repeats),
@@ -1534,4 +1572,5 @@ __all__ = (
     "recommendation_policy_snapshot_document",
     "recommendation_snapshot_track_document",
     "request_document",
+    "validate_evaluation_catalog",
 )

@@ -99,8 +99,11 @@ class HistoryRepositoryTest {
         assertEquals(listOf(m52Track, m52Track), first.items.map { it.localUserTrackRefId })
         assertEquals(unmapped, second.items.single().listeningEventId)
         assertNull(second.items.single().localUserTrackRefId)
+        val mismatched = repository.loadPage(a55, accountId = otherAccount)
+        assertEquals(HistoryPage(emptyList(), null), mismatched)
+        assertEquals(mismatched, repository.observeWindow(a55, otherAccount, 25).first())
         assertEquals(listOf(a55Copy, pending).sorted(),
-            repository.loadPage(a55, accountId = otherAccount).items.map { it.listeningEventId }.sorted())
+            repository.loadPage(a55).items.map { it.listeningEventId }.sorted())
 
         val confirmed = uuid(14)
         val observed = async {

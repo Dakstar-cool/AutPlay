@@ -50,7 +50,7 @@ class WaveRecordingVersionsTest {
         assertEquals(4, selectSongs(mixes, emptyList(), wave = false).size)
     }
 
-    @Test fun largeDownloadedDiscographyDoesNotTakeMostOfTheEarlyWave() {
+    @Test fun importedSongsAreSpreadAcrossAllAvailableGaps() {
         val dominant = (1..100).map { WaveRecordingRow("a$it", "Song $it", "A", null, null) }
         val others = (1..12).flatMap { index ->
             listOf(
@@ -60,9 +60,9 @@ class WaveRecordingVersionsTest {
         }
         val result = selectSongs(dominant + others, emptyList(), true,
             repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 0, balanceArtists = true))
-        assertEquals(4, result.take(12).count { it.startsWith("a") })
-        assertEquals(4, result.take(12).count { it.startsWith("b") })
-        assertEquals(4, result.take(12).count { it.startsWith("c") })
+        assertEquals(124, result.distinct().size)
+        assertTrue(result.windowed(5).all { window -> window.any { !it.startsWith("a") } })
+        assertTrue(result.filterNot { it.startsWith("a") }.zipWithNext().all { (a, b) -> a.first() != b.first() })
     }
 
     @Test fun waveDistributesAnImportedArtistAcrossOtherCreditsAndAcrossBatches() {
@@ -103,7 +103,7 @@ class WaveRecordingVersionsTest {
         }
     }
 
-    @Test fun downloadedDiscographyDoesNotIncreaseTheShareOfTheFirstTwenty() {
+    @Test fun downloadedDiscographyIsBalancedAcrossEveryWindowIncludingTheTail() {
         fun songs(artist: String, count: Int) = (1..count).map {
             WaveRecordingRow("$artist$it", "Song $it", artist, null, null)
         }
@@ -112,9 +112,22 @@ class WaveRecordingVersionsTest {
             val catalog = rest + songs("A", size)
             val keys = waveArtistKeys(catalog)
             repeat(10) { seed ->
-                val result = selectSongs(catalog.shuffled(kotlin.random.Random(seed)), emptyList(), true,
-                    repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 0, true, keys))
-                assertEquals(4, result.take(20).count { it.startsWith("A") })
+                val random = kotlin.random.Random(seed)
+                val page = if (seed % 2 == 0) 20 else 200
+                val queue = mutableListOf<WaveRecordingRow>()
+                val byId = catalog.associateBy { it.refId }
+                while (queue.size < catalog.size) {
+                    val remaining = catalog.filterNot(queue.toHashSet()::contains).shuffled(random)
+                    val more = selectSongs(remaining, queue, true,
+                        repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, queue.size, true, keys)).take(page)
+                    assertTrue(more.isNotEmpty())
+                    queue.addAll(more.map(byId::getValue))
+                }
+                val result = queue.map { it.refId }
+                val maxRun = if (size == 10) 1 else 4
+                val maxInTwenty = if (size == 10) 4 else 16
+                assertTrue(result.windowed(maxRun + 1).none { window -> window.all { it.startsWith("A") } })
+                assertTrue(result.windowed(20).all { window -> window.count { it.startsWith("A") } <= maxInTwenty })
                 assertEquals(catalog.size, result.toSet().size)
             }
         }
@@ -135,7 +148,88 @@ class WaveRecordingVersionsTest {
         assertEquals(listOf("1", "2", "3"), pick(listOf(8.0, 7.0, 9.0, 4.0, 2.0)))
         assertEquals(listOf("1", "2", "3"), pick(listOf(8.0, 4.0, 3.0, 2.0, 0.1)))
         assertEquals(listOf("1", "2", "3"), pick(listOf(4.0, 2.0, 1.0, 0.5, 0.1)))
-        assertTrue(pick(List(tracks.size) { 0.5 }).isEmpty())
+        assertEquals(listOf("5", "4", "3", "2", "1"), pick(listOf(0.1, 0.2, 0.3, 0.4, 0.5)))
+        assertEquals(listOf("4"), pick(listOf(0.1, 0.2, 0.3, 1.0, 0.5)))
+    }
+
+    @Test fun smallLibrariesRelaxOnlyAgeWhenEveryAvailableSongIsRecent() {
+        val now = 30 * WAVE_DAY_MS
+        for (size in listOf(1, 2, 3, 20)) {
+            val rows = List(size) { WaveRecordingRow("$it", "Song $it", "Artist $it", null, null) }
+            for (hours in listOf(23, 24)) {
+                val policy = WaveRepeatPolicy(rows.map { it to now - hours * WAVE_DAY_MS / 24 }, emptySet(), now, 0)
+                assertEquals(rows.map { it.refId }, selectSongs(rows, emptyList(), true, repeatPolicy = policy))
+                assertTrue(selectSongs(rows, rows, true, repeatPolicy = policy).isEmpty())
+                assertEquals(rows.drop(1).map { it.refId }, selectSongs(rows, rows.take(1), true, repeatPolicy = policy))
+            }
+        }
+        val mix = WaveRecordingRow("mix", "Song (Remix)", "DJ", null, null)
+        assertTrue(selectSongs(listOf(mix), emptyList(), true,
+            repeatPolicy = WaveRepeatPolicy(listOf(mix to now), emptySet(), now, 0)).isEmpty())
+    }
+
+    @Test fun threeAlternativesSeparateTwentySongsIntoFourRunsOfFive() {
+        val rows = List(23) { WaveRecordingRow("$it", "Song $it", if (it < 20) "A" else "Other $it", null, null) }
+        val ids = selectSongs(rows, emptyList(), true,
+            repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 0, true))
+        assertEquals(23, ids.distinct().size)
+        assertEquals(listOf(5, 11, 17), ids.indices.filter { ids[it].toInt() >= 20 })
+    }
+
+    @Test fun reservedFavoriteYieldsAtTheBatchBoundaryWithoutChangingItsIdentity() {
+        val rows = listOf("A", "B", "C", "A").mapIndexed { i, name ->
+            WaveRecordingRow("$name$i", "Song $i", name, null, null)
+        }
+        val tail = WaveRecordingRow("tail", "Old", "A", null, null)
+        val policy = WaveRepeatPolicy(listOf(rows.last() to 0L), setOf("A3"), 2 * WAVE_DAY_MS, 9, true)
+        assertEquals(listOf("B1", "A3", "C2", "A0"), selectSongs(rows, listOf(tail), true, repeatPolicy = policy))
+    }
+
+    @Test fun variationKeepsItsMinimumSpacingAndAvoidsThePreviousArtist() {
+        val mix = WaveRecordingRow("mix", "Song (Remix)", "DJ", null, null)
+        val rows = List(21) { WaveRecordingRow("$it", "Song $it", if (it == 18) "DJ" else "Artist $it", null, null) }
+        val result = selectSongs(listOf(mix) + rows, emptyList(), true,
+            repeatPolicy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 0))
+        assertEquals(19, result.indexOf("mix"))
+        assertTrue(result.zipWithNext().none { (a, b) -> setOf(a, b) == setOf("mix", "18") })
+    }
+
+    @Test fun homonymsDoNotMergeUnlessTheyShareAConfirmedRecording() {
+        fun echo(id: String) = WaveRecordingRow(id, "Home", "Echo", null, null,
+            catalogRecordingId = "rec$id", primaryArtistId = id)
+        val policy = WaveRepeatPolicy(emptyList(), emptySet(), 0, 0)
+        val refs = listOf(echo("1"), echo("2"), echo("3").copy(catalogRecordingId = "rec2"))
+        assertEquals(listOf("1", "2"), selectSongs(refs, emptyList(), true, repeatPolicy = policy))
+    }
+
+    @Test fun namesakesKeepTheirOwnVersionsAndHistoryEvenWithAnUnidentifiedCredit() {
+        val first = WaveRecordingRow("a", "Home", "Echo", null, null, primaryArtistId = "one")
+        val second = first.copy(refId = "b", artist = " ECHO ", primaryArtistId = "two")
+        val unknown = first.copy(refId = "u", primaryArtistId = null)
+        val live = first.copy(refId = "live", title = "Home (Live)")
+        val rows = listOf(first, second, unknown, unknown.copy(refId = "copy"), live)
+        assertEquals(listOf("a", "b", "u"), selectSongs(rows, emptyList(), false))
+        assertEquals(listOf("b", "u"), selectSongs(rows, listOf(live), true))
+        assertEquals(listOf("a"), selectSongs(listOf(first, unknown), emptyList(), true))
+        assertEquals(listOf("a", "u"), selectSongs(listOf(first, unknown), listOf(second.copy(title = "Other")), false))
+        val policy = WaveRepeatPolicy(listOf(live to 99L), emptySet(), 100L, 0)
+        assertEquals(listOf("b", "u"), selectSongs(rows, emptyList(), true, repeatPolicy = policy))
+        val identities = WaveArtistIdentities(rows)
+        assertEquals(identities.song(first, waveVersion(first)), identities.song(live, waveVersion(live)))
+        assertFalse(identities.song(second, waveVersion(second)) == identities.song(live, waveVersion(live)))
+    }
+
+    @Test fun confirmedWorkAndSourceOverrideANameConflict() {
+        val original = WaveRecordingRow("a", "Home", "Echo", null, null, primaryArtistId = "one",
+            recordingMbid = "original", workMbid = "work", performanceRole = "PERFORMANCE")
+        val other = original.copy(refId = "b", primaryArtistId = "two", recordingMbid = "second")
+        val remix = other.copy(refId = "remix", workMbid = null, performanceRole = "REMIX",
+            originalRecordingMbid = "original", recordingMbid = "mix")
+        assertEquals(listOf("a"), selectSongs(listOf(original, other), emptyList(), true))
+        assertEquals(emptyList<String>(), selectSongs(listOf(original), listOf(remix), true))
+        assertEquals(listOf("a", "b"), selectSongs(listOf(original, other.copy(workMbid = "other")), emptyList(), true))
+        assertEquals(listOf("a"), selectSongs(listOf(original, other.copy(workMbid = null, recordingMbid = "original")),
+            emptyList(), false))
     }
 
     @Test fun waveFavoritesKeepTheirSlotsAcrossBatchesAndRespectHardExclusions() {

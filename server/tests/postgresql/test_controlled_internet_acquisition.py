@@ -6,6 +6,7 @@ import asyncio
 import os
 import threading
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from uuid import UUID, uuid4
@@ -27,9 +28,12 @@ from autplay.application.internet_acquisition import ControlledInternetAcquisiti
 from autplay.application.internet_music import INTERNET_ACQUIRE_JOB, InternetMusicService
 from autplay.application.job_worker import JobHandlerRegistry, JobWorker, WorkerOutcome
 from autplay.domain.vault import VaultLimits
+from autplay.entrypoints import music_worker
 from autplay.runtime.provider_io import ProviderIoExecutor
+from autplay.runtime.settings import ApiSettings
 from autplay.runtime.vault_io import VaultIoCoordinator
 from provider_download_support import local_provider
+from pydantic import SecretStr
 from sqlalchemy import func, select
 
 from .test_acquisition_authority import Provider
@@ -113,7 +117,7 @@ def test_job_download_handoff_and_retry_keep_one_operation(
                     assert source.error_code == job.error_code
                     job.scheduled_at = datetime.now(UTC) - timedelta(seconds=1)
                     operation = present(session.scalar(select(ResourceAdmissionRow)))
-                    assert operation.state != "RELEASED"
+                    assert operation.state == "EXPIRED"
                     original_operation = operation.operation_id
 
                 # The successor must rebind the same operation after cleanup.
@@ -154,3 +158,45 @@ def test_job_download_handoff_and_retry_keep_one_operation(
         assert not coordinator.pending() and not coordinator.supervisor.snapshot()
     finally:
         assert not asyncio.run(coordinator.shutdown())
+
+
+def test_standard_music_worker_uses_admitted_handoff(
+    admission: AdmissionHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admission.budget(transfers=1)
+    actor = admission.actor()
+    service = InternetMusicService(admission.sessions, object(), Provider())
+    search = UUID(service.search(actor, "synthetic music worker", uuid4())["search_id"])
+    selection = UUID(service.select(actor, search, "candidate00")["acquisition_id"])
+    FilesystemVaultStorage(tmp_path)
+    payload = b"qa controlled provider" * 4096
+    settings = ApiSettings(
+        database_url=SecretStr(admission.engine.url.render_as_string(hide_password=False)),
+        auth_signing_secret=SecretStr("synthetic-upload-signing-secret-at-least-32"),
+        public_access_source_hmac_secret=SecretStr("synthetic-upload-source-secret-at-least-32"),
+        vault_root=tmp_path,
+        vault_low_disk_bytes=0,
+        internet_music_enabled=True,
+    )
+    monkeypatch.setattr(music_worker, "load_api_settings", lambda: settings)
+
+    def once(worker: JobWorker, stop: threading.Event) -> None:
+        assert not stop.is_set()
+        assert worker.run_once().outcome is WorkerOutcome.COMPLETED
+
+    monkeypatch.setattr(music_worker, "run_cpu_worker", once)
+    with local_provider(payload) as provider:
+        monkeypatch.setattr(
+            music_worker, "ProviderIoExecutor", partial(ProviderIoExecutor, launch=provider.launch)
+        )
+        music_worker.main()
+        assert provider.requested.is_set()
+    with admission.sessions() as session:
+        item = session.get_one(InternetAcquisitionRow, selection)
+        assert item.upload_id is not None
+        upload = session.get_one(UploadSessionRow, item.upload_id)
+        assert (tmp_path / "staging" / upload.staging_key).read_bytes() == payload
+        assert session.scalars(select(ResourceAdmissionRow)).one().state == "RELEASED"
+        assert session.scalars(select(ProviderStagingRow)).one().state == "HANDED_OFF"
+        assert upload.job_id is not None
+        assert session.get_one(JobRow, upload.job_id).job_type == "vault.ingest"

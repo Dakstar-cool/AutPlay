@@ -5,7 +5,7 @@ import json
 import logging
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from threading import BoundedSemaphore
 from typing import Any
 from urllib.parse import urlencode
@@ -25,6 +25,7 @@ from autplay.adapters.postgresql.catalog_images import (
     release_artwork_key,
 )
 from autplay.adapters.postgresql.catalog_pages import CatalogPageCache
+from autplay.adapters.public_music_search import _credit
 from autplay.adapters.public_track_metadata import _lucene, is_cover_url
 from autplay.application.artist_overview import artist_overview_view, build_artist_overview
 from autplay.application.artist_portraits import (
@@ -44,10 +45,11 @@ from autplay.domain.music_discovery import (
     MusicDiscoveryValidationError,
     discovery_page_bounds,
     discovery_query,
+    source_title,
 )
 from autplay.domain.web_artwork import yandex_search_url
 from autplay.domain.yandex_artists import artist_query, artist_suggestions
-from autplay.ports.music_discovery import MusicDiscoveryProvider
+from autplay.ports.music_discovery import DatedArtistReleases, MusicDiscoveryProvider
 from autplay.ports.track_metadata import MetadataProviderError
 
 type MusicDiscoveryProviderFactory = Callable[
@@ -436,12 +438,20 @@ class MusicDiscoveryService:
         if cache is None:
             return empty
         mbid, recordings = cache.artist_recordings(principal.user_id, artist)
+        # A name lookup may decorate an artist page, but cannot identify an artist
+        # for cross-device rules. Only the owner's library references prove that link.
+        confirmed = bool(mbid)
         if not mbid and name:
             mbid = self.artist_by_name(principal, name, country, note)
         if not mbid:
             return empty
 
-        identity = {**empty, "artist_mbid": mbid, "library_recordings": recordings}
+        identity = {
+            **empty,
+            "artist_mbid": mbid,
+            "artist_mbid_confirmed": confirmed,
+            "library_recordings": recordings,
+        }
         if reader is None:
             return {**identity, "ranking_available": False}
 
@@ -516,11 +526,23 @@ class MusicDiscoveryService:
         cache = self.page_cache
         key = f"musicbrainz:artist-overview-v1:{artist}"
 
+        def needs_credit_check(doc: dict[str, object]) -> bool:
+            # Subscriptions and discography share this key. An incremental refresh
+            # merges old releases, so rebuild a legacy non-empty preview once.
+            releases = doc.get("releases")
+            return doc.get("release_credits_version") != 1 and (
+                bool(doc.get("latest"))
+                or (isinstance(releases, dict) and bool(_public_cards(releases)))
+            )
+
         def refresh(previous: dict[str, object] | None) -> dict[str, object]:
             now = datetime.now(UTC)
+            if previous is not None and needs_credit_check(previous):
+                previous = None
             try:
                 with self.provider_factory(principal) as provider:
                     updated = build_artist_overview(provider, artist, previous, now.date())
+                updated["release_credits_version"] = 1
                 updated.pop("retry_at", None)
                 return updated
             except MetadataProviderError as error:
@@ -552,6 +574,12 @@ class MusicDiscoveryService:
             saved = cache.saved(key) if cache is not None else None
             if saved is None:
                 data = cache.update(key, refresh) if cache is not None else refresh(None)
+                due = pending(data)
+            elif cache is not None and needs_credit_check(saved[0]):
+                data = cache.update(key, refresh, pending=needs_credit_check)
+                if needs_credit_check(data):
+                    # A concurrent refresh or provider cooldown can return stale data.
+                    raise MetadataProviderError("metadata_provider_busy", retryable=True)
                 due = pending(data)
             else:
                 data, observed = saved
@@ -601,7 +629,7 @@ class MusicDiscoveryService:
             limit,
             offset,
             lambda provider: provider.artist_releases(artist_id, limit=limit, offset=offset),
-            key=f"artist_releases:{artist_id}",
+            key=f"artist_releases_v2:{artist_id}",
             schedule=schedule,
         )
 
@@ -622,6 +650,38 @@ class MusicDiscoveryService:
             key=f"artist_tracks_v2:{artist_id}",
             schedule=schedule,
         )
+
+    def recording_candidates(self, principal: Principal, query: str) -> list[dict[str, Any]]:
+        """Fallback metadata for phone searches, through the existing catalogue transport."""
+        if self.read_public is None:
+            return []
+        url = "https://musicbrainz.org/ws/2/recording/?" + urlencode(
+            {"query": _lucene(query), "fmt": "json", "limit": 25}
+        )
+        rows = self._public_document(principal, url).get("recordings")
+        if not isinstance(rows, list) or len(rows) > 25:
+            return []
+        results = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+                continue
+            note = row.get("disambiguation")
+            if note is not None and not isinstance(note, str):
+                continue
+            with suppress(ValueError):
+                recording = UUID(str(row.get("id")))
+                title = source_title(row["title"], None, note)
+                artist = _credit(row.get("artist-credit"))
+                if title and artist:
+                    results.append(
+                        {
+                            "_recording_mbid": str(recording),
+                            "artist": artist,
+                            "title": title,
+                            "duration_ms": row.get("length"),
+                        }
+                    )
+        return results
 
     def recording_sources(self, principal: Principal, recording: UUID) -> dict[str, object]:
         """One cached public recording lookup only when admitted sources compete."""
@@ -747,7 +807,8 @@ class MusicDiscoveryService:
         cache = self.page_cache
         if cache is None:
             return edition()
-        key = f"musicbrainz:album-edition-v2:{release_id}"
+        # Older cached edition tracks lack guest IDs used by the subscription policy.
+        key = f"musicbrainz:album-edition-v3:{release_id}"
         if schedule is not None and (saved := cache.saved(key)) is not None:
             if datetime.now(UTC) - saved[1] >= timedelta(hours=12):
 
@@ -883,6 +944,31 @@ class MusicDiscoveryService:
                 "music_discovery_unavailable", "Invalid catalogue tracklist.", 503
             ) from exc
 
+    def discography_page(
+        self,
+        principal: Principal,
+        step: str,
+        target: UUID,
+        offset: int,
+        window: tuple[date, date] | None = None,
+    ) -> dict[str, object]:
+        # A stale fallback is fine for browsing, but cannot certify a completed scan.
+        def fetch(provider: MusicDiscoveryProvider) -> MusicDiscoveryPage:
+            if step == "changes":
+                assert window is not None
+                if isinstance(provider, DatedArtistReleases):
+                    return provider.recent_artist_releases(target, *window, limit=50, offset=offset)
+                # The full release index is always reconciled next.
+                return MusicDiscoveryPage((), 50, 0, 0, 0)
+            if step == "tracks":
+                return provider.artist_tracks(target, limit=50, offset=offset)
+            if step == "releases":
+                return provider.artist_releases(target, limit=50, offset=offset)
+            assert step == "edition"
+            return provider.release_tracks(target, limit=50, offset=offset)
+
+        return self._read(principal, 50, offset, fetch, whole_edition=step == "edition")
+
     def _read(
         self,
         principal: Principal,
@@ -892,6 +978,7 @@ class MusicDiscoveryService:
         key: str | None = None,
         maximum_offset: int = MAX_BROWSE_OFFSET,
         schedule: Callable[[Callable[[], None]], None] | None = None,
+        whole_edition: bool = False,
     ) -> dict[str, object]:
         try:
             discovery_page_bounds(limit, offset, maximum_offset)
@@ -900,7 +987,15 @@ class MusicDiscoveryService:
 
         def refresh() -> dict[str, object]:
             with self.provider_factory(principal) as provider:
-                return action(provider).view()
+                page = action(provider)
+                if whole_edition and page.edition_items is not None:
+                    return {
+                        **page.view(),
+                        "items": [card.view() for card in page.edition_items],
+                        "next_offset": None,
+                        "truncated": len(page.edition_items) != page.total_count,
+                    }
+                return page.view()
 
         try:
             cache = self.page_cache

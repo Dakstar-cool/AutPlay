@@ -8,9 +8,31 @@ from uuid import UUID, uuid4
 import pytest
 
 from local_music_acquisition.admin_agent import AcquisitionAgent
-from local_music_acquisition.playlist import CATALOGUE_HEADER
+from local_music_acquisition.playlist import CATALOGUE_HEADER, SHARED_HEADER, parse_playlist
 from local_music_acquisition.queue import enqueue
-from local_music_acquisition.queue_store import write_json
+from local_music_acquisition.queue_store import exclusive_lock, write_json
+
+
+def test_agent_reports_actual_queue_order_without_enabling_other_sources(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("ACQUISITION_"):
+            monkeypatch.delenv(key)
+    for key in ("HITMO", "YOUTUBE", "SOUNDCLOUD"):
+        monkeypatch.setenv(f"ACQUISITION_ENABLE_{key}", "1")
+    monkeypatch.setenv("ACQUISITION_JAMENDO_ID", "operator-file")
+    launcher = tmp_path / "launcher"
+    launcher.touch()
+    args = (tmp_path / "control", tmp_path / "queues", tmp_path / "music", launcher)
+    agent = AcquisitionAgent(*args)
+    assert agent.enabled_sources == ("hitmo", "soundcloud", "jamendo", "yt_dlp")
+    monkeypatch.delenv("ACQUISITION_ENABLE_SOUNDCLOUD")
+    agent = AcquisitionAgent(*args)
+    assert agent.enabled_sources == ("hitmo", "jamendo", "yt_dlp")
+    assert agent.source_order == "round-robin"
+    monkeypatch.setenv("ACQUISITION_SOURCE_ORDER", "ordered")
+    agent = AcquisitionAgent(*args)
+    assert agent.enabled_sources == ("jamendo", "hitmo", "yt_dlp")
+    assert agent.launcher_environment["ACQUISITION_ENABLE_SOUNDCLOUD"] == "0"
 
 
 def test_catalogue_result_is_published_only_after_persisted_retry_finishes(tmp_path, monkeypatch):
@@ -67,6 +89,68 @@ def test_catalogue_result_is_published_only_after_persisted_retry_finishes(tmp_p
     restarted._finish_active()
     assert json.loads(result.read_text())["receipts"] == {}
     assert json.loads(status_path.read_text())["state"] == "finished"
+
+
+def test_catalogue_cancel_waits_for_exit_and_blocks_spooled_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACQUISITION_ENABLE_HITMO", "1")
+    control, queues, output = (tmp_path / name for name in ("control", "queues", "music"))
+    for folder in ("status", "handled", "requests", "playlists", "catalogue-results"):
+        (control / folder).mkdir(parents=True, exist_ok=True)
+    launcher = tmp_path / "launcher.sh"
+    launcher.write_text("#!/bin/sh\n")
+    identity = uuid4()
+    status = control / "status" / f"{identity}.json"
+    write_json(status, {"catalogue": True, "state": "running"})
+    worker = AcquisitionAgent(control, queues, output, launcher)
+    worker.active_id = identity
+    process = _Process()
+    worker.process = process
+
+    def send(action):
+        command = control / "requests" / f"{uuid4()}.json"
+        write_json(command, {"action": action, "queue_id": str(identity), "schema_version": 1})
+
+    send("cancel")
+    worker.tick()
+    assert json.loads(status.read_text())["state"] == "cancelling"
+    assert (queues / str(identity) / "pause").is_file()
+    process.returncode = 0
+    worker.tick()
+    assert json.loads(status.read_text())["state"] == "cancelled"
+    assert json.loads((control / "agent.json").read_text())["catalogue_cancel_version"] == 1
+    restarted = AcquisitionAgent(control, queues, output, launcher)
+    monkeypatch.setattr(restarted, "_start", lambda *_: pytest.fail("cancelled queue restarted"))
+    for action in ("resume", "retry", "submit", "cancel"):
+        send(action)
+    restarted.tick()
+    assert json.loads(status.read_text())["state"] == "cancelled"
+    assert not list((control / "requests").iterdir())
+
+
+def test_cancel_before_submit_and_orphan_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACQUISITION_ENABLE_HITMO", "1")
+    launcher = tmp_path / "test.sh"
+    launcher.write_text("#!/bin/sh\n")
+    control = tmp_path / "control"
+    queues = tmp_path / "queues"
+    agent = AcquisitionAgent(control, queues, tmp_path / "output", launcher)
+    monkeypatch.setattr(agent, "_start", lambda *_: pytest.fail("launched after cancellation"))
+    for folder in ("status", "handled", "requests", "playlists", "catalogue-results"):
+        (control / folder).mkdir(parents=True, exist_ok=True)
+    identity = uuid4()
+    status = control / "status" / f"{identity}.json"
+    write_json(status, {"catalogue": True, "state": "queued"})
+    for action in ("submit", "cancel"):
+        path = control / "requests" / f"{uuid4()}.json"
+        write_json(path, {"schema_version": 1, "action": action, "queue_id": str(identity)})
+        if action == "submit":
+            os.utime(path, (100, 100))
+    with exclusive_lock(queues / str(identity) / "queue.lock"):
+        agent.tick()
+        assert json.loads(status.read_text())["state"] == "cancelling"
+    agent.tick()
+    assert json.loads(status.read_text())["state"] == "cancelled"
+    assert not list((control / "requests").iterdir())
 
 
 def test_agent_requires_explicit_operator_source_policy(tmp_path, monkeypatch) -> None:
@@ -146,6 +230,82 @@ class _Process:
 
     def poll(self) -> int | None:
         return self.returncode
+
+
+@pytest.mark.parametrize(
+    "authorized", ["hitmo", "jamendo", "soundcloud", "yt_dlp", "bandcamp", "yandex", ""]
+)
+def test_shared_pass_uses_only_operator_authorized_sources(tmp_path, monkeypatch, authorized):
+    for key in list(os.environ):
+        if key.startswith("ACQUISITION_"):
+            monkeypatch.delenv(key)
+    flags = {
+        "hitmo": "HITMO",
+        "yt_dlp": "YOUTUBE",
+        "soundcloud": "SOUNDCLOUD",
+        "bandcamp": "BANDCAMP",
+    }
+    for flag in flags.values():
+        monkeypatch.setenv(f"ACQUISITION_ENABLE_{flag}", "1")
+    monkeypatch.setenv("ACQUISITION_JAMENDO_ID", "operator-file")
+    monkeypatch.setenv("ACQUISITION_YANDEX_TOKEN", "operator-file")
+    monkeypatch.setenv("ACQUISITION_SOUNDCLOUD_CLIENT_ID", "operator-file")
+    if authorized:
+        monkeypatch.setenv("ACQUISITION_AUTHORIZED_SOURCES", authorized)
+    control = tmp_path / "control"
+    for folder in ("status", "handled", "requests", "playlists", "catalogue-results"):
+        (control / folder).mkdir(parents=True)
+    launcher = tmp_path / "launcher"
+    launcher.touch()
+    worker = AcquisitionAgent(control, tmp_path / "queues", tmp_path / "music", launcher)
+    launches = []
+
+    def launch(_arguments, **kwargs):
+        launches.append(kwargs["env"])
+        return _Process()
+
+    monkeypatch.setattr("local_music_acquisition.admin_agent.subprocess.Popen", launch)
+    queue, request = uuid4(), uuid4()
+    options = dict(workers=2, yt_dlp_concurrency=1, soundcloud_concurrency=1)
+    write_json(
+        control / "status" / f"{queue}.json",
+        dict(options, catalogue=True, shared_sources=list(worker.enabled_sources)),
+    )
+    write_json(
+        control / "requests" / f"{queue}.json",
+        dict(options, schema_version=2, queue_id=str(queue), action="submit"),
+    )
+    playlist = control / "playlists" / f"{queue}.txt"
+    playlist.write_bytes(f"{SHARED_HEADER}\n{request}\tArtist\tSong\t\t180000\t\n".encode())
+    worker.tick()
+    state = json.loads((control / "agent.json").read_bytes())
+    assert state["shared_acquisition_version"] == 1
+    assert state["authorized_sources"] == ([authorized] if authorized else [])
+    if not authorized:
+        assert not launches
+        assert (worker.queues / str(queue) / "cancelled").exists()
+        return
+    (env,) = launches
+    assert env["ACQUISITION_AUTHORIZED_SOURCES"] == authorized
+    for name, flag in flags.items():
+        assert env[f"ACQUISITION_ENABLE_{flag}"] == ("1" if name == authorized else "0")
+    assert ("ACQUISITION_JAMENDO_ID" in env) == (authorized == "jamendo")
+    assert ("ACQUISITION_YANDEX_TOKEN" in env) == (authorized == "yandex")
+    assert ("ACQUISITION_SOUNDCLOUD_CLIENT_ID" in env) == (authorized == "soundcloud")
+    root = worker.queues / str(queue)
+    enqueue(playlist, root, worker.output, normalize=True)
+    (job,) = json.loads((root / "queue.json").read_bytes())["jobs"].values()
+    assert job["request_id"] == str(request)
+    assert job["expected_duration_seconds"] == 180
+    assert "catalogue_id" not in job
+
+
+def test_shared_request_keeps_musicbrainz_identity_separate():
+    request, recording = uuid4(), uuid4()
+    payload = f"{SHARED_HEADER}\n{request}\tArtist\tSong\tAlbum\t180000\t{recording}\n"
+    (item,) = parse_playlist(payload.encode()).rows
+    assert item.pass_id == str(request)
+    assert item.catalogue_id == str(recording)
 
 
 def test_agent_uses_fixed_launcher_and_operator_paths(tmp_path, monkeypatch) -> None:
@@ -374,3 +534,73 @@ def test_agent_starts_submissions_in_arrival_order(tmp_path, monkeypatch) -> Non
     agent.tick()
     assert started == [str(control / "playlists" / f"{earlier}.txt")]
     assert (control / "requests" / f"{later}.json").is_file()
+
+
+def test_catalogue_pause_waits_for_child_exit_and_orphan_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACQUISITION_ENABLE_HITMO", "1")
+    launcher = tmp_path / "launcher"
+    launcher.touch()
+    control, queues = tmp_path / "control", tmp_path / "queues"
+    agent = AcquisitionAgent(control, queues, tmp_path / "audio", launcher)
+    identity = uuid4()
+    status = control / "status" / f"{identity}.json"
+    write_json(status, {"catalogue": True, "state": "running"})
+    queue = queues / str(identity)
+    queue.mkdir()
+    process = _Process()
+    agent.active_id, agent.process = identity, process
+    write_json(
+        control / "requests" / f"{uuid4()}.json",
+        {"schema_version": 1, "action": "pause", "queue_id": str(identity)},
+    )
+    agent.tick()
+    assert (queue / "pause").is_file()
+    assert json.loads(status.read_text())["state"] == "running"
+    assert not json.loads(status.read_text()).get("paused")
+    with exclusive_lock(queue / "queue.lock"):
+        process.returncode = 75
+        agent.tick()
+        assert json.loads(status.read_text())["state"] == "running"
+    agent.tick()
+    paused = json.loads(status.read_text())
+    assert paused["state"] == "paused" and paused["paused"] is True
+    assert json.loads((control / "agent.json").read_text())["catalogue_execution_version"] == 1
+
+
+def test_catalogue_restart_waits_for_previous_child_before_relaunch_or_result(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ACQUISITION_ENABLE_HITMO", "1")
+    launcher = tmp_path / "launcher"
+    launcher.touch()
+    control, queues, output = (tmp_path / name for name in ("control", "queues", "audio"))
+    agent = AcquisitionAgent(control, queues, output, launcher)
+    identity = uuid4()
+    name = f"{identity}.json"
+    queue = queues / str(identity)
+    status = control / "status" / name
+    result = control / "catalogue-results" / name
+    result.parent.mkdir()
+    playlist = control / "playlists" / f"{identity}.txt"
+    playlist.parent.mkdir()
+    playlist.write_text(f"{CATALOGUE_HEADER}\n{uuid4()}\tArtist\tSong\tAlbum\t10000\n")
+    enqueue(playlist, queue, output)
+    track_key = next(iter(json.loads((queue / "queue.json").read_text())["jobs"]))
+    job = queue / "jobs" / f"{track_key}.json"
+    write_json(
+        control / "requests" / name,
+        {"schema_version": 1, "action": "submit", "queue_id": str(identity)},
+    )
+    write_json(status, {"catalogue": True, "state": "running"})
+    monkeypatch.setattr(agent, "_start", lambda *_: pytest.fail("launched a duplicate child"))
+    with exclusive_lock(queue / "queue.lock"):
+        write_json(job, {"state": "running", "attempts": 1})
+        agent.tick()
+        assert (control / "handled" / name).is_file()
+        write_json(job, {"state": "not_found", "attempts": 1})
+        agent.tick()
+        assert not result.exists()
+        assert json.loads(status.read_text())["state"] == "running"
+    agent.tick()
+    assert json.loads(result.read_text())["receipts"] == {}
+    assert json.loads(status.read_text())["state"] == "finished"

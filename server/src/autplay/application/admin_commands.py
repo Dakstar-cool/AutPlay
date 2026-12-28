@@ -24,6 +24,13 @@ class AdminCommandService:
             target_type="ENROLLMENT_INVITATION",
         )
 
+    def job_selection(self, command: AdminCommand) -> dict[str, object]:
+        if command.selection is None:
+            raise ValueError("missing job selection")
+        return self._repository.execute(
+            command, action="web.jobs_" + command.selection.mode, target_type="JOB_SELECTION"
+        )
+
     def cancel_waiting_job(self, command: AdminCommand) -> dict[str, object]:
         return self._repository.execute(command, action=WAITING_JOB_CANCELLED, target_type="JOB")
 

@@ -5,10 +5,17 @@ from __future__ import annotations
 from hashlib import md5
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
-from autplay.adapters.postgresql.models import DeviceRow, UserAccountRow, UserSessionRow
+from autplay.adapters.postgresql.models import (
+    ArtistSubscriptionRow,
+    DeviceRow,
+    FollowAdditionRow,
+    FollowPolicyRow,
+    UserAccountRow,
+    UserSessionRow,
+)
 from autplay.adapters.postgresql.models.sync import DeviceSyncCursorRow
 from autplay.adapters.postgresql.resource_limits import lock_resource_admission
 from autplay.application.account_recovery import database_now
@@ -70,6 +77,13 @@ class MusicAccountReset:
                 return self._status(operation, device.music_reset_id != operation)
             if account.music_reset_id != expected or device.music_reset_id != expected:
                 raise MusicResetConflict()
+            session.execute(
+                delete(FollowAdditionRow).where(FollowAdditionRow.user_id == actor.user_id)
+            )
+            session.execute(delete(FollowPolicyRow).where(FollowPolicyRow.user_id == actor.user_id))
+            session.execute(
+                delete(ArtistSubscriptionRow).where(ArtistSubscriptionRow.user_id == actor.user_id)
+            )
             session.execute(
                 text("SELECT account.clear_music_account_data(:owner,:operation)"),
                 {"owner": actor.user_id, "operation": operation},

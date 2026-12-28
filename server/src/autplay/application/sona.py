@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import Literal
 from uuid import UUID
 
 import rfc8785
@@ -82,6 +83,7 @@ class SonaShadowService:
         tokenizer_sha256: str,
         model_manifest_sha256: str,
         postprocessor: RecommendationPipelineRunner | None = None,
+        baseline_version: Literal["1", "5"] = "1",
     ) -> None:
         self._semantic_ids = semantic_ids
         self._inference = inference
@@ -92,6 +94,7 @@ class SonaShadowService:
         self._pipeline = sona_shadow_pipeline_definition(
             tokenizer_manifest_sha256=self._tokenizer_manifest_sha256,
             model_manifest_sha256=model_manifest_sha256,
+            baseline_version=baseline_version,
         )
 
     @property
@@ -374,11 +377,16 @@ def sona_inference_request_document(
 
 
 def sona_shadow_pipeline_definition(
-    *, tokenizer_manifest_sha256: str, model_manifest_sha256: str
+    *,
+    tokenizer_manifest_sha256: str,
+    model_manifest_sha256: str,
+    baseline_version: Literal["1", "5"] = "1",
 ) -> PipelineDefinition:
     """Freeze one shared-model shadow graph without changing P11's manifest."""
 
-    p11 = baseline_pipeline_definition()
+    if baseline_version not in {"1", "5"}:
+        raise ValueError("unsupported Sona comparison baseline")
+    p11 = baseline_pipeline_definition(baseline_version)
     shared_authorities = tuple(
         component
         for component in p11.components
@@ -399,8 +407,10 @@ def sona_shadow_pipeline_definition(
     )
     draft = PipelineDefinition(
         pipeline_key=SONA_SHADOW_PIPELINE_KEY,
-        version=SONA_SHADOW_PIPELINE_VERSION,
-        implementation_revision="r1b-sona-lite-shadow-v1",
+        version=SONA_SHADOW_PIPELINE_VERSION if baseline_version == "1" else "2",
+        implementation_revision=(
+            "r1b-sona-lite-shadow-v1" if baseline_version == "1" else "sona-lite-shadow-cpu5-v2"
+        ),
         manifest_sha256="0" * 64,
         components=components,
         generator_budgets=(("sona-lite-semantic-decoder", 1),),

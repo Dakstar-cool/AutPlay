@@ -84,8 +84,10 @@ internal fun musicDisplayCredit(raw: String): String = StageCredits.display(cred
 
 internal fun artistSearchKey(raw: String): String = musicSearchKey(raw).replace(bandInCredit, "25/17")
 
-// A comma in a bare credit may be part of an artist name. Treat it as a separator
-// in explicit guest lists and in enumerations ending with a distinct final performer.
+// Bare commas may belong to a band. A long list of complete stage names is
+// stronger evidence than a pair or a sequence of single words.
+private val fullStageName = Regex("""[\p{Lu}\p{Lt}][\p{L}\p{M}'’.-]+(?: [\p{Lu}\p{Lt}][\p{L}\p{M}'’.-]+)+""")
+
 internal fun displayArtists(credit: String, commaArtists: CommaArtistCredits? = null): List<String> {
     if (credit.isNotBlank() && commaArtists?.isVerifiedName(credit) == true) return listOf(artistDisplayName(credit))
     val display = musicDisplayCredit(Normalizer.normalize(credit, Normalizer.Form.NFKC))
@@ -117,12 +119,14 @@ private fun bareArtists(display: String, commaArtists: CommaArtistCredits?): Lis
         if (commaArtists?.isVerifiedName(label) == true) return@flatMap listOf(label)
         val parts = featuredJoin.split(label, limit = 2)
         val primary = parts.first().trim()
-        val listed = primary.split(',').map(String::trim)
+        val listed = commaArtists?.primaryNames(primary) ?: primary.split(',').map(String::trim)
         val finalPair = listed.last().split(" & ")
         val leads = when {
             commaArtists?.isVerifiedName(primary) == true -> listOf(primary)
             "25/17" in listed -> listed
-            listed.size >= 3 && finalPair.size == 2 && listed.all(String::isNotEmpty) &&
+            listed.size >= 3 && listed.all(fullStageName::matches) -> listed
+            listed.size >= 3 && finalPair.size == 2 && commaArtists?.isVerifiedName(listed.last()) != true &&
+                listed.all(String::isNotEmpty) &&
                 finalPair.all(String::isNotBlank) -> listed.dropLast(1) + finalPair
             else -> commaArtists?.members(listed) ?: listOf(primary)
         }
@@ -136,7 +140,8 @@ internal class CommaArtistCredits(verifiedNames: Collection<String>, credits: Co
     private val guestWidths = verified.asSequence().filter { ',' in it || ';' in it }
         .groupBy({ it.substringBefore(',').substringBefore(';').trim() }, { name -> name.count { it == ',' || it == ';' } + 1 })
         .mapValues { (_, widths) -> widths.distinct().sortedDescending() }
-    private val parsed = credits.asSequence().distinct().flatMap { displayArtists(it).asSequence() }
+    private val parsed = credits.asSequence().distinct().filterNot(::isVerifiedName)
+        .flatMap { displayArtists(it).asSequence() }
         .map(::artistSearchKey).toSet()
     private val independent = verified + parsed.filterNot { ',' in it }
     private val recurringLeads = parsed.asSequence()
@@ -150,8 +155,10 @@ internal class CommaArtistCredits(verifiedNames: Collection<String>, credits: Co
     fun labels(credit: String): List<String> =
         if (';' !in credit || guestWidths.isEmpty()) credit.split(';') else splitNames(credit, outer = true)
 
-    // Match the longest known name first. Only external semicolons start a new
-    // credit. Commas separate names only inside an explicit guest list.
+    fun primaryNames(credit: String): List<String> =
+        if (',' !in credit) listOf(credit) else splitNames(credit, outer = false).map(String::trim)
+
+    // Match the longest known name first. Only external semicolons start a new credit.
     private fun splitNames(credit: String, outer: Boolean): List<String> {
         if (guestWidths.isEmpty()) return credit.split(',', ';')
         val cuts = creditBoundary.findAll(credit).map { it.range }.toList() + listOf(credit.length..credit.length)
@@ -186,7 +193,8 @@ internal class CommaArtistCredits(verifiedNames: Collection<String>, credits: Co
     }
 
     fun members(parts: List<String>): List<String>? {
-        if (parts.size != 2 || parts.any(String::isBlank)) return null
+        if (parts.size < 2 || parts.any(String::isBlank)) return null
+        if (parts.size >= 3) return parts.takeIf { names -> names.all { artistSearchKey(it) in independent } }
         val lead = artistSearchKey(parts[0])
         val partner = artistSearchKey(parts[1])
         return parts.takeIf {

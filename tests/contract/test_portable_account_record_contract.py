@@ -22,6 +22,12 @@ def test_portable_record_schema_accepts_all_kinds_and_rejects_authority_and_over
             encoding="utf-8"
         )
     )
+    moments = json.loads(
+        (ROOT / "tests/fixtures/portable-account/v1/moment-record-cases.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    cases["valid"].extend(moments["valid"])
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema, format_checker=FormatChecker())
     assert {record["kind"] for record in cases["valid"]} == set(
@@ -31,3 +37,7 @@ def test_portable_record_schema_accepts_all_kinds_and_rejects_authority_and_over
         validator.validate(record)
     for case in cases["invalid"]:
         assert not validator.is_valid(case["record"]), case["case"]
+    for change in moments["invalid_updates"]:
+        for record in moments["valid"]:
+            invalid = dict(record, document=record["document"] | change)
+            assert not validator.is_valid(invalid), change

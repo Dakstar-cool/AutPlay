@@ -112,7 +112,13 @@ supply an arbitrary Windows path.
 1. Provision a clean PostgreSQL 18.4/pgvector 0.8.6 instance with no production routing.
 2. Verify manifest schema, application compatibility and artifact hashes before restore.
 3. Restore with `pg_restore --exit-on-error --no-owner`.
-4. Restore/copy Vault objects only under the configured root; reject links and path traversal.
+4. Restore Vault objects only under the configured root. Reject links and path traversal.
+   Before starting Stream, provision the isolated root with the
+   [runtime vault-init step](../../deploy/compose/compose.runtime.yaml).
+   Object-only backups can omit the empty `staging` and `quarantine` directories.
+   Verify the existing layout with `FilesystemVaultStorage.open_existing` as the service user.
+   Keep the object modification times intact. Do not copy pending uploads from a live Vault
+   or change verification timestamps to make a restored object readable.
 5. Verify Alembic head, row counts and every manifest byte size/SHA-256 against database metadata.
 6. Keep the restored instance offline if a manifest object is missing or fails verification.
    Recover the affected bytes from a verified copy and repeat verification. Inventory protects

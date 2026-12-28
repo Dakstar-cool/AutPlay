@@ -43,13 +43,21 @@ internal suspend fun controlArtistDownload(
     val store = CollectionDownloadStore(context)
     val server = AutPlayRuntime.serverFeatures(context, binding)
     if (command == ArtistDownloadCommand.Resume) manager.cancelUniqueWork(work).await()
+    suspend fun send(): String {
+        val response = server.catalogDownload(operation, command.wire)
+        val phase = response.getValue("phase").jsonPrimitive.content
+        CatalogDownloadProgress.from(response)?.takeIf { it.total > 0 && phase != "cancelled" }?.let {
+            store.rememberProgress(operation, it.checkpoint())
+        }
+        return phase
+    }
     val phase = try {
-        server.catalogDownload(operation, command.wire).getValue("phase").jsonPrimitive.content
+        send()
     } catch (error: ServerFeatureHttpException) {
         if (command != ArtistDownloadCommand.Cancel || error.errorCode != "catalog_download_missing") throw error
         manager.cancelUniqueWork(work).await()
         try {
-            server.catalogDownload(operation, command.wire).getValue("phase").jsonPrimitive.content
+            send()
         } catch (missing: ServerFeatureHttpException) {
             if (missing.errorCode != "catalog_download_missing") throw missing
             "cancelled"
@@ -59,6 +67,11 @@ internal suspend fun controlArtistDownload(
         "paused", "cancelled" -> {
             store.setArtistPhase(operation, phase)
             manager.cancelUniqueWork(work).await()
+        }
+        "cancelling" -> {
+            store.setArtistPhase(operation, phase)
+            CatalogDownloadWorker.observeCancellation(context, binding.serverProfileId.value, binding.userId.value,
+                operation, target.artistId).await()
         }
         else -> if (command == ArtistDownloadCommand.Resume) {
             CatalogDownloadWorker.enqueue(context, binding.serverProfileId.value, binding.userId.value,
@@ -78,16 +91,18 @@ internal fun rememberActiveArtistDownloads(
     return key(app, profile, user) {
         val flow = remember {
             val work = WorkManager.getInstance(app)
-            CollectionDownloadStore(app).pendingArtists(profile, user).flatMapLatest { targets ->
+            val store = CollectionDownloadStore(app)
+            store.pendingArtists(profile, user).flatMapLatest { targets ->
                 if (targets.isEmpty()) return@flatMapLatest flowOf(emptyList())
                 combine(targets.map { target ->
                     work.getWorkInfosForUniqueWorkFlow(CatalogDownloadWorker.workName(target.operationId, start = true)).map { workers ->
                         val active = workers.firstOrNull { it.state == WorkInfo.State.RUNNING }
                             ?: workers.firstOrNull { !it.state.isFinished }
                         val progress = active?.progress?.let(CatalogDownloadProgress::from)
-                        if (active == null && !target.paused) null else ActiveArtistDownload(
+                        if (active == null && !target.paused && !target.cancelling) null else ActiveArtistDownload(
                             target, active?.state == WorkInfo.State.RUNNING,
-                            progress ?: workers.firstNotNullOfOrNull { CatalogDownloadProgress.from(it.outputData) },
+                            progress ?: CatalogDownloadProgress.restore(store.progress(target.operationId))
+                                ?: workers.firstNotNullOfOrNull { CatalogDownloadProgress.from(it.outputData) },
                             CatalogDownloadProgress.currentWait(active, progress),
                         )
                     }

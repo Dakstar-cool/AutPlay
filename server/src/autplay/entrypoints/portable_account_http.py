@@ -14,13 +14,18 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from autplay.application.portable_account import PortableAccountService
-from autplay.application.portable_account_data import PortableAccountDataService
+from autplay.application.portable_account_data import (
+    ACCOUNT_RECORD_FEEDS,
+    PortableAccountDataService,
+)
 from autplay.domain.auth import Principal
 from autplay.domain.profile_pairing import ProfilePairingError
 from autplay.domain.resource_admission import ResourceAdmissionError
+from autplay.domain.wave_activities import WAVE_CONTEXT_IDS, WAVE_MIX_IDS
 from autplay.runtime.http import ApiError
 
 _HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+_EXCLUSION_RESET = "X-AutPlay-Artist-Exclusions-Reset"
 _ZERO_UUID = UUID(int=0)
 
 
@@ -38,6 +43,7 @@ def _error(code: str, status: int = 403) -> ApiError:
         "operation_conflict",
         "public_id_unavailable",
         "account_identity_conflict",
+        "account_music_reset_required",
         "account_device_limit_reached",
         "account_limit_reached",
     }:
@@ -57,6 +63,7 @@ def create_portable_account_router(
     *,
     authenticated: Callable[[Request], None],
     canonical_source: Callable[[Request], str | None] | None = None,
+    exclusion_writes: bool = True,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -91,8 +98,7 @@ def create_portable_account_router(
             raise _error("capability_missing", 503)
         try:
             if source not in {
-                "records",
-                "artist_preferences",
+                *ACCOUNT_RECORD_FEEDS,
                 "history",
                 "preferences",
                 "playlists",
@@ -105,8 +111,9 @@ def create_portable_account_router(
             timestamp = datetime.fromisoformat(after_time)
             if timestamp.tzinfo is None or timestamp < datetime(1970, 1, 1, tzinfo=UTC):
                 raise ValueError("cursor")
+            principal = actor(request)
             result = PortableAccountDataService(service.sessions).get(
-                actor(request), source, timestamp, after_id
+                principal, source, timestamp, after_id
             )
             # Old Android codecs reject the whole page on an unknown document member.
             hidden = {
@@ -117,12 +124,24 @@ def create_portable_account_router(
                 )
                 if request.headers.get(header) != "1"
             }
+            mixes = request.headers.get("X-AutPlay-Wave-Mixes") == "1"
+            contexts = request.headers.get("X-AutPlay-Wave-Contexts") == "1"
             for record in cast(list[dict[str, Any]], result["records"]):
-                if hidden.intersection(record["document"]):
-                    record["document"] = {
-                        k: v for k, v in record["document"].items() if k not in hidden
-                    }
+                document = record["document"]
+                signal = document.get("wave_activity")
+                strip = hidden
+                if isinstance(signal, dict) and (
+                    (not mixes and signal.get("id") in WAVE_MIX_IDS)
+                    or (not contexts and signal.get("id") in WAVE_CONTEXT_IDS)
+                ):
+                    strip = hidden | {"wave_activity"}
+                if strip.intersection(document):
+                    record["document"] = {k: v for k, v in document.items() if k not in strip}
             headers = dict(_HEADERS)
+            headers["X-AutPlay-Moments"] = "1"
+            headers["X-AutPlay-Artist-Exclusions"] = "1"
+            if principal.music_reset_id is not None:
+                headers[_EXCLUSION_RESET] = str(principal.music_reset_id)
             if "wave_activity" not in hidden:
                 headers["X-AutPlay-Wave-Activity"] = "1"
             return JSONResponse(result, headers=headers)
@@ -138,7 +157,14 @@ def create_portable_account_router(
         )
         try:
             if kind == "records":
-                result = PortableAccountDataService(service.sessions).put(actor(request), body)
+                generations = request.headers.getlist(_EXCLUSION_RESET)
+                result = PortableAccountDataService(
+                    service.sessions, exclusion_writes=exclusion_writes
+                ).put(
+                    actor(request),
+                    body,
+                    exclusion_reset=",".join(generations) if generations else None,
+                )
             elif kind == "login-challenge":
                 login = body.get("public_id")
                 if (

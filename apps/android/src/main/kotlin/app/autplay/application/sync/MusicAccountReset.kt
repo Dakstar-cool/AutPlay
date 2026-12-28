@@ -58,6 +58,7 @@ internal class MusicAccountReset(
         check(currentOwner == null || currentOwner.accountId == account) { "ACCOUNT_SCOPE_IDENTITY_CONFLICT" }
         val profiles = (scopes.map { it.profileId } + profile).distinct()
         check(profiles.size <= 32)
+        database.waveAnswerQueueDao().clearOwner(account)
         database.useWriterConnection { tx ->
             suspend fun delete(sql: String, value: String) {
                 tx.usePrepared(sql) { query ->
@@ -72,8 +73,9 @@ internal class MusicAccountReset(
                 tx.usePrepared("DELETE FROM local_mutation_outbox WHERE materialized_event_id IS NULL") { it.step() }
             }
             for (scope in profiles) {
+                delete("DELETE FROM device_artist_exclusion WHERE profile_id=?", scope)
                 for (table in profileTables) delete("DELETE FROM $table WHERE server_profile_id=?", scope)
-                for (table in catalogueTables) delete("DELETE FROM $table WHERE profile=?", scope)
+                for (table in scopedTables) delete("DELETE FROM $table WHERE profile=?", scope)
                 val rooms = "SELECT room_id FROM wave_room WHERE server_profile_id=?"
                 delete("DELETE FROM wave_preflight WHERE room_id IN ($rooms)", scope)
                 delete("DELETE FROM wave_queue_projection WHERE room_id IN ($rooms)", scope)
@@ -108,12 +110,14 @@ internal class MusicAccountReset(
             "deferred_server_event", "aggregate_redirect", "tombstone", "sync_conflict",
             "recommendation_presentation", "recommendation_temporal_delta", "recommendation_pack",
             "recommendation_response_snapshot", "recommendation_interaction_fact",
+            "wave_question_display", "wave_question",
             "remote_import_job_projection", "vault_upload_intent", "track_metadata_projection",
             "metadata_artwork_cache", "download_intent", "queue_snapshot", "listening_event",
-            "listening_track_totals", "recommendation_listen", "portable_listening_pending", "playlist_entry", "playlist",
+            "listening_track_totals", "recommendation_listen", "moment_release_listen",
+            "portable_listening_pending", "playlist_entry", "playlist",
             "user_track_preference", "library_entry",
         )
-        val catalogueTables = listOf("catalog_page", "catalog_edition_track")
+        val scopedTables = listOf("moment_entry", "moment_playlist", "catalog_page", "catalog_edition_track")
         val portableTables = listOf("portable_account_record", "portable_account_cursor", "portable_account_statistics")
     }
 }

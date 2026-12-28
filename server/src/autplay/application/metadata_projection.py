@@ -126,6 +126,11 @@ def metadata_view(row: TrackMetadataRow) -> dict[str, Any]:
         "provenance": row.document.get("provenance", {}),
         "artwork_sha256": row.artwork_sha256,
         **({"loudness_v1": row.document["loudness_v1"]} if row.document.get("loudness_v1") else {}),
+        **(
+            {"playback_window_v1": row.document["playback_window_v1"]}
+            if row.document.get("playback_window_v1")
+            else {}
+        ),
         "artwork_source": row.document.get("artwork_source"),
         **(
             {"catalog_artist_image_v1": row.document["catalog_artist_image_v1"]}

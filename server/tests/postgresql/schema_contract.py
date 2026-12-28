@@ -9,7 +9,8 @@ from typing import Any
 
 from psycopg import Connection
 
-MODULE_SCHEMAS = (
+# The independent 0019 DDL predates the inclusion of Wave in the inventory.
+REFERENCE_SCHEMAS = (
     "account",
     "audit",
     "catalog",
@@ -25,10 +26,11 @@ MODULE_SCHEMAS = (
     "vault",
 )
 
-EXPECTED_TABLE_COUNT = 189
-EXPECTED_EXPLICIT_INDEX_COUNT = 176
-EXPECTED_FUNCTION_COUNT = 71
-EXPECTED_TRIGGER_COUNT = 145
+MODULE_SCHEMAS = (*REFERENCE_SCHEMAS, "wave")
+EXPECTED_TABLE_COUNT = 204
+EXPECTED_EXPLICIT_INDEX_COUNT = 181
+EXPECTED_FUNCTION_COUNT = 73
+EXPECTED_TRIGGER_COUNT = 153
 REFERENCE_P02_TABLE_COUNT = 79
 REFERENCE_P02_EXPLICIT_INDEX_COUNT = 77
 REFERENCE_P02_FUNCTION_COUNT = 21
@@ -73,9 +75,11 @@ def parse_reference_names(reference_path: Path) -> ReferenceNames:
     )
 
 
-def snapshot_schema(connection: Connection[Any]) -> SchemaSnapshot:
+def snapshot_schema(
+    connection: Connection[Any], *, module_schemas: tuple[str, ...] = MODULE_SCHEMAS
+) -> SchemaSnapshot:
     """Read a deterministic catalog snapshot without extension/internal objects."""
-    schemas = list(MODULE_SCHEMAS)
+    schemas = list(module_schemas)
     tables = tuple(
         connection.execute(
             """

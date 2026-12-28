@@ -1,0 +1,8 @@
+# Only after compose.metadata-worker.yaml and only with a measured metadata budget.
+services:
+  metadata-worker:
+    labels:
+      app.autplay.dispatch: sona-static-v1
+    cpus: 0.5
+    cpu_shares: 256
+    mem_limit: 768m

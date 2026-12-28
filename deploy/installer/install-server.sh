@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: ./install-server.sh --bind-host <RFC1918 IPv4> [--state-dir <path>] [--project-name <name>] [--no-start] [--upgrade-from-image <previous tag>]" >&2
+  echo "usage: ./install-server.sh --bind-host <RFC1918 IPv4> [--state-dir <path>] [--project-name <name>] [--no-start] [--dispatch-profile default|sona-static-v1] [--upgrade-from-image <previous tag>]" >&2
 }
 
 bundle_root="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -11,12 +11,14 @@ project_name="autplay-personal"
 bind_host=""
 start_server=1
 upgrade_from=""
+dispatch_profile=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bind-host) bind_host="${2:-}"; shift 2 ;;
     --state-dir) state_dir="${2:-}"; shift 2 ;;
     --project-name) project_name="${2:-}"; shift 2 ;;
     --upgrade-from-image) upgrade_from="${2:?previous image required}"; shift 2 ;;
+    --dispatch-profile) dispatch_profile="${2:?dispatch profile required}"; shift 2 ;;
     --no-start) start_server=0; shift ;;
     *) usage; exit 2 ;;
   esac
@@ -122,6 +124,27 @@ if [[ -f "$state_dir/server.env" ]]; then
     exit 1
   fi
 fi
+if [[ -n "$dispatch_profile" && "$start_server" != 0 ]]; then
+  echo "DISPATCH_PROFILE_REQUIRES_NO_START" >&2
+  exit 1
+fi
+saved_profile="default"
+if [[ -f "$state_dir/server.env" ]]; then
+  mapfile -t profiles < <(sed -n 's/^AUTPLAY_INSTALLER_DISPATCH_PROFILE=//p' "$state_dir/server.env")
+  if (( ${#profiles[@]} > 1 )); then echo "STATE_DISPATCH_PROFILE_INVALID" >&2; exit 1; fi
+  if (( ${#profiles[@]} == 1 )); then saved_profile="${profiles[0]}"; fi
+fi
+case "$saved_profile" in
+  default|sona-static-v1) ;;
+  *) echo "STATE_DISPATCH_PROFILE_INVALID" >&2; exit 1 ;;
+esac
+dispatch_profile="${dispatch_profile:-$saved_profile}"
+case "$dispatch_profile" in
+  default) ;;
+  sona-static-v1) [[ -f "$bundle_root/compose.dispatch-b.yaml" ]] || { echo "COMPOSE_INPUT_MISSING" >&2; exit 1; } ;;
+  *) echo "DISPATCH_PROFILE_INVALID" >&2; exit 1 ;;
+esac
+
 new_secret() {
   local target="$1"
   if [[ ! -e "$target" ]]; then
@@ -161,6 +184,7 @@ identity_fingerprint="$(docker run --rm --network none --mount "type=bind,src=$i
 env_file="$state_dir/server.env"
 cat >"$env_file" <<EOF
 AUTPLAY_SERVER_IMAGE=$image_tag
+AUTPLAY_INSTALLER_DISPATCH_PROFILE=$dispatch_profile
 AUTPLAY_RELEASE_TAG=${image_tag#autplay-server:}
 AUTPLAY_SOURCE_COMMIT=$source_commit
 AUTPLAY_INSTALLER_POSTGRES_PASSWORD_FILE=$database_dir/postgres-password.txt
@@ -185,9 +209,11 @@ compose=(docker compose --project-name "$project_name" --env-file "$env_file"
   --file "$bundle_root/compose.yaml"
   --file "$bundle_root/compose.runtime.yaml"
   --file "$bundle_root/compose.admin-local.yaml"
-  --file "$bundle_root/compose.installer-database.yaml"
-  --file "$bundle_root/compose.release.yaml"
-  --profile runtime)
+  --file "$bundle_root/compose.installer-database.yaml")
+if [[ "$dispatch_profile" == sona-static-v1 ]]; then
+  compose+=(--file "$bundle_root/compose.dispatch-b.yaml")
+fi
+compose+=(--file "$bundle_root/compose.release.yaml" --profile runtime)
 core_services=(postgres vault-init migrate api stream mobile-api admin-init music-po-token)
 "${compose[@]}" config --quiet
 if [[ "$start_server" -eq 1 ]]; then

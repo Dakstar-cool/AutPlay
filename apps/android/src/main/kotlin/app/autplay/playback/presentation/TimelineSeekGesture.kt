@@ -15,10 +15,16 @@ object TimelineSeekGesture {
     data class Commit(val mediaId: String, val positionMs: Long)
     data class Result(val state: State, val commit: Commit? = null)
 
-    fun begin(state: PlaybackPresentationState, targetMs: Long): State {
-        val mediaId = state.mediaId ?: return Idle
-        val durationMs = state.durationMs ?: return Idle
-        return if (!state.canSeek) Idle else Dragging(mediaId, durationMs, clamp(targetMs, durationMs))
+    /** A callback can outlive the displayed track until the next composition. */
+    fun begin(
+        state: PlaybackPresentationState,
+        targetMs: Long,
+        displayed: PlaybackPresentationState = state,
+    ): State {
+        val mediaId = displayed.mediaId ?: return Idle
+        val durationMs = displayed.durationMs ?: return Idle
+        if (!displayed.canSeek) return Idle
+        return reconcile(Dragging(mediaId, durationMs, clamp(targetMs, durationMs)), state)
     }
 
     fun drag(state: State, targetMs: Long): State = when (state) {

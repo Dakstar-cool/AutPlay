@@ -1,0 +1,7 @@
+AutPlay Voice
+
+Vosk Android 0.3.75, Alpha Cephei. https://github.com/alphacep/vosk-api
+vosk-model-small-ru-0.22, Alpha Cephei. https://alphacephei.com/vosk/models
+Java Native Access 5.18.1, JNA contributors. https://github.com/java-native-access/jna
+
+Distributed under the Apache License, Version 2.0. See LICENSE.txt in this directory.

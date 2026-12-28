@@ -178,6 +178,35 @@ def test_recommendation_and_home_dtos_are_model_independent_and_lowercase_surfac
     assert home.json()["sections"][0]["items"][0]["source_rank"] == 1
 
 
+def test_p11_accepts_signed_wave_seeds_and_rejects_noncanonical_values() -> None:
+    service = FakeRecommendations()
+    headers = {"Authorization": "Bearer good"}
+    maximum = (1 << 53) - 1
+    with _client(service) as client:
+        for seed in (-maximum, -(1 << 31), -2040805797, 0, (1 << 31) - 1, maximum):
+            body = {
+                "context": "SLEEP",
+                "limit": 50,
+                "exploration": 0.2,
+                "seed": seed,
+                "pipeline_key": "cpu-baseline",
+                "pipeline_version": None,
+                "shadow": False,
+            }
+            response = client.post("/api/v1/recommendations", headers=headers, json=body)
+            assert response.status_code == 200
+            assert service.last_query is not None and service.last_query.seed == seed
+        for invalid in (-maximum - 1, maximum + 1, True, 1.0, "0"):
+            response = client.post(
+                "/api/v1/recommendations", headers=headers, json={"seed": invalid}
+            )
+            assert response.status_code == 422
+        unsupported = client.post(
+            "/api/v1/recommendations", headers=headers, json={"wave_session": {"version": 1}}
+        )
+        assert unsupported.status_code == 422
+
+
 def test_recommendation_continuation_parses_and_validates_recording_exclusions() -> None:
     service = FakeRecommendations()
     recording = uuid4()

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from time import perf_counter, sleep
+from typing import Any
 from uuid import UUID, uuid4, uuid7
 
 import pytest
@@ -35,12 +36,20 @@ from autplay.domain.recommendations import (
     ReplayInputUnavailable,
 )
 from autplay.entrypoints.composition import build_recommendation_service
+from psycopg import Connection
 from psycopg import Error as PsycopgError
 from sqlalchemy import create_engine, select, text, update
 from sqlalchemy import event as sa_event
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
+from .test_core_invariants import (
+    _append_applied_auto_match,
+    _insert_recording,
+    _insert_user,
+    _insert_user_track_ref,
+    _prepare_active_policy,
+)
 from .test_recommendation_credits import _credit, _recording
 
 
@@ -114,7 +123,70 @@ def _vault_recording(session: Session, user_id: UUID, *, index: int, provider_id
     return recording_id
 
 
-def test_owner_snapshot_atomic_trace_replay_pack_and_latency(database_url: str) -> None:
+def test_recording_veto_is_owner_scoped_for_online_and_pack_rankings(
+    database_connection: Connection[Any], database_url: str
+) -> None:
+    db = database_connection
+    owner = _insert_user(db, role="OWNER")
+    other = _insert_user(db)
+    recording = _insert_recording(db, "Home")
+    namesake = _insert_recording(db, "Home")
+    matcher, calibrator, threshold = _prepare_active_policy(db, owner)
+
+    def attach(user: UUID, selected: UUID, alternative: UUID) -> UUID:
+        ref = _insert_user_track_ref(db, user)
+        _append_applied_auto_match(
+            db,
+            user_id=user,
+            user_track_ref_id=ref,
+            selected_recording_id=selected,
+            second_recording_id=alternative,
+            matcher=matcher,
+            calibrator=calibrator,
+            threshold=threshold,
+        )
+        db.execute(
+            "INSERT INTO library.library_entry "
+            "(user_id, user_track_ref_id, source, availability_status) "
+            "VALUES (%s, %s, 'LOCAL', 'LOCAL')",
+            (user, ref),
+        )
+        return ref
+
+    target = attach(owner, recording, namesake)
+    attach(owner, namesake, recording)
+    attach(other, recording, namesake)
+    db.execute(
+        "UPDATE catalog.recording SET identity_status='ACTIVE' WHERE recording_id IN (%s, %s)",
+        (recording, namesake),
+    )
+    db.commit()
+    engine = create_engine(database_url)
+    try:
+        service = build_recommendation_service(engine)
+        for preference, excluded in (("DISLIKED", False), ("NEUTRAL", True), ("NEUTRAL", False)):
+            db.execute(
+                "INSERT INTO library.user_track_preference "
+                "(user_track_ref_id, preference, excluded_from_taste) VALUES (%s, %s, %s) "
+                "ON CONFLICT (user_track_ref_id) DO UPDATE SET preference=EXCLUDED.preference, "
+                "excluded_from_taste=EXCLUDED.excluded_from_taste",
+                (target, preference, excluded),
+            )
+            db.commit()
+            expected = {namesake} if preference == "DISLIKED" or excluded else {namesake, recording}
+            for surface in (
+                RecommendationSurface.RECOMMENDATIONS,
+                RecommendationSurface.OFFLINE_PACK,
+            ):
+                for user, allowed in ((owner, expected), (other, {recording})):
+                    result = service.recommend(RecommendationQuery(user, surface, seed=19))
+                    assert {item.recording_id for item in result.items} == allowed
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("seed", [19, -2040805797, (1 << 53) - 1])
+def test_owner_snapshot_atomic_trace_replay_pack_and_latency(database_url: str, seed: int) -> None:
     engine = create_engine(database_url)
     try:
         sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
@@ -153,7 +225,7 @@ def test_owner_snapshot_atomic_trace_replay_pack_and_latency(database_url: str) 
                 owner.user_id,
                 RecommendationSurface.RECOMMENDATIONS,
                 limit=4,
-                seed=19,
+                seed=seed,
             )
         )
         latency_ms = (perf_counter() - started) * 1000
@@ -165,6 +237,7 @@ def test_owner_snapshot_atomic_trace_replay_pack_and_latency(database_url: str) 
         replayed = service.algorithmic_replay(
             owner.user_id, response.request.recommendation_request_id
         )
+        assert exact.request.query.seed == replayed.request.query.seed == seed
         assert exact.items == response.items == replayed.items
         assert exact.request.request_sha256 == replayed.request.request_sha256
         assert "exclude_recording_ids" not in response.request.canonical_request
@@ -173,6 +246,7 @@ def test_owner_snapshot_atomic_trace_replay_pack_and_latency(database_url: str) 
         continuation = service.recommend(
             replace(response.request.query, excluded_recording_ids=(queued, heard))
         )
+        assert continuation.request.query.seed == seed
         continuation_id = continuation.request.recommendation_request_id
         assert {item.recording_id for item in continuation.items} == owner_recordings - {
             heard,
@@ -186,7 +260,7 @@ def test_owner_snapshot_atomic_trace_replay_pack_and_latency(database_url: str) 
                 owner.user_id,
                 RecommendationSurface.OFFLINE_PACK,
                 limit=4,
-                seed=19,
+                seed=seed,
             ),
             device_id=owner.device_id,
             ttl=timedelta(days=7),
@@ -206,6 +280,7 @@ def test_owner_snapshot_atomic_trace_replay_pack_and_latency(database_url: str) 
             )
             stored_pack = session.get(OfflineRecommendationPackRow, pack.offline_pack_id)
             assert request is not None and request.request_sha256 is not None
+            assert request.seed == seed
             assert len(items) == len(response.items)
             assert all(item.contributions for item in items)
             assert stored_pack is not None

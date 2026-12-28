@@ -9,6 +9,7 @@ from typing import cast
 from uuid import UUID
 
 from sqlalchemy import exists, func, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
@@ -305,12 +306,12 @@ class SqlAlchemyAuthRepository:
         session_id: UUID,
         now: datetime,
     ) -> Principal | None:
-        """Preserve pool unavailability without exposing SQL or credentials."""
+        """Preserve storage unavailability without exposing SQL or credentials."""
         try:
             return self._load_active_principal(
                 user_id=user_id, device_id=device_id, session_id=session_id, now=now
             )
-        except PoolTimeoutError:
+        except OperationalError, PoolTimeoutError:
             raise AccessAuthenticationUnavailableError from None
 
     def _load_active_principal(

@@ -315,8 +315,31 @@ def test_registration_rejects_wrong_target_purpose_owner_or_permit(
         changed = replace(ticket, owner_run_id=uuid4())
     with pytest.raises(ResourceAdmissionError):
         admission.service.prepare_execution(actor, changed)
+    with pytest.raises(ResourceAdmissionError):
+        admission.service.start_execution(actor, changed, ProcessIdentity(12345, b"p" * 32))
     with admission.sessions() as session:
         assert session.scalar(select(func.count()).select_from(ResourceIoExecutionRow)) == 1
+        assert session.get_one(ResourceIoExecutionRow, ticket.execution_id).state == "PREPARED"
+
+
+def test_reused_execution_id_does_not_authorize_another_permit(
+    admission: AdmissionHarness,
+) -> None:
+    admission.budget()
+    actor = admission.actor()
+    first, second = upload_ticket(admission, actor), upload_ticket(admission, actor)
+    admission.service.prepare_execution(actor, first)
+    wrong = replace(second, execution_id=first.execution_id)
+    with pytest.raises(ResourceAdmissionError, match="resource_execution_stale"):
+        admission.service.prepare_execution(actor, wrong)
+    with pytest.raises(ResourceAdmissionError, match="resource_execution_stale"):
+        admission.service.start_execution(actor, wrong, ProcessIdentity(12345, b"p" * 32))
+    assert admission.service.prepare_execution(actor, second).state == ExecutionState.PREPARED
+    with admission.sessions() as session:
+        for ticket in (first, second):
+            row = session.get_one(ResourceIoExecutionRow, ticket.execution_id)
+            assert row.permit_id == ticket.permit.permit_id
+            assert row.state == "PREPARED" and row.child_pid is None
 
 
 def test_revocation_cannot_start_or_release_unconfirmed_execution(

@@ -52,7 +52,14 @@ if (-not (Test-PrivateIpv4 $stateBindHost)) {
     throw "STATE_ORIGIN_MISMATCH"
 }
 $compose = @("compose", "--project-name", $projectName, "--env-file", $envFile)
-foreach ($file in @("compose.yaml", "compose.runtime.yaml", "compose.admin-local.yaml", "compose.installer-database.yaml", "compose.release.yaml")) {
+$composeFiles = @("compose.yaml", "compose.runtime.yaml", "compose.admin-local.yaml", "compose.installer-database.yaml")
+if (Select-String -LiteralPath $envFile -Pattern "^AUTPLAY_INSTALLER_DISPATCH_PROFILE=" -CaseSensitive -Quiet) {
+    $dispatchProfile = Get-StateValue "AUTPLAY_INSTALLER_DISPATCH_PROFILE"
+    if ($dispatchProfile -cnotin @("default", "sona-static-v1")) { throw "STATE_DISPATCH_PROFILE_INVALID" }
+    if ($dispatchProfile -eq "sona-static-v1") { $composeFiles += "compose.dispatch-b.yaml" }
+}
+$composeFiles += "compose.release.yaml"
+foreach ($file in $composeFiles) {
     $compose += @("--file", (Join-Path $bundleRoot $file))
 }
 $compose += @("--profile", "runtime")

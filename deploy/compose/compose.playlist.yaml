@@ -1,0 +1,54 @@
+# Opt in on the Sona GPU host after compose.public-edge.yaml and compose.release.yaml.
+services:
+  playlist-gpu:
+    image: "${AUTPLAY_PLAYLIST_GPU_IMAGE:?set AUTPLAY_PLAYLIST_GPU_IMAGE to the reviewed GPU worker image}"
+    profiles: [playlist]
+    command: [autplay-ml-gpu, --playlist-themes]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    gpus: all
+    pids_limit: 128
+    cpus: 2.0
+    mem_limit: 4g
+    stop_grace_period: 30s
+    restart: "on-failure:3"
+    environment:
+      AUTPLAY_PROFILE: production
+      AUTPLAY_DATABASE_URL_FILE: /run/secrets/autplay-database-url
+      AUTPLAY_DATABASE_CONNECT_TIMEOUT_SECONDS: "2"
+      AUTPLAY_DATABASE_STATEMENT_TIMEOUT_MS: "5000"
+      AUTPLAY_PRIVACY_LEDGER_PATH: /var/lib/autplay/privacy-ledger/deletion.sqlite3
+      AUTPLAY_PRIVACY_LEDGER_KEY_FILE: /run/secrets/autplay-privacy-ledger-key
+      AUTPLAY_PRIVACY_LEDGER_KEY_ID: "${AUTPLAY_PRIVACY_LEDGER_KEY_ID:?set the retained deletion key ID}"
+      AUTPLAY_TRAINING_CONSENT_LEDGER_PATH: /var/lib/autplay/training-consent-ledger/consent.sqlite3
+      AUTPLAY_TRAINING_CONSENT_LEDGER_KEY_FILE: /run/secrets/autplay-training-consent-ledger-key
+      AUTPLAY_TRAINING_CONSENT_LEDGER_KEY_ID: "${AUTPLAY_TRAINING_CONSENT_LEDGER_KEY_ID:?set the retained consent key ID}"
+      AUTPLAY_GPU_DEVICE_SELECTOR: "${AUTPLAY_GPU_DEVICE_SELECTOR:-auto}"
+      AUTPLAY_GPU_MODEL_CACHE_ROOT: /var/lib/autplay/models
+      AUTPLAY_VAULT_ROOT: /var/lib/autplay/vault
+      AUTPLAY_PLAYLIST_NIGHT_HOUR_UTC: "${AUTPLAY_PLAYLIST_NIGHT_HOUR_UTC:-0}"
+      HF_HUB_OFFLINE: "1"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, autplay-ml-gpu, --check-readiness]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+    secrets:
+      - autplay-database-url
+      - autplay-privacy-ledger-key
+      - autplay-training-consent-ledger-key
+    volumes:
+      - privacy-ledger-data:/var/lib/autplay/privacy-ledger
+      - training-consent-ledger-data:/var/lib/autplay/training-consent-ledger
+      - type: bind
+        source: "${AUTPLAY_PLAYLIST_MODEL_DIR:?set AUTPLAY_PLAYLIST_MODEL_DIR to the verified E5 folder}"
+        target: /var/lib/autplay/models/playlist-e5
+        read_only: true
+        bind:
+          create_host_path: false

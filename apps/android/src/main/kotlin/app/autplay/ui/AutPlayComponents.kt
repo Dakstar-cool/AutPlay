@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -66,14 +68,23 @@ public fun AutPlayIconButton(
     tint: Color? = null,
 ) {
     val label = stringResource(labelRes)
+    val press = when (icon) {
+        AutPlayIcon.Favorite, AutPlayIcon.FavoriteFilled, AutPlayIcon.HeartOff, AutPlayIcon.HeartOffFilled,
+        AutPlayIcon.Play, AutPlayIcon.Pause, AutPlayIcon.Next, AutPlayIcon.Previous ->
+            remember { MutableInteractionSource() }
+        else -> null
+    }
     IconButton(
+        interactionSource = press,
         onClick = onClick,
         enabled = enabled,
         modifier = modifier
             .size(AutPlayTokens.dimensions.minimumTouchTarget)
             .semantics { contentDescription = label },
     ) {
-        AutPlayPlatformIcon(icon, null, Modifier.size(24.dp), tint ?: androidx.compose.material3.LocalContentColor.current)
+        val glyph = Modifier.size(24.dp)
+        AutPlayPlatformIcon(icon, null, if (press == null) glyph else glyph.playbackPress(press),
+            tint ?: androidx.compose.material3.LocalContentColor.current)
     }
 }
 

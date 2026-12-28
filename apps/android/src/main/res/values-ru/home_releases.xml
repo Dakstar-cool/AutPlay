@@ -2,4 +2,9 @@
 <resources>
     <string name="home_release_feed_title">Новинки для вас</string>
     <string name="home_release_feed_all">Все новинки</string>
+    <string name="artist_subscribe">Подписаться</string>
+    <string name="artist_unsubscribe">Отписаться</string>
+    <string name="artist_subscription_retry">Проверить подписку</string>
+    <string name="subscription_release">По подписке</string>
+    <string name="subscription_release_info">По подписке · В каталоге только описание, без аудио</string>
 </resources>

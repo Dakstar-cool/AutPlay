@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import io
+import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 from autplay.adapters import internet_music
@@ -9,6 +12,79 @@ from autplay.adapters import youtube_music_catalog as catalog
 from autplay.adapters.filesystem.provider_child import ProviderChildError
 from autplay.adapters.internet_music import InternetMusicProvider, InternetMusicProviderError
 from autplay.domain.acquisition_policy import track_review_reasons
+
+
+def test_catalogue_warmup_only_fetches_visitor_headers(capsys: pytest.CaptureFixture[str]) -> None:
+    headers = PropertyMock(return_value={"X-Goog-Visitor-Id": "private"})
+    with (
+        patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"null\n"))),
+        patch.object(catalog, "_catalog") as create,
+    ):
+        type(create.return_value).base_headers = headers
+        catalog._serve_interactive(artwork_only=False, release_details=True)
+        headers.assert_called_once_with()
+        create.return_value.search.assert_not_called()
+        assert capsys.readouterr().out == "[]\n"
+
+
+@pytest.mark.parametrize("warm_first", [False, True])
+def test_one_reader_is_shared_with_startup_and_reaped_on_shutdown(warm_first: bool) -> None:
+    provider = InternetMusicProvider(release_details=True)
+    child = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"[]\n[]\n"))
+    child.poll.return_value = None
+    with patch("autplay.adapters.internet_music.subprocess.Popen", return_value=child) as spawn:
+        try:
+            if warm_first:
+                provider.warm_interactive()
+            provider.search_interactive("Test")
+            provider.warm_interactive()
+            assert child.stdin.getvalue() == (b"null\n" if warm_first else b"") + b'"Test"\n'
+            spawn.assert_called_once()
+            assert "--thumbnail-match" not in spawn.call_args.args[0]
+            assert not provider._interactive_pages and not provider._pending
+        finally:
+            provider.close_interactive()
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
+        assert all(not pool._idle for pool in provider._readers.values())
+
+
+def test_favorites_filter_before_limit_and_before_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
+    song = dict(
+        videoId="123456789ab",
+        title="Single",
+        resultType="song",
+        videoType="MUSIC_VIDEO_TYPE_ATV",
+        artists=[{"name": "Main"}, {"name": "Guest"}],
+        album={"name": "Album"},
+        duration_seconds=180,
+    )
+    rows = [song | {"album": {"name": "Piano Covers"}, "videoId": f"{n:011d}"} for n in range(30)]
+    rows.append(song)
+    details = dict(
+        videoId="123456789ab",
+        title="Song (cover)",
+        musicVideoType="MUSIC_VIDEO_TYPE_ATV",
+        isLiveContent=False,
+        lengthSeconds="180",
+    )
+    provider = SimpleNamespace(
+        search=lambda *a, **kw: rows,
+        get_song=lambda *_: {"videoDetails": details, "playabilityStatus": {"status": "OK"}},
+    )
+    monkeypatch.setattr(catalog, "_catalog", lambda: provider)
+    found = catalog.song_candidates("Main", favorites=True)
+    assert len(found) == 1 and found[0]["artist"] == "Main, Guest"
+    assert found[0]["_primary_artist"] == "Main" and found[0]["_album"] == "Album"
+    assert len(catalog.song_candidates("Main")) == 25
+    assert catalog.current_song_duration("123456789ab") == 180
+    assert catalog.current_song_duration("123456789ab", exclude_covers=True) is None
+    details.update(title="Single", shortDescription="Новинка! Кавер на хит группы.")
+    assert catalog.current_song_duration("123456789ab", exclude_covers=True) is None
+    assert catalog.current_song_duration("123456789ab") == 180
+    rows[:] = [song | {"description": "Originally performed by One."}]
+    assert not catalog.song_candidates("Main", favorites=True)
+    assert catalog.song_candidates("Main")
 
 
 def test_search_requires_an_available_catalog_audio_track(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,7 +9,12 @@ from autplay.domain.metadata_execution import MetadataExecutionTicket
 from autplay.domain.track_metadata import validate_fields
 from autplay.domain.vault import ChromaprintEvidence
 from autplay.domain.wave_activities import CHILD_MOOD_IDS
-from autplay.ports.track_metadata import EmbeddedMetadata, MetadataProviderError, TrackLoudness
+from autplay.ports.track_metadata import (
+    EmbeddedMetadata,
+    MetadataProviderError,
+    PlaybackWindow,
+    TrackLoudness,
+)
 
 from .ingest_protocol import IngestChildSettings
 from .vault_child import ChildProtocolError, decode_document
@@ -89,7 +94,8 @@ class ProcessMetadataWork:
         raw = document.get("fields")
         duration = document.get("duration_ms")
         if (
-            set(document) - {"fields", "duration_ms", "loudness", "inferred_moods"}
+            set(document)
+            - {"fields", "duration_ms", "loudness", "inferred_moods", "playback_window"}
             or not isinstance(raw, dict)
             or (artwork is not None and len(artwork) > 2 * 1024 * 1024)
             or (duration is not None and (type(duration) is not int or not 0 < duration <= 3600000))
@@ -115,7 +121,22 @@ class ProcessMetadataWork:
             or any(not isinstance(m, str) or m not in CHILD_MOOD_IDS for m in moods)
         ):
             raise ChildProtocolError()
-        return EmbeddedMetadata(validate_fields(raw), artwork, duration, loudness, tuple(moods))
+        window = None
+        if "playback_window" in document:
+            bounds = document["playback_window"]
+            if (
+                not isinstance(bounds, dict)
+                or set(bounds) != {"start_ms", "end_ms"}
+                or type(duration) is not int
+            ):
+                raise ChildProtocolError()
+            try:
+                window = PlaybackWindow(bounds["start_ms"], bounds["end_ms"], duration)
+            except ValueError as exc:
+                raise ChildProtocolError() from exc
+        return EmbeddedMetadata(
+            validate_fields(raw), artwork, duration, loudness, tuple(moods), window
+        )
 
     def fingerprint(self) -> ChromaprintEvidence:
         document, payload = self.exchange({"action": "FINGERPRINT"})

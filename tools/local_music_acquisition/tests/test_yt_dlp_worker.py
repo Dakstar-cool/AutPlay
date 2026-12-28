@@ -196,10 +196,9 @@ def test_single_download_uses_real_audio_selection_or_pinned_url(
 
     def extract(ydl, url, *, download):
         assert not download and ydl.params["skip_download"]
-        if route == "direct":
-            assert "check_formats" not in ydl.params
-        else:
-            assert ydl.params["check_formats"] is False
+        assert ydl.params["check_formats"] is False
+        assert ydl.params["format"].startswith("bestaudio")
+        sessions.add(id(ydl))
         if "/search?" in url:
             entries = [{"id": f"{i:011d}", "ie_key": "Youtube"} for i in (0, 0, 1, 2)]
             return {"entries": entries}
@@ -223,7 +222,11 @@ def test_single_download_uses_real_audio_selection_or_pinned_url(
                 info["album"] = "Compilation"
         return process(ydl, info, download=False)
 
+    sessions = set()
+
     def stop_before_media(ydl, info, *, download):
+        assert sessions == {id(ydl)}
+        assert not ydl.params["skip_download"]
         assert download and ydl.params["format"].startswith("bestaudio")
         downloads.append((info["id"], info["abr"]))
         if route == "catalogue":

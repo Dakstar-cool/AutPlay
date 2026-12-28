@@ -52,6 +52,29 @@ class ResourceAdmissionService:
         """Rebind a stable internal acquisition to its currently fenced job attempt."""
         return self._acquire(actor, actor.request)
 
+    def expire_worker_attempt(self, actor: AcquisitionClaim, fence: ActivationFence) -> None:
+        """Yield a failed attempt without making the acquisition terminal.
+
+        A live permit or unconfirmed child still charges the slot independently.
+        Only the exact active attempt may yield it, never a delayed predecessor.
+        """
+        if (
+            not isinstance(actor, AcquisitionClaim)
+            or actor.request.operation_id != fence.operation_id
+        ):
+            raise ResourceAdmissionError("resource_activation_stale")
+        with self._units() as unit:
+            repo = unit.admissions
+            now = repo.lock()
+            operation = self._owned(repo, actor, fence.operation_id, now)
+            now = repo.current_time()
+            self._active(operation, fence, now)
+            operation.state = AdmissionState.EXPIRED
+            operation.terminal_at = operation.updated_at = now
+            repo.save(operation)
+            repo.advance(now)
+            unit.commit()
+
     def acquire_bridge(self, actor: LocalBridgeClaim, request: ResourceRequest) -> AdmissionStatus:
         """Admit only a local bridge upload; this authority is never accepted by HTTP."""
         if request.resource_type != "UPLOAD_INTENT":
@@ -61,6 +84,8 @@ class ResourceAdmissionService:
     def _acquire(self, actor: ResourceActor, request: ResourceRequest) -> AdmissionStatus:
         with self._units() as unit:
             repo = unit.admissions
+            if request.kind == ResourceKind.TRANSFER:
+                repo.prepare_transfer()
             now = repo.lock()
             authority = self._authenticate(repo, actor, now)
             now = repo.current_time()
@@ -124,12 +149,12 @@ class ResourceAdmissionService:
             repo.save(operation)
             repo.advance(now)
             result = repo.status(self._found(repo, request.operation_id), now)
-            unit.commit()
-            return result
+            return unit.commit_status(result)
 
     def poll(self, actor: ResourceActor, operation_id: UUID) -> AdmissionStatus:
         with self._units() as unit:
             repo = unit.admissions
+            repo.prepare_transfer(queued=True, operation_id=operation_id)
             now = repo.lock()
             operation = self._owned(repo, actor, operation_id, now)
             now = repo.current_time()
@@ -142,8 +167,7 @@ class ResourceAdmissionService:
             repo.save(operation)
             repo.advance(now)
             result = repo.status(self._found(repo, operation_id), now)
-            unit.commit()
-            return result
+            return unit.commit_status(result)
 
     def renew(self, actor: ResourceActor, fence: ActivationFence) -> AdmissionStatus:
         with self._units() as unit:
@@ -443,6 +467,7 @@ class ResourceAdmissionService:
             raise ValueError("invalid admission sweep bound")
         with self._units() as unit:
             repo = unit.admissions
+            repo.prepare_transfer(queued=True)
             now = repo.lock()
             changed = (
                 unit.executions.orphan_stale(now, maximum)

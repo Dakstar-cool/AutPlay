@@ -29,6 +29,15 @@ class DownloadPoliciesTest {
     }
 
     @Test
+    fun missingPausedEntryIsRestoredStoppedWithoutChangingTheIntent() {
+        val input = intent(DownloadIntentState.PAUSED)
+        val result = DownloadIntentReconciler.reconcile(input, DownloadIndexSnapshot(emptyMap()))
+
+        assertEquals(Media3Command.Enqueue("download-a", "download-a", paused = true), result.command)
+        assertFalse(result.changes(input))
+    }
+
+    @Test
     fun duplicateCompletedCallbackDoesNotCreateAnotherProjectionChange() {
         val index = DownloadIndexSnapshot(mapOf("download-a" to Media3DownloadSnapshot("download-a", Media3DownloadState.COMPLETED)))
         val result = DownloadIntentReconciler.reconcile(intent(DownloadIntentState.COMPLETED), index)

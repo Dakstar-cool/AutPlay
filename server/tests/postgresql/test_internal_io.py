@@ -279,7 +279,7 @@ def test_sql_guard_cannot_bypass_python_count(
     PostgresProviderMaintenanceRepository(ingest.sessions).prepare(inventory_ticket())
     monkeypatch.setattr(
         "autplay.adapters.postgresql.ingest_execution.require_internal_io_capacity",
-        lambda session: None,
+        lambda session, *, job_id, check: None,
     )
     with pytest.raises(DBAPIError, match="internal_io_busy"):
         PostgresIngestExecutionRepository(ingest.sessions).prepare(ticket_for(ingest))
@@ -480,15 +480,45 @@ def test_actual_once_signal_interrupts_owned_runtime(
         signal.signal(signal.SIGTERM, previous)
 
 
+@pytest.mark.usefixtures("internal_io_budget")
+def test_cpu_worker_readiness_rechecks_budget_identity_without_claiming_work(
+    ingest: IngestFixture,
+    tmp_path: Path,
+    database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        worker_cpu, "load_worker_settings", lambda: worker_settings(database_url, tmp_path)
+    )
+    assert worker_cpu.main(["--check-readiness"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "ready"
+    with ingest.sessions.begin() as session:
+        identity = present(session.scalar(select(ServerInstanceRow)))
+        identity.identity_epoch += 1
+    assert worker_cpu.main(["--check-readiness"]) == 3
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert json.loads(output.err)["event"] == "internal_io_budget_mismatch"
+    with ingest.sessions() as session:
+        assert internal_io_usage(session) == 0
+        assert present(session.get(UploadSessionRow, ingest.upload_id)).state == "SEALED"
+
+
 def test_actual_worker_refuses_unconfigured_capacity(
     ingest: IngestFixture,
     tmp_path: Path,
     database_url: str,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(
         worker_cpu, "load_worker_settings", lambda: worker_settings(database_url, tmp_path)
     )
+    assert worker_cpu.main(["--check-readiness"]) == 3
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert json.loads(output.err)["event"] == "internal_io_budget_unconfigured"
     assert worker_cpu.main(["--once"]) == 3
     with ingest.sessions() as session:
         assert internal_io_usage(session) == 0

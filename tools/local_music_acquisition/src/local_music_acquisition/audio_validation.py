@@ -7,7 +7,7 @@ import math
 import subprocess
 from pathlib import Path
 
-from .acquisition_policy import MAX_TRACK_SECONDS
+from .acquisition_policy import track_duration_allowed
 
 
 def audio_duration(path: Path, *, expected_seconds: float | None = None) -> float:
@@ -41,7 +41,7 @@ def audio_duration(path: Path, *, expected_seconds: float | None = None) -> floa
             )
             for stream in streams
         )
-        if audio_count != 1 or has_extra or not 0 < duration <= MAX_TRACK_SECONDS:
+        if audio_count != 1 or has_extra or not track_duration_allowed(duration, expected_seconds):
             raise ValueError
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         raise ValueError("audio_duration_invalid") from error

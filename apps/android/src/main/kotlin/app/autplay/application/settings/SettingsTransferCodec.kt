@@ -1,6 +1,7 @@
 package app.autplay.application.settings
 
 import app.autplay.data.settings.NonSecretSettings
+import app.autplay.data.settings.StreamQuality
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.boolean
@@ -22,6 +23,7 @@ object SettingsTransferCodec {
         put("download_on_metered_network", settings.downloadOnMeteredNetwork)
         put("wave_prefetch_mode", settings.wavePrefetchMode)
         put("smooth_track_transitions", settings.smoothTrackTransitions)
+        put("stream_quality", settings.streamQuality.name)
     }.toString().encodeToByteArray()
 
     fun decode(bytes: ByteArray, current: NonSecretSettings): NonSecretSettings {
@@ -48,6 +50,8 @@ object SettingsTransferCodec {
                 if (version == 1) "sync_on_metered_network" else "download_on_metered_network",
             ).jsonPrimitive.boolean,
             wavePrefetchMode = prefetch,
+            streamQuality = root["stream_quality"]?.jsonPrimitive?.content?.let(StreamQuality::valueOf)
+                ?: current.streamQuality,
             smoothTrackTransitions = root["smooth_track_transitions"]?.jsonPrimitive?.boolean
                 ?: current.smoothTrackTransitions,
         )

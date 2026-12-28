@@ -105,8 +105,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     upload_cleanup = subcommands.add_parser(
         "vault-upload-cleanup",
-        help="retire terminal device upload staging through retained maintenance",
+        help="expire overdue device uploads and retire terminal staging",
         description=(
+            "Expire overdue OPEN device uploads without an active writer. "
             "Drain cancelled/expired device upload claims with exact process exit. "
             "Preserve present bytes in quarantine; absent directories defer cleanup. "
             "--limit bounds each metadata query, not the entire pass."

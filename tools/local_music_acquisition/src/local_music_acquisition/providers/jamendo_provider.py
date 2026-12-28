@@ -7,6 +7,7 @@ import unicodedata
 from pathlib import Path
 
 from ..models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMiss
+from ..xray import XrayError, XrayManager
 from . import jamendo
 
 
@@ -38,8 +39,12 @@ class JamendoProvider:
         limit: int = 20,
         timeout_seconds: int = 15,
         max_bytes: int = jamendo.DEFAULT_MAX_DOWNLOAD_BYTES,
+        media_route: XrayManager | None = None,
     ) -> None:
-        self._transport = jamendo.CurlTransport(client_id_file, timeout_seconds=timeout_seconds)
+        self.requires_proxy = media_route is not None
+        self._transport = jamendo.CurlTransport(
+            client_id_file, timeout_seconds=timeout_seconds, media_route=media_route
+        )
         self._limit = limit
         self._max_bytes = max_bytes
 
@@ -75,6 +80,8 @@ class JamendoProvider:
             raise
         except jamendo.JamendoToolError as error:
             raise ProviderFailure(self.name, error.code) from error
+        except XrayError as error:
+            raise ProviderFailure(self.name, str(error)) from None
         except OSError as error:
             raise ProviderFailure(self.name, "operational_failure") from error
         track = getattr(result, "track", None)

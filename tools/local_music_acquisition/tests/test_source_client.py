@@ -63,6 +63,53 @@ def test_refresh_writes_file_atomically_without_logging_value(monkeypatch, tmp_p
     assert "b" * 32 not in capsys.readouterr().out
 
 
+def test_public_client_reused_only_in_current_provider_private_pipe(monkeypatch, tmp_path, capsys):
+    inputs = []
+
+    def popen(command, **kwargs):
+        assert "x" * 32 not in " ".join(command)
+
+        def communicate(raw, **kwargs):
+            request = json.loads(raw)
+            inputs.append(request.get("soundcloud_client_id"))
+            assert request["share_web_client"] is True
+            if "output_directory" in request:
+                return json.dumps({"status": "miss", "code": "exact_match_not_found"}), ""
+            return json.dumps(
+                {"status": "discovered", "candidates": [], "web_client_id": "x" * 32}
+            ), ""
+
+        return SimpleNamespace(returncode=0, communicate=communicate)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    provider = SoundCloudProvider()
+    item = PlaylistItem(1, "Artist", "Song")
+    assert provider.discover(item) == []
+    with pytest.raises(ProviderMiss):
+        provider.acquire(item, tmp_path)
+    assert SoundCloudProvider().discover(item) == []
+    assert inputs == [None, "x" * 32, None]
+    assert "x" * 32 not in capsys.readouterr().out
+
+
+def test_client_cache_is_opt_in_and_never_echoes_a_configured_id():
+    ydl = SimpleNamespace(cache=SimpleNamespace(load=lambda *args: "x" * 32))
+    data = {"provider": "soundcloud"}
+    session = {}
+    with worker._web_client(ydl, data, session):
+        pass
+    assert not session
+    with worker._web_client(ydl, dict(data, share_web_client=True), session):
+        pass
+    assert session == {"web_client_id": "x" * 32}
+    session.clear()
+    with worker._web_client(
+        ydl, dict(data, share_web_client=True, soundcloud_client_id="x" * 32), session
+    ):
+        pass
+    assert not session
+
+
 def test_failed_refresh_preserves_existing_file(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(
         source_client.subprocess,

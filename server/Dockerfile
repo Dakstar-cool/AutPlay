@@ -1,3 +1,10 @@
+FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS audio-native
+WORKDIR /native
+COPY tools/local_music_acquisition/native/Cargo.toml tools/local_music_acquisition/native/Cargo.lock ./
+COPY tools/local_music_acquisition/native/src ./src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    PYO3_NO_PYTHON=1 PYO3_BUILD_EXTENSION_MODULE=1 cargo build --locked --release -j 2
+
 FROM node:22-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5 AS music-js
 
 FROM ghcr.io/astral-sh/uv:0.12.3-python3.14-trixie-slim@sha256:93035a1ae478ef905cc75b107bfe1fde62cdebf5b1996206dd4e5089a9f0a6d3 AS media-tools
@@ -32,6 +39,8 @@ RUN .venv/bin/python -c "from autplay.web.renderer import STATIC_ASSET_DIGESTS, 
 
 COPY server/alembic.ini ./alembic.ini
 COPY server/migrations ./migrations
+COPY --link --from=audio-native /native/target/release/libautplay_audio_native.so /opt/autplay/.venv/lib/python3.14/site-packages/autplay_audio_native.so
+RUN .venv/bin/python -c "from autplay_audio_native import best_shift"
 
 FROM ghcr.io/astral-sh/uv:0.12.3-python3.14-trixie-slim@sha256:93035a1ae478ef905cc75b107bfe1fde62cdebf5b1996206dd4e5089a9f0a6d3
 

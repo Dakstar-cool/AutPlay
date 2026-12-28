@@ -60,14 +60,16 @@ WITH events AS (
         ON j.event_id=e.listening_event_id AND j.user_id=e.user_id
         AND j.event_type='LISTENING_EVENT_RECORDED'
     WHERE e.user_id=:user_id AND NOT e.excluded_from_taste
+      AND j.payload->'wave_activity'->>'id' IS NULL
       AND (e.started_at>:since OR (:include_start AND e.started_at=:since))
       AND e.started_at<=:through AND e.event_origin IN ('RECOMMENDED','WAVE')
 ), facts AS (
     SELECT DISTINCT ON (coalesce(p.record_id, e.listening_event_id)) e.*
     FROM events e LEFT JOIN LATERAL (
-        SELECT record_id FROM account.portable_record WHERE user_id=:user_id AND kind='LISTENING'
+        SELECT record_id, document->'wave_activity'->>'id' AS theme
+        FROM account.portable_record WHERE user_id=:user_id AND kind='LISTENING'
             AND (document->'event_ids') ? e.listening_event_id::text ORDER BY record_id LIMIT 1
-    ) p ON true WHERE e.surface IS NOT NULL
+    ) p ON true WHERE e.surface IS NOT NULL AND p.theme IS NULL
     ORDER BY coalesce(p.record_id, e.listening_event_id), e.started_at, e.listening_event_id
 ), classified AS (
     SELECT f.surface, f.payload->>'variation_kind' AS frozen_kind,

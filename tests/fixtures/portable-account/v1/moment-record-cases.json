@@ -1,0 +1,114 @@
+{
+  "valid": [
+    {
+      "record_id": "00000000-0000-4000-8000-000000000001",
+      "kind": "MOMENT_LIST",
+      "document": {
+        "version": 1,
+        "updated_at_ms": 12500,
+        "deleted": false,
+        "name": "Для подхода",
+        "mode": "SETS",
+        "rest_seconds": 60
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000002",
+      "kind": "MOMENT_ENTRY",
+      "document": {
+        "version": 1,
+        "updated_at_ms": 12500,
+        "deleted": false,
+        "playlist_id": "00000000-0000-4000-8000-000000000001",
+        "track_key": "12345678-1000-4000-8000-100000000001",
+        "title": "Track",
+        "audio_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "start_ms": 70000,
+        "end_ms": 105000,
+        "position": 1
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000003",
+      "kind": "MOMENT_ENTRY",
+      "document": {
+        "version": 1,
+        "updated_at_ms": 12500,
+        "deleted": false,
+        "playlist_id": "00000000-0000-4000-8000-000000000001",
+        "track_key": "12345678-1000-4000-8000-100000000001",
+        "title": "Track",
+        "audio_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "start_ms": 140000,
+        "end_ms": 160000,
+        "position": 2
+      }
+    },
+    {
+      "record_id": "00000000-0000-4000-8000-000000000004",
+      "kind": "MOMENT_ENTRY",
+      "document": {
+        "version": 1,
+        "updated_at_ms": 12500,
+        "deleted": false,
+        "playlist_id": "00000000-0000-4000-8000-000000000001",
+        "track_key": "12345678-1000-4000-8000-100000000001",
+        "title": null,
+        "audio_version": "vault:12345678-1000-4000-8000-100000000002",
+        "start_ms": 70000,
+        "end_ms": 105000,
+        "position": 3
+      }
+    }
+  ],
+  "invalid_updates": [
+    {
+      "name": "   "
+    },
+    {
+      "name": ""
+    },
+    {
+      "mode": "AUTOPLAY"
+    },
+    {
+      "rest_seconds": 0
+    },
+    {
+      "rest_seconds": 3601
+    },
+    {
+      "rest_until_ms": 13000
+    },
+    {
+      "audio_version": "file:///track"
+    },
+    {
+      "audio_version": "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "audio_version": "vault:12345678-1000-4000-8000-10000000000A"
+    },
+    {
+      "playlist_id": "abc"
+    },
+    {
+      "track_key": "no"
+    },
+    {
+      "position": 0
+    },
+    {
+      "start_ms": -1
+    },
+    {
+      "end_ms": 3600001
+    },
+    {
+      "start_ms": false
+    },
+    {
+      "deleted": 1
+    }
+  ]
+}

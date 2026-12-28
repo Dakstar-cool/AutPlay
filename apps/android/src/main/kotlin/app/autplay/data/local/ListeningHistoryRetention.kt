@@ -10,6 +10,29 @@ import androidx.sqlite.execSQL
 internal const val RETAINED_LISTENING_EVENTS = 100
 private const val RECOMMENDATION_WINDOW_MS = 30L * 86_400_000L
 
+/** Qualifying clip listens outlive the 100-row history without entering the taste or skip feeds. */
+@Entity(
+    tableName = "moment_release_listen",
+    primaryKeys = ["listening_event_id"],
+    indices = [Index(value = ["server_profile_id", "started_at_ms"], name = "moment_release_profile_time")],
+)
+data class MomentReleaseListen(
+    @ColumnInfo(name = "listening_event_id") val event: String,
+    @ColumnInfo(name = "server_profile_id") val profile: String,
+    @ColumnInfo(name = "local_user_track_ref_id") val ref: String,
+    @ColumnInfo(name = "started_at_ms") val startedAtMs: Long,
+)
+
+internal object MomentReleaseMigration : Migration(35, 36) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        // Earlier events cannot distinguish an explicit privacy choice from automatic clip isolation.
+        connection.execSQL("""CREATE TABLE moment_release_listen (
+            listening_event_id TEXT NOT NULL PRIMARY KEY, server_profile_id TEXT NOT NULL,
+            local_user_track_ref_id TEXT NOT NULL, started_at_ms INTEGER NOT NULL)""")
+        connection.execSQL("CREATE INDEX moment_release_profile_time ON moment_release_listen(server_profile_id, started_at_ms)")
+    }
+}
+
 /** Only evicted listens eligible for taste. Event IDs preserve order and deduplicate portable copies. */
 @Entity(
     tableName = "recommendation_listen",
@@ -55,16 +78,33 @@ private const val RECENT_TASTE_FIELDS = """
                AS variation_surface, variation_kind
 """
 private const val ELIGIBLE_LISTENS = " FROM listening_event WHERE excluded_from_taste = 0"
-private const val RECENT_TASTE = RECENT_TASTE_FIELDS + ELIGIBLE_LISTENS
 
-// Immediate skips are outcomes, but must not trigger repeat protection or count as listening time.
-internal const val RECOMMENDATION_OUTCOMES = "($RECENT_TASTE UNION ALL SELECT $TASTE_COLUMNS FROM recommendation_listen)"
+// Match ActivityListening.penalty for named waves. Keep these events in the journal and
+// activity history, but never turn their local penalty into a global skip or repeat veto.
+private const val REPEAT_OUTCOME = """
+    (wave_activity_id IS NULL OR wave_end_reason IS NOT 'MANUAL_NEXT' OR
+        CASE WHEN track_duration_ms > 0 THEN played_ms * 10 >= track_duration_ms * 7
+             ELSE played_ms >= 10000 END)
+"""
+// Recent tracks still cool down after a themed session. The wheel may also rank its own cards.
+internal const val RECENT_WAVE_LISTENS = """
+    ($RECENT_TASTE_FIELDS $ELIGIBLE_LISTENS AND played_ms > 0 AND $REPEAT_OUTCOME
+     UNION ALL SELECT $TASTE_COLUMNS FROM recommendation_listen WHERE played_ms > 0 AND $REPEAT_OUTCOME)
+"""
+
+// Explicit preferences live separately. Never infer a lasting preference from a named queue.
+internal const val RECOMMENDATION_OUTCOMES = """
+    ($RECENT_TASTE_FIELDS, wave_end_reason $ELIGIBLE_LISTENS AND wave_activity_id IS NULL
+     UNION ALL SELECT $TASTE_COLUMNS, wave_end_reason FROM recommendation_listen WHERE wave_activity_id IS NULL)
+"""
 internal const val RECOMMENDATION_LISTENS = "(SELECT * FROM $RECOMMENDATION_OUTCOMES WHERE played_ms > 0)"
 
-// A private listen interrupts a consecutive pair. Once evicted, only its predecessor carries a break.
+// Private and themed listens interrupt a consecutive pair, even after compaction.
 internal const val RECOMMENDATION_SEQUENCE = """
-    (SELECT $TASTE_COLUMNS, excluded_from_taste, excluded_from_taste AS break_after FROM listening_event
-     UNION ALL SELECT $TASTE_COLUMNS, 0 AS excluded_from_taste, break_after FROM recommendation_listen)
+    (SELECT $TASTE_COLUMNS, (excluded_from_taste OR wave_activity_id IS NOT NULL) AS excluded_from_taste,
+            excluded_from_taste AS break_after FROM listening_event
+     UNION ALL SELECT $TASTE_COLUMNS, (wave_activity_id IS NOT NULL) AS excluded_from_taste,
+            break_after FROM recommendation_listen)
 """
 
 /** Counts and duration of evicted listens, grouped by the track identity used for ranking. */

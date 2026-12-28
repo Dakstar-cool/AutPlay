@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import literal, select
 from sqlalchemy.orm import Session
 
 from autplay.domain.resource_admission import ResourceAdmissionError
@@ -29,8 +29,21 @@ class SqlAlchemyResourceExecutionRepository:
         self._s = session
 
     def _find(self, ticket: ExecutionTicket) -> ResourceIoExecutionRow:
+        row = self._matching(ticket)
+        if row is None:
+            raise ResourceAdmissionError("resource_execution_stale")
+        return row
+
+    def _matching(self, ticket: ExecutionTicket) -> ResourceIoExecutionRow | None:
         row = self._s.get(ResourceIoExecutionRow, ticket.execution_id, populate_existing=True)
-        if row is None or (
+        if row is not None:
+            self._require_match(ticket, row)
+        return row
+
+    @staticmethod
+    def _require_match(ticket: ExecutionTicket, row: ResourceIoExecutionRow) -> None:
+        if (
+            row.execution_id,
             row.permit_id,
             row.operation_id,
             row.activation_id,
@@ -40,6 +53,7 @@ class SqlAlchemyResourceExecutionRepository:
             row.kind,
             row.actual_target_id,
         ) != (
+            ticket.execution_id,
             ticket.permit.permit_id,
             ticket.permit.fence.operation_id,
             ticket.permit.fence.activation_id,
@@ -50,7 +64,6 @@ class SqlAlchemyResourceExecutionRepository:
             ticket.actual_target_id,
         ):
             raise ResourceAdmissionError("resource_execution_stale")
-        return row
 
     @staticmethod
     def _status(row: ResourceIoExecutionRow, ticket: ExecutionTicket) -> ExecutionStatus:
@@ -62,22 +75,29 @@ class SqlAlchemyResourceExecutionRepository:
         )
 
     def inspect(self, ticket: ExecutionTicket) -> ExecutionStatus:
-        if self._absent(ticket):
+        row = self._existing_or_absent(ticket)
+        if row is None:
             return ExecutionStatus(ticket, ExecutionState.ABSENT, None, None, None)
-        return self._status(self._find(ticket), ticket)
+        return self._status(row, ticket)
 
-    def _absent(self, ticket: ExecutionTicket) -> bool:
-        """No remaining accounting row; never infer child death or grant I/O authority."""
-        return (
-            self._s.get(ResourceIoExecutionRow, ticket.execution_id, populate_existing=True) is None
-            and self._s.get(ResourceIoPermitRow, ticket.permit.permit_id, populate_existing=True)
-            is None
-        )
-
-    def _live_permit(self, ticket: ExecutionTicket, now: datetime) -> None:
-        row = self._s.get(ResourceIoPermitRow, ticket.permit.permit_id, populate_existing=True)
+    def _existing_or_absent(self, ticket: ExecutionTicket) -> ResourceIoExecutionRow | None:
+        """ABSENT requires both rows gone. Never infer child death or grant I/O authority."""
+        row = self._matching(ticket)
         if (
             row is None
+            and self._s.get(ResourceIoPermitRow, ticket.permit.permit_id, populate_existing=True)
+            is not None
+        ):
+            raise ResourceAdmissionError("resource_execution_stale")
+        return row
+
+    @staticmethod
+    def _live_permit(
+        row: ResourceIoPermitRow | None, ticket: ExecutionTicket, now: datetime
+    ) -> None:
+        if (
+            row is None
+            or row.permit_id != ticket.permit.permit_id
             or (
                 row.operation_id,
                 row.activation_id,
@@ -95,30 +115,40 @@ class SqlAlchemyResourceExecutionRepository:
             raise ResourceAdmissionError("resource_io_stale")
 
     def prepare(self, ticket: ExecutionTicket, now: datetime) -> ExecutionStatus:
-        self._live_permit(ticket, now)
-        if self._s.get(ResourceIoExecutionRow, ticket.execution_id) is not None:
-            require_provider_staging(self._s, self._find(ticket))
-            return self.inspect(ticket)
-        if (
-            self._s.scalar(
-                select(ResourceIoExecutionRow.execution_id).where(
-                    ResourceIoExecutionRow.permit_id == ticket.permit.permit_id,
-                )
+        # Inspect the permit, replay and both conflicts in one snapshot under the lock.
+        executions = select(ResourceIoExecutionRow.execution_id).correlate(None)
+        claimed = executions.where(
+            ResourceIoExecutionRow.permit_id == ticket.permit.permit_id
+        ).exists()
+        busy = (
+            literal(False)
+            if ticket.kind == "VAULT_STREAM"
+            else executions.where(
+                ResourceIoExecutionRow.kind == ticket.kind,
+                ResourceIoExecutionRow.actual_target_id == ticket.actual_target_id,
+                ResourceIoExecutionRow.closed_at.is_(None),
+            ).exists()
+        )
+        result = self._s.execute(
+            select(ResourceIoPermitRow, ResourceIoExecutionRow, claimed, busy)
+            .select_from(ResourceIoPermitRow)
+            .outerjoin(
+                ResourceIoExecutionRow, ResourceIoExecutionRow.execution_id == ticket.execution_id
             )
-            is not None
-        ):
+            .where(ResourceIoPermitRow.permit_id == ticket.permit.permit_id)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if result is None:
+            raise ResourceAdmissionError("resource_io_stale")
+        permit, existing, permit_claimed, target_busy = result
+        self._live_permit(permit, ticket, now)
+        if existing is not None:
+            self._require_match(ticket, existing)
+            require_provider_staging(self._s, existing)
+            return self._status(existing, ticket)
+        if permit_claimed:
             raise ResourceAdmissionError("resource_execution_conflict")
-        if (
-            ticket.kind != "VAULT_STREAM"
-            and self._s.scalar(
-                select(ResourceIoExecutionRow.execution_id).where(
-                    ResourceIoExecutionRow.kind == ticket.kind,
-                    ResourceIoExecutionRow.actual_target_id == ticket.actual_target_id,
-                    ResourceIoExecutionRow.closed_at.is_(None),
-                )
-            )
-            is not None
-        ):
+        if target_busy:
             raise ResourceAdmissionError("resource_execution_busy")
         row = ResourceIoExecutionRow(
             execution_id=ticket.execution_id,
@@ -142,8 +172,21 @@ class SqlAlchemyResourceExecutionRepository:
     def started(
         self, ticket: ExecutionTicket, child: ProcessIdentity, now: datetime
     ) -> ExecutionStatus:
-        row = self._find(ticket)
-        self._live_permit(ticket, now)
+        result = self._s.execute(
+            select(ResourceIoExecutionRow, ResourceIoPermitRow)
+            .select_from(ResourceIoExecutionRow)
+            .outerjoin(
+                ResourceIoPermitRow,
+                ResourceIoPermitRow.permit_id == ResourceIoExecutionRow.permit_id,
+            )
+            .where(ResourceIoExecutionRow.execution_id == ticket.execution_id)
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if result is None:
+            raise ResourceAdmissionError("resource_execution_stale")
+        row, permit = result
+        self._require_match(ticket, row)
+        self._live_permit(permit, ticket, now)
         require_provider_staging(self._s, row)
         status = self._status(row, ticket)
         if status.state == ExecutionState.RUNNING and status.child == child:
@@ -192,9 +235,9 @@ class SqlAlchemyResourceExecutionRepository:
     def confirm_exit(
         self, ticket: ExecutionTicket, proof: ProcessExitEvidence, now: datetime
     ) -> ExecutionStatus:
-        if self._absent(ticket):
+        row = self._existing_or_absent(ticket)
+        if row is None:
             return ExecutionStatus(ticket, ExecutionState.ABSENT, None, None, None)
-        row = self._find(ticket)
         status = self._status(row, ticket)
         if proof.child != status.child:
             raise ResourceAdmissionError("resource_execution_stale")

@@ -32,6 +32,7 @@ from autplay.adapters.postgresql.models.identity import RecordingRedirectRow
 from autplay.adapters.postgresql.models.internet_music import InternetAcquisitionRow
 from autplay.adapters.postgresql.models.jobs import JobRow
 from autplay.adapters.postgresql.models.library import LibraryEntryRow, UserTrackRefRow
+from autplay.adapters.postgresql.models.resource_admission import ResourceAdmissionRow
 from autplay.adapters.postgresql.models.sync import SyncEventRow
 from autplay.adapters.postgresql.models.vault import (
     AcquisitionRecordRow,
@@ -58,7 +59,8 @@ from autplay.adapters.postgresql.shared_catalog import (
     account_catalog,
     owner_catalog_download,
 )
-from autplay.adapters.postgresql.upload_cleanup import queue_upload_cleanup
+from autplay.adapters.postgresql.upload_cleanup import expire_locked_upload, queue_upload_cleanup
+from autplay.application.follow_policy import record_follow_addition
 from autplay.application.job_worker import JobLeaseLost
 from autplay.application.music_library import MusicLibraryService
 from autplay.application.sync import CatalogArtistSyncPublisher
@@ -76,6 +78,7 @@ from autplay.application.vault_uploads import (
 )
 from autplay.domain.acquisition_policy import has_non_track_label
 from autplay.domain.discovery import AcquisitionAuthorizationReceipt, DiscoveryError
+from autplay.domain.dispatch import ingest_priority
 from autplay.domain.ingest_execution import IngestExecutionStatus
 from autplay.domain.jobs import JobKey, LeaseFence, RetryableJobError
 from autplay.domain.resource_admission import ResourceAdmissionError
@@ -237,11 +240,38 @@ class PostgresVaultRuntime(UploadRepository):
             return _info(row)
         if row.state != "OPEN" or row.received_size != row.expected_size:
             raise UploadStateError()
+        source_priority = self._session.scalar(
+            select(JobRow.priority)
+            .join(InternetAcquisitionRow, InternetAcquisitionRow.job_id == JobRow.job_id)
+            .where(
+                InternetAcquisitionRow.upload_id == row.upload_session_id,
+                InternetAcquisitionRow.user_id == principal.user_id,
+                JobRow.user_id == principal.user_id,
+                JobRow.job_type == "music.internet.acquire",
+            )
+        )
+        if source_priority is None and row.actor_kind == "DEVICE":
+            # A local bridge also owns a device. Only an actual admitted device transfer
+            # proves a device import. Unknown and direct legacy uploads stay in P3.
+            a = ResourceAdmissionRow
+            if self._session.scalar(
+                select(
+                    exists().where(
+                        a.user_id == row.user_id,
+                        a.device_id == row.device_id,
+                        a.resource_type == "UPLOAD_INTENT",
+                        a.target_id == row.upload_session_id,
+                        a.authority_kind == "DEVICE_SESSION",
+                        a.claimed_at.is_not(None),
+                    )
+                )
+            ):
+                source_priority = 3
         job = PostgresJobRepository(self._session).enqueue(
             EnqueueJob(
                 key=JobKey("vault.ingest", 1),
                 user_id=principal.user_id,
-                priority=3,
+                priority=ingest_priority(source_priority),
                 payload={"upload_session_id": str(row.upload_session_id)},
                 idempotency_scope="vault.ingest",
                 idempotency_key=str(row.upload_session_id),
@@ -260,12 +290,7 @@ class PostgresVaultRuntime(UploadRepository):
 
         row = self._owned_row(principal, upload_session_id, lock=True)
         if row.state == "OPEN":
-            require_upload_writer(self._session, upload_session_id)
-            row.state = "EXPIRED"
-            row.error_code = "upload_session_expired"
-            row.completed_at = datetime.now(UTC)
-            self._audit(row, "vault.upload_expired")
-            self._session.flush()
+            expire_locked_upload(self._session, row, datetime.now(UTC))
         if row.state == "EXPIRED":
             queue_upload_cleanup(self._session, row)
         return _info(row), OpaqueStorageKey(row.staging_key)
@@ -725,10 +750,30 @@ class PostgresVaultRuntime(UploadRepository):
 
             self._session.flush()
             TrackMetadataService.publish_staged_names(self._session, source.user_track_ref_id)
+            if not reused and self._follow_only(source):
+                record_follow_addition(
+                    self._session,
+                    user_id=source.user_id,
+                    request_id=source.acquisition_id,
+                    track_id=source.user_track_ref_id,
+                    added_at=source.updated_at,
+                )
         refresh_recording(self._session, variant.recording_id, apply=True, ingest=True)
         self._audit(session, "vault.ingest_reused" if reused else "vault.ingest_committed")
         self._session.flush()
         return True
+
+    def _follow_only(self, source: InternetAcquisitionRow) -> bool:
+        # Source job was locked and its live authority verified immediately before publication.
+        job = self._session.get_one(JobRow, source.job_id)
+        data = job.checkpoint
+        consumers = data.get("catalogue_consumers") if isinstance(data, dict) else None
+        return (
+            job.priority == 4
+            and isinstance(consumers, list)
+            and bool(consumers)
+            and all(isinstance(key, str) and key.startswith("follow:") for key in consumers)
+        )
 
     def quarantine(self, ingest: IngestSession, code: str) -> None:
         with self._ingest_transaction(
@@ -753,11 +798,18 @@ class PostgresVaultRuntime(UploadRepository):
             self._session.flush()
 
     def resolve_stream(self, principal: VaultPrincipal, audio_variant_id: UUID) -> AuthorizedStream:
+        stream, _ = self.resolve_stream_with_recording(principal, audio_variant_id)
+        return stream
+
+    def resolve_stream_with_recording(
+        self, principal: VaultPrincipal, audio_variant_id: UUID
+    ) -> tuple[AuthorizedStream, UUID]:
+        """Bind the admission target to the exact replica authorized by this read."""
         return self._resolve_owner_stream(principal.user_id, audio_variant_id, include_catalog=True)
 
     def _resolve_owner_stream(
         self, owner_user_id: UUID, audio_variant_id: UUID, *, include_catalog: bool = False
-    ) -> AuthorizedStream:
+    ) -> tuple[AuthorizedStream, UUID]:
         """Authorize by owner projection before returning a filesystem replica."""
 
         statement = (
@@ -767,6 +819,8 @@ class PostgresVaultRuntime(UploadRepository):
                 VaultObjectRow.byte_size,
                 VaultObjectRow.detected_mime_type,
                 VaultReplicaRow.verified_at,
+                AudioVariantRow.duration_ms,
+                AudioVariantRow.recording_id,
             )
             .join(VaultObjectRow, VaultObjectRow.vault_object_id == VaultReplicaRow.vault_object_id)
             .join(
@@ -803,7 +857,7 @@ class PostgresVaultRuntime(UploadRepository):
             row = self._session.execute(
                 text(f"""
                 SELECT replica.storage_key, obj.sha256, obj.byte_size, obj.detected_mime_type,
-                       replica.verified_at
+                       replica.verified_at, variant.duration_ms, variant.recording_id
                 FROM ({PUBLISHED_AUDIO}) published
                 JOIN vault.audio_variant variant USING(audio_variant_id)
                 JOIN vault.vault_object obj USING(vault_object_id)
@@ -816,11 +870,12 @@ class PostgresVaultRuntime(UploadRepository):
             """),
                 {"owner": owner_user_id, "variant": audio_variant_id},
             ).one_or_none()
-        if row is None:
+        if row is None or row[6] is None:
             raise VaultNotFoundError()
-        return AuthorizedStream(
-            OpaqueStorageKey(row[0]), Sha256Digest(row[1]), row[2], row[3], row[4]
+        stream = AuthorizedStream(
+            OpaqueStorageKey(row[0]), Sha256Digest(row[1]), row[2], row[3], row[4], row[5]
         )
+        return stream, row[6]
 
     def resolve_playback_variant(self, principal: VaultPrincipal, user_track_ref_id: UUID) -> UUID:
         return self.resolve_owner_playback_variant(

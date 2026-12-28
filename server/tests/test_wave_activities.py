@@ -4,7 +4,12 @@ from uuid import uuid4
 
 import pytest
 from autplay.domain.track_metadata import validate_fields
-from autplay.domain.wave_activities import CHILD_MOOD_IDS, WAVE_SOURCES, validate_wave_activity
+from autplay.domain.wave_activities import (
+    CHILD_MOOD_IDS,
+    WAVE_HISTORY_IDS,
+    WAVE_SOURCES,
+    validate_wave_activity,
+)
 
 
 def test_explicit_activity_ids_survive_without_becoming_audio_predictions() -> None:
@@ -22,7 +27,7 @@ def test_explicit_activity_ids_survive_without_becoming_audio_predictions() -> N
 
 @pytest.mark.parametrize("reason", ["MANUAL_NEXT", "AUTO", "EXIT", "SLEEP_TIMER", "ERROR"])
 def test_activity_uses_only_exact_catalog_ids_and_queue_identity(reason: str) -> None:
-    for key in WAVE_SOURCES:
+    for key in WAVE_HISTORY_IDS:
         for revision in (None, 0, 2**53 - 1):
             fact = {
                 "id": key,

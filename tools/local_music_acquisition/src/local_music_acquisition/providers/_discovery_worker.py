@@ -11,7 +11,7 @@ from typing import Any
 
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor.bandcamp import BandcampIE
-from yt_dlp.extractor.soundcloud import SoundcloudIE, SoundcloudSearchIE
+from yt_dlp.extractor.soundcloud import SoundcloudIE
 from yt_dlp.globals import plugin_dirs
 from yt_dlp.utils import DownloadError
 
@@ -24,7 +24,7 @@ from ._proxy_transport import socks_transport
 from ._yt_dlp_worker import _options
 
 
-def discover(request: dict[str, Any]) -> dict[str, Any]:
+def discover(request: dict[str, Any], session: dict[str, str] | None = None) -> dict[str, Any]:
     provider, artist, title = (request.get(k) for k in ("provider", "artist", "title"))
     if provider not in {"yt_dlp", "soundcloud", "bandcamp"} or any(
         not isinstance(v, str) or not v.strip() or len(v) > 500 for v in (artist, title)
@@ -40,10 +40,13 @@ def discover(request: dict[str, Any]) -> dict[str, Any]:
     candidates: list[RelatedCandidate] = []
     with socks_transport(request.get("proxy_url")), tempfile.TemporaryDirectory() as temporary:
         options["cachedir"] = temporary
-        with YoutubeDL(options, auto_init=provider == "yt_dlp") as ydl:
+        with (
+            YoutubeDL(options, auto_init=provider == "yt_dlp") as ydl,
+            music._web_client(ydl, request, session),
+        ):
             if provider != "yt_dlp":
                 for extractor in (
-                    (SoundcloudIE, SoundcloudSearchIE)
+                    (SoundcloudIE, music._SoundCloudSearchIE)
                     if provider == "soundcloud"
                     else (BandcampIE,)
                 ):
@@ -106,7 +109,10 @@ def main() -> int:
         request = json.loads(raw)
         if len(raw) > 32768 or not isinstance(request, dict):
             raise ValueError("request_invalid")
-        response = discover(request)
+        session: dict[str, str] = {}
+        response = discover(request, session)
+        if response["status"] == "discovered":
+            response.update(session)
     except music._SourceError as error:
         response = {"status": "failed", "code": error.code}
     except DownloadError as error:

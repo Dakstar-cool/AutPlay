@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse
 from autplay.domain.auth import Principal
 from autplay.domain.recommendations import (
     MAX_RECOMMENDATION_EXCLUSIONS,
+    MAX_RECOMMENDATION_SEED,
     HomeFeed,
     OfflinePack,
     RankedRecommendation,
@@ -37,7 +38,9 @@ class RecommendationRequestBody(BaseModel):
     context: str = Field(default="GENERAL", min_length=1, max_length=20)
     limit: int = Field(default=25, ge=1, le=100)
     exploration: float = Field(default=0.2, ge=0.0, le=1.0)
-    seed: int = 0
+    seed: int = Field(
+        default=0, strict=True, ge=-MAX_RECOMMENDATION_SEED, le=MAX_RECOMMENDATION_SEED
+    )
     pipeline_key: SafeKey = "cpu-baseline"
     pipeline_version: SafeKey | None = None
     shadow: bool = False

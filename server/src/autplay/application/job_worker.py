@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Protocol
+from typing import Never, Protocol
 from uuid import UUID
 
 from autplay.domain.jobs import (
@@ -183,6 +183,17 @@ class JobExecutionContext:
             raise JobLeaseLost
         if self._cancel_requested.is_set():
             raise JobCancellationRequested
+
+    def defer_for_agent(self) -> Never:
+        """A separate agent writes the receipt. Don't block this worker or spend a retry."""
+        self.raise_if_cancelled()
+        with self._uow_factory() as unit:
+            transition = unit.jobs.defer_for_agent(self._fence)
+            unit.commit()
+        if transition is ResourceWaitTransition.LOST_LEASE:
+            self._lease_lost.set()
+            raise JobLeaseLost
+        raise JobResourceWait(cancelled=transition is ResourceWaitTransition.CANCELLED)
 
     def defer_for_resource(
         self, operation_id: UUID, *, delay: timedelta = timedelta(seconds=2)

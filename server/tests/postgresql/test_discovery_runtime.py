@@ -17,6 +17,7 @@ from autplay.adapters.postgresql.discovery_runtime import (
     BulkDiscoveryError,
     PostgresBulkDiscoveryRepository,
 )
+from autplay.adapters.postgresql.dispatch_origin import recover_origin
 from autplay.adapters.postgresql.models import (
     AcquisitionRecordRow,
     ArtistCreditNameRow,
@@ -441,7 +442,13 @@ def test_bulk_preview_and_start_are_owner_scoped_exactly_replayable(database_url
             )
         assert started.queued_count == 1 and started.replayed is False
         assert start_replay.replayed is True
-        assert queued_job is not None
+        assert queued_job is not None and queued_job.priority == 3
+        with sessions.begin() as session:
+            legacy = session.get_one(JobRow, queued_job.job_id)
+            legacy.priority = 4
+            session.flush()
+            assert recover_origin(session, legacy.job_id, apply=True) == "bulk"
+            assert legacy.priority == 3
         assert isinstance(queued_job.payload, dict)
         assert set(queued_job.payload) == {"candidate_id"}
         assert "url" not in str(queued_job.payload).casefold()
@@ -522,9 +529,24 @@ def test_search_add_uses_same_owner_scoped_vault_queue(database_url: str) -> Non
         assert operation is not None and operation.import_job_id is None
         assert operation.state == "QUEUED" and status.state == "QUEUED"
         assert candidate is not None and candidate.acquisition_state == "QUEUED"
-        assert queued_job is not None and queued_job.payload == {
-            "candidate_id": str(candidate.candidate_id)
-        }
+        assert queued_job is not None and queued_job.priority == 2
+        with sessions.begin() as session:
+            legacy = session.get_one(JobRow, queued_job.job_id)
+            legacy.priority = 4
+            session.flush()
+            assert recover_origin(session, legacy.job_id) == "manual"
+            assert legacy.priority == 4
+            assert recover_origin(session, legacy.job_id, apply=True) == "manual"
+            assert legacy.priority == 2
+            session.flush()
+            assert recover_origin(session, legacy.job_id, apply=True) == "current"
+            legacy.payload = {"candidate_id": str(uuid4())}
+            legacy.priority = 4
+            session.flush()
+            assert recover_origin(session, legacy.job_id, apply=True) == "unknown"
+            assert legacy.priority == 4
+            session.rollback()
+        assert queued_job.payload == {"candidate_id": str(candidate.candidate_id)}
         assert "url" not in str(queued_job.payload).casefold()
 
         with sessions() as session, pytest.raises(BulkDiscoveryError, match="operation_conflict"):

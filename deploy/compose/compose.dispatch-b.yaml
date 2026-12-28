@@ -1,0 +1,27 @@
+# sona-static-v1. Bench overlay after runtime and admin-local. Does not enable C.
+# Keep CFS period explicit so a delegated host can restore cpu.max without restart.
+services:
+  stream:
+    labels:
+      app.autplay.dispatch: sona-static-v1
+    cpus: !reset null
+    cpu_period: 100000
+    cpu_quota: 100000
+    cpu_shares: 4096
+    mem_limit: 512m
+  mobile-api:
+    labels:
+      app.autplay.dispatch: sona-static-v1
+    cpus: 1.5
+    cpu_shares: 2048
+    mem_limit: 768m
+  api:
+    labels:
+      app.autplay.dispatch: sona-static-v1
+    cpu_shares: 2048
+  worker-cpu:
+    labels:
+      app.autplay.dispatch: sona-static-v1
+    cpus: 1.5
+    cpu_shares: 1024
+    mem_limit: 1024m

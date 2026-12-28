@@ -3,6 +3,7 @@ package app.autplay
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.Json
 import app.autplay.application.recommendation.WheelSeeds
+import app.autplay.application.recommendation.PlaylistAnalysis
 import app.autplay.ui.AutPlayDialog
 import app.autplay.ui.LibrarySearchCategory
 
@@ -79,6 +80,7 @@ import app.autplay.application.guestroom.GuestRoomStage
 import app.autplay.application.library.CorePlaylistDetail
 import app.autplay.application.library.CoreProductRepository
 import app.autplay.application.library.CoreReleaseSummary
+import app.autplay.application.library.HomeReleaseWindow
 import app.autplay.application.library.CoreReleaseDetail
 import app.autplay.application.library.CoreTrackDetail
 import app.autplay.application.library.MusicShareLink
@@ -114,6 +116,8 @@ import app.autplay.application.recommendation.HomeFeed
 import app.autplay.application.recommendation.HomeRecommendationItem
 import app.autplay.application.recommendation.OfflineRecommendationRepository
 import app.autplay.application.recommendation.RecommendationPresentationResult
+import app.autplay.application.recommendation.WaveAnswerQueue
+import app.autplay.application.sync.WaveAnswerAuthority
 import app.autplay.application.server.ServerFeatureRepository
 import app.autplay.application.server.ServerFeatureStateRepository
 import app.autplay.application.wave.WaveCoordinator
@@ -1262,7 +1266,7 @@ private fun OfflineLibraryScreen(
         selectedImportEntryId,
     )
     val playlists = repositorySnapshot.playlists
-    val libraryReleases = repositorySnapshot.releases
+    val libraryReleases = repositorySnapshot.releaseWindow.visible
     val historyCount = repositorySnapshot.historyCount
     val downloads = repositorySnapshot.downloads
     val localAudioStates = repositorySnapshot.localAudio
@@ -1547,8 +1551,9 @@ private fun OfflineLibraryScreen(
             }
         }
     }
+    val collectionPreferences = rememberCollectionPreferences(context, binding?.userId?.value ?: settings.portableAccountId, activeProfileId)
     val homeContent = homeFeedContent(context, view, settings.m5Binding?.bindingCommitId, coreBindingKey,
-        binding, activeHomeFeed, homeRetryNonce, presentationResults, libraryReleases,
+        binding, activeHomeFeed, homeRetryNonce, presentationResults, repositorySnapshot.releaseWindow, collectionPreferences.favorites,
         searchingWaves = destination == UiDestination.Library && searchCategory == LibrarySearchCategory.Wave)
     val personalWaveRoomState by (waveCoordinator?.uiState ?: flowOf(app.autplay.application.wave.WaveUiState()))
         .collectAsState(initial = app.autplay.application.wave.WaveUiState())
@@ -1681,7 +1686,6 @@ private fun OfflineLibraryScreen(
         coreProductState.selectDetail(target)
         navigation.openLibraryDetail()
     }
-    val collectionPreferences = rememberCollectionPreferences(context, binding?.userId?.value ?: settings.portableAccountId, activeProfileId)
     fun openCoreCollection(section: LibrarySection, stableId: String) {
         collectionPreferences.detail(section, stableId)?.let(::openCoreDetail)
     }
@@ -1695,22 +1699,28 @@ private fun OfflineLibraryScreen(
     val allLibraryTrackSummaries = remember(libraryEntries, localAudioStates, downloadedTrackIds, binding != null, untitledLibraryTrack) {
         buildLibraryTrackSummaries(libraryEntries, localAudioStates, downloadedTrackIds, binding != null, untitledLibraryTrack)
     }
-    val homeScreenState = buildHomeScreenUiState(
-        localMode = binding == null,
-        recommendationLoading = binding != null && activeHomeFeed == null,
-        offlineFallback = activeHomeFeed?.isStaleFallback == true,
-        releases = homeContent.releases,
-        recommendations = homeContent.recommendations,
-        continueListening = homeActiveQueue,
-        recentlyPlayed = homeRecentlyPlayed,
-        recentlyAdded = homeRecentlyAdded,
-        libraryTracks = allLibraryTrackSummaries,
-        problems = emptyList(),
-        recommendationError = homeError,
-        untitledTrack = untitledTrack,
-        unknownArtist = stringResource(R.string.library_unknown_artist),
-    ).copy(wheelOrder = homeContent.wheelOrder, wheelOwner = homeContent.visit,
-        wheelMixes = homeContent.wheel.mixes)
+    // Playback progress and navigation must not rebuild the full library's like and availability sets.
+    val unknownHomeArtist = stringResource(R.string.library_unknown_artist)
+    val homeScreenState = remember(binding == null, activeHomeFeed == null, activeHomeFeed?.isStaleFallback,
+        homeContent, homeActiveQueue, homeRecentlyPlayed, homeRecentlyAdded, allLibraryTrackSummaries,
+        homeError, untitledTrack, unknownHomeArtist) {
+        buildHomeScreenUiState(
+            localMode = binding == null,
+            recommendationLoading = binding != null && activeHomeFeed == null,
+            offlineFallback = activeHomeFeed?.isStaleFallback == true,
+            releases = homeContent.releases,
+            recommendations = homeContent.recommendations,
+            continueListening = homeActiveQueue,
+            recentlyPlayed = homeRecentlyPlayed,
+            recentlyAdded = homeRecentlyAdded,
+            libraryTracks = allLibraryTrackSummaries,
+            problems = emptyList(),
+            recommendationError = homeError,
+            untitledTrack = untitledTrack,
+            unknownArtist = unknownHomeArtist,
+        ).copy(wheelOrder = homeContent.wheelOrder, wheelOwner = homeContent.visit,
+            wheelMixes = homeContent.wheel.mixes)
+    }
     val libraryScreenState = rememberLibraryBrowseState(
         coreProductRepository, activeProfileId, untitledLibraryTrack, allLibraryTrackSummaries, coreProductState,
         selectedTrackRefId, playlists, libraryReleases, repositorySnapshot, importJob?.reviewRequiredCount ?: 0,
@@ -1786,7 +1796,7 @@ private fun OfflineLibraryScreen(
     val coreDetailUiState = CoreProductDetailUiState(
         albumTracklist = tracklist,
         albumFocusTrack = albumFocus.trackFor(selectedCollection?.stableId),
-        playingAlbumTrack = rememberPlayingAlbumTrack(coreProductRepository, activeProfileId, displayedTrackRefId,
+        playingAlbumTrack = rememberPlayingAlbumTrack(coreProductRepository, activeProfileId, playerState,
             presentedReleaseDetail != null || publicAlbum != null),
         albumPlayback = buildAlbumPlaybackActions(
             context, binding, publicAlbum?.label ?: presentedReleaseDetail?.title,
@@ -1795,6 +1805,8 @@ private fun OfflineLibraryScreen(
         ),
         navigationDepth = detailHistory.size,
         collectionLiked = collectionPreferences.liked(collectionPreference),
+        artistSubscription = rememberArtistSubscription(context, binding,
+            publicArtistId.takeIf { onArtistOverview || catalogArtist != null }),
         playArtistTracks = { id, name, tracks ->
             coreCommandActions.startArtistTracks(app.autplay.application.playback.ArtistPlayback(id, name, catalogArtist != null), tracks)
         },
@@ -1872,10 +1884,21 @@ private fun OfflineLibraryScreen(
                 artist.artistId, artist.name))
         }
     }
+    val waveAnswerQueue = rememberWaveAnswerQueue(binding, settings, settingsStore)
+    val waveQuestionTrack = if (view == "Home" && !settings.accountSignedOut && myWaveAllowed() && playerState.isPlaying) {
+        app.autplay.application.recommendation.AudibleWaveTrack.from(coreBindingKey, playbackState)
+            ?.takeIf { it.entry == displayedQueueEntryId && it.ref == displayedTrackRefId }
+    } else null
+    val currentQuestionTrack by rememberUpdatedState(waveQuestionTrack)
     val coreRouteActions = CoreProductRouteActions(
+        waveQuestion = if (waveQuestionTrack == null) null else ({
+            app.autplay.ui.WaveQuestionRow(AutPlayRuntime.database(context), waveQuestionTrack, waveAnswerQueue) {
+                currentQuestionTrack == waveQuestionTrack && currentMyWaveBinding == binding
+            }
+        }),
         onlinePlaybackOwner = playbackOwner.takeIf { binding != null },
-        seekHome = { target ->
-            playerAdapter.beginSeek(target)
+        seekHome = { displayed, target ->
+            playerAdapter.beginSeek(displayed, target)
             playbackActions.commitDirectSeek()
         },
         observeHomeTimeline = remember(playerAdapter) {
@@ -2002,6 +2025,15 @@ private fun OfflineLibraryScreen(
         queueActions = queueControls.actions,
         downloadTrack = chooseTrackDownload,
     ).copy(
+        voiceControls = {
+            if (playbackOwner is ServicePlaybackSessionOwner) {
+                app.autplay.voice.VoiceControls(
+                    playbackOwner, binding, playerState.context, personalWaveQueue,
+                    activeHomeFeed, pendingPlaylistRemovals::hiddenEntries,
+                    allowed = myWaveAllowed() && !settings.accountSignedOut,
+                )
+            }
+        },
         artists = playingArtists,
         playlists = coreRouteActions.manualPlaylists,
         playlistActions = manualPlaylistActions,
@@ -2405,6 +2437,30 @@ private fun OfflineLibraryScreen(
             openCoreDetail(DetailTarget(DetailKind.Artist, id))
         }
     }
+}
+
+@Composable
+private fun rememberWaveAnswerQueue(
+    binding: ClientEventBinding?,
+    settings: NonSecretSettings,
+    store: NonSecretSettingsStore,
+): WaveAnswerQueue? {
+    val checkpoint = settings.m5Binding ?: return null
+    if (!app.autplay.application.recommendation.WaveQuestions.pilot ||
+        binding == null || settings.accountSignedOut || !isSameRecommendationBinding(settings, settings, binding)
+    ) return null
+    val context = LocalContext.current.applicationContext
+    val db = AutPlayRuntime.database(context)
+    // Keep the queue across token rotations, but replace it on unbind or a new session family.
+    val authority = remember(
+        db, store, binding, settings.serverBaseUrl, checkpoint.bindingCommitId, checkpoint.sessionFamilyId,
+        checkpoint.serverInstanceId, checkpoint.identityEpoch, checkpoint.identityThumbprintSha256, checkpoint.deviceKeyAlias,
+    ) {
+        WaveAnswerAuthority(store, AndroidKeystoreCredentialStore(context), settings)
+    }
+    val queue = remember(db, authority) { WaveAnswerQueue(db, authority::currentLocked) }
+    app.autplay.ui.WaveAnswerDelivery(db, authority, queue, settings)
+    return queue
 }
 
 @Composable
@@ -3006,16 +3062,19 @@ private data class HomeFeedContent(
 private fun homeFeedContent(
     context: android.content.Context, view: String, commit: String?, coreBindingKey: String,
     binding: ClientEventBinding?, activeHomeFeed: HomeFeed?, homeRetryNonce: Boolean, presentationResults: Map<String, RecommendationPresentationResult>,
-    libraryReleases: List<CoreReleaseSummary>,
+    releaseWindow: HomeReleaseWindow,
+    favorites: List<app.autplay.data.local.CollectionPreferenceEvent>,
     searchingWaves: Boolean,
 ): HomeFeedContent {
     val wheelOwner = homeWheelOwner(coreBindingKey, binding, commit)
+    val followedReleases = rememberFollowedReleases(context, binding, view == "Home", homeRetryNonce)
+    val likedReleases = rememberLikedArtistReleases(context, binding, favorites, view == "Home", homeRetryNonce)
     val catalogueReleases = rememberHomeCatalogueReleases(
         context, binding, activeHomeFeed?.releaseArtists.orEmpty(), view == "Home", homeRetryNonce,
     )
     // Keep a listener's chosen position until the next visit to Home.
     val visit = rememberSaveable(wheelOwner, view) { java.util.UUID.randomUUID().toString() }
-    val wheelHour = remember(view, wheelOwner) { java.time.LocalTime.now().hour }
+    val wheelHour = rememberWheelHour(context, view == "Home", wheelOwner)
     var wheelSuggestions by remember(wheelOwner) {
         mutableStateOf(app.autplay.application.recommendation.HomeWheelSuggestions())
     }
@@ -3038,6 +3097,30 @@ private fun homeFeedContent(
                 }
         }
     }
+    LaunchedEffect(view, wheelOwner, coreBindingKey, searchingWaves, homeRetryNonce) {
+        // M04 requires a server with playlist analysis. Keep the rollout pilot separate from local M03.
+        if (!BuildConfig.DEBUG || BuildConfig.APPLICATION_ID !in setOf("app.autplay.qa", "app.autplay.qa.musicshare")) {
+            return@LaunchedEffect
+        }
+        if ((view == "Home" || searchingWaves) && binding != null && binding.serverProfileId.value == coreBindingKey) {
+            val database = AutPlayRuntime.database(context)
+            val network = networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java))
+            combine(network, PlaylistAnalysis.titles(database, coreBindingKey)) { online, titles ->
+                if (online) titles else emptyMap()
+            }.distinctUntilChanged().collectLatest { titles ->
+                if (titles.isEmpty()) return@collectLatest
+                while (true) {
+                    try {
+                        PlaylistAnalysis.refresh(database, coreBindingKey, titles) { proof ->
+                            AutPlayRuntime.serverFeatures(context, binding).playlistThemes(proof)
+                        }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { /* Offline or older Sona. M03 remains available. */ }
+                    delay(60 * 60_000L)
+                }
+            }
+        }
+    }
     LaunchedEffect(view, wheelOwner, coreBindingKey) {
         if (view == "Home") app.autplay.application.library.TrackMetadataRepository(context).refreshLegacyTags(coreBindingKey)
     }
@@ -3045,16 +3128,18 @@ private fun homeFeedContent(
         if (view == "Home" || searchingWaves) {
             val database = AutPlayRuntime.database(context)
             val changes = database.invalidationTracker.createFlow(
-                "library_entry", "user_track_ref", "track_metadata_projection",
-                "user_track_preference", "local_audio_state", "download_intent", "listening_event",
+                "library_entry", "user_track_ref", "track_metadata_projection", "playlist", "playlist_entry",
+                "moment_playlist", "moment_entry",
+                "user_track_preference", "local_audio_state", "download_intent", "listening_event", "wave_suitability",
                 "portable_account_record", "portable_account_scope", "portable_listening_alias",
             )
             val connection = if (coreBindingKey == LEGACY_PROFILE_ID) flowOf(false)
                 else networkAvailability(context.getSystemService(android.net.ConnectivityManager::class.java))
-            combine(changes, connection) { _, online -> online }.collectLatest { online ->
+            val colors = app.autplay.application.recommendation.PulsePalette.snapshots(context, wheelOwner)
+            combine(changes, connection, colors) { _, online, palette -> online to palette }.collectLatest { (online, palette) ->
                 try {
                     wheelSuggestions = app.autplay.application.recommendation.HomeWheelRanking.suggestions(
-                        database, coreBindingKey, activeHomeFeed, vaultAvailable = online, seeds = seeds,
+                        database, coreBindingKey, activeHomeFeed, vaultAvailable = online, seeds = seeds, palette = palette,
                     )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -3065,7 +3150,7 @@ private fun homeFeedContent(
         }
     }
     val wheelOrder = remember(wheelHour, wheelSuggestions) {
-        app.autplay.application.recommendation.HomeWheelRanking.ring(wheelHour, wheelSuggestions.weights, wheelSuggestions.mixes.keys, wheelSuggestions.taste)
+        app.autplay.application.recommendation.MueWheel.roots(wheelHour, wheelSuggestions)
     }
     val homeRecommendationSectionLabel = stringResource(R.string.home_recommendations)
     val homeRecommendations = activeHomeFeed?.recommendationSections.orEmpty().flatMap { (section, items) ->
@@ -3086,6 +3171,7 @@ private fun homeFeedContent(
             )
         }
     }
+    val libraryReleases = releaseWindow.visible
     val relevantReleases = activeHomeFeed?.recentRelevantReleases.orEmpty()
     val releaseDay = java.time.LocalDate.now()
     val homeReleases = remember(activeHomeFeed, libraryReleases, releaseDay) {
@@ -3099,5 +3185,9 @@ private fun homeFeedContent(
             app.autplay.application.recommendation.isWeeklyArtistRelease(it.artistName, it.releaseDateText, artists, releaseDay)
         }.distinctBy(CoreReleaseSummary::stableId).sortedByDescending { it.releaseDateText }
     }
-    return HomeFeedContent(visit, mergeHomeWeeklyReleases(homeReleases, catalogueReleases), homeRecommendations, wheelOrder, wheelSuggestions)
+    val releases = remember(homeReleases, catalogueReleases, followedReleases, likedReleases, releaseWindow, relevantReleases) {
+        mergeHomeWeeklyReleases(homeReleases, catalogueReleases, followedReleases,
+            libraryReleases, likedReleases, releaseWindow.ownedIds, relevantReleases)
+    }
+    return HomeFeedContent(visit, releases, homeRecommendations, wheelOrder, wheelSuggestions)
 }

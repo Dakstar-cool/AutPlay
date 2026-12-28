@@ -1,6 +1,7 @@
 package app.autplay.application.settings
 
 import app.autplay.data.settings.NonSecretSettings
+import app.autplay.data.settings.StreamQuality
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
@@ -30,6 +31,7 @@ class SettingsTransferCodecTest {
             wavePrefetchMode = "NEXT_3",
             developerMode = true,
             smoothTrackTransitions = true,
+            streamQuality = StreamQuality.ECONOMY,
             pendingPublicId = "portable_listener",
         )
 
@@ -44,6 +46,7 @@ class SettingsTransferCodecTest {
         assertEquals(true, restored.downloadOnMeteredNetwork)
         assertEquals("NEXT_3", restored.wavePrefetchMode)
         assertEquals(true, restored.smoothTrackTransitions)
+        assertEquals(StreamQuality.ECONOMY, restored.streamQuality)
         assertEquals(false, restored.developerMode)
         assertNull(encoded.decodeToString().takeIf { "developer" in it })
         assertEquals(current.activeServerProfileId, restored.activeServerProfileId)

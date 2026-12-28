@@ -18,6 +18,8 @@ from autplay.domain.vault import (
     VaultCapacityError,
     VaultLimits,
 )
+from autplay.domain.vault_rules import BRIDGE_BATCH_CHUNKS
+from autplay.runtime.resource_io_deadline import IoStopped
 
 from .vault_child import ChildProtocolError, decode_document
 from .vault_process import RetainedVaultProcess
@@ -58,6 +60,9 @@ class ProcessVaultChunkWriter:
         payload: bytes,
         payload_sha256: Sha256Digest,
     ) -> ChunkWriteResult:
+        batch = len(payload) > self._limits.max_chunk_bytes
+        if len(payload) > self._limits.max_chunk_bytes * BRIDGE_BATCH_CHUNKS:
+            raise UploadLimitError()
         child = self._child
         done = threading.Event()
         watcher = threading.Thread(
@@ -72,7 +77,8 @@ class ProcessVaultChunkWriter:
                 child.go(
                     {
                         "version": 1,
-                        "kind": "UPLOAD",
+                        "kind": "BRIDGE_UPLOAD" if batch else "UPLOAD",
+                        **({"batch_bytes": len(payload)} if batch else {}),
                         "root": str(self._root),
                         "key": key.value,
                         "max_object_bytes": self._limits.max_object_bytes,
@@ -104,9 +110,16 @@ class ProcessVaultChunkWriter:
                     or result["next_offset"] != offset + len(payload)
                 ):
                     raise ChildProtocolError()
-            except BaseException:
+            except BaseException as error:
+                # A stop can close the pipe while read_result is blocked. Only a
+                # failure under a still-live permit is a transient storage error.
+                stopped = child.deadline.stopped()
                 child.deadline.freeze_error()
                 child.request_stop()
+                if isinstance(error, (ChildProtocolError, OSError)):
+                    if stopped:
+                        raise IoStopped() from error
+                    raise StorageOperationError() from error
                 raise
             finally:
                 # This is intentionally not a bounded join. HTTP has its separate

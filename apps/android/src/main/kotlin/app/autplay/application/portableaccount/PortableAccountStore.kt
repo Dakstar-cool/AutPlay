@@ -115,7 +115,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         val envelope = readEnvelope()
         val current = envelope?.let(::document)
         require(current == null || current.accountId == previous.document.accountId && current.publicId == previous.document.publicId) { "ACCOUNT_IDENTITY_CONFLICT" }
-        val lineage = current?.let { PortableAccountLineage.parse(it, envelope?.portableAccountLineage) }
+        val lineage = current?.let { PortableAccountLineage.parse(it, envelope.portableAccountLineage) }
         return try {
             val entries = mergePredecessors(previous.predecessors + lineage?.predecessors.orEmpty() +
                 listOf(PortableRecoveryPredecessor(previous.document, previous.code)))
@@ -146,7 +146,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         val envelope = readEnvelope()
         val existing = envelope?.let(::document)
         require(existing == null || existing.fields == previous.fields) { "ACCOUNT_CONTEXT_CHANGED" }
-        if (existing != null) PortableAccountLineage.parse(existing, envelope?.portableAccountLineage).use {
+        if (existing != null) PortableAccountLineage.parse(existing, envelope.portableAccountLineage).use {
             require(!it.everEnrolled) { "ACCOUNT_SERVER_ROTATION_REQUIRED" }
         }
         commitRotationLocked(previous, replacement, recovery, existing == null, importedSinceMs = null)
@@ -308,7 +308,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         require((now.activeUserId == null || now.activeUserId.value == previous.accountId) &&
             (now.portableAccountId == null || now.portableAccountId == previous.accountId)) { "ACCOUNT_CONTEXT_CHANGED" }
         if (recovery == null) {
-            require(current?.fields == replacement.fields && old != null) { "ACCOUNT_RECOVERY_INVALID" }
+            require(old != null && current?.fields == replacement.fields) { "ACCOUNT_RECOVERY_INVALID" }
             PortableAccountLineage.parse(replacement, old.portableAccountLineage).use {
                 require(it.predecessors.any { entry -> entry.document.fields == previous.fields }) { "ACCOUNT_RECOVERY_INVALID" }
                 writeEnvelope(old.copy(portableAccountLineage = PortableAccountLineage(true, it.predecessors).encode(replacement)))
@@ -318,7 +318,7 @@ class PortableAccountStore(private val credentials: CredentialStore, private val
         }
         PortableRecoveryFile.parse(recovery).use { file ->
             require(file.document.fields == replacement.fields && file.predecessors.any { it.document.fields == previous.fields }) { "ACCOUNT_RECOVERY_INVALID" }
-            val saved = current?.let { PortableAccountLineage.parse(it, old?.portableAccountLineage) }
+            val saved = current?.let { PortableAccountLineage.parse(it, old.portableAccountLineage) }
             try {
                 val merged = mergePredecessors(file.predecessors + saved?.predecessors.orEmpty())
                 val fullRecovery = PortableRecoveryFile.encode(replacement, file.code, merged)

@@ -14,6 +14,7 @@ from autplay.adapters.postgresql.models import (
     PlaylistRow,
     PortableAccountRecordRow,
     SyncEventRow,
+    UserInteractionEventRow,
     UserTrackPreferenceRow,
     UserTrackRefRow,
 )
@@ -81,6 +82,85 @@ def _listening(
             "context": "GENERAL",
         },
     }
+
+
+def test_portable_taste_requires_a_rating_not_a_card_action(
+    database_url: str, tmp_path: Path
+) -> None:
+    owner, track, recording = uuid4(), uuid4(), uuid4()
+    engine, data, actor = _register(
+        database_url, ec.generate_private_key(ec.SECP256R1()), owner, tmp_path
+    )
+    now = datetime.now(UTC) - timedelta(days=1)
+    ratings = {uuid4(): ("LIKE", 1000), uuid4(): ("DISLIKE", -1000)}
+    legacy = {
+        "record_id": str(uuid4()),
+        "kind": "TASTE",
+        "document": {
+            "version": 1,
+            "updated_at_ms": int(now.timestamp() * 1000),
+            "track_key": str(recording),
+            "interaction": "LIKE",
+            "weight": 1000,
+        },
+    }
+    try:
+        with data.sessions.begin() as session:
+            session.add(UserTrackRefRow(user_track_ref_id=track, user_id=owner))
+            session.flush()
+            session.add(
+                UserTrackPreferenceRow(user_track_ref_id=track, preference="LIKED", updated_at=now)
+            )
+            for feedback in ("SELECTED", "DISMISSED"):
+                session.add(
+                    UserInteractionEventRow(
+                        interaction_id=uuid4(),
+                        user_id=owner,
+                        device_id=actor.device_id,
+                        event_type="RECOMMENDATION_FEEDBACK_RECORDED",
+                        recording_id=recording,
+                        payload={"feedback_type": feedback},
+                        created_at=now,
+                    )
+                )
+            for event, (rating, _) in ratings.items():
+                session.add(
+                    ListeningEventRow(
+                        listening_event_id=event,
+                        user_id=owner,
+                        device_id=actor.device_id,
+                        user_track_ref_id=track,
+                        started_at=now,
+                        created_at=now,
+                        played_ms=45000,
+                        explicit_feedback=rating,
+                    )
+                )
+        page = data.get(actor, "tastes", EPOCH, UUID(int=0))
+        items = cast(list[dict[str, Any]], page["records"])
+        rows = [validate_portable_record(item) for item in items]
+        assert len(rows) == 2
+        assert {key: (doc["interaction"], doc["weight"]) for key, _, doc, _ in rows} == {
+            uuid5(event, "autplay:portable-taste:v1:" + rating): (rating, weight)
+            for event, (rating, weight) in ratings.items()
+        }
+        # A previous v1 transfer lacks provenance even when the same recording
+        # also appears in the recommendation history.
+        for _ in range(2):
+            data.put(actor, {"account_id": str(owner), "records": [legacy]})
+        assert data.get(actor, "records", EPOCH, UUID(int=0))["records"] == [legacy]
+        merged = cast(list[Any], data.get(actor, "tastes", EPOCH, UUID(int=0))["records"])
+        assert len(merged) == 3
+        assert legacy in merged
+        preferences = cast(
+            list[dict[str, Any]], data.get(actor, "preferences", EPOCH, UUID(int=0))["records"]
+        )
+        assert len(preferences) == 1
+        assert preferences[0]["document"]["preference"] == "LIKED"
+        with data.sessions() as session:
+            assert session.scalar(select(func.count()).select_from(UserInteractionEventRow)) == 2
+    finally:
+        engine.dispose()
 
 
 def test_two_signed_in_devices_share_one_portable_preference(

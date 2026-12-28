@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -19,6 +19,71 @@ assert _SPEC and _SPEC.loader
 bridge = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = bridge
 _SPEC.loader.exec_module(bridge)
+
+
+def test_bridge_batch_keeps_receipts_and_rejects_partial_acknowledgment():
+    from datetime import UTC, datetime
+
+    from autplay.application.vault_uploads import (
+        UploadInfo,
+        UploadStateError,
+        VaultPrincipal,
+        VaultUploadService,
+    )
+    from autplay.domain.vault import ChunkWriteResult, Sha256Digest
+
+    repo, writer = Mock(), Mock()
+    service = VaultUploadService(repository=repo, chunk_writer=writer)
+    owner = VaultPrincipal(uuid4(), uuid4())
+    info = UploadInfo(uuid4(), 14, 4, "OPEN", datetime.now(UTC), 4)
+    data = b"abcdefghij"
+    writer.append_reconciled_chunk.return_value = ChunkWriteResult(14, False)
+    repo.record_chunk.side_effect = [ChunkWriteResult(n, False) for n in (8, 12, 14)]
+
+    def append(block, session=info, offset=4, index=1):
+        return service.append_bridge_batch(
+            owner,
+            session,
+            offset=offset,
+            chunk_index=index,
+            payload=block,
+            payload_sha256=Sha256Digest(hashlib.sha256(block).digest()),
+        )
+
+    for block, session, offset, index in (
+        (data[:4], info, 4, 1),
+        (data[:-1], info, 4, 1),
+        (data + b"x", info, 4, 1),
+        (data, info, 0, 0),
+        (data, info, 4, 2),
+        (data, replace(info, state="SEALED"), 4, 1),
+        (b"x" * 36, replace(info, expected_size=40), 4, 1),
+    ):
+        with pytest.raises(UploadStateError):
+            append(block, session, offset, index)
+    writer.append_reconciled_chunk.assert_not_called()
+    assert append(data) == ChunkWriteResult(14, False)
+    writer.append_reconciled_chunk.assert_called_once()
+    assert repo.record_chunk.call_count == 3
+    for i, part in enumerate((b"abcd", b"efgh", b"ij"), 1):
+        receipt = repo.record_chunk.call_args_list[i - 1]
+        assert receipt.args == (owner, info.upload_session_id)
+        assert receipt.kwargs == {
+            "offset": i * 4,
+            "chunk_index": i,
+            "byte_size": len(part),
+            "sha256": Sha256Digest(hashlib.sha256(part).digest()),
+        }
+    repo.record_chunk.reset_mock()
+    writer.append_reconciled_chunk.return_value = ChunkWriteResult(12, False)
+    with pytest.raises(UploadStateError):
+        append(data)
+    repo.record_chunk.assert_not_called()
+    writer.append_reconciled_chunk.return_value = ChunkWriteResult(14, False)
+    repo.record_chunk.side_effect = [ChunkWriteResult(8, False), ChunkWriteResult(12, True)]
+    with pytest.raises(UploadStateError):
+        append(data)
+    assert repo.record_chunk.call_count == 2
 
 
 def test_observation_snapshot_replaces_output_without_fsync(tmp_path, monkeypatch):
@@ -36,9 +101,14 @@ def test_observation_snapshot_replaces_output_without_fsync(tmp_path, monkeypatc
     flush.assert_not_called()
 
 
-@pytest.mark.parametrize(("enabled", "import_claimed"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    ("enabled", "import_claimed"), [(False, False), (True, False), (True, True)]
+)
 def test_popular_releases_use_an_owner_scoped_lane_and_pause_before_claiming(
-    tmp_path, monkeypatch, enabled, import_claimed,
+    tmp_path,
+    monkeypatch,
+    enabled,
+    import_claimed,
 ):
     from autplay.application.playlist_vault import COLLECTION_TRACK, PLAYLIST_TRACK
     from autplay.application.popular_releases import POPULAR_RELEASE_JOB
@@ -120,6 +190,71 @@ def published(value):
         "variant_id": str(uuid4()),
         "published_at": 1,
     }
+
+
+def test_bridge_retries_same_offset_with_new_admission_after_release(tmp_path, monkeypatch):
+    import threading
+
+    from autplay.domain.resource_admission import AdmissionState, ResourceAdmissionError
+
+    value = receipt(tmp_path)
+    backend = object.__new__(bridge.Backend)
+    backend._upload_lane = threading.Lock()
+    backend.chunk_bytes = 1024 * 1024
+    backend.principal = Mock()
+    backend.bridge = Mock()
+    backend.resource = MagicMock()
+    backend.vault = Mock()
+    backend.vault.status.return_value = SimpleNamespace(state="OPEN", offset=0)
+    upload_id = uuid4()
+    cp = dict(state="UPLOADING", recording_id=str(uuid4()), upload_id=str(upload_id))
+    monkeypatch.setattr(bridge.time, "sleep", Mock())
+    service = backend.resource.service
+    states = [
+        AdmissionState.ACTIVE,
+        AdmissionState.RELEASED,
+        AdmissionState.WAITING,
+        AdmissionState.ACTIVE,
+    ]
+    service.acquire_bridge.side_effect = [
+        SimpleNamespace(operation=SimpleNamespace(state=s, fence=uuid4())) for s in states
+    ]
+    io = Mock()
+    io.close = AsyncMock()
+    io.perform = AsyncMock(
+        side_effect=[ResourceAdmissionError("resource_commit_busy"), value.byte_size]
+    )
+    backend.resource.coordinator.open_bridge = AsyncMock(return_value=io)
+    first = backend.advance(value, cp)
+    assert first["chunk_attempt"] == 1 and first["retry_offset"] == 0
+    # Losing a checkpoint after release must select the same retry, not a second upload.
+    replay = backend.advance(value, cp)
+    assert replay == first and backend.advance(value, replay) == first
+    final = backend.advance(value, first)
+    assert final["state"] == "INGESTING" and "chunk_attempt" not in final
+    ids = [call.args[1].operation_id for call in service.acquire_bridge.call_args_list]
+    assert ids[0] == ids[1] != ids[2] == ids[3]
+    assert io.close.await_count == service.release.call_count == 2
+    assert backend.vault.status.call_count == 4
+    backend.vault.complete.assert_called_once_with(backend.principal, upload_id)
+
+
+def test_only_lock_timeout_preserves_progress_without_failing_receipt(tmp_path, monkeypatch):
+    value = replace(receipt(tmp_path), policy_reasons=())
+    start = dict(state="DISCOVERED", signature=list(value.signature))
+    progress = dict(start, state="UPLOADING", upload_id=str(uuid4()))
+    backend = Mock()
+    monkeypatch.setattr(bridge.time, "time", lambda: 10.0)
+    error = RuntimeError()
+    error.orig = SimpleNamespace(sqlstate="55P03")
+    backend.advance.side_effect = [progress, error, ValueError()]
+    saved = bridge.advance_checkpoint(backend, value, start)
+    assert saved["upload_id"] == progress["upload_id"]
+    assert saved["retry_at"] == 10.25 and "failures" not in saved
+    assert bridge.advance_checkpoint(backend, value, saved) == saved
+    saved["retry_at"] = 0
+    failed = bridge.advance_checkpoint(backend, value, saved)
+    assert failed["error"] == "ValueError" and failed["failures"] == 1
 
 
 def test_unpublished_live_receipt_is_held_before_upload(tmp_path):

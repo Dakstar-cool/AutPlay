@@ -8,7 +8,32 @@ from sqlalchemy.orm import Session
 
 from autplay.domain.resource_admission import ResourceAdmissionError
 
-from .models import DeviceRow, UserAccountRow, UserSessionRow
+from .models import DeviceRow, JobRow, UserAccountRow, UserSessionRow
+
+
+def permits_consumer(job: JobRow, now: datetime | None) -> bool:
+    """Manual and catalogue requests stand alone. Only controlled I/O accepts follows."""
+    data = job.checkpoint
+    if not isinstance(data, dict) or "catalogue_consumers" not in data:
+        return True
+    recipients = data["catalogue_consumers"]
+    if not isinstance(recipients, list):
+        return False
+    deadlines = data.get("follow_until")
+    for key in recipients:
+        if not isinstance(key, str):
+            continue
+        if key.startswith("follow:"):
+            until = deadlines.get(key) if isinstance(deadlines, dict) else None
+            if now is not None and type(until) is int and int(now.timestamp() * 1000) < until:
+                return True
+        else:
+            try:
+                if str(UUID(key)) == key:
+                    return True
+            except ValueError:
+                continue
+    return False
 
 
 def acquisition_generation(session: Session, user_id: UUID) -> int:

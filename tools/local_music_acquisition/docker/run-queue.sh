@@ -11,7 +11,6 @@ queue=$(realpath -m -- "$2")
 music=$(realpath -m -- "$3")
 shift 3
 : "${ACQUISITION_IMAGE:?Set the tested image ID or tag}"
-: "${ACQUISITION_SECCOMP:?Set the Chromium seccomp profile path}"
 cpus=${ACQUISITION_CPUS:-6}
 workers=${ACQUISITION_WORKERS:-2}
 index_recheck=${ACQUISITION_INDEX_RECHECK_SECONDS:-86400}
@@ -20,14 +19,13 @@ if [[ ! "$cpus" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ || ! "$workers" =~ ^[1-4]$ ||
     printf 'Invalid acquisition CPU, worker or index setting\n' >&2
     exit 2
 fi
-for path in "$playlist" "$queue" "$music" "$ACQUISITION_SECCOMP"; do
+for path in "$playlist" "$queue" "$music"; do
     if [[ "$path" == *','* || "$path" == *$'\n'* ]]; then
         printf 'Unsupported mount path\n' >&2
         exit 2
     fi
 done
 test -f "$playlist"
-test -f "$ACQUISITION_SECCOMP"
 mkdir -p -- "$queue" "$music"
 queue_target=/queue
 if [[ -n "${ACQUISITION_CATALOGUE_QUEUE_ID:-}" ]]; then
@@ -40,6 +38,9 @@ mounts=(--mount "type=bind,src=$playlist,dst=/input/playlist.txt,readonly"
         --mount "type=bind,src=$music,dst=/music")
 options=(--output-dir /music --queue-dir "$queue_target" --normalize-numbered --workers "$workers"
          --index-recheck-seconds "$index_recheck")
+if [[ "${ACQUISITION_AUTO_DURATIONS:-0}" == 1 && -z "${ACQUISITION_EXPAND_SOURCE:-}" ]]; then
+    options+=(--auto-durations)
+fi
 if [[ -n "${ACQUISITION_EXPAND_SOURCE:-}" ]]; then
     source_queue=$(realpath -e -- "$ACQUISITION_EXPAND_SOURCE")
     [[ "$source_queue" != *','* && "$source_queue" != *$'\n'* ]]
@@ -49,6 +50,23 @@ if [[ -n "${ACQUISITION_EXPAND_SOURCE:-}" ]]; then
     options+=(--expand-missing-from /source-queue --candidate-limit "${ACQUISITION_CANDIDATE_LIMIT:-3}")
 fi
 container_options=()
+if [[ -n "${ACQUISITION_VAULT_INDEX+x}${ACQUISITION_VAULT_OWNER+x}" ]]; then
+    : "${ACQUISITION_VAULT_INDEX:?Set the operator publication index}"
+    : "${ACQUISITION_VAULT_OWNER:?Set the matching owner UUID}"
+    index=$(realpath -e -- "$ACQUISITION_VAULT_INDEX")
+    [[ "$index" == "$ACQUISITION_VAULT_INDEX" && "$index" != *','* && "$index" != *$'\n'* ]]
+    [[ "$index/" != "$music/"* && "$index/" != "$queue/"* ]]
+    [[ "$music/" != "$index/"* && "$queue/" != "$index/"* && "$index" != / ]]
+    test -f "$index/owner.json"
+    mounts+=(--mount "type=bind,src=$index,dst=/published,readonly")
+    container_options+=(--env ACQUISITION_VAULT_INDEX=/published --env ACQUISITION_VAULT_OWNER)
+fi
+# Use Docker's default profile unless an operator supplies a local profile.
+if [[ -n "${ACQUISITION_SECCOMP:-}" ]]; then
+    seccomp=$(realpath -e -- "$ACQUISITION_SECCOMP")
+    test -f "$seccomp"
+    container_options+=(--security-opt "seccomp=$seccomp")
+fi
 if [[ -n "${ACQUISITION_CONTAINER_NAME:-}" ]]; then
     container_options+=(--name "$ACQUISITION_CONTAINER_NAME")
 fi
@@ -88,6 +106,20 @@ if [[ -n "${ACQUISITION_YANDEX_TOKEN:-}" ]]; then
     mounts+=(--mount "type=bind,src=$yandex_token,dst=/run/secrets/yandex-token,readonly")
     options+=(--yandex-token-file /run/secrets/yandex-token --yandex-rights-confirmed)
 fi
+# Enabling a direct HTTP source alone must never confirm the operator's rights.
+IFS=',' read -ra declared <<< "${ACQUISITION_AUTHORIZED_SOURCES:-}"
+for provider in zvyki zvukofon lightaudio morsmusic; do
+    variable="ACQUISITION_ENABLE_${provider^^}"
+    enabled=${!variable:-0}
+    [[ "$enabled" == 0 || "$enabled" == 1 ]] || exit 2
+    [[ "$enabled" == 1 ]] || continue
+    for source in "${declared[@]}"; do
+        if [[ "$source" =~ ^[[:space:]]*$provider[[:space:]]*$ ]]; then
+            options+=("--enable-$provider" "--$provider-rights-confirmed")
+            break
+        fi
+    done
+done
 for catalog_name in NORMALIZATION SOURCE; do
     variable="ACQUISITION_${catalog_name}_CATALOG"
     if [[ -n "${!variable:-}" ]]; then
@@ -127,7 +159,7 @@ if [[ -n "${ACQUISITION_PROXY_PROVIDERS:-}" ]]; then
     for provider in "${proxy_providers[@]}"; do
         case "$provider" in
             yt_dlp|yt-dlp) options+=(--yt-dlp-requires-proxy) ;;
-            soundcloud|bandcamp) options+=("--$provider-requires-proxy") ;;
+            soundcloud|bandcamp|jamendo) options+=("--$provider-requires-proxy") ;;
             *) printf 'Unsupported proxy provider\n' >&2; exit 2 ;;
         esac
     done
@@ -142,8 +174,8 @@ if [[ -n "${ACQUISITION_PROXY_PROVIDERS:-}" ]]; then
 fi
 exec docker run --rm --init \
     --user "${ACQUISITION_UID:-$(id -u)}:${ACQUISITION_GID:-$(id -g)}" \
-    --read-only --tmpfs /tmp:size=1g,mode=1777 --cap-drop ALL --cap-add SYS_CHROOT \
-    --security-opt no-new-privileges:true --security-opt "seccomp=$ACQUISITION_SECCOMP" \
+    --read-only --tmpfs /tmp:size=1g,mode=1777 --cap-drop ALL \
+    --security-opt no-new-privileges:true \
     --pids-limit 256 --memory 2g --cpus "$cpus" --env HOME=/tmp \
     "${container_options[@]}" "${mounts[@]}" \
     "$ACQUISITION_IMAGE" /input/playlist.txt "${options[@]}" "$@"

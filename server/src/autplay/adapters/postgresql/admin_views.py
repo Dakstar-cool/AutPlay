@@ -46,7 +46,6 @@ from autplay.domain.admin_views import (
     AdminDeviceItem,
     AdminImportItem,
     AdminInvitationItem,
-    AdminJobItem,
     AdminJobQueue,
     AdminPage,
     AdminReviewItem,
@@ -60,6 +59,7 @@ from autplay.domain.admin_views import (
 from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor, WebAdminError
 
+from .admin_jobs import jobs_page
 from .admin_vault_issues import vault_issue_groups
 
 
@@ -389,23 +389,16 @@ class PostgreSqlAdminViews:
         next_after = str(page[-1].session_id) if len(items) > limit else None
         return AdminPage(tuple(page), next_after)
 
-    def jobs(self, actor: WebActor, *, limit: int, after: str | None = None) -> AdminPage:
-        query = select(JobRow).where(JobRow.user_id == actor.user_id)
-        if after is not None:
-            query = query.where(JobRow.job_id < _cursor(after))
-        rows = self._session.scalars(query.order_by(JobRow.job_id.desc()).limit(limit + 1)).all()
-        items = tuple(
-            AdminJobItem(
-                row.job_id,
-                row.job_type,
-                row.state,
-                row.created_at,
-                row.progress_current,
-                row.progress_total,
-            )
-            for row in rows[:limit]
+    def jobs(
+        self, actor: WebActor, *, limit: int, after: str | None = None, hide_completed: bool = False
+    ) -> AdminPage:
+        return jobs_page(
+            self._session,
+            actor.user_id,
+            limit,
+            _cursor(after) if after is not None else None,
+            hide_completed,
         )
-        return AdminPage(items, str(rows[limit - 1].job_id) if len(rows) > limit else None)
 
     def imports(self, actor: WebActor, *, limit: int, after: str | None = None) -> AdminPage:
         query = select(ImportJobRow).where(ImportJobRow.user_id == actor.user_id)

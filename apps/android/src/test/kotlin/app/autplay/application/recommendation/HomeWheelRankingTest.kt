@@ -4,6 +4,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class HomeWheelRankingTest {
+    @Test fun namedMixesUseExplicitMetadataWithoutQaOrAutomaticMoodEvidence() {
+        fun named(fields: String, extra: String = "") = HomeWheelRanking.mixTags(
+            """{"revision":1,"state":"READY","fields":{$fields}$extra}"""
+        ).filterTo(mutableSetOf()) { it.startsWith("mix_") }
+        assertEquals(setOf("mix_groove_one"), named(""""genres":["Dance Pop"]"""))
+        assertEquals(setOf("mix_reading_one"), named(""""moods":["Focus"]"""))
+        assertEquals(emptySet<String>(), named(""""moods":["energy","calm"]""",
+            ""","audio_moods_v1":["energy","calm"]"""))
+    }
+
     @Test fun topThreeOccupyCenterAndItsTwoNeighborsWithoutLosingOtherChoices() {
         val morning = HomeWheelRanking.ring(8)
         assertEquals(listOf("wake_up", "energy", "running"), listOf(morning.first(), morning[1], morning.last()))

@@ -48,11 +48,22 @@ class LibraryVerticalSliceRepositoryTest {
         LocalLibraryCommandRepository(database).add(AddLocalTrackCommand(null, ids.track, ids.entry, ids.change, "Taste", "Artist", 1))
         val repository = LibraryVerticalSliceRepository(database)
         repository.setPreference(null, ids.track, id(814), "NEUTRAL", true, null, 2)
+        val original = checkNotNull(database.libraryDao().preference(ids.track.value))
+        database.libraryDao().upsertPreference(original.copy(rating = 4))
         listOf("LIKED", "DISLIKED", "NEUTRAL").forEachIndexed { index, preference ->
             val change = id(815 + index)
             repository.setPlaybackPreference(null, ids.track, change, preference, null, 3L + index)
             assertEquals(preference, database.libraryDao().preference(ids.track.value)?.preference)
             assertEquals(true, database.libraryDao().preference(ids.track.value)?.excludedFromTaste)
+            assertEquals(4, database.libraryDao().preference(ids.track.value)?.rating)
+            val saved = database.libraryDao().preference(ids.track.value)
+            val pending = database.journalDao().outboxCount()
+            repository.setPlaybackPreference(null, ids.track, LocalId.random(), preference, null, 50)
+            if (preference == "DISLIKED") {
+                repository.setPlaybackPreference(null, ids.track, LocalId.random(), "NEUTRAL", null, 51, onlyIfLiked = true)
+            }
+            assertEquals(saved, database.libraryDao().preference(ids.track.value))
+            assertEquals(pending, database.journalDao().outboxCount())
             assertTrue(database.journalDao().outbox(change.value)!!.payloadJson.contains("\"excluded_from_taste\":true"))
         }
         val before = database.libraryDao().preference(ids.track.value)
@@ -494,6 +505,13 @@ class LibraryVerticalSliceRepositoryTest {
         val addPayload = requireNotNull(database.journalDao().outbox(id(59).value)).payloadJson
         assertTrue(addPayload.contains("\"local_playlist_id\":\"${playlist.value}\""))
         assertTrue(addPayload.contains("\"before_local_playlist_entry_id\":null"))
+        assertEquals(listOf(id(58).value, id(56).value), detail.entries.map { it.localPlaylistEntryId })
+        repository.removePlaylistEntry(null, id(58), id(61), 6)
+        database.close()
+        database = AutPlayDatabase.open(context, name)
+        val reopened = requireNotNull(CoreProductRepository(database).playlistDetail(playlist.value, null))
+        assertEquals(id(56).value, reopened.entries.single().localPlaylistEntryId)
+        assertEquals(ids.track.value, reopened.entries.single().localUserTrackRefId)
     }
 
     @Test fun organicAndAttributedOwningEventsRemainDistinctAfterRestart() = runBlocking {

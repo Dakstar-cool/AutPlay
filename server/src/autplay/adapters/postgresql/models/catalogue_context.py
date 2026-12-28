@@ -103,3 +103,17 @@ class CatalogDownloadRow(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")
     )
+
+
+class ArtistSubscriptionRow(Base):
+    __tablename__ = "artist_subscription"
+    __table_args__ = ({"schema": "discovery"},)
+
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("account.user_account.user_id", ondelete="CASCADE"), primary_key=True
+    )
+    artist_mbid: Mapped[UUID] = mapped_column(primary_key=True)
+    subscription_id: Mapped[UUID] = mapped_column(server_default=text("uuidv7()"))
+    subscribed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )

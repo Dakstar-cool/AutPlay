@@ -255,6 +255,33 @@ def test_embedded_rpc_preserves_legacy_reply_and_measured_duration(
         work.read_audio()
 
 
+def test_playback_window_is_optional_and_bounded_by_original_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    work = object.__new__(ProcessMetadataWork)
+    bounds = {"start_ms": 2750, "end_ms": 176000}
+    reply = {"fields": {}, "duration_ms": 180000, "playback_window": bounds}
+    monkeypatch.setattr(work, "exchange", lambda command: (reply, None))
+    result = work.read_audio()
+    assert result.duration_ms == 180000
+    assert result.playback_window is not None
+    assert result.playback_window.start_ms == 2750
+    for bad in (
+        {"start_ms": True},
+        {"start_ms": -1},
+        {"end_ms": 180001},
+        {"end_ms": 2750},
+        {"unknown": 1},
+    ):
+        reply["playback_window"] = bounds | bad
+        with pytest.raises(ChildProtocolError):
+            work.read_audio()
+    reply["playback_window"] = bounds
+    del reply["duration_ms"]
+    with pytest.raises(ChildProtocolError):
+        work.read_audio()
+
+
 def test_query_protocol_preserves_exact_occurrence_uuid_and_old_snapshot_shape() -> None:
     query = MetadataQuery(
         "Song",

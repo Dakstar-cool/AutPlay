@@ -245,7 +245,6 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             heard.collectAsState(initial = emptyList()).value
         }
     }
-    val heardMbids = remember(heardTracks) { heardTracks.mapNotNullTo(hashSetOf()) { it.mbid } }
     val offlineMbids = remember { mutableStateListOf<String>() }
     LaunchedEffect(scope, cards) {
         offlineMbids.clear()
@@ -369,12 +368,6 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
                     card.discNumber?.let { Text(stringResource(R.string.music_catalogue_disc, it), style = MaterialTheme.typography.bodySmall) }
                     card.trackNumber?.let { Text(stringResource(R.string.music_catalogue_track, it), style = MaterialTheme.typography.bodySmall) }
                     if (card.recordingId in offlineMbids) Text(stringResource(R.string.catalogue_on_phone), style = MaterialTheme.typography.bodySmall)
-                    if (artistPage && card.entityType == "recording" && card.recordingId == card.entityId) {
-                        artistPublicCounts[card.entityId]?.let { plays ->
-                            Text(stringResource(R.string.artist_public_plays, plays), style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                    if (card.recordingId in heardMbids) Text(stringResource(R.string.artist_track_heard), style = MaterialTheme.typography.bodySmall)
                     if (card.rawPayload["vault_available"]?.jsonPrimitive?.booleanOrNull == true) {
                         Text(stringResource(R.string.catalogue_in_vault), style = MaterialTheme.typography.bodySmall)
                     }

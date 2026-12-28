@@ -111,6 +111,7 @@ def create_stream_app(
         if process_gateway is not None
         else storage or FilesystemVaultStorage.open_existing(settings.vault_root)
     )
+    from autplay.entrypoints.resource_admission_http import resource_admission_error
     from autplay.entrypoints.stream_http import create_stream_router
 
     @asynccontextmanager
@@ -141,7 +142,10 @@ def create_stream_app(
         create_stream_router(
             lookup,
             resolved_storage,
-            authenticated=bearer_authentication(auth_service),
+            authenticated=bearer_authentication(
+                auth_service,
+                unavailable_error=lambda: resource_admission_error("resource_service_unavailable"),
+            ),
             process_gateway=process_gateway,
         ),
         prefix="/api/v1",

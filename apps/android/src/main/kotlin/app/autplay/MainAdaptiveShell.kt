@@ -29,6 +29,10 @@ import app.autplay.ui.player.PlayerServerConnection
 import app.autplay.ui.player.PlaybackMiniPlayer
 import app.autplay.ui.player.PlaybackPreferenceUiState
 import app.autplay.ui.player.rememberArtworkRouteTint
+import app.autplay.ui.player.rememberArtworkPalette
+import app.autplay.ui.mistBackground
+import app.autplay.ui.rememberCatalogBitmap
+import app.autplay.ui.rememberTrackArtworkBitmap
 import app.autplay.ui.rememberTrackOrArtistArtworkBitmap
 import app.autplay.ui.queue.QueueEditorPanel
 import app.autplay.ui.queue.QueueEditorUiState
@@ -108,14 +112,19 @@ internal fun MainAdaptiveShell(
         else -> null
     }
     var artistCollapsed by remember(detail?.kind, detail?.stableId) { mutableStateOf(false) }
-    val backdropTint = if (state.destination != UiDestination.Home && state.destination != UiDestination.NowPlaying) {
-        val artwork = if (state.playerState.mediaId != null) {
-            rememberTrackOrArtistArtworkBitmap(
-                state.currentTrackRefId, state.playerState.artist, state.nowPlayingActions.artists.firstOrNull(),
-            )
-        } else null
-        rememberArtworkRouteTint(artwork)
+    val useMist = state.destination == UiDestination.Home || state.destination == UiDestination.Library
+    val edition = state.coreDetailState.albumTracklist?.result?.edition
+    val albumArt = if (detail?.kind == DetailKind.Release || detail?.kind == DetailKind.CatalogRelease) {
+        rememberCatalogBitmap(edition?.id ?: state.coreDetailState.release?.releaseMbid ?:
+            detail.stableId.takeIf { detail.kind == DetailKind.CatalogRelease }, discogs = edition?.source == "discogs")
+            ?: rememberTrackArtworkBitmap(state.coreDetailState.release?.artworkTrackId)
     } else null
+    val artwork = albumArt ?: if (state.playerState.mediaId != null && state.destination != UiDestination.NowPlaying) {
+        rememberTrackOrArtistArtworkBitmap(
+            state.currentTrackRefId, state.playerState.artist, state.nowPlayingActions.artists.firstOrNull(),
+        )
+    } else null
+    val backdropTint = if (!useMist && state.destination != UiDestination.NowPlaying) rememberArtworkRouteTint(artwork) else null
     val trackDownloads = androidx.compose.runtime.remember(state.legacyState.downloads) {
         state.legacyState.downloads.asReversed().associateBy { it.localUserTrackRefId }
     }
@@ -125,6 +134,8 @@ internal fun MainAdaptiveShell(
     AutPlayAdaptiveShell(
         selectedDestination = state.destination,
         backdropTint = backdropTint,
+        modifier = if (useMist) androidx.compose.ui.Modifier.mistBackground(rememberArtworkPalette(artwork)) else androidx.compose.ui.Modifier,
+        transparentBackdrop = useMist,
         artistDetailTitle = artistTitle,
         artistDetailCollapsed = artistCollapsed,
         librarySectionTitle = if (detail == null && state.destination == UiDestination.Library) {
