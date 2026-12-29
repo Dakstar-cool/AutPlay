@@ -38,7 +38,6 @@
     <string name="moments_fine">%1$s · %2$s с</string>
     <string name="moments_finish">Закрыть</string>
     <string name="moments_edit_title">Изменить момент</string>
-    <string name="moments_clip_duration">Отрывок · %1$s</string>
     <string name="moments_start_label">Начало</string>
     <string name="moments_end_label">Конец</string>
 </resources>

@@ -36,7 +36,6 @@
     <string name="moments_fine">%1$s · %2$s seconds</string>
     <string name="moments_finish">Close</string>
     <string name="moments_edit_title">Edit moment</string>
-    <string name="moments_clip_duration">Clip · %1$s</string>
     <string name="moments_start_label">Start</string>
     <string name="moments_end_label">End</string>
     <string name="moments_custom_title">Moment title (optional)</string>

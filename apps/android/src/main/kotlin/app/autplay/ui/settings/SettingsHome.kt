@@ -140,8 +140,10 @@ internal fun SettingsNavigationRow(
     title: String = stringResource(destination.labelRes),
 ) {
     SettingsRow(
-        title, summary, destination.icon,
+        title = title,
         modifier = Modifier.testTag("settings-row-${destination.route}"),
+        summary = summary,
+        icon = destination.icon,
         onClick = { onNavigate(destination) },
     )
 }
@@ -149,9 +151,9 @@ internal fun SettingsNavigationRow(
 @Composable
 private fun SettingsRow(
     title: String,
+    modifier: Modifier = Modifier,
     summary: String? = null,
     icon: AutPlayIcon? = null,
-    modifier: Modifier = Modifier,
     expanded: Boolean? = null,
     onClick: () -> Unit,
 ) {

@@ -15,7 +15,6 @@
     <string name="moments_missing">The original recording is missing from this library.</string>
     <string name="moments_preview_loading">Preparing preview…</string>
     <string name="moments_preview_position">Preview · %1$s</string>
-    <string name="moments_stop_action">Stop</string>
     <string name="moments_mode_action">Edit playlist and playback mode</string>
     <string name="moments_reorder">Change order</string>
     <string name="moments_drag">Reorder clip “%1$s”, %2$s</string>

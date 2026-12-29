@@ -74,7 +74,7 @@ internal fun UserProfileScreen(state: LegacySecondaryRouteState, actions: Legacy
         val summary = if (state.socialAvailable && incoming > 0) {
             stringResource(R.string.profile_friends_incoming, incoming)
         } else null
-        PreferenceSection(stringResource(R.string.profile_friends), AutPlayIcon.Wave, summary) {
+        PreferenceSection(stringResource(R.string.profile_friends), AutPlayIcon.Wave, summary = summary) {
             if (state.socialAvailable) {
                 SocialPanel(state.social, actions.social)
             } else {

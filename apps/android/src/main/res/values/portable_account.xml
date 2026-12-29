@@ -29,6 +29,5 @@
     <string name="portable_account_recovery_trust">Open the server connection screen and confirm the trusted server before recovery.</string>
     <string name="portable_account_expired">The previous connection expired and was released. Select and trust the server, then sign in again.</string>
     <string name="portable_account_pending">The connection is still unconfirmed. Retry when the server is available. You don’t need to enter the address again.</string>
-    <string name="portable_account_auth_failed">Check your account ID and password. If no password has been set, configure it in Account first.</string>
     <string name="portable_account_operation_failed">Account operation could not be completed. Check your ID, password and server connection. An account with a different identity cannot be linked.</string>
 </resources>

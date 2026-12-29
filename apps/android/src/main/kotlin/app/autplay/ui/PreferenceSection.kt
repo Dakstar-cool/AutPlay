@@ -50,11 +50,11 @@ internal fun PreferenceSurface(modifier: Modifier = Modifier, content: @Composab
 internal fun PreferenceSection(
     title: String,
     icon: AutPlayIcon,
+    modifier: Modifier = Modifier,
     summary: String? = null,
     initiallyExpanded: Boolean = false,
     forceExpanded: Boolean = false,
     onCollapse: () -> Unit = {},
-    modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
     var opened by rememberSaveable(initiallyExpanded) { mutableStateOf(initiallyExpanded) }

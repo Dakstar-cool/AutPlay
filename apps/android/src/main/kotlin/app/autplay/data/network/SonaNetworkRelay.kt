@@ -105,9 +105,10 @@ internal suspend fun postFailures(origin: String, token: String, json: String): 
 /** Fixed-size mailbox keeps disk, Keystore, and reporting I/O off OkHttp and UI threads. */
 @SuppressLint("UseKtx") // An upload requires a confirmed durable batch before dispatch.
 internal class SonaNetworkRelay private constructor(
-    private val context: Context,
+    context: Context,
     settings: NonSecretSettingsStore,
 ) {
+    private val connectivity by lazy { context.getSystemService(ConnectivityManager::class.java) }
     // Failure to open the optional queue must not terminate the playback/application process.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, _ -> })
     private val routing = settings.settings.map {
@@ -166,7 +167,7 @@ internal class SonaNetworkRelay private constructor(
     }
 
     fun failed(owner: String, stage: SonaStage, error: IOException) {
-        val offline = runCatching { context.getSystemService(ConnectivityManager::class.java)?.activeNetwork == null }.getOrDefault(false)
+        val offline = runCatching { connectivity?.activeNetwork == null }.getOrDefault(false)
         events.trySend(Observation.Failed(owner, System.currentTimeMillis() / 60_000L, stage, networkFailure(error, offline)))
     }
 

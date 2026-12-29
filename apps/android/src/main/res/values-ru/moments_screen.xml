@@ -15,7 +15,6 @@
     <string name="moments_missing">Исходной записи нет в этой медиатеке.</string>
     <string name="moments_preview_loading">Готовим отрывок…</string>
     <string name="moments_preview_position">Позиция · %1$s</string>
-    <string name="moments_stop_action">Остановить</string>
     <string name="moments_mode_action">Изменить плейлист и режим воспроизведения</string>
     <string name="moments_reorder">Изменить порядок</string>
     <string name="moments_drag">Переместить отрывок «%1$s», %2$s</string>

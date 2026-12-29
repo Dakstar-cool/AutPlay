@@ -29,6 +29,5 @@
     <string name="portable_account_recovery_trust">Откройте подключение к серверу и подтвердите доверенный сервер перед восстановлением.</string>
     <string name="portable_account_expired">Предыдущее подключение истекло и закрыто. Выберите доверенный сервер и войдите заново.</string>
     <string name="portable_account_pending">Подключение ещё не подтверждено. Повторите проверку, когда сервер будет доступен. Вводить адрес заново не нужно.</string>
-    <string name="portable_account_auth_failed">Проверьте ID и пароль. Если пароль ещё не задан, сначала настройте его в разделе «Аккаунт».</string>
     <string name="portable_account_operation_failed">Не удалось завершить операцию. Проверьте ID, пароль и подключение к серверу. Нельзя привязать аккаунт с другой идентичностью.</string>
 </resources>
