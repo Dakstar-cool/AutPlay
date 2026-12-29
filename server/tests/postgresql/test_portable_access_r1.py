@@ -171,24 +171,27 @@ def test_600_to_60_rebuilt_actual_auth_and_mounted_protected_api(grant: Grant) -
     assert binding_snapshot(grant.portable) == before
 
 
-@pytest.mark.parametrize(
-    "field", ["sub", "did", "sid", "jti", "iat", "nbf", "exp", "iss", "aud", "token_type"]
-)
 def test_same_valid_signature_wrong_original_tuple_cannot_enter_exception(
-    grant: Grant, field: str
+    grant: Grant, subtests: pytest.Subtests
 ) -> None:
     claims = grant.portable.legacy.access_tokens.decode(grant.token(), now=datetime.now(UTC))
-    value: Any = str(uuid4())
-    if field in {"iat", "nbf"}:
-        value = int(claims.issued_at.timestamp()) - 1
-    elif field == "exp":
-        value = int(claims.expires_at.timestamp()) + 1
-    reject_all(grant, mint(grant, **{field: value}))
+    before = binding_snapshot(grant.portable)
+    for field in ("sub", "did", "sid", "jti", "iat", "nbf", "exp", "iss", "aud", "token_type"):
+        with subtests.test(field=field):
+            value: Any = str(uuid4())
+            if field in {"iat", "nbf"}:
+                value = int(claims.issued_at.timestamp()) - 1
+            elif field == "exp":
+                value = int(claims.expires_at.timestamp()) + 1
+            reject_all(grant, mint(grant, **{field: value}))
+        assert binding_snapshot(grant.portable) == before, field
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
+def test_generic_rejections_never_read_a_portable_receipt(
+    grant: Grant, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
+    before = binding_snapshot(grant.portable)
+    for case in (
         "malformed",
         "signature",
         "expired",
@@ -197,11 +200,13 @@ def test_same_valid_signature_wrong_original_tuple_cannot_enter_exception(
         "uuid_alias",
         "over_900",
         "zero",
-    ],
-)
-def test_generic_rejections_never_read_a_portable_receipt(
-    grant: Grant, case: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+    ):
+        with subtests.test(case=case), monkeypatch.context() as patch:
+            _check_generic_rejection(grant, case, patch)
+        assert binding_snapshot(grant.portable) == before, case
+
+
+def _check_generic_rejection(grant: Grant, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     claims = grant.portable.legacy.access_tokens.decode(grant.token(), now=datetime.now(UTC))
     issued = int(claims.issued_at.timestamp())
     if case == "malformed":

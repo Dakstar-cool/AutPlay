@@ -4,7 +4,7 @@
 
 | Workflow | Trigger | Gate or artifact |
 | --- | --- | --- |
-| `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across six parallel jobs, each with disposable PostgreSQL cleanup |
+| `ci-server.yml` | Pull request, `master`, manual, weekly cold run | Full server suite across eight parallel jobs, each with disposable PostgreSQL cleanup |
 | `ci-android.yml` | Pull request, `master`, manual | Two parallel Android builds, lint, shared and app JVM tests, three APK variants, and seven-day build evidence |
 | `ci-android-connected.yml` | Manual, twice-weekly schedule | Full connected suite and process-death checks on API 26, gapless audio on API 33, seven-day test evidence |
 | `ci-acquisition.yml` | Pull request, `master`, manual | Acquisition dependency lock, static checks and Linux tests |
@@ -12,18 +12,21 @@
 | `ci-training.yml` | Pull request, `master`, manual | Sona training dependencies, static checks and tests in the Linux CUDA environment without hardware claims |
 | `release-candidate.yml` | Version tag or manual selection of an existing tag | Unsigned APK, CPU Docker image archive, commit/artifact-bound release-audit package and SHA-256 manifest retained for 14 days |
 
-`Server / Linux` requires all six server jobs to pass. Each job runs its cases serially against
+`Server / Linux` requires all eight server jobs to pass. Each job runs its cases serially against
 its own disposable PostgreSQL instance and reports its 25 slowest test phases.
 [The test selector](../../server/tests/conftest.py) assigns each file to exactly one job.
+All jobs collect the full suite with the same Python packages. Only `core` installs Chromium.
 
 | Job | Checks |
 | --- | --- |
 | `core` | Contract and release tests, server static checks, browser tests and all remaining server cases |
-| `access` | `test_device_admission_v2.py`, portable accounts, public access, media sources, resources and Vault |
+| `access` | `test_device_admission_v2.py`, portable accounts and public access |
 | `device` | Remaining device tests, including admission migrations and device portability |
 | `self` | Device self-pairing and recovery |
-| `sync` | Remaining sync binding tests, including concurrency and history validation |
-| `history` | Base sync binding, protocol and deletion history tests |
+| `sync` | Base sync binding, protocol and history validation |
+| `history` | Sync binding deletion history |
+| `media` | PostgreSQL tests for catalog, discovery, dispatch, ingest, internet, media sources, metadata, providers, resources, tracks, uploads and Vault |
+| `concurrency` | Sync binding concurrency and device self-pairing authority rechecks |
 
 `Android host / Linux` requires both Android builds. The `debug` job runs the shared JVM
 tests, Android lint and unit tests, then assembles the debug APK. The `release` job builds
@@ -45,9 +48,9 @@ full selected suites in one invocation. To reproduce a single Android job, use
 ### Reusing checks for delivery
 
 Tag delivery and manual delivery use the verified tag commit from `git rev-parse HEAD`.
-After a push to `master`, wait for all thirteen jobs to finish before tagging. The
+After a push to `master`, wait for all fifteen jobs to finish before tagging. The
 [CI verifier](../../scripts/candidate_ci.py) checks GitHub Actions for that exact SHA and
-repository. It requires all six server shards and both Android builds, both aggregate results,
+repository. It requires all eight server shards and both Android builds, both aggregate results,
 acquisition, GPU static and SONA training. Each workflow must have a single successful push run with its
 complete job set and successful test steps. The verifier checks the run IDs and attempt numbers
 again after reading the jobs and logs the accepted attempts.

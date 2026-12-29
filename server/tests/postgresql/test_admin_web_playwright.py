@@ -133,6 +133,12 @@ def _screenshot(page: Page, name: str) -> str:
     return path.name
 
 
+def _refresh_health(page: Page, base_url: str) -> None:
+    with page.expect_response(f"{base_url}/admin/?lang=en&fragment=health") as refresh:
+        page.clock.run_for(10_000)
+    assert refresh.value.status == 200
+
+
 def test_admin_ssr_browser_qualification_real_postgresql(
     database_connection: Connection[Any],
     database_url: str,
@@ -243,7 +249,10 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                 viewport={"width": 1440, "height": 1000}, extra_http_headers={"Origin": base_url}
             )
             page = context.new_page()
-            login = page.goto(f"{base_url}/admin/login", wait_until="networkidle")
+            # Start each poll only after its PostgreSQL changes are committed.
+            page.clock.install(time=now - timedelta(minutes=1))
+            page.clock.pause_at(now)
+            login = page.goto(f"{base_url}/admin/login")
             assert login is not None and login.status == 200
             for header in _SECURITY_HEADERS:
                 assert header in login.headers
@@ -341,7 +350,8 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                 encoding="utf-8",
             )
             summary = queue.locator("summary")
-            expect(summary).to_have_text("Oldest jobs", timeout=25_000)
+            _refresh_health(page, base_url)
+            expect(summary).to_have_text("Oldest jobs")
             queue_counts = queue.locator(":scope > .health-metrics dd")
             expect(queue_counts).to_have_text(["5", "1", "1"])
             jobs = queue.locator(".queue-job-list > li")
@@ -360,7 +370,9 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                     .where(JobRow.user_id == example_id, JobRow.job_type == "library.import")
                     .values(attempt_count=3)
                 )
-            expect(jobs.first.locator("dd").last).to_have_text("3", timeout=25_000)
+            _refresh_health(page, base_url)
+            expect(jobs.first.locator("dd").last).to_have_text("3")
+            page.clock.resume()
             expect(queue.locator("details")).to_have_attribute("open", "")
             expect(summary).to_be_focused()
             expect(backup.locator("time")).to_have_attribute("datetime", successful_at.isoformat())
@@ -386,7 +398,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                     select(AuditEventRow).where(AuditEventRow.target_id == queued_job)
                 )
                 assert recorded is not None and recorded.action == "web.waiting_job_cancelled"
-            page.goto(f"{base_url}/admin/?lang=ru", wait_until="networkidle")
+            page.goto(f"{base_url}/admin/?lang=ru")
             assert backup.get_by_text("Последний успешный бэкап").is_visible()
             screenshots.append(_screenshot(page, "desktop-dashboard-ru.png"))
             page.set_viewport_size({"width": 390, "height": 844})
@@ -395,7 +407,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             screenshots.append(_screenshot(page, "mobile-dashboard-ru.png"))
             page.set_viewport_size({"width": 1440, "height": 1000})
-            page.goto(f"{base_url}/admin/?lang=en", wait_until="networkidle")
+            page.goto(f"{base_url}/admin/?lang=en")
 
             theme = page.get_by_role("button", name="Light theme")
             theme.click()
@@ -413,13 +425,13 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             assert page.get_by_text("1 / 5", exact=True).is_visible()
             screenshots.append(_screenshot(page, "desktop-user-en-light.png"))
             theme.click()
-            page.goto(f"{base_url}/admin/users/{example_id}?lang=ru", wait_until="networkidle")
+            page.goto(f"{base_url}/admin/users/{example_id}?lang=ru")
             screenshots.append(_screenshot(page, "desktop-user-ru.png"))
             page.set_viewport_size({"width": 390, "height": 844})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             screenshots.append(_screenshot(page, "mobile-user-ru.png"))
             page.set_viewport_size({"width": 1440, "height": 1000})
-            page.goto(f"{base_url}/admin/users/{example_id}?lang=en", wait_until="networkidle")
+            page.goto(f"{base_url}/admin/users/{example_id}?lang=en")
             page.get_by_role("link", name="Suspend account").click()
             page.get_by_role("button", name="Confirm").click()
             page.wait_for_url(f"{base_url}/admin/users/{example_id}?lang=en")
@@ -437,9 +449,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
             assert page.get_by_role("link", name="Disable account").count() == 0
 
             for surface in _SURFACES:
-                response = page.goto(
-                    f"{base_url}/admin/{surface}?lang=en", wait_until="networkidle"
-                )
+                response = page.goto(f"{base_url}/admin/{surface}?lang=en")
                 assert response is not None and response.status == 200
                 for header in _SECURITY_HEADERS:
                     assert header in response.headers
@@ -451,7 +461,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
                     screenshots.append(_screenshot(page, f"desktop-{surface}-en.png"))
 
             page.set_viewport_size({"width": 820, "height": 1180})
-            response = page.goto(f"{base_url}/admin/devices?lang=ru", wait_until="networkidle")
+            response = page.goto(f"{base_url}/admin/devices?lang=ru")
             assert response is not None and response.status == 200
             assert page.locator("html").get_attribute("lang") == "ru"
             _assert_semantics(page, require_table=True)
@@ -462,7 +472,7 @@ def test_admin_ssr_browser_qualification_real_postgresql(
 
             page.set_viewport_size({"width": 390, "height": 844})
             page.emulate_media(color_scheme="dark", reduced_motion="reduce")
-            response = page.goto(f"{base_url}/admin/sessions?lang=ru", wait_until="networkidle")
+            response = page.goto(f"{base_url}/admin/sessions?lang=ru")
             assert response is not None and response.status == 200
             _assert_semantics(page, require_table=True)
             assert page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")

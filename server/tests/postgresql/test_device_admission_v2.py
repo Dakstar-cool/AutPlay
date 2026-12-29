@@ -475,25 +475,11 @@ def test_actual_http_m6_review_sas_approval_and_both_issuers(
         "trusted.exchange",
     ],
 )
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("expected_server_instance_id", str(UUID(int=71))),
-        ("expected_identity_epoch", 77),
-        ("expected_identity_thumbprint_sha256", "ab" * 32),
-        ("expected_api_origin", "https://wrong.test"),
-        ("expected_stream_origin", "https://wrong-stream.test"),
-        ("contract_version", "v1"),
-        ("schema_version", 1),
-        ("platform", "OTHER"),
-    ],
-)
 def test_each_operation_rejects_resigned_trust_version_platform_tamper(
     admission_v2: AdmissionHarness,
     database_connection: Connection[Any],
     operation: str,
-    field: str,
-    value: Any,
+    subtests: pytest.Subtests,
 ) -> None:
     h = admission_v2
     a = h.submit()
@@ -536,11 +522,23 @@ def test_each_operation_rejects_resigned_trust_version_platform_tamper(
         body, key = h.submit_body()
         a.key = key
         invoke = h.service.admission_submit
-    body[field] = value
     before = snapshot(database_connection)
-    with pytest.raises(FAILURES):
-        invoke(proof(body, a.key, operation))
-    assert snapshot(database_connection) == before
+    for field, value in (
+        ("expected_server_instance_id", str(UUID(int=71))),
+        ("expected_identity_epoch", 77),
+        ("expected_identity_thumbprint_sha256", "ab" * 32),
+        ("expected_api_origin", "https://wrong.test"),
+        ("expected_stream_origin", "https://wrong-stream.test"),
+        ("contract_version", "v1"),
+        ("schema_version", 1),
+        ("platform", "OTHER"),
+    ):
+        with subtests.test(field=field, value=value):
+            raw = proof({**body, field: value}, a.key, operation)
+            with pytest.raises(FAILURES):
+                invoke(raw)
+        # Each invocation owns its transaction. Stop if a rejection leaked a write.
+        assert snapshot(database_connection) == before, field
 
 
 def reservation_candidate(

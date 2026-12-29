@@ -16,6 +16,8 @@ REQUIRED: dict[str, dict[str, tuple[str, ...]]] = {
         "Server tests / Linux / self": ("Run server checks for this shard",),
         "Server tests / Linux / sync": ("Run server checks for this shard",),
         "Server tests / Linux / history": ("Run server checks for this shard",),
+        "Server tests / Linux / media": ("Run server checks for this shard",),
+        "Server tests / Linux / concurrency": ("Run server checks for this shard",),
         "Server / Linux": ("Require all server shards to pass",),
     },
     "ci-android.yml": {
