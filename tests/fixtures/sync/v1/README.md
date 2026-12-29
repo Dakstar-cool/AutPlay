@@ -14,7 +14,7 @@ rejection and RFC 8785 hash outcomes. P07-P09 implementations consume these
 cases; P11 preserves the request/rank/recording contract when candidate
 generators change.
 
-## Verifying 1.1.10 behavior
+## Verifying 1.1.11 behavior
 
 Run `uv run --frozen pytest tests/contract/test_sync_contract_v1.py` from
 the repository root to check the wire examples. The

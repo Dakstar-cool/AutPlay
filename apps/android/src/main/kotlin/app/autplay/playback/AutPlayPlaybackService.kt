@@ -2380,7 +2380,7 @@ class AutPlayPlaybackService : MediaSessionService() {
             }
             val result = if (binding != null && app.autplay.waveVaultAvailable(applicationContext)) {
                 persistence.prepareWaveContinuation(queue, binding)?.let { request ->
-                    PersonalWaveFetch.load(continuation = true) {
+                    PersonalWaveFetch.load(continuation = true, unfamiliarOnly = request.session.unfamiliarOnly) {
                         AutPlayRuntime.serverFeatures(applicationContext, binding)
                             .continueWave(request.session, request.excludedRecordingIds)
                     }

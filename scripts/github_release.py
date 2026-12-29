@@ -15,7 +15,9 @@ from typing import Any
 REPO = os.environ.get("GITHUB_REPOSITORY", "Dakstar-cool/AutPlay")
 SERVER_LABEL = "Серверный пакет Sona для Linux x86-64"
 FIELDS = "databaseId,tagName,isDraft,isPrerelease,body,assets"
-ANDROID_SONA_RELEASES = frozenset({"v1.1.5", "v1.1.6", "v1.1.7", "v1.1.8", "v1.1.9", "v1.1.10"})
+ANDROID_SONA_RELEASES = frozenset(
+    {"v1.1.5", "v1.1.6", "v1.1.7", "v1.1.8", "v1.1.9", "v1.1.10", "v1.1.11"}
+)
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\Z")
 
 

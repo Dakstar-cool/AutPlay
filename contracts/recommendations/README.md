@@ -18,14 +18,17 @@ The user accepted the contract and ADR-048 on 2026-09-03. Its status is
 `ACCEPTED_RUNTIME_NOT_IMPLEMENTED`: acceptance freezes the contract but does not implement runtime
 behavior. R1B must use a new immutable policy/pipeline identity and cannot start automatically.
 
-## Serving policy in AutPlay 1.1.10
+## Serving policy in AutPlay 1.1.11
 
 For My Wave, use the [CPU 10 policy and input schema 11](../../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#personal-wave-in-1110).
 The schema number identifies the server snapshot used to replay a ranking.
 The v1 documents in this directory keep their original R1A meaning.
+The [large-library fix](../../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#large-libraries-in-1111)
+changes how Sona retrieves album information while keeping the same ranking inputs.
 
 The online [unfamiliar-only filter](../../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#unfamiliar-tracks-in-my-wave)
 requires a positive QA167 match and excludes prior listens, skips and ratings.
 An empty result preserves the current queue. Ordinary recommendations can
-still run when the audio index is unavailable. Use Android 1.1.10 to read new
-offline packs containing contribution ranks above 1,000.
+still run when the audio index is unavailable. Use Android 1.1.11 to read new
+offline packs containing contribution ranks above 1,000. The public 1.1.9
+client may reject these packs.

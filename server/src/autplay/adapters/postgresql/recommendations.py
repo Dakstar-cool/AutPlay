@@ -1284,16 +1284,18 @@ owner_refs AS MATERIALIZED (
 
 # Restrict only the candidate pool. The owner's full signals still define QA167
 # centres and related likes, and they stay independent of the current queue.
+# Compute the eligible set once. EXCEPT also handles unresolved history (NULL).
+# IS TRUE keeps membership as a predicate: a semi join may otherwise rescan
+# the entire profile per candidate when live recordings are underestimated.
 _UNFAMILIAR_POOL = (
     _FAMILIAR_RECORDINGS
     + _BALANCED_POOL_PREFIX
     + """
       AND d.preference='NEUTRAL'
-      AND NOT EXISTS (SELECT FROM familiar WHERE familiar.recording_id=d.recording_id)
-      AND d.recording_id IN (
+      AND (d.recording_id IN (
 """
     + PROFILE_RECORDINGS_SQL
-    + "))"
+    + " EXCEPT SELECT recording_id FROM familiar)) IS TRUE)"
     + RELEASE_ROTATION_INPUTS
     + LIKED_ROUNDS
 )
