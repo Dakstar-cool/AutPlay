@@ -25,13 +25,30 @@ A failed or empty request leaves the current
 queue intact. The chip never takes a preloaded ordinary ranking, samples random
 library tracks or recycles earlier songs to fill an empty page.
 
+## Large libraries in 1.1.11
+
+Sona now looks up the latest catalog edition for each candidate by recording ID.
+When the catalog and track metadata leave the edition unknown, the
+[rotation query](../../server/src/autplay/adapters/postgresql/recommendation_rotation.py)
+can reuse one lookup table of the owner's unambiguous direct downloads. This
+avoids repeated scans that could cause recommendation requests to time out.
+For Unfamiliar, Sona selects the active audio profile once per query and
+subtracts known recordings before sampling. The ranking policy and stored
+snapshot format remain the same as in 1.1.10.
+
+On a large library, check both the first page and a refill. Android 1.1.11
+allows up to 15 seconds for Unfamiliar. Ordinary requests and background
+preparation retain their 4-second deadline. Cancelling either request should
+stop it immediately and preserve the queue.
+
 ## Personal Wave in 1.1.10
 
 New requests use input schema 11 (`audio_similarity_v11`) with `cpu-baseline:10`.
 The change takes effect when Sona builds the next input. No data migration,
 retraining, library reset or change to the public pack format is required.
 Existing queues and packs retain their original order until replaced.
-Use the 1.1.10 Android reader for new offline packs. Older clients may reject
+Use Android 1.1.11 for new offline packs. The 1.1.10 acceptance build also
+supports these packs. Clients on 1.1.9 may reject
 candidate contribution ranks 1,001–1,024. The page size limit is unchanged.
 
 - Portable playback outcomes (`COMPLETE` and `SKIP`) no longer set or clear

@@ -9,23 +9,38 @@ import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AndroidUpdatePromptTest {
-    private val release = Json.parseToJsonElement("""
+    private val release = stableRelease("1.0.20")
+
+    private fun stableRelease(version: String) = Json.parseToJsonElement("""
             {
-              "tag_name": "v1.0.20",
+              "tag_name": "v$version",
               "draft": false,
               "prerelease": false,
               "assets": [{
-                "name": "autplay-1.0.20-production.apk",
+                "name": "autplay-$version-production.apk",
                 "state": "uploaded",
                 "size": 1000,
                 "digest": "sha256:${"a".repeat(64)}",
-                "browser_download_url": "https://github.com/Dakstar-cool/AutPlay/releases/download/v1.0.20/autplay-1.0.20-production.apk"
+                "browser_download_url": "https://github.com/Dakstar-cool/AutPlay/releases/download/v$version/autplay-$version-production.apk"
+              }, {
+                "name": "autplay-server-v$version.docker.tar.gz",
+                "state": "uploaded"
               }]
             }
         """.trimIndent()).jsonObject
+
+    @Test fun offersCurrentProductionApkToBothRecentStableVersions() {
+        val latest = stableRelease(BuildConfig.VERSION_NAME)
+        for ((installed, code) in listOf("1.1.9" to 58, "1.1.10" to 59)) {
+            assertTrue(BuildConfig.VERSION_CODE > code)
+            assertEquals(BuildConfig.VERSION_NAME, androidUpdateFromLatestRelease(latest, installed)?.version)
+        }
+        assertNull(androidUpdateFromLatestRelease(latest, BuildConfig.VERSION_NAME))
+    }
 
     @Test fun requiresAStableNewerVersionAndItsExactProductionInstaller() {
         assertEquals("1.0.20", androidUpdateFromLatestRelease(release, "1.0.19")?.version)

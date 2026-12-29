@@ -3,6 +3,10 @@
 # Use the existing catalogue edition first. Consult only the owner's direct,
 # completed download links for the missing keys. Seeing an already available
 # recording while browsing an edition is insufficient evidence of membership.
+# PostgreSQL can estimate just one row for the filtered pool. In that case
+# joining two grouped relations repeats the full edition scans per recording.
+# Look up the latest edition via ix_release_track_recording and only build
+# the owner's direct-download map once, on first use of the fallback.
 RELEASE_ROTATION_INPUTS = """
 , download_items AS MATERIALIZED (
     SELECT item->>'operator_ref' AS ref, item->>'acquisition' AS acquisition,
@@ -35,28 +39,29 @@ RELEASE_ROTATION_INPUTS = """
     SELECT ref_id, min(edition::uuid::text) AS mbid
     FROM direct_editions WHERE ref_id IS NOT NULL AND pg_input_is_valid(edition,'uuid')
     GROUP BY ref_id HAVING count(DISTINCT edition::uuid)=1
-), catalog_editions AS (
-    SELECT DISTINCT ON (rt.recording_id) rt.recording_id, rel.release_id
-    FROM catalog.release_track rt
-    JOIN catalog.medium medium ON medium.medium_id=rt.medium_id
-    JOIN catalog.release rel ON rel.release_id=medium.release_id
-    JOIN pool p ON p.recording_id=rt.recording_id
-    WHERE rt.deleted_at IS NULL AND medium.deleted_at IS NULL AND rel.deleted_at IS NULL
-    ORDER BY rt.recording_id, rel.release_date DESC NULLS LAST, rel.release_id
 ), rotation_inputs AS (
     SELECT p.*, coalesce(ed.release_id::text,
            CASE WHEN pg_input_is_valid(m.document#>>'{fields,mb_release_id}','uuid')
                 THEN 'mb:' || (m.document#>>'{fields,mb_release_id}')::uuid::text
                 WHEN m.document#>>'{provenance,album,source}' IS DISTINCT FROM 'USER'
                  AND m.document#>>'{provenance,mb_release_id,source}' IS DISTINCT FROM 'USER'
-                THEN 'mb:' || direct.mbid END) AS rotation_release
+                THEN 'mb:' || ((SELECT jsonb_object_agg(ref_id, mbid) FROM unambiguous)
+                               ->> owned.user_track_ref_id::text) END) AS rotation_release
     FROM pool p
-    LEFT JOIN catalog_editions ed USING(recording_id)
+    LEFT JOIN LATERAL (
+        SELECT rel.release_id
+        FROM catalog.release_track rt
+        JOIN catalog.medium medium ON medium.medium_id=rt.medium_id
+        JOIN catalog.release rel ON rel.release_id=medium.release_id
+        WHERE rt.recording_id=p.recording_id AND rt.deleted_at IS NULL
+          AND medium.deleted_at IS NULL AND rel.deleted_at IS NULL
+        ORDER BY rel.release_date DESC NULLS LAST, rel.release_id
+        LIMIT 1
+    ) ed ON true
     LEFT JOIN library.user_track_ref owned ON owned.user_track_ref_id=p.user_track_ref_id
       AND owned.user_id=:user_id AND owned.deleted_at IS NULL
       AND owned.recording_id=p.recording_id AND owned.resolution_status='RESOLVED'
     LEFT JOIN library.track_metadata m ON m.user_track_ref_id=owned.user_track_ref_id
-    LEFT JOIN unambiguous direct ON direct.ref_id=owned.user_track_ref_id
 )
 """
 

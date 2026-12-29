@@ -77,12 +77,16 @@ def _installed(session: Session) -> bool:
 
 # Same Vault authority as QA167 tag publication. Pin the active entry as well as
 # its reference: removing and re-adding a track cannot resurrect the old vector.
+# Join on the unique variant key. Keep the recording match as a separate
+# fail-closed check: estimating both correlated IDs as independent join keys
+# produces a one-row estimate even for a library of thousands of songs.
 _AUDIO = """
     FROM library.user_track_ref u
     JOIN library.library_entry l USING(user_id,user_track_ref_id)
     JOIN account.user_account a USING(user_id)
     JOIN vault.recording_canonical_variant c USING(recording_id)
-    JOIN vault.audio_variant v USING(recording_id,audio_variant_id)
+    JOIN vault.audio_variant v ON v.audio_variant_id=c.audio_variant_id
+                              AND coalesce(v.recording_id=c.recording_id,false)
     JOIN vault.vault_object o USING(vault_object_id)
     JOIN catalog.recording r ON r.recording_id=u.recording_id
     LEFT JOIN library.track_metadata m ON m.user_track_ref_id=u.user_track_ref_id

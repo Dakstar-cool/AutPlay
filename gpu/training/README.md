@@ -1,5 +1,18 @@
 # AutPlay Sona-Lite training
 
+## Evaluating a candidate against Sona 1.1.11
+
+New My Wave requests use [CPU 10 with input schema 11](../../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#personal-wave-in-1110).
+The training bundle retains its own frozen teacher identity. Keep it unchanged
+when evaluating a new serving baseline.
+
+Use the [R15 procedure](../../docs/development/R15_EVALUATION.md) to separate
+CPU 9 and CPU 10 comparisons even when both use schema 11. Check
+`cpu10_snapshot11_count` and `cpu10_snapshot11_closed_test_windows` before
+drawing conclusions from the evaluation period. The
+[shadow endpoint](../README.md#sona-lite-shadow-endpoint) handles inference.
+The [QA167 index](../../docs/operations/QA167_VAULT.md) is maintained separately.
+
 This uv project is the training-only boundary for the learned Semantic-ID tokenizer, shared
 encoder/decoder/ranker and deterministic ONNX export. It is not installed in the CPU server or the
 runtime-only GPU worker image.

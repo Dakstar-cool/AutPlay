@@ -6,7 +6,8 @@ name. A newer date does not automatically make a report authoritative for a diff
 ## Current entry points
 
 - The [latest stable release](https://github.com/Dakstar-cool/AutPlay/releases/latest) lists the available Android APK and Sona server package.
-- [AutPlay 1.1.10](RELEASE_NOTES_1.1.10.md) covers unfamiliar tracks in My Wave, Vault search, Moments, device access, Sona diagnostics and download limits. [Upgrade from 1.1.9 and recovery](../operations/CI_RELEASE.md#upgrading-from-119-to-1110).
+- [AutPlay 1.1.11](RELEASE_NOTES_1.1.11.md) covers unfamiliar tracks in My Wave, automatic Vault search, the Moments editor, device access and a fix for recommendation timeouts in large libraries. See the [Sona connection history and game mode](RELEASE_NOTES_1.1.11.md#для-владельцев-sona), [fixes](RELEASE_NOTES_1.1.11.md#исправления) and [upgrade from 1.1.9 or 1.1.10](../operations/CI_RELEASE.md#upgrade-1111).
+- [AutPlay 1.1.10](RELEASE_NOTES_1.1.10.md) was an acceptance build. The [source tag](https://github.com/Dakstar-cool/AutPlay/tree/v1.1.10) is preserved. No GitHub Release was published for this version.
 - [AutPlay 1.1.9](RELEASE_NOTES_1.1.9.md) includes [Galaxy M52 screenshots](RELEASE_NOTES_1.1.9.md#новый-интерфейс-пульс) and covers the Pulse interface, Voice, Moments, network audio quality, discovery, subscriptions, Sona and fixes since 1.1.7. [Direct upgrade and recovery](../operations/CI_RELEASE.md#rehearsing-the-119-upgrade-and-recovery).
 - [AutPlay 1.1.7](RELEASE_NOTES_1.1.7.md) is the starting point for the direct upgrade to 1.1.9.
 - [AutPlay 1.1.6](RELEASE_NOTES_1.1.6.md) covers the Android player, library and rooms and the corresponding Sona changes. [Plan and device checks](../design/explorations/AutPlay_1.1.6_Plan.md).

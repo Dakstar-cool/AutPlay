@@ -10,6 +10,7 @@ import app.autplay.application.library.YandexArtistResults
 import app.autplay.application.library.MusicShareLink
 import app.autplay.application.library.PlaylistImportFile
 import app.autplay.application.library.SharedPlaylist
+import app.autplay.application.recommendation.PersonalWaveFetch
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.application.recommendation.SharedWave
 import app.autplay.application.recommendation.SharedWaveLink
@@ -1297,6 +1298,10 @@ class ServerFeatureRepository(
             Request.Builder().url("$apiBaseUrl/recommendations")
                 .post(recommendationBody(limit, wave, excludedRecordingIds).toRequestBody(JSON_MEDIA_TYPE))
                 .build(),
+            // Let the wave deadline cover the full ranking request, including the first response byte.
+            requestClient = if (wave?.unfamiliarOnly == true) {
+                client.newBuilder().readTimeout(Duration.ofMillis(PersonalWaveFetch.UNFAMILIAR_TIMEOUT_MS)).build()
+            } else client,
         ).jsonObject
         if (wave != null) {
             if (wave.unfamiliarOnly) {

@@ -26,3 +26,14 @@ The Python implementations run automatically when the module is absent.
 Tests that compare both implementations require the module and skip without
 it. A broken or incompatible installation fails on import. Rebuild the wheel
 after changing the Rust interface.
+
+## Recording checks during Vault recovery
+
+The [1.1.11 recovery tool](../../recover_vault.py) calls the server's
+[recording comparison](../../../server/src/autplay/domain/recording_upgrade.py)
+when checking an existing file against eligible recordings. The extension
+can accelerate fingerprint alignment. The server still checks the receipt,
+the recording version and the duration before accepting a match.
+[Vault recovery](../../../docs/operations/VAULT_RECOVERY.md) starts in
+read-only mode and leaves ambiguous versions for review. QA167 similarity
+scores are never used as recording identifiers.

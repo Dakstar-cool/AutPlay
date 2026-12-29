@@ -1,6 +1,18 @@
 # Disposable PostgreSQL, CPU runtime and optional P12 GPU profile
 
-The [AutPlay 1.1.6 release notes](../../docs/release/RELEASE_NOTES_1.1.6.md) describe the Sona changes for this version. Use the [deployment guide](../../docs/operations/DEPLOYMENT.md) for a persistent installation.
+For Sona 1.1.11, begin with the [release notes](../../docs/release/RELEASE_NOTES_1.1.11.md)
+and the [upgrade from 1.1.9 or 1.1.10](../../docs/operations/CI_RELEASE.md#upgrade-1111).
+The release archive contains the CPU server image for Linux x86-64.
+Use the [deployment guide](../../docs/operations/DEPLOYMENT.md) for a persistent installation.
+
+| Component | Check before opening traffic |
+| --- | --- |
+| PostgreSQL and Vault | Rehearse a [verified restore](../../docs/operations/BACKUP_RESTORE.md#isolated-restore) and the [migration from 0099](../../server/migrations/README.md). Keep an existing `0100_diagnostic_history` database intact. |
+| API, Admin Web and Stream | Test My Wave with a large library and check playback with the earlier client. Keep [connection history](../../docs/operations/OBSERVABILITY.md#connection-history-in-1110) confined to the administrative API. |
+| Shared acquisition | Update the [agent, launcher, downloader image and bridge](../../docs/operations/SHARED_ACQUISITION.md#перед-обновлением) from the same commit. Preserve the existing queue and receipts. |
+| Optional GPU processes | Match the server revision and migration head. [QA167](../../docs/operations/QA167_VAULT.md) runs independently of the optional CLAP worker. |
+
+## Disposable development environment
 
 The base Compose file runs exactly one PostgreSQL 18 service with pgvector and publishes no host port. Its named volume is scoped by the Compose project and is intentionally disposable. `compose.test.yaml` is used only by the canonical check scripts: it assigns a random loopback-only host port so real migration, auth, job, and Vault crash/concurrency tests can connect, then the scripts remove the exact project container, network, and volume and verify that none remain.
 
@@ -20,25 +32,48 @@ owner-only (`0700`) and make the secrets readable by the non-root container UID 
 single-operator disposable host, `0444` inside that closed directory); production secret delivery
 remains a separate deployment decision.
 
-```text
-docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml --profile runtime up --build --wait
-docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml --profile runtime down --volumes
+From the repository root, validate the development configuration with
+the two file paths exported in the shell. Use a unique project name for each
+disposable environment. Set `COMPOSE_PROJECT_NAME` before running these commands.
+
+```sh
+docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml --profile runtime config --quiet
 ```
 
-To run a loaded release archive instead of rebuilding from the checkout, set the exact image tag
-and add `compose.release.yaml`. This overlay removes every server `build` section; `--no-build`
-fails closed if the loaded image is unavailable. The PostgreSQL and Vault volumes remain disposable
-and project-scoped. The override uses Compose `!reset` and therefore requires Docker Compose 2.24.4
-or newer:
+To build from source in that environment, start the API and Stream together
+with their database and initialization dependencies.
 
-```text
-docker load --input autplay-server-v0.4.0.docker.tar.gz
-AUTPLAY_SERVER_IMAGE=autplay-server:v0.4.0
-AUTPLAY_RUNTIME_AUTH_SECRET_FILE=<local secret file outside the repository>
-AUTPLAY_RUNTIME_PUBLIC_ACCESS_SOURCE_SECRET_FILE=<different local source-HMAC secret file>
-docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.release.yaml --profile runtime up --no-build --wait
-docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.release.yaml --profile runtime down --volumes
+```sh
+docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml --profile runtime up --build --wait api stream
 ```
+
+### Checking a release archive
+
+Verify the archive against the approved release record before loading it.
+Check that the tag is free on the test host. Use Compose 2.24.4 or newer for
+the release overlay. It removes the server build instructions.
+
+```sh
+docker load --input autplay-server-v1.1.11.docker.tar.gz
+export AUTPLAY_SERVER_IMAGE=autplay-server:v1.1.11
+docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.release.yaml --profile runtime config --quiet
+```
+
+The configuration check starts no containers. In a separate disposable project
+with the dependencies already loaded, start the API and Stream using the exact
+release image.
+
+```sh
+docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.release.yaml --profile runtime up --no-build --pull never --wait api stream
+```
+
+A clean database has no measured storage budget for the CPU worker.
+Use the [resource measurement guide](../../docs/operations/RESOURCE_MEASUREMENT.md)
+before starting it on a persistent host.
+
+Check the project name and ownership before cleaning up a disposable test.
+Removing volumes deletes the database and Vault data in them. Preserve all
+persistent volumes and any resources that predate the test.
 
 For the `v0.4.0` trusted-LAN development release, prefer the packaged server installer instead of
 assembling this command by hand. It verifies the image archive, platform, revision and exact image
@@ -48,7 +83,7 @@ applies `compose.release.yaml` last. See
 does not configure TLS, public exposure, backups or production credentials.
 
 For an explicitly trusted LAN, set `AUTPLAY_RUNTIME_BIND_HOST` to the laptop's concrete LAN IPv4
-address before running the same Compose command. Do not use `0.0.0.0`: binding a specific address
+address before starting the development runtime. Do not use `0.0.0.0`: binding a specific address
 keeps VPN and other host interfaces out of scope. Restrict the host firewall rule to the two
 published TCP ports and the local subnet. This development profile serves plain HTTP, so it must
 not be exposed to an untrusted Wi-Fi network or the public Internet; those topologies require the
@@ -142,7 +177,7 @@ AUTPLAY_RUNTIME_PROFILE_IDENTITY_KEY_FILE=<persistent local P-256 private-key PE
 AUTPLAY_MOBILE_BIND_HOST=<concrete trusted-LAN IPv4>
 AUTPLAY_MOBILE_API_PORT=18787
 AUTPLAY_MOBILE_STREAM_PORT=18788
-docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.admin-local.yaml --profile runtime up --build --wait
+docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml -f deploy/compose/compose.admin-local.yaml --profile runtime up --build --wait api stream mobile-api admin-init
 ```
 
 The overlay's one-shot `admin-init` process waits for the mobile API and initializes or verifies the
@@ -182,6 +217,12 @@ administrator session. The administrative API publication is always literal `127
 separate mobile API contains no administrative Web routes. Cleartext admin Web remains forbidden
 outside literal loopback.
 
+For 1.1.11, sign in as OWNER or ADMIN and open `/admin/connection-history`.
+Check the version filter with and without `X-AutPlay-Android-Version`. Confirm
+that the mobile API returns HTTP 404 for this page. The
+[diagnostics guide](../../docs/operations/OBSERVABILITY.md#connection-history-in-1110)
+explains how long the counters persist and when they appear.
+
 ### Optional Admin music acquisition control
 
 `compose.acquisition-control.yaml` adds `/admin/acquisition` for the standalone
@@ -218,7 +259,14 @@ Set at least one approved source explicitly before starting the agent:
 file where your download rights permit it.
 Unset source switches default to disabled in this agent.
 
-The 1.1.8 agent rotates the starting source across eligible providers for each track.
+For [game mode](../../tools/local_music_acquisition/NETWORK_BUDGET.md#управление-из-админки-sona),
+configure `ACQUISITION_NETWORK_BUDGET` on the host agent and select its `home`
+profile. The owner can request a temporary limit on the acquisition page.
+Confirm that the agent acknowledges the request before treating the timer as
+active. The agent and participating downloaders share the budget directory.
+The API uses the private control spool and needs no access to the budget database.
+
+The 1.1.11 agent rotates the starting source across eligible providers for each track.
 The first turn starts at Hitmo when enabled. Admin receives the base order. Set
 `ACQUISITION_SOURCE_ORDER=ordered` for fixed order. The independent search bar
 uses the private `search` subdirectory of the control root. Set
@@ -245,6 +293,17 @@ its current work. Use **Run pass** to continue pending work after a cooldown,
 and **Resume** to remove a pause before running it. Downloaded files remain
 outside the AutPlay library and Vault until a separate import.
 
+### Optional personal release metadata
+
+The [personal release watcher](../../docs/operations/ARTIST_RELEASES.md)
+runs in the continuous Vault bridge. To add Jamendo metadata, append
+[`compose.jamendo.yaml`](compose.jamendo.yaml) after the files defining
+`api` and `mobile-api`. Set `AUTPLAY_RUNTIME_JAMENDO_CLIENT_ID_FILE` to the
+absolute path of a private file outside the repository. The bridge needs its
+own `AUTPLAY_JAMENDO_CLIENT_ID_FILE` setting. The overlay grants no audio
+download rights. Follow the [metadata guide](../../docs/operations/METADATA_WORKER.md#personal-release-metadata)
+for the remaining sources.
+
 ### Optional discography sources for the personal Vault
 
 For a deployment with `api` and `mobile-api`, add `compose.catalogue-acquisition.yaml`
@@ -263,11 +322,12 @@ Internet lookup. Other accounts use the native path. The catalogue requires a fr
 heartbeat with integer version 1 for `catalogue_version`, `catalogue_execution_version`
 and `catalogue_cancel_version`. An older agent keeps the native path.
 
-Before switching 1.1.8 traffic, run `python -m autplay.entrypoints.check_acquisition_agent`
+Before switching 1.1.11 traffic, run `python -m autplay.entrypoints.check_acquisition_agent`
 in the candidate API environment with the existing control directory mounted. This
 read-only check fails for stale or incompatible agents and missing rollout sources.
-For 1.1.8 use `--require-round-robin --require-search-bar` and one `--require-source`
-for each of `zvyki`, `zvukofon`, `lightaudio` and `morsmusic`.
+For a rollout with rotation and search enabled, add `--require-round-robin`
+and `--require-search-bar`. Use one `--require-source` for each required
+additional provider from `zvyki`, `zvukofon`, `lightaudio` and `morsmusic`.
 Add `--require-yandex` for optional Yandex access. A successful check
 establishes protocol support. Verify cancellation and replay with a fixture as well.
 For phone, playlist and release jobs, see the [shared acquisition rollout](../../docs/operations/SHARED_ACQUISITION.md).
@@ -276,7 +336,7 @@ on the host agent for sources covered by the operator's permissions. The preflig
 requires the owner UUID, shared protocol and all five source authorizations. The API
 does not maintain per-track grants for this queue.
 
-Update the agent package, queue launcher and downloader image before enabling the overlay.
+Update the agent package, queue launcher, downloader image and Vault bridge before enabling the overlay.
 The operator retains the existing controls for provider enablement and credential files.
 Yandex requires its configured token. The API receives access to the private spool only.
 

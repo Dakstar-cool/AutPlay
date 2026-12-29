@@ -4,6 +4,7 @@ import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.server.ServerRecommendationResult
 import app.autplay.data.security.SessionRequiredException
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Failure of the ranking service alone does not revoke access to the owner's Vault. */
@@ -14,14 +15,20 @@ internal class PersonalWaveFetch private constructor(
     fun useVault(connected: Boolean): Boolean = connected && allowVault
 
     companion object {
+        const val UNFAMILIAR_TIMEOUT_MS = 15_000L
+        private const val DEFAULT_TIMEOUT_MS = 4_000L
         val local = PersonalWaveFetch(null, false)
         private val unavailable = PersonalWaveFetch(null, true)
 
         suspend fun load(
             continuation: Boolean = false,
+            unfamiliarOnly: Boolean = false,
             fetch: suspend () -> ServerRecommendationResult,
         ): PersonalWaveFetch = try {
-            PersonalWaveFetch(withTimeoutOrNull(4_000) { fetch() }, true)
+            val timeout = if (unfamiliarOnly) UNFAMILIAR_TIMEOUT_MS else DEFAULT_TIMEOUT_MS
+            PersonalWaveFetch(withTimeoutOrNull(timeout) { fetch() }, true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: IOException) {
             unavailable
         } catch (_: SessionRequiredException) {

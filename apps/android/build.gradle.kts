@@ -118,8 +118,8 @@ android {
         buildConfigField("boolean", "COLD_STREAM_CONNECT", coldStreamConnect.toString())
         minSdk = 26
         targetSdk = 36
-        versionCode = 59
-        versionName = "1.1.10"
+        versionCode = 60
+        versionName = "1.1.11"
         val overlapPlaybackStartup = qaSideBySide && qaAppLinksHost == null &&
             providers.gradleProperty("autplay.coldPreparation").orNull == "overlap"
         buildConfigField("boolean", "OVERLAP_PLAYBACK_STARTUP", overlapPlaybackStartup.toString())

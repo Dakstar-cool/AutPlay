@@ -98,7 +98,9 @@ internal class PersonalWaveQueue(
         val result = when {
             mix != null -> PersonalWaveFetch.local
             slot != null -> slot.result.await()
-            online && binding != null -> PersonalWaveFetch.load { fetch(binding, wave) }
+            online && binding != null -> PersonalWaveFetch.load(unfamiliarOnly = wave.unfamiliarOnly) {
+                fetch(binding, wave)
+            }
             else -> PersonalWaveFetch.local
         }
         // An ordinary pack or a library sample cannot prove a QA167 match.

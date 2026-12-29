@@ -15,7 +15,8 @@ SELECT coalesce(has_table_privilege(to_regclass('ml.qa167_vector'),'SELECT'),fal
 
 # Use one fitted space. Match the live owner entry, bytes, reference and
 # canonical variant before touching an embedding. Materialize only identifiers
-# for the full library. Computing the two sums is linear in the evidence size.
+# for the full library. Read the winning profile as a scalar subquery so that
+# even a low row estimate for live cannot repeat its aggregation per song.
 _LIVE_PROFILE_SQL = (
     "WITH visible AS MATERIALIZED ("
     + VISIBLE_AUDIO_SQL
@@ -36,7 +37,8 @@ _LIVE_PROFILE_SQL = (
 # Filter the discovery shortlist before sampling, without loading the embeddings.
 # A stale entry or a vector from a different space must not take a candidate slot.
 PROFILE_RECORDINGS_SQL = (
-    _LIVE_PROFILE_SQL + "SELECT recording_id FROM live JOIN profile USING(profile_sha256)"
+    _LIVE_PROFILE_SQL
+    + "SELECT recording_id FROM live WHERE profile_sha256=(SELECT profile_sha256 FROM profile)"
 )
 
 _SIMILARITY_SQL = (
@@ -45,7 +47,7 @@ _SIMILARITY_SQL = (
     SELECT l.*, l.recording_id=ANY(CAST(:likes AS uuid[])) AS liked,
            l.recording_id=ANY(CAST(:organic AS uuid[])) AS played,
            l.recording_id=ANY(CAST(:candidates AS uuid[])) AS candidate
-    FROM live l JOIN profile USING(profile_sha256)
+    FROM live l WHERE l.profile_sha256=(SELECT profile_sha256 FROM profile)
 ), vectors AS NOT MATERIALIZED (
     SELECT s.*, l2_normalize(v.embedding) AS unit
     FROM songs s CROSS JOIN LATERAL (

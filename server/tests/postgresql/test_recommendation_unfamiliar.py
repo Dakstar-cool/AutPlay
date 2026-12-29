@@ -207,6 +207,11 @@ def test_import_aliases_count_only_for_the_owner_and_yield_to_actual_recordings(
         s.add(UserTrackPreferenceRow(user_track_ref_id=alias(liked), preference="LIKED"))
         s.add(UserTrackPreferenceRow(user_track_ref_id=alias(rated), rating=4))
         s.add(UserTrackPreferenceRow(user_track_ref_id=alias(blocked), excluded_from_taste=True))
+        # A vote without any recording must not exclude the whole live profile.
+        unresolved = UserTrackRefRow(user_id=uid, raw_title="Unresolved")
+        s.add(unresolved)
+        s.flush()
+        s.add(UserTrackPreferenceRow(user_track_ref_id=unresolved.user_track_ref_id, rating=4))
         foreign = alias(fresh, other.user_id)
         s.add(UserTrackPreferenceRow(user_track_ref_id=foreign, preference="DISLIKED"))
         for ref_id, recording in ((alias(heard), None), (alias(fresh), actual)):

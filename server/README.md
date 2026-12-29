@@ -1,19 +1,48 @@
-# AutPlay CPU server foundation
+# Sona 1.1.11 for AutPlay
 
-For Sona 1.1.6, see the [release notes](../docs/release/RELEASE_NOTES_1.1.6.md), [metadata worker](../docs/operations/METADATA_WORKER.md) and [Wave room protocol and checks](../docs/development/WAVE_ROOMS.md).
+Sona runs the API, Vault audio streaming and background jobs on Linux x86-64.
+The [release notes](../docs/release/RELEASE_NOTES_1.1.11.md) describe the Android
+features that use these services. For a persistent installation, follow the
+[deployment guide](../docs/operations/DEPLOYMENT.md).
 
-## Foundation history
+## Upgrading from 1.1.9 or 1.1.10
 
-This directory contains the P01 package boundaries, P02 PostgreSQL persistence foundation, and P03 CPU-only runtime foundation. It includes typed SQLAlchemy 2 row mappings, Alembic revisions `0001` through `0010`, a FastAPI application factory, validated runtime settings, structured redacted logs/metrics, owner/device session services, and a PostgreSQL lease worker.
+Upgrade Sona before the Android app. Rehearse the
+[upgrade and recovery procedure](../docs/operations/CI_RELEASE.md#upgrade-1111)
+on an isolated copy. For 1.1.9, the [migration](migrations/README.md) advances
+PostgreSQL from `0099_portable_kinds` to `0100_diagnostic_history`. For 1.1.10,
+verify the existing 0100 head and retain its diagnostic data. Keep the existing
+server identity, the independent deletion and consent ledgers, and the matching
+database and Vault backup. Test playback and sync with the earlier client
+before updating Android. With a [large library](../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#large-libraries-in-1111),
+check that My Wave returns recommendations within the configured timeout.
 
-The physical contract remains `docs/design/AutPlay_PostgreSQL_Schema_v1.sql`, and P03 adds no migration: the single head is still `0010_indexes_privileges`. Runtime repositories reuse the existing `account.user_session` and `jobs.*` tables. Refresh bearer values are opaque and only their SHA-256 digests are persisted.
+## Processes and checks
 
-Installed console entrypoints are:
+| Command | What to check |
+| --- | --- |
+| `autplay-api` | `/health/ready` checks readiness. Keep Web Admin on the administrative API only. |
+| `autplay-stream` | Check `/health/live`, then request a byte range as the owner and verify denial for another account. |
+| `autplay-worker-cpu` | `--check-readiness` verifies the database, schema and applicable storage policy without polling for a job. |
+| `autplay-admin` | Use the [local owner and browser setup](../deploy/compose/README.md#optional-loopback-administrative-web) for first access. |
 
-- `autplay-api` for the API process; `--check-config` validates settings without listening;
-- `autplay-worker-cpu` for the CPU worker; `--check-readiness` verifies PostgreSQL and the exact migration head, while P03 registers no feature handlers by default;
-- `autplay-admin bootstrap-owner` for one-time, local owner/device/session bootstrap.
+The API, Stream and CPU worker each support `--check-config`. A valid configuration
+alone does not establish database readiness. The [Compose guide](../deploy/compose/README.md)
+covers the local profiles and optional processes. The [GPU worker](../gpu/README.md)
+has separate dependencies.
 
-The API exposes `/health/live`, `/health/ready`, `/metrics`, and the P03 device-session routes `/api/v1/auth/refresh`, `/api/v1/auth/logout`, `/api/v1/auth/logout-all`, and `/api/v1/devices/{device_id}/revoke`. Password verification uses an explicit Argon2id primitive, but password login is disabled because schema v1 has no approved credential-persistence contract. There is no public self-registration/bootstrap HTTP route, password-login route, email/OAuth provider, sync endpoint, matcher, Vault ingest, non-auth product feature endpoint, or GPU dependency in this phase.
+## Operating the service
 
-Use the canonical repository commands in the root [`README.md`](../README.md).
+- [Connection history](../docs/operations/OBSERVABILITY.md#connection-history-in-1110)
+  groups recent API requests and Android network failures by stage, version and outcome.
+- [My Wave](../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#personal-wave-in-1110)
+  uses CPU 10 and input schema 11. The unfamiliar-only filter requires a positive
+  match from the [QA167 audio index](../docs/operations/QA167_VAULT.md).
+- [Personal releases](../docs/operations/ARTIST_RELEASES.md) run in the continuous
+  Vault bridge when enabled. The [shared queue](../docs/operations/SHARED_ACQUISITION.md#перед-обновлением)
+  has its own agent, launcher and downloader image. Keep them on the same revision as Sona.
+- [Vault recovery](../docs/operations/VAULT_RECOVERY.md) starts with a read-only
+  comparison of recordings, local files and receipts.
+- [Session logout](../contracts/openapi/README.md#deferred-logout) covers pending
+  requests to a previous server. The [Wave room guide](../docs/development/WAVE_ROOMS.md)
+  covers shared playback and guest access.

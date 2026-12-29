@@ -94,6 +94,55 @@ def test_v8_owner_membership_reranking_and_v7_replay(
         engine.dispose()
 
 
+def test_edition_lookup_keeps_ties_and_direct_downloads_scoped_to_each_track(
+    database_connection: Connection[Any], database_url: str
+) -> None:
+    db = database_connection
+    owner, tracks, refs = _library(db, "catalogue", "download", "unknown")
+    direct = uuid4()
+    _order(db, owner, direct, refs["catalogue"], refs["download"])
+    first, second = sorted((uuid4(), uuid4()))
+    db.execute(
+        """
+        WITH album AS (
+            INSERT INTO catalog.release_group
+                (artist_credit_id, title, normalized_title, primary_type)
+            SELECT artist_credit_id, 'Album', 'album', 'ALBUM' FROM catalog.recording
+            WHERE recording_id=%s RETURNING release_group_id, artist_credit_id
+        ), editions AS (
+            INSERT INTO catalog.release (release_id, release_group_id, artist_credit_id,
+                                         title, release_date, date_precision)
+            SELECT id, release_group_id, artist_credit_id, 'Album', released, 'DAY'
+            FROM album CROSS JOIN (VALUES (%s, DATE '2024-01-01'), (%s, DATE '2024-01-01'),
+                                          (uuidv7(), DATE '2020-01-01')) v(id, released)
+            RETURNING release_id, artist_credit_id
+        ), media AS (
+            INSERT INTO catalog.medium (release_id, position)
+            SELECT release_id, 1 FROM editions RETURNING release_id, medium_id
+        )
+        INSERT INTO catalog.release_track
+            (medium_id, recording_id, artist_credit_id, sequence_no, title)
+        SELECT medium_id, %s, artist_credit_id, 1, 'Track'
+        FROM media JOIN editions USING (release_id)
+        """,
+        (tracks["catalogue"], second, first, tracks["catalogue"]),
+    )
+    db.commit()
+    engine = create_engine(database_url)
+    try:
+        runtime = SqlAlchemyRecommendationRuntime(
+            sessionmaker(engine), snapshot_policy_version="11"
+        )
+        snapshot = runtime.capture(owner, retained_until=datetime.now(UTC) + timedelta(days=1))
+        assert {t.recording_id: t.release_key for t in snapshot.tracks} == {
+            tracks["catalogue"]: str(first),
+            tracks["download"]: f"mb:{direct}",
+            tracks["unknown"]: None,
+        }
+    finally:
+        engine.dispose()
+
+
 def test_v8_seed_changes_first_probe_and_rotates_releases_before_second_cut(
     database_connection: Connection[Any], database_url: str
 ) -> None:

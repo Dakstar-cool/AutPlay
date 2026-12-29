@@ -198,6 +198,59 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
+<a id="upgrade-1111"></a>
+
+## Upgrading to 1.1.11
+
+The [1.1.11 release notes](../release/RELEASE_NOTES_1.1.11.md) cover changes since
+the public 1.1.9 release. Keep the 1.1.10 acceptance tag intact. It has no GitHub
+Release and is not an intermediate installation step.
+
+1. Verify the approved commit and the tree for `v1.1.11`. Check the applicable jobs
+   and their test steps against that revision's workflows. Verify the delivery archive,
+   Android signature, audit scope and expiry, image identity and operator kit for the
+   same revision. Repeat the checks for this release even if 1.1.10 passed a similar
+   test. Record the [target and approval](DEPLOYMENT.md), with separate evidence for
+   each baseline, artifact and device.
+2. Rehearse on an isolated copy. Pause intake, drain writers, retain the previous
+   installation and record the account, library, queue and Vault state. Back up
+   PostgreSQL and Vault as one generation and [verify restoration](BACKUP_RESTORE.md#isolated-restore).
+   Inspect the [full Alembic revision](../../server/migrations/README.md) with writers stopped.
+   - From 1.1.9, apply the [migration](../../server/migrations/versions/0100_diagnostic_history.py)
+     from `0099_portable_kinds` to `0100_diagnostic_history`. Verify the new diagnostic tables.
+   - From 1.1.10 on `0100_diagnostic_history`, keep the existing schema, connection
+     history and diagnostic receipts. Skip the migration. Stop on any other starting
+     revision or multiple heads.
+3. Confirm that `0100_diagnostic_history` is the only head. Compare state with the
+   baseline, then start the matching API, Admin Web, Stream and workers. With the
+   previous client, verify readiness, sync, authorized byte ranges and denial to
+   another account. Request My Wave from a large library, check that recommendations
+   arrive within the existing request deadline, then play and pause the selected track.
+   Check [connection history](OBSERVABILITY.md#connection-history-in-1110) with and
+   without the Android version header. Keep the page off the mobile API.
+4. For [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением), align the agent,
+   launcher, downloader image and Vault bridge with the release commit. Keep the queue,
+   receipts, source permissions, existing network budget and control directory. Confirm
+   one agent, a fresh heartbeat and a test job. On the [home profile](../../tools/local_music_acquisition/NETWORK_BUDGET.md#домашний-профиль-1110),
+   verify that game mode takes effect only after the agent acknowledges the request.
+5. Test the signed `app.autplay` build 60 under the agreed device conditions. Keep
+   installation and in-place upgrades separate. With the same signer, check
+   [Room 36 → 37](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/RoomUpgrade117Test.kt)
+   when upgrading from build 58. Old entries retain their order and have null
+   `queue_entry.wave_path` values. Build 59 already uses Room 37. Preserve its existing
+   entries and paths. Verify the profile, library, downloads, playback position and queue.
+   On a large library, check the first page and refill of Unfamiliar within 15 seconds
+   each. Confirm that ordinary ranking still uses the 4-second deadline.
+   Pause a large queue before first sound, then check resume, background playback,
+   restart and sync. Record any untested paths separately.
+
+On failure, freeze writes and establish whether a migration committed. Only return
+to the retained processes if their schema and data formats still match the target
+and no incompatible writes have occurred. A 1.1.9 image cannot serve schema 0100.
+After a committed migration, preserve the current generation and use a compatible
+forward fix. Never downgrade a live schema or clear Android data. Reopen intake in
+stages after target acceptance and operator approval.
+
 <a id="upgrade-1110"></a>
 
 ## Upgrading from 1.1.9 to 1.1.10
@@ -364,8 +417,8 @@ client. This guard only covers those data formats. It does not certify a rollbac
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. For `v1.1.10`, upload exactly
-`autplay-1.1.10-production.apk` and `autplay-server-v1.1.10.docker.tar.gz`.
+accompanies versions released on macOS. For `v1.1.11`, upload exactly
+`autplay-1.1.11-production.apk` and `autplay-server-v1.1.11.docker.tar.gz`.
 On hosts running shared acquisition, include the [acquisition agent, launcher and image
 in the same rollout](SHARED_ACQUISITION.md#перед-обновлением). Build them from the same
 source revision as Sona. The operator bundle stays private and is not a third release asset.
@@ -381,7 +434,9 @@ server download and links it separately in the release notes.
    or the CI artifacts.
 2. Create the draft with its user-facing notes and the exact approved source commit. For the Android
    update dialog, include a `## Что нового` or `## What's new` section with up to three short
-   bullets that describe the changes most useful to listeners. Push the approved version tag before
+   bullets that describe the changes most useful to listeners. List fixes in a separate
+   `## Исправления` section. Check links and screenshots against the revision containing
+   the published documentation. Keep the tag on the approved source commit. Push the version tag before
    publishing and pass the explicit paths to the verified packages. The command below uses the
    Android and Sona release set. Include the DMG path for versions released on macOS.
 

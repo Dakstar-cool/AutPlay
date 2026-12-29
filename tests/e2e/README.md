@@ -1,5 +1,23 @@
-# End-to-end tests
+# Android and Sona acceptance checks
 
-The [Android pairing harness](../../scripts/m5b_profile_pairing_e2e.py) runs a disposable Sona API and PostgreSQL database with a side-by-side Android installation. In 1.1.6 the device checks enrollment, sync, reconnecting from stored credentials, recovery after a fixture HTTP 503, room photo sharing and revocation. The one-time invitation travels over the loopback ADB connection.
+Use the [1.1.11 upgrade procedure](../../docs/operations/CI_RELEASE.md#upgrade-1111)
+to plan device acceptance. Record which server archive, APK and device were tested.
+Run device cases only on agreed hardware and networks. Keep installation and
+upgrade checks separate so a clean install cannot erase the upgrade baseline.
 
-The [Wave room guide](../../docs/development/WAVE_ROOMS.md) lists playback and guest-access tests. The [1.1.6 plan](../../docs/design/explorations/AutPlay_1.1.6_Plan.md) records device observations and their network routes.
+| Scenario | Check | Test starting point |
+| --- | --- | --- |
+| Upgrade | Install build 60 with the same signer. Test 58 → 60 (Room 36 → 37) and 59 → 60 (Room stays at 37) on separate preserved baselines. Check queue order, profile, downloads and playback position. | [Room migration](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/RoomUpgrade117Test.kt) |
+| Account access | Confirm pending logout survives a temporary failure and an unrelated session stays active. | [Android worker](../../apps/android/src/androidTest/kotlin/app/autplay/work/DeferredLogoutWorkerTest.kt) and [server session tests](../../server/tests/postgresql/test_portable_deferred_logout.py) |
+| My Wave | Request recommendations in a large library and check the response against the normal timeout. Keep the current queue on an empty or failed unfamiliar-only request. Exclude recent local listens. | [Personal Wave tests](../../apps/android/src/androidTest/kotlin/app/autplay/application/recommendation/PersonalWaveFallbackRoomTest.kt) |
+| Playback | Pause a large queue before the first sound. Check that the player stays paused after the stream opens. Then verify seek, background playback and restart. Test owner access and rejection of a second account on the same server. | [Stream checks](../../server/tests/runtime/test_stream_api.py) and [paired observations](../../scripts/qa/stream_pairs.py) |
+| Library | Check automatic Vault results and play a saved excerpt from the Moments list. | [Vault search](../../apps/android/src/androidTest/kotlin/app/autplay/ui/VaultAutoSectionTest.kt) and [Moments](../../apps/android/src/androidTest/kotlin/app/autplay/ui/playlist/JointMomentPlayTest.kt) |
+
+The [pairing harness](../../scripts/m5b_profile_pairing_e2e.py) uses a disposable
+API and PostgreSQL instance and a side-by-side Android installation. It sends a
+one-time invitation over the loopback ADB connection. The [Wave guide](../../docs/development/WAVE_ROOMS.md#checks)
+covers room playback and guests.
+
+For Voice timing analysis, run `python scripts/qa/voice_wait.py scripts/qa/fixtures/voice_wait.json`
+from the repository root. This offline example uses synthetic observations. It
+provides no measurement of microphone behavior or battery use on an actual phone.

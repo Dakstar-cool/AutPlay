@@ -18,4 +18,14 @@ canonical JSON representation of the immutable client event with
 `request_hash` omitted.  It is an integrity/idempotency input, never an
 authorization credential.
 
-Validate the immutable v1 set with `uv run --frozen pytest tests/contract`.
+## Listening events in 1.1.11
+
+A completed play or a skip can update listening history without changing
+an explicit rating. Sona also tracks which plays count toward artist affinity.
+A manual play needs 30 seconds or 90% completion. Wave and recommendation
+playback never count toward that affinity. See the [ranking policy](../../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#personal-wave-in-1110)
+and the [sync and replay test](../../server/tests/postgresql/test_sync_runtime.py).
+
+The event envelope remains v1. Validate the [sync vectors](../../tests/fixtures/sync/v1/README.md)
+with `uv run --frozen pytest tests/contract/test_sync_contract_v1.py` from
+the repository root.

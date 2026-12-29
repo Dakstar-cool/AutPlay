@@ -126,7 +126,9 @@ def test_tag_or_digest_mismatch_preserves_draft(draft: Draft, files: list[Path])
     assert draft.release["isDraft"]
 
 
-@pytest.mark.parametrize("version", ["1.1.5", "1.1.6", "1.1.7", "1.1.8", "1.1.9", "1.1.10"])
+@pytest.mark.parametrize(
+    "version", ["1.1.5", "1.1.6", "1.1.7", "1.1.8", "1.1.9", "1.1.10", "1.1.11"]
+)
 def test_android_and_sona_release_has_an_exact_two_file_set(version: str) -> None:
     allowed = publisher.packages(f"v{version}", prerelease=False)
     apk = f"autplay-{version}-production.apk"
@@ -140,7 +142,7 @@ def test_android_and_sona_release_has_an_exact_two_file_set(version: str) -> Non
         publisher.validate_names(files - {apk}, allowed, False)
 
 
-@pytest.mark.parametrize("version", ["1.1.9", "1.1.10"])
+@pytest.mark.parametrize("version", ["1.1.9", "1.1.10", "1.1.11"])
 def test_publish_android_and_sona_packages(draft: Draft, tmp_path: Path, version: str) -> None:
     tag = f"v{version}"
     draft.release["tagName"] = tag
