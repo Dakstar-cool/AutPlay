@@ -24,7 +24,10 @@ For My Wave, use the [CPU 10 policy and input schema 11](../../docs/operations/S
 The schema number identifies the server snapshot used to replay a ranking.
 The v1 documents in this directory keep their original R1A meaning.
 The [large-library fix](../../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#large-libraries-in-1111)
-changes how Sona retrieves album information while keeping the same ranking inputs.
+avoids repeated scans of album editions by looking up each recording directly.
+For Unfamiliar, Sona selects the active audio profile once per query and
+excludes known recordings before sampling, without scanning the full listening
+history for each candidate. The ranking policy and snapshot format stay the same.
 
 The online [unfamiliar-only filter](../../docs/operations/SONA_OWNER_RECOMMENDATIONS.md#unfamiliar-tracks-in-my-wave)
 requires a positive QA167 match and excludes prior listens, skips and ratings.

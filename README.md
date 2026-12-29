@@ -11,7 +11,9 @@
 
 [Нововведения и исправления][notes] · [Обновление с 1.1.9 или 1.1.10][upgrade-1111] · [Как выбрать волну](#pulse) · [Команды AutPlay Voice][voice]
 
-С [AutPlay 1.1.9][notes-119] можно сразу перейти на 1.1.11. В этой версии исправлена ошибка, из-за которой Sona могла не успеть подобрать треки для «Моей волны» в большой библиотеке.
+С [AutPlay 1.1.9][notes-119] можно сразу перейти на 1.1.11. В режиме «Незнакомые» Android теперь ждёт первую подборку и продолжение до 15 секунд.
+
+**Ограничение для больших библиотек.** При проверке обычной волны Sona отвечала за 8–11 секунд. Android ждёт 4 секунды и может выбрать треки локально. При фоновом обновлении офлайн-подборки возможна ошибка HTTP 503. [Подробнее об ограничениях](docs/release/RELEASE_NOTES_1.1.11.md#совместимость-и-ограничения).
 
 - **Больше новой музыки.** В «Моей волне» нажмите «Незнакомые». Sona подберёт ещё не прослушанные записи по звучанию ваших любимых треков. Нажмите ещё раз, чтобы вернуться к обычной волне. Для подбора нужны история прослушиваний и [анализ музыки в Vault][analysis].
 - **Поиск в Vault.** В «Моей музыке» откройте меню ⋮ в строке поиска и выберите «Авто». Введите название песни, альбома или имя исполнителя. Лучшее совпадение появится первым. Если у записи несколько версий, можно выбрать нужную.
@@ -31,12 +33,22 @@
 Фон «Дымка» подстраивается под цвета обложки. В плеере вокруг неё движутся световые кольца, а спектр реагирует на звучащую музыку. Для этого микрофон не нужен. Если отключить анимацию в Android или в приложении, оформление останется статичным.
 
 <p align="center">
-  <a href="assets/readme/android-1.1.9-pulse.png"><img src="assets/readme/android-1.1.9-pulse.png" width="30%" alt="Главная «Пульса» с колесом «Моей волны»"></a>
-  <a href="assets/readme/android-1.1.9-player.png"><img src="assets/readme/android-1.1.9-player.png" width="30%" alt="Плеер с кнопками AutPlay Voice, очереди и сохранения момента"></a>
-  <a href="assets/readme/android-1.1.9-moments.png"><img src="assets/readme/android-1.1.9-moments.png" width="30%" alt="Выбор начала и конца фрагмента на звуковой волне"></a>
+  <a href="assets/readme/android-1.1.11-unfamiliar.png"><img src="assets/readme/android-1.1.11-unfamiliar.png" width="30%" alt="Галочка у режима «Незнакомые» в «Моей волне» после подбора новых треков"></a>
+  <a href="assets/readme/android-1.1.11-pulse.png"><img src="assets/readme/android-1.1.11-pulse.png" width="30%" alt="Подборка «Рок» в «Пульсе», соседние темы и кнопка возврата в «Мою волну»"></a>
+  <a href="assets/readme/android-1.1.11-player.png"><img src="assets/readme/android-1.1.11-player.png" width="30%" alt="Плеер с обложкой, шкалой воспроизведения и кнопкой «Сохранить момент»"></a>
 </p>
 
-Снимки AutPlay 1.1.9 на Galaxy M52. Слева направо — «Пульс», плеер и редактор «Моментов». В 1.1.11 отдельные элементы выглядят иначе.
+<p align="center">
+  <a href="assets/readme/android-1.1.11-search.png"><img src="assets/readme/android-1.1.11-search.png" width="30%" alt="Поиск Muse в режиме «Авто» с карточкой исполнителя и результатами из интернета"></a>
+  <a href="assets/readme/android-1.1.11-editor.png"><img src="assets/readme/android-1.1.11-editor.png" width="30%" alt="Редактор момента со звуковой волной, границами отрывка и кнопками точной настройки"></a>
+  <a href="assets/readme/android-1.1.11-downloads.png"><img src="assets/readme/android-1.1.11-downloads.png" width="30%" alt="Загрузки с доступным без интернета треком и настройкой мобильной сети"></a>
+</p>
+
+<p align="center">
+  <a href="assets/readme/android-1.1.11-sound.png"><img src="assets/readme/android-1.1.11-sound.png" width="35%" alt="Настройки звука, качества по сети, AutPlay Voice и выравнивания громкости"></a>
+</p>
+
+AutPlay 1.1.11 на Galaxy M52. Нажмите на снимок, чтобы открыть его в полном размере.
 
 ### Что ещё попробовать
 
@@ -137,12 +149,13 @@ Web Admin 1.1.10 на демонстрационных данных. Нажми�
 
 ### Исходный код и лицензии
 
-GitHub формирует архивы исходного кода по тегу каждого выпуска. Для 1.1.11 выберите **Source code** на [странице выпуска][downloads]. [Проверочный тег v1.1.10][tag-1110] сохранён вместе с [исходниками][source-1110]. Отдельного выпуска 1.1.10 на GitHub не было.
+GitHub формирует архивы исходного кода по тегу каждого выпуска. [Скачать исходники AutPlay 1.1.11][source-1111]. [Проверочный тег v1.1.10][tag-1110] сохранён вместе с [исходниками][source-1110]. Отдельного выпуска 1.1.10 на GitHub не было.
 
 Исходники предыдущих выпусков доступны для [1.1.9][source-119], [1.1.7][source-117], [1.1.6][source-116], [1.1.5][source-115] и [1.1.4][source-114]. В этих версиях и в Sona 1.1.11 используются FFmpeg и ffprobe 8.1.2 (GPLv3 или более поздняя версия). [Исходники FFmpeg и ffprobe][ffmpeg-source] · [Рецепт сборки FFmpeg со ссылками на исходники библиотек][ffmpeg-build].
 
 [downloads]: https://github.com/Dakstar-cool/AutPlay/releases/latest
 [tag-1110]: https://github.com/Dakstar-cool/AutPlay/tree/v1.1.10
+[source-1111]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.11.tar.gz
 [source-1110]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.10.tar.gz
 [source-119]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.9.tar.gz
 [source-117]: https://github.com/Dakstar-cool/AutPlay/archive/refs/tags/v1.1.7.tar.gz
