@@ -1,5 +1,18 @@
 # AutPlay isolated GPU worker
 
+## Choosing a process for 1.1.10
+
+| Task | Process and inputs |
+| --- | --- |
+| Tag verified Vault audio and prepare similarity vectors for My Wave | Follow the [QA167 guide](../docs/operations/QA167_VAULT.md). This uses a separate operator process. |
+| Evaluate optional CLAP embeddings | Use the [P12 worker](#optional-audio-embeddings) with a reviewed registry entry. |
+| Compare a learned model with the CPU ranker | Use the [Sona-Lite shadow endpoint](#sona-lite-shadow-endpoint) and the [R15 evaluation procedure](../docs/development/R15_EVALUATION.md). |
+| Classify playlists for Android QA builds | Use the [playlist worker](#playlist-themes) with the matching E5 files. The stable Android client keeps playlist analysis local. |
+
+When upgrading from 1.1.9, rebuild any enabled GPU worker from the same
+revision as Sona. The [database head](../server/migrations/README.md) is
+`0100_diagnostic_history`. An older image can fail its schema check.
+
 This uv project is intentionally separate from `server/`. Its lock, image and imports are not part
 of the API/CPU worker dependency graph. It contains the pinned ONNX Runtime CUDA adapter and actual
 durable enrichment-worker composition, but every model remains experimental until a reviewed
