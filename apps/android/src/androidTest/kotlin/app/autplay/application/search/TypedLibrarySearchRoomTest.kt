@@ -128,22 +128,27 @@ class TypedLibrarySearchRoomTest {
         db.libraryDao().upsertTrackRef(owned.copy(serverUserTrackRefId = "server-owned"))
         db.libraryDao().upsertTrackRef(db.libraryDao().trackRef("foreign")!!.copy(serverUserTrackRefId = "server-foreign"))
         val remote = listOf(
-            RemoteLibraryEntry("entry-owned", "server-owned", "VAULT", "VAULT", 1),
+            RemoteLibraryEntry("entry-owned", "server-owned", "VAULT", "VAULT", 1, album = "Stale"),
             RemoteLibraryEntry("entry-foreign", "server-foreign", "VAULT", "VAULT", 1),
         )
         var rows = VaultSearchProjector(db).project("owner", remote)
         assertEquals("Effective title", rows[0].title); assertEquals("Effective artist", rows[0].artist)
+        assertEquals("Edition", rows[0].album)
+        assertNull(rows[1].album)
+        val local = LocalTrackSearchRepository(db).search("effective artist edition", "owner", kind = LibrarySearchKind.All)
+        assertEquals("Edition", local.single().album)
         assertEquals("owned", rows[0].localUserTrackRefId)
         assertNull(rows[1].title); assertNull(rows[1].artist); assertNull(rows[1].localUserTrackRefId)
         db.withWriteTransaction {
             assertTrue(db.projectMetadata("owner", "owned", buildJsonObject {
                 put("revision", 2); put("state", "READY")
-                put("fields", buildJsonObject { put("title", JsonNull); put("artist", JsonNull) })
+                put("fields", buildJsonObject { put("title", JsonNull); put("artist", JsonNull); put("album", JsonNull) })
             }))
         }
         db.close(); db = AutPlayDatabase.open(context, name)
         rows = VaultSearchProjector(db).project("owner", remote)
         assertNull(rows[0].title); assertNull(rows[0].artist)
+        assertNull(rows[0].album)
         assertEquals("owned", rows[0].localUserTrackRefId)
         assertNull(rows[1].localUserTrackRefId)
     }

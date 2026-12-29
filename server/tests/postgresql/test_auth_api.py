@@ -17,7 +17,7 @@ import pytest
 from autplay.adapters.filesystem.deletion_ledger import FilesystemDeletionLedger
 from autplay.adapters.postgresql.readiness import ReadinessResult
 from autplay.application.auth import AuthService, BootstrapOwnerCommand
-from autplay.domain.auth import DeviceDescription, DevicePlatform, Principal
+from autplay.domain.auth import AccessTokenClaims, DeviceDescription, DevicePlatform, Principal
 from autplay.entrypoints.api import create_app
 from autplay.entrypoints.composition import build_auth_service
 from autplay.entrypoints.privacy_deletion import DeletionEvidenceRuntime
@@ -146,15 +146,20 @@ def test_revocation_between_http_authentication_and_mutation_returns_401(
             ),
         )
     )
-    authenticate = AuthService.authenticate_access
+    authenticate = AuthService.authenticate_access_with_claims
+    revoked = False
 
-    def authenticate_then_revoke(instance: AuthService, token: str) -> Principal:
-        actor = authenticate(instance, token)
+    def authenticate_then_revoke(
+        instance: AuthService, token: str
+    ) -> tuple[Principal, AccessTokenClaims]:
+        nonlocal revoked
+        actor, claims = authenticate(instance, token)
         if instance is service:
             instance.logout(actor)
-        return actor
+            revoked = True
+        return actor, claims
 
-    monkeypatch.setattr(AuthService, "authenticate_access", authenticate_then_revoke)
+    monkeypatch.setattr(AuthService, "authenticate_access_with_claims", authenticate_then_revoke)
     path = (
         "/api/v1/auth/logout-all"
         if action == "logout_all"
@@ -162,6 +167,7 @@ def test_revocation_between_http_authentication_and_mutation_returns_401(
     )
     with TestClient(app) as client:
         response = client.post(path, headers={"Authorization": f"Bearer {pair.access_token}"})
+    assert revoked
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "authentication_required"
     assert response.headers["cache-control"] == "no-store"

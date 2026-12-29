@@ -22,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import app.autplay.R
@@ -31,6 +33,7 @@ import app.autplay.application.search.LibrarySearchKind
 
 /** Playlists and waves are local destinations, never wire values for the server search API. */
 internal enum class LibrarySearchCategory(val label: Int, val field: LibrarySearchKind?) {
+    Auto(R.string.vault_search_auto, LibrarySearchKind.All),
     Track(R.string.library_section_tracks, LibrarySearchKind.Track),
     Artist(R.string.library_section_artists, LibrarySearchKind.Artist),
     Album(R.string.library_section_albums, LibrarySearchKind.Album),
@@ -40,7 +43,7 @@ internal enum class LibrarySearchCategory(val label: Int, val field: LibrarySear
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun LibraryCategoryMenu(category: LibrarySearchCategory, select: (LibrarySearchCategory) -> Unit) {
+internal fun LibraryCategoryMenu(category: LibrarySearchCategory, select: (LibrarySearchCategory) -> Unit, vaultAvailable: Boolean) {
     var open by remember { mutableStateOf(false) }
     val imeVisible = WindowInsets.isImeVisible
     var keepInputFocus by remember { mutableStateOf(false) }
@@ -63,9 +66,10 @@ internal fun LibraryCategoryMenu(category: LibrarySearchCategory, select: (Libra
             properties = PopupProperties(focusable = !keepInputFocus),
         ) {
             LibrarySearchCategory.entries.forEach { option ->
+                if (option == LibrarySearchCategory.Auto && !vaultAvailable) return@forEach
                 DropdownMenuItem(text = { Text(stringResource(option.label)) },
                     leadingIcon = { RadioButton(selected = option == category, onClick = null) },
-                    modifier = Modifier.testTag("search-kind-${option.name.lowercase()}"),
+                    modifier = Modifier.testTag("search-kind-${option.name.lowercase()}").semantics { selected = option == category },
                     onClick = {
                         open = false
                         if (category != option) select(option)
@@ -84,28 +88,21 @@ internal fun WaveSearchResults(
     val names = remember(context, mixes.keys) {
         namedWaveSearchIndex(context) + app.autplay.application.recommendation.PlaylistThemes.searchNames(mixes.keys)
     }
-    val matches = remember(query, names) { WaveActivities.search(query, names) }
+    val matches = remember(query, names, mixes) {
+        WaveActivities.search(query, names).filter { id ->
+            id in names && mixes[id]?.isAvailable == true
+        }
+    }
+    val signs = rememberPulseSigns()
+    val lockReason = if (allowed) null else stringResource(R.string.home_my_wave_locked)
+    val inset = AutPlayTokens.dimensions.screenPadding
     LazyColumn(Modifier.testTag("wave-search-results"), contentPadding = PaddingValues(
-        start = 16.dp, end = 16.dp, top = 12.dp, bottom = padding.calculateBottomPadding() + 16.dp),
+        start = inset, end = inset, top = 12.dp, bottom = padding.calculateBottomPadding() + 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (matches.isEmpty()) item { Text(stringResource(R.string.search_empty)) }
+        else if (lockReason != null) item { Text(lockReason) }
         items(matches, key = { it }) { id ->
-            val mix = mixes[id]
-            val reason = when {
-                mix == null -> stringResource(R.string.home_wheel_unavailable)
-                !allowed -> stringResource(R.string.home_my_wave_locked)
-                else -> null
-            }
-            val row = Modifier.testTag("wave-search-$id")
-            ListItem(
-                modifier = if (mix != null && allowed) row.clickable { play(mix) } else row,
-                headlineContent = { Text(requireNotNull(homeWaveGenreLabel(id))) },
-                supportingContent = if (reason == null) null else { { Text(reason) } },
-                leadingContent = { AutPlayPlatformIcon(AutPlayIcon.Wave, null) },
-                trailingContent = if (reason != null) null else { {
-                    AutPlayPlatformIcon(AutPlayIcon.Play, stringResource(R.string.action_play))
-                } },
-            )
+            LibraryWaveRow(id, requireNotNull(homeWaveGenreLabel(id)), signs, lockReason) { play(mixes.getValue(id)) }
         }
     }
 }

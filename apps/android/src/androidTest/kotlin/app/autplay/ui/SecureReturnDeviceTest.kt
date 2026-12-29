@@ -209,7 +209,7 @@ class SecureReturnDeviceTest {
             )
             Page.Library -> LibraryOverview(
                 LibraryOverviewUiState(1, listOf(track), emptyList(), track.id),
-                PaddingValues(0.dp), {}, {}, {}, {}, {}, false,
+                PaddingValues(0.dp), {}, {}, {}, {}, {}, {}, false,
             )
             Page.Player -> NowPlayingScreen(
                 PlaybackPresentationState(

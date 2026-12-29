@@ -39,6 +39,8 @@ interface M5RotationContextResolver {
     suspend fun persistSuccessor(profileId: ServerProfileId, successor: SessionCredentialEnvelope)
 }
 
+internal class SessionRotationUnavailable(val status: Int) : java.io.IOException("SESSION_ROTATION_UNAVAILABLE")
+
 /** Builds an exact replayable signed request, then performs one bounded rotation call. */
 class M5SessionRotationClient(
     private val contexts: M5RotationContextResolver,
@@ -87,8 +89,8 @@ class M5SessionRotationClient(
                 .header("Accept", "application/json").header("Cache-Control", "no-store").header("Pragma", "no-cache")
                 .post(request.toRequestBody(JSON)).build()
             SearchTiming.measured(client, rotation = true).newCall(response).readCancellable { http ->
-                if (http.code == 429 || http.code in 500..599) {
-                    throw java.io.IOException("SESSION_ROTATION_UNAVAILABLE")
+                if (http.code == 408 || http.code == 429 || http.code in 500..599) {
+                    throw SessionRotationUnavailable(http.code)
                 }
                 if (!http.header("Cache-Control").orEmpty().contains("no-store") || !http.header("Pragma").orEmpty().contains("no-cache")) throw SessionRequiredException()
                 val source = http.body.source(); if (source.request(MAX_RESPONSE_BYTES + 1L)) throw SessionRequiredException()

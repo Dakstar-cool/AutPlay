@@ -3,6 +3,7 @@
 from typing import Any
 
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
+from autplay.domain.qa167 import projected_qa167
 from autplay.domain.track_metadata import (
     AUDIO_MOOD_VERSION,
     album_group_document,
@@ -71,16 +72,21 @@ def coherent_performance(document: dict[str, Any]) -> dict[str, object] | None:
     return None
 
 
+def moods_locked(document: dict[str, Any]) -> bool:
+    """A user edit, including an explicit clear, overrides all automatic mood sources."""
+    proof = document.get("provenance", {}).get("moods", {})
+    return bool(proof.get("locked") or proof.get("source") == "USER")
+
+
 def metadata_view(row: TrackMetadataRow) -> dict[str, Any]:
+    qa167 = projected_qa167(row.document)
     performance = coherent_performance(row.document)
     fields = row.document.get("fields", {})
-    mood_proof = row.document.get("provenance", {}).get("moods", {})
     inferred = None
     if (
         not fields.get("moods")
         and AUDIO_MOOD_VERSION not in (row.document.get("withdrawn_mood_versions") or ())
-        and not mood_proof.get("locked")
-        and mood_proof.get("source") != "USER"
+        and not moods_locked(row.document)
     ):
         labels = (
             list(row.document.get("audio_moods_v1") or [])
@@ -118,6 +124,7 @@ def metadata_view(row: TrackMetadataRow) -> dict[str, Any]:
         "state": row.state,
         "error_code": row.error_code,
         "fields": fields,
+        **({"qa167_v1": qa167} if qa167 is not None else {}),
         **(
             {"audio_moods_v1": inferred, "audio_mood_version": AUDIO_MOOD_VERSION}
             if inferred

@@ -69,6 +69,13 @@ internal data class WaveAnswerState(val revision: Long, val mutation: WaveAnswer
 
 internal enum class WaveAnswerStatus { APPLIED, REPLAY, CONFLICT }
 
+internal enum class WaveConflictAction { SHOW, KEEP_LOCAL, ACCEPT_REMOTE }
+
+internal data class WaveAnswerConflict(val local: WaveAnswerMutation, val remote: WaveAnswerState) {
+    val target get() = WaveAnswerTarget(local.recordingId, local.theme)
+    override fun toString() = "WaveAnswerConflict(<redacted>)"
+}
+
 /** Local decisions may have invalid clock readings. Wire and acknowledged states reject them. */
 private object AnswerJson {
     private val fields = setOf("event_id", "recording_id", "theme", "base_revision", "choice",
@@ -311,6 +318,24 @@ internal class WaveAnswerSync(
         pending = null
         conflict = false
         return true
+    }
+
+    /** A fresh /read must still authorize the exact pair the user saw. Adopt a newer
+     * remote revision as an unresolved conflict, never as the user's choice. */
+    fun review(
+        session: WaveAnswerSession, expected: WaveAnswerConflict, action: WaveConflictAction, raw: String,
+    ): Boolean {
+        if (conflict(session.binding) != expected.remote || pending != expected.local) return false
+        if (!receive(session, session, raw) || confirmed != expected.remote) return false
+        val local = expected.local
+        return when (action) {
+            WaveConflictAction.SHOW -> true
+            WaveConflictAction.ACCEPT_REMOTE -> acceptRemote(session.binding, expected.remote.revision)
+            WaveConflictAction.KEEP_LOCAL -> edit(
+                session.binding, UUID.randomUUID().toString(), local.choice, local.answeredAtMs,
+                local.shownAtMs, local.position, resolveRevision = expected.remote.revision,
+            )
+        }
     }
 
     /** Retain the same event while the outcome of an earlier request is unknown. */

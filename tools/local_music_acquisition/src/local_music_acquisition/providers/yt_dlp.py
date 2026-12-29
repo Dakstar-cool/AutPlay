@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .. import network_budget
 from ..acoustic_gate import EXCHANGE
 from ..matching import candidate_matches as candidate_matches
 from ..models import (
@@ -146,6 +147,8 @@ class YtDlpProvider:
             request["proxy_url"] = proxy_url
         response = self._call_worker(request)
         code = response.get("code")
+        if response.get("status") == "failed" and code == "network_budget_unavailable":
+            raise network_budget.BudgetUnavailable()
         if (
             response.get("status") == "miss"
             and isinstance(code, str)
@@ -231,6 +234,8 @@ class YtDlpProvider:
         }
         if self.name == "soundcloud" and os.environ.get(EXCHANGE):
             environment[EXCHANGE] = os.environ[EXCHANGE]
+        if module is None and network_budget.enabled():
+            environment[network_budget.ENV] = os.environ[network_budget.ENV]
         environment.update(
             {
                 "PYTHONIOENCODING": "utf-8",
@@ -255,11 +260,14 @@ class YtDlpProvider:
     def _call_worker(
         self, request: dict[str, object], module: str | None = None
     ) -> dict[str, object]:
+        timeout = self._timeout_seconds
+        if module is None and "output_directory" in request and network_budget.enabled():
+            # Include pacing in the wall clock, but keep the standard queue's
+            # deadline below the agent's 210 s shutdown grace period.
+            timeout = max(timeout, 180.0)
         process = self._start_worker(module)
         try:
-            stdout, _stderr = process.communicate(
-                json.dumps(request), timeout=self._timeout_seconds
-            )
+            stdout, _stderr = process.communicate(json.dumps(request), timeout=timeout)
         except subprocess.TimeoutExpired as error:
             try:
                 _terminate_process_tree(process)

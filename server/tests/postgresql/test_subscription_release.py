@@ -195,7 +195,14 @@ def test_follow_release_after_provider_exit(
                 worker_id="follow",
                 registry=JobHandlerRegistry({INTERNET_ACQUIRE_JOB: handler}),
             )
-            assert worker.run_once().outcome is WorkerOutcome.COMPLETED
+            tick = worker.run_once()
+            if tick.outcome is not WorkerOutcome.COMPLETED:
+                with admission.sessions() as s:
+                    job = s.get_one(JobRow, s.get_one(InternetAcquisitionRow, identity).job_id)
+                    pytest.fail(
+                        f"local provider: {tick.outcome}, code={job.error_code}, "
+                        f"requested={provider.requested.is_set()}"
+                    )
             assert provider.requested.is_set()
     finally:
         assert not asyncio.run(coordinator.shutdown())

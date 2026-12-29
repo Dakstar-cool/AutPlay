@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from autplay.adapters.postgresql.jobs_runtime import PostgresJobRepository
 from autplay.adapters.postgresql.models import JobRow, UserAccountRow
+from autplay.adapters.postgresql.personal_release_queue import blocked_recordings
 from autplay.adapters.postgresql.shared_catalog import PUBLISHED_AUDIO
 from autplay.application.popular_releases import POPULAR_RELEASE_JOB
 from autplay.domain.popular_releases import ReleasePolicy, ReleaseTrack, same_recording
@@ -97,6 +98,8 @@ class PostgresPopularReleaseQueue:
                     if old.verified_youtube_ids or old.agent_route:
                         previous.append(old)
             repository = PostgresJobRepository(session)
+            incoming = [t.recording_mbid for t in tracks if t.recording_mbid]
+            pending = blocked_recordings(session, self.owner, incoming, now) if incoming else set()
             candidates = [
                 (track, policy.queue_reason(track, now.date()))
                 for track in sorted(tracks, key=lambda item: (-item.score, item.key))
@@ -112,7 +115,9 @@ class PostgresPopularReleaseQueue:
             for track, reason in candidates:
                 if reason != "eligible":
                     decisions[track.key] = reason
-                elif any(same_recording(track, old) for old in previous):
+                elif track.recording_mbid in pending or any(
+                    same_recording(track, old) for old in previous
+                ):
                     decisions[track.key] = "already_scheduled"
                 elif track.recording_mbid is not None and track.recording_mbid in published:
                     decisions[track.key] = "already_in_vault"

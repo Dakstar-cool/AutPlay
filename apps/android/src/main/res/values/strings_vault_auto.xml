@@ -1,0 +1,15 @@
+<resources>
+    <string name="vault_search_auto">Auto</string>
+    <string name="internet_auto_start">Try Auto online for this search</string>
+    <string name="internet_auto_stop">Turn off Auto online</string>
+    <string name="internet_auto_library_artist">Artist in My Music</string>
+    <string name="internet_auto_library_album">Album in My Music</string>
+    <string name="internet_auto_loading">Checking artists and albums…</string>
+    <string name="internet_auto_empty">No matching artists or albums in the catalogue preview.</string>
+    <string name="internet_auto_done">Best matches first. Preview includes the first page of artists and albums.</string>
+    <string name="vault_auto_artist">Artist</string>
+    <string name="vault_auto_track">Track</string>
+    <string name="vault_auto_album">Album</string>
+    <string name="vault_auto_show_tracks">Show matching tracks</string>
+    <string name="vault_auto_hide_tracks">Hide matching tracks</string>
+</resources>

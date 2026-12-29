@@ -44,6 +44,7 @@ class RecommendationQuery:
     canonicalization_version: int = 1
     shadow: bool = False
     excluded_recording_ids: tuple[UUID, ...] = ()
+    unfamiliar_only: bool = False
 
     def __post_init__(self) -> None:
         if not valid_recommendation_seed(self.seed):
@@ -56,6 +57,10 @@ class RecommendationQuery:
             raise ValueError("exploration must be between 0 and 1")
         if self.schema_version != 1 or self.canonicalization_version != 1:
             raise ValueError("recommendation request version is unsupported")
+        if decode_unfamiliar_only(self.unfamiliar_only) and (
+            self.surface is not RecommendationSurface.RECOMMENDATIONS or self.context != "GENERAL"
+        ):
+            raise ValueError("unfamiliar tracks require general recommendations")
         if len(self.excluded_recording_ids) > MAX_RECOMMENDATION_EXCLUSIONS:
             raise ValueError("too many recommendation exclusions")
         if self.excluded_recording_ids:
@@ -69,6 +74,13 @@ class RecommendationQuery:
 def valid_recommendation_seed(seed: object) -> bool:
     """Accept signed JVM hashes and the exact integer range of canonical JSON."""
     return type(seed) is int and -MAX_RECOMMENDATION_SEED <= seed <= MAX_RECOMMENDATION_SEED
+
+
+def decode_unfamiliar_only(value: JsonValue) -> bool:
+    """Reject malformed flags instead of silently replaying an ordinary queue."""
+    if not isinstance(value, bool):
+        raise ValueError("invalid unfamiliar track filter")
+    return value
 
 
 def decode_recommendation_exclusions(value: JsonValue) -> tuple[UUID, ...]:
@@ -125,6 +137,27 @@ class SnapshotTrack:
     artist_acts: tuple[str, ...] = ()
     favorites_play_age_ms: int | None = None
     diversity_artist_key: str | None = None
+    other_artist_likes: int = 0
+    other_release_likes: int = 0
+    audio_similarity_ppm: int | None = None
+    audio_profile: str | None = None
+
+    def __post_init__(self) -> None:
+        for value in (self.other_artist_likes, self.other_release_likes):
+            if type(value) is not int or not 0 <= value <= 2_147_483_647:
+                raise ValueError("invalid related like count")
+        if self.other_release_likes and not self.release_key:
+            raise ValueError("related release requires a known edition")
+        score, profile = self.audio_similarity_ppm, self.audio_profile
+        if score is not None or profile is not None:
+            if type(score) is not int or not -1_000_000 <= score <= 1_000_000:
+                raise ValueError("invalid audio similarity")
+            if (
+                not isinstance(profile, str)
+                or len(profile) != 64
+                or any(c not in "0123456789abcdef" for c in profile)
+            ):
+                raise ValueError("invalid audio similarity profile")
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,11 +168,25 @@ class RecommendationInputSnapshot:
     tracks: tuple[SnapshotTrack, ...]
     retained_until: datetime
     policy_version: str = "1"
+    # Frozen before bounded selection so replay never consults today's history.
+    owner_organic_play_count: int | None = None
 
     def __post_init__(self) -> None:
-        if self.policy_version not in {"1", "2", "3", "4", "5", "6"}:
+        if self.policy_version not in {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"}:
             raise ValueError("unsupported recommendation snapshot policy")
+        count = self.owner_organic_play_count
+        if count is not None and (
+            self.policy_version not in {"7", "8", "9", "10", "11"}
+            or type(count) is not int
+            or count < 0
+        ):
+            raise ValueError("invalid owner listening history")
         recording_ids = tuple(track.recording_id for track in self.tracks)
+        if (
+            self.policy_version == "11"
+            and len({t.audio_profile for t in self.tracks if t.audio_profile}) > 1
+        ):
+            raise ValueError("mixed audio similarity profiles")
         if len(recording_ids) != len(set(recording_ids)):
             raise ValueError("recommendation snapshot contains duplicate recordings")
 

@@ -17,7 +17,7 @@ class VoiceModelTest {
         var opened = 0
         repeat(2) {
             try {
-                OfflineSpeech.recognize(context, beforeCapture = {
+                OfflineSpeech.recognize(context, authorize = { error("Unexpected recording") }, beforeCapture = {
                     opened++
                     throw StopBeforeRecording()
                 }, listening = { error("Unexpected recording") }, processing = { error("Unexpected audio") })

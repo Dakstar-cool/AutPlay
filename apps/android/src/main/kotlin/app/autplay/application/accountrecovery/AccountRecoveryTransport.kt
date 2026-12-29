@@ -4,6 +4,7 @@ import app.autplay.application.profilepairing.OriginNormalizer
 import app.autplay.application.selfpairing.SelfPairingIdentity
 import app.autplay.application.selfpairing.SelfPairingJson
 import app.autplay.data.network.readCancellable
+import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.security.RefreshingSessionCredentials
 import app.autplay.data.security.SessionAccess
 import app.autplay.domain.ServerProfileId
@@ -29,8 +30,7 @@ class OkHttpAccountRecoveryTransport(
     client: OkHttpClient = OkHttpClient.Builder().callTimeout(Duration.ofSeconds(20)).build(),
     private val allowDevelopmentHttp: Boolean = false,
 ) : AccountRecoveryTransport {
-    private val client = client.newBuilder().followRedirects(false).followSslRedirects(false)
-        .cookieJar(CookieJar.NO_COOKIES).build()
+    private val client = client.newBuilder().cookieJar(CookieJar.NO_COOKIES).build().withAutPlayRedirectPolicy()
 
     override suspend fun source(identity: SelfPairingIdentity, profile: ServerProfileId, request: ByteArray?): JsonObject {
         val provider = credentials(identity, profile)

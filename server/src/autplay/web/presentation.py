@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final
 from urllib.parse import urlencode
 
@@ -25,6 +26,7 @@ from autplay.domain.admin_views import (
 )
 from autplay.domain.auth import AccountRole
 from autplay.domain.web_admin import WebActor
+from autplay.runtime.api_diagnostics import REASONS, STAGES
 from autplay.runtime.metrics import ApiMetricPoint
 
 from .renderer import format_bytes, format_count, format_datetime
@@ -335,6 +337,7 @@ def job_title_key(kind: str) -> str:
         "discovery.acquire": "queue_kind_music_download",
         "music.internet.acquire": "queue_kind_music_download",
         "music.popular-release.track": "acquisition_history_source_release_watcher",
+        "music.personal-release.track": "acquisition_history_source_release_watcher",
         "music.preservation.original": "acquisition_history_source_preservation",
         "playback": "job_group_playback",
     }.get(kind, "queue_kind_background")
@@ -372,6 +375,67 @@ def job_queue_context(page: AdminPage, *, locale: str) -> dict[str, object]:
     }
 
 
+@dataclass(slots=True)
+class _DiagnosticGroup:
+    stage: str
+    reason: str
+    status: int
+    last_at: datetime
+    count: int = 0
+    max_ms: int = 0
+
+
+_DIAGNOSTIC_ROW_LIMIT: Final = 32
+
+
+def _api_diagnostics_context(points: tuple[ApiMetricPoint, ...]) -> dict[str, object]:
+    groups: dict[tuple[str, str, int], _DiagnosticGroup] = {}
+    successes: Counter[str] = Counter()
+    probes = 0
+    omitted = sum(point.omitted for point in points)
+    for point in points:
+        for item in point.diagnostics:
+            if item.stage not in STAGES or item.reason not in REASONS:
+                omitted += item.requests
+                continue
+            key = (item.stage, item.reason, item.status)
+            last_at = point.started_at + timedelta(seconds=item.last_second)
+            group = groups.get(key)
+            if group is None:
+                group = groups[key] = _DiagnosticGroup(*key, last_at)
+            group.count += item.requests
+            group.last_at = max(group.last_at, last_at)
+            group.max_ms = max(group.max_ms, item.max_ms)
+            # A stream may disconnect after a 200 response has already started.
+            if item.reason == "ok":
+                successes[item.stage] += item.requests
+            elif item.reason == "login_probe":
+                probes += item.requests
+
+    def is_failure(group: _DiagnosticGroup) -> bool:
+        return group.reason not in {"ok", "login_probe"}
+
+    # Keep recent failures visible even when high-volume successes fill the window.
+    rows = sorted(
+        groups.values(),
+        key=lambda row: (is_failure(row), row.last_at, row.count),
+        reverse=True,
+    )
+    failures = [row for row in rows if is_failure(row)]
+    recent = failures[0] if failures else None
+    frequent = max(failures, key=lambda row: row.count, default=None)
+    return {
+        "recent": recent,
+        "frequent": frequent if frequent is not recent else None,
+        "successes": successes.most_common(),
+        "probes": probes,
+        "partial": any(not point.diagnostics_available for point in points),
+        "omitted": omitted,
+        "rows": rows[:_DIAGNOSTIC_ROW_LIMIT],
+        "hidden": max(0, len(rows) - _DIAGNOSTIC_ROW_LIMIT),
+    }
+
+
 def api_traffic_context(
     points: tuple[ApiMetricPoint, ...], *, locale: str
 ) -> dict[str, object] | None:
@@ -394,6 +458,7 @@ def api_traffic_context(
     errors = [point.server_errors if point.requests else None for point in points]
     latest = next((point for point in reversed(points) if point.requests), None)
     return {
+        "diagnostics": _api_diagnostics_context(points),
         "requests": sum(point.requests for point in points),
         "latest_at": latest.started_at if latest else None,
         "latest_p95": milliseconds(latest.p95_ms) if latest and latest.p95_ms is not None else "—",

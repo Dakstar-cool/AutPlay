@@ -80,7 +80,8 @@ internal class VoiceLibrarySearch(
             for (row in rows) {
                 context.ensureActive()
                 val id = row.localUserTrackRefId
-                val rank = VoiceNames.rank(query, row.title, false) ?: if (id in ids || titleQuery.matches(row.title)) 3 else continue
+                val rank = VoiceNames.rank(query, row.title, false) ?: if (id in ids || titleQuery.matches(row.title) ||
+                    row.sources.any { it.localUserTrackRefId in ids || titleQuery.matches(it.title) }) 3 else continue
                 val label = listOfNotNull(row.title, row.artistName).joinToString(" — ")
                 candidates += LibraryChoice(Kind.Track, id, label, rank)
             }
@@ -157,7 +158,7 @@ internal class VoiceLibrarySearch(
             Kind.Album -> {
                 // A saved release may also describe unsaved catalog tracks. Never expand to those.
                 val owned = core.libraryEntries(profile, ownerUserId = user).first()
-                    .mapTo(hashSetOf()) { it.localUserTrackRefId }
+                    .flatMapTo(hashSetOf()) { row -> row.sources.ifEmpty { listOf(row) }.map { it.localUserTrackRefId } }
                 localAlbumRows(core.releaseDetail(item.id, profile)?.tracks.orEmpty()).filter { it.second in owned }
             }
             Kind.Playlist -> playlistPlaybackOrder(core.playlistOrder(item.id, profile), hiddenEntries(item.id), false)
@@ -170,7 +171,8 @@ internal class VoiceLibrarySearch(
                 personal.first().asSequence().filter { row ->
                     (!favorite || row.loved) &&
                         (item.kind != Kind.Track || row.localUserTrackRefId == item.id) &&
-                        (appearances == null || row.localUserTrackRefId in appearances)
+                        (appearances == null || row.localUserTrackRefId in appearances ||
+                            row.sources.any { it.localUserTrackRefId in appearances })
                 }.distinctBy { it.localUserTrackRefId }.map {
                     it.localUserTrackRefId to it.localUserTrackRefId
                 }.take(10000).toList()

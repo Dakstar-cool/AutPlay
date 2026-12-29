@@ -6,10 +6,11 @@ from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Request
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
-from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from autplay.adapters.postgresql.automatic_download_history import automatic_download_history
 from autplay.application.acquisition_control import MAX_PLAYLIST_BYTES, AcquisitionControlService
@@ -20,7 +21,9 @@ from autplay.domain.web_admin import AuthenticatedWebSession, WebAdminError
 from autplay.entrypoints.admin_web_http import Renderer, WebAdminHttp
 from autplay.entrypoints.discovery_admin_http import ManualDiscoveryHttp
 from autplay.runtime.web_security import (
+    MAX_FORM_BYTES,
     WebCookieProfile,
+    WebRequestRejected,
     apply_admin_security_headers,
     decode_request_integrity_token,
     encode_request_integrity_token,
@@ -29,6 +32,53 @@ from autplay.runtime.web_security import (
 )
 from autplay.web.presentation import navigation
 from autplay.web.renderer import resolve_locale
+
+
+def _game_error(code: str) -> Response:
+    status = {
+        "authentication_required": 401,
+        "browser_session_rotation_required": 401,
+        "csrf_invalid": 403,
+        "origin_invalid": 403,
+        "forbidden": 403,
+        "game_mode_conflict": 409,
+        "game_mode_unavailable": 503,
+        "acquisition_control_unavailable": 503,
+        "game_mode_invalid": 400,
+    }
+    if code not in status:
+        code = "forbidden"
+    return apply_admin_security_headers(JSONResponse({"error": code}, status_code=status[code]))
+
+
+async def _game_form(request: Request) -> tuple[str, UUID, int]:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_FORM_BYTES:
+            raise ValueError("form too large")
+        body.extend(chunk)
+    fields = {"csrf_token", "operation_id", "action"}
+    # The parser requires an exact set. Start has four pairs, stop has three.
+    if body.count(b"&") == 3:
+        fields.add("minutes")
+    form = parse_urlencoded_form(
+        request.headers.get("content-type"), bytes(body), allowed_fields=frozenset(fields)
+    )
+    operation = UUID(form["operation_id"])
+    if str(operation) != form["operation_id"]:
+        raise ValueError("invalid operation id")
+    if form["action"] == "resume" and "minutes" not in form:
+        return form["csrf_token"], operation, 0
+    raw = form.get("minutes", "")
+    if (
+        form["action"] != "game"
+        or not 1 <= len(raw) <= 4
+        or not raw.isascii()
+        or not raw.isdecimal()
+        or not 1 <= int(raw) <= 1440
+    ):
+        raise ValueError("invalid duration")
+    return form["csrf_token"], operation, int(raw)
 
 
 def create_acquisition_control_router(
@@ -107,6 +157,7 @@ def create_acquisition_control_router(
                 "scan_operation_id": str(uuid4()),
                 "agent_online": acquisition.agent_online(authenticated.actor),
                 "agent_sources": acquisition.agent_sources(authenticated.actor),
+                "game_mode": acquisition.game_mode(authenticated.actor),
                 "action_operation_ids": {
                     str(item.queue_id): {
                         action: str(uuid4())
@@ -186,6 +237,44 @@ def create_acquisition_control_router(
                     RedirectResponse("/admin/login", status_code=303)
                 )
             return problem(request, error.code, 403)
+
+    @router.get("/game-mode")
+    def game_mode(request: Request) -> Response:
+        try:
+            # A background poll must not rotate the bearer or set a fresh cookie.
+            authenticated = web.authenticate_safe_get(
+                request.cookies.get(cookies.session_name, "").encode(), head=True
+            )
+            status = acquisition.game_mode(authenticated.actor)
+            return apply_admin_security_headers(JSONResponse(status))
+        except WebAdminError as error:
+            return _game_error(error.code)
+        except DBAPIError, OSError:
+            return _game_error("game_mode_unavailable")
+
+    def publish_game_mode(request: Request, csrf: str, operation: UUID, minutes: int) -> Response:
+        authenticated = authorized(request, csrf, str(operation))
+        status = acquisition.request_game_mode(authenticated.actor, operation, minutes=minutes)
+        return apply_admin_security_headers(JSONResponse(status, status_code=202))
+
+    @router.post("/game-mode")
+    async def set_game_mode(request: Request) -> Response:
+        try:
+            require_exact_origin(request.scope, origin)
+            csrf, operation, minutes = await _game_form(request)
+            return await run_in_threadpool(publish_game_mode, request, csrf, operation, minutes)
+        except WebRequestRejected as error:
+            return _game_error(
+                error.code
+                if error.code in {"origin_invalid", "csrf_invalid"}
+                else "game_mode_invalid"
+            )
+        except WebAdminError as error:
+            return _game_error(error.code)
+        except ValueError:
+            return _game_error("game_mode_invalid")
+        except DBAPIError, OSError:
+            return _game_error("game_mode_unavailable")
 
     @router.post("/preservation/scan")
     async def scan(request: Request) -> Response:

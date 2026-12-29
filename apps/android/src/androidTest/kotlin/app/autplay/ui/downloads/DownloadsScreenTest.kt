@@ -1,12 +1,20 @@
 package app.autplay.ui.downloads
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toPixelMap
@@ -15,11 +23,14 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import app.autplay.application.download.DownloadIntentPresentation
 import app.autplay.download.ArtistDownloadTarget
@@ -29,6 +40,7 @@ import app.autplay.R
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.test.onNodeWithText
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -151,6 +163,45 @@ class DownloadsScreenTest {
             .performScrollToNode(hasTestTag("download-cancel-downloading"))
         compose.onNodeWithTag("download-cancel-downloading").performClick()
         compose.runOnIdle { assertEquals("cancel:downloading", action) }
+    }
+
+    @Test fun compactTrackKeepsActionBesideTextAtNormalAndLargeFontSizes() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val large = mutableStateOf(false)
+        val selected = mutableStateOf(false)
+        val download = row("one", "PAUSED")
+        var saved = false
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, if (large.value) 2f else 1f)) {
+                AutPlayTheme(interfaceAnimationsEnabled = false) {
+                    Box(Modifier.width(320.dp)) {
+                        DownloadsScreen(
+                            downloads = listOf(download), pendingIntentId = download.stableId,
+                            canDownloadSelected = selected.value, actions = DownloadsUiActions(downloadSelected = { saved = true }),
+                            contentPadding = PaddingValues(),
+                        )
+                    }
+                }
+            }
+        }
+
+        compose.onNodeWithTag("download-selected").assertDoesNotExist()
+        for (enlarged in listOf(false, true)) {
+            compose.runOnIdle { large.value = enlarged }
+            val bounds = compose.onNodeWithTag("download-one").getUnclippedBoundsInRoot()
+            val cancel = compose.onNodeWithTag("download-cancel-one")
+            cancel.assertIsDisplayed().assertIsNotEnabled().assertContentDescriptionEquals(context.getString(R.string.action_cancel))
+                .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+            val action = cancel.getUnclippedBoundsInRoot()
+            val title = compose.onNodeWithText("Track one").getUnclippedBoundsInRoot()
+            val status = compose.onNodeWithText(context.getString(R.string.download_state_paused)).getUnclippedBoundsInRoot()
+            assertTrue(action.left >= title.right && action.left >= status.right && action.right <= bounds.right)
+            assertTrue(action.top < status.bottom && action.bottom > title.top)
+            if (!enlarged) assertTrue(bounds.height <= 110.dp)
+        }
+        compose.runOnIdle { selected.value = true }
+        compose.onNodeWithTag("download-selected").performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle { assertTrue(saved) }
     }
 
     @Test fun artistDownloadPauseResumeAndCancelUseTheSameOperation() {

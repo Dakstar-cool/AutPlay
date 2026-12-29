@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="home_unfamiliar_wave">Незнакомые</string>
+    <string name="home_unfamiliar_wave_start">Включить незнакомые треки в моей волне</string>
+    <string name="home_unfamiliar_wave_loading">Подбираем треки…</string>
+    <string name="home_unfamiliar_wave_empty">Пока нет подходящих незнакомых треков.</string>
+    <string name="home_unfamiliar_wave_unavailable">Не удалось запустить незнакомые треки. Проверьте подключение к Sona и попробуйте ещё раз.</string>
     <string name="home_my_wave_locked">Дождитесь готовности плеера или выйдите из совместного прослушивания.</string>
     <string name="home_my_wave_empty">Сейчас нет доступной музыки. Добавьте локальный трек, скачайте музыку или подключитесь к серверу.</string>
     <string name="home_my_wave_syncing">Библиотека синхронизируется. Попробуйте запустить воспроизведение, когда появятся первые треки.</string>

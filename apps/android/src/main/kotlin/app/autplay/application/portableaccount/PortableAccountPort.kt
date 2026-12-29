@@ -1,6 +1,7 @@
 package app.autplay.application.portableaccount
 
 import app.autplay.data.network.readCancellable
+import app.autplay.application.profilepairing.isUnavailableStatus
 import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.M5SessionRotationClient
@@ -68,9 +69,21 @@ class PortableAccountPort(
             request.post(bytes.toRequestBody("application/json".toMediaType()))
         }
         return client.newCall(request.build()).readCancellable { response ->
-            val source = response.body.source()
-            require(!source.request(16_385)) { "ACCOUNT_RESPONSE_INVALID" }
-            val bytes = source.readByteArray()
+            // A gateway can return HTML or an empty body when the old server is down.
+            if (path == "/portable-accounts/reauth-challenge" && response.code.isUnavailableStatus()) {
+                throw PortableAccountServerException(response.code, "server_unavailable")
+            }
+            val bytes = try {
+                val source = response.body.source()
+                require(!source.request(16_385)) { "ACCOUNT_RESPONSE_INVALID" }
+                source.readByteArray()
+            } catch (failure: java.io.IOException) {
+                // A timeout reading a rejection must not turn it into permission to defer logout.
+                if (path == "/portable-accounts/reauth-challenge" && !response.isSuccessful) {
+                    throw PortableAccountServerException(response.code, "account_response_invalid")
+                }
+                throw failure
+            }
             try {
                 require(bytes.size in 2..16_384)
                 val text = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()

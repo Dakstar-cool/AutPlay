@@ -85,15 +85,23 @@ def test_nightly_projection_counts_a_genre_only_from_the_genre_field() -> None:
     session = Mock()
     key, refs = uuid4(), [uuid4(), uuid4()]
     scores = [0.87 if k == "electronic" else 0.85 for k, _ in EXAMPLES]
-    session.execute.return_value = [(key, ref, False, [], ["electronic"], []) for ref in refs]
+    session.execute.return_value = [(key, ref, None, False, [], ["electronic"], []) for ref in refs]
     sound, signature, digest = _inputs(session, {key: "Synths"})[key]
     assert sound.counts == {}
     assert classify(sound, scores) == {}
     session.execute.return_value = [
-        (key, ref, False, ["electronic", "EDM"], ["electronic"], []) for ref in refs
+        (key, ref, None, False, ["electronic", "EDM"], ["electronic"], []) for ref in refs
     ]
     genre, same_signature, new_digest = _inputs(session, {key: "Synths"})[key]
     assert genre.counts == {"electronic": 2}
     assert classify(genre, scores) == {"electronic": 0.8}
     assert same_signature == signature
     assert new_digest != digest
+    recording = uuid4()
+    session.execute.return_value = [
+        (key, ref, recording, False, ["electronic", "EDM"], [], []) for ref in refs
+    ]
+    duplicate, original_signature, revised = _inputs(session, {key: "Synths"})[key]
+    assert duplicate.tracks == 1 and duplicate.counts == {"electronic": 1}
+    assert original_signature == signature and revised != new_digest
+    assert classify(duplicate, scores) == {}

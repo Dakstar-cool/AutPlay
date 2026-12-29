@@ -63,7 +63,7 @@ class TrainingConsentCardTest {
         compose.onNodeWithText("Allow").assertIsNotEnabled()
         compose.onNodeWithText("Withdrawing stops new use and removes related training examples and unfinished work. Already trained shared models continue to work until their normal replacement; withdrawal does not remove past contributions from their weights.").assertIsDisplayed()
         capture("training-consent-granted-en-dark.png")
-        compose.onNodeWithText("Withdraw consent").performClick()
+        compose.onNodeWithText("Withdraw consent").performScrollTo().performClick()
         compose.runOnIdle { assertEquals("WITHDRAWN", decision) }
     }
 

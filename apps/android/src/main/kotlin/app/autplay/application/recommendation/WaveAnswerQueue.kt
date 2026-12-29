@@ -11,7 +11,6 @@ import app.autplay.data.security.BindingAuthorityWriteGate
 import app.autplay.domain.LocalId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
-import java.util.UUID
 
 internal data class WaveAnswerTarget(val serverRecordingId: String, val theme: String) {
     override fun toString() = "WaveAnswerTarget(<redacted>)"
@@ -103,9 +102,10 @@ internal class WaveAnswerQueue(
         if (wave.id.value != slot.snapshot || wave.genre != slot.theme || snapshot.serverProfileId != slot.profile ||
             snapshot.sourceContextId != wave.queueContext(client)
         ) return false
-        val track = db.libraryDao().questionTracks(slot.profile, listOf(ref)).singleOrNull() ?: return false
-        val target = WaveAnswerTarget(track.serverRecordingId ?: return false, slot.theme)
-        if (slot.recordingKey != "s:${target.serverRecordingId}" || !track.matchesWaveTarget(slot.profile, target)) return false
+        val recording = slot.recordingKey?.takeIf { it.startsWith("s:") }?.removePrefix("s:") ?: return false
+        val target = WaveAnswerTarget(recording, slot.theme)
+        val track = dao.tracks(slot.profile, recording).singleOrNull { it.localUserTrackRefId == ref } ?: return false
+        if (!track.matchesWaveTarget(slot.profile, target)) return false
         val previous = find(active, target)
         val state = if (previous == null) {
             // Clearing a legacy, local-only choice must never delete an answer on another device.
@@ -146,7 +146,12 @@ internal class WaveAnswerQueue(
                 matching = ref
             }
         }
-        return if (expected?.choice == null) empty else matching
+        val ref = (if (expected?.choice == null) empty else matching) ?: return null
+        // A removed entry can still have an explicit local choice on its live reference.
+        // Never attach a competing projection to another alias of the same recording.
+        return ref.takeUnless {
+            db.libraryDao().hasOtherWaveAnswer(profile, it, target.theme, "s:${target.serverRecordingId}")
+        }
     }
 
     suspend fun journalEpoch(start: WaveAnswerSession): String? {
@@ -241,15 +246,12 @@ internal class WaveAnswerQueue(
     suspend fun local(start: WaveAnswerSession, target: WaveAnswerTarget): WaveAnswerMutation? =
         update(start, target) { state, live -> state.current(live.binding) }
 
-    suspend fun acceptRemote(start: WaveAnswerSession, target: WaveAnswerTarget, revision: Long): Boolean =
-        update(start, target) { state, live -> state.acceptRemote(live.binding, revision) } == true
-
-    suspend fun keepLocal(start: WaveAnswerSession, target: WaveAnswerTarget, revision: Long): Boolean =
-        update(start, target) { state, live ->
-            val local = state.current(live.binding) ?: return@update false
-            state.edit(live.binding, UUID.randomUUID().toString(), local.choice, local.answeredAtMs,
-                local.shownAtMs, local.position, resolveRevision = revision)
-        } == true
+    suspend fun review(
+        start: WaveAnswerSession, expected: WaveAnswerConflict, action: WaveConflictAction,
+        raw: String, expectedJournalEpoch: String,
+    ): Boolean = update(start, expected.target, expectedJournalEpoch = expectedJournalEpoch) { state, live ->
+        state.review(live, expected, action, raw)
+    } == true
 
     /** Use only after M5 verified the exact predecessor. Never infer rotation from a queue row. */
     suspend fun rotate(previous: WaveAnswerBinding, active: WaveAnswerBinding): Boolean =

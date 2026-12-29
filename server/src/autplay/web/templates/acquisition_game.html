@@ -1,0 +1,44 @@
+{% from "icons.html" import icon %}
+{% set active = game_mode.available and game_mode.remaining_ms > 0 %}
+<section id="game-mode" class="game-mode" aria-labelledby="game-title"
+         data-state="{{ game_mode|tojson|forceescape }}"
+         data-unconfirmed="{{ t('game_unconfirmed') }}" data-signin="{{ t('game_signin') }}"
+         {% for key in ('off','on','unavailable','none','info','limited','day','night','restore','start','stop','pending','error','stale','uncertain','conflict') %}
+         data-{{ key }}="{{ t('game_' ~ key) }}"
+         {% endfor %}>
+  <div class="game-summary">
+    <span class="game-icon">{{ icon('game_mode') }}</span>
+    <div>
+      <div class="game-heading">
+        <h2 id="game-title">{{ t('game_title') }}</h2>
+        <span class="game-badge" data-badge role="status">{{ t('game_unavailable') if not game_mode.available else t('game_on') if active else t('game_off') }}</span>
+      </div>
+      <p data-summary>{{ t('game_none') if not game_mode.available else t('game_limited') if active else t('game_info') }}</p>
+      <p data-rate>{% if game_mode.available %}{{ t('game_restore') if active else t('game_night') if game_mode.base_kib_s == 2048 else t('game_day') }}{% endif %}</p>
+    </div>
+  </div>
+  <form method="post" action="/admin/acquisition/game-mode" aria-labelledby="game-title" hidden>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="operation_id" value="{{ game_mode.operation_id }}">
+    <label data-duration>{{ t('game_duration') }}
+      <select data-presets>
+        <option value="30">{{ t('game_half') }}</option>
+        <option value="60" selected>{{ t('game_one') }}</option>
+        <option value="120">{{ t('game_two') }}</option>
+        <option value="240">{{ t('game_four') }}</option>
+        <option value="custom">{{ t('game_custom') }}</option>
+      </select>
+    </label>
+    <label data-custom hidden>{{ t('game_minutes') }}
+      <input type="number" name="minutes" min="1" max="1440" step="1" required disabled inputmode="numeric">
+    </label>
+    <div class="game-clock" hidden>
+      {{ t('game_remaining') }}
+      <span role="timer" aria-live="off" dir="ltr"></span>
+    </div>
+    <button type="submit" disabled>{{ t('game_stop') if active else t('game_start') }}</button>
+  </form>
+  <button type="button" class="secondary" data-refresh hidden>{{ t('game_refresh') }}</button>
+  <p data-feedback role="status" aria-live="polite"></p>
+  <noscript>{{ t('game_js') }}</noscript>
+</section>

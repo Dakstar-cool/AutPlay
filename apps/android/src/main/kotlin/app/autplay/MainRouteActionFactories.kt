@@ -102,7 +102,11 @@ internal fun rememberDownloadsRouteActions(
     }
 
     return pendingIntent to DownloadsUiActions(
-        allowMetered = { scope.launch { settings.mutate { it.copy(downloadOnMeteredNetwork = true) } } },
+        setMetered = { enabled ->
+            scope.launch {
+                updateFrontendSettings(settings) { it.copy(downloadOnMeteredNetwork = enabled) }?.let(reportError)
+            }
+        },
         pendingArtistCommands = pendingArtists,
         failedArtistCommands = failedArtists,
         controlArtist = { target, command ->
@@ -744,7 +748,6 @@ internal fun buildLegacySecondaryRouteActions(
                 ProfileRemoteAction.LOGOUT_CURRENT -> RuntimeLifecycleAction.LOGOUT_CURRENT
                 ProfileRemoteAction.LOGOUT_ALL -> RuntimeLifecycleAction.LOGOUT_ALL
                 ProfileRemoteAction.REVOKE_CURRENT_DEVICE -> RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE
-                ProfileRemoteAction.DISCONNECT_LOCAL -> RuntimeLifecycleAction.DISCONNECT_LOCAL
             },
         ) },
         reenrollTrustedDevice = { admissionSnapshot?.let(admissionRuntime::reenrollTrusted) },

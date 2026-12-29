@@ -204,7 +204,16 @@ class VaultPlaybackDataSource(
                     }
                     delegate?.close()
                     validate()
-                    openSource(upstreamFactory, headers())
+                    if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+                    // This new handshake can take the full ordinary timeout. Recheck
+                    // the identity at send time, not just before starting that wait.
+                    // Reuse the grant exactly once, with no second speculative open.
+                    val retry = early.connect(::headers, ::validate)
+                    try {
+                        openSource(OkHttpDataSource.Factory(retry), emptyMap())
+                    } catch (failure: IOException) {
+                        throw retry.rejection ?: failure
+                    }
                 }
             } else {
                 acquire()

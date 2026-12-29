@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from autplay.domain.auth import AccountRole
@@ -397,28 +398,32 @@ class SqlAlchemyWebAdminRepository:
 
     def _rate_allowed(self, keys: tuple[tuple[bytes, int], ...], now: datetime) -> bool:
         expiry = now + timedelta(minutes=15)
+        window = WebLoginRateWindowRow
+        expired = window.expires_at <= now
         for key, limit in keys:
-            row = self._session.scalar(
-                select(WebLoginRateWindowRow)
-                .where(WebLoginRateWindowRow.rate_key_sha256 == key)
-                .with_for_update()
-            )
-            if row is None:
-                row = WebLoginRateWindowRow(
+            # FOR UPDATE cannot lock a missing key. Charge the first attempt and
+            # check concurrent attempts against the locked window in one statement.
+            statement = (
+                insert(window)
+                .values(
                     rate_key_sha256=key,
                     window_started_at=now,
                     expires_at=expiry,
-                    attempt_count=0,
+                    attempt_count=1,
                 )
-                self._session.add(row)
-                self._session.flush([row])
-            if row.expires_at <= now:
-                row.window_started_at = now
-                row.expires_at = expiry
-                row.attempt_count = 0
-            if row.attempt_count >= limit:
+                .on_conflict_do_update(
+                    index_elements=[window.rate_key_sha256],
+                    set_={
+                        "window_started_at": case((expired, now), else_=window.window_started_at),
+                        "expires_at": case((expired, expiry), else_=window.expires_at),
+                        "attempt_count": case((expired, 1), else_=window.attempt_count + 1),
+                    },
+                    where=expired | (window.attempt_count < limit),
+                )
+                .returning(window.attempt_count)
+            )
+            if self._session.scalar(statement) is None:
                 return False
-            row.attempt_count += 1
         return True
 
     def login_receipt(self, operation_id: UUID, request_sha256: bytes, now: datetime) -> bool:

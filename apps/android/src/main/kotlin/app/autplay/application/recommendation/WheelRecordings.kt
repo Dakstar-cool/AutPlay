@@ -1,11 +1,20 @@
 package app.autplay.application.recommendation
 
+import app.autplay.application.artist.ArtistExclusions
+import app.autplay.data.local.AutPlayDatabase
 import app.autplay.data.local.dao.LibraryDao
 import app.autplay.data.local.entity.UserTrackRefEntity
 
 /** Match the scope of a wave answer. A local recording ID is never a server recording ID. */
 internal fun UserTrackRefEntity.waveRecordingKey(): String =
     serverRecordingId?.let { "s:$it" } ?: localRecordingId?.let { "l:$it" } ?: "r:$localUserTrackRefId"
+
+internal suspend fun LibraryDao.wheelDurations(owner: String, refs: Collection<String>): Map<String, Long> = buildMap {
+    for (page in refs.chunked(200)) for (row in waveDurations(owner, page)) {
+        val duration = row.durationMs ?: continue
+        if (duration in 1L..604_800_000L) put(row.refId, duration)
+    }
+}
 
 /** One owner's current wheel calculation. The queue still rechecks every playable reference. */
 internal class WheelRecordings {
@@ -15,8 +24,13 @@ internal class WheelRecordings {
         for (row in rows) keys.putIfAbsent(row.localUserTrackRefId, row.waveRecordingKey())
     }
 
-    suspend fun load(dao: LibraryDao, owner: String, ids: Collection<String>) {
-        for (page in ids.filterNot(keys::containsKey).chunked(200)) include(dao.questionTracks(owner, page))
+    suspend fun load(database: AutPlayDatabase, owner: String, ids: Collection<String>) {
+        // A blocked artist must not occupy a place under the per-theme cap, even as a guest.
+        val unseen = ids.filterNot(keys::containsKey)
+        val blocked = ArtistExclusions(database).blockedTracks(owner, unseen)
+        for (page in unseen.filterNot(blocked::contains).chunked(200)) {
+            include(database.libraryDao().questionTracks(owner, page))
+        }
     }
 
     fun contribution(ids: Collection<String>, weight: (String) -> Double): Double {

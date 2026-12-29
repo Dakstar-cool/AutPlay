@@ -162,7 +162,7 @@ class HomePlaybackHeroTest {
         for (sign in signs.values) for (path in listOfNotNull(sign.path, sign.detail)) {
             assertFalse(androidx.compose.ui.graphics.vector.PathParser().parsePathString(path).toPath().isEmpty)
         }
-        val mix = app.autplay.application.recommendation.HomeWheelMix("hip_hop", null, setOf("a", "b"))
+        val mix = app.autplay.application.recommendation.HomeWheelMix("hip_hop", null, setOf("a", "b"), durationMs = 3_600_000L)
         assertEquals("genre:hip_hop", signs.signFor("hip_hop", mix)?.key)
         val electronic = mix.copy(genre = "electronic", pulseKeys = electronicPairs)
         assertEquals("genre:electronic", signs.signFor("electronic", electronic)?.key)

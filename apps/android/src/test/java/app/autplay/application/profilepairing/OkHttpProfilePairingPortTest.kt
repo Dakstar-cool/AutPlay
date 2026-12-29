@@ -4,6 +4,7 @@ import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.M5DeviceKeyStore
 import app.autplay.data.security.SessionCredentialEnvelope
 import app.autplay.data.security.SessionCredentialEnvelopeCodec
+import app.autplay.data.security.SessionRotationUnavailable
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
@@ -17,10 +18,30 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OkHttpProfilePairingPortTest {
+    @Test fun onlyNetworkOutagesAllowLeavingWithoutAReceipt() {
+        fun failed(kind: PairingConnectionFailure, status: Int?) = PairingNetworkResult.Failure(
+            "server_unavailable", connectionIssue = PairingConnectionIssue(kind, UUID.randomUUID().toString(), status),
+        ).isServerUnavailable()
+        assertTrue(failed(PairingConnectionFailure.TIMEOUT, 200))
+        assertTrue(failed(PairingConnectionFailure.TRANSPORT, null))
+        assertTrue(failed(PairingConnectionFailure.DNS, null))
+        assertFalse(failed(PairingConnectionFailure.TLS, null))
+        assertFalse(failed(PairingConnectionFailure.RESPONSE, 200))
+        assertFalse(failed(PairingConnectionFailure.TRANSPORT, 401))
+        assertTrue(java.io.IOException(java.io.EOFException()).isServerUnreachable())
+        assertFalse(javax.net.ssl.SSLException(java.io.EOFException()).isServerUnreachable())
+        for (status in listOf(408, 429, 500, 502, 503, 504)) {
+            val unavailable = status in listOf(408, 502, 503, 504)
+            assertEquals(unavailable, failed(PairingConnectionFailure.HTTP, status))
+            assertEquals(unavailable, SessionRotationUnavailable(status).isServerUnreachable())
+        }
+    }
+
     @Test fun discoveryRejectsResponseAboveContractBoundBeforeParsing() = runBlocking {
         val server = MockWebServer()
         server.start()
@@ -44,6 +65,70 @@ class OkHttpProfilePairingPortTest {
         assertFails { LifecycleCommand(LifecycleAction.REVOKE_DEVICE, operation) }
         assertFails { LifecycleCommand(LifecycleAction.LOGOUT_ALL, operation, app.autplay.domain.DeviceId(UUID.randomUUID().toString())) }
         assertTrue(LifecycleCommand(LifecycleAction.REVOKE_DEVICE, operation, app.autplay.domain.DeviceId(UUID.randomUUID().toString())).targetDeviceId != null)
+    }
+
+    @Test fun currentLogoutAcceptsBothTerminalOutcomesForItsOwnOperation() = withLifecyclePort { server, port, profile ->
+        val command = LifecycleCommand(LifecycleAction.LOGOUT_CURRENT, UUID.randomUUID().toString())
+        for (outcome in listOf("APPLIED", "ALREADY_TERMINAL")) {
+            server.enqueue(MockResponse().setBody(logoutReceipt(command.operationId, outcome)))
+            assertTrue(port.lifecycle(profile, command) is PairingNetworkResult.Success)
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/api/v1/account/sessions/current/logout", request.path)
+            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+            assertEquals(command.operationId, body.getValue("operation_id").jsonPrimitive.content)
+        }
+    }
+
+    @Test fun currentLogoutRejectsUnconfirmedOrUnrelatedSuccessResponses() = withLifecyclePort { server, port, profile ->
+        val command = LifecycleCommand(LifecycleAction.LOGOUT_CURRENT, UUID.randomUUID().toString())
+        val applied = logoutReceipt(command.operationId, "APPLIED")
+        val invalid = listOf(
+            "{}",
+            logoutReceipt(UUID.randomUUID().toString(), "APPLIED"),
+            logoutReceipt(command.operationId, "PENDING"),
+            applied.replace("\"v1\"", "\"v2\""),
+            applied.replace("\"schema_version\":1", "\"schema_version\":\"1\""),
+            applied.replace("2026-12-29T12:00:00Z", "invalid"),
+            applied.dropLast(1) + ",\"unexpected\":true}",
+        )
+        for (receipt in invalid) {
+            server.enqueue(MockResponse().setBody(receipt))
+            val result = port.lifecycle(profile, command) as PairingNetworkResult.Failure
+            val requestId = requireNotNull(server.takeRequest().getHeader("X-Request-ID"))
+            assertEquals("server_unavailable", result.code)
+            assertEquals(PairingConnectionIssue(PairingConnectionFailure.RESPONSE, requestId, 200), result.connectionIssue)
+        }
+    }
+
+    @Test fun otherLifecycleCommandsKeepTheirExistingResponseHandling() = withLifecyclePort { server, port, profile ->
+        val commands = listOf(
+            LifecycleCommand(LifecycleAction.LOGOUT_ALL, UUID.randomUUID().toString()),
+            LifecycleCommand(LifecycleAction.REVOKE_DEVICE, UUID.randomUUID().toString(), DeviceId(UUID.randomUUID().toString())),
+        )
+        for (command in commands) {
+            server.enqueue(MockResponse().setBody("{}"))
+            assertTrue(port.lifecycle(profile, command) is PairingNetworkResult.Success)
+        }
+    }
+
+    private fun logoutReceipt(operationId: String, outcome: String) =
+        """{"contract_version":"v1","schema_version":1,"operation_id":"$operationId","outcome":"$outcome","terminal_at":"2026-12-29T12:00:00Z"}"""
+
+    private fun withLifecyclePort(
+        test: suspend (MockWebServer, OkHttpProfilePairingPort, ServerProfileId) -> Unit,
+    ) = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val profile = ServerProfileId(UUID.randomUUID().toString())
+            val credentials = StoredCredentials(SessionCredentialEnvelopeCodec.encode(
+                SessionCredentialEnvelope(accessToken = "a".repeat(32), refreshToken = null, generation = 0),
+            ))
+            val port = OkHttpProfilePairingPort(
+                { server.url("/").toString().trimEnd('/') }, credentials, EmptyKeys, allowUnsafeDevelopmentHttp = true,
+            )
+            try { test(server, port, profile) } finally { credentials.clear(profile) }
+        }
     }
 
     @Test fun standardApiErrorEnvelopePreservesMachineReadableCode() = runBlocking {

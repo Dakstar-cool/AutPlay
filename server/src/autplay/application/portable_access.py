@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 from autplay.domain.auth import (
+    AccessAuthenticationUnavailableError,
     AccessTokenClaims,
     InvalidAccessTokenError,
     PortableAccessAdmission,
@@ -44,7 +45,12 @@ def authorize_original_portable_access(
         ):
             raise InvalidAccessTokenError
         return admission.principal, replace(claims, portable_admission=admission)
+    except AccessAuthenticationUnavailableError:
+        # Preserve the temporary refusal, never the driver's exception context.
+        unavailable = True
     except Exception:
         # No driver/SQL parameters, raw token or nested exception escapes auth.
-        pass
+        unavailable = False
+    if unavailable:
+        raise AccessAuthenticationUnavailableError from None
     raise InvalidAccessTokenError from None

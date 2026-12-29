@@ -11,6 +11,22 @@ class MomentPlaybackTest {
     private val sets = MomentPlaylist("owner", "list", "Для подхода", "SETS", 45, 1)
     private val interval = sets.copy(mode = "INTERVAL")
 
+    @Test fun previewCursorBelongsToOneRequestAndUsesAbsoluteRecordingTime() {
+        val clip = MomentClip(local, 70_000, 105_000)
+        val first = MomentStatus.Preview("owner", "ref", clip)
+        val repeat = MomentStatus.Preview("owner", "ref", clip)
+        assertNull(first.position.value)
+        first.sample(900)
+        assertEquals(70_900L, first.position.value)
+        first.sample(900)
+        assertEquals(70_900L, first.position.value)
+        first.sample(100)
+        assertEquals(70_100L, first.position.value)
+        first.sample(Long.MAX_VALUE)
+        assertEquals(105_000L, first.position.value)
+        assertNull(repeat.position.value)
+    }
+
     @Test fun delayedEndCallbackDoesNotAddTimeAfterTheClipHasStopped() {
         val clip = MomentClip(local, 70_000, 106_000)
         // M52 had 126–199 ms of excess per automatic end. Include both 15 s checkpoints.

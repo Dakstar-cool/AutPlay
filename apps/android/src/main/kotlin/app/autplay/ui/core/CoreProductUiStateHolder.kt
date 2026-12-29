@@ -70,6 +70,9 @@ public fun rememberCoreProductUiState(bindingKey: String?): CoreProductUiState =
     saver = CoreProductUiState.Saver,
 ) { CoreProductUiState(CoreProductSavedState(
     scopes = automaticSearchScopes(bindingKey),
-    searchKind = LibrarySearchKind.Track,
+    searchKind = initialLibrarySearchKind(bindingKey),
     librarySection = LibrarySection.Overview,
 )) }
+
+internal fun initialLibrarySearchKind(bindingKey: String?): LibrarySearchKind =
+    if (bindingKey == null) LibrarySearchKind.Track else LibrarySearchKind.All

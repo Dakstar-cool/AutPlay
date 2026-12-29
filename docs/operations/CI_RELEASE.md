@@ -198,6 +198,43 @@ approval. The audit sub-package also retains its evidence-only boundary and neve
 deployment. No caller may rewrite either boundary into `PRODUCTION_RELEASE` merely because the
 local finalizer passed.
 
+<a id="upgrade-1110"></a>
+
+## Upgrading from 1.1.9 to 1.1.10
+
+Upgrade Sona first. Rehearse on an isolated copy and record the commit, signed APK hash,
+image digests, backup generation and operator decision for the [target](DEPLOYMENT.md).
+
+1. Pause intake, drain writers and retain the old installation. Back up PostgreSQL and
+   Vault together and [verify the restore](BACKUP_RESTORE.md#isolated-restore). With
+   workers stopped, apply the [migration](../../server/migrations/versions/0100_diagnostic_history.py)
+   from `0099_portable_kinds` to the single head `0100_diagnostic_history`. Check the new
+   `audit.diagnostic_minute` and `audit.diagnostic_batch` tables and compare account,
+   Vault and queue state with the baseline.
+2. Start the matching API, Admin Web, Stream and workers. Check readiness, sync and
+   playback with 1.1.9, including an authorized byte range and denial to another account.
+   Keep `AUTPLAY_ADMIN_WEB_ENABLED` confined to the admin service. As OWNER or ADMIN,
+   open [Connection history](OBSERVABILITY.md#connection-history-in-1110) at
+   `/admin/connection-history`. Check version filtering with and without the Android
+   version header. Confirm the mobile endpoint cannot serve the admin page.
+3. For [shared acquisition](SHARED_ACQUISITION.md#перед-обновлением), update the agent,
+   launcher, downloader image and bridge from the same commit. Preserve the queue,
+   receipts and `AUTPLAY_ADMIN_ACQUISITION_CONTROL_ROOT`. Run only one agent per queue.
+   Verify a fresh heartbeat and a test job. On the [home profile](../../tools/local_music_acquisition/NETWORK_BUDGET.md#домашний-профиль-1110),
+   check the agent's `ACQUISITION_NETWORK_BUDGET` path and verify that the OWNER sees
+   game mode take effect only after the agent acknowledges it.
+4. Test a clean install and a same-signer upgrade of `app.autplay` from build 58 to 59
+   under the agreed device conditions. [Room 36 → 37](../../apps/android/src/androidTest/kotlin/app/autplay/data/local/RoomUpgrade117Test.kt)
+   adds nullable `queue_entry.wave_path`. Check that old entries retain their order and
+   have null paths. Reopen the app and verify the profile, library, downloads, current
+   track and position. Repeat playback, background, restart and sync checks with 1.1.10.
+
+On failure, freeze writes. If the candidate has accepted no new writes, stop it and
+switch back to the intact 1.1.9 installation and its matching agent configuration.
+After new writes, preserve the current generation and use a compatible forward fix.
+Never downgrade the live schema or clear Android data. Reopen intake in stages after
+the owner accepts the target checks.
+
 <a id="rehearsing-the-118-upgrade-and-recovery"></a>
 
 ## Rehearsing the 1.1.9 upgrade and recovery
@@ -327,8 +364,11 @@ client. This guard only covers those data formats. It does not certify a rollbac
 
 Publish an approved draft with `scripts/github_release.py`. The public production downloads
 are the signed Android APK and one Sona server package for Linux x86-64. The Mac Community DMG
-accompanies versions released on macOS. For `v1.1.9`, upload exactly
-`autplay-1.1.9-production.apk` and `autplay-server-v1.1.9.docker.tar.gz`.
+accompanies versions released on macOS. For `v1.1.10`, upload exactly
+`autplay-1.1.10-production.apk` and `autplay-server-v1.1.10.docker.tar.gz`.
+On hosts running shared acquisition, include the [acquisition agent, launcher and image
+in the same rollout](SHARED_ACQUISITION.md#перед-обновлением). Build them from the same
+source revision as Sona. The operator bundle stays private and is not a third release asset.
 Before publication, verify that the default branch contains the matching two-file rule in
 [`scripts/github_release.py`](../../scripts/github_release.py). The
 [release download check](../../.github/workflows/release-downloads.yml) reads that branch

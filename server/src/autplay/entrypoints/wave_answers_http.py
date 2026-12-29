@@ -1,5 +1,6 @@
 """Opt-in personal answers. No identifiers in URLs, access logs or shared journals."""
 
+import re
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Literal
@@ -18,7 +19,7 @@ from autplay.domain.wave_answer import (
     WaveAnswerTarget,
     wave_answer_offset,
 )
-from autplay.runtime.http import ApiError
+from autplay.runtime.http import WAVE_ANSWER_REQUEST_BYTES, ApiError
 
 _HEADERS = {"Cache-Control": "private, no-store", "Pragma": "no-cache"}
 
@@ -35,18 +36,22 @@ def _journal_epoch(request: Request) -> UUID:
 
 async def _body(request: Request) -> bytes:
     types = request.headers.getlist("content-type")
-    if (
+    if "content-encoding" in request.headers or request.scope.get("query_string"):
+        raise ApiError("wave_answer_invalid", "Invalid request.", 400)
+    if request.method == "POST" and (
         len(types) != 1
-        or types[0].partition(";")[0].strip().lower() != "application/json"
-        or "content-encoding" in request.headers
-        or request.url.query
+        or not re.fullmatch(
+            r'application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?', types[0].strip(), re.I
+        )
     ):
         raise ApiError("wave_answer_invalid", "Invalid request.", 400)
     raw = bytearray()
     async for chunk in request.stream():
-        if len(raw) + len(chunk) > 8192:
+        if len(raw) + len(chunk) > WAVE_ANSWER_REQUEST_BYTES:
             raise ApiError("wave_answer_too_large", "Request too large.", 413)
         raw.extend(chunk)
+    if request.method == "GET" and raw:
+        raise ApiError("wave_answer_invalid", "Invalid request.", 400)
     return bytes(raw)
 
 
@@ -65,7 +70,7 @@ def _response(state: WaveAnswerState | None, result: WaveAnswerStatus | None = N
 def wave_answers_router(service: WaveAnswers, authenticate: Callable[[Request], None]) -> APIRouter:
     router = APIRouter(prefix="/wave-answers/v1", dependencies=[Depends(authenticate)])
 
-    @router.get("")
+    @router.get("", dependencies=[Depends(_body)])
     def capability() -> JSONResponse:
         return JSONResponse({"version": 1}, headers=_HEADERS)
 

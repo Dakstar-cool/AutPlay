@@ -2,7 +2,25 @@ from typing import Any
 
 import pytest
 from autplay.adapters.external_collections import CollectionReader
+from autplay.application.collection_projection import _favorite_excluded
 from autplay.domain.external_collections import CollectionError, parse_collection_link
+
+
+@pytest.mark.parametrize(
+    ("provider", "selection", "excluded"),
+    [
+        ("yandex", None, False),
+        ("soundcloud", True, False),
+        ("soundcloud", False, True),
+        ("soundcloud", "true", True),
+        ("spotify", True, True),
+        ("unknown", None, True),
+    ],
+)
+def test_favorite_taste_requires_supported_source(
+    provider: str, selection: object, excluded: bool
+) -> None:
+    assert _favorite_excluded(provider, {"catalog_selection": selection}) is excluded
 
 
 def test_yandex_reconciles_like_ids_preserving_aliases_and_unavailable_rows() -> None:

@@ -310,6 +310,9 @@ class MomentPlayerDeviceTest {
         val started = SystemClock.elapsedRealtime()
         MomentStatus.preview.value = request
         fixture.await("preview paused queue") { fixture.main { !fixture.controller!!.playWhenReady } }
+        fixture.await("preview cursor inside selected window") {
+            request.position.value?.let { it > first.startMs && it < first.endMs } == true
+        }
         fixture.await("preview ended") { MomentStatus.preview.value == null }
         assertNull(MomentStatus.failed.value)
         assertTrue(SystemClock.elapsedRealtime() - started >= 1_500)

@@ -18,6 +18,7 @@ from autplay.application.internet_acquisition import (
 )
 from autplay.application.job_worker import JobLeaseLost
 from autplay.application.music_library import MusicError, MusicLibraryService
+from autplay.application.subscription_release import follow_entry_id
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.track_metadata import TrackMetadataService
 from autplay.domain.auth import AccountRole, Principal
@@ -225,14 +226,15 @@ class PostgresInternetAcquisitionRepository:
                 session.add(ref)
                 session.flush()
                 source.user_track_ref_id = ref.user_track_ref_id
-                session.add(
-                    LibraryEntryRow(
-                        user_id=source.user_id,
-                        user_track_ref_id=ref.user_track_ref_id,
-                        source="SEARCH",
-                        availability_status="PENDING",
-                    )
+                entry = LibraryEntryRow(
+                    user_id=source.user_id,
+                    user_track_ref_id=ref.user_track_ref_id,
+                    source="SEARCH",
+                    availability_status="PENDING",
                 )
+                if session.get_one(JobRow, source.job_id).priority == 4:
+                    entry.library_entry_id = follow_entry_id(ref.user_track_ref_id)
+                session.add(entry)
                 session.flush()
             # Existing identity writers lock Recording before the ref; match that order.
             recording = session.scalar(

@@ -1,0 +1,23 @@
+<resources>
+    <string name="server_change">Change server</string>
+    <string name="server_change_title">New server</string>
+    <string name="server_change_address">New server address</string>
+    <string name="server_change_check">Check</string>
+    <string name="server_change_current">Connected to %1$s</string>
+    <string name="server_change_unreachable_origin">Can’t reach %1$s</string>
+    <string name="server_change_same">You’re already connected to this server.</string>
+    <string name="server_change_unavailable">Could not verify the new server. Check the address and your network. Your current connection is unchanged.</string>
+    <string name="server_change_confirm">Change server?</string>
+    <string name="server_change_stream">Music streaming · %1$s</string>
+    <string name="server_change_explanation">Your current session on the previous server will end. Your profile on this phone and sessions on other devices will stay active. You’ll need to sign in on the new server.</string>
+    <string name="server_change_ending_session">Ending your session on the previous server…</string>
+    <string name="server_change_previous_unavailable">The previous server is unreachable. Enter your password again to retry, or sign out later.</string>
+    <string name="server_change_without_logout">Switch now, sign out later</string>
+    <string name="server_change_without_logout_title">Sign out later?</string>
+    <string name="server_change_without_logout_warning">When %1$s is reachable again, this phone will try to sign out automatically. Your session may stay active until the server confirms. This phone will check your password locally. You’ll need to sign in on the new server.</string>
+    <string name="server_change_switching">Changing servers…</string>
+    <string name="server_change_defer_failed">Couldn’t schedule sign-out. Your current connection is unchanged. Please try again.</string>
+    <string name="server_change_logout_unconfirmed">The previous server did not confirm that your session ended. Your server hasn’t changed. Check your connection and try again.</string>
+    <string name="server_change_failed">Could not change servers. Check the address again and retry.</string>
+    <string name="server_change_continue">Change</string>
+</resources>

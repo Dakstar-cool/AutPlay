@@ -54,6 +54,12 @@ private fun JsonObject?.isSourceLabel(ignoreNormalizationVersion: Boolean = fals
         this?.get("locked")?.jsonPrimitive?.booleanOrNull != true &&
         (ignoreNormalizationVersion || this?.get("normalization_version")?.jsonPrimitive?.contentOrNull != "display-v9")
 
+internal fun TrackMetadata.protectsTags(key: String): Boolean {
+    val proof = provenance[key] as? JsonObject ?: return false
+    return (proof["source"] as? JsonPrimitive)?.contentOrNull == "USER" ||
+        (proof["locked"] as? JsonPrimitive)?.booleanOrNull == true
+}
+
 internal fun TrackMetadata?.allowsRawArtistAlias(): Boolean {
     val proof = this?.provenance?.get("artist") as? JsonObject
     return proof?.get("locked")?.jsonPrimitive?.booleanOrNull != true &&
@@ -98,9 +104,10 @@ internal suspend fun AutPlayDatabase.projectMetadata(profile: String, track: Str
         (server.provenance[key] as? JsonObject)?.get("source_id")?.jsonPrimitive?.contentOrNull != "local-file"
     }.toMutableMap()
     val moodProof = server.provenance["moods"] as? JsonObject
-    val protectedMoods = (moodProof?.get("locked") as? JsonPrimitive)?.booleanOrNull == true ||
-        (moodProof?.get("source") as? JsonPrimitive)?.contentOrNull == "USER"
+    val protectedMoods = server.protectsTags("moods")
+    // Keep an explicit clear and its proof across local file re-reads, independently for each axis.
     if (protectedMoods && "moods" !in serverFields) serverFields["moods"] = JsonNull
+    if (server.protectsTags("genres") && "genres" !in serverFields) serverFields["genres"] = JsonNull
     // Sona marks only inferred values. A local re-read can restore this revision's estimate
     // from beneath a file tag. Never carry the estimate over to another server revision.
     val inferredMoods = (server.payload["audio_moods_v1"] as? JsonArray)?.takeIf {

@@ -173,6 +173,16 @@ class SharedAcquisition:
                 results.setdefault(item.request_id, item.candidate())
         return list(results.values())[:MAX_INTERNET_TRACKS]
 
+    def submitted(self, actor: Principal, job_id: UUID, recording: UUID) -> bool:
+        """A resumed pass must verify its receipt even if the Vault is populated already."""
+        if actor.user_id != self.owner or actor.role is not AccountRole.OWNER:
+            return False
+        queue = uuid5(job_id, f"source-pass-v1:{recording}")
+        return any(
+            (self.root / folder / f"{queue}.json").is_file()
+            for folder in ("status", "catalogue-results")
+        )
+
     def cancel(self, actor: Principal, job_id: UUID, recording: UUID) -> None:
         """Stop only a previously submitted pass for this owner and job."""
         queue = uuid5(job_id, f"source-pass-v1:{recording}")

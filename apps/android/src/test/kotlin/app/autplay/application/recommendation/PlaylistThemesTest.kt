@@ -102,7 +102,7 @@ class PlaylistThemesTest {
         assertEquals(base["energy"], adjusted["energy"])
     }
 
-    @Test fun explicitDecisionForOneIntersectionDoesNotChangeTheParentOrItsNeighbors() {
+    @Test fun aRejectedIntersectionLeavesTheParentAndItsNeighborsAlone() {
         val pair = "mue:aggressive+running"
         val answer = WaveSuitabilityEntity("owner", "song", pair, WaveFit.NO)
         val members = listOf(PlaylistWaveMember("gym", "song"))
@@ -114,6 +114,24 @@ class PlaylistThemesTest {
         val corrected = PlaylistWaveWeights.combine(lists, members, listOf(answer.copy(choice = WaveFit.STRONG)))
         assertEquals(1.25, corrected.forTheme(pair).getValue("song"), 0.0)
         assertFalse(corrected.rejects("song", pair))
+    }
+
+    @Test fun aPositiveTripleSupportsItsRegisteredParentsButCannotOverrideAVeto() {
+        val triple = "mue:aggressive+running+genre:rock"
+        val pair = "mue:aggressive+running"
+        val yes = WaveSuitabilityEntity("owner", "song", triple, WaveFit.STRONG)
+        val no = yes.copy(theme = pair, choice = WaveFit.NO)
+        for (answers in listOf(listOf(yes, no), listOf(no, yes))) {
+            val personal = PlaylistWaveWeights.combine(emptyMap(), emptyList(), answers)
+            val expected = setOf("aggressive", "running", "rock", "mue:aggressive+genre:rock", "mue:running+genre:rock", triple)
+            assertEquals(expected, personal.byTrack.getValue("song").keys)
+            assertTrue(expected.all { personal.marks("song", it) })
+            assertFalse(personal.marks("song", pair))
+            assertFalse(personal.marks("song", "sport"))
+        }
+        val tags = index.matches("Панк-рок")
+        assertEquals(setOf("tag:punk rock", "rock"), tags.direct)
+        assertTrue("tag:metal" in tags.weights && "tag:metal" !in tags.direct)
     }
 
     @Test fun ownerGenresOnlyExtendTheirOwnDictionaryAndObservedPairsAreStronger() {

@@ -60,20 +60,36 @@ internal class OnlinePlaybackDevice(
         requiresAuthorization() && binding()?.let { !lease.validFor(it) } == true
 
     fun start(action: () -> Unit = play) {
+        startWhile({ true }, action)
+    }
+
+    /** A delayed resume can be superseded without changing either account or queue. */
+    fun startWhile(current: () -> Boolean, action: () -> Unit): Job? {
+        if (!current()) return null
         val owner = binding()
         val snapshot = queueId()
         if (!requiresAuthorization() || owner == null || snapshot == null || lease.validFor(owner)) {
             action()
-            return
+            return null
         }
         val previous = requested
         val attempt = scope.launch(start = CoroutineStart.LAZY) {
             operations.withLock {
-                if (binding() != owner || queueId() != snapshot || !connected()) return@withLock
+                fun stillCurrent() = isActive && binding() == owner && queueId() == snapshot && current()
+                if (!stillCurrent()) return@withLock
+                val details = if (connected()) readCheckpoint() else null
+                if (!stillCurrent()) return@withLock
+                // The network can disappear while waiting for the monitor or reading Room.
+                // Use the same offline path as a play command issued after disconnection.
+                if (!connected()) {
+                    action()
+                    return@withLock
+                }
                 val sent = now()
-                val response = request(owner, "acquire", details = readCheckpoint())
-                val stillCurrent = binding() == owner && queueId() == snapshot
-                if (!stillCurrent) return@withLock
+                val response = request(owner, "acquire", details = details)
+                // A cancelled socket can surface as IOException while the device goes offline.
+                // Never let that cancelled acquire enter the offline start path.
+                if (!stillCurrent()) return@withLock
                 if (accept(owner, response, sent) || unsupported == owner || !connected()) {
                     update(OnlinePlaybackUi())
                     action()
@@ -93,6 +109,7 @@ internal class OnlinePlaybackDevice(
             }
         }
         attempt.start()
+        return attempt
     }
 
     fun cancelStart() {

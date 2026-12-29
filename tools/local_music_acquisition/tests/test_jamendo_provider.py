@@ -117,6 +117,37 @@ def test_catalogue_recording_selects_the_matching_duration_before_download(
     assert _provider().acquire(item, tmp_path).expected_duration_seconds == 180
 
 
+def test_ambiguous_namesakes_cannot_authorize_the_first_result(monkeypatch, tmp_path):
+    song = _candidate("Artist", "Title")
+    one = replace(song, source_metadata={"external_ids": {"native_artist_id": "11"}})
+    other = replace(
+        song, track_id="2", source_metadata={"external_ids": {"native_artist_id": "22"}}
+    )
+    monkeypatch.setattr(jamendo, "search_tracks", lambda *_a, **_kw: (one, other))
+    monkeypatch.setattr(jamendo, "download_track", lambda *_a, **_kw: pytest.fail("audio"))
+    item = PlaylistItem(1, "Artist", "Title", expected_duration_seconds=180, catalogue_id="mbid")
+    with pytest.raises(ProviderMiss, match="ambiguous_artist"):
+        _provider().acquire(item, tmp_path)
+
+
+@pytest.mark.parametrize("change", ["other", "missing", "duration", "title", "name"])
+def test_refreshed_permission_cannot_switch_recording(monkeypatch, tmp_path, change):
+    initial = replace(
+        _candidate("Artist", "Title"), source_metadata={"external_ids": {"native_artist_id": "11"}}
+    )
+    refreshed = {
+        "other": replace(initial, source_metadata={"external_ids": {"native_artist_id": "22"}}),
+        "missing": replace(initial, source_metadata=None),
+        "duration": replace(initial, duration_seconds=200),
+        "title": replace(initial, title="Another song"),
+        "name": replace(initial, artist="Someone else"),
+    }[change]
+    monkeypatch.setattr(jamendo, "refresh_track_permission", lambda *_a, **_kw: refreshed)
+    with pytest.raises(jamendo.JamendoToolError, match="download_identity_changed"):
+        jamendo.download_track(jamendo.RankedTrack(initial, 1.0), tmp_path, transport=object())
+    assert not list(tmp_path.iterdir())
+
+
 def test_search_skips_malformed_candidate_without_losing_valid_result() -> None:
     valid = {
         "id": "1",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID
@@ -14,6 +14,7 @@ from autplay.application.recommendations import (
     RecommendationPipelineRunner,
     baseline_pipeline_definition,
     pipeline_manifest_document,
+    required_snapshot_policies,
 )
 from autplay.domain.adaptive_recommendations import OriginLane, TemporalEvidence, TemporalSignal
 from autplay.domain.recommendations import (
@@ -57,6 +58,23 @@ _ORIGIN_IDS = {
 }
 SONA_SHADOW_PIPELINE_KEY = "sona-lite-shadow"
 SONA_SHADOW_PIPELINE_VERSION = "1"
+_SHADOW_BY_BASELINE = {
+    "1": (SONA_SHADOW_PIPELINE_VERSION, "r1b-sona-lite-shadow-v1"),
+    "5": ("2", "sona-lite-shadow-cpu5-v2"),
+    "6": ("3", "sona-lite-shadow-cpu6-v3"),
+    "7": ("4", "sona-lite-shadow-cpu7-v4"),
+    "8": ("5", "sona-lite-shadow-cpu8-v5"),
+    "9": ("6", "sona-lite-shadow-cpu9-v6"),
+    "10": ("7", "sona-lite-shadow-cpu10-v7"),
+}
+
+
+def sona_shadow_version(baseline_version: str) -> str:
+    """Return the shadow version bound to one supported CPU graph."""
+
+    if baseline_version not in _SHADOW_BY_BASELINE:
+        raise ValueError("unsupported Sona comparison baseline")
+    return _SHADOW_BY_BASELINE[baseline_version][0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +101,7 @@ class SonaShadowService:
         tokenizer_sha256: str,
         model_manifest_sha256: str,
         postprocessor: RecommendationPipelineRunner | None = None,
-        baseline_version: Literal["1", "5"] = "1",
+        baseline_version: Literal["1", "5", "6", "7", "8", "9", "10"] = "1",
     ) -> None:
         self._semantic_ids = semantic_ids
         self._inference = inference
@@ -96,6 +114,7 @@ class SonaShadowService:
             model_manifest_sha256=model_manifest_sha256,
             baseline_version=baseline_version,
         )
+        self._baseline = baseline_pipeline_definition(baseline_version)
 
     @property
     def tokenizer_sha256(self) -> str:
@@ -113,6 +132,11 @@ class SonaShadowService:
     def pipeline(self) -> PipelineDefinition:
         return self._pipeline
 
+    def matches_baseline(self, pipeline: PipelineDefinition) -> bool:
+        """Bind the comparison to its CPU manifest, independent of routing status."""
+
+        return self._baseline == replace(pipeline, lifecycle_status=self._baseline.lifecycle_status)
+
     def run(
         self,
         query: RecommendationQuery,
@@ -124,6 +148,12 @@ class SonaShadowService:
     ) -> SonaShadowResult:
         if not query.shadow:
             return SonaShadowResult(None, None, True, "SHADOW_NOT_REQUESTED")
+        cpu = self._baseline.version
+        policies = required_snapshot_policies(cpu)
+        if policies and baseline.policy_version not in policies:
+            raise ValueError(f"CPU {cpu} shadow requires snapshot {' or '.join(policies)}")
+        if (cpu == "6" or policies) and baseline.owner_organic_play_count is None:
+            raise ValueError(f"CPU {cpu} shadow requires a frozen owner listening count")
         if any(value.owner_user_id != query.user_id for value in evidence):
             raise ValueError("cross-owner Sona history rejected")
         recording_ids = tuple(
@@ -380,12 +410,12 @@ def sona_shadow_pipeline_definition(
     *,
     tokenizer_manifest_sha256: str,
     model_manifest_sha256: str,
-    baseline_version: Literal["1", "5"] = "1",
+    baseline_version: Literal["1", "5", "6", "7", "8", "9", "10"] = "1",
 ) -> PipelineDefinition:
     """Freeze one shared-model shadow graph without changing P11's manifest."""
 
-    if baseline_version not in {"1", "5"}:
-        raise ValueError("unsupported Sona comparison baseline")
+    version = sona_shadow_version(baseline_version)
+    revision = _SHADOW_BY_BASELINE[baseline_version][1]
     p11 = baseline_pipeline_definition(baseline_version)
     shared_authorities = tuple(
         component
@@ -407,10 +437,8 @@ def sona_shadow_pipeline_definition(
     )
     draft = PipelineDefinition(
         pipeline_key=SONA_SHADOW_PIPELINE_KEY,
-        version=SONA_SHADOW_PIPELINE_VERSION if baseline_version == "1" else "2",
-        implementation_revision=(
-            "r1b-sona-lite-shadow-v1" if baseline_version == "1" else "sona-lite-shadow-cpu5-v2"
-        ),
+        version=version,
+        implementation_revision=revision,
         manifest_sha256="0" * 64,
         components=components,
         generator_budgets=(("sona-lite-semantic-decoder", 1),),
@@ -445,4 +473,5 @@ __all__ = (
     "build_sona_inference_request",
     "sona_inference_request_document",
     "sona_shadow_pipeline_definition",
+    "sona_shadow_version",
 )

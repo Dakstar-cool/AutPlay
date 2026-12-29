@@ -1,7 +1,7 @@
 <resources>
     <string name="account_statistics_description">Account listening history from all connected devices. Refreshes when you open your profile or tap Refresh.</string>
     <string name="portable_account_title">Account</string>
-    <string name="portable_account_summary">Your ID, listening history and preferences belong to this account. Create it offline and connect it to different servers.</string>
+    <string name="portable_account_summary">Create or recover an account</string>
     <string name="portable_account_login">Login / ID</string>
     <string name="portable_account_password">Password</string>
     <string name="portable_account_password_repeat">Repeat password</string>
@@ -14,7 +14,7 @@
     <string name="portable_account_show_code">Show recovery code</string>
     <string name="portable_account_code_notice">Store all 43 characters safely. This code grants account access; do not share it. It needs the account document on this phone or a trusted server. After a reset, save the recovery file too: it retains previous keys for other servers.</string>
     <string name="portable_account_code_saved">I saved the code</string>
-    <string name="portable_account_recover">Forgot password / recover account</string>
+    <string name="portable_account_recover">Recover account</string>
     <string name="portable_account_cancel_recovery">Cancel recovery</string>
     <string name="portable_account_import_file">Choose recovery file</string>
     <string name="portable_account_file_ready">Recovery file checked — choose another</string>
@@ -28,7 +28,6 @@
     <string name="portable_account_transition_unavailable">This server uses a key missing from this recovery history. Use the recovery file that includes that key; an already revoked key cannot regain server access.</string>
     <string name="portable_account_recovery_trust">Open the server connection screen and confirm the trusted server before recovery.</string>
     <string name="portable_account_expired">The previous connection expired and was released. Select and trust the server, then sign in again.</string>
-    <string name="portable_account_pending">The connection result needs verification. Retry to restore the same session.</string>
-    <string name="portable_account_auth_failed">Check your account ID and password. If no password has been set, configure it in Account first.</string>
+    <string name="portable_account_pending">The connection is still unconfirmed. Retry when the server is available. You don’t need to enter the address again.</string>
     <string name="portable_account_operation_failed">Account operation could not be completed. Check your ID, password and server connection. An account with a different identity cannot be linked.</string>
 </resources>

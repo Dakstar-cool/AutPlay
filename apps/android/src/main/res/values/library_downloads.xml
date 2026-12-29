@@ -1,0 +1,10 @@
+<resources>
+    <string name="library_download_failed">Download failed</string>
+    <string name="library_download_cancelled">Download cancelled</string>
+    <string name="library_download_preparing">Preparing track download…</string>
+    <string name="library_download_track">Track</string>
+    <string name="library_download_album">Album</string>
+    <string name="library_download_playlist">Playlist</string>
+    <string name="library_download_discography">Discography</string>
+    <string name="library_download_discographies">Discographies</string>
+</resources>

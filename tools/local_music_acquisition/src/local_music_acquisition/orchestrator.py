@@ -18,8 +18,10 @@ from .models import (
     ProviderFailure,
     ProviderMiss,
 )
+from .network_budget import BudgetUnavailable
 from .normalization import normalize_items
 from .playlist import PlaylistParseError, normalize_numbered_collection, parse_playlist
+from .providers._transfer_deadline import PacingLimitExceeded
 from .providers.base import AcquisitionProvider, queue_source_order
 
 MAX_PLAYLIST_TRACKS = 500
@@ -57,6 +59,7 @@ class _ProviderLane:
     provider: AcquisitionProvider
     failure_threshold: int | None
     parallelism: int = 1
+    budget_blocked: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     slots: threading.BoundedSemaphore = field(init=False)
     probe_active: bool = False
@@ -91,6 +94,9 @@ class _ProviderLane:
         with self.slots:
             with self.lock:
                 self.wait_seconds += time.monotonic() - waiting
+                if self.budget_blocked.is_set():
+                    self.deferred += 1
+                    return _Attempt("deferred", self.provider.name, "network_budget_unavailable")
                 probe = self.circuit_open
                 if probe:
                     if (
@@ -113,6 +119,12 @@ class _ProviderLane:
                     self._record(attempt, probe=probe, epoch=epoch)
                     self.first_downloaded += int(first and attempt.status == "downloaded")
                 return attempt
+            except BudgetUnavailable:
+                # Local backpressure is neither a provider error nor a successful probe.
+                self.budget_blocked.set()
+                with self.lock:
+                    self.deferred += 1
+                return _Attempt("deferred", self.provider.name, "network_budget_unavailable")
             finally:
                 with self.lock:
                     self.request_seconds += time.monotonic() - started
@@ -202,10 +214,12 @@ class DownloadSession:
             order = queue_source_order(names, source_order)
             providers = tuple(sorted(providers, key=lambda p: order.index(p.name)))
             self.rotation_size = len(names)
+        self.budget_blocked = threading.Event()
         self.lanes = tuple(
             _ProviderLane(
                 provider,
                 failure_threshold,
+                budget_blocked=self.budget_blocked,
                 parallelism=concurrency.get(provider.name, 1),
                 cooldown_seconds=cooldown_seconds,
             )
@@ -214,7 +228,7 @@ class DownloadSession:
 
     @property
     def available(self) -> bool:
-        return any(
+        return not self.budget_blocked.is_set() and any(
             not lane.circuit_open
             or time.monotonic() >= lane.opened_at + (lane.cooldown_seconds or 0)
             for lane in self.lanes
@@ -292,9 +306,21 @@ def _download_item(
     for index, lane in enumerate(lanes):
         if stop is not None and stop.is_set():
             return TrackOutcome(item.row_number, "failed", None, False, "download_interrupted")
-        attempt = lane.invoke(item, output_directory, first=index == 0)
+        try:
+            attempt = lane.invoke(item, output_directory, first=index == 0)
+        except PacingLimitExceeded:
+            # This file needs a different local policy. Leave other rows and sources available.
+            return TrackOutcome(
+                item.row_number,
+                "needs_review",
+                lane.provider.name,
+                index > 0,
+                "network_budget_wait_exceeded",
+            )
         if attempt.status == "deferred":
             last_deferred = attempt
+            if attempt.error_code == "network_budget_unavailable":
+                break
             continue
         if attempt.status == "miss":
             last_miss = attempt

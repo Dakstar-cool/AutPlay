@@ -17,9 +17,9 @@ from autplay.domain.resource_execution import (
     ProcessIdentity,
 )
 
-from .models.account import DeviceRow, UserAccountRow, UserSessionRow
 from .models.catalog_execution import CatalogExecutionRow
 from .models.metadata_execution import MetadataProviderGateRow
+from .session_authority import lock_active_session_generation
 
 type CatalogStatus = IngestExecutionStatus[CatalogExecutionTicket]
 
@@ -58,26 +58,7 @@ def _status(row: CatalogExecutionRow) -> CatalogStatus:
 
 
 def _authority(session: Session, user: UUID, device: UUID, actor: UUID) -> int:
-    generation = session.scalar(
-        select(UserAccountRow.authority_generation)
-        .join(DeviceRow, DeviceRow.user_id == UserAccountRow.user_id)
-        .join(
-            UserSessionRow,
-            (UserSessionRow.user_id == UserAccountRow.user_id)
-            & (UserSessionRow.device_id == DeviceRow.device_id),
-        )
-        .where(
-            UserAccountRow.user_id == user,
-            UserAccountRow.status == "ACTIVE",
-            UserAccountRow.deleted_at.is_(None),
-            DeviceRow.device_id == device,
-            DeviceRow.revoked_at.is_(None),
-            UserSessionRow.session_id == actor,
-            UserSessionRow.revoked_at.is_(None),
-            UserSessionRow.expires_at > func.clock_timestamp(),
-        )
-        .with_for_update()
-    )
+    generation = lock_active_session_generation(session, user, device, actor)
     if generation is None:
         raise ResourceAdmissionError("metadata_catalog_unauthorized")
     return generation

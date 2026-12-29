@@ -108,6 +108,7 @@ def _catalog() -> tuple[Catalog, str]:
 @dataclass(frozen=True)
 class Control:
     listeners: dict[str, frozenset[str]]
+    artists: dict[str, frozenset[str]]
     sizes: dict[str, int]
     minimum: int
 
@@ -121,6 +122,7 @@ def _split(data: Document, catalog_hash: str) -> Control:
     sizes: dict[str, int] = {}
     seen: dict[tuple[str, str], str] = {}
     listeners = {}
+    artists = {}
     for group in SPLITS:
         rows = data[group]
         if not isinstance(rows, list) or not rows:
@@ -173,7 +175,8 @@ def _split(data: Document, catalog_hash: str) -> Control:
                     seen[field, item] = group
             if group == "control":
                 listeners[_id(row["track_id"])] = keys["listener_ids"]
-    return Control(listeners, sizes, minimum)
+                artists[_id(row["track_id"])] = keys["artist_ids"]
+    return Control(listeners, artists, sizes, minimum)
 
 
 def _predictions(

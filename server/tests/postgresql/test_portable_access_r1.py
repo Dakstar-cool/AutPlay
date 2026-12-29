@@ -35,16 +35,21 @@ from autplay.domain.auth import (
     Principal,
 )
 from autplay.domain.profile_pairing import iso8601
+from autplay.domain.sync_binding_v2 import SyncBindingV2Error
 from autplay.entrypoints.api import create_app
+from autplay.entrypoints.auth_http import bearer_authentication
 from autplay.entrypoints.composition import build_auth_service, build_sync_binding_authenticator
 from autplay.entrypoints.privacy_deletion import DeletionEvidenceRuntime
+from autplay.runtime.http import install_error_handlers
 from autplay.runtime.settings import ApiSettings
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
+from psycopg.errors import LockNotAvailable
 from pydantic import SecretStr
 from sqlalchemy import Engine, event, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.attributes import set_committed_value
 from typed_assertions import method_owner, present, require_instance
@@ -416,6 +421,48 @@ def test_absent_receipt_and_real_v1_portable_grant_keep_small_ttl(grant: Grant) 
     with grant.portable.legacy.sessions.begin() as s:
         s.delete(s.get(PortableAccountChallengeRow, grant.challenge_id))
     reject_all(grant)
+
+
+def test_bearer_checks_portable_evidence_once_and_survives_lock_timeout(
+    grant: Grant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth = grant.auth()
+    app = FastAPI()
+    install_error_handlers(app)
+    calls = 0
+    reads = 0
+    original = SqlAlchemyPortableAccessReader._read
+
+    def observe(self: SqlAlchemyPortableAccessReader, *args: Any) -> PortableAccessAdmission:
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise OperationalError("private query", None, LockNotAvailable("private key"))
+        if reads == 3:
+            raise SyncBindingV2Error("sync_binding_unavailable", 503)
+        return original(self, *args)
+
+    monkeypatch.setattr(SqlAlchemyPortableAccessReader, "_read", observe)
+
+    @app.get("/api/v1/auth/me", dependencies=[Depends(bearer_authentication(auth))])
+    def me(request: Request) -> bool:
+        nonlocal calls
+        calls += 1
+        assert isinstance(request.state.principal, Principal)
+        assert isinstance(request.state.access_token_id, UUID)
+        return True
+
+    with TestClient(app, headers={"Authorization": "Bearer " + grant.token()}) as client:
+        assert client.get("/api/v1/auth/me").status_code == 200
+        assert reads == 1
+        response = client.get("/api/v1/auth/me")
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "server_unavailable"
+        assert "private" not in response.text and "www-authenticate" not in response.headers
+        assert client.get("/api/v1/auth/me").status_code == 503
+        assert calls == 1
+        assert client.get("/api/v1/auth/me").status_code == 200
+        assert reads == 4 and calls == 2
 
 
 def test_db_failure_and_final_clock_after_owned_release_reject(

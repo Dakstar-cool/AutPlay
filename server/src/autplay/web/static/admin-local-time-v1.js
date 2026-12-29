@@ -1,10 +1,12 @@
 "use strict";
 (() => {
   const locale = document.documentElement.lang === "ru" ? "ru-RU" : "en-US";
-  const formatter = new Intl.DateTimeFormat(locale, {
+  const options = {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit",
     minute: "2-digit", hourCycle: "h23", timeZoneName: "short"
-  });
+  };
+  const minutes = new Intl.DateTimeFormat(locale, options);
+  const seconds = new Intl.DateTimeFormat(locale, { ...options, second: "2-digit" });
   const dayKey = new Intl.DateTimeFormat("en-CA", { dateStyle: "short" });
   const dayLabel = new Intl.DateTimeFormat(locale, { dateStyle: "long" });
 
@@ -37,7 +39,7 @@
       const date = new Date(instant);
       if (!Number.isFinite(date.getTime())) continue;
       node.dataset.renderedInstant = instant;
-      node.textContent = formatter.format(date);
+      node.textContent = (node.dataset.localTime === "seconds" ? seconds : minutes).format(date);
     }
     for (const table of root.querySelectorAll("table[data-local-days]:not([data-local-days-applied])")) {
       groupDownloadsByLocalDay(table);

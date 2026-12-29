@@ -152,6 +152,8 @@ class MusicDiscoveryCard:
     performance_types: tuple[str, ...] = ()
     guest_artist_ids: tuple[UUID, ...] = ()
     artist_members: tuple[dict[str, str], ...] = ()
+    # Internal evidence for the artist preview. An edition keeps its own date on the wire.
+    first_release_date: str | None = None
 
     def __post_init__(self) -> None:
         if not self.title.strip() or len(self.title) > 500:

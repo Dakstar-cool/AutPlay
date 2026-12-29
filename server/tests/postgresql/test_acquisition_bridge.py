@@ -8,6 +8,7 @@ import json
 import os
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -20,6 +21,8 @@ from autplay.adapters.postgresql.models import (
     DeviceRow,
     LibraryEntryRow,
     SyncEventRow,
+    UploadChunkRow,
+    UploadSessionRow,
     UserAccountRow,
     UserSessionRow,
 )
@@ -52,11 +55,86 @@ sys.modules[_SPEC.name] = bridge
 _SPEC.loader.exec_module(bridge)
 
 
-@pytest.mark.usefixtures("internal_io_budget")
-@pytest.mark.parametrize("metadata_fail_first", [False, True])
+def _recover_saved_upload(backend: Any, receipt: Any, worker: JobWorker) -> dict[str, Any]:
+    """Recreate a playlist publication interrupted after create(), before its first byte."""
+    state = backend.advance(receipt, {})
+    worker.run_once()
+    state = backend.advance(receipt, state)
+    state = backend.advance(receipt, state)
+    assert state["state"] == "UPLOADING"
+    previous = UUID(state["upload_id"])
+    with backend.sessions.begin() as session:
+        upload = session.get(UploadSessionRow, previous)
+        assert upload is not None
+        upload.created_at = datetime.now(UTC) - timedelta(days=2)
+        upload.expires_at = datetime.now(UTC) - timedelta(days=1)
+
+    for field in ("upload_id", "import_id", "recording_id", "library_id", "ref_id"):
+        with pytest.raises(bridge.ReceiptError, match="receipt_upload_mismatch"):
+            backend.resume_receipt(receipt, {**state, field: str(uuid4())})
+    with pytest.raises(bridge.ReceiptError, match="receipt_checkpoint_invalid"):
+        backend.resume_receipt(receipt, {})
+    payload = receipt.audio.read_bytes()
+    receipt.audio.write_bytes(b"x" * len(payload))
+    with pytest.raises(bridge.ReceiptError, match="receipt_integrity_mismatch"):
+        backend.resume_receipt(receipt, state)
+    receipt.audio.write_bytes(payload)
+    receipt = bridge.read_receipt(receipt.path, receipt.audio.parent.parent)
+    with backend.sessions() as session:
+        assert session.scalar(select(func.count()).select_from(UploadSessionRow)) == 1
+    conflict, _ = backend.vault.create(
+        backend.principal,
+        recording_id=UUID(state["recording_id"]),
+        expected_size=receipt.byte_size,
+        declared_sha256=receipt.sha256,
+        idempotency_key="different-publication",
+    )
+    with pytest.raises(bridge.ReceiptError, match="receipt_recording_conflict"):
+        backend.resume_receipt(receipt, state)
+    backend.vault.cancel(backend.principal, conflict.upload_id)
+
+    renewed = backend.resume_receipt(receipt, state)
+    assert renewed["upload_id"] != state["upload_id"]
+    assert renewed["renewed_from"] == str(previous)
+    assert backend.resume_receipt(receipt, state) == renewed
+    for key in ("import_id", "recording_id", "library_id", "ref_id"):
+        assert renewed[key] == state[key]
+    with pytest.raises(bridge.ReceiptError, match="receipt_upload_mismatch"):
+        backend.resume_receipt(receipt, {**renewed, "renewed_from": str(uuid4())})
+    uploaded = backend.resume_receipt(receipt, renewed)
+    assert uploaded["state"] == "INGESTING"
+    worker.run_once()
+    result: dict[str, Any] = backend.resume_receipt(receipt, uploaded)
+    assert result["state"] == "PUBLISHED"
+    assert backend.resume_receipt(receipt, result) == result
+    # Even losing every checkpoint since expiry must reuse the committed replacement.
+    assert backend.resume_receipt(receipt, state) == renewed
+    assert backend.resume_receipt(receipt, renewed)["variant_id"] == result["variant_id"]
+    with backend.sessions() as session:
+        assert session.scalar(select(func.count()).select_from(UploadSessionRow)) == 3
+        original = session.get(UploadSessionRow, previous)
+        assert original is not None and original.state == "EXPIRED" and not original.received_size
+        assert session.scalar(select(func.count()).select_from(UploadChunkRow)) >= 2
+    return result
+
+
+@pytest.mark.parametrize(
+    ("metadata_fail_first", "recovery"),
+    [(False, None), (True, None), (False, "direct"), (False, "admitted")],
+)
 def test_receipt_replay_publishes_one_playable_entry(
-    database_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metadata_fail_first: bool
+    database_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    metadata_fail_first: bool,
+    recovery: str | None,
+    request: pytest.FixtureRequest,
 ) -> None:
+    if recovery != "direct":
+        request.getfixturevalue("internal_io_budget")
+    monkeypatch.setenv(
+        "AUTPLAY_DIRECT_VAULT_UPLOAD_ENABLED", "true" if recovery == "direct" else "false"
+    )
     monkeypatch.setenv("AUTPLAY_DATABASE_URL", database_url)
     monkeypatch.setenv("AUTPLAY_AUTH_SIGNING_SECRET", "test-only-auth-" * 4)
     monkeypatch.setenv("AUTPLAY_PUBLIC_ACCESS_SOURCE_HMAC_SECRET", "test-only-source-" * 4)
@@ -77,6 +155,8 @@ def test_receipt_replay_publishes_one_playable_entry(
     audio_dir = tmp_path / "music/tracks" / key / "jamendo"
     audio_dir.mkdir(parents=True)
     payload = b"immutable bridge test bytes"
+    if recovery:
+        payload += bytes(1024 * 1024)
     (audio_dir / "sample.flac").write_bytes(payload)
     receipt_path = audio_dir.parent / "receipt.json"
     receipt_path.write_text(
@@ -156,6 +236,10 @@ def test_receipt_replay_publishes_one_playable_entry(
         "signature": list(receipt.signature),
     }
     try:
+        if recovery:
+            checkpoint.update(_recover_saved_upload(backend, receipt, worker))
+            receipt = bridge.read_receipt(receipt_path, tmp_path / "music")
+            checkpoint["signature"] = list(receipt.signature)
         for _ in range(20):
             previous = dict(checkpoint)
             checkpoint = bridge.advance_checkpoint(backend, receipt, previous)
@@ -183,10 +267,13 @@ def test_receipt_replay_publishes_one_playable_entry(
             assert session.scalar(select(func.count()).select_from(LibraryEntryRow)) == 1
             assert session.scalar(select(func.count()).select_from(UserSessionRow)) == 0
             admissions = session.scalars(select(ResourceAdmissionRow)).all()
-            assert admissions
-            assert {row.authority_kind for row in admissions} == {"LOCAL_BRIDGE"}
-            assert {row.resource_type for row in admissions} == {"UPLOAD_INTENT"}
-            assert {row.state for row in admissions} == {"RELEASED"}
+            if recovery == "direct":
+                assert not admissions and backend.resource is None
+            else:
+                assert admissions
+                assert {row.authority_kind for row in admissions} == {"LOCAL_BRIDGE"}
+                assert {row.resource_type for row in admissions} == {"UPLOAD_INTENT"}
+                assert {row.state for row in admissions} == {"RELEASED"}
             assert session.scalar(select(func.count()).select_from(ResourceIoPermitRow)) == 0
             assert session.scalar(select(func.count()).select_from(ResourceIoExecutionRow)) == 0
             published = session.scalars(

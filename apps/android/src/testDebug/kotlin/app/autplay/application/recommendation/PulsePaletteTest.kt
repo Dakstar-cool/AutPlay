@@ -52,6 +52,28 @@ class PulsePaletteTest {
             ""","provenance":{"moods":{"locked":true}}"""), evidence(List(7) { 4 })).isEmpty())
     }
 
+    @Test fun sadAndHappyNeedExplicitEvidenceForNamedMixesAndArtwork() {
+        for ((mood, other) in listOf("sad" to "happy", "happy" to "sad")) {
+            val fields = """"genres":["rock"],"moods":["$mood"]"""
+            val inferred = ""","audio_moods_v1":["$mood"]"""
+            val automatic = card(fields, inferred)
+            assertTrue(PulsePalette.labels(automatic, null).isEmpty())
+            assertTrue(NamedWaveMix.explicitTags(automatic).isEmpty())
+
+            val conflicting = listOf(other, "dance", "genre:pop")
+            val scores = PulseEvidence(7, 42, conflicting, conflicting, true, List(7) { 4 }, List(7) { 4 })
+            val manual = inferred + ""","provenance":{"moods":{"source":"USER","locked":true}}"""
+            val chosen = card(fields, manual)
+            assertEquals(setOf("$mood+genre:rock"), PulsePalette.labels(chosen, scores))
+            assertEquals(setOf(mood), NamedWaveMix.explicitTags(chosen))
+            for (clear in listOf("[]", "null")) {
+                val cleared = card(""""genres":["rock"],"moods":$clear""", manual)
+                assertTrue(PulsePalette.labels(cleared, scores).isEmpty())
+                assertTrue(NamedWaveMix.explicitTags(cleared).isEmpty())
+            }
+        }
+    }
+
     @Test fun snapshotRequiresCurrentScopeRevisionConsentAndExpiry() {
         val file = folder.newFile()
         val (header, line) = requireNotNull(javaClass.getResourceAsStream("/pulse-palette-v1.jsonl"))

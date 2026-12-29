@@ -93,6 +93,14 @@ object PlaybackMediaSourceFactory {
             .followRedirects(false)
             .followSslRedirects(false)
             .retryOnConnectionFailure(false)
+            // OkHttp can still replay a GET on 503 + Retry-After: 0. Keep retries
+            // with Media3, including an ordinary fallback and the next seek range.
+            .addNetworkInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (response.code == 503 && response.header("Retry-After")?.toIntOrNull() == 0) {
+                    response.newBuilder().removeHeader("Retry-After").build()
+                } else response
+            }
             .build()
 
     internal fun streamHttp(
@@ -107,10 +115,15 @@ object PlaybackMediaSourceFactory {
     internal fun cachedVault(
         context: Context,
         http: HttpDataSource.Factory = streamHttp(),
+        windowProbe: String = "",
     ): DataSource.Factory {
         val components = MediaDownloadComponents.get(context.applicationContext)
+        val upstream = VaultPlaybackDataSource.productionFactory(context, http, playback = true)
+        val playback = if (app.autplay.BuildConfig.DEBUG && app.autplay.BuildConfig.APPLICATION_ID == "app.autplay.qa") {
+            streamWindowProbe(upstream, windowProbe) { PlaybackRuntimeState.state.value.isPlaying }
+        } else upstream
         return cachedVaultDataSourceFactory(
-            components.downloadCache, components.streamCache, VaultPlaybackDataSource.productionFactory(context, http, playback = true),
+            components.downloadCache, components.streamCache, playback,
         )
     }
 

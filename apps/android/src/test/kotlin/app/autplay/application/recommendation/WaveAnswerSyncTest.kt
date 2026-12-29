@@ -61,6 +61,33 @@ class WaveAnswerSyncTest {
         assertTrue(client.finish(session, session, request, status, service.state()))
     }
 
+    @Test fun onlyTheExactAuthorizedConflictCanBeShownOrResolved() {
+        val local = start()
+        val remote = WaveAnswerState(1, local.copy(eventId = id(), choice = WaveFit.PARTIAL))
+        val pair = WaveAnswerConflict(local, remote)
+        val raw = WaveAnswerWire.encodeState(remote)
+        assertTrue(first.finish(a, a, local, WaveAnswerStatus.CONFLICT, raw))
+        for (action in WaveConflictAction.entries) {
+            assertFalse(first.review(a, pair, action, "null"))
+            assertFalse(first.review(b, pair, action, raw))
+            assertFalse(first.review(a.copy(supported = false), pair, action, raw))
+            assertFalse(first.review(a, pair.copy(local = local.copy(eventId = id())), action, raw))
+            assertFalse(first.review(a, pair, action, raw.replace(remote.mutation.eventId, id())))
+            assertEquals(remote, first.conflict(owner))
+            assertEquals(local, first.current(owner))
+        }
+        assertTrue(first.review(a, pair, WaveConflictAction.SHOW, raw))
+        val newer = WaveAnswerState(2, sample.copy(eventId = id(), baseRevision = 1, choice = WaveFit.NO))
+        val corrected = WaveAnswerWire.encodeState(newer)
+        assertFalse(first.review(a, pair, WaveConflictAction.KEEP_LOCAL, corrected))
+        assertEquals(newer, first.conflict(owner))
+        assertNull(first.begin(a))
+        assertTrue(first.review(a, pair.copy(remote = newer), WaveConflictAction.ACCEPT_REMOTE, corrected))
+        assertEquals(newer.mutation, first.current(owner))
+        assertNull(first.conflict(owner))
+        assertNull(first.begin(a))
+    }
+
     @Test fun exactWireVectorAndPrivateContext() {
         val request = start()
         val raw = """{"event_id":"$firstId","recording_id":"$recording","theme":"running","base_revision":0,"choice":"STRONG","answered_at_ms":2000,"shown_at_ms":1000,"algorithm_version":"playlist-indirect-v1","position":8}"""
@@ -552,6 +579,34 @@ class WaveAnswerSyncTest {
         send(client, live, WaveAnswerStatus.APPLIED)
         assertNull(restart(client, successor).begin(live))
         assertNull(requireNotNull(WaveAnswerWire.decodeState(service.state())).mutation.choice)
+    }
+
+    @Test fun lostReplyAcrossTwoConfirmedRotationsAndAFreshInstallation() {
+        val request = start()
+        assertEquals(WaveAnswerStatus.APPLIED, service.post(request))
+        val middle = owner.copy(sessionId = id(), sessionGeneration = 1)
+        val current = middle.copy(sessionId = id(), sessionGeneration = 2)
+        val live = WaveAnswerSession(current, supported = true)
+        val original = saved(first)
+        val once = requireNotNull(WaveAnswerSync.restoreAfterConfirmedRotation(
+            owner, middle, recording, "running", original,
+        ))
+        val twice = requireNotNull(WaveAnswerSync.restoreAfterConfirmedRotation(
+            middle, current, recording, "running", saved(once, middle),
+        ))
+        val installation = current.copy(bindingId = UUID.randomUUID(), deviceId = DeviceId.random(),
+            sessionFamilyId = id(), sessionId = id(), sessionGeneration = 0)
+        assertNull(WaveAnswerSync.restore(installation, recording, "running", saved(twice, current)))
+        assertNull(WaveAnswerSync.restoreAfterConfirmedRotation(middle, current, recording, "running", original))
+        assertFalse(twice.finish(live, live, request, WaveAnswerStatus.APPLIED, service.state()))
+        assertEquals(request, twice.begin(live))
+        send(twice, live, WaveAnswerStatus.REPLAY)
+        val fresh = WaveAnswerSync(installation, recording, "running")
+        val session = WaveAnswerSession(installation, supported = true)
+        assertNull(fresh.begin(session))
+        assertTrue(fresh.receive(session, session, service.state()))
+        assertEquals(request, fresh.current(installation))
+        assertFalse(fresh.hasPending(installation))
     }
 
     @Test fun rotationDoesNotInferAuthorityFromSimilarBindingsOrNewerCounters() {

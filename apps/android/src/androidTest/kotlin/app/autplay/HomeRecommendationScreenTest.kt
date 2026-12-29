@@ -7,6 +7,8 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performScrollToKey
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -15,6 +17,7 @@ import app.autplay.application.recommendation.OfflineRecommendationRepository
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.ui.AppLanguage
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.entity.CatalogEditionTrack
 import app.autplay.data.local.entity.LibraryEntryEntity
 import app.autplay.data.local.entity.RecordingProjectionEntity
 import app.autplay.data.local.entity.RecommendationPackEntity
@@ -83,16 +86,33 @@ class HomeRecommendationScreenTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         waitForHome()
         val releaseTile = hasTestTag("home-release:$RELEASE") and hasText("Relevant release")
-        composeRule.onNodeWithTag("home-product-list").performScrollToKey("home:new-releases")
-        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("home-release-strip").fetchSemanticsNodes().isNotEmpty() }
+        scrollToReleases()
         composeRule.onNodeWithTag("home-release-strip").performScrollToKey(RELEASE)
         composeRule.onNode(releaseTile).assertIsDisplayed()
         assertNoRecommendationRowsOrImpressions()
         scenario?.recreate()
         waitForHome()
-        composeRule.onNodeWithTag("home-product-list").performScrollToKey("home:new-releases")
-        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("home-release-strip").fetchSemanticsNodes().isNotEmpty() }
+        scrollToReleases()
         assertNoRecommendationRowsOrImpressions()
+        composeRule.onNodeWithTag("home-release-strip").performScrollToKey(RELEASE)
+        composeRule.onNode(releaseTile).performClick()
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodesWithTag("collection-details").fetchSemanticsNodes().any {
+                it.config[SemanticsProperties.IndexForKey]("album-track-$RELEASE_TRACK") >= 0
+            }
+        }
+        val track = hasText("Brand-new single")
+        composeRule.onNodeWithTag("collection-details").performScrollToNode(track)
+        composeRule.onNode(track).assertIsDisplayed()
+    }
+
+    private fun scrollToReleases() {
+        val home = composeRule.onNodeWithTag("home-product-list")
+        composeRule.waitUntil(10_000) {
+            home.fetchSemanticsNode().config[SemanticsProperties.IndexForKey]("home:new-releases") >= 0
+        }
+        home.performScrollToKey("home:new-releases")
+        composeRule.waitUntil(10_000) { composeRule.onAllNodesWithTag("home-release-strip").fetchSemanticsNodes().isNotEmpty() }
     }
 
     private fun assertNoRecommendationRowsOrImpressions() {
@@ -180,7 +200,7 @@ class HomeRecommendationScreenTest {
             listOf(
                 ReleaseProjectionEntity(
                     localReleaseId = RELEASE,
-                    serverReleaseId = null,
+                    serverReleaseId = VAULT_RELEASE,
                     serverReleaseGroupId = null,
                     title = "Relevant release",
                     displayArtist = "AutPlay Artist",
@@ -199,8 +219,7 @@ class HomeRecommendationScreenTest {
                     localReleaseTrackId = RELEASE_TRACK,
                     serverReleaseTrackId = null,
                     localReleaseId = RELEASE,
-                    // This recording has no UserTrackRef. The release is relevant because the
-                    // active profile owns another recording by the same normalized artist.
+                    // This track is delivered but has no listens. Another track qualifies the artist.
                     localRecordingId = NEW_RELEASE_RECORDING,
                     mediumPosition = 1,
                     sequenceNo = 1,
@@ -248,14 +267,29 @@ class HomeRecommendationScreenTest {
                 serverProfileId = PROFILE,
             ),
         )
-        val base = requireNotNull(db.libraryDao().trackRef(TRACK))
-        for (i in 1L..3L) {
-            val track = java.util.UUID(0, i).toString()
-            db.libraryDao().upsertTrackRef(base.copy(localUserTrackRefId = track, serverUserTrackRefId = null,
-                localRecordingId = null, serverRecordingId = null, rawTitle = "Liked song $i",
-                rawArtist = "AutPlay Artist", resolutionStatus = "UNRESOLVED"))
-            db.libraryDao().upsertPreference(app.autplay.data.local.entity.UserTrackPreferenceEntity(
-                track, "LIKED", null, false, "SYNCED", 0, NOW, PROFILE))
+        val now = System.currentTimeMillis()
+        fun newId() = java.util.UUID.randomUUID().toString()
+        val delivered = newId()
+        db.libraryDao().upsertTrackRef(UserTrackRefEntity(
+            delivered, newId(), NEW_RELEASE_RECORDING, NEW_RELEASE_SERVER_RECORDING, "RESOLVED",
+            "Brand-new single", "AutPlay Artist", "Relevant release", 175_000, 1.0, "CLEAN",
+            1, 0, now, now, null, PROFILE,
+        ))
+        db.libraryDao().upsertEntry(LibraryEntryEntity(
+            newId(), newId(), delivered, now, "IMPORT", "VAULT", "CLEAN", 1, 0, null,
+            now, PROFILE, personalSave = true,
+        ))
+        db.catalogProjectionDao().putEditionTrack(CatalogEditionTrack(
+            PROFILE, RELEASE_TRACK, VAULT_RELEASE, NEW_RELEASE_SERVER_RECORDING, newId(), newId(),
+            "Relevant release", "AutPlay Artist", "ALBUM", java.time.LocalDate.now().toString(),
+            1, 1, null, "Brand-new single", "AutPlay Artist", 175_000, false, 1, 1,
+        ))
+        repeat(20) { i ->
+            db.historyDao().insert(app.autplay.data.local.entity.ListeningEventEntity(
+                java.util.UUID.randomUUID().toString(), TRACK, RECORDING, now - (i + 1) * 180_000L,
+                180_000L, 180_000L, 1.0, "ORGANIC", "GENERAL", null, "NONE", false, "SYNCED", now,
+                serverProfileId = PROFILE,
+            ))
         }
     }
 
@@ -288,6 +322,7 @@ class HomeRecommendationScreenTest {
         const val TRACK = "88888888-8888-4888-8888-888888888888"
         const val LIBRARY_ENTRY = "99999999-9999-4999-8999-999999999999"
         const val RELEASE = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        const val VAULT_RELEASE = "a0000000-0000-4000-8000-000000000001"
         const val RELEASE_TRACK = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
         const val NEW_RELEASE_RECORDING = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
         const val NEW_RELEASE_SERVER_RECORDING = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"

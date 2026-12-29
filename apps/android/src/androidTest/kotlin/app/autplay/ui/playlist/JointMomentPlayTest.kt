@@ -63,20 +63,20 @@ class JointMomentPlayTest {
             val source = loadMomentSource(context, repo.profile, ref, originalEntry, 25_000, 40_000)
             val second = MomentClip(source.version, 2_000, 4_000)
             val first = MomentClip(source.version, 14_000, 19_000)
-            repo.save(id, ref, second)
+            val anchor = repo.save(id, ref, second)
             repo.save(id, ref, first.copy(startMs = 13_000))
             val saved = repo.dao.snapshot(repo.profile, id).last().entry
-            repo.save(id, ref, first, saved)
-            repo.move(checkNotNull(repo.dao.entry(repo.profile, saved.id)), -1)
+            val updated = repo.save(id, ref, first, saved)
+            repo.move(updated, anchor, after = false)
             assertEquals(saved.id, repo.dao.snapshot(repo.profile, id).first().entry.id)
 
             compose.setContent { AutPlayTheme { MomentButton() } }
             compose.onNodeWithTag("moments").performClick()
             compose.waitUntil(12_000) { compose.onAllNodesWithText(name).fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText(name).performClick()
-            val range = context.getString(R.string.moments_range, "00:14", "00:19", "00:05")
+            val range = context.getString(R.string.moments_bounds, "00:14", "00:19")
             compose.waitUntil(12_000) { compose.onAllNodesWithText(range).fetchSemanticsNodes().isNotEmpty() }
-            compose.onAllNodesWithText(context.getString(R.string.moments_play))[0].assertIsEnabled().performClick()
+            compose.onNodeWithTag("moment-play-${saved.id}").assertIsEnabled().performClick()
 
             // The Room transaction can finish while the dialog coroutine still has to dispatch StartQueue.
             compose.waitUntil(12_000) { compose.onAllNodes(isDialog()).fetchSemanticsNodes().isEmpty() }

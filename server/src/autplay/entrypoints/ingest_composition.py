@@ -25,6 +25,7 @@ from autplay.adapters.postgresql.vault_uow import (
 )
 from autplay.adapters.windows_process_tree import WindowsJobTree
 from autplay.application.ingest_cleanup import IngestCleanupService
+from autplay.application.job_worker import WorkerProgress, WorkerStage
 from autplay.domain.resource_admission import ResourceAdmissionError
 from autplay.domain.vault import VaultError, VaultLimits
 from autplay.ports.discovery import AcquisitionBoundaryAuthorizer
@@ -103,8 +104,10 @@ class IngestWorkerRuntime:
             stop_requested=stop_requested,
         )
 
-    def drain_cleanup(self) -> int:
+    def drain_cleanup(self, *, progress: WorkerProgress | None = None) -> int:
         """Try one canonical intent per tick; keyset rotation avoids a blocked head."""
+        if progress is not None:
+            progress.stage = WorkerStage.INGEST_PENDING
         pending = self.cleanup_repository.next_pending(
             after=self._after, created_by=self._pass_cutoff
         )
@@ -120,6 +123,8 @@ class IngestWorkerRuntime:
             pending = self.cleanup_repository.next_pending(after=None, created_by=None)
             if pending is None:
                 return 0
+        if progress is not None:
+            progress.stage = WorkerStage.INGEST_CLEANUP
         self._after, observed_at = pending
         # Bound every pass, including the one following a deferral. Otherwise
         # fresh device IDs can indefinitely overtake a pending Internet upload.

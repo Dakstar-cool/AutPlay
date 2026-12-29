@@ -1,0 +1,8 @@
+<resources>
+    <string name="profile_friends_unavailable">Друзья пока недоступны. Проверьте подключение к серверу.</string>
+    <string name="profile_edit_public_id">Настроить публичный ID</string>
+    <string name="profile_choose_name">Выбрать имя</string>
+    <string name="profile_change_name">Изменить имя</string>
+    <string name="profile_invite_methods">QR-код, файл или текст</string>
+    <string name="profile_recovery_required">Сохраните код или файл восстановления</string>
+</resources>

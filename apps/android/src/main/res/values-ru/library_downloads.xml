@@ -1,0 +1,10 @@
+<resources>
+    <string name="library_download_failed">Ошибка загрузки</string>
+    <string name="library_download_cancelled">Загрузка отменена</string>
+    <string name="library_download_preparing">Подготовка трека к загрузке…</string>
+    <string name="library_download_track">Трек</string>
+    <string name="library_download_album">Альбом</string>
+    <string name="library_download_playlist">Плейлист</string>
+    <string name="library_download_discography">Дискография</string>
+    <string name="library_download_discographies">Дискографии</string>
+</resources>

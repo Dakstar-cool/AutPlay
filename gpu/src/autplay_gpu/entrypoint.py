@@ -8,14 +8,19 @@ import sys
 from collections.abc import Sequence
 
 import uvicorn
-from autplay.adapters.postgresql.readiness import PostgreSQLReadinessProbe
+from autplay.adapters.postgresql.readiness import PostgreSQLReadinessProbe, ReadinessResult
 from autplay.adapters.postgresql.runtime_database import create_runtime_engine
 from autplay.application.enrichment import AcceleratorOutOfMemory
 from autplay.domain.privacy_deletion import DeletionEvidenceError
 from autplay.domain.training_consent import TrainingConsentEvidenceError
-from autplay.entrypoints.privacy_deletion import enforce_privacy_restore_guard
+from autplay.entrypoints.privacy_deletion import (
+    build_deletion_ledger,
+    enforce_privacy_restore_guard,
+)
+from autplay.entrypoints.training_consent_restore import build_training_consent_ledger
 from autplay.runtime.logging import configure_json_logging
-from autplay.runtime.settings import SettingsLoadError, load_worker_settings
+from autplay.runtime.settings import SettingsLoadError, WorkerSettings, load_worker_settings
+from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -30,6 +35,21 @@ from .settings import load_gpu_settings
 from .sona_http import create_sona_shadow_app
 
 SERVICE_NAME = "autplay-ml-gpu"
+
+
+def _database_readiness(settings: WorkerSettings, engine: Engine) -> ReadinessResult:
+    # Verify local evidence first. An outdated optional image must never start
+    # reconciliation (which locks server_instance) against a different schema.
+    if (deletion := build_deletion_ledger(settings)) is not None:
+        deletion.read()
+    if (consent := build_training_consent_ledger(settings)) is not None:
+        consent.read()
+    result = PostgreSQLReadinessProbe(engine).check()
+    if result.ready:
+        # Re-read current evidence under the normal restore protocol before
+        # reporting readiness or allowing any job or inference request.
+        enforce_privacy_restore_guard(settings, engine)
+    return result
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
@@ -87,8 +107,6 @@ def main(arguments: Sequence[str] | None = None) -> int:
             PostgresTrainingPublicationAuthority,
         )
 
-        from .sona_worker import SonaWorkerCompositionError, compose_sona_shadow_worker
-
         try:
             worker_settings = load_worker_settings()
         except SettingsLoadError:
@@ -96,10 +114,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
         configure_json_logging(service=SERVICE_NAME, level=worker_settings.log_level)
         engine = create_runtime_engine(worker_settings)
         try:
-            enforce_privacy_restore_guard(worker_settings, engine)
-            readiness = PostgreSQLReadinessProbe(engine).check()
+            readiness = _database_readiness(worker_settings, engine)
             if not readiness.ready:
                 return _error(readiness.code or "gpu_database_unavailable", 3)
+            from .sona_worker import SonaWorkerCompositionError, compose_sona_shadow_worker
+
             sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
             try:
                 sona = compose_sona_shadow_worker(
@@ -140,8 +159,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     configure_json_logging(service=SERVICE_NAME, level=worker_settings.log_level)
     engine = create_runtime_engine(worker_settings)
     try:
-        enforce_privacy_restore_guard(worker_settings, engine)
-        readiness = PostgreSQLReadinessProbe(engine).check()
+        readiness = _database_readiness(worker_settings, engine)
         if not readiness.ready:
             return _error(readiness.code or "gpu_database_unavailable", 3)
         if namespace.check_readiness:

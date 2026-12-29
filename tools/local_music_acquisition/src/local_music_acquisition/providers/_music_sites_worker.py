@@ -23,6 +23,7 @@ from yt_dlp.extractor.soundcloud import SoundcloudIE, SoundcloudSearchIE
 from yt_dlp.globals import plugin_dirs
 from yt_dlp.utils import DownloadError
 
+from .. import network_budget
 from ..acoustic_gate import check_candidate
 from ..acquisition_policy import album_edit_conflict, has_non_track_label, track_duration_allowed
 from ..audio_validation import audio_duration
@@ -33,8 +34,7 @@ from ..source_catalog import track_url as _track_url
 from ..source_client import valid_client_id
 from ..source_metadata import yt_dlp_metadata
 from . import _soundcloud_hls
-from ._proxy_transport import socks_transport
-from ._yt_dlp_worker import _content_ref, _options, _probe_audio, _size_hook
+from ._yt_dlp_worker import _content_ref, _download_transport, _options, _probe_audio, _size_hook
 from .hitmo import _looks_like_audio, _publish_exclusive, _safe_filename
 
 _EXTRACTORS = {"soundcloud": "Soundcloud", "bandcamp": "Bandcamp"}
@@ -707,8 +707,11 @@ def _select_url(ydl: Any, provider: str, artist: str, title: str, url: str) -> d
 
 
 def _download(request: dict[str, Any], session: dict[str, str] | None = None) -> dict[str, Any]:
-    with socks_transport(request.get("proxy_url")):
-        return _download_track(request, session)
+    try:
+        with _download_transport(request.get("proxy_url")):
+            return _download_track(request, session)
+    except network_budget.BudgetUnavailable:
+        return {"status": "failed", "code": "network_budget_unavailable"}
 
 
 def _download_track(

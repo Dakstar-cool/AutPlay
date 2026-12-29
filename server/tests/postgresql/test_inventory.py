@@ -561,6 +561,8 @@ def test_migrated_database_has_exact_named_inventory(
             ("wave", "answer_receipt"),
             ("social", "friend_request_push_delivery"),
             ("account", "online_playback"),
+            ("audit", "diagnostic_batch"),
+            ("audit", "diagnostic_minute"),
         }
         | POST_0030_TABLES
         | PORTABLE_TABLES
@@ -583,6 +585,7 @@ def test_migrated_database_has_exact_named_inventory(
         | WAVE_RUNTIME_INDEXES
         | {
             "ix_wave_analysis_due",
+            "ix_diagnostic_batch_time",
             "self_pairing_v2_binding_commit",
             "ix_deletion_proof_user",
             "catalog_download_owner_idx",

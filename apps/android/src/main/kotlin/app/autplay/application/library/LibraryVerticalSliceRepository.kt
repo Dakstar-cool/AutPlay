@@ -100,11 +100,47 @@ class LibraryVerticalSliceRepository(
     }
 
     suspend fun removeLibrary(binding: ClientEventBinding?, entryId: LocalId, changeId: LocalId, now: Long): SliceMutationResult =
-        mutate(binding, changeId, "LIBRARY_ENTRY_UPSERTED", "LIBRARY_ENTRY", entryId, now, "{\"library_entry_local_id\":${q(entryId.value)},\"removed_at_ms\":$now}") { sequence, bound ->
+        database.withWriteTransaction { writeRemoval(binding, entryId, changeId, now) }
+            .also { scheduleSync(binding, it) }
+
+    private suspend fun writeRemoval(binding: ClientEventBinding?, entryId: LocalId, changeId: LocalId, now: Long): SliceMutationResult =
+        writeMutation(binding, changeId, "LIBRARY_ENTRY_UPSERTED", "LIBRARY_ENTRY", entryId, now, { "{\"library_entry_local_id\":${q(entryId.value)},\"removed_at_ms\":$now}" }) { sequence, bound ->
             val existing = database.libraryDao().entry(entryId.value) ?: missing()
             ensureOwned(binding, existing.serverProfileId)
             database.libraryDao().upsertEntry(existing.copy(removedAtMs = now, updatedAtMs = now, syncState = sync(bound), lastLocalSequence = sequence))
         }
+
+    /** A grouped library row may play one reference but own its likes or personal saves on others. */
+    internal suspend fun removeRecordingSelection(
+        binding: ClientEventBinding?, row: CoreLibraryEntrySummary, likesOnly: Boolean, now: Long,
+    ) {
+        require(!row.serverRecordingId.isNullOrBlank() && row.sources.isNotEmpty())
+        ensureOwned(binding, row.serverProfileId)
+        val saves = row.sources.filter { !likesOnly && it.localLibraryEntryId != null }
+        val targets = saves.ifEmpty { row.sources.filter { it.loved } }
+        if (targets.isEmpty()) return // Playlist membership is never removed through the library row.
+        val result = database.withWriteTransaction {
+            val dao = database.libraryDao()
+            // A sync may have reassigned a reference since the projection was rendered.
+            for (source in row.sources) {
+                val ref = dao.trackRef(source.localUserTrackRefId) ?: missing()
+                check(ref.serverProfileId == row.serverProfileId && ref.deletedAtMs == null &&
+                    ref.resolutionStatus == "RESOLVED" && ref.serverRecordingId == row.serverRecordingId)
+            }
+            targets.map { source ->
+                val ref = source.localUserTrackRefId
+                if (saves.isNotEmpty()) {
+                    val entry = dao.entry(checkNotNull(source.localLibraryEntryId)) ?: missing()
+                    check(entry.localUserTrackRefId == ref && entry.personalSave && entry.removedAtMs == null)
+                    writeRemoval(binding, LocalId(entry.localLibraryEntryId), LocalId.random(), now)
+                } else {
+                    check(dao.preference(ref)?.preference == "LIKED")
+                    writePreference(binding, LocalId(ref), LocalId.random(), "NEUTRAL", null, null, now)
+                }
+            }.last()
+        }
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { scheduleSync(binding, result) }
+    }
 
     suspend fun restoreLibrary(binding: ClientEventBinding?, entryId: LocalId, changeId: LocalId, now: Long): SliceMutationResult =
         mutate(binding, changeId, "LIBRARY_ENTRY_UPSERTED", "LIBRARY_ENTRY", entryId, now, "{\"library_entry_local_id\":${q(entryId.value)},\"removed_at_ms\":null}") { sequence, bound ->
@@ -312,7 +348,8 @@ class LibraryVerticalSliceRepository(
         mutate(binding, changeId, "AGGREGATE_DELETED", "PLAYLIST", playlistId, now, "{}") { sequence, bound ->
             val row = database.playlistDao().playlist(playlistId.value) ?: missing()
             ensureOwned(binding, row.serverProfileId)
-            database.playlistDao().upsertPlaylist(row.copy(deletedAtMs = now, updatedAtMs = now, syncState = sync(bound), lastLocalSequence = sequence))
+            database.playlistDao().upsertPlaylist(row.copy(deletedAtMs = now, updatedAtMs = now,
+                waveAnalysisJson = null, syncState = sync(bound), lastLocalSequence = sequence))
             val entries = database.playlistDao().activeEntryList(playlistId.value, MAX_PLAYLIST_ENTRIES)
             database.playlistDao().upsertEntries(entries.map { it.copy(removedAtMs = now, activePositionKey = null, syncState = sync(bound), lastLocalSequence = sequence) })
         }
@@ -359,6 +396,9 @@ class LibraryVerticalSliceRepository(
                     binding?.serverProfileId?.value ?: LEGACY_PROFILE_ID,
                 ),
             )
+            if (playlist.waveAnalysisJson != null) {
+                dao.invalidateAnalysis(playlist.serverProfileId, playlistId.value, trackRefId.value, entryId.value)
+            }
         }
     }
 
@@ -367,6 +407,9 @@ class LibraryVerticalSliceRepository(
             val row = database.playlistDao().entry(entryId.value) ?: missing()
             ensureOwned(binding, row.serverProfileId)
             database.playlistDao().upsertEntry(row.copy(removedAtMs = now, activePositionKey = null, syncState = sync(bound), lastLocalSequence = sequence))
+            if (app.autplay.application.recommendation.PlaylistAnalysis.enabled) {
+                database.playlistDao().invalidateAnalysis(row.serverProfileId, row.localPlaylistId, row.localUserTrackRefId, entryId.value)
+            }
         }
 
     suspend fun reorderPlaylistEntry(binding: ClientEventBinding?, entryId: LocalId, beforeEntryId: LocalId?, changeId: LocalId, now: Long): SliceMutationResult =

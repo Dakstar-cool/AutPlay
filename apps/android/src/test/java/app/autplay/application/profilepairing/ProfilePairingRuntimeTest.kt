@@ -34,10 +34,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -51,6 +54,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProfilePairingRuntimeTest {
+    private suspend fun connectedDeviceRuntime(port: FakePort): ProfilePairingRuntime {
+        val runtime = Fixture(port).runtime
+        runtime.startDiscovery(API_ORIGIN).join()
+        runtime.confirmTrust()
+        runtime.exchangeInvitation(invitation()).join()
+        runtime.chooseLocalData(review = false).join()
+        kotlinx.coroutines.withTimeout(2_000) { runtime.state.first { it.devices.isNotEmpty() } }
+        return runtime
+    }
+
     @Test fun authorizationsBelongToRegistrationsEvenWhenAllFourPhonesHaveTheSameLabel() = runBlocking {
         val ids = listOf(DEVICE) + (2..5).map { DeviceId("00000000-0000-4000-8000-00000000000$it") }
         val port = FakePort(
@@ -58,15 +71,66 @@ class ProfilePairingRuntimeTest {
             authorizations = ids.mapIndexed { i, id -> SessionSummary("session-$i", id, 0, i == 0) } +
                 SessionSummary("session-0", DEVICE, 0, true),
         )
-        val fixture = Fixture(port)
-        fixture.runtime.startDiscovery(API_ORIGIN).join()
-        fixture.runtime.confirmTrust()
-        fixture.runtime.exchangeInvitation(invitation()).join()
-        fixture.runtime.chooseLocalData(review = false).join()
-        val installations = fixture.runtime.state.value.devices
+        val installations = connectedDeviceRuntime(port).state.value.devices
         assertEquals(ids.take(4), installations.map { it.deviceId })
         assertEquals(listOf(1, 1, 1, 1), installations.map { it.authorizationCount })
         assertEquals(DEVICE, installations.single { it.current }.deviceId)
+    }
+
+    @Test fun registrationsCanHaveSeveralOrNoActiveSessions() = runBlocking {
+        val other = DeviceId("00000000-0000-4000-8000-000000000002")
+        val port = FakePort(
+            registrations = listOf(DeviceSummary(DEVICE, "A", false), DeviceSummary(other, "B", false)),
+            authorizations = listOf(SessionSummary("a", DEVICE, 0, true), SessionSummary("b", DEVICE, 0, false)),
+        )
+        val devices = connectedDeviceRuntime(port).state.value.devices
+        assertEquals(mapOf(DEVICE to 2, other to 0), devices.associate { it.deviceId to it.authorizationCount })
+    }
+
+    @Test fun unavailableSessionsKeepDevicesAndDoNotImplySignOut() = runBlocking {
+        val port = FakePort(
+            registrations = listOf(DeviceSummary(DEVICE, "A", false)),
+            sessionsResult = { PairingNetworkResult.Failure("server_unavailable") },
+        )
+        val device = connectedDeviceRuntime(port).state.value.devices.single()
+        assertTrue(device.current)
+        assertNull(device.authorizationCount)
+    }
+
+    @Test fun delayedSessionResponseCannotRestoreALaterRevokedDevice() = runBlocking {
+        val first = DeviceId("00000000-0000-4000-8000-000000000002")
+        val second = DeviceId("00000000-0000-4000-8000-000000000003")
+        val devices = listOf(DEVICE, first, second).map { DeviceSummary(it, "A", false) }.toMutableList()
+        val delayedRefresh = CompletableDeferred<Job>()
+        val release = CompletableDeferred<Unit>()
+        val port = FakePort(
+            registrations = devices,
+            sessionsResult = {
+                if (devices.size == 2) {
+                    delayedRefresh.complete(currentCoroutineContext().job)
+                    release.await()
+                    PairingNetworkResult.Failure("server_unavailable")
+                } else {
+                    PairingNetworkResult.Success(listOf(SessionSummary("a", DEVICE, 0, true)))
+                }
+            },
+            lifecycleResult = { command ->
+                devices.removeAll { it.deviceId == command.targetDeviceId }
+                PairingNetworkResult.Success(Unit)
+            },
+        )
+        val runtime = connectedDeviceRuntime(port)
+        try {
+            assertTrue(runtime.performConfirmedLifecycle(RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE, null, null, first))
+            kotlinx.coroutines.withTimeout(2_000) { delayedRefresh.await() }
+            assertTrue(runtime.performConfirmedLifecycle(RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE, null, null, second))
+        } finally {
+            release.complete(Unit)
+        }
+        kotlinx.coroutines.withTimeout(2_000) { delayedRefresh.await().join() }
+        val remaining = runtime.state.value.devices.single()
+        assertEquals(DEVICE, remaining.deviceId)
+        assertEquals(1, remaining.authorizationCount)
     }
 
     @Test fun revokingAnotherInstallationReloadsRegistrationsAndSessionsWithoutReconnecting() = runBlocking {
@@ -1149,7 +1213,10 @@ class ProfilePairingRuntimeTest {
         initialCapabilitiesFailure: String? = null,
         private val rotationSession: EnrollmentSession? = null,
         private val registrations: List<DeviceSummary> = emptyList(),
-        private val authorizations: List<SessionSummary> = emptyList(),
+        authorizations: List<SessionSummary> = emptyList(),
+        private val sessionsResult: suspend () -> PairingNetworkResult<List<SessionSummary>> = {
+            PairingNetworkResult.Success(authorizations)
+        },
         private val lifecycleResult: (LifecycleCommand) -> PairingNetworkResult<Unit> = {
             PairingNetworkResult.Failure("server_unavailable")
         },
@@ -1241,7 +1308,7 @@ class ProfilePairingRuntimeTest {
             devicesGate?.await()
             return PairingNetworkResult.Success(registrations)
         }
-        override suspend fun sessions(profileId: ServerProfileId) = PairingNetworkResult.Success(authorizations)
+        override suspend fun sessions(profileId: ServerProfileId) = sessionsResult()
         override suspend fun lifecycle(profileId: ServerProfileId, command: LifecycleCommand) = lifecycleResult(command)
     }
 

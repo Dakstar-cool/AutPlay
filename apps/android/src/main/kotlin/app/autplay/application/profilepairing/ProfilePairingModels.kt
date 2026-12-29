@@ -4,6 +4,9 @@ import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
 
+/** Display-only preview. Hand the original instance back for confirmation, never save it. */
+data class ServerChangeCandidate(val apiOrigin: String, val streamOrigin: String, val serverLabel: String)
+
 /** Immutable guard carried by every M5 asynchronous operation. */
 data class PairingFlowSnapshot(
     val generationId: String,

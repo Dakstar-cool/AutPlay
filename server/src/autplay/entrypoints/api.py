@@ -17,9 +17,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 
+from autplay.adapters.artist_release_sources import ArtistReleaseSources
 from autplay.adapters.postgresql.admin_users import SqlAlchemyAdminUsers
 from autplay.adapters.postgresql.artist_onboarding import ArtistOnboarding
 from autplay.adapters.postgresql.artist_portrait_overrides import ArtistPortraitOverrides
+from autplay.adapters.postgresql.diagnostic_history import PostgresDiagnosticStore
 from autplay.adapters.postgresql.media_source import SystemElapsedClock
 from autplay.adapters.postgresql.media_source_runtime import MediaSourceDatabaseRuntime
 from autplay.adapters.postgresql.online_playback import OnlinePlaybackService
@@ -34,6 +36,7 @@ from autplay.adapters.postgresql.sync_binding_v2 import BindingDatabaseRuntime
 from autplay.adapters.postgresql.wave_answers import WaveAnswers
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
 from autplay.application.acquisition_control import AcquisitionControlService
+from autplay.application.artist_release_index import ArtistReleaseIndex
 from autplay.application.artist_subscriptions import ArtistSubscriptions
 from autplay.application.auth import AuthService
 from autplay.application.backup_control import (
@@ -150,6 +153,7 @@ from autplay.entrypoints.music_catalogue_context_http import create_catalogue_co
 from autplay.entrypoints.music_discovery_http import create_music_discovery_router
 from autplay.entrypoints.music_http import create_music_router
 from autplay.entrypoints.music_share_http import create_music_share_router
+from autplay.entrypoints.network_diagnostics_http import network_diagnostics_router
 from autplay.entrypoints.online_playback_http import create_online_playback_router
 from autplay.entrypoints.playlist_share_http import create_playlist_share_router
 from autplay.entrypoints.portable_account_http import create_portable_account_router
@@ -186,6 +190,7 @@ from autplay.runtime.api_metrics_peers import (
     ApiMetricsPeers,
     valid_metrics_window_proof,
 )
+from autplay.runtime.diagnostic_history import DiagnosticRecorder, DiagnosticStore, recording
 from autplay.runtime.dispatch_monitor import DispatchMonitor
 from autplay.runtime.http import (
     RequestRuntimeMiddleware,
@@ -211,6 +216,7 @@ def create_app(
     *,
     readiness_probe: ReadinessProbe | None = None,
     metrics: RuntimeMetrics | None = None,
+    diagnostic_store: DiagnosticStore | None = None,
     auth_service: AuthService | None = None,
     upload_service: UploadService | None = None,
     library_service: LibraryQueryService | None = None,
@@ -247,6 +253,13 @@ def create_app(
     runtime_metrics = metrics or RuntimeMetrics()
     metrics_secret = resolved_settings.auth_signing_secret.get_secret_value().encode()
     engine = create_runtime_engine(resolved_settings)
+    # Public mobile API and admin API may run in separate processes on the same DB.
+    if diagnostic_store is None and (
+        resolved_settings.admin_web_enabled or resolved_settings.profile_identity_private_key_pem
+    ):
+        diagnostic_store = PostgresDiagnosticStore(engine)
+    if diagnostic_store is not None:
+        runtime_metrics.recorder = DiagnosticRecorder(diagnostic_store)
     deletion_evidence = DeletionEvidenceRuntime(resolved_settings, engine)
     probe = readiness_probe or PostgreSQLReadinessProbe(engine)
     pairing = (
@@ -330,6 +343,15 @@ def create_app(
                 page_cache,
                 read_public=catalog.work.get,
                 discogs_search=bool(resolved_settings.discogs_token.get_secret_value()),
+                release_index=ArtistReleaseIndex(
+                    page_cache,
+                    ArtistReleaseSources(
+                        yandex_enabled=yandex_artist_lookup,
+                        jamendo_client_id=resolved_settings.jamendo_client_id.get_secret_value()
+                        if resolved_settings.jamendo_client_id
+                        else None,
+                    ),
+                ),
             )
             catalogue_context = catalogue_context or CatalogueContextService(
                 catalog_sessions, catalogue_http_factory, page_cache
@@ -370,7 +392,8 @@ def create_app(
                 dispatch_task = asyncio.create_task(dispatch.run())
             if managed_admin_views is not None:
                 disk_sample_task = asyncio.create_task(managed_admin_views.keep_disk_sample_fresh())
-            yield
+            async with recording(runtime_metrics.recorder):
+                yield
         finally:
             if dispatch_task is not None:
                 dispatch_task.cancel()
@@ -437,6 +460,10 @@ def create_app(
     app.add_middleware(SyncBindingV2IngressMiddleware)
     api_router = APIRouter(prefix=API_V1_PREFIX)
     api_router.include_router(create_auth_router(authentication))
+    if diagnostic_store is not None:
+        api_router.include_router(
+            network_diagnostics_router(diagnostic_store, bearer_authentication(authentication))
+        )
     api_router.include_router(
         create_music_account_reset_router(
             MusicAccountReset(sessionmaker(engine)),
@@ -560,15 +587,16 @@ def create_app(
             enabled=resolved_settings.internet_music_enabled,
         )
     )
+    admission_source = build_exact_proxy_source_resolver(
+        resolved_settings.public_access_trusted_proxy_ip
+    )
     api_router.include_router(
         create_profile_pairing_router(
             pairing,
             authenticated=bearer_authentication(authentication),
             decode_access=getattr(authentication, "decode_access", None),
+            canonical_source=admission_source,
         )
-    )
-    admission_source = build_exact_proxy_source_resolver(
-        resolved_settings.public_access_trusted_proxy_ip
     )
     api_router.include_router(
         create_device_admission_router(pairing, canonical_source=admission_source)
@@ -925,6 +953,7 @@ def create_app(
                 backups=backups,
                 vault_low_disk_bytes=resolved_settings.vault_low_disk_bytes,
                 metrics=runtime_metrics,
+                diagnostic_store=diagnostic_store,
                 metrics_peers=(
                     ApiMetricsPeers.from_config(
                         resolved_settings.admin_api_metrics_peers, metrics_secret

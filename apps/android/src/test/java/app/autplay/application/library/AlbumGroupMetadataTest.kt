@@ -1,6 +1,8 @@
 package app.autplay.application.library
 
 import app.autplay.data.local.dao.MetadataAlbumSourceRow
+import app.autplay.data.local.entity.TrackMetadataEntity
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -90,12 +92,54 @@ class AlbumGroupMetadataTest {
         })).albumGroup())
     }
 
+    private fun musicBrainzGroup(identity: String): JsonObject {
+        val key = "musicbrainz:release:$identity"
+        return group().edit("provider" to JsonPrimitive("MUSICBRAINZ"), "release_id" to JsonPrimitive(identity),
+            "key" to JsonPrimitive(key), "evidence" to evidence().edit("source" to JsonPrimitive("MUSICBRAINZ"),
+                "source_id" to JsonPrimitive(key)))
+    }
+
+    @Test fun playlistHeaderSkipsUnverifiedCandidatesAndKeepsTheFirstValidEdition() = runBlocking {
+        val identity = "00000000-0000-4000-8000-000000000001"
+        val raw = musicBrainzGroup(identity)
+        val valid = TrackMetadataEntity("p", "edition", 1, document(raw).toString(), null, 1)
+        val invalid = valid.copy(payloadJson = document(raw.edit("evidence" to evidence())).toString())
+        val stale = List(9) { invalid.copy(localUserTrackRefId = "stale-$it") }
+        suspend fun first(rows: List<TrackMetadataEntity>) =
+            firstPlaylistArtwork { own, limit -> if (own) emptyList() else rows.take(limit) }
+        assertNull(first(stale))
+        assertEquals(PlaylistArtwork("edition", identity), first(stale + valid))
+        val calls = mutableListOf<Pair<Boolean, Int>>()
+        assertNull(firstPlaylistArtwork { own, limit ->
+            calls += own to limit
+            if (own) emptyList() else List(limit) { invalid }
+        })
+        assertEquals(listOf(true to 1, false to 16), calls)
+    }
+
+    @Test fun playlistHeaderPrefersTrackArtToAnEarlierEditionWithoutFetchingItsCover() = runBlocking {
+        val identity = "00000000-0000-4000-8000-000000000001"
+        val edition = CorePlaylistDetailEntry("a", "edition", null, null, null, false, artworkReleaseMbid = identity)
+        val own = CorePlaylistDetailEntry("b", "own", null, null, null, false, hasTrackArtwork = true)
+        val expected = PlaylistArtwork("own", null)
+        assertEquals(expected, listOf(edition, own, own.copy(localUserTrackRefId = "later")).preferredPlaylistArtwork())
+        assertEquals(PlaylistArtwork("edition", identity), listOf(edition).preferredPlaylistArtwork())
+        assertEquals(PlaylistArtwork("own", identity), listOf(edition, own.copy(artworkReleaseMbid = identity))
+            .preferredPlaylistArtwork())
+        val sha = TrackMetadataEntity("p", "own", 1, document(null).toString(), "a".repeat(64), 1)
+        val lookups = mutableListOf<Pair<Boolean, Int>>()
+        val full = firstPlaylistArtwork { trackArtwork, limit ->
+            lookups += trackArtwork to limit
+            if (trackArtwork) listOf(sha) else error("A track cover must skip the catalogue lookup")
+        }
+        assertEquals(expected, full)
+        assertEquals(listOf(true to 1), lookups)
+    }
+
     @Test fun musicBrainzIdentityAndProofMustNameTheSameExactRelease() {
         val identity = "00000000-0000-4000-8000-000000000001"
         val key = "musicbrainz:release:$identity"
-        val raw = group().edit("provider" to JsonPrimitive("MUSICBRAINZ"), "release_id" to JsonPrimitive(identity),
-            "key" to JsonPrimitive(key), "evidence" to evidence().edit("source" to JsonPrimitive("MUSICBRAINZ"),
-                "source_id" to JsonPrimitive(key)))
+        val raw = musicBrainzGroup(identity)
         assertEquals(key, TrackMetadata.decode(document(raw)).albumGroup()!!.key)
         assertNull(TrackMetadata.decode(document(raw.edit("release_id" to JsonPrimitive("1-1-1-1-1")))).albumGroup())
         assertNull(TrackMetadata.decode(document(raw.edit("evidence" to evidence()))).albumGroup())

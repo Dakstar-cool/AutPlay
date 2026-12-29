@@ -1,13 +1,15 @@
 """Server-only input from a rights-aware release source. No HTTP request grants it."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from uuid import UUID
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid5
 
 from sqlalchemy.orm import Session
 
 from autplay.adapters.postgresql.catalogue_context import PostgresCatalogueContextRepository
 from autplay.adapters.postgresql.dispatch_limits import background_allowed
+from autplay.adapters.postgresql.metadata_cancellation import cancel_removed_metadata
+from autplay.adapters.postgresql.models import LibraryEntryRow, SyncEventRow, TombstoneRow
 from autplay.adapters.postgresql.models.catalogue_context import (
     ArtistSubscriptionRow,
     CatalogBrowsePageRow,
@@ -25,6 +27,55 @@ def follow_consumer(identity: UUID) -> str:
     return f"follow:{identity}"
 
 
+def follow_entry_id(ref_id: UUID) -> UUID:
+    # Distinguish the worker's provisional entry from a later personal save of the same ref.
+    return uuid5(ref_id, "autplay:follow-release-entry:v1")
+
+
+def withdraw_pending_follow(session: Session, owner: UUID, ref_id: UUID) -> None:
+    """Last follow withdrawn under admission and owner locks, before Vault publication."""
+    entry = session.get(LibraryEntryRow, follow_entry_id(ref_id), with_for_update=True)
+    if (
+        entry is None
+        or entry.user_id != owner
+        or entry.user_track_ref_id != ref_id
+        or entry.source != "SEARCH"
+        or entry.availability_status != "PENDING"
+        or entry.removed_at is not None
+        or entry.row_version != 1
+    ):
+        return
+    # A second device may already have bootstrapped this pending entry. Publish
+    # its normal deletion while retaining the reference and the acquisition receipt.
+    now = datetime.now(UTC)
+    entry.removed_at = entry.updated_at = now
+    entry.row_version += 1
+    session.flush()
+    cancel_removed_metadata(session, owner, ref_id)
+    event = SyncEventRow(
+        user_id=owner,
+        event_type="AGGREGATE_DELETED",
+        schema_version=1,
+        aggregate_type="LIBRARY_ENTRY",
+        aggregate_id=entry.library_entry_id,
+        operation="DELETE",
+        payload={},
+        server_row_version=entry.row_version,
+    )
+    session.add(event)
+    session.flush()
+    session.add(
+        TombstoneRow(
+            user_id=owner,
+            aggregate_type=event.aggregate_type,
+            aggregate_id=event.aggregate_id,
+            deleted_by_event_id=event.event_id,
+            deleted_at=now,
+            retain_until=now + timedelta(days=30),
+        )
+    )
+
+
 def recent_release(
     page: CatalogBrowsePageRow | None, follows: ArtistSubscriptionRow, release: UUID, now: datetime
 ) -> str | None:
@@ -34,15 +85,24 @@ def recent_release(
         or "retry_at" in page.document
     ):
         return None
-    latest = page.document.get("latest")
-    if not isinstance(latest, list):
-        return None
-    today = now.date()
+    # D01 uses UTC days. Database timestamps may be returned in the session's time zone.
+    today = now.astimezone(UTC).date()
+    subscribed = follows.subscribed_at.astimezone(UTC).date()
     days = {
         (today - timedelta(days=i)).isoformat()
         for i in range(7)
-        if (today - timedelta(days=i)) >= follows.subscribed_at.date()
+        if (today - timedelta(days=i)) >= subscribed
     }
+    # D01 groups the public preview by album. The grant is for a specific
+    # edition, which may have lost the tie-break to a different edition.
+    if "recent_editions" in page.document:
+        editions = page.document["recent_editions"]
+        day = editions.get(str(release)) if isinstance(editions, dict) else None
+        return day if isinstance(day, str) and day in days else None
+    # A cached pre-upgrade overview can only attest to the editions it shows.
+    latest = page.document.get("latest")
+    if not isinstance(latest, list):
+        return None
     for row in latest:
         if isinstance(row, dict) and row.get("release_id") == str(release):
             day = row.get("release_date")

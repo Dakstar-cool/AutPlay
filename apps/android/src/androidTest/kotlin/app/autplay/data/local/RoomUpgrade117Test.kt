@@ -96,6 +96,40 @@ class RoomUpgrade117Test {
         }
     }
 
+    @Test
+    fun v36To37PreservesTheQueueWithoutInferringChipPaths(): Unit = runBlocking {
+        try {
+            helper.createDatabase(36).use { db ->
+                seedPlayback(db)
+                db.execSQL("UPDATE queue_entry SET automatic = 1 WHERE queue_entry_id = 'current'")
+            }
+            helper.runMigrationsAndValidate(37, listOf(AutPlayDatabase.MIGRATION_36_37)).use { db ->
+                db.prepare("SELECT queue_entry_id, wave_path FROM queue_entry ORDER BY position").use { row ->
+                    for (id in listOf("previous", "current")) {
+                        assertTrue(row.step())
+                        assertEquals(id, row.getText(0))
+                        assertTrue(row.isNull(1))
+                    }
+                    assertFalse(row.step())
+                }
+                db.execSQL("UPDATE queue_entry SET wave_path = 'running' WHERE queue_entry_id = 'current'")
+            }
+            val reopened = AutPlayDatabase.open(context, name)
+            try {
+                val active = requireNotNull(reopened.queueDao().activeSnapshotOnce())
+                assertEquals("current", active.currentEntryId)
+                assertEquals(5432L, active.currentPositionMs)
+                val entries = reopened.queueDao().entries(active.queueSnapshotId, 3)
+                assertEquals(listOf(false, true), entries.map { it.automatic })
+                assertEquals(listOf(null, "running"), entries.map { it.wavePath })
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            context.deleteDatabase(name)
+        }
+    }
+
     private fun seedPlayback(db: SQLiteConnection) {
         db.execSQL("""INSERT INTO user_track_ref (local_user_track_ref_id,resolution_status,raw_title,
             sync_state,last_local_sequence,created_at_ms,updated_at_ms,server_profile_id)

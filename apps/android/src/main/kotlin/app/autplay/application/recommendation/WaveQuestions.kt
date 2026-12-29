@@ -81,8 +81,9 @@ internal object WaveQuestions {
             weight > 0 && weight < 1 && !weights.answered(ref, theme)
         }
         if (uncertain.isEmpty()) return
-        for (row in db.trackMetadataDao().forTracks(profile, uncertain.toList())) {
-            if (theme in HomeWheelRanking.mixTags(row.payloadJson)) uncertain.remove(row.localUserTrackRefId)
+        for (row in db.trackMetadataDao().waveMetadata(profile, uncertain.toList())) {
+            val card = WheelCard.read(row) ?: continue
+            if (theme in HomeWheelRanking.mixTags(card)) uncertain.remove(row.metadata.localUserTrackRefId)
         }
         if (uncertain.isEmpty()) return
         val dao = db.libraryDao()

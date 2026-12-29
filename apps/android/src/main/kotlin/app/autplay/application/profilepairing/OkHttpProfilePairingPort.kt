@@ -163,7 +163,18 @@ class OkHttpProfilePairingPort(
             require(it.length <= 16_384)
             ",\"portable_authorization\":" + Json.parseToJsonElement(it).jsonObject.toString()
         }.orEmpty()
-        return authenticated(profileId, path, "{\"contract_version\":\"v1\",\"schema_version\":1,\"operation_id\":\"${command.operationId}\"$reason$authorization}", MAX_LIFECYCLE_BYTES) { }
+        val body = "{\"contract_version\":\"v1\",\"schema_version\":1,\"operation_id\":\"${command.operationId}\"$reason$authorization}"
+        return authenticated(profileId, path, body, MAX_LIFECYCLE_BYTES) { receipt ->
+            if (command.action == LifecycleAction.LOGOUT_CURRENT) validateLogoutReceipt(receipt, command.operationId)
+        }
+    }
+
+    private fun validateLogoutReceipt(receipt: JsonObject, operationId: String) {
+        require(receipt.keys == setOf("contract_version", "schema_version", "operation_id", "outcome", "terminal_at"))
+        require(receipt["contract_version"] == JsonPrimitive("v1") && receipt["schema_version"] == JsonPrimitive(1))
+        require(receipt["operation_id"] == JsonPrimitive(operationId))
+        require(receipt.string("outcome") in setOf("APPLIED", "ALREADY_TERMINAL"))
+        Instant.parse(receipt.string("terminal_at"))
     }
 
     private suspend fun <T> requestPublic(origin: String, path: String, limit: Long, parse: (JsonObject) -> T): PairingNetworkResult<T> = execute(OriginNormalizer.normalize(origin, allowUnsafeDevelopmentHttp), path, null, limit, false, parse)

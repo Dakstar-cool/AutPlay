@@ -34,8 +34,16 @@ from autplay.entrypoints.admin_web_http import (
     TrustedDeviceWebItem,
     create_admin_web_router,
 )
+from autplay.runtime.diagnostic_history import (
+    DiagnosticFilter,
+    DiagnosticReport,
+    DiagnosticSample,
+    DiagnosticStore,
+)
+from autplay.runtime.metrics import RuntimeMetrics
 from autplay.web.renderer import AdminTemplateRenderer
 from fastapi import FastAPI
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.testclient import TestClient
 
 
@@ -347,6 +355,8 @@ def _client(
     discovery_enabled: bool = False,
     discovery_automation_enabled: bool = False,
     mobile_api_origin: str | None = None,
+    metrics: RuntimeMetrics | None = None,
+    diagnostics: DiagnosticStore | None = None,
     name_jobs: VaultNameJobs | None = None,
     acquisition_enabled: bool = False,
     origin: str = "https://admin.test",
@@ -363,6 +373,8 @@ def _client(
             renderer=renderer or _Renderer(),
             origin=origin,
             mobile_api_origin=mobile_api_origin,
+            metrics=metrics,
+            diagnostic_store=diagnostics,
             name_jobs=name_jobs,
             acquisition_enabled=acquisition_enabled,
             source_secret=b"s" * 32,
@@ -907,6 +919,107 @@ def test_due_rotation_refuses_command_and_revoked_retry_clears_cookie() -> None:
     )
     assert retried.status_code == 303 and web.retry_calls == 1
     assert "Max-Age=0" in retried.headers["set-cookie"]
+
+
+def test_diagnostic_history_protects_filters_rotates_and_refreshes_alerts() -> None:
+    store = Mock(spec=DiagnosticStore)
+    sample = DiagnosticSample(29000000, "android", "login", "dns", 0, "1.1.10", 6, 0, 0)
+    store.report.return_value = DiagnosticReport(
+        (sample,), ("1.1.10",), 6, 6, 1, (("2026-01-03", 6, 6),)
+    )
+    store.recent.return_value = (sample,)
+    client, web = _client(AdminTemplateRenderer(), diagnostics=store)
+    path = (
+        "/admin/connection-history?lang=ru&days=30&source=android"
+        "&reason=dns&stage=login&version=1.1.10"
+    )
+    assert client.get(path, follow_redirects=False).status_code == 303
+    client.cookies.set("__Host-autplay_admin", "session")
+    web.actor = replace(web.actor, role=AccountRole.USER)
+    assert client.get(path).status_code == 403
+    assert "data-diagnostic-alerts" not in client.get("/admin/").text
+    assert not store.mock_calls
+    web.actor = replace(web.actor, role=AccountRole.ADMIN)
+    for query in ("days=90", "reason=secret", "version=raw", "days=7&days=30", "source=phone"):
+        assert client.get("/admin/connection-history?" + query).status_code == 400
+    assert not store.mock_calls
+    for page in ("/admin/", "/admin/?fragment=health"):
+        response = client.get(page)
+        assert "data-diagnostic-alerts" in response.text and "1.1.10" in response.text
+        assert "/admin/connection-history?" in response.text
+    assert client.get("/admin/static/diagnostics-v1.css?v=1").status_code == 200
+    web.rotate = True
+    response = client.get(path)
+    assert "rotated" in response.headers["set-cookie"]
+    assert response.headers["cache-control"] == "no-store"
+    assert "data-diagnostic-history" in response.text
+    assert 'data-source="android" data-stage="login" data-reason="dns"' in response.text
+    assert "lang=en&amp;days=30&amp;source=android" in response.text
+    store.report.assert_called_once_with(DiagnosticFilter(30, "android", "login", "dns", "1.1.10"))
+    web.revoked = True
+    assert client.get(path, follow_redirects=False).status_code == 303
+    assert store.report.call_count == 1
+
+
+def test_diagnostic_database_error_does_not_break_dashboard_or_imply_no_failures() -> None:
+    store = Mock(spec=DiagnosticStore)
+    store.report.side_effect = store.recent.side_effect = SQLAlchemyError("private_sql")
+    client, _ = _client(AdminTemplateRenderer(), metrics=RuntimeMetrics(), diagnostics=store)
+    client.cookies.set("__Host-autplay_admin", "session")
+    for path in ("/admin/", "/admin/?fragment=health", "/admin/connection-history"):
+        response = client.get(path)
+        assert response.status_code == 200 and "private_sql" not in response.text
+        assert "data-diagnostic-alerts" in response.text
+        assert "unavailable" in response.text.lower()
+
+
+@pytest.mark.parametrize("path", ["/admin/?lang=ru", "/admin/?lang=ru&fragment=health"])
+def test_api_diagnostics_require_current_session_and_hide_private_data(path: str) -> None:
+    metrics = RuntimeMetrics()
+    private_id = str(uuid4())
+    for code in (
+        "account_device_limit_reached",
+        f"fixture_login https://private.test/{private_id}",
+    ):
+        metrics.observe_http(
+            method="POST",
+            route="/api/v1/portable-accounts/{kind}",
+            status_code=409,
+            duration_seconds=0.2,
+            kind="complete",
+            code=code,
+        )
+    client, web = _client(AdminTemplateRenderer(), metrics=metrics)
+    anonymous = client.get(path, follow_redirects=False)
+    assert anonymous.status_code == 303 and anonymous.headers["location"] == "/admin/login"
+    assert "data-api-diagnostics" not in anonymous.text
+
+    client.cookies.set("__Host-autplay_admin", "session")
+    response = client.get(path, follow_redirects=False)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert "data-api-diagnostics" in response.text
+    table = response.text.split("data-api-diagnostics", 1)[1].split("</table>", 1)[0]
+    row = re.search(r'<tr\b[^>]*data-api-reason="device_limit"[^>]*>.*?</tr>', table, re.S)
+    assert row and 'data-api-stage="complete"' in row[0] and 'data-api-status="409"' in row[0]
+    assert "Достигнут лимит устройств" in row[0]
+    for private in (
+        "fixture_login",
+        "private.test",
+        private_id,
+        str(web.actor.user_id),
+        str(web.actor.web_session_id),
+        "/api/v1/",
+        "account_device_limit_reached",
+    ):
+        assert private not in table
+
+    web.actor = replace(web.actor, role=AccountRole.USER)
+    assert "data-api-diagnostics" not in client.get(path, follow_redirects=False).text
+    web.actor = replace(web.actor, role=AccountRole.ADMIN)
+    assert "data-api-diagnostics" in client.get(path, follow_redirects=False).text
+    web.revoked = True
+    revoked = client.get(path, follow_redirects=False)
+    assert revoked.status_code == 303 and "data-api-diagnostics" not in revoked.text
 
 
 def test_health_fragment_has_identical_authentication_and_cookie_rotation() -> None:

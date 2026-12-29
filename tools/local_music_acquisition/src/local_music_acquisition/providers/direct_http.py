@@ -17,6 +17,7 @@ from ..models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMi
 from ..recording import RecordingMismatch, check_recording, check_tags
 from ..source_metadata import native_metadata
 from ._direct_search import ORIGINS, DetailPage, Result, SearchPage, safe_url
+from ._transfer_deadline import TransferDeadline
 from .base import HTTP_SOURCES
 from .hitmo import _looks_like_audio, _publish_exclusive
 
@@ -202,12 +203,14 @@ class DirectHttpProvider:
                     raise ProviderFailure(self.name, "attachment_size_invalid")
                 digest = hashlib.sha256()
                 count = 0
+                transfer = TransferDeadline(deadline)
                 with target.open("xb") as writer:
                     for part in response.iter_content(64 * 1024):
+                        transfer.charge(len(part))
                         count += len(part)
                         if count > self.max_bytes:
                             raise ProviderFailure(self.name, "attachment_size_invalid")
-                        if time.monotonic() > deadline:
+                        if time.monotonic() > transfer.deadline:
                             raise ProviderFailure(self.name, "timeout")
                         writer.write(part)
                         digest.update(part)

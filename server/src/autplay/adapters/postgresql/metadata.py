@@ -136,6 +136,8 @@ EXPECTED_TABLE_KEYS: tuple[str, ...] = (
     "audit.catalog_change_set",
     "audit.catalog_change_item",
     "audit.audit_event",
+    "audit.diagnostic_batch",
+    "audit.diagnostic_minute",
     "identity.source_provider",
     "identity.recording_identifier",
     "identity.external_reference",
@@ -339,6 +341,8 @@ EXPECTED_TABLE_COLUMN_COUNTS: dict[str, int] = {
     "audit.catalog_change_set": 10,
     "audit.catalog_change_item": 8,
     "audit.audit_event": 11,
+    "audit.diagnostic_batch": 3,
+    "audit.diagnostic_minute": 9,
     "identity.source_provider": 11,
     "identity.recording_identifier": 8,
     "identity.external_reference": 15,
@@ -538,6 +542,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_release_track_recording",
         "ix_audit_event_occurred_at",
         "ix_audit_event_target",
+        "ix_diagnostic_batch_time",
         "ix_recording_identifier_lookup",
         "ix_external_reference_recording",
         "ix_source_observation_reference_time",
@@ -621,7 +626,7 @@ EXPECTED_EXPLICIT_INDEX_NAMES: frozenset[str] = frozenset(
         "ix_social_guest_rate_expiry",
     }
 )
-EXPECTED_COLUMN_COUNT = 2212
+EXPECTED_COLUMN_COUNT = 2224
 
 __all__ = (
     "EXPECTED_COLUMN_COUNT",

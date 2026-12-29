@@ -1,0 +1,22 @@
+{% macro version_label(version) -%}
+{{ t('diag_version_' ~ version) if version in ('unknown', 'mixed') else version }}
+{%- endmacro %}
+
+{% macro alerts(samples) -%}
+<div data-diagnostic-alerts role="status" aria-live="polite">
+  {% if samples is none %}
+  <p class="notice">{{ t('diag_alerts_unavailable') }}</p>
+  {% elif samples %}
+  <div class="diagnostic-alert">
+    <div><strong>{{ t('diag_alerts_title') }}</strong> <span>{{ t('diag_alerts_threshold') }}</span></div>
+    <ul>{% for sample in samples %}
+      <li><a href="/admin/connection-history?lang={{ locale }}&amp;days=7&amp;source={{ sample.source|urlencode }}&amp;stage={{ sample.stage|urlencode }}&amp;reason={{ sample.reason|urlencode }}{% if sample.version != 'mixed' %}&amp;version={{ sample.version|urlencode }}{% endif %}">
+        <strong>{{ t('api_stage_' ~ sample.stage) }} · {{ t('api_reason_' ~ sample.reason) }}</strong>
+        <span>{{ t('diag_source_' ~ sample.source) }} · {{ version_label(sample.version) }}{% if sample.status %} · HTTP {{ sample.status }}{% endif %}</span>
+        <b>{{ t('diag_errors') }} · {{ format_count(sample.count) }}</b>
+      </a></li>
+    {% endfor %}</ul>
+  </div>
+  {% endif %}
+</div>
+{%- endmacro %}

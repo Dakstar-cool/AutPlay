@@ -5,9 +5,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -26,14 +30,20 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.autplay.R
+import app.autplay.application.portableaccount.PortableAccountStatus
 import app.autplay.application.profilepairing.CapabilityState
+import app.autplay.application.profilepairing.DeviceSummary
+import app.autplay.application.profilepairing.PairingFailure
 import app.autplay.application.profilepairing.PairingFlowSnapshot
 import app.autplay.application.profilepairing.PairingState
+import app.autplay.application.profilepairing.ServerChangeCandidate
 import app.autplay.application.profilepairing.TrustedServerIdentity
 import app.autplay.application.profilepairing.AdmissionAccount
 import app.autplay.application.profilepairing.AdmissionState
+import app.autplay.application.publicaccess.PublicAccountRegistrationState
 import app.autplay.domain.DeviceId
 import app.autplay.domain.ServerProfileId
 import app.autplay.domain.UserId
@@ -52,6 +62,8 @@ import java.util.concurrent.atomic.AtomicInteger
 class ProfilePairingScreenTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private fun label(resource: Int) = compose.onNodeWithText(context.getString(resource))
+    private fun sessions(count: Int) = context.resources.getQuantityString(R.plurals.device_active_sessions, count, count)
 
     @Test
     fun localModeKeepsMusicAvailableAndOffersTrustedCheck() {
@@ -60,6 +72,833 @@ class ProfilePairingScreenTest {
         compose.onNodeWithText(context.getString(R.string.profile_connection_local)).assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.profile_check_server)).assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.profile_local_body)).assertIsDisplayed()
+    }
+
+    @Test
+    fun settingsKeepRemoteActionsBehindAccessManagementAndSecureConfirmation() {
+        val phone = app.autplay.application.profilepairing.DeviceSummary(
+            DeviceId("01000000-0000-4000-8000-000000000001"), "Galaxy", true, authorizationCount = 1,
+        )
+        val calls = AtomicInteger()
+        render(
+            ProfilePairingUiState(connectedState(), deviceLabel = phone.label, devices = listOf(phone)),
+            ProfilePairingActions(confirmRemoteAction = { _, _, _ -> calls.incrementAndGet(); false }),
+            showHero = false,
+        )
+        compose.onNodeWithText(context.getString(R.string.device_this_phone, phone.label)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.profile_device_named, phone.label)).assertDoesNotExist()
+        compose.onNodeWithText(sessions(1)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("profile-sessions").assertDoesNotExist()
+        compose.onNodeWithTag("profile-other-devices").assertDoesNotExist()
+        val manage = compose.onNodeWithTag("profile-manage-access")
+        label(R.string.account_sign_out).performScrollTo().assertIsEnabled()
+        val actions = listOf(R.string.profile_logout_all, R.string.profile_revoke_device)
+        actions.forEach { label(it).assertDoesNotExist() }
+        compose.onNodeWithTag("profile-access-sheet").assertDoesNotExist()
+        manage.performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithTag("profile-access-sheet").assertIsDisplayed()
+        label(R.string.device_access_everywhere).performScrollTo().assertIsDisplayed()
+        actions.forEach { label(it).performScrollTo().assertIsEnabled().assertHeightIsAtLeast(48.dp) }
+        label(R.string.profile_logout_all).performScrollTo().performClick()
+        label(R.string.profile_confirm_logout_all_title).assertIsDisplayed()
+        label(R.string.device_access_confirm_logout_all).assertIsNotEnabled()
+        assertSecure(true)
+        label(R.string.profile_cancel).performClick()
+        label(R.string.profile_confirm_logout_all_title).assertDoesNotExist()
+        assertSecure(false)
+        compose.onNodeWithContentDescription(context.getString(R.string.music_close)).performScrollTo().performClick()
+        compose.onNodeWithTag("profile-access-sheet").assertDoesNotExist()
+        actions.forEach { label(it).assertDoesNotExist() }
+        compose.runOnIdle { assertEquals(0, calls.get()) }
+    }
+
+    @Test
+    fun accessSheetExplainsEachScopeAndSendsOnlyTheConfirmedAction() {
+        val commands = mutableListOf<ProfileRemoteAction>()
+        render(
+            ProfilePairingUiState(connectedState(), deviceLabel = "Pixel", portableAccount = PortableAccountUiState(
+                PortableAccountStatus(publicId = "listener", serverCopyReady = true), true, false, null,
+            )),
+            ProfilePairingActions(confirmRemoteAction = { action, login, password ->
+                assertEquals("listener", login)
+                assertTrue(password.isNotEmpty())
+                commands += action
+                true
+            }),
+            showHero = false,
+        )
+        compose.onNodeWithTag("profile-manage-access").performScrollTo().performClick()
+        label(R.string.account_sign_out).assertDoesNotExist()
+        val options = listOf(
+            Triple(R.string.profile_revoke_device, R.string.device_access_revoke, ProfileRemoteAction.REVOKE_CURRENT_DEVICE),
+            Triple(R.string.profile_logout_all, R.string.device_access_logout_all, ProfileRemoteAction.LOGOUT_ALL),
+        )
+        options.forEachIndexed { index, (title, hint, action) ->
+            label(hint).performScrollTo().assertIsDisplayed()
+            label(title).performScrollTo().performClick()
+            label(action.confirmTitle).assertIsDisplayed()
+            label(action.confirmBody).performScrollTo().assertIsDisplayed()
+            label(action.confirmButton).assertIsNotEnabled()
+            assertSecure(true)
+            label(R.string.portable_account_login).performScrollTo().performTextInput("listener")
+            label(R.string.portable_account_password).performScrollTo().performTextInput("fixture-password")
+            compose.runOnIdle { assertEquals(index, commands.size) }
+            label(action.confirmButton).assertIsEnabled().performClick()
+            compose.waitForIdle()
+            compose.runOnIdle { assertEquals(action, commands.singleOrNull { it == action }) }
+            assertSecure(false)
+        }
+        compose.runOnIdle { assertEquals(options.map { it.third }, commands) }
+    }
+
+    @Test
+    fun serverChangeKeepsCurrentConnectionOnFailure() {
+        val addresses = mutableListOf<String>()
+        val switches = AtomicInteger()
+        val connected = connectedState()
+        val phone = DeviceSummary(requireNotNull(connected.snapshot.expectedDeviceId), "Pixel", true, authorizationCount = 1)
+        render(
+            ProfilePairingUiState(
+                connected, devices = listOf(phone), portableAccount = PortableAccountUiState(
+                    PortableAccountStatus(publicId = "listener", serverCopyReady = true), true, false, null,
+                ),
+            ),
+            ProfilePairingActions(
+                portableAccount = PortableAccountActions(
+                    prepareServerChange = { address -> addresses += address; null },
+                    switchServer = { _, _, _ -> switches.incrementAndGet(); false },
+                    signOut = { error("Checking an address must keep the account signed in") },
+                ),
+                confirmRemoteAction = { _, _, _ -> error("Checking an address must not end any session") },
+            ),
+            showHero = false,
+        )
+        label(R.string.server_change).assertDoesNotExist()
+        label(R.string.server_connection_section).performScrollTo().performClick()
+        label(R.string.server_change).performScrollTo().performClick()
+        val address = "https://unavailable.example.test"
+        label(R.string.server_change_address).performScrollTo().performTextInput(address)
+        val confirm = compose.onNodeWithTag("server-change-confirm")
+        confirm.assertIsEnabled().performClick()
+        label(R.string.server_change_unavailable).performScrollTo().assertIsDisplayed()
+        label(R.string.server_change_without_logout).assertDoesNotExist()
+        label(R.string.portable_account_password).assertDoesNotExist()
+        label(R.string.profile_cancel).performClick()
+        confirm.assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.device_this_phone, phone.label)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(sessions(1)).assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(listOf(address), addresses)
+            assertEquals(0, switches.get())
+        }
+    }
+
+    @Test
+    fun serverChangeConfirmsVerifiedAddressWithSavedLogin() {
+        val candidate = ServerChangeCandidate("https://new.example.test", "https://stream.new.example.test", "New server")
+        val result = CompletableDeferred<Boolean>()
+        val switches = AtomicInteger()
+        val captured = AtomicReference<CharArray>()
+        render(
+            ProfilePairingUiState(
+                connectedState(), portableAccount = PortableAccountUiState(
+                    PortableAccountStatus(publicId = "listener", serverCopyReady = true), true, false, null,
+                ),
+            ),
+            ProfilePairingActions(portableAccount = PortableAccountActions(
+                prepareServerChange = { address ->
+                    assertEquals(candidate.apiOrigin, address)
+                    candidate
+                },
+                switchServer = { verified, login, password ->
+                    assertEquals(candidate, verified)
+                    assertEquals("listener", login)
+                    assertArrayEquals("fixture-password".toCharArray(), password)
+                    captured.set(password)
+                    switches.incrementAndGet()
+                    result.await()
+                },
+            )),
+            showHero = false,
+        )
+        label(R.string.server_connection_section).performScrollTo().performClick()
+        label(R.string.server_change).performScrollTo().performClick()
+        label(R.string.server_change_address).performScrollTo().performTextInput(candidate.apiOrigin)
+        val confirm = compose.onNodeWithTag("server-change-confirm")
+        confirm.assertIsEnabled().performClick()
+        compose.onNodeWithText(candidate.apiOrigin).performScrollTo().assertIsDisplayed()
+        label(R.string.server_change_explanation).performScrollTo().assertIsDisplayed()
+        label(R.string.server_change_continue).assertIsDisplayed()
+        label(R.string.portable_account_login).assertDoesNotExist()
+        assertSecure(true)
+        confirm.assertIsNotEnabled()
+        label(R.string.portable_account_password).performScrollTo().performTextInput("fixture-password")
+        compose.runOnIdle { assertEquals(0, switches.get()) }
+        try {
+            confirm.assertIsEnabled().performClick()
+            compose.waitUntil(5_000) { switches.get() == 1 }
+            label(R.string.server_change_ending_session).performScrollTo().assertIsDisplayed()
+            confirm.assertIsNotEnabled().performTouchInput { click() }
+            label(R.string.profile_cancel).assertIsNotEnabled()
+            compose.runOnIdle { result.complete(true) }
+            compose.waitUntil(5_000) { captured.get()?.all { it == '\u0000' } == true }
+            confirm.assertDoesNotExist()
+            assertSecure(false)
+            assertEquals(1, switches.get())
+        } finally {
+            result.complete(false)
+        }
+    }
+
+    @Test
+    fun serverChangeAllowsRetryAfterUnconfirmedLogout() {
+        val candidate = ServerChangeCandidate("https://new.example.test", "https://new.example.test", "New server")
+        val account = PortableAccountUiState(
+            PortableAccountStatus(publicId = "listener", serverCopyReady = true), true, false, null,
+        )
+        val state = mutableStateOf(ProfilePairingUiState(connectedState(), portableAccount = account))
+        val passwords = mutableListOf<CharArray>()
+        render(
+            state = { state.value },
+            actions = ProfilePairingActions(portableAccount = PortableAccountActions(
+                prepareServerChange = { candidate },
+                switchServer = { verified, login, password ->
+                    assertEquals(candidate, verified)
+                    assertEquals("listener", login)
+                    assertArrayEquals("fixture-password".toCharArray(), password)
+                    passwords += password
+                    val confirmed = passwords.size == 2
+                    val error = if (confirmed) null else "ACCOUNT_SERVER_LOGOUT_UNCONFIRMED"
+                    state.value = state.value.copy(portableAccount = account.copy(status = account.status.copy(error = error)))
+                    confirmed
+                },
+            )),
+            showHero = false,
+        )
+        label(R.string.server_connection_section).performScrollTo().performClick()
+        label(R.string.server_change).performScrollTo().performClick()
+        label(R.string.server_change_address).performScrollTo().performTextInput(candidate.apiOrigin)
+        val confirm = compose.onNodeWithTag("server-change-confirm")
+        confirm.performClick()
+        label(R.string.portable_account_password).performScrollTo().performTextInput("fixture-password")
+        confirm.assertIsEnabled().performClick()
+        label(R.string.server_change_logout_unconfirmed).performScrollTo().assertIsDisplayed()
+        label(R.string.server_change_without_logout).assertDoesNotExist()
+        label(R.string.server_change_failed).assertDoesNotExist()
+        confirm.assertIsNotEnabled()
+        assertSecure(true)
+        compose.runOnIdle { assertTrue(passwords.single().all { it == '\u0000' }) }
+
+        label(R.string.portable_account_password).performScrollTo().performTextInput("fixture-password")
+        label(R.string.server_change_logout_unconfirmed).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(1, passwords.size) }
+        confirm.assertIsEnabled().performClick()
+        confirm.assertDoesNotExist()
+        assertSecure(false)
+        compose.runOnIdle {
+            assertEquals(2, passwords.size)
+            assertTrue(passwords.last().all { it == '\u0000' })
+        }
+    }
+
+    @Test
+    fun serverChangeOffersExplicitFallbackOnlyWhenPreviousServerIsUnavailable() {
+        val connected = connectedState()
+        val candidate = ServerChangeCandidate("https://new.example.test", "https://new.example.test", "New server")
+        val account = PortableAccountUiState(
+            PortableAccountStatus(publicId = "listener", serverCopyReady = true), true, false, null,
+        )
+        val state = mutableStateOf(ProfilePairingUiState(connected, portableAccount = account))
+        val attempts = AtomicInteger()
+        val offlineCalls = AtomicInteger()
+        val captured = AtomicReference<CharArray>()
+        val result = CompletableDeferred<Boolean>()
+        render(
+            state = { state.value },
+            actions = ProfilePairingActions(portableAccount = PortableAccountActions(
+                prepareServerChange = { candidate },
+                switchServer = { _, _, _ ->
+                    val code = if (attempts.incrementAndGet() == 1) "ACCOUNT_AUTHENTICATION_FAILED" else "ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE"
+                    state.value = state.value.copy(portableAccount = account.copy(status = account.status.copy(error = code)))
+                    false
+                },
+                switchServerWithoutLogout = { target, login, password ->
+                    assertEquals(candidate, target)
+                    assertEquals("listener", login)
+                    assertArrayEquals("local-password".toCharArray(), password)
+                    captured.set(password)
+                    offlineCalls.incrementAndGet()
+                    result.await()
+                },
+            )),
+            showHero = false,
+        )
+        val confirm = compose.onNodeWithTag("server-change-confirm")
+        val fallback = label(R.string.server_change_without_logout)
+        val password = label(R.string.portable_account_password)
+        label(R.string.server_connection_section).performScrollTo().performClick()
+        fun checkAddress() {
+            label(R.string.server_change).performScrollTo().performClick()
+            label(R.string.server_change_address).performScrollTo().performTextInput(candidate.apiOrigin)
+            confirm.performClick()
+            fallback.assertDoesNotExist()
+            label(R.string.server_change_explanation).performScrollTo().assertIsDisplayed()
+        }
+        fun openWarning() {
+            password.performScrollTo().performTextInput("fixture-password")
+            confirm.performClick()
+            label(R.string.server_change_previous_unavailable).performScrollTo().assertIsDisplayed()
+            fallback.performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+            label(R.string.server_change_without_logout_title).assertIsDisplayed()
+            compose.onNodeWithText(context.getString(R.string.server_change_without_logout_warning, connected.snapshot.apiOrigin))
+                .performScrollTo().assertIsDisplayed()
+            label(R.string.server_change_explanation).assertDoesNotExist()
+            confirm.assertIsNotEnabled()
+            assertSecure(true)
+            assertEquals(0, offlineCalls.get())
+        }
+        checkAddress()
+        password.performScrollTo().performTextInput("wrong-password")
+        confirm.performClick()
+        label(R.string.account_offline_password_invalid).performScrollTo().assertIsDisplayed()
+        fallback.assertDoesNotExist()
+        openWarning()
+        label(R.string.profile_cancel).performClick()
+        assertSecure(false)
+        confirm.assertDoesNotExist()
+        assertEquals(0, offlineCalls.get())
+        checkAddress()
+        openWarning()
+        password.performScrollTo().performTextInput("local-password")
+        try {
+            confirm.assertIsEnabled().performClick()
+            compose.waitUntil(5_000) { offlineCalls.get() == 1 }
+            label(R.string.server_change_switching).performScrollTo().assertIsDisplayed()
+            label(R.string.server_change_ending_session).assertDoesNotExist()
+            confirm.assertIsNotEnabled().performTouchInput { click() }
+            label(R.string.profile_cancel).assertIsNotEnabled()
+            compose.runOnIdle { result.complete(true) }
+            compose.waitUntil(5_000) { captured.get()?.all { it == '\u0000' } == true }
+            confirm.assertDoesNotExist()
+            assertSecure(false)
+            assertEquals(1, offlineCalls.get())
+            assertEquals(3, attempts.get())
+        } finally {
+            result.complete(false)
+        }
+    }
+
+    @Test
+    fun serverChangeAtOfflineStartupRequiresLocalPasswordAtDoubleFontScale() {
+        val previous = "https://old.example.test"
+        val candidate = ServerChangeCandidate("https://new.example.test", "https://stream.new.example.test", "New server")
+        val account = PortableAccountUiState(PortableAccountStatus(publicId = "listener"), true, false, null)
+        val state = mutableStateOf(ProfilePairingUiState(
+            pairing = PairingState.Blocked(PairingFailure.SERVER_UNAVAILABLE),
+            portableAccount = account, unreachableServerOrigin = previous,
+        ))
+        val passwords = mutableListOf<CharArray>()
+        val actions = ProfilePairingActions(portableAccount = PortableAccountActions(
+            prepareServerChange = { address -> assertEquals(candidate.apiOrigin, address); candidate },
+            switchServer = { _, _, _ -> error("The old server is already known to be unavailable") },
+            switchServerWithoutLogout = { target, login, password ->
+                assertEquals(candidate, target)
+                assertEquals("listener", login)
+                passwords += password
+                val valid = password.contentEquals("correct-password".toCharArray())
+                val code = if (valid) null else "ACCOUNT_AUTHENTICATION_FAILED"
+                state.value = state.value.copy(portableAccount = account.copy(status = account.status.copy(error = code)))
+                valid
+            },
+        ))
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale = 2f)) {
+                MaterialTheme {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        ProfilePairingScreen(state.value, actions, showHero = false)
+                    }
+                }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        label(R.string.server_change).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithText(context.getString(R.string.server_change_unreachable_origin, previous))
+            .performScrollTo().assertIsDisplayed()
+        label(R.string.server_change_address).performScrollTo().performTextInput(candidate.apiOrigin)
+        val confirm = compose.onNodeWithTag("server-change-confirm")
+        confirm.assertIsEnabled().performClick()
+        label(R.string.server_change_without_logout_title).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.server_change_without_logout_warning, previous))
+            .performScrollTo().assertIsDisplayed()
+        assertSecure(true)
+        confirm.assertHeightIsAtLeast(48.dp).assertIsNotEnabled()
+        val password = label(R.string.portable_account_password)
+        password.performScrollTo().assertIsDisplayed().performTextInput("wrong-password")
+        confirm.performClick()
+        label(R.string.account_offline_password_invalid).performScrollTo().assertIsDisplayed()
+        confirm.assertIsNotEnabled()
+        compose.runOnIdle { assertTrue(passwords.single().all { it == '\u0000' }) }
+        password.performScrollTo().assertIsDisplayed().performTextInput("correct-password")
+        confirm.assertIsEnabled().performClick()
+        confirm.assertDoesNotExist()
+        assertSecure(false)
+        compose.runOnIdle {
+            assertEquals(2, passwords.size)
+            assertTrue(passwords.last().all { it == '\u0000' })
+        }
+    }
+
+    @Test
+    fun connectedSignOutUsesSavedIdAndEndsOnlyTheCurrentSession() {
+        val confirmation = CompletableDeferred<Boolean>()
+        val calls = AtomicInteger()
+        val captured = AtomicReference<CharArray>()
+        render(
+            ProfilePairingUiState(connectedState(), portableAccount = PortableAccountUiState(
+                PortableAccountStatus(publicId = "listener"), true, false, null,
+            )),
+            ProfilePairingActions(
+                portableAccount = PortableAccountActions(signOut = { error("No second local command") }),
+                confirmRemoteAction = { action, login, password ->
+                    assertEquals(ProfileRemoteAction.LOGOUT_CURRENT, action)
+                    assertEquals("listener", login)
+                    assertArrayEquals("fixture-password".toCharArray(), password)
+                    captured.set(password)
+                    calls.incrementAndGet()
+                    confirmation.await()
+                },
+            ),
+            showHero = false,
+        )
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        compose.onAllNodesWithText(context.getString(R.string.account_sign_out)).assertCountEquals(1)
+        label(R.string.account_sign_out).performScrollTo().performClick()
+        label(R.string.account_sign_out_server).performScrollTo().assertIsDisplayed()
+        label(R.string.portable_account_login).assertDoesNotExist()
+        assertSecure(true)
+        val confirm = compose.onNodeWithTag("account-sign-out-confirm")
+        confirm.assertIsNotEnabled()
+        label(R.string.profile_cancel).performClick()
+        assertSecure(false)
+        compose.runOnIdle { assertEquals(0, calls.get()) }
+        label(R.string.account_sign_out).performScrollTo().performClick()
+        label(R.string.portable_account_password).performScrollTo().performTextInput("fixture-password")
+        try {
+            confirm.assertIsEnabled().performClick()
+            compose.waitUntil(5_000) { calls.get() == 1 }
+            confirm.assertIsNotEnabled().performTouchInput { click() }
+            label(R.string.account_sign_out_offline_help).assertDoesNotExist()
+            label(R.string.account_sign_out_defer).assertDoesNotExist()
+            label(R.string.profile_cancel).assertIsNotEnabled()
+            compose.runOnIdle { confirmation.complete(true) }
+            compose.waitUntil(5_000) { captured.get()?.all { it == '\u0000' } == true }
+            label(R.string.profile_confirm_logout_title).assertDoesNotExist()
+            assertSecure(false)
+            assertEquals(1, calls.get())
+        } finally {
+            confirmation.complete(false)
+        }
+    }
+
+    @Test
+    fun failedSignOutNeverFallsBackWithoutExplicitLocalConfirmation() {
+        val localCalls = AtomicInteger()
+        val serverCalls = AtomicInteger()
+        render(
+            ProfilePairingUiState(connectedState(), portableAccount = PortableAccountUiState(
+                PortableAccountStatus(publicId = "listener"), true, false, null,
+            )),
+            ProfilePairingActions(
+                portableAccount = PortableAccountActions(signOut = { localCalls.incrementAndGet(); true }),
+                confirmRemoteAction = { _, _, _ -> serverCalls.incrementAndGet(); false },
+            ),
+            showHero = false,
+        )
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        label(R.string.account_sign_out).performScrollTo().performClick()
+        label(R.string.portable_account_password).performScrollTo().performTextInput("fixture-password")
+        val confirm = compose.onNodeWithTag("account-sign-out-confirm")
+        confirm.performClick()
+        label(R.string.account_sign_out_unconfirmed).performScrollTo().assertIsDisplayed()
+        confirm.assertIsNotEnabled()
+        label(R.string.account_sign_out_offline_help).assertDoesNotExist()
+        label(R.string.account_sign_out_defer).assertDoesNotExist()
+        label(R.string.profile_cancel).performClick()
+        compose.runOnIdle {
+            assertEquals(1, serverCalls.get())
+            assertEquals(0, localCalls.get())
+        }
+    }
+
+    @Test
+    fun signOutDefersOnlyAfterConfirmedOutageAndLocalPassword() {
+        val connected = connectedState()
+        val account = PortableAccountUiState(PortableAccountStatus(
+            publicId = "listener", error = "ACCOUNT_SIGN_OUT_SERVER_UNAVAILABLE",
+        ), true, false, null)
+        val state = mutableStateOf(ProfilePairingUiState(connected, portableAccount = account))
+        val attempts = AtomicInteger()
+        val deferred = AtomicInteger()
+        val result = CompletableDeferred<Boolean>()
+        val secret = AtomicReference<CharArray>()
+        render(
+            state = { state.value },
+            actions = ProfilePairingActions(
+                confirmRemoteAction = { action, login, _ ->
+                    assertEquals(ProfileRemoteAction.LOGOUT_CURRENT, action)
+                    assertEquals("listener", login)
+                    val code = if (attempts.incrementAndGet() == 1) "ACCOUNT_AUTHENTICATION_FAILED" else "ACCOUNT_SIGN_OUT_SERVER_UNAVAILABLE"
+                    state.value = state.value.copy(portableAccount = account.copy(status = account.status.copy(error = code)))
+                    false
+                },
+                portableAccount = PortableAccountActions(
+                    signOut = { error("Never sign out locally without scheduling") },
+                    signOutDeferred = { login, password ->
+                        assertEquals("listener", login)
+                        assertArrayEquals("local-password".toCharArray(), password)
+                        secret.set(password)
+                        deferred.incrementAndGet()
+                        result.await()
+                    },
+                ),
+            ),
+            showHero = false,
+        )
+        val password = label(R.string.portable_account_password)
+        val confirm = compose.onNodeWithTag("account-sign-out-confirm")
+        val later = label(R.string.account_sign_out_defer)
+        fun open() {
+            label(R.string.account_sign_out).performScrollTo().performClick()
+            later.assertDoesNotExist()
+            label(R.string.account_sign_out_offline_help).assertDoesNotExist()
+        }
+        fun requestExit() {
+            password.performScrollTo().performTextInput("fixture-password")
+            confirm.performClick()
+            label(R.string.account_sign_out_unavailable).performScrollTo().assertIsDisplayed()
+            later.performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+            label(R.string.account_sign_out_deferred_title).assertIsDisplayed()
+            compose.onNodeWithText(context.getString(R.string.account_sign_out_deferred_warning, connected.snapshot.apiOrigin))
+                .performScrollTo().assertIsDisplayed()
+            confirm.assertIsNotEnabled()
+            assertSecure(true)
+            assertEquals(0, deferred.get())
+        }
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        open()
+        password.performScrollTo().performTextInput("wrong-password")
+        confirm.performClick()
+        label(R.string.account_offline_password_invalid).performScrollTo().assertIsDisplayed()
+        later.assertDoesNotExist()
+        requestExit()
+        label(R.string.profile_cancel).performClick()
+        assertSecure(false)
+        open()
+        requestExit()
+        password.performScrollTo().performTextInput("local-password")
+        try {
+            confirm.assertIsEnabled().performClick()
+            compose.waitUntil(5_000) { deferred.get() == 1 }
+            confirm.assertIsNotEnabled().performTouchInput { click() }
+            label(R.string.profile_cancel).assertIsNotEnabled()
+            compose.runOnIdle { result.complete(true) }
+            compose.waitUntil(5_000) { secret.get()?.all { it == '\u0000' } == true }
+            confirm.assertDoesNotExist()
+            assertSecure(false)
+            assertEquals(3, attempts.get())
+            assertEquals(1, deferred.get())
+        } finally { result.complete(false) }
+    }
+
+    @Test
+    fun signOutAtOfflineStartupWarnsAndKeepsAccountWhenSchedulingFails() {
+        val previous = "https://old.example.test"
+        val account = PortableAccountUiState(PortableAccountStatus(publicId = "listener"), true, false, null)
+        val state = mutableStateOf(ProfilePairingUiState(
+            pairing = PairingState.Blocked(PairingFailure.SERVER_UNAVAILABLE),
+            portableAccount = account.copy(status = PortableAccountStatus(refreshing = true)),
+            unreachableServerOrigin = previous,
+        ))
+        val captured = mutableListOf<CharArray>()
+        render(
+            state = { state.value },
+            actions = ProfilePairingActions(
+                confirmRemoteAction = { _, _, _ -> error("The server is already known to be unavailable") },
+                portableAccount = PortableAccountActions(
+                    signOut = { error("Deferred sign-out requires local authentication") },
+                    signOutDeferred = { login, password ->
+                        assertEquals("listener", login)
+                        captured += password
+                        val code = when {
+                            !password.contentEquals("correct-password".toCharArray()) -> "ACCOUNT_AUTHENTICATION_FAILED"
+                            captured.size == 2 -> "ACCOUNT_DEFERRED_LOGOUT_UNAVAILABLE"
+                            else -> null
+                        }
+                        state.value = state.value.copy(portableAccount = account.copy(status = account.status.copy(error = code)))
+                        code == null
+                    },
+                ),
+            ),
+            showHero = false,
+        )
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        label(R.string.account_sign_out).performScrollTo().assertIsNotEnabled()
+        compose.runOnIdle { state.value = state.value.copy(portableAccount = account) }
+        label(R.string.account_sign_out).performScrollTo().performClick()
+        compose.onNodeWithText(context.getString(R.string.account_sign_out_deferred_warning, previous))
+            .performScrollTo().assertIsDisplayed()
+        label(R.string.account_sign_out_server).assertDoesNotExist()
+        label(R.string.account_sign_out_local_warning).assertDoesNotExist()
+        assertSecure(true)
+        val confirm = compose.onNodeWithTag("account-sign-out-confirm")
+        fun submit(password: String) {
+            confirm.assertHeightIsAtLeast(48.dp).assertIsNotEnabled()
+            label(R.string.portable_account_password).performScrollTo().performTextInput(password)
+            confirm.assertIsEnabled().performClick()
+        }
+        submit("wrong-password")
+        label(R.string.account_offline_password_invalid).performScrollTo().assertIsDisplayed()
+        submit("correct-password")
+        label(R.string.account_sign_out_defer_failed).performScrollTo().assertIsDisplayed()
+        assertSecure(true)
+        submit("correct-password")
+        confirm.assertDoesNotExist()
+        assertSecure(false)
+        compose.runOnIdle {
+            assertEquals(3, captured.size)
+            assertTrue(captured.all { secret -> secret.all { it == '\u0000' } })
+        }
+    }
+
+    @Test
+    fun savedBindingWithoutConnectionWarnsBeforeLocalSignOut() {
+        val calls = AtomicInteger()
+        render(
+            ProfilePairingUiState(PairingState.NotConnected, portableAccount = PortableAccountUiState(
+                PortableAccountStatus(publicId = "listener"), true, false, null,
+            )),
+            ProfilePairingActions(
+                portableAccount = PortableAccountActions(signOut = { calls.incrementAndGet(); true }),
+                confirmRemoteAction = { _, _, _ -> error("No active connection") },
+            ),
+            showHero = false,
+        )
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        label(R.string.account_sign_out).performScrollTo().performClick()
+        label(R.string.account_sign_out_local_warning).performScrollTo().assertIsDisplayed()
+        label(R.string.account_sign_out_server).assertDoesNotExist()
+        label(R.string.account_sign_out_offline_help).assertDoesNotExist()
+        label(R.string.account_sign_out_local_confirm).performClick()
+        compose.runOnIdle { assertEquals(1, calls.get()) }
+    }
+
+    @Test
+    fun settingsOpenAccountAndAllInvitationInputsFromTheirOwnHeadings() {
+        val scans = AtomicInteger()
+        val picks = AtomicInteger()
+        val submitted = AtomicReference<String?>()
+        render(
+            ProfilePairingUiState(
+                pairing = PairingState.NotConnected,
+                portableAccount = PortableAccountUiState(PortableAccountStatus(), false, false, null),
+                publicAccountRegistration = PublicAccountRegistrationState.Idle,
+            ),
+            ProfilePairingActions(
+                scanPublicAccountInvitation = scans::incrementAndGet,
+                pickPublicAccountInvitation = picks::incrementAndGet,
+                redeemPublicAccountInvitation = submitted::set,
+            ),
+            showHero = false,
+        )
+        label(R.string.portable_account_login).assertDoesNotExist()
+        label(R.string.profile_account_invite_document).assertDoesNotExist()
+        label(R.string.profile_account_scan_qr).assertDoesNotExist()
+        label(R.string.profile_account_open_file).assertDoesNotExist()
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        label(R.string.portable_account_login).performScrollTo().assertIsDisplayed()
+        label(R.string.portable_account_password).performScrollTo().assertIsDisplayed()
+        label(R.string.portable_account_password).performTextInput("test-only-input")
+        assertSecure(true)
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        assertSecure(false)
+        label(R.string.portable_account_login).assertDoesNotExist()
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        assertSecure(false)
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        label(R.string.profile_join_server).performScrollTo().performClick()
+        val manual = label(R.string.profile_account_invite_document)
+        manual.performScrollTo().assertIsDisplayed()
+        label(R.string.profile_account_check_invite).assertIsNotEnabled()
+        label(R.string.profile_account_scan_qr).performScrollTo().assertIsDisplayed().performClick()
+        label(R.string.profile_account_open_file).performScrollTo().assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(1, scans.get())
+            assertEquals(1, picks.get())
+            assertEquals(null, submitted.get())
+        }
+        manual.performScrollTo().performTextInput("fixture-invitation")
+        assertSecure(true)
+        label(R.string.profile_join_server).performScrollTo().performClick()
+        assertSecure(false)
+        label(R.string.profile_join_server).performScrollTo().performClick()
+        label(R.string.profile_account_check_invite).assertIsNotEnabled()
+        manual.performScrollTo().performTextInput("fixture-invitation")
+        label(R.string.profile_account_check_invite).performScrollTo().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals("fixture-invitation", submitted.get()) }
+    }
+
+    @Test
+    fun phoneAndOneTimeInvitationExplainDifferentApprovalsAndNeverStartEachOther() {
+        val calls = mutableListOf<String>()
+        val state = ProfilePairingUiState(
+            connectedState(), selfPairing = SelfPairingUiState(canAddPhone = true),
+            invitationManagement = InvitationManagementUiState(true, 1, 30),
+        )
+        val actions = ProfilePairingActions(
+            selfPairing = SelfPairingActions(start = { calls += "phone" }),
+            createInvitation = { calls += "invite-$it" },
+        )
+        render(state, actions, showHero = false)
+        label(R.string.self_pairing_add_summary).performScrollTo().assertIsDisplayed()
+        label(R.string.profile_device_invite_summary).performScrollTo().assertIsDisplayed()
+        label(R.string.profile_create_invitation).assertDoesNotExist()
+        label(R.string.profile_invitation_management_title).performScrollTo().performClick()
+        compose.runOnIdle { assertTrue(calls.isEmpty()) }
+        label(R.string.profile_create_invitation).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf("invite-1"), calls) }
+        label(R.string.self_pairing_add).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf("invite-1", "phone"), calls) }
+    }
+
+    @Test
+    fun phoneRowUsesOnlyTheAvailableActionAndShowsProgressWhenBusy() {
+        val local = ProfilePairingUiState(PairingState.NotConnected, selfPairing = SelfPairingUiState(canScan = true))
+        val state = mutableStateOf(local)
+        val calls = mutableListOf<String>()
+        val phone = SelfPairingActions(scan = { calls += "scan" }, start = { calls += "start" })
+        render({ state.value }, ProfilePairingActions(selfPairing = phone), showHero = false)
+        label(R.string.self_pairing_add).assertDoesNotExist()
+        label(R.string.self_pairing_scan_summary).performScrollTo().assertIsDisplayed()
+        label(R.string.self_pairing_scan).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        compose.runOnIdle {
+            state.value = ProfilePairingUiState(connectedState(), selfPairing = SelfPairingUiState(canAddPhone = true))
+        }
+        label(R.string.self_pairing_scan).assertDoesNotExist()
+        label(R.string.self_pairing_add).performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("scan", "start"), calls)
+            state.value = state.value.copy(selfPairing = SelfPairingUiState(
+                source = app.autplay.application.selfpairing.SelfPairingSourceState.Working, canAddPhone = true,
+            ))
+        }
+        label(R.string.self_pairing_add).assertDoesNotExist()
+        label(R.string.self_pairing_working).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun settingsShowInvitationProgressAndFailureEvenWhenPreviouslyCollapsed() {
+        val local = ProfilePairingUiState(
+            PairingState.NotConnected, publicAccountRegistration = PublicAccountRegistrationState.Idle,
+        )
+        val state = mutableStateOf(local)
+        render({ state.value }, ProfilePairingActions(), showHero = false)
+        label(R.string.profile_account_check_invite).assertDoesNotExist()
+        compose.runOnIdle { state.value = local.copy(publicAccountRegistration = PublicAccountRegistrationState.Importing) }
+        label(R.string.profile_connection_checking).performScrollTo().assertIsDisplayed()
+        label(R.string.profile_cancel).performScrollTo().assertIsEnabled()
+        assertSecure(true)
+        compose.runOnIdle {
+            state.value = local.copy(publicAccountRegistration = PublicAccountRegistrationState.Blocked("INVALID_INVITATION"))
+        }
+        label(R.string.profile_registration_failed).performScrollTo().assertIsDisplayed()
+        label(R.string.profile_account_invite_document).performScrollTo().assertIsDisplayed()
+        assertSecure(false)
+    }
+
+    @Test
+    fun settingsSurfaceUnsavedRecoveryAndPendingEnrollmentWithoutExtraTaps() {
+        val status = PortableAccountStatus(publicId = "fixture_user", recoveryUnsaved = true)
+        val account = PortableAccountUiState(status, false, false, null)
+        val local = ProfilePairingUiState(PairingState.NotConnected, portableAccount = account)
+        val state = mutableStateOf(local)
+        render({ state.value }, ProfilePairingActions(), showHero = false)
+        label(R.string.portable_account_recovery_unsaved).performScrollTo().assertIsDisplayed()
+        label(R.string.portable_account_save_recovery).performScrollTo().assertIsEnabled()
+        label(R.string.portable_account_title).performScrollTo().performClick()
+        label(R.string.portable_account_save_recovery).assertDoesNotExist()
+        compose.runOnIdle {
+            val pending = status.copy(recoveryUnsaved = false, pendingEnrollment = true)
+            state.value = local.copy(portableAccount = account.copy(status = pending))
+        }
+        label(R.string.portable_account_pending).performScrollTo().assertIsDisplayed()
+        label(R.string.profile_retry).performScrollTo().assertIsEnabled()
+        label(R.string.profile_connect_optional).assertDoesNotExist()
+    }
+
+    @Test
+    fun pendingPortableEnrollmentOffersOnlyItsOwnRetryUntilResolved() {
+        val account = PortableAccountUiState(
+            status = PortableAccountStatus(publicId = "fixture_user", recoveryUnsaved = false),
+            bound = false, trustedServer = false, suggestedId = null,
+        )
+        val local = ProfilePairingUiState(PairingState.NotConnected, portableAccount = account)
+        val state = mutableStateOf(local)
+        val portableRetries = AtomicInteger()
+        val pairingRetries = AtomicInteger()
+        render(
+            state = { state.value },
+            actions = ProfilePairingActions(
+                portableAccount = PortableAccountActions(retry = { portableRetries.incrementAndGet() }),
+                retry = { pairingRetries.incrementAndGet() },
+            ),
+        )
+        val retry = context.getString(R.string.profile_retry)
+        val pending = context.getString(R.string.portable_account_pending)
+        val connect = context.getString(R.string.profile_check_server)
+        val scan = context.getString(R.string.profile_scan_server_qr)
+        fun assertOnlyPortableRetry() {
+            compose.onNodeWithText(pending).performScrollTo().assertIsDisplayed()
+            compose.onAllNodesWithText(retry).assertCountEquals(1)
+            compose.onNodeWithText(retry).performScrollTo().assertIsDisplayed().assertIsEnabled()
+            compose.onNodeWithText(context.getString(R.string.profile_server_origin)).assertDoesNotExist()
+            label(R.string.server_connection_section).assertDoesNotExist()
+            label(R.string.server_change).assertDoesNotExist()
+            compose.onNodeWithText(scan).assertDoesNotExist()
+            compose.onNodeWithText(connect).assertDoesNotExist()
+            compose.onNodeWithText(context.getString(R.string.profile_cancel)).assertDoesNotExist()
+        }
+
+        compose.onNodeWithText(connect).assertExists()
+        compose.runOnIdle {
+            state.value = local.copy(portableAccount = account.copy(status = account.status.copy(pendingEnrollment = true)))
+        }
+        assertOnlyPortableRetry()
+        compose.runOnIdle {
+            state.value = state.value.copy(
+                pairing = connectedState(),
+                portableAccount = account.copy(bound = true, status = account.status.copy(pendingEnrollment = true)),
+            )
+        }
+        assertOnlyPortableRetry()
+        compose.runOnIdle {
+            state.value = state.value.copy(pairing = PairingState.Blocked(PairingFailure.AUTH_ATTENTION_REQUIRED))
+        }
+        assertOnlyPortableRetry()
+        compose.onNodeWithText(retry).performClick()
+        compose.runOnIdle {
+            assertEquals(1, portableRetries.get())
+            assertEquals(0, pairingRetries.get())
+            state.value = local.copy(portableAccount = account.copy(status = account.status.copy(pendingEnrollment = true, busy = true)))
+        }
+        compose.onNodeWithText(retry).assertIsNotEnabled()
+        compose.onNodeWithText(context.getString(R.string.profile_connection_checking)).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle {
+            state.value = local
+        }
+        compose.onNodeWithText(pending).assertDoesNotExist()
+        compose.onNodeWithText(retry).assertDoesNotExist()
+        compose.onNodeWithText(scan).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(connect).performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -146,30 +985,56 @@ class ProfilePairingScreenTest {
     }
 
     @Test
-    fun fourAuthorizationsKeepIdenticalNamesSeparateAndShowLastActivity() {
+    fun eachRegistrationHasItsOwnSessionCountAndDetailsEvenWithIdenticalNames() {
         val rows = (1..4).map { i ->
-            app.autplay.application.profilepairing.DeviceSummary(
+            DeviceSummary(
                 DeviceId("01000000-0000-4000-8000-00000000000$i"), "Galaxy", i == 1, "2026-11-21",
-                lastSeenAtMs = if (i == 1) 1000L else null, authorizationCount = 1,
+                lastSeenAtMs = if (i == 1) 1000L else null, authorizationCount = i,
             )
         }
-        render(ProfilePairingUiState(pairing = connectedState(), devices = rows))
-        fun counted(name: String, n: Int) = context.getString(R.string.device_session_count, name, n)
-        val explanation = context.getString(R.string.profile_authorizations_explained)
-        compose.onNodeWithText(explanation).assertDoesNotExist()
-        val total = counted(context.getString(R.string.profile_connected_sessions), 4)
-        compose.onNodeWithText(total).performScrollTo().performClick()
-        compose.onNodeWithText(explanation).performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(counted(context.getString(R.string.device_this_phone, "Galaxy"), 1))
-            .performScrollTo().assertIsDisplayed()
-        val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(1000L))
-        compose.onNodeWithText(context.getString(R.string.device_last_seen, date)).performScrollTo().assertIsDisplayed()
-        for (i in 2..4) {
-            compose.onNodeWithText(counted("Galaxy · 2026-11-21 · 00000$i", 1)).performScrollTo().assertIsDisplayed()
+        render(ProfilePairingUiState(pairing = connectedState(), devices = rows.reversed()), showHero = false)
+        val phone = compose.onNodeWithText(context.getString(R.string.device_this_phone, "Galaxy"))
+        for (i in 1..4) {
+            compose.onNodeWithText(sessions(i)).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            if (i > 1) compose.onNodeWithText("00000$i", substring = true).assertExists()
         }
-        compose.onNodeWithText(counted("Galaxy", 4)).assertDoesNotExist()
-        compose.onNodeWithText(total).performScrollTo().performClick()
-        compose.onNodeWithText(explanation).assertDoesNotExist()
+        assertTrue(phone.getUnclippedBoundsInRoot().top < compose.onNodeWithText(sessions(4)).getUnclippedBoundsInRoot().top)
+        label(R.string.device_same_name_hint).assertDoesNotExist()
+        phone.performScrollTo().performClick()
+        label(R.string.device_same_name_hint).performScrollTo().assertIsDisplayed()
+        val date = java.text.DateFormat.getDateTimeInstance(
+            java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT, context.resources.configuration.locales[0],
+        ).format(java.util.Date(1000L))
+        compose.onNodeWithText(context.getString(R.string.device_last_seen, date)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(sessions(2)).performScrollTo().performClick()
+        compose.onNodeWithText(context.getString(R.string.device_last_seen, date)).assertDoesNotExist()
+        label(R.string.device_disconnect).assertDoesNotExist()
+        compose.onNodeWithText(sessions(2)).performScrollTo().performClick()
+        label(R.string.device_same_name_hint).assertDoesNotExist()
+    }
+
+    @Test
+    fun deviceDetailsDistinguishMissingSessionDataFromNoSessionsAndAllowQuickCollapse() {
+        val rows = (1..5).map { i ->
+            DeviceSummary(
+                DeviceId("01000000-0000-4000-8000-00000000000$i"), "Phone $i", i == 1,
+                authorizationCount = when (i) { 2 -> 0; 3 -> null; else -> i },
+            )
+        }
+        render(ProfilePairingUiState(connectedState(), devices = rows), showHero = false)
+        compose.onNodeWithText(sessions(1)).performScrollTo().performClick()
+        label(R.string.profile_authorizations_explained).performScrollTo().assertIsDisplayed()
+        label(R.string.device_no_sessions).performScrollTo().performClick()
+        label(R.string.profile_authorizations_explained).assertDoesNotExist()
+        label(R.string.device_no_sessions_hint).performScrollTo().assertIsDisplayed()
+        label(R.string.device_sessions_unavailable).performScrollTo().assertIsDisplayed().performClick()
+        label(R.string.device_no_sessions_hint).assertDoesNotExist()
+        label(R.string.profile_authorizations_explained).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Phone 5").assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.device_show_all, rows.size)).performScrollTo().performClick()
+        compose.onNodeWithText("Phone 5").performScrollTo().assertIsDisplayed()
+        label(R.string.device_show_fewer).performScrollTo().performClick()
+        compose.onNodeWithText("Phone 5").assertDoesNotExist()
     }
 
     @Test
@@ -178,16 +1043,29 @@ class ProfilePairingScreenTest {
             app.autplay.domain.DeviceId("01000000-0000-4000-8000-000000000001"), "My phone", true)
         val previous = app.autplay.application.profilepairing.DeviceSummary(
             app.autplay.domain.DeviceId("01000000-0000-4000-8000-000000000002"), "My phone", false, "2026-11-21")
+        val targets = mutableListOf<DeviceId>()
         render(ProfilePairingUiState(pairing = connectedState(), devices = listOf(current, previous),
-            portableAccount = PortableAccountUiState(app.autplay.application.portableaccount.PortableAccountStatus(
-                publicId = "listener"), true, true, null)))
+            portableAccount = PortableAccountUiState(PortableAccountStatus(publicId = "listener"), true, true, null)),
+            ProfilePairingActions(portableAccount = PortableAccountActions(revokeOtherDevice = { id, _, _ ->
+                targets += id
+                true
+            })))
         compose.onNodeWithText(context.getString(R.string.portable_account_create)).assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.account_sign_out)).performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(context.getString(R.string.device_this_phone, "My phone")).performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(context.getString(R.string.device_disconnect)).assertDoesNotExist()
-        compose.onNodeWithText(context.getString(R.string.device_other_installations, 1)).performScrollTo().performClick()
-        compose.onNodeWithText("My phone · 2026-11-21 · 000002").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(context.getString(R.string.device_disconnect)).assertExists()
+        compose.onNodeWithText(context.getString(R.string.device_this_phone, "My phone")).performScrollTo().performClick()
+        label(R.string.device_disconnect).assertDoesNotExist()
+        compose.onNodeWithText("000002", substring = true).performScrollTo().performClick()
+        label(R.string.device_disconnect).performScrollTo().performClick()
+        label(R.string.device_disconnect_explanation).assertIsDisplayed()
+        label(R.string.device_access_confirm_revoke).assertIsNotEnabled()
+        assertSecure(true)
+        label(R.string.profile_cancel).performClick()
+        compose.runOnIdle { assertTrue(targets.isEmpty()) }
+        label(R.string.device_disconnect).performScrollTo().performClick()
+        label(R.string.portable_account_login).performScrollTo().performTextInput("listener")
+        label(R.string.portable_account_password).performScrollTo().assertIsDisplayed().performTextInput("test-only-password")
+        label(R.string.device_access_confirm_revoke).performClick()
+        compose.runOnIdle { assertEquals(listOf(previous.deviceId), targets) }
     }
 
     @Test
@@ -205,11 +1083,19 @@ class ProfilePairingScreenTest {
                 true
             }),
         )
-        compose.onNodeWithText(context.getString(R.string.profile_logout)).performScrollTo().performClick()
-        compose.onNodeWithText(context.getString(R.string.profile_confirm)).assertIsEnabled()
+        compose.onNodeWithTag("profile-manage-access").assertDoesNotExist()
+        label(R.string.profile_logout_all).assertDoesNotExist()
+        label(R.string.server_connection_section).performScrollTo().performClick()
+        label(R.string.server_change).assertDoesNotExist()
+        label(R.string.profile_revoke_device).assertDoesNotExist()
+        label(R.string.account_sign_out).performScrollTo().performClick()
+        label(R.string.account_sign_out_server).performScrollTo().assertIsDisplayed()
+        label(R.string.portable_account_password).assertDoesNotExist()
+        val confirm = compose.onNodeWithTag("account-sign-out-confirm")
+        confirm.assertIsEnabled()
         assertSecure(false)
         compose.runOnIdle { assertEquals(0, calls.get()) }
-        compose.onNodeWithText(context.getString(R.string.profile_confirm)).performClick()
+        confirm.performClick()
         compose.runOnIdle { assertEquals(1, calls.get()) }
     }
 
@@ -240,11 +1126,11 @@ class ProfilePairingScreenTest {
             ),
         )
 
-        compose.onNodeWithText(context.getString(R.string.profile_connection_sync_pending)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.profile_connection_sync_pending), substring = true).assertIsDisplayed()
         compose.runOnIdle { assertEquals(0, calls.get()) }
-        compose.onNodeWithText(context.getString(R.string.profile_logout_all)).performClick()
+        compose.onNodeWithText(context.getString(R.string.profile_logout_all)).performScrollTo().performClick()
         val title = context.getString(R.string.profile_confirm_logout_all_title)
-        val confirm = compose.onNodeWithText(context.getString(R.string.profile_confirm))
+        val confirm = label(R.string.device_access_confirm_logout_all)
         val loginField = compose.onNodeWithText(context.getString(R.string.portable_account_login))
         val passwordField = compose.onNodeWithText(context.getString(R.string.portable_account_password))
         compose.onNodeWithText(title).assertIsDisplayed()
@@ -258,7 +1144,7 @@ class ProfilePairingScreenTest {
         try {
             confirm.assertIsEnabled().performClick()
             compose.waitUntil(5_000L) { calls.get() == 1 }
-            confirm.assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
+            label(R.string.device_access_working).assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
             compose.onNodeWithText(context.getString(R.string.profile_cancel)).assertIsNotEnabled()
             loginField.assertIsNotEnabled()
             passwordField.assertIsNotEnabled()
@@ -286,7 +1172,7 @@ class ProfilePairingScreenTest {
     fun pendingLifecycleActionDisablesAllDestructiveControls() {
         render(ProfilePairingUiState(connectedState(), pendingRemoteAction = ProfileRemoteAction.LOGOUT_ALL))
 
-        compose.onNodeWithText(context.getString(R.string.profile_logout)).assertIsNotEnabled()
+        label(R.string.account_sign_out).assertIsNotEnabled()
         compose.onNodeWithText(context.getString(R.string.profile_logout_all)).assertIsNotEnabled()
         compose.onNodeWithText(context.getString(R.string.profile_revoke_device)).assertIsNotEnabled()
     }
@@ -341,7 +1227,7 @@ class ProfilePairingScreenTest {
     }
 
     @Test
-    fun invitationCardKeepsTheSectionSpacingWhenPersonalServerIsCollapsed() {
+    fun invitationCardKeepsTheSectionSpacingWhenDevicesAreCollapsed() {
         compose.setContent {
             MaterialTheme {
                 ProfilePairingScreen(
@@ -354,11 +1240,14 @@ class ProfilePairingScreenTest {
                 )
             }
         }
-        val serverHeader = compose.onNodeWithText(context.getString(R.string.profile_personal_server))
+        val serverHeader = compose.onNodeWithText(context.getString(R.string.profile_connected_devices))
         serverHeader.performClick()
         val headerBounds = serverHeader.getUnclippedBoundsInRoot()
         val invitationBounds = compose.onNodeWithTag("profile-invitation-management").getUnclippedBoundsInRoot()
         assertTrue(invitationBounds.top - headerBounds.bottom >= 15.dp)
+        label(R.string.profile_create_invitation).assertDoesNotExist()
+        label(R.string.profile_invitation_management_title).performClick()
+        label(R.string.profile_create_invitation).assertIsEnabled()
     }
 
     @Test
@@ -463,14 +1352,17 @@ class ProfilePairingScreenTest {
         compose.runOnIdle { assertEquals(expected, compose.activity.window.attributes.flags and FLAG_SECURE != 0) }
     }
 
-    private fun render(state: ProfilePairingUiState, actions: ProfilePairingActions = ProfilePairingActions()) =
-        render(state = { state }, actions = actions)
+    private fun render(
+        state: ProfilePairingUiState,
+        actions: ProfilePairingActions = ProfilePairingActions(),
+        showHero: Boolean = true,
+    ) = render(state = { state }, actions = actions, showHero = showHero)
 
-    private fun render(state: () -> ProfilePairingUiState, actions: ProfilePairingActions) {
+    private fun render(state: () -> ProfilePairingUiState, actions: ProfilePairingActions, showHero: Boolean = true) {
         compose.setContent {
             MaterialTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    ProfilePairingScreen(state(), actions)
+                    ProfilePairingScreen(state(), actions, showHero = showHero)
                 }
             }
         }

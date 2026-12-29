@@ -8,6 +8,11 @@ from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session, sessionmaker
 
+from autplay.adapters.postgresql.listening_context import (
+    EXPLICIT_TASTE,
+    GENERAL_LISTEN,
+    ORGANIC_LISTEN,
+)
 from autplay.adapters.postgresql.shared_catalog import PUBLISHED_AUDIO, ensure_catalog_refs
 from autplay.adapters.postgresql.stage_credits import CATALOG_MEMBERS
 from autplay.application.sync import _acquire_sync_owner_publish_lock
@@ -37,8 +42,11 @@ _FAVORITES = f"""
 
 _CATALOG = f"""
 WITH favorites AS ({_FAVORITES}),
+published_variants AS (
+    SELECT recording_id,audio_variant_id FROM ({PUBLISHED_AUDIO}) published
+),
 visible AS (
-    SELECT recording_id FROM ({PUBLISHED_AUDIO}) published
+    SELECT recording_id FROM published_variants
     UNION SELECT recording_id FROM favorites WHERE recording_id IS NOT NULL
     UNION SELECT ref.recording_id FROM library.library_entry le
     JOIN library.user_track_ref ref USING(user_track_ref_id)
@@ -216,13 +224,13 @@ class ArtistOnboarding:
         """One starting vote per chosen artist and confirmed favorite, split over known genres."""
         sql = (
             _CATALOG
-            + f"""
+            + """
         , favorite_labels AS (
             SELECT DISTINCT f.user_track_ref_id AS ref, lower(trim(label)) AS genre
             FROM favorites f JOIN library.track_metadata m USING(user_track_ref_id)
             CROSS JOIN LATERAL jsonb_array_elements_text(CASE
-                WHEN jsonb_typeof(m.document#>'{{fields,genres}}')='array'
-                THEN m.document#>'{{fields,genres}}' ELSE '[]'::jsonb END) label
+                WHEN jsonb_typeof(m.document#>'{fields,genres}')='array'
+                THEN m.document#>'{fields,genres}' ELSE '[]'::jsonb END) label
             WHERE length(trim(label)) BETWEEN 1 AND 100
             UNION
             SELECT DISTINCT f.user_track_ref_id, lower(trim(e.raw_payload->>'genre'))
@@ -233,37 +241,51 @@ class ArtistOnboarding:
               AND c.action='FAVORITES' AND c.state='SAVED'
               AND jsonb_typeof(e.raw_payload->'genre')='string'
               AND length(trim(e.raw_payload->>'genre')) BETWEEN 1 AND 100
-              AND m.document#>'{{fields,genres}}' IS NULL
-              AND m.document#>'{{provenance,genres}}' IS NULL
+              AND m.document#>'{fields,genres}' IS NULL
+              AND m.document#>'{provenance,genres}' IS NULL
         ), untagged_favorites AS (
             SELECT artist_id,1.0/count(*) OVER (PARTITION BY user_track_ref_id) AS share
             FROM imported i WHERE NOT EXISTS (SELECT FROM favorite_labels fl
                                                WHERE fl.ref=i.user_track_ref_id)
-        ), artist_votes AS (
-            SELECT w.artist_id,n.name,CASE WHEN w.weight=5 THEN 1 ELSE 0 END
+        ), vote_totals AS (
+            SELECT w.artist_id,CASE WHEN w.weight=5 THEN 1 ELSE 0 END
                 + coalesce(f.shares,0) AS votes
-            FROM weighted w JOIN (SELECT artist_id,min(name) AS name FROM artists
-                                  GROUP BY artist_id) n USING(artist_id)
+            FROM weighted w
             LEFT JOIN (SELECT artist_id,sum(share) AS shares FROM untagged_favorites
                        GROUP BY artist_id) f USING(artist_id)
-        ), artist_labels AS (
-            SELECT DISTINCT c.artist_id,c.recording_id,lower(trim(label)) AS genre
-            FROM artist_votes av JOIN credits c USING(artist_id)
-            JOIN library.user_track_ref u ON u.recording_id=c.recording_id AND u.deleted_at IS NULL
+        ), artist_votes AS (
+            SELECT artist_id,min(name) AS name,votes
+            FROM vote_totals JOIN artists USING(artist_id)
+            WHERE votes>0 GROUP BY artist_id,votes
+        ), voted_tracks AS (
+            SELECT DISTINCT artist_id,recording_id
+            FROM artist_votes JOIN credits USING(artist_id)
+        ), eligible_metadata AS MATERIALIZED (
+            -- Verify provenance once per reference, before expanding genres or collaborations.
+            SELECT selected.recording_id,m.document#>'{fields,genres}' AS genres
+            FROM (SELECT DISTINCT recording_id FROM voted_tracks) selected
+            JOIN library.user_track_ref u
+              ON u.recording_id=selected.recording_id AND u.deleted_at IS NULL
             JOIN library.track_metadata m USING(user_track_ref_id)
-            LEFT JOIN ({PUBLISHED_AUDIO}) pub ON pub.recording_id=c.recording_id
+            LEFT JOIN published_variants pub ON pub.recording_id=selected.recording_id
             LEFT JOIN vault.audio_variant v ON v.audio_variant_id=pub.audio_variant_id
             LEFT JOIN vault.vault_object o ON o.vault_object_id=v.vault_object_id
-            CROSS JOIN LATERAL jsonb_array_elements_text(CASE
-                WHEN jsonb_typeof(m.document#>'{{fields,genres}}')='array'
-                THEN m.document#>'{{fields,genres}}' ELSE '[]'::jsonb END) label
-            WHERE av.votes>0 AND length(trim(label)) BETWEEN 1 AND 100 AND (u.user_id=:owner OR (
-                (m.document#>>'{{provenance,genres,source}}'='EMBEDDED' AND
-                 m.document#>>'{{provenance,genres,source_id}}'='sha256:'||encode(o.sha256,'hex'))
-                OR (m.document#>>'{{provenance,genres,source}}'='MUSICBRAINZ' AND EXISTS (
+            WHERE u.user_id=:owner OR (
+                (m.document#>>'{provenance,genres,source}'='EMBEDDED' AND
+                 m.document#>>'{provenance,genres,source_id}'='sha256:'||encode(o.sha256,'hex'))
+                OR (m.document#>>'{provenance,genres,source}'='MUSICBRAINZ' AND EXISTS (
                     SELECT FROM vault.acquisition_record ac
                     WHERE ac.audio_variant_id=pub.audio_variant_id
-                    AND ac.authorized_by_user_id=u.user_id))))
+                    AND ac.authorized_by_user_id=u.user_id)))
+        ), recording_labels AS (
+            SELECT DISTINCT recording_id,lower(trim(label)) AS genre
+            FROM eligible_metadata
+            CROSS JOIN LATERAL jsonb_array_elements_text(CASE
+                WHEN jsonb_typeof(genres)='array' THEN genres ELSE '[]'::jsonb END) label
+            WHERE length(trim(label)) BETWEEN 1 AND 100
+        ), artist_labels AS (
+            SELECT artist_id,recording_id,genre FROM voted_tracks
+            JOIN recording_labels USING(recording_id)
         ), track_shares AS (
             SELECT artist_id,genre,1.0/count(*) OVER (PARTITION BY artist_id,recording_id) AS share
             FROM artist_labels
@@ -403,7 +425,9 @@ def _has_starter_evidence(session: Session, owner: UUID) -> bool:
     )
 
 
-def starter_evidence(session: Session, owner: UUID) -> tuple[dict[str, int], Sequence[RowMapping]]:
+def starter_evidence(
+    session: Session, owner: UUID, *, explicit_only: bool = False
+) -> tuple[dict[str, int], Sequence[RowMapping]]:
     if not _has_starter_evidence(session, owner):
         return {}, ()
     weights = dict(
@@ -422,6 +446,18 @@ def starter_evidence(session: Session, owner: UUID) -> tuple[dict[str, int], Seq
     if not weights:
         return {}, ()
     # Only exact, currently published variants with an existing handle for this owner.
+    # V7 already rotates the owner's library with its real preferences. Don't
+    # reintroduce a song outside that rotation as a neutral publication.
+    outside_library = """NOT EXISTS (
+        SELECT FROM library.library_entry entry
+        JOIN library.user_track_ref ref USING(user_track_ref_id)
+        WHERE entry.user_id=:owner AND entry.removed_at IS NULL
+          AND ref.user_id=:owner AND ref.deleted_at IS NULL AND ref.recording_id=r.recording_id
+    )"""
+    organic = ORGANIC_LISTEN if explicit_only else "event_origin<>'RECOMMENDED'"
+    recommended = (
+        "event_origin IN ('RECOMMENDED','WAVE')" if explicit_only else "event_origin='RECOMMENDED'"
+    )
     public = (
         session.execute(
             text(f"""
@@ -439,13 +475,15 @@ def starter_evidence(session: Session, owner: UUID) -> tuple[dict[str, int], Seq
         JOIN library.user_track_ref u USING(user_track_ref_id)
         LEFT JOIN LATERAL (
             SELECT count(*) AS play_count,
-                count(*) FILTER (WHERE event_origin<>'RECOMMENDED') AS organic_play_count,
-                count(*) FILTER (WHERE event_origin='RECOMMENDED') AS recommended_play_count,
+                count(*) FILTER (WHERE {organic}) AS organic_play_count,
+                count(*) FILTER (WHERE {recommended}) AS recommended_play_count,
                 floor(extract(epoch FROM max(started_at))*1000)::bigint AS last_played_at_ms
-            FROM library.listening_event WHERE user_id=:owner
+            FROM library.listening_event e WHERE user_id=:owner
               AND recording_id=r.recording_id AND NOT excluded_from_taste
+              AND {GENERAL_LISTEN if explicit_only else "true"}
         ) h ON true
         WHERE u.user_id=:owner AND u.deleted_at IS NULL AND x.relation_role='PRIMARY_SOURCE'
+          AND {outside_library if explicit_only else "true"}
           AND (u.recording_id IS NULL OR u.recording_id=r.recording_id)
               AND r.artist_credit_id=ANY(CAST(:credits AS uuid[]))
           AND NOT EXISTS (SELECT FROM library.user_track_ref other
@@ -458,15 +496,16 @@ def starter_evidence(session: Session, owner: UUID) -> tuple[dict[str, int], Seq
                 OR coalesce(other.recording_id,imported.source_recording_id)=r.recording_id)
             AND (pref.preference='DISLIKED' OR pref.excluded_from_taste))
           AND NOT coalesce((
-            SELECT sig.interaction='EXCLUDE'
-                OR (sig.interaction IN ('DISLIKE','SKIP') AND sig.weight<0)
-            FROM library.portable_taste_signal sig
-            JOIN library.user_track_ref ref ON ref.user_track_ref_id=sig.user_track_ref_id
-            WHERE sig.user_id=:owner AND ref.user_id=:owner AND ref.deleted_at IS NULL
+            SELECT signal.interaction='EXCLUDE'
+                OR (signal.interaction IN ('DISLIKE','SKIP') AND signal.weight<0)
+            FROM library.portable_taste_signal signal
+            JOIN library.user_track_ref ref ON ref.user_track_ref_id=signal.user_track_ref_id
+            WHERE signal.user_id=:owner AND ref.user_id=:owner AND ref.deleted_at IS NULL
               AND (ref.recording_id=r.recording_id OR ref.user_track_ref_id=u.user_track_ref_id)
-              AND sig.occurred_at_ms<=floor(extract(epoch FROM now())*1000)
-                  AND sig.updated_at<=now()
-            ORDER BY sig.occurred_at_ms DESC,sig.record_id LIMIT 1),false)
+              AND signal.occurred_at_ms<=floor(extract(epoch FROM now())*1000)
+                  AND signal.updated_at<=now()
+              AND {EXPLICIT_TASTE if explicit_only else "true"}
+            ORDER BY signal.occurred_at_ms DESC,signal.record_id LIMIT 1),false)
         ORDER BY r.recording_id,u.user_track_ref_id LIMIT 144
         """),
             {"owner": owner, "credits": list(weights)},

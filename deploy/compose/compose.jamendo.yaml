@@ -1,0 +1,15 @@
+# Optional artist release metadata for API services. The host bridge reads its own file.
+x-jamendo-api: &jamendo-api
+  environment:
+    AUTPLAY_JAMENDO_CLIENT_ID_FILE: /run/secrets/autplay-jamendo-client-id
+  secrets:
+    - source: autplay-jamendo-client-id
+      target: autplay-jamendo-client-id
+
+services:
+  api: *jamendo-api
+  mobile-api: *jamendo-api
+
+secrets:
+  autplay-jamendo-client-id:
+    file: "${AUTPLAY_RUNTIME_JAMENDO_CLIENT_ID_FILE:?set AUTPLAY_RUNTIME_JAMENDO_CLIENT_ID_FILE to the host client ID file}"

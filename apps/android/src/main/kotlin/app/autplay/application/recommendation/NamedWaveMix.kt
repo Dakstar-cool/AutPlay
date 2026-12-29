@@ -2,7 +2,7 @@ package app.autplay.application.recommendation
 
 import app.autplay.application.library.TrackMetadata
 import app.autplay.data.local.AutPlayDatabase
-import app.autplay.data.local.entity.TrackMetadataEntity
+import app.autplay.data.local.dao.WaveMetadataRow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -35,7 +35,8 @@ internal enum class NamedWaveMix(val id: String, val version: String, private va
         private val dance = setOf("tag:dance", "tag:танцевальная", "tag:танцевальная музыка", "tag:танцы")
         private val instrumental = setOf("tag:instrumental", "tag:инструментальная", "tag:инструментальная музыка")
 
-        fun explicitTags(metadata: TrackMetadata): Set<String> = buildSet {
+        fun explicitTags(metadata: TrackMetadata, qa: Qa167 = Qa167.read(metadata)): Set<String> = buildSet {
+            addAll(qa.axes)
             for (genre in metadata.genres()) {
                 val key = HomeWheelTags.genre(genre) ?: continue
                 when {
@@ -63,23 +64,31 @@ internal enum class NamedWaveMix(val id: String, val version: String, private va
 
 /** Recheck the latest metadata before replacing or extending a queue. */
 internal class WheelSelection(
-    genre: String, rows: List<TrackMetadataEntity>,
+    genre: String, rows: List<WaveMetadataRow>,
     private val playlist: Map<String, Double> = emptyMap(),
 ) {
     private val recipe = NamedWaveMix.available[genre]
     private val tags = buildMap {
         for (row in rows) {
+            val card = WheelCard.read(row) ?: continue
+            val id = row.metadata.localUserTrackRefId
             if (recipe == null) {
-                if (genre in HomeWheelRanking.mixTags(row.payloadJson)) put(row.localUserTrackRefId, emptySet<String>())
+                if (genre in HomeWheelRanking.mixTags(card)) put(id, emptySet<String>())
             } else {
-                val metadata = HomeWheelRanking.metadata(row.payloadJson) ?: continue
-                val explicit = NamedWaveMix.explicitTags(metadata)
-                if (recipe.accepts(explicit)) put(row.localUserTrackRefId, explicit)
+                val explicit = NamedWaveMix.explicitTags(card.metadata, card.qa)
+                if (recipe.accepts(explicit)) put(id, explicit)
             }
         }
     }
 
     fun contains(id: String): Boolean = id in tags || (recipe == null && id in playlist)
+
+    suspend fun hasMinimumDuration(
+        database: AutPlayDatabase, profile: String, theme: String, ids: List<String>, weights: PlaylistWaveWeights?,
+    ): Boolean {
+        val marked = ids.filter { it in tags || weights?.marks(it, theme) == true }
+        return database.libraryDao().wheelDurations(profile, marked).values.sum() >= HomeWheelRanking.MIN_MIX_DURATION_MS
+    }
 
     fun order(ids: List<String>): List<String> = recipe?.order(ids, tags)
         ?: if (playlist.isEmpty()) ids else ids.sortedByDescending {
@@ -92,6 +101,7 @@ internal suspend fun AutPlayDatabase.wheelSelection(
     weights: PlaylistWaveWeights? = null,
 ): WheelSelection {
     val personal = weights ?: PlaylistWaveWeights.load(this, profile)
-    val rows = trackMetadataDao().forTracks(profile, ids).filterNot { personal.rejects(it.localUserTrackRefId, genre) }
+    val rows = ids.chunked(200).flatMap { trackMetadataDao().waveMetadata(profile, it) }
+        .filterNot { personal.rejects(it.metadata.localUserTrackRefId, genre) }
     return WheelSelection(genre, rows, ids.mapNotNull { id -> personal.byTrack[id]?.get(genre)?.let { id to it } }.toMap())
 }

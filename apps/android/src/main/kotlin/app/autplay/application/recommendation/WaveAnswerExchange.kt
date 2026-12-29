@@ -11,6 +11,16 @@ internal class WaveAnswerExchange(
     private var session: WaveAnswerSession? = null
     private var journal: String? = null
 
+    /** Absence on a filtered page is neither permission to show a cached conflict nor an undo. */
+    suspend fun review(
+        start: WaveAnswerSession, expected: WaveAnswerConflict, action: WaveConflictAction,
+    ): Boolean {
+        val epoch = queue.journalEpoch(start) ?: return false
+        if (queue.conflict(start, expected.target) != expected.remote) return false
+        val raw = transport.read(start, expected.local.recordingId, expected.local.theme) ?: return false
+        return queue.review(start, expected, action, raw, epoch)
+    }
+
     suspend fun synchronize(binding: WaveAnswerBinding, refresh: Boolean): WaveAnswerSession? {
         if (!WaveQuestions.pilot || !transport.supported(binding)) return null
         val start = WaveAnswerSession(binding, true)

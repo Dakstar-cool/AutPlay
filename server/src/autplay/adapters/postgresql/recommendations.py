@@ -16,9 +16,16 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 
-from autplay.adapters.postgresql.listening_context import GENERAL_LISTEN
+from autplay.adapters.postgresql.listening_context import (
+    EXPLICIT_TASTE,
+    GENERAL_LISTEN,
+    ORGANIC_LISTEN,
+)
+from autplay.application.recommendation_affinity import freeze_related_likes
+from autplay.application.recommendation_selection import balanced_library
 from autplay.application.recommendations import (
     RECOMMENDATION_MAX_SNAPSHOT_TRACKS,
+    OwnerVerifiedRecommendationFilter,
     pipeline_manifest_document,
     recommendation_availability_snapshot_document,
     recommendation_input_snapshot_document,
@@ -30,6 +37,7 @@ from autplay.domain.recommendations import (
     FAVORITES_PLAYBACK_SOURCE,
     MAX_RECOMMENDATION_ITEMS,
     SHORT_TERM_EXPIRY_MS,
+    Candidate,
     CandidateContribution,
     ComponentVersionRef,
     JsonValue,
@@ -44,6 +52,7 @@ from autplay.domain.recommendations import (
     ScoredCandidate,
     SnapshotTrack,
     decode_recommendation_exclusions,
+    decode_unfamiliar_only,
 )
 
 from .artist_onboarding import starter_evidence
@@ -54,12 +63,16 @@ from .models import (
     RecommendationPipelineVersionRow,
     RecommendationRequestRow,
 )
+from .qa167_vectors import MODEL as QA167_MODEL
+from .recommendation_audio import PROFILE_RECORDINGS_SQL, audio_index_available, audio_scores
 from .recommendation_credits import (
     CREDIT_ACTS_SQL,
     CREDIT_MEMBERS_SQL,
     credit_acts,
+    diversity_credit_keys,
     unstructured_credit_keys,
 )
+from .recommendation_rotation import LIKED_ROUNDS, RELEASE_ROTATION_INPUTS, SEEDED_ROUNDS
 from .sona_native_capture import SqlAlchemySonaNativeCapture
 
 _MAX_SNAPSHOT_TRACKS = RECOMMENDATION_MAX_SNAPSHOT_TRACKS
@@ -94,6 +107,9 @@ class SqlAlchemyRecommendationRuntime:
         include_short_term_interest: bool = False,
         offline_pack: bool = False,
         excluded_recording_ids: tuple[UUID, ...] = (),
+        seed: int = 0,
+        page_size: int = 25,
+        unfamiliar_only: bool = False,
     ) -> RecommendationInputSnapshot:
         """Capture one bounded immutable ACL/catalog/history snapshot."""
         with self._sessions() as session:
@@ -106,6 +122,9 @@ class SqlAlchemyRecommendationRuntime:
                 include_short_term_interest=include_short_term_interest,
                 offline_pack=offline_pack,
                 excluded_recording_ids=excluded_recording_ids,
+                seed=seed,
+                page_size=page_size,
+                unfamiliar_only=unfamiliar_only,
             )
             session.commit()
             return captured.snapshot
@@ -127,6 +146,9 @@ class SqlAlchemyRecommendationRuntime:
         include_short_term_interest: bool = False,
         offline_pack: bool = False,
         excluded_recording_ids: tuple[UUID, ...] = (),
+        seed: int = 0,
+        page_size: int = 25,
+        unfamiliar_only: bool = False,
     ) -> _CapturedSnapshot:
         if persist:
             session.execute(
@@ -139,7 +161,31 @@ class SqlAlchemyRecommendationRuntime:
             )
         params: dict[str, object] = {"user_id": user_id, "limit": self._snapshot_limit}
         sql = _SNAPSHOT_SQL if self._snapshot_policy_version == "1" else _SNAPSHOT_SQL_V2
-        if self._snapshot_policy_version == "6":
+        audio = self._snapshot_policy_version == "11"
+        rotate_liked = audio or self._snapshot_policy_version == "10"
+        related = rotate_liked or self._snapshot_policy_version == "9"
+        seeded = related or self._snapshot_policy_version == "8"
+        balanced = seeded or self._snapshot_policy_version == "7"
+        owner_plays = None
+        if balanced:
+            # Count only the owner's general, deliberate history in the same
+            # transaction, independent of availability, exclusions and rotation.
+            owner_plays = int(
+                session.scalar(text(_OWNER_ORGANIC_PLAYS_SQL), {"user_id": user_id}) or 0
+            )
+            sql, recovery = _BALANCED_QUERIES[self._snapshot_policy_version]
+            if unfamiliar_only:
+                sql, recovery = _UNFAMILIAR_QUERIES
+                params.update(owner=user_id, model=QA167_MODEL)
+            if seeded:
+                params["seed"] = seed
+            params.update(
+                offline_pack=offline_pack,
+                queued=list(excluded_recording_ids),
+                favorites_source=FAVORITES_PLAYBACK_SOURCE,
+                expiry_ms=SHORT_TERM_EXPIRY_MS if include_short_term_interest else 0,
+            )
+        elif self._snapshot_policy_version == "6":
             params["artist_reserve"] = MAX_RECOMMENDATION_ITEMS
             params["offline_pack"] = offline_pack
             params["queued"] = list(excluded_recording_ids)
@@ -153,33 +199,118 @@ class SqlAlchemyRecommendationRuntime:
             params.update(
                 favorites_source=FAVORITES_PLAYBACK_SOURCE, expiry_ms=SHORT_TERM_EXPIRY_MS
             )
-        rows = session.execute(text(sql), params).mappings()
-        tracks = tuple(_track_from_mapping(row) for row in rows)
+        # A discovery page requires the optional QA167 index. Never probe a
+        # missing table or silently substitute the regular library on failure.
+        tracks: tuple[SnapshotTrack, ...] = ()
+        if not unfamiliar_only or (audio and audio_index_available(session)):
+            rows = session.execute(text(sql), params).mappings()
+            tracks = tuple(_track_from_mapping(row) for row in rows)
+        # Only repeat the query if the bounded audio probe was exhausted
+        # by rejected candidates. Verify before LIMIT on this rare path.
+        if (
+            balanced
+            and len(tracks) == 2 * self._snapshot_limit
+            and len(_eligible_v7(user_id, tracks, offline_pack)) < self._snapshot_limit
+        ):
+            rows = session.execute(text(recovery), params).mappings()
+            tracks = tuple(_track_from_mapping(row) for row in rows)
         # Historical V1 captures can run before the artist onboarding schema exists.
         weights, published = (
-            starter_evidence(session, user_id) if self._snapshot_policy_version != "1" else ({}, ())
+            starter_evidence(session, user_id, explicit_only=balanced)
+            if self._snapshot_policy_version != "1"
+            else ({}, ())
         )
         if weights:
             by_id = {track.recording_id: track for track in tracks}
-            for public in published:
-                track = _track_from_mapping(public)
-                by_id.setdefault(track.recording_id, track)
-            prioritized = sorted(
-                by_id.values(),
-                key=lambda track: (
-                    track.favorites_play_age_ms
-                    if track.favorites_play_age_ms is not None
-                    else SHORT_TERM_EXPIRY_MS,
-                    -weights.get(track.artist_key, 0),
-                    -track.added_at_ms,
-                    track.recording_id,
-                ),
-            )[: self._snapshot_limit]
+            if not unfamiliar_only:
+                for public in published:
+                    track = _track_from_mapping(public)
+                    by_id.setdefault(track.recording_id, track)
+            prioritized = list(by_id.values())
+            if not balanced:
+                prioritized.sort(
+                    key=lambda track: (
+                        track.favorites_play_age_ms
+                        if track.favorites_play_age_ms is not None
+                        else SHORT_TERM_EXPIRY_MS,
+                        -weights.get(track.artist_key, 0),
+                        -track.added_at_ms,
+                        track.recording_id,
+                    ),
+                )
+                prioritized = prioritized[: self._snapshot_limit]
             tracks = tuple(
                 replace(track, starter_artist_weight=weights.get(track.artist_key, 0))
                 for track in sorted(prioritized, key=lambda track: track.recording_id)
             )
-        if self._snapshot_policy_version in {"3", "4", "5", "6"}:
+        if balanced:
+            allowed = _eligible_v7(user_id, tracks, offline_pack)
+            use_audio = (
+                audio and bool(allowed) and (unfamiliar_only or audio_index_available(session))
+            )
+            credits = {c.track.artist_key for c in allowed}
+            likes: dict[UUID, tuple[str, str | None]] = {}
+            played: set[UUID] = set()
+            if related and allowed:
+                # Taste is independent of the current device, seed and queue.
+                # Only eligible, explicit likes in the same MVCC snapshot count.
+                like_params = dict(params, offline_pack=False, queued=[], expiry_ms=0)
+                if use_audio:
+                    for recording, credit, release, liked, organic in session.execute(
+                        text(_OWNER_SIGNALS_SQL), like_params
+                    ):
+                        if liked:
+                            likes[recording] = (str(credit), release)
+                        if organic:
+                            played.add(recording)
+                else:
+                    likes = {
+                        recording: (str(credit), release)
+                        for recording, credit, release in session.execute(
+                            text(_OWNER_LIKED_TRACKS_SQL), like_params
+                        )
+                    }
+                credits.update(credit for credit, _ in likes.values())
+            acts = credit_acts(session, credits)
+            keys = diversity_credit_keys(session, credits, acts)
+            tracks = balanced_library(
+                tuple(
+                    replace(
+                        c.track,
+                        artist_acts=acts.get(c.track.artist_key, ()),
+                        diversity_artist_key=keys.get(c.track.artist_key),
+                    )
+                    for c in allowed
+                ),
+                seed=seed,
+                page_size=page_size,
+                limit=self._snapshot_limit,
+                queued=frozenset(excluded_recording_ids),
+                expanded=seeded,
+                rotate_liked=rotate_liked,
+            )
+            if related:
+                tracks = freeze_related_likes(tracks, likes, keys)
+            if use_audio:
+                scores = audio_scores(
+                    session,
+                    user_id,
+                    {t.recording_id for t in tracks},
+                    set(likes),
+                    played,
+                    index_checked=True,
+                )
+                tracks = tuple(
+                    replace(
+                        t,
+                        audio_similarity_ppm=scores[t.recording_id][0],
+                        audio_profile=scores[t.recording_id][1],
+                    )
+                    if t.recording_id in scores
+                    else t
+                    for t in tracks
+                )
+        elif self._snapshot_policy_version in {"3", "4", "5", "6"}:
             credits = {track.artist_key for track in tracks}
             acts = credit_acts(session, credits)
             tracks = tuple(replace(t, artist_acts=acts.get(t.artist_key, ())) for t in tracks)
@@ -211,6 +342,7 @@ class SqlAlchemyRecommendationRuntime:
             interaction_watermark=watermark,
             tracks=tracks,
             policy_version=self._snapshot_policy_version,
+            owner_organic_play_count=owner_plays,
         )
         encoded = _canonical_bytes(document)
         availability_document = recommendation_availability_snapshot_document(tracks)
@@ -249,6 +381,7 @@ class SqlAlchemyRecommendationRuntime:
             tracks,
             retained_until,
             self._snapshot_policy_version,
+            owner_plays,
         )
         return _CapturedSnapshot(snapshot, encoded)
 
@@ -270,9 +403,27 @@ class SqlAlchemyRecommendationRuntime:
                 return None
             try:
                 policy_version = str(_integer(document, "schema_version"))
+                owner_plays = (
+                    _integer(document, "owner_organic_play_count")
+                    if "owner_organic_play_count" in document
+                    else None
+                )
+                if policy_version in {"8", "9", "10", "11"} and owner_plays is None:
+                    return None
+                if owner_plays is not None and (
+                    policy_version not in {"7", "8", "9", "10", "11"} or owner_plays < 0
+                ):
+                    return None
                 if len(track_values) > recommendation_snapshot_limit(policy_version):
                     return None
-                tracks = tuple(_track_from_document(_json_object(value)) for value in track_values)
+                tracks = tuple(
+                    _track_from_document(
+                        _json_object(value),
+                        related=policy_version in {"9", "10", "11"},
+                        audio=policy_version == "11",
+                    )
+                    for value in track_values
+                )
             except KeyError, TypeError, ValueError:
                 return None
             return RecommendationInputSnapshot(
@@ -287,6 +438,7 @@ class SqlAlchemyRecommendationRuntime:
                 tracks,
                 row.retained_until,
                 policy_version,
+                owner_plays,
             )
 
     def ensure_pipeline(self, pipeline: PipelineDefinition) -> None:
@@ -412,6 +564,9 @@ class SqlAlchemyRecommendationRuntime:
                 include_short_term_interest=include_short_term_interest,
                 offline_pack=query.surface is RecommendationSurface.OFFLINE_PACK,
                 excluded_recording_ids=query.excluded_recording_ids,
+                seed=query.seed,
+                page_size=query.limit,
+                unfamiliar_only=query.unfamiliar_only,
             )
             response, scored = serve(captured.snapshot)
             self._save_in_session(session, response)
@@ -602,6 +757,7 @@ def _query_from_document(value: Mapping[str, JsonValue]) -> RecommendationQuery:
         excluded_recording_ids=decode_recommendation_exclusions(
             value.get("exclude_recording_ids", [])
         ),
+        unfamiliar_only=decode_unfamiliar_only(value.get("unfamiliar_only", False)),
     )
 
 
@@ -724,7 +880,9 @@ def _track_from_mapping(value: RowMapping) -> SnapshotTrack:
     )
 
 
-def _track_from_document(value: Mapping[str, JsonValue]) -> SnapshotTrack:
+def _track_from_document(
+    value: Mapping[str, JsonValue], *, related: bool = False, audio: bool = False
+) -> SnapshotTrack:
     ref = value.get("user_track_ref_id")
     release = value.get("release_key")
     tokens = value.get("metadata_tokens")
@@ -753,6 +911,12 @@ def _track_from_document(value: Mapping[str, JsonValue]) -> SnapshotTrack:
         snapshot_artist_acts(value.get("artist_acts", [])),
         _optional_integer(value, "favorites_play_age_ms"),
         _string(value, "diversity_artist_key") if "diversity_artist_key" in value else None,
+        _integer(value, "other_artist_likes") if related else 0,
+        _integer(value, "other_release_likes") if related else 0,
+        _integer(value, "audio_similarity_ppm")
+        if audio and value["audio_similarity_ppm"] is not None
+        else None,
+        _string(value, "audio_profile") if audio and value["audio_profile"] is not None else None,
     )
 
 
@@ -808,7 +972,30 @@ def _canonical_bytes(value: dict[str, JsonValue]) -> bytes:
         raise ValueError("recommendation persistence document is invalid") from error
 
 
-_SNAPSHOT_CATALOG_SQL = f"""
+_OWNER_ORGANIC_PLAYS_SQL = f"""
+SELECT count(*) FROM library.listening_event e
+WHERE e.user_id=:user_id AND e.started_at<=transaction_timestamp()
+  AND NOT e.excluded_from_taste
+  AND {ORGANIC_LISTEN} AND ({GENERAL_LISTEN})
+"""
+
+
+def _eligible_v7(
+    user_id: UUID, tracks: Sequence[SnapshotTrack], offline_pack: bool
+) -> Sequence[Candidate]:
+    surface = (
+        RecommendationSurface.OFFLINE_PACK
+        if offline_pack
+        else RecommendationSurface.RECOMMENDATIONS
+    )
+    return OwnerVerifiedRecommendationFilter().apply(
+        RecommendationQuery(user_id, surface),
+        tuple(Candidate(t, ()) for t in tracks),
+    )
+
+
+def _snapshot_catalog_sql(*, explicit_only: bool) -> str:
+    return f"""
 WITH portable_preferences AS (
     SELECT DISTINCT ON (ref.recording_id)
            ref.recording_id, signal.updated_at,
@@ -823,120 +1010,28 @@ WITH portable_preferences AS (
       AND ref.resolution_status='RESOLVED' AND ref.deleted_at IS NULL
       AND signal.occurred_at_ms<=floor(extract(epoch FROM now())*1000)::bigint
       AND signal.updated_at<=now()
+      AND {EXPLICIT_TASTE if explicit_only else "true"}
     ORDER BY ref.recording_id,signal.occurred_at_ms DESC,signal.record_id ASC
-), history AS (
-    SELECT recording_id,
-           count(*) FILTER (WHERE NOT excluded_from_taste) AS play_count,
-           count(*) FILTER (
-               WHERE NOT excluded_from_taste AND event_origin <> 'RECOMMENDED'
-           ) AS organic_play_count,
-           count(*) FILTER (
-               WHERE NOT excluded_from_taste AND event_origin = 'RECOMMENDED'
-           ) AS recommended_play_count,
-           max(started_at) FILTER (WHERE NOT excluded_from_taste) AS last_played_at
-    FROM library.listening_event e
-    WHERE user_id = :user_id AND recording_id IS NOT NULL
-      AND {GENERAL_LISTEN}
-    GROUP BY recording_id
-), release_metadata AS (
-    SELECT DISTINCT ON (rt.recording_id)
-           rt.recording_id, rel.release_id, rel.release_date
-    FROM catalog.release_track rt
-    JOIN catalog.medium medium ON medium.medium_id = rt.medium_id
-    JOIN catalog.release rel ON rel.release_id = medium.release_id
-    WHERE rt.deleted_at IS NULL AND medium.deleted_at IS NULL AND rel.deleted_at IS NULL
-    ORDER BY rt.recording_id, rel.release_date DESC NULLS LAST, rel.release_id
 ), library_candidates AS (
-    SELECT recording.recording_id, ref.user_track_ref_id,
-           recording.artist_credit_id::text AS artist_key,
-           release.release_id::text AS release_key,
-           ARRAY[
-               recording.recording_kind,
-               coalesce(recording.version_text, ''),
-               recording.normalized_title
-           ]::text[] AS metadata_tokens,
-           entry.availability_status AS availability,
-           true AS authorized,
-           recording.identity_status,
-           CASE WHEN portable.updated_at>coalesce(preference.updated_at,'epoch'::timestamptz)
-                THEN portable.preference
-                ELSE coalesce(preference.preference,'NEUTRAL') END AS preference,
-           CASE WHEN portable.updated_at>coalesce(preference.updated_at,'epoch'::timestamptz)
-                THEN portable.excluded
-                ELSE coalesce(preference.excluded_from_taste,false) END AS excluded,
-           coalesce(history.play_count, 0)::bigint AS play_count,
-           coalesce(history.organic_play_count, 0)::bigint AS organic_play_count,
-           coalesce(history.recommended_play_count, 0)::bigint AS recommended_play_count,
-           CASE WHEN history.last_played_at IS NULL THEN NULL ELSE
-               floor(extract(epoch FROM history.last_played_at) * 1000)::bigint
-           END AS last_played_at_ms,
+    SELECT ref.recording_id, ref.user_track_ref_id, entry.availability_status AS availability,
            floor(extract(epoch FROM entry.added_at) * 1000)::bigint AS added_at_ms,
-           CASE WHEN release.release_date IS NULL THEN NULL ELSE
-               release.release_date - DATE '0001-01-01' + 1
-           END::integer AS release_date_ordinal,
            0 AS source_priority
     FROM library.library_entry entry
     JOIN library.user_track_ref ref ON ref.user_track_ref_id = entry.user_track_ref_id
-    JOIN catalog.recording recording ON recording.recording_id = ref.recording_id
-    LEFT JOIN library.user_track_preference preference
-        ON preference.user_track_ref_id = ref.user_track_ref_id
-    LEFT JOIN portable_preferences portable ON portable.recording_id=recording.recording_id
-    LEFT JOIN history ON history.recording_id = recording.recording_id
-    LEFT JOIN release_metadata release ON release.recording_id = recording.recording_id
     WHERE entry.user_id = :user_id
       AND entry.removed_at IS NULL
-      AND ref.deleted_at IS NULL
-      AND recording.deleted_at IS NULL
+      AND ref.deleted_at IS NULL AND ref.recording_id IS NOT NULL
 ), vault_candidates AS (
-    SELECT recording.recording_id, owned_ref.user_track_ref_id,
-           recording.artist_credit_id::text AS artist_key,
-           release.release_id::text AS release_key,
-           ARRAY[
-               recording.recording_kind,
-               coalesce(recording.version_text, ''),
-               recording.normalized_title
-           ]::text[] AS metadata_tokens,
-           'VAULT'::text AS availability,
-           true AS authorized,
-           recording.identity_status,
-           CASE WHEN portable.updated_at>
-                     coalesce(owned_ref.preference_updated_at,'epoch'::timestamptz)
-                THEN portable.preference
-                ELSE coalesce(owned_ref.preference,'NEUTRAL') END AS preference,
-           CASE WHEN portable.updated_at>
-                     coalesce(owned_ref.preference_updated_at,'epoch'::timestamptz)
-                THEN portable.excluded ELSE coalesce(owned_ref.excluded,false) END AS excluded,
-           coalesce(history.play_count, 0)::bigint AS play_count,
-           coalesce(history.organic_play_count, 0)::bigint AS organic_play_count,
-           coalesce(history.recommended_play_count, 0)::bigint AS recommended_play_count,
-           CASE WHEN history.last_played_at IS NULL THEN NULL ELSE
-               floor(extract(epoch FROM history.last_played_at) * 1000)::bigint
-           END AS last_played_at_ms,
+    SELECT variant.recording_id, owned_ref.user_track_ref_id, 'VAULT'::text AS availability,
            floor(extract(epoch FROM variant.created_at) * 1000)::bigint AS added_at_ms,
-           CASE WHEN release.release_date IS NULL THEN NULL ELSE
-               release.release_date - DATE '0001-01-01' + 1
-           END::integer AS release_date_ordinal,
            1 AS source_priority
     FROM vault.acquisition_record acquisition
     JOIN vault.audio_variant variant ON variant.audio_variant_id = acquisition.audio_variant_id
     JOIN vault.vault_object object ON object.vault_object_id = variant.vault_object_id
-    JOIN catalog.recording recording ON recording.recording_id = variant.recording_id
-    LEFT JOIN history ON history.recording_id = recording.recording_id
-    LEFT JOIN release_metadata release ON release.recording_id = recording.recording_id
-    LEFT JOIN LATERAL (
-        SELECT ref.user_track_ref_id, preference.preference,
-               preference.excluded_from_taste AS excluded,
-               preference.updated_at AS preference_updated_at
-        FROM library.user_track_ref ref
-        LEFT JOIN library.user_track_preference preference
-            ON preference.user_track_ref_id = ref.user_track_ref_id
-        WHERE ref.user_id = :user_id
-          AND ref.recording_id = recording.recording_id
-          AND ref.deleted_at IS NULL
-        ORDER BY ref.updated_at DESC, ref.user_track_ref_id
-        LIMIT 1
-    ) owned_ref ON true
-    LEFT JOIN portable_preferences portable ON portable.recording_id=recording.recording_id
+    -- uq_user_track_ref_active_recording guarantees at most one live owner reference.
+    LEFT JOIN library.user_track_ref owned_ref
+      ON owned_ref.user_id = :user_id AND owned_ref.recording_id = variant.recording_id
+     AND owned_ref.deleted_at IS NULL
     WHERE acquisition.authorized_by_user_id = :user_id
       AND variant.validation_status = 'VALID'
       AND variant.deleted_at IS NULL
@@ -946,66 +1041,135 @@ WITH portable_preferences AS (
           WHERE replica.vault_object_id = object.vault_object_id
             AND replica.replica_status = 'AVAILABLE'
       )
-      AND recording.deleted_at IS NULL
 ), combined AS (
     SELECT * FROM library_candidates
     UNION ALL
     SELECT * FROM vault_candidates
-), deduped AS (
-    SELECT DISTINCT ON (recording_id)
-           recording_id, user_track_ref_id, artist_key, release_key, metadata_tokens,
-           availability, authorized, identity_status, preference, excluded,
-           play_count, organic_play_count, recommended_play_count, last_played_at_ms,
-           added_at_ms, release_date_ordinal
+), preferred_source AS (
+    SELECT DISTINCT ON (recording_id) recording_id, user_track_ref_id, availability, added_at_ms
     FROM combined
     ORDER BY recording_id, source_priority, added_at_ms DESC
+), deduped AS (
+    SELECT source.*, recording.artist_credit_id, recording.identity_status, true AS authorized,
+           CASE WHEN portable.updated_at>coalesce(preference.updated_at,'epoch'::timestamptz)
+                THEN portable.preference
+                ELSE coalesce(preference.preference,'NEUTRAL') END AS preference,
+           CASE WHEN portable.updated_at>coalesce(preference.updated_at,'epoch'::timestamptz)
+                THEN portable.excluded
+                ELSE coalesce(preference.excluded_from_taste,false) END AS excluded
+    FROM preferred_source source
+    JOIN catalog.recording recording ON recording.recording_id = source.recording_id
+                                   AND recording.deleted_at IS NULL
+    LEFT JOIN library.user_track_preference preference
+        ON preference.user_track_ref_id = source.user_track_ref_id
+    LEFT JOIN portable_preferences portable ON portable.recording_id = source.recording_id
 )
 """
+
+
+# History, release dates and tokens do not participate in page or artist selection.
+# Fetch them once for the bounded page inside the original statement's MVCC snapshot.
+def _snapshot_page_sql(
+    selection: str,
+    *,
+    favorites: bool = False,
+    reserve: bool = False,
+    balanced: bool = False,
+    seeded: bool = False,
+) -> str:
+    organic = ORGANIC_LISTEN if balanced else "event_origin <> 'RECOMMENDED'"
+    recommended = (
+        "event_origin IN ('RECOMMENDED','WAVE')" if balanced else "event_origin = 'RECOMMENDED'"
+    )
+    fields = ", page.favorites_play_age_ms" if favorites else ""
+    if reserve:
+        fields += ", page.reserved"
+    if balanced:
+        fields += ", page.queued, page.lane"
+    release_key = "page.rotation_release" if seeded else "release.release_id::text"
+    return f"""
+WITH page AS MATERIALIZED (
+{_snapshot_catalog_sql(explicit_only=balanced)}
+{selection}
+), history AS (
+    SELECT recording_id,
+           count(*) FILTER (WHERE NOT excluded_from_taste) AS play_count,
+           count(*) FILTER (
+               WHERE NOT excluded_from_taste AND {organic}
+           ) AS organic_play_count,
+           count(*) FILTER (
+               WHERE NOT excluded_from_taste AND {recommended}
+           ) AS recommended_play_count,
+           max(started_at) FILTER (WHERE NOT excluded_from_taste) AS last_played_at
+    FROM library.listening_event e
+    WHERE user_id = :user_id AND recording_id IS NOT NULL
+      AND e.recording_id IN (SELECT recording_id FROM page)
+      AND {GENERAL_LISTEN}
+    GROUP BY recording_id
+), release_metadata AS (
+    SELECT DISTINCT ON (rt.recording_id)
+           rt.recording_id, rel.release_id, rel.release_date
+    FROM catalog.release_track rt
+    JOIN catalog.medium medium ON medium.medium_id = rt.medium_id
+    JOIN catalog.release rel ON rel.release_id = medium.release_id
+    WHERE rt.deleted_at IS NULL AND medium.deleted_at IS NULL AND rel.deleted_at IS NULL
+      AND rt.recording_id IN (SELECT recording_id FROM page)
+    ORDER BY rt.recording_id, rel.release_date DESC NULLS LAST, rel.release_id
+)
+SELECT page.recording_id, page.user_track_ref_id, page.artist_credit_id::text AS artist_key,
+       {release_key} AS release_key,
+       ARRAY[recording.recording_kind, coalesce(recording.version_text, ''),
+             recording.normalized_title]::text[] AS metadata_tokens,
+       page.availability, page.authorized, page.identity_status, page.preference, page.excluded,
+       coalesce(history.play_count, 0)::bigint AS play_count,
+       coalesce(history.organic_play_count, 0)::bigint AS organic_play_count,
+       coalesce(history.recommended_play_count, 0)::bigint AS recommended_play_count,
+       floor(extract(epoch FROM history.last_played_at) * 1000)::bigint AS last_played_at_ms,
+       page.added_at_ms,
+       (release.release_date - DATE '0001-01-01' + 1)::integer AS release_date_ordinal{fields}
+FROM page
+JOIN catalog.recording recording ON recording.recording_id = page.recording_id
+LEFT JOIN history ON history.recording_id = page.recording_id
+LEFT JOIN release_metadata release ON release.recording_id = page.recording_id
+"""
+
 
 _SNAPSHOT_SQL = (
-    _SNAPSHOT_CATALOG_SQL
-    + """,
-selected AS (
-    SELECT *
-    FROM deduped
-    ORDER BY added_at_ms DESC, recording_id
-    LIMIT :limit
-)
-SELECT
-       recording_id, user_track_ref_id, artist_key, release_key, metadata_tokens,
-       availability, authorized, identity_status, preference, excluded,
-       play_count, organic_play_count, recommended_play_count, last_played_at_ms,
-       added_at_ms, release_date_ordinal
-FROM selected
-ORDER BY recording_id
-"""
+    _snapshot_page_sql("SELECT * FROM deduped ORDER BY added_at_ms DESC, recording_id LIMIT :limit")
+    + "ORDER BY page.recording_id"
 )
 
-_FAVORITE_RECENCY_SQL = """,
+
+def _favorite_recency_sql(*, explicit_only: bool) -> str:
+    return f""",
 favorite_recency AS (
-    SELECT coalesce(listen.recording_id, ref.recording_id) AS recording_id,
-           floor(extract(epoch FROM (transaction_timestamp() - max(listen.started_at)))
+    SELECT coalesce(e.recording_id, ref.recording_id) AS recording_id,
+           floor(extract(epoch FROM (transaction_timestamp() - max(e.started_at)))
                  * 1000)::bigint AS favorites_play_age_ms
-    FROM library.listening_event listen
-    JOIN sync.sync_event event ON event.event_id = listen.listening_event_id
-                              AND event.user_id = listen.user_id
-    JOIN library.user_track_ref ref ON ref.user_track_ref_id = listen.user_track_ref_id
-                                   AND ref.user_id = listen.user_id AND ref.deleted_at IS NULL
-    WHERE listen.user_id = :user_id
-      AND listen.started_at > transaction_timestamp()
+    FROM library.listening_event e
+    JOIN sync.sync_event event ON event.event_id = e.listening_event_id
+                              AND event.user_id = e.user_id
+    JOIN library.user_track_ref ref ON ref.user_track_ref_id = e.user_track_ref_id
+                                   AND ref.user_id = e.user_id AND ref.deleted_at IS NULL
+    WHERE e.user_id = :user_id
+      AND e.started_at > transaction_timestamp()
                               - CAST(:expiry_ms AS bigint) * interval '1 millisecond'
-      AND listen.started_at <= transaction_timestamp()
-      AND listen.event_origin = 'ORGANIC' AND listen.recommendation_request_id IS NULL
-      AND NOT listen.excluded_from_taste
+      AND e.started_at <= transaction_timestamp()
+      AND e.event_origin = 'ORGANIC' AND e.recommendation_request_id IS NULL
+      AND NOT e.excluded_from_taste
+      AND {ORGANIC_LISTEN if explicit_only else "true"}
+      AND {GENERAL_LISTEN if explicit_only else "true"}
       AND event.event_type = 'LISTENING_EVENT_RECORDED'
       AND event.payload ->> 'playback_source' = :favorites_source
-    GROUP BY coalesce(listen.recording_id, ref.recording_id)
+    GROUP BY coalesce(e.recording_id, ref.recording_id)
 )
 """
 
-_SNAPSHOT_SQL_WITH_FAVORITES = (
-    _SNAPSHOT_CATALOG_SQL
-    + _FAVORITE_RECENCY_SQL
+
+_FAVORITE_RECENCY_SQL = _favorite_recency_sql(explicit_only=False)
+
+_SNAPSHOT_SQL_WITH_FAVORITES = _snapshot_page_sql(
+    _FAVORITE_RECENCY_SQL
     + """
 SELECT deduped.*, recency.favorites_play_age_ms
 FROM deduped
@@ -1013,7 +1177,8 @@ LEFT JOIN favorite_recency recency ON recency.recording_id = deduped.recording_i
                                  AND NOT deduped.excluded AND deduped.preference <> 'DISLIKED'
 ORDER BY recency.favorites_play_age_ms NULLS LAST, deduped.added_at_ms DESC, deduped.recording_id
 LIMIT :limit
-"""
+""",
+    favorites=True,
 )
 
 # Preserve V1 selection and ordering verbatim for historical replay. Evidence is
@@ -1066,6 +1231,185 @@ ORDER BY selected_tracks.recording_id
 """
 
 _SNAPSHOT_SQL_V2 = "WITH selected_tracks AS (" + _SNAPSHOT_SQL + _SNAPSHOT_VERIFIED_AUDIO_SQL
+# Give older recordings a turn without scanning their audio on every request.
+# The UTC day rotates the shortlist. The session seed selects within it in Python.
+_BALANCED_POOL_PREFIX = (
+    _favorite_recency_sql(explicit_only=True)
+    + """,
+pool AS (
+    SELECT d.*, f.favorites_play_age_ms,
+           d.recording_id = ANY(CAST(:queued AS uuid[])) AS queued,
+           hashtextextended(d.recording_id::text,
+               (now() AT TIME ZONE 'UTC')::date - DATE '2000-01-01') AS rotation,
+           coalesce(nullif(lower(trim(c.display_name)), ''),d.artist_credit_id::text) AS artist
+    FROM deduped d
+    LEFT JOIN favorite_recency f USING(recording_id)
+    LEFT JOIN catalog.artist_credit c ON c.artist_credit_id=d.artist_credit_id
+    WHERE d.authorized AND NOT d.excluded AND d.preference<>'DISLIKED'
+      AND d.availability IN ('LOCAL','VAULT','EXTERNAL')
+      AND (NOT :offline_pack OR d.availability='LOCAL'
+           OR (d.availability='VAULT' AND d.user_track_ref_id IS NOT NULL))
+      AND (d.identity_status='ACTIVE'
+           OR (d.identity_status='PROVISIONAL' AND d.user_track_ref_id IS NOT NULL))
+"""
+)
+_BALANCED_POOL = _BALANCED_POOL_PREFIX + ")"
+
+# Build one owner-scoped set across all contexts, including special Waves and
+# short skips. An imported alias may never receive a resolved reference. Prefer
+# the recording actually played, then the current match, then the import link.
+_FAMILIAR_RECORDINGS = f""",
+owner_refs AS MATERIALIZED (
+    SELECT ref.user_track_ref_id,
+           coalesce(ref.recording_id, imported.source_recording_id) AS recording_id
+    FROM library.user_track_ref ref
+    LEFT JOIN playlist.imported_track_reference imported USING(user_track_ref_id)
+    WHERE ref.user_id=:user_id
+), familiar AS MATERIALIZED (
+    SELECT coalesce(e.recording_id, ref.recording_id) AS recording_id
+    FROM library.listening_event e LEFT JOIN owner_refs ref USING(user_track_ref_id)
+    WHERE e.user_id=:user_id
+    UNION
+    SELECT ref.recording_id
+    FROM library.portable_taste_signal signal JOIN owner_refs ref USING(user_track_ref_id)
+    WHERE signal.user_id=:user_id AND signal.updated_at<=now()
+      AND signal.occurred_at_ms<=floor(extract(epoch FROM now())*1000)::bigint
+      AND (signal.interaction IN ('COMPLETE','SKIP') OR {EXPLICIT_TASTE})
+    UNION
+    SELECT ref.recording_id
+    FROM library.user_track_preference p JOIN owner_refs ref USING(user_track_ref_id)
+    WHERE p.excluded_from_taste OR p.preference<>'NEUTRAL' OR p.rating IS NOT NULL
+)
+"""
+
+# Restrict only the candidate pool. The owner's full signals still define QA167
+# centres and related likes, and they stay independent of the current queue.
+_UNFAMILIAR_POOL = (
+    _FAMILIAR_RECORDINGS
+    + _BALANCED_POOL_PREFIX
+    + """
+      AND d.preference='NEUTRAL'
+      AND NOT EXISTS (SELECT FROM familiar WHERE familiar.recording_id=d.recording_id)
+      AND d.recording_id IN (
+"""
+    + PROFILE_RECORDINGS_SQL
+    + "))"
+    + RELEASE_ROTATION_INPUTS
+    + LIKED_ROUNDS
+)
+_V7_POOL = (
+    _BALANCED_POOL
+    + """, rounds AS (
+    SELECT pool.*, row_number() OVER (
+        PARTITION BY queued, artist, preference ORDER BY rotation, recording_id
+    ) AS turn
+    FROM pool
+), candidates AS (
+    SELECT rounds.*, row_number() OVER (
+        PARTITION BY queued, preference ORDER BY turn,
+        hashtextextended(artist, (now() AT TIME ZONE 'UTC')::date - DATE '2000-01-01'),
+        recording_id
+    ) AS lane
+    FROM rounds
+)
+SELECT * FROM candidates
+"""
+)
+_V7_ORDER = """
+ORDER BY queued, favorites_play_age_ms NULLS LAST,
+         (preference='LIKED' AND lane<=:limit/4) DESC,
+         preference='LIKED', lane, recording_id
+LIMIT (2 * :limit)
+"""
+_V8_INPUTS = _BALANCED_POOL + RELEASE_ROTATION_INPUTS
+_V8_POOL = _V8_INPUTS + SEEDED_ROUNDS
+_V10_POOL = _V8_INPUTS + LIKED_ROUNDS
+
+# Interest evidence is read before either selection limit. Keep the online
+# owner and identity checks, without fetching history, tokens or audio payloads.
+_OWNER_LIKED_TRACKS_SQL = (
+    "WITH verified AS (WITH selected_tracks AS ("
+    + _snapshot_catalog_sql(explicit_only=True)
+    + _V8_INPUTS
+    + """
+    SELECT recording_id,user_track_ref_id,artist_credit_id,rotation_release,identity_status
+    FROM rotation_inputs WHERE preference='LIKED'
+    """
+    + _SNAPSHOT_VERIFIED_AUDIO_SQL
+    + """
+    )
+    SELECT recording_id,artist_credit_id,rotation_release FROM verified
+    WHERE identity_status='ACTIVE'
+       OR (owner_identity_decision_id IS NOT NULL AND verified_audio_variant_id IS NOT NULL)
+    """
+)
+
+
+# A song contributes at most once to each reference group, regardless of
+# play count. Both groups pass the same owner, veto and audio checks as V9.
+_OWNER_SIGNALS_SQL = (
+    "WITH verified AS (WITH selected_tracks AS ("
+    + _snapshot_catalog_sql(explicit_only=True)
+    + _V8_INPUTS
+    + f""", organic AS (
+        SELECT DISTINCT e.recording_id
+        FROM library.listening_event e
+        WHERE e.user_id=:user_id AND e.recording_id IS NOT NULL
+          AND e.started_at<=transaction_timestamp() AND NOT e.excluded_from_taste
+          AND {ORGANIC_LISTEN} AND ({GENERAL_LISTEN})
+    )
+    SELECT r.recording_id,r.user_track_ref_id,r.artist_credit_id,r.rotation_release,
+           r.identity_status,r.preference='LIKED' AS liked,o.recording_id IS NOT NULL AS played
+    FROM rotation_inputs r LEFT JOIN organic o USING(recording_id)
+    WHERE r.preference='LIKED' OR o.recording_id IS NOT NULL
+    """
+    + _SNAPSHOT_VERIFIED_AUDIO_SQL
+    + """
+    )
+    SELECT recording_id,artist_credit_id,rotation_release,liked,played FROM verified
+    WHERE identity_status='ACTIVE'
+       OR (owner_identity_decision_id IS NOT NULL AND verified_audio_variant_id IS NOT NULL)
+    """
+)
+
+
+def _balanced_snapshot_sql(pool: str, *, seeded: bool, recover: bool) -> str:
+    page = _snapshot_page_sql(
+        pool if recover else pool + _V7_ORDER, favorites=True, balanced=True, seeded=seeded
+    )
+    verified = "WITH selected_tracks AS (" + page + _SNAPSHOT_VERIFIED_AUDIO_SQL
+    if not recover:
+        return verified
+    return (
+        "WITH verified AS ("
+        + verified
+        + """
+)
+SELECT * FROM verified
+WHERE (identity_status='ACTIVE' AND (NOT :offline_pack OR availability='LOCAL'))
+   OR (owner_identity_decision_id IS NOT NULL AND verified_audio_variant_id IS NOT NULL)
+"""
+        + _V7_ORDER
+    )
+
+
+_SNAPSHOT_SQL_V7 = _balanced_snapshot_sql(_V7_POOL, seeded=False, recover=False)
+_SNAPSHOT_SQL_V7_RECOVERY = _balanced_snapshot_sql(_V7_POOL, seeded=False, recover=True)
+_SNAPSHOT_SQL_V8 = _balanced_snapshot_sql(_V8_POOL, seeded=True, recover=False)
+_SNAPSHOT_SQL_V8_RECOVERY = _balanced_snapshot_sql(_V8_POOL, seeded=True, recover=True)
+_SNAPSHOT_SQL_V10 = _balanced_snapshot_sql(_V10_POOL, seeded=True, recover=False)
+_SNAPSHOT_SQL_V10_RECOVERY = _balanced_snapshot_sql(_V10_POOL, seeded=True, recover=True)
+_UNFAMILIAR_QUERIES = (
+    _balanced_snapshot_sql(_UNFAMILIAR_POOL, seeded=True, recover=False),
+    _balanced_snapshot_sql(_UNFAMILIAR_POOL, seeded=True, recover=True),
+)
+_BALANCED_QUERIES = {
+    "7": (_SNAPSHOT_SQL_V7, _SNAPSHOT_SQL_V7_RECOVERY),
+    "8": (_SNAPSHOT_SQL_V8, _SNAPSHOT_SQL_V8_RECOVERY),
+    "9": (_SNAPSHOT_SQL_V8, _SNAPSHOT_SQL_V8_RECOVERY),
+    "10": (_SNAPSHOT_SQL_V10, _SNAPSHOT_SQL_V10_RECOVERY),
+    "11": (_SNAPSHOT_SQL_V10, _SNAPSHOT_SQL_V10_RECOVERY),
+}
 _SNAPSHOT_SQL_V4 = (
     "WITH selected_tracks AS (" + _SNAPSHOT_SQL_WITH_FAVORITES + _SNAPSHOT_VERIFIED_AUDIO_SQL
 )
@@ -1079,7 +1423,7 @@ _SNAPSHOT_SQL_V4 = (
 _ARTIST_RESERVE_SQL = (
     """,
 credit_heads AS (
-    SELECT DISTINCT ON (artist_key) artist_key, recording_id, added_at_ms
+    SELECT DISTINCT ON (artist_credit_id) artist_credit_id, recording_id, added_at_ms
     FROM deduped
     WHERE authorized AND NOT excluded AND preference <> 'DISLIKED'
       AND recording_id <> ALL(CAST(:queued AS uuid[]))
@@ -1088,18 +1432,18 @@ credit_heads AS (
       AND (identity_status = 'ACTIVE'
            OR (identity_status = 'PROVISIONAL' AND user_track_ref_id IS NOT NULL))
       AND availability IN ('LOCAL', 'VAULT', 'EXTERNAL')
-    ORDER BY artist_key, added_at_ms DESC, recording_id
+    ORDER BY artist_credit_id, added_at_ms DESC, recording_id
 ), representatives AS (
     SELECT head.recording_id, head.added_at_ms, c.artist_credit_id, m.members,
            CASE WHEN m.members IS NOT NULL THEN 'artist:' || m.members[1]
-                WHEN m.artist_credit_id IS NOT NULL THEN 'credit:' || head.artist_key
+                WHEN m.artist_credit_id IS NOT NULL THEN 'credit:' || head.artist_credit_id::text
                 WHEN trim(c.normalized_name) <> ''
                      AND lower(trim(c.normalized_name))
                          NOT IN ('unknown', 'unknown artist', '<unknown>')
                 THEN 'name:' || lower(trim(c.normalized_name))
-                ELSE 'credit:' || head.artist_key END AS artist_bucket
+                ELSE 'credit:' || head.artist_credit_id::text END AS artist_bucket
     FROM credit_heads head
-    JOIN catalog.artist_credit c ON c.artist_credit_id = CAST(head.artist_key AS uuid)
+    JOIN catalog.artist_credit c ON c.artist_credit_id = head.artist_credit_id
                                AND c.deleted_at IS NULL
     LEFT JOIN LATERAL (
 """
@@ -1161,24 +1505,27 @@ ORDER BY recording_id
 
 _SNAPSHOT_SQL_V6 = (
     "WITH verified AS (WITH selected_tracks AS ("
-    + _SNAPSHOT_CATALOG_SQL
-    + _ARTIST_RESERVE_SQL
-    + """
+    + _snapshot_page_sql(
+        _ARTIST_RESERVE_SQL
+        + """
 SELECT deduped.*, NULL::bigint AS favorites_play_age_ms,
        reserve.recording_id IS NOT NULL AS reserved
 FROM deduped
 LEFT JOIN artist_reserve reserve USING (recording_id)
 ORDER BY reserve.recording_id IS NULL, deduped.added_at_ms DESC, deduped.recording_id
 LIMIT (:limit + :artist_reserve)
-"""
+""",
+        favorites=True,
+        reserve=True,
+    )
     + _V6_VERIFIED_SELECTION_SQL
 )
 _SNAPSHOT_SQL_V6_WITH_FAVORITES = (
     "WITH verified AS (WITH selected_tracks AS ("
-    + _SNAPSHOT_CATALOG_SQL
-    + _ARTIST_RESERVE_SQL
-    + _FAVORITE_RECENCY_SQL
-    + """
+    + _snapshot_page_sql(
+        _ARTIST_RESERVE_SQL
+        + _FAVORITE_RECENCY_SQL
+        + """
 SELECT deduped.*, recency.favorites_play_age_ms, reserve.recording_id IS NOT NULL AS reserved
 FROM deduped
 LEFT JOIN artist_reserve reserve USING (recording_id)
@@ -1187,7 +1534,10 @@ LEFT JOIN favorite_recency recency ON recency.recording_id = deduped.recording_i
 ORDER BY recency.favorites_play_age_ms NULLS LAST, reserve.recording_id IS NULL,
          deduped.added_at_ms DESC, deduped.recording_id
 LIMIT (:limit + :artist_reserve)
-"""
+""",
+        favorites=True,
+        reserve=True,
+    )
     + _V6_VERIFIED_SELECTION_SQL
 )
 

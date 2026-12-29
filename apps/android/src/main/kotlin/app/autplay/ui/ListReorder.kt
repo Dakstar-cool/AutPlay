@@ -115,8 +115,8 @@ internal fun ListReorderHandle(
     moveDown: (() -> Unit)?,
     moveUpLabel: String,
     moveDownLabel: String,
+    label: String = stringResource(R.string.playlist_drag_entry),
 ) {
-    val label = stringResource(R.string.playlist_drag_entry)
     Box(
         Modifier.size(48.dp).pointerInput(drag, id) {
             awaitEachGesture {

@@ -203,6 +203,9 @@ class _Snapshots:
         include_short_term_interest: bool = False,
         offline_pack: bool = False,
         excluded_recording_ids: tuple[UUID, ...] = (),
+        unfamiliar_only: bool = False,
+        seed: int = 0,
+        page_size: int = 25,
     ) -> RecommendationInputSnapshot:
         del user_id, retained_until
         raise AssertionError("shadow replay must not capture current state")

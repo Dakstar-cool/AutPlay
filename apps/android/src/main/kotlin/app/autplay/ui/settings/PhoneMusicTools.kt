@@ -7,7 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.work.WorkManager
@@ -30,7 +31,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
-internal fun PhoneMusicTools(settings: NonSecretSettings) {
+internal fun PhoneMusicTools(
+    settings: NonSecretSettings,
+    onChooseAudio: () -> Unit,
+    onChooseLibraryRoot: () -> Unit,
+    onRescanLibraryRoot: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var open by remember { mutableStateOf(false) }
@@ -73,27 +79,49 @@ internal fun PhoneMusicTools(settings: NonSecretSettings) {
         if (permissions.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }) scan()
         else permission.launch(permissions)
     }
-    Text(stringResource(R.string.music_scan_body))
-    OutlinedButton(enabled = settings.activeServerProfileId != null, modifier = Modifier.fillMaxWidth().testTag("metadata-backfill"), onClick = {
-        settings.activeServerProfileId?.let { app.autplay.work.TrackMetadataWork.backfill(context, it.value) }
-    }) { Text(stringResource(R.string.metadata_backfill)) }
-    Button(onClick = { start(false) }, modifier = Modifier.fillMaxWidth().testTag("phone-music-scan")) {
-        Text(stringResource(R.string.music_scan_phone))
-    }
-    Text(stringResource(R.string.music_upload_body))
-    OutlinedButton(onClick = { start(true) }, enabled = settings.activeServerProfileId != null,
-        modifier = Modifier.fillMaxWidth().testTag("phone-music-upload")) {
-        Text(stringResource(R.string.music_upload_title))
-    }
-    if (permissionDenied) Text(stringResource(R.string.music_permission_required), color = MaterialTheme.colorScheme.error)
-    if (work.isNotEmpty()) Text(stringResource(R.string.music_transfer_progress,
-        work.count { it.state == androidx.work.WorkInfo.State.SUCCEEDED },
-        work.count { !it.state.isFinished }, work.count { it.state == androidx.work.WorkInfo.State.FAILED }))
-    if (uploads.isNotEmpty()) {
-        Text(stringResource(R.string.music_upload_title))
-        Text(stringResource(R.string.music_transfer_progress,
-            uploads.count { it.state == androidx.work.WorkInfo.State.SUCCEEDED },
-            uploads.count { !it.state.isFinished }, uploads.count { it.state == androidx.work.WorkInfo.State.FAILED }))
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingsPageSurface(stringResource(R.string.settings_audio_files)) {
+            SettingsHint(stringResource(R.string.music_scan_body))
+            Button(onClick = onChooseAudio, modifier = Modifier.fillMaxWidth().testTag("settings-add-audio")) {
+                Text(stringResource(R.string.library_add_local))
+            }
+            OutlinedButton(onClick = { start(false) }, modifier = Modifier.fillMaxWidth().testTag("phone-music-scan")) {
+                Text(stringResource(R.string.music_scan_phone))
+            }
+            if (permissionDenied && !upload) Text(stringResource(R.string.music_permission_required), color = MaterialTheme.colorScheme.error)
+            TransferProgress(work)
+        }
+        val hasFolder = settings.libraryRootTreeUri != null
+        SettingsPageSurface(stringResource(if (hasFolder) R.string.settings_folder_selected else R.string.settings_folder_not_selected)) {
+            SettingsHint(stringResource(R.string.settings_folder_privacy))
+            OutlinedButton(onClick = onChooseLibraryRoot, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(if (hasFolder) R.string.settings_change_folder else R.string.settings_choose_folder))
+            }
+            if (hasFolder) {
+                OutlinedButton(onClick = onRescanLibraryRoot, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.settings_scan_folder))
+                }
+            }
+        }
+        val profile = settings.activeServerProfileId
+        if (profile != null || uploads.isNotEmpty()) {
+            SettingsPageSurface(stringResource(R.string.profile_personal_server)) {
+                if (profile != null) {
+                    SettingsHint(stringResource(R.string.music_upload_body))
+                    OutlinedButton(onClick = { start(true) }, modifier = Modifier.fillMaxWidth().testTag("phone-music-upload")) {
+                        Text(stringResource(R.string.music_upload_title))
+                    }
+                    if (permissionDenied && upload) Text(stringResource(R.string.music_permission_required), color = MaterialTheme.colorScheme.error)
+                }
+                TransferProgress(uploads)
+                if (profile != null) {
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth().testTag("metadata-backfill"),
+                        onClick = { app.autplay.work.TrackMetadataWork.backfill(context, profile.value) },
+                    ) { Text(stringResource(R.string.metadata_backfill)) }
+                }
+            }
+        }
     }
     if (open) AutPlayDialog(
         onDismissRequest = { open = false },
@@ -111,8 +139,14 @@ internal fun PhoneMusicTools(settings: NonSecretSettings) {
                         LazyColumn(Modifier.heightIn(max = 390.dp)) {
                             items(tracks, key = { it.uri }) { track ->
                                 fun toggle() { selected = if (track.uri in selected) selected - track.uri else selected + track.uri }
-                                Row(Modifier.fillMaxWidth().clickable { toggle() }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(checked = track.uri in selected, onCheckedChange = { toggle() })
+                                val checked = track.uri in selected
+                                Row(
+                                    Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                        .toggleable(checked, role = Role.Checkbox) { toggle() }.padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Checkbox(checked = checked, onCheckedChange = null)
                                     Column {
                                         Text(track.title, style = MaterialTheme.typography.titleSmall, maxLines = 2)
                                         Text(track.artist, style = MaterialTheme.typography.bodySmall, maxLines = 1)
@@ -132,4 +166,15 @@ internal fun PhoneMusicTools(settings: NonSecretSettings) {
         },
         dismissButton = { TextButton(onClick = { open = false }) { Text(stringResource(R.string.music_close)) } },
     )
+}
+
+@Composable
+private fun TransferProgress(work: List<androidx.work.WorkInfo>) {
+    if (work.isEmpty()) return
+    SettingsHint(stringResource(
+        R.string.music_transfer_progress,
+        work.count { it.state == androidx.work.WorkInfo.State.SUCCEEDED },
+        work.count { !it.state.isFinished },
+        work.count { it.state == androidx.work.WorkInfo.State.FAILED },
+    ))
 }

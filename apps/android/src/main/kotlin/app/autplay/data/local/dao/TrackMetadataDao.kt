@@ -1,6 +1,7 @@
 package app.autplay.data.local.dao
 
 import androidx.room3.Dao
+import androidx.room3.Embedded
 import androidx.room3.Query
 import androidx.room3.Upsert
 import app.autplay.data.local.RECENT_WAVE_LISTENS
@@ -13,6 +14,15 @@ data class CoverSource(val sha: String?, val ref: String?, val path: String?, va
 data class LocalTagSource(val track: String, val uri: String)
 
 data class ArtistPortraitSource(val ref: String, val image: String)
+
+// A metadata revision may outlive a relink. Bind wave evidence to the current recording on every read.
+data class WaveMetadataRow(@Embedded val metadata: TrackMetadataEntity, val recordingId: String?)
+
+private const val WAVE_METADATA = """
+    SELECT m.*, u.server_recording_id AS recordingId
+    FROM track_metadata_projection m JOIN user_track_ref u USING(server_profile_id, local_user_track_ref_id)
+    WHERE m.server_profile_id = :profile AND u.deleted_at_ms IS NULL
+"""
 
 data class WheelListeningTime(val genres: String, val playedMs: Long)
 data class WheelArtistGenres(val artist: String?, val genres: String, val tracks: Long, val liked: Long)
@@ -130,9 +140,11 @@ interface TrackMetadataDao {
     """)
     suspend fun olderLocalTags(profile: String, after: String, version: Int, limit: Int): List<LocalTagSource>
 
-    @Query("""
-        SELECT m.* FROM track_metadata_projection m
-        WHERE m.server_profile_id = :profile AND m.local_user_track_ref_id > :afterTrackId
+    @Query(WAVE_METADATA + " AND m.local_user_track_ref_id IN (:tracks)")
+    suspend fun waveMetadata(profile: String, tracks: List<String>): List<WaveMetadataRow>
+
+    @Query(WAVE_METADATA + """
+          AND m.local_user_track_ref_id > :afterTrackId
           AND EXISTS (SELECT 1 FROM library_entry l
                       WHERE l.server_profile_id = m.server_profile_id
                         AND l.local_user_track_ref_id = m.local_user_track_ref_id AND l.removed_at_ms IS NULL)
@@ -140,10 +152,11 @@ interface TrackMetadataDao {
               json_type(m.payload_json, '$.fields.genres') = 'array'
               AND json_array_length(m.payload_json, '$.fields.genres') > 0
               OR json_type(m.payload_json, '$.fields.moods') = 'array' AND json_array_length(m.payload_json, '$.fields.moods') > 0
+              OR json_type(m.payload_json, '$.qa167_v1.tags') = 'array' AND json_array_length(m.payload_json, '$.qa167_v1.tags') > 0
           ELSE 0 END
         ORDER BY m.local_user_track_ref_id LIMIT :limit
     """)
-    suspend fun taggedLibraryTracks(profile: String, afterTrackId: String, limit: Int): List<TrackMetadataEntity>
+    suspend fun taggedLibraryTracks(profile: String, afterTrackId: String, limit: Int): List<WaveMetadataRow>
     @Query(LIBRARY_MEMBERSHIP + """
         SELECT m.local_user_track_ref_id AS localUserTrackRefId, m.payload_json AS payloadJson,
                u.local_recording_id AS localRecordingId, u.raw_title AS rawTitle,

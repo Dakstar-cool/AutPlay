@@ -69,6 +69,12 @@ data class PortableTopArtist(
 data class PortableLocalEntryRow(val id: String, val recordId: String, val playlistId: String, val trackKey: String, val title: String?,
     val artist: String?, val positionKey: String, val deleted: Boolean, val updatedAtMs: Long)
 
+private const val PORTABLE_HISTORY_AVAILABLE = """
+    SELECT EXISTS(SELECT 1 FROM portable_account_record WHERE account_id=:account AND kind='LISTENING')
+        OR EXISTS(SELECT 1 FROM portable_account_cursor WHERE account_id=:account AND complete=1
+            AND source IN ('remote:history', 'history-snapshot') AND (:profile IS NULL OR profile_id=:profile))
+"""
+
 @Dao
 interface PortableAccountDao {
     @Query("SELECT * FROM portable_account_statistics WHERE account_id=:account AND profile_id=:profile")
@@ -85,10 +91,21 @@ interface PortableAccountDao {
     @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account") suspend fun latestRevision(account: String): Long
     @Query("SELECT coalesce(max(revision),0) FROM portable_account_record WHERE account_id=:account AND kind='LISTENING'")
     fun observeListeningRevision(account: String): kotlinx.coroutines.flow.Flow<Long>
-    @Query("""SELECT EXISTS(SELECT 1 FROM portable_account_record WHERE account_id=:account AND kind='LISTENING')
-        OR EXISTS(SELECT 1 FROM portable_account_cursor WHERE account_id=:account AND complete=1
-            AND source IN ('remote:history', 'history-snapshot') AND (:profile IS NULL OR profile_id=:profile))""")
+    @Query(PORTABLE_HISTORY_AVAILABLE)
     fun observeHistoryAvailable(account: String, profile: String?): kotlinx.coroutines.flow.Flow<Boolean>
+    @Query(PORTABLE_HISTORY_AVAILABLE)
+    suspend fun historyAvailable(account: String, profile: String?): Boolean
+    @Query("""
+        WITH history AS (
+            SELECT trim(json_extract(document_json,'$.artist')) AS artist,
+                json_extract(document_json,'$.played_ms') AS played
+            FROM portable_account_record
+            WHERE account_id=:account AND kind='LISTENING' AND json_extract(document_json,'$.started_at_ms')<=:through
+        )
+        SELECT artist, sum(played) AS listenedMs FROM history
+        WHERE played>0 AND nullif(artist,'') IS NOT NULL GROUP BY artist
+    """)
+    suspend fun releaseArtistTotals(account: String, through: Long): List<app.autplay.data.local.dao.ArtistListeningTotal>
     @Query("""SELECT EXISTS(SELECT 1 FROM portable_account_record WHERE account_id=:account)
         OR EXISTS(SELECT 1 FROM portable_account_statistics WHERE account_id=:account)
         OR EXISTS(SELECT 1 FROM portable_account_scope WHERE account_id=:account AND profile_id!='legacy-unscoped')

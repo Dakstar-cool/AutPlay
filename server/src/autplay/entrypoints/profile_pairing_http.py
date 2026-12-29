@@ -2,21 +2,37 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Final
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
+from autplay.application.deferred_logout import deferred_logout_request
 from autplay.application.profile_pairing import ProfilePairingService
-from autplay.domain.auth import AccessTokenClaims, AccountRole, InvalidAccessTokenError, Principal
+from autplay.domain.auth import (
+    AccessAuthenticationUnavailableError,
+    AccessTokenClaims,
+    AccountRole,
+    InvalidAccessTokenError,
+    Principal,
+)
 from autplay.domain.profile_pairing import ProfilePairingError
-from autplay.runtime.http import ApiError
+from autplay.runtime.http import DEFERRED_LOGOUT_REQUEST_BYTES, ApiError
 
 _NO_STORE: Final = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 _LIST_BYTES: Final = 64 * 1024
+
+
+def _unique_fields(items: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("duplicate member")
+    return fields
 
 
 def _list_response(document: dict[str, object], field: str) -> JSONResponse:
@@ -102,6 +118,7 @@ def create_profile_pairing_router(
     *,
     authenticated: Callable[[Request], None],
     decode_access: Callable[[str], AccessTokenClaims] | None = None,
+    canonical_source: Callable[[Request], str | None] | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -186,6 +203,41 @@ def create_profile_pairing_router(
             result, _ = service.rotate(_dump(body))
         except ProfilePairingError as error:
             raise _profile_error(error) from error
+        return JSONResponse(result, headers=_NO_STORE)
+
+    @router.post("/account/sessions/deferred-logout")
+    async def deferred_logout(request: Request) -> JSONResponse:
+        if service is None:
+            raise _error("capability_missing", 503)
+        if (
+            "authorization" in request.headers
+            or request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            != "application/json"
+        ):
+            raise _error("invalid_request", 400)
+        payload = bytearray()
+        async for chunk in request.stream():
+            if len(payload) + len(chunk) > DEFERRED_LOGOUT_REQUEST_BYTES:
+                raise _error("invalid_request", 413)
+            payload.extend(chunk)
+        try:
+            envelope = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_fields)
+            if not isinstance(envelope, dict):
+                raise ValueError("object required")
+            deferred_logout_request(envelope)
+        except ValueError, RecursionError:
+            raise _error("invalid_request", 400) from None
+        source = (
+            canonical_source(request)
+            if canonical_source
+            else (request.client.host if request.client else None)
+        )
+        try:
+            result = await run_in_threadpool(service.deferred_logout, envelope, source=source)
+        except ProfilePairingError as error:
+            if error.code == "rate_limited":
+                raise _error("rate_limited", 429, retryable=True) from None
+            raise _error("session_revoked", 401) from None
         return JSONResponse(result, headers=_NO_STORE)
 
     @router.post("/account/sessions/current/logout")
@@ -302,8 +354,11 @@ def _lifecycle_retry(
     try:
         authenticated(request)
         return None
-    except ApiError:
-        pass
+    except ApiError as error:
+        # Only a rejected token can be a retry with a revoked credential.
+        # Don't query the receipt store again when authentication timed out.
+        if error.status_code != 401:
+            raise
     authorization = request.headers.get("authorization", "")
     scheme, separator, token = authorization.partition(" ")
     if separator != " " or scheme.lower() != "bearer" or not token:
@@ -312,6 +367,8 @@ def _lifecycle_retry(
         raise _authentication_required()
     try:
         claims = decode_access(token)
+    except AccessAuthenticationUnavailableError:
+        raise _error("server_unavailable", 503) from None
     except InvalidAccessTokenError as error:
         raise _authentication_required() from error
     target_id = (
@@ -341,11 +398,12 @@ def _lifecycle_retry(
     return result
 
 
-def _error(code: str, status: int) -> ApiError:
+def _error(code: str, status: int, *, retryable: bool = False) -> ApiError:
     return ApiError(
         code=code,
         message="The requested profile operation is unavailable.",
         status_code=status,
+        retryable=retryable,
         headers=dict(_NO_STORE),
     )
 

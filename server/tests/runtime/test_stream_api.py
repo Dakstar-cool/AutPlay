@@ -9,11 +9,12 @@ import shutil
 import struct
 import threading
 import wave
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -27,8 +28,9 @@ from autplay.domain.auth import (
 )
 from autplay.domain.vault import ByteRange, OpaqueStorageKey, Sha256Digest
 from autplay.entrypoints.opus_http import opus_response
+from autplay.entrypoints.resource_stream_http import ProcessStreamGateway
 from autplay.entrypoints.stream import create_stream_app
-from autplay.entrypoints.stream_http import AuthorizedStream, _stream
+from autplay.entrypoints.stream_http import AuthorizedStream, _DirectStreamResponse
 from autplay.runtime.http import ApiError
 from autplay.runtime.settings import StreamSettings
 from pydantic import SecretStr
@@ -53,6 +55,7 @@ class Auth:
 @dataclass
 class Lookup:
     denied: bool = False
+    duration_ms: int | None = None
 
     def resolve(
         self, principal: Principal, audio_variant_id: UUID, *, direct_read: bool = False
@@ -66,6 +69,7 @@ class Lookup:
             len(BYTES),
             "audio/mpeg",
             datetime.now(UTC),
+            self.duration_ms,
         )
 
 
@@ -91,30 +95,56 @@ class Storage:
         return self.reader
 
 
-def _client(lookup: Lookup, storage: Storage | FilesystemVaultStorage) -> TestClient:
+def _client(
+    lookup: Lookup,
+    storage: Storage | FilesystemVaultStorage,
+    gateway: ProcessStreamGateway | None = None,
+) -> TestClient:
     settings = StreamSettings(
         database_url=SecretStr(DATABASE_URL),
         auth_signing_secret=SecretStr(AUTH_SECRET),
     )
-    app = create_stream_app(settings, lookup=lookup, auth_service=Auth(), storage=storage)  # type: ignore[arg-type]
+    app = create_stream_app(
+        settings,
+        lookup=lookup,
+        auth_service=Auth(),  # type: ignore[arg-type]
+        storage=storage,  # type: ignore[arg-type]
+        process_gateway=gateway,
+    )
     return TestClient(app)
 
 
 OPUS_HEADERS = {"Authorization": "Bearer good", "AutPlay-Audio": "opus-128"}
 
 
-def test_opus_disconnect_reaps_encoder_and_releases_capacity(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("chunks", "outcome"),
+    [
+        ((b"OggS",), "disconnect"),
+        ((b"O", b"gg", b"S-data"), "disconnect"),
+        ((b"Og",), "truncated"),
+        ((b"Og", b"gX"), "invalid"),
+        ((), "cancel"),
+    ],
+)
+def test_opus_startup_and_disconnect_reap_encoder_and_release_capacity(
+    monkeypatch: pytest.MonkeyPatch, chunks: tuple[bytes, ...], outcome: str
 ) -> None:
-    from dataclasses import replace
+    class Output:
+        def __init__(self) -> None:
+            self.chunks = iter(chunks)
+
+        async def read(self, size: int) -> bytes:
+            if outcome == "cancel":
+                raise asyncio.CancelledError
+            return next(self.chunks, b"")
 
     class Process:
         returncode: int | None = None
         drained = False
 
         def __init__(self) -> None:
-            self.stdout = asyncio.StreamReader()
-            self.stdout.feed_data(b"OggS")
+            self.stdout = Output()
 
         def kill(self) -> None:
             self.returncode = -9
@@ -143,7 +173,7 @@ def test_opus_disconnect_reaps_encoder_and_releases_capacity(
                 "headers": [(b"autplay-audio", b"opus-128")],
             },
         )
-        source = replace(Lookup().resolve(OWNER, uuid4()), duration_ms=1000)
+        source = Lookup(duration_ms=1000).resolve(OWNER, uuid4())
 
         async def spawn(*args: object, **kwargs: object) -> Process:
             assert kwargs["stdin"] == 123
@@ -153,8 +183,9 @@ def test_opus_disconnect_reaps_encoder_and_releases_capacity(
             return {"type": "http.disconnect"}
 
         async def send(message: Message) -> None:
+            assert outcome == "disconnect"
             if message["type"] == "http.response.body":
-                assert message["body"] == b"OggS"
+                assert message["body"] == b"".join(chunks)
                 with pytest.raises(ApiError, match="opus_busy"):
                     await opus_response(Request(scope), source, cast(Any, storage), permits)(
                         scope, receive, send
@@ -163,13 +194,87 @@ def test_opus_disconnect_reaps_encoder_and_releases_capacity(
 
         monkeypatch.setattr(shutil, "which", lambda _: "ffmpeg")
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-        with pytest.raises(asyncio.CancelledError):
-            await opus_response(Request(scope), source, cast(Any, storage), permits)(
-                scope, receive, send
-            )
+        response = opus_response(Request(scope), source, cast(Any, storage), permits)
+        if outcome in {"invalid", "truncated"}:
+            with pytest.raises(ApiError, match="opus_unavailable") as error:
+                await response(scope, receive, send)
+            assert error.value.status_code == 406
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await response(scope, receive, send)
         assert storage.reader is not None and storage.reader.closed
         assert process.returncode == -9 and process.drained
         assert permits.acquire(blocking=False)
+
+    asyncio.run(simulate())
+
+
+def test_process_gateway_declines_opus_before_open_then_accepts_original_range() -> None:
+    storage = Storage()
+    gateway = Mock(spec=ProcessStreamGateway)
+    variant = uuid4()
+    url = f"/api/v1/stream/audio-variants/{variant}"
+    headers = {
+        "Authorization": "Bearer good",
+        "AutPlay-Resource-Type": "PLAY_INSTANCE",
+        "AutPlay-Operation-ID": str(uuid4()),
+        "AutPlay-Activation-ID": str(uuid4()),
+        "AutPlay-Generation": "7",
+    }
+
+    async def body() -> AsyncIterator[bytes]:
+        yield BYTES[4:8]
+
+    gateway.open.return_value = body()
+    client = _client(Lookup(duration_ms=1000), storage, gateway)
+    opus = client.get(url, headers=headers | OPUS_HEADERS | {"AutPlay-Start-Ms": "200"})
+    assert opus.status_code == 406 and opus.json()["error"]["code"] == "opus_unavailable"
+    gateway.open.assert_not_awaited()
+    original = client.get(url, headers=headers | {"Range": "bytes=4-7"})
+    assert original.status_code == 206 and original.content == BYTES[4:8]
+    assert original.headers["content-range"] == "bytes 4-7/10"
+    assert "autplay-audio" not in original.headers
+    gateway.open.assert_awaited_once()
+    owner, resource, target, _, selected = gateway.open.await_args.args
+    assert owner == OWNER and target == variant and selected == ByteRange(4, 7)
+    assert resource.resource_type == "PLAY_INSTANCE"
+    assert str(resource.fence.operation_id) == headers["AutPlay-Operation-ID"]
+    assert str(resource.fence.activation_id) == headers["AutPlay-Activation-ID"]
+    assert resource.fence.generation == 7
+    assert storage.reader is None
+
+
+@pytest.mark.parametrize("stage", ["http.response.start", "http.response.body"])
+def test_cancelled_original_send_closes_reader_immediately(stage: str) -> None:
+    storage = Storage()
+    app = _client(Lookup(), storage).app
+    scope = cast(
+        Scope,
+        {
+            "type": "http",
+            "asgi": {"spec_version": "2.4"},
+            "method": "GET",
+            "path": f"/api/v1/stream/audio-variants/{uuid4()}",
+            "query_string": b"",
+            "headers": [(b"authorization", b"Bearer good"), (b"range", b"bytes=2-5")],
+        },
+    )
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b""}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 206
+        else:
+            assert message["body"] == BYTES[2:6]
+        if message["type"] == stage:
+            raise asyncio.CancelledError
+
+    async def simulate() -> None:
+        with pytest.raises(asyncio.CancelledError):
+            await app(scope, receive, send)
+        assert storage.reader is not None and storage.reader.closed
 
     asyncio.run(simulate())
 
@@ -358,7 +463,7 @@ def test_stream_disconnect_stops_iteration_and_closes_reader() -> None:
         Scope,
         {
             "type": "http",
-            "asgi": {"version": "3.0"},
+            "asgi": {"version": "3.0", "spec_version": "2.4"},
             "http_version": "1.1",
             "method": "GET",
             "scheme": "http",
@@ -372,10 +477,13 @@ def test_stream_disconnect_stops_iteration_and_closes_reader() -> None:
         },
     )
 
-    async def consume() -> list[bytes]:
-        return [payload async for payload in _stream(reader, Request(scope, receive))]
+    async def send(message: Message) -> None:
+        assert not message.get("body")
 
-    assert asyncio.run(consume()) == []
+    response = _DirectStreamResponse(
+        reader, Request(scope, receive), status_code=200, headers={}, media_type="audio/mpeg"
+    )
+    asyncio.run(response(scope, receive, send))
     assert reader.closed
 
 
@@ -391,17 +499,23 @@ def test_stream_file_reads_and_close_do_not_block_the_event_loop() -> None:
             threads.append(threading.get_ident())
             super().close()
 
-    class ConnectedRequest:
-        async def is_disconnected(self) -> bool:
-            return False
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b""}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            assert message["body"] == BYTES
+            raise asyncio.CancelledError
 
     async def consume() -> None:
         loop_thread = threading.get_ident()
         reader = ThreadRecordingReader(BYTES)
-        stream = _stream(reader, cast(Request, ConnectedRequest()))
-        assert await anext(stream) == BYTES
-        # Early consumer cancellation must release the descriptor off the event loop too.
-        await stream.aclose()
+        scope = cast(Scope, {"type": "http", "asgi": {"spec_version": "2.4"}})
+        response = _DirectStreamResponse(
+            reader, Request(scope, receive), status_code=200, headers={}, media_type="audio/mpeg"
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await response(scope, receive, send)
         assert reader.closed
         assert len(threads) == 2
         assert all(worker != loop_thread for worker in threads)

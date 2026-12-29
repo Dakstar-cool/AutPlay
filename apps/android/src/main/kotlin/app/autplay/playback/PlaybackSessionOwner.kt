@@ -38,6 +38,9 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
         val intent = Intent(applicationContext, AutPlayPlaybackService::class.java)
             .putExtra(PlaybackCommandAuthorization.EXTRA_PROCESS_TOKEN, PlaybackCommandAuthorization.processToken)
         if (requestId != null) intent.putExtra(PendingPlayback.EXTRA, requestId)
+        if (command is PlaybackCommand.StartQueue || command == PlaybackCommand.Pause || command == PlaybackCommand.Stop) {
+            intent.putExtra(AutPlayPlaybackService.EXTRA_AUTOPLAY_ORDER, queueAutoplay.orderFor(command))
+        }
         when (command) {
             is PlaybackCommand.StartQueue -> intent.setAction(AutPlayPlaybackService.ACTION_START_QUEUE)
                 .putExtra(AutPlayPlaybackService.EXTRA_QUEUE_SNAPSHOT_ID, command.queueSnapshotId.value)
@@ -128,6 +131,9 @@ class ServicePlaybackSessionOwner(context: Context) : PlaybackSessionOwner, Wave
         var started = false
         try {
             started = applicationContext.startService(intent) != null
+            // A null component means Android accepted no service intent. The caller
+            // needs the failure to roll back a queue already committed to Room.
+            check(started) { "Playback service unavailable" }
         } finally {
             if (!started) PlaybackQueueLaunch.delivered(snapshot)
         }
@@ -250,6 +256,7 @@ sealed interface PlaybackCommand {
     data class StartQueue(
         val queueSnapshotId: LocalId,
         val queueEntryId: LocalId? = null,
+        internal val autoplayOrder: Long? = null,
     ) : PlaybackCommand
 
     data class PrepareQueue(val queueSnapshotId: LocalId) : PlaybackCommand

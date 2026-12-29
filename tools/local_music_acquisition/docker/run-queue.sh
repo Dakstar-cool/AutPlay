@@ -26,7 +26,9 @@ for path in "$playlist" "$queue" "$music"; do
     fi
 done
 test -f "$playlist"
-mkdir -p -- "$queue" "$music"
+if [[ ! -v ACQUISITION_NETWORK_BUDGET ]]; then
+    mkdir -p -- "$queue" "$music"
+fi
 queue_target=/queue
 if [[ -n "${ACQUISITION_CATALOGUE_QUEUE_ID:-}" ]]; then
     [[ "$ACQUISITION_CATALOGUE_QUEUE_ID" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
@@ -171,6 +173,50 @@ if [[ -n "${ACQUISITION_PROXY_PROVIDERS:-}" ]]; then
         mounts+=(--mount "type=bind,src=$xray_assets,dst=/usr/local/share/xray,readonly")
         container_options+=(--env XRAY_LOCATION_ASSET=/usr/local/share/xray)
     fi
+fi
+if [[ -v ACQUISITION_NETWORK_BUDGET ]]; then
+    # SQLite must create its journal beside the database. Share only this private directory.
+    budget=$ACQUISITION_NETWORK_BUDGET
+    invalid_budget() {
+        printf 'Invalid acquisition network budget directory\n' >&2
+        # Configuration failure. Preserve the catalogue job until the operator fixes it.
+        exit 78
+    }
+    [[ "$budget" == /* && "$budget" != / && "$budget" != *[,\"]* &&
+       "$budget" != *[[:cntrl:]]* && "$budget" == "$(realpath -e -- "$budget" 2>/dev/null)" &&
+       -d "$budget" && -w "$budget" && -x "$budget" &&
+       "${ACQUISITION_UID:-$EUID}" == "$EUID" &&
+       "$(stat -c '%u:%a' -- "$budget")" == "$EUID:700" ]] || invalid_budget
+    # All mount sources above are canonical and reject commas. Reject overlap both ways,
+    # including a database below the output tree or a second bind exposing the same path.
+    for mount in "${mounts[@]}"; do
+        [[ "$mount" == type=bind,src=* ]] || continue
+        host_path=${mount#type=bind,src=}
+        host_path=${host_path%%,*}
+        [[ "$budget/" != "${host_path%/}/"* && "$host_path/" != "$budget/"* ]] || invalid_budget
+    done
+    [[ -f "$budget/budget.sqlite3" && "${seccomp:-}" != "$budget/"* ]] || invalid_budget
+    (
+        shopt -s dotglob nullglob
+        for file in "$budget"/*; do
+            case "${file##*/}" in
+                budget.sqlite3|budget.sqlite3-journal|budget.sqlite3-wal|budget.sqlite3-shm) ;;
+                *) invalid_budget ;;
+            esac
+            if [[ ! -f "$file" || -L "$file" || ! -r "$file" || ! -w "$file" ||
+                  "$(stat -c '%u:%h:%a' -- "$file" 2>/dev/null)" != "$EUID:1:600" ]]; then
+                # Another connection may have closed and removed its sidecars.
+                [[ "$file" != "$budget/budget.sqlite3" && ! -e "$file" && ! -L "$file" ]] ||
+                    invalid_budget
+            fi
+        done
+    )
+    mounts+=(--mount "type=bind,src=$budget,dst=/network-budget")
+    container_options+=(--env ACQUISITION_NETWORK_BUDGET=/network-budget)
+    # Older images reject this flag before a transfer, instead of ignoring the environment.
+    options+=(--require-network-budget-v1)
+    # Do not create the queue or music tree inside the budget directory on rejected input.
+    mkdir -p -- "$queue" "$music"
 fi
 exec docker run --rm --init \
     --user "${ACQUISITION_UID:-$(id -u)}:${ACQUISITION_GID:-$(id -g)}" \

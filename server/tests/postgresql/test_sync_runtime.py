@@ -24,6 +24,7 @@ from autplay.adapters.postgresql.models import (
     UserInteractionEventRow,
     UserTrackRefRow,
 )
+from autplay.adapters.postgresql.recommendations import SqlAlchemyRecommendationRuntime
 from autplay.application.music_library import MusicLibraryService
 from autplay.application.sync import SyncError, SyncService, cleanup_expired_bootstrap_snapshots
 from autplay.domain.auth import AccountRole, Principal
@@ -658,10 +659,13 @@ def _local_recording(session: Session, owner: Principal, ref: UUID, title: str) 
 
 
 @pytest.mark.parametrize(
-    ("origin", "reason", "played", "counts"),
+    ("origin", "reason", "played", "organic"),
     [
-        ("WAVE", None, 1500, True),
-        ("ORGANIC", None, 1500, True),
+        ("WAVE", None, 1500, False),
+        ("WAVE", None, 15000, False),
+        ("ORGANIC", None, 1500, False),
+        ("ORGANIC", None, 13350, False),
+        ("ORGANIC", None, 13500, True),
         ("WAVE", "MANUAL_NEXT", 0, False),
         ("WAVE", "MANUAL_NEXT", 4000, False),
         ("WAVE", "MANUAL_NEXT", 10500, False),
@@ -670,7 +674,7 @@ def _local_recording(session: Session, owner: Principal, ref: UUID, title: str) 
     ],
 )
 def test_wheel_and_library_listens_reach_recommendation_history(
-    database_url: str, origin: str, reason: str | None, played: int, counts: bool
+    database_url: str, origin: str, reason: str | None, played: int, organic: bool
 ) -> None:
     engine = create_engine(database_url)
     try:
@@ -688,16 +692,28 @@ def test_wheel_and_library_listens_reach_recommendation_history(
             owner.user_id, RecommendationSurface.RECOMMENDATIONS, limit=3, seed=19
         )
 
-        def from_history() -> set[UUID]:
-            items = recommendations.recommend(query).items
-            assert {item.recording_id for item in items} == set(tracks.values())
+        runtime = SqlAlchemyRecommendationRuntime(
+            sessionmaker(engine), snapshot_policy_version="11"
+        )
+        first, second, excluded = tracks.values()
+
+        def from_history(expected: tuple[int, int, int]) -> set[UUID]:
+            result = recommendations.recommend(query)
+            snapshot = runtime.load(owner.user_id, result.request.snapshot.snapshot_id)
+            assert snapshot is not None
+            assert snapshot.owner_organic_play_count == 2 * expected[1]
+            assert {
+                t.recording_id: (t.play_count, t.organic_play_count, t.recommended_play_count)
+                for t in snapshot.tracks
+            } == {first: expected, second: expected, excluded: (0, 0, 0)}
+            assert {item.recording_id for item in result.items} == set(tracks.values())
             return {
                 item.recording_id
-                for item in items
+                for item in result.items
                 if any(c.source_key == "history" for c in item.contributions)
             }
 
-        assert from_history() == set()
+        assert from_history((0, 0, 0)) == set()
         events = []
         for sequence, (ref, recording) in enumerate(tracks.items(), start=1):
             event = _event(
@@ -731,10 +747,13 @@ def test_wheel_and_library_listens_reach_recommendation_history(
             event["server_profile_id"] = binding["server_profile_id"]
             _rehash(event)
             events.append(event)
+        # Ordinary listens reach history even when they do not earn organic affinity.
+        # A themed session and the third, explicitly excluded recording stay out.
+        expected = (int(reason is None), int(organic), int(origin == "WAVE" and reason is None))
         for outcome in ("APPLIED", "DUPLICATE"):
             pushed = sync.push(owner, {**binding, "events": events}, uuid4())
             assert [ack["outcome"] for ack in pushed["acks"]] == [outcome] * 3
-            assert from_history() == (set(list(tracks.values())[:2]) if counts else set())
+            assert from_history(expected) == ({first, second} if organic else set())
     finally:
         engine.dispose()
 
@@ -772,9 +791,9 @@ def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_ur
                     "local_user_track_ref_id": str(ref_id),
                     "server_user_track_ref_id": str(ref_id),
                     "recording_id": str(recording_id),
-                    "played_ms": 100,
-                    "track_duration_ms": 1000,
-                    "completion_ratio": 0.1,
+                    "played_ms": 30000,
+                    "track_duration_ms": 120000,
+                    "completion_ratio": 0.25,
                     "explicit_feedback": "NONE",
                     "context": "GENERAL",
                     "excluded_from_taste": False,
@@ -812,8 +831,10 @@ def test_favorites_start_updates_only_the_owner_ranking_until_expiry(database_ur
         assert boost(replace(query, user_id=other.user_id)) == []
         assert boost(replace(query, surface=RecommendationSurface.OFFLINE_PACK)) == []
 
+        # Isolate the temporary boost from the versioned exploration curve.
+        query = replace(query, exploration=0)
         response = recommendations.recommend(query)
-        assert response.request.pipeline.version == "5"
+        assert response.request.pipeline.version == "10"
         assert "RECENT_FAVORITES_PLAY" in response.items[0].reason_codes
         replay = recommendations.algorithmic_replay(
             owner.user_id, response.request.recommendation_request_id
@@ -1571,6 +1592,8 @@ def test_specialized_interaction_positive_dedupe_and_non_disclosing_attribution(
             service.push(owner, {**body, "events": [feedback]}, uuid4())["acks"][0]["outcome"]
             == "APPLIED"
         )
+        replay = service.push(owner, {**body, "events": [feedback]}, uuid4())["acks"][0]
+        assert replay["outcome"] == "DUPLICATE" and replay["original_outcome"] == "APPLIED"
         with Session(engine) as session:
             projected = session.get(UserInteractionEventRow, feedback_id)
             assert projected is not None
@@ -1598,6 +1621,34 @@ def test_specialized_interaction_positive_dedupe_and_non_disclosing_attribution(
             0
         ]
         assert mismatch_ack["error"]["code"] == "ATTRIBUTION_NOT_FOUND"
+        invalid_fields: list[dict[str, object]] = [
+            {
+                "impression_event_server_id": str(impression_id),
+                "impression_event_local_id": str(uuid4()),
+            },
+            {"source_rank": True},
+            {"display_position": False},
+            {"display_position": 1001},
+        ]
+        for sequence, invalid in enumerate(invalid_fields, start=7):
+            display = "display_position" in invalid
+            kind = (
+                "RECOMMENDATION_IMPRESSION_RECORDED"
+                if display
+                else "RECOMMENDATION_FEEDBACK_RECORDED"
+            )
+            payload: dict[str, object] = {
+                "interaction_type": kind,
+                "recommendation": {**(attribution if display else feedback_attribution), **invalid},
+            }
+            if not display:
+                payload["feedback_type"] = "DISMISSED"
+            event_id = uuid4()
+            malformed = _event(owner, event_id, sequence, kind, "USER_INTERACTION_EVENT", payload)
+            ack = service.push(owner, {**body, "events": [malformed]}, uuid4())["acks"][0]
+            assert ack["error"]["code"] == "REQUEST_VALIDATION_FAILED"
+            with Session(engine) as session:
+                assert session.get(UserInteractionEventRow, event_id) is None
         missing = _event(
             other,
             uuid4(),

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://autplay.local/contracts/deferred-logout/v1/deferred-logout.schema.json",
+  "title": "DeferredLogout",
+  "description": "Both signatures cover the same RFC 8785 serialization of request. All UUIDs are canonical lowercase strings. Duplicate members are forbidden at every level.",
+  "x-autplay-sensitive": true,
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["request", "proof", "device_signature_b64url"],
+  "properties": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version", "schema_version", "action", "operation_id", "server_instance_id",
+        "identity_epoch", "identity_thumbprint_sha256", "account_id", "device_id", "session_id", "family_id"
+      ],
+      "properties": {
+        "contract_version": {"const": "v1"},
+        "schema_version": {"const": 1},
+        "action": {"const": "LOGOUT_DEFERRED"},
+        "operation_id": {"$ref": "#/$defs/id"},
+        "server_instance_id": {"$ref": "#/$defs/id"},
+        "identity_epoch": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "identity_thumbprint_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "account_id": {"$ref": "#/$defs/id"},
+        "device_id": {"$ref": "#/$defs/id"},
+        "session_id": {"$ref": "#/$defs/id"},
+        "family_id": {"$ref": "#/$defs/id"}
+      }
+    },
+    "proof": {
+      "description": "Base64 DER ECDSA P-256 SHA-256 signature over the ASCII prefix autplay:portable-account:deferred-logout:v1 followed by LF and the canonical request bytes.",
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 96,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$"
+    },
+    "device_signature_b64url": {
+      "description": "Unpadded base64url P1363 ECDSA P-256 SHA-256 signature over the ASCII prefix AutPlay deferred logout v1 followed by LF and the raw SHA-256 digest of the canonical request.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{86}$"
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    }
+  }
+}

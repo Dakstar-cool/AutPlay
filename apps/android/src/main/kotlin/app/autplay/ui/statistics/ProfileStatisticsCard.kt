@@ -3,6 +3,7 @@ package app.autplay.ui.statistics
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.background
@@ -21,6 +22,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
@@ -40,18 +42,29 @@ fun OwnerProfileStatisticsCard(
     modifier: Modifier = Modifier,
 ) {
     StatisticsSurface(modifier) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                stringResource(R.string.statistics_title),
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.weight(1f).semantics { heading() },
-            )
-            TextButton(onClick = onRefresh, enabled = !state.loading) {
-                Text(stringResource(R.string.profile_stats_refresh))
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val stacked = maxWidth < 240.dp * LocalDensity.current.fontScale
+            val header: @Composable (Modifier) -> Unit = { descriptionModifier ->
+                Text(
+                    stringResource(if (state.accountBased) R.string.account_statistics_description else R.string.profile_stats_saved_history),
+                    modifier = descriptionModifier,
+                    color = AutPlayTokens.colors.mutedText,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                TextButton(onClick = onRefresh, enabled = !state.loading) {
+                    Text(stringResource(R.string.profile_stats_refresh))
+                }
+            }
+            if (stacked) {
+                Column { header(Modifier.fillMaxWidth()) }
+            } else {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) { header(Modifier.weight(1f)) }
             }
         }
-        Text(stringResource(if (state.accountBased) R.string.account_statistics_description else R.string.profile_stats_saved_history), color = AutPlayTokens.colors.mutedText,
-            style = MaterialTheme.typography.bodySmall)
         if (state.loading) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
             Text(stringResource(R.string.profile_stats_refreshing), color = AutPlayTokens.colors.mutedText)
@@ -62,16 +75,19 @@ fun OwnerProfileStatisticsCard(
         }
         val statistics = state.snapshot
         if (statistics != null) {
-            val byPlays = statistics.byPlayCount
-            Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val empty = statistics.listenedMs == 0L && statistics.topGenres.isEmpty() &&
+                statistics.topTracks.isEmpty() && statistics.topArtists.isEmpty()
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(R.string.profile_stats_listened_time), style = MaterialTheme.typography.labelLarge,
                     color = AutPlayTokens.colors.mutedText)
                 Text(ownerDurationText(statistics.listenedMs), style = MaterialTheme.typography.displaySmall,
                     color = MaterialTheme.colorScheme.primary)
-                Text(stringResource(R.string.profile_stats_time_note), style = MaterialTheme.typography.bodySmall,
+                Text(stringResource(if (empty) R.string.statistics_empty else R.string.profile_stats_time_note),
+                    style = if (empty) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
                     color = AutPlayTokens.colors.mutedText)
             }
-            if (statistics.listenedMs == 0L) Text(stringResource(R.string.statistics_empty))
+            if (empty) return@StatisticsSurface
+            val byPlays = statistics.byPlayCount
             Text(stringResource(if (byPlays) R.string.profile_stats_rank_plays else R.string.profile_stats_rank_time),
                 style = MaterialTheme.typography.labelLarge, color = AutPlayTokens.colors.mutedText)
             RankingSection(stringResource(R.string.profile_stats_top_genres), statistics.topGenres.isEmpty(),

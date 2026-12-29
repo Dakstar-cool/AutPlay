@@ -117,7 +117,10 @@ class BoundStreamAcceptanceTest {
         for (mode in modes()) LoopbackStream(delayMs = 100).use {
             if (compareReopens || (startup && args.getString("streamConnect") != "coldgrant")) it.status = 404
             runAttempt(mode, it.uris, it)
-            if (it.status == 404) {
+            if (lifecycle) {
+                check(it.stream.requestCount >= 4)
+                check(it.starts.get() == if (it.status == 404) 1 else it.releases.get())
+            } else if (it.status == 404) {
                 check(it.starts.get() == if (startup || mode == 'B') 1 else 3)
                 check(it.stream.requestCount == 3 && it.releases.get() == 0)
             } else if (startup) {
@@ -131,7 +134,7 @@ class BoundStreamAcceptanceTest {
         assumeTrue(context.packageName == "app.autplay.qa" && args.getString("syntheticStream") == "true")
         LoopbackStream().use {
             it.firstGrantDelayMs = 5_300L
-            runAttempt(if (startup) 'B' else 'A', it.uris, it)
+            runAttempt(if (startup) 'B' else 'A', it.uris, it, extended = false)
             check(it.replayedFirstGrant && it.stream.requestCount == 3)
         }
     }
@@ -141,7 +144,7 @@ class BoundStreamAcceptanceTest {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { stalled ->
             LoopbackStream().use {
                 it.stallFirstTlsPort = stalled.localPort
-                runAttempt(if (startup) 'B' else 'A', it.uris, it)
+                runAttempt(if (startup) 'B' else 'A', it.uris, it, extended = false)
                 check(it.stallFirstTlsPort == null && it.stream.requestCount == 3)
                 // One admission per track even after the initial socket timed out.
                 if (startup) check(it.starts.get() == 2 && it.releases.get() == 2 && it.attachments.get() == 2)
@@ -152,18 +155,27 @@ class BoundStreamAcceptanceTest {
     private val compareReopens get() = args.getString("streamConnect") in setOf("reopen", "reverse")
     private val startup get() = args.getString("streamConnect") in setOf("cold", "coldreverse", "coldgrant")
     private val tail get() = args.getString("streamConnect") in setOf("tail", "tailreverse")
+    private val window get() = args.getString("streamConnect") in setOf("range", "rangereverse", "rangebase", "rangebasereverse")
+    private val lifecycle get() = window || (startup && args.getString("streamLifecycle") == "true")
 
     private fun modes() = when (args.getString("streamConnect")) {
-        "paired", "pools", "reopen", "cold", "coldgrant", "tail" -> "ABBAAB"
-        "reverse", "coldreverse", "tailreverse" -> "BAABBA"
+        "paired", "pools", "reopen", "cold", "coldgrant", "tail", "range", "rangebase" -> "ABBAAB"
+        "reverse", "coldreverse", "tailreverse", "rangereverse", "rangebasereverse" -> "BAABBA"
         "early" -> "B"
         else -> "A"
     }
 
-    private fun runAttempt(mode: Char, uris: List<Uri>, test: LoopbackStream?) {
+    private fun runAttempt(mode: Char, uris: List<Uri>, test: LoopbackStream?, extended: Boolean = lifecycle) {
         val pools = args.getString("streamConnect") == "pools"
-        val early = !pools && !compareReopens && !startup && !tail && mode == 'B'
+        val early = !pools && !compareReopens && !startup && !tail && !window && mode == 'B'
         val coldStart = startup && mode == 'B'
+        val rangeMode = when {
+            !window || !extended -> ""
+            mode == 'B' -> "48to192"
+            args.getString("streamConnect").orEmpty().startsWith("rangebase") -> ""
+            else -> "fixed48"
+        }
+        val playing = java.util.concurrent.atomic.AtomicBoolean()
         lastConnection.set(null)
         val settled = args.getString("transitionWait") == "settled"
         val phases = mutableListOf<Phase>()
@@ -174,8 +186,9 @@ class BoundStreamAcceptanceTest {
             val upstream = test?.factory(test.client(client), early, coldStart) ?: VaultPlaybackDataSource.productionFactory(
                 context, PlaybackMediaSourceFactory.streamHttp(early, client, coldStart), playback = true,
             )
+            val measured = streamWindowProbe(upstream, rangeMode, playing::get)
             val factory = DataSource.Factory {
-                upstream.createDataSource().also { it.addTransferListener(Bytes()) }
+                measured.createDataSource().also { it.addTransferListener(Bytes()) }
             }
             return ProgressiveMediaSource.Factory(factory, playbackExtractorsFactory())
                 .setContinueLoadingCheckIntervalBytes(16 * 1024)
@@ -192,7 +205,10 @@ class BoundStreamAcceptanceTest {
             player = ExoPlayer.Builder(context).setLoadControl(PlaybackTransitions.loadControl(seek)).build()
             player.volume = 0f
             player.addListener(object : Player.Listener {
-                override fun onIsPlayingChanged(isPlaying: Boolean) { if (isPlaying) phase.mark("playing") }
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    playing.set(isPlaying)
+                    if (isPlaying) phase.mark("playing")
+                }
                 override fun onPlayerError(error: PlaybackException) {
                     phase.mark("error_" + error.errorCode)
                     phase.failed = true
@@ -216,7 +232,7 @@ class BoundStreamAcceptanceTest {
         check(VaultPlaybackAdmission.qaProbe == null)
         VaultPlaybackAdmission.qaProbe = VaultPlaybackAdmission.Probe(
             events(api = true, simulate = false), separatePool = pools && mode == 'A',
-            reuseLegacy = startup || tail || (compareReopens && mode == 'B'),
+            reuseLegacy = startup || tail || window || (compareReopens && mode == 'B'),
         )
         try {
             fun command(name: String, block: () -> Unit) {
@@ -242,6 +258,7 @@ class BoundStreamAcceptanceTest {
                 player.play()
             }
             command("start") { play(uris.first()) }
+            if (extended) command("repeat") { play(uris.first()) }
             var position = 0L
             main {
                 if (player.isCurrentMediaItemSeekable && player.duration > 75_000) {
@@ -249,16 +266,25 @@ class BoundStreamAcceptanceTest {
                 }
             }
             if (position > 0) command("seek") {
+                phase.counter("outside_buffer", if (position > player.bufferedPosition) 1 else 0)
+                phase.counter("target_ms", position)
                 seek.arm(requireNotNull(player.currentMediaItem), position)
                 PlaybackRangeSeek.mark(uris.first())
                 player.seekTo(position)
             }
             if (uris.size > 1) command("switch") { play(uris.last(), switchMedia) }
+            if (extended) main {
+                phase = Phase("cancel").also { phases.add(it) }
+                player.stop()
+            }
         } finally {
             main { player.release() }
             PlaybackRangeSeek.clear()
             val deadline = SystemClock.elapsedRealtime() + 6_000
             while (releases.get() < grants.get() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(40)
+            if (phase.name == "cancel") {
+                phase.mark(if (releases.get() == grants.get()) "closed" else "unreleased")
+            }
             VaultPlaybackAdmission.qaProbe = null
             base.connectionPool.evictAll()
             isolated?.connectionPool?.evictAll()
@@ -286,27 +312,27 @@ class BoundStreamAcceptanceTest {
         val calls = AtomicInteger()
         val admissions = AtomicInteger()
         val received = AtomicInteger()
+        val bodyBytes = java.util.concurrent.atomic.AtomicLong()
         @Volatile var failed = false
         private val times = ConcurrentHashMap<String, Long>()
         fun mark(key: String, at: Long = SystemClock.elapsedRealtime()) { times.putIfAbsent(key, at - start) }
         fun counter(key: String, value: Long) { times.putIfAbsent(key, value) }
         fun report() = times.entries.sortedBy { it.value }.joinToString(" ") { "${it.key}=${it.value}" } +
-            " calls=${calls.get()} grants=${admissions.get()} bytes=${received.get()} underruns=${underruns.get()}"
+            " calls=${calls.get()} grants=${admissions.get()} bytes=${received.get()}" +
+            " body_bytes=${bodyBytes.get()} underruns=${underruns.get()}"
     }
 
     private inner class Bytes : TransferListener {
         private var active = phase
-        private var bytes = 0
         override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
             active = phase
-            bytes = 0
         }
         override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
         override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
             if (bytesTransferred <= 0) return
-            if (bytes == 0) active.mark("byte")
-            bytes += bytesTransferred
-            active.received.addAndGet(bytesTransferred)
+            // A phase may need several short ranges before the first 96 KiB.
+            val bytes = active.received.addAndGet(bytesTransferred)
+            if (bytes == bytesTransferred) active.mark("byte")
             if (bytes >= 96 * 1024 && bytes - bytesTransferred < 96 * 1024) active.mark("k96")
         }
         override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = active.mark("transfer_end")
@@ -365,6 +391,9 @@ class BoundStreamAcceptanceTest {
                 ok = response.code == 200
             }
             override fun canceled(call: Call) = stage("canceled")
+            override fun responseBodyEnd(call: Call, byteCount: Long) {
+                if (!api && byteCount >= 0) active.bodyBytes.addAndGet(byteCount)
+            }
             override fun callFailed(call: Call, ioe: IOException) = stage("failed")
             override fun callEnd(call: Call) {
                 stage("end")

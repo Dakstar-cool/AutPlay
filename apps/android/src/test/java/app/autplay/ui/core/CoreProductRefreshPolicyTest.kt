@@ -1,5 +1,6 @@
 package app.autplay.ui.core
 
+import app.autplay.application.statistics.OwnerTopArtist
 import app.autplay.ui.ArtistBrowseUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -79,6 +80,19 @@ class CoreProductRefreshPolicyTest {
         assertEquals(setOf("downloaded", "revoked"), state.tracks.map { it.id }.toSet())
         assertTrue(state.tracks.single { it.id == "revoked" }.permissionRevoked)
         assertTrue(state.tracks.single { it.id == "downloaded" }.downloaded)
+    }
+
+    @Test
+    fun artistRankingsRequireOneHourForEachArtistInTheSelectedPeriod() {
+        val artists = listOf(OwnerTopArtist("Exact", 2, 3_600_000L), OwnerTopArtist("Short", 10, 3_599_999L))
+        fun state(section: LibrarySection) = buildLibraryScreenUiState(
+            localMode = true, tracks = emptyList(), section = section, sort = LibrarySort.Title,
+            filter = LibraryFilter.All, selectedTrackRefId = null, artists = emptyList(),
+            artistBrowseState = ArtistBrowseUiState.Unavailable, playlists = emptyList(), releases = emptyList(),
+            reviewCount = 0, error = false, mostListenedArtists = artists,
+        )
+        assertEquals(listOf("Exact"), state(LibrarySection.Overview).overview.mostListenedArtists?.map { it.name })
+        assertEquals(listOf("Exact"), state(LibrarySection.FavoriteArtists).monthlyTopArtists?.map { it.name })
     }
 
     private fun summary(id: String, downloaded: Boolean, availability: TrackAvailability) = CoreTrackSummary(

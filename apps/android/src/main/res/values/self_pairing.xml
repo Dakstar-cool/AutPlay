@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="self_pairing_title">Connect your phones</string>
-    <string name="self_pairing_add">Add another phone</string>
-    <string name="self_pairing_scan">Scan QR from your other phone</string>
+    <string name="self_pairing_add">Connect my phone</string>
+    <string name="self_pairing_scan">Scan QR code</string>
     <string name="self_pairing_hint">Your library, listening history and preferences belong to your account. Your other phones stay connected.</string>
-    <string name="self_pairing_qr_hint">Scan this QR in AutPlay on the new phone. Keep both phones nearby.</string>
+    <string name="self_pairing_qr_hint">On your new phone, open “Account and devices” and tap “Scan QR code”. Then compare the digits on both phones.</string>
     <string name="self_pairing_compare">Check that both phones show the same code:</string>
     <string name="self_pairing_codes_match">Codes match — approve this phone</string>
     <string name="self_pairing_reject">Reject this phone</string>

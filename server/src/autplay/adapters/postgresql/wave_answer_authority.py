@@ -67,6 +67,9 @@ def _require_allowed_taste(session: Session, owner: UUID, ref_id: UUID) -> None:
         .where(
             signal.user_id == owner,
             signal.user_track_ref_id == ref_id,
+            (signal.interaction == "EXCLUDE")
+            | ((signal.interaction == "DISLIKE") & (signal.weight < 0))
+            | ((signal.interaction == "LIKE") & (signal.weight > 0)),
             signal.occurred_at_ms <= func.floor(func.extract("epoch", func.now()) * 1000),
             signal.updated_at <= func.now(),
         )
@@ -75,9 +78,7 @@ def _require_allowed_taste(session: Session, owner: UUID, ref_id: UUID) -> None:
         .with_for_update(read=True)
     ).one_or_none()
     if portable is not None and (native is None or portable.updated_at > native.updated_at):
-        if portable.interaction == "EXCLUDE" or (
-            portable.interaction in ("DISLIKE", "SKIP") and portable.weight < 0
-        ):
+        if portable.interaction in ("EXCLUDE", "DISLIKE"):
             raise WaveAnswerAccessDenied()
     elif native is not None and (native.excluded_from_taste or native.preference == "DISLIKED"):
         raise WaveAnswerAccessDenied()

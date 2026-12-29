@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -94,6 +95,7 @@ internal fun PlaylistDetailScreen(
     canDownload: Boolean = false,
     onLike: (String) -> Unit = {},
     onDownload: (String) -> Unit = {},
+    onBack: (() -> Unit)? = null,
 ) {
     val playlistId = detail.localPlaylistId
     var editing by rememberSaveable(playlistId) { mutableStateOf(false) }
@@ -161,7 +163,8 @@ internal fun PlaylistDetailScreen(
         LazyColumn(
             state = listState,
             overscrollEffect = if (editing) null else rememberOverscrollEffect(),
-            modifier = Modifier.fillMaxWidth().testTag("collection-details").then(touch),
+            modifier = Modifier.fillMaxSize().testTag("collection-details").then(touch)
+                .playlistSwipeBack(listState, onBack.takeUnless { editing || sharing || deleting }),
             contentPadding = PaddingValues(start = AutPlayTokens.dimensions.screenPadding,
                 end = AutPlayTokens.dimensions.screenPadding, top = 12.dp, bottom = 72.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -249,7 +252,7 @@ private fun PlaylistHeader(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             AutPlayArtwork(detail.name, Modifier.testTag("collection-artwork"),
-                size = artworkSize, trackId = detail.artworkTrackId)
+                size = artworkSize, trackId = detail.artworkTrackId, catalogCoverId = detail.artworkReleaseMbid)
             Text(detail.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall,
                 textAlign = TextAlign.Center)
             Text(pluralStringResource(R.plurals.ui_library_refresh_collection_track_count, count, count),
@@ -308,7 +311,7 @@ private fun PlaylistTrackRow(
     val title = if (row == null) null else row.title ?: stringResource(R.string.player_nothing_playing)
     val artist = if (row == null) null else row.artistName ?: stringResource(R.string.library_unknown_artist)
     // A cover can arrive after the viewport was read or come from a unique catalogue edition.
-    val cover = rememberTrackArtwork(entry.localUserTrackRefId)
+    val cover = rememberTrackArtwork(entry.localUserTrackRefId, row?.artworkReleaseMbid)
     val playInteraction = if (row != null && !entry.unavailable) {
         Modifier.clickable(role = Role.Button, onClickLabel = playLabel, onClick = play)
     } else Modifier
@@ -316,7 +319,7 @@ private fun PlaylistTrackRow(
         .then(if (editor != null) Modifier else playInteraction)
         .heightIn(min = 60.dp).padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).then(if (editor != null) playInteraction else Modifier),
+        Row(Modifier.weight(1f).then(if (editor != null) playInteraction else Modifier).heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (cover != null) {
                 AutPlayArtwork(title.orEmpty(), Modifier.testTag("playlist-cover-${entry.localPlaylistEntryId}")

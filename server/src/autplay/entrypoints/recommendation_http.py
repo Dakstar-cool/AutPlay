@@ -47,6 +47,7 @@ class RecommendationRequestBody(BaseModel):
 
 
 class RankedRecommendationRequestBody(RecommendationRequestBody):
+    unfamiliar_only: bool = Field(default=False, strict=True)
     exclude_recording_ids: list[UUID] = Field(
         default_factory=list, max_length=MAX_RECOMMENDATION_EXCLUSIONS
     )
@@ -114,6 +115,7 @@ def create_recommendation_router(
                     body,
                     RecommendationSurface.RECOMMENDATIONS,
                     excluded_recording_ids=tuple(body.exclude_recording_ids),
+                    unfamiliar_only=body.unfamiliar_only,
                 ),
                 pipeline_key=body.pipeline_key,
                 pipeline_version=body.pipeline_version,
@@ -211,6 +213,7 @@ def _query(
     surface: RecommendationSurface,
     *,
     excluded_recording_ids: tuple[UUID, ...] = (),
+    unfamiliar_only: bool = False,
 ) -> RecommendationQuery:
     try:
         return RecommendationQuery(
@@ -222,6 +225,7 @@ def _query(
             seed=body.seed,
             shadow=body.shadow,
             excluded_recording_ids=excluded_recording_ids,
+            unfamiliar_only=unfamiliar_only,
         )
     except ValueError:
         raise ApiError(
@@ -245,6 +249,7 @@ def _response(response: RecommendationResponse, *, replay: str) -> JSONResponse:
             "input_snapshot_sha256": trace.snapshot.input_snapshot_sha256,
             "replay": replay,
             "shadow": trace.query.shadow,
+            **({"unfamiliar_only": True} if trace.query.unfamiliar_only else {}),
             "items": [_item(trace.recommendation_request_id, item) for item in response.items],
         },
         headers={"Cache-Control": "no-store"},

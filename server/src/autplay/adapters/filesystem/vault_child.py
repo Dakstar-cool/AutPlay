@@ -13,14 +13,6 @@ import struct
 import sys
 from contextlib import suppress
 
-from autplay.domain.vault_rules import (
-    BRIDGE_BATCH_CHUNKS,
-    VaultError,
-    check_limits,
-    check_range,
-    check_storage_key,
-)
-
 from . import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -121,6 +113,13 @@ def execute_command(
     # The Vault path and command remain unavailable until the parent sends GO.
     from datetime import datetime
     from pathlib import Path
+
+    from autplay.domain.vault_rules import (
+        BRIDGE_BATCH_CHUNKS,
+        check_limits,
+        check_range,
+        check_storage_key,
+    )
 
     from .vault_files import VaultFiles
 
@@ -261,18 +260,31 @@ def execute_command(
         raise ChildProtocolError()
 
 
-def main() -> int:
+def _hello(destination: BinaryIO) -> None:
+    hello = {"pid": os.getpid(), "nonce": os.urandom(16).hex()}
+    write_frame(destination, b"H", encode_document(hello))
+
+
+def main(*, defer_rules: bool = False) -> int:
+    """Only the isolated comparison harness changes the import order."""
     source, destination = sys.stdin.buffer, sys.stdout.buffer
     try:
-        hello = {"pid": os.getpid(), "nonce": os.urandom(16).hex()}
-        write_frame(destination, b"H", encode_document(hello))
-        execute_command(None, source, destination)
-        return 0
-    except (VaultError, ValueError, TypeError, KeyError, OverflowError, OSError) as error:
-        code = error.code if isinstance(error, VaultError) else "vault_storage_unavailable"
-        with suppress(ValueError, OSError):
-            write_frame(destination, b"E", encode_document({"code": code}))
-        return 2
+        if defer_rules:
+            _hello(destination)
+        from autplay.domain.vault_rules import VaultError
+
+        if not defer_rules:
+            _hello(destination)
+        try:
+            execute_command(None, source, destination)
+            return 0
+        except VaultError as error:
+            code = error.code
+    except ValueError, TypeError, KeyError, OverflowError, OSError:
+        code = "vault_storage_unavailable"
+    with suppress(ValueError, OSError):
+        write_frame(destination, b"E", encode_document({"code": code}))
+    return 2
 
 
 if __name__ == "__main__":

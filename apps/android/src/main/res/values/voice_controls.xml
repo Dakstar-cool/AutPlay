@@ -17,7 +17,6 @@
     <string name="voice_failed">Couldn’t confirm the action. Check the microphone and the player.</string>
     <string name="voice_denied">You can still use the player controls without microphone access.</string>
     <string name="voice_room">Voice is unavailable in rooms or while restoring the queue</string>
-    <string name="voice_settings">Sound and AutPlay Voice</string>
     <string name="voice_settings_error">Sound settings unavailable</string>
     <string name="voice_save_error">Couldn’t save settings</string>
     <string name="voice_level">Player volume</string>

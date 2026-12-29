@@ -1,0 +1,37 @@
+<resources>
+    <plurals name="device_active_sessions">
+        <item quantity="one">%1$d активный сеанс</item>
+        <item quantity="few">%1$d активных сеанса</item>
+        <item quantity="many">%1$d активных сеансов</item>
+        <item quantity="other">%1$d активного сеанса</item>
+    </plurals>
+    <string name="device_no_sessions">Нет активных сеансов</string>
+    <string name="device_sessions_unavailable">Не удалось проверить сеансы</string>
+    <string name="device_no_sessions_hint">Устройство остаётся в списке и после выхода из аккаунта.</string>
+    <string name="device_same_name_hint">После переустановки AutPlay одно устройство может появиться в списке дважды.</string>
+    <string name="device_registered">Подключено · %1$s</string>
+    <string name="device_show_all">Показать все устройства (%1$d)</string>
+    <string name="device_show_fewer">Свернуть список</string>
+    <string name="device_access_manage">Управление доступом</string>
+    <string name="device_access_here">Этот телефон</string>
+    <string name="device_access_everywhere">Все устройства</string>
+    <string name="account_sign_out_server">Текущий сеанс на сервере завершится. Телефон останется в списке устройств. Медиатека и история сохранятся.</string>
+    <string name="device_access_revoke">Эта копия AutPlay исчезнет из списка. Все её сеансы завершатся.</string>
+    <string name="device_access_logout_all">На каждом устройстве нужно будет снова войти на сервер.</string>
+    <string name="device_access_confirm_logout">Выйти</string>
+    <string name="device_access_confirm_revoke">Отозвать</string>
+    <string name="device_access_confirm_unlink">Отвязать</string>
+    <string name="device_access_confirm_logout_all">Завершить все</string>
+    <string name="device_access_unconfirmed">Не удалось подтвердить результат. Проверьте ID, пароль и состояние подключения.</string>
+    <string name="device_access_working">Выполняем…</string>
+    <string name="account_sign_out_offline_help">Нет связи с сервером?</string>
+    <string name="account_sign_out_unavailable">Сервер недоступен. Введите пароль ещё раз, чтобы повторить попытку, или отложите выход на сервере.</string>
+    <string name="account_sign_out_defer">Выйти сейчас, завершить сеанс позже</string>
+    <string name="account_sign_out_deferred_title">Выйти на телефоне?</string>
+    <string name="account_sign_out_deferred_warning">Пароль проверим на телефоне. Когда связь восстановится, AutPlay попробует завершить сеанс на %1$s. До подтверждения он может оставаться активным. Медиатека и история сохранятся.</string>
+    <string name="account_sign_out_defer_failed">Не удалось запланировать выход. Вы всё ещё в аккаунте. Попробуйте ещё раз.</string>
+    <string name="account_sign_out_local_title">Выйти только на телефоне?</string>
+    <string name="account_sign_out_local_warning">Вы вернётесь на экран входа. Сеанс на сервере может остаться активным. Медиатека и история сохранятся.</string>
+    <string name="account_sign_out_local_confirm">Выйти на телефоне</string>
+    <string name="account_sign_out_unconfirmed">Не удалось подтвердить завершение сеанса. На телефоне вы всё ещё в аккаунте.</string>
+</resources>

@@ -17,7 +17,16 @@ import kotlinx.coroutines.flow.*
 
 internal object MomentStatus {
     val waiting = MutableStateFlow<MomentTransitions.Wait?>(null)
-    class Preview(val profile: String, val ref: String, val clip: MomentClip)
+    class Preview(val profile: String, val ref: String, val clip: MomentClip) {
+        // The clipped Media3 timeline starts at zero. Keep the cursor local to this
+        // request so a late sample cannot appear on a new selection, even on repeat.
+        private val cursor = MutableStateFlow<Long?>(null)
+        val position = cursor.asStateFlow()
+
+        fun sample(relativeMs: Long) {
+            cursor.value = clip.startMs + relativeMs.coerceIn(0L, clip.endMs - clip.startMs)
+        }
+    }
     val preview = MutableStateFlow<Preview?>(null)
     val failed = MutableStateFlow<Preview?>(null)
 }
@@ -81,7 +90,10 @@ internal class MomentPlayer(
                     val source = loadMomentSource(context, request.profile, request.ref, null, 0, null)
                     val window = checkNotNull(request.clip.window(source.version, source.bounds.durationMs, source.bounds))
                     ensureActive()
-                    if (MomentStatus.preview.value !== request || player.playWhenReady) return@collectLatest
+                    if (MomentStatus.preview.value !== request || player.playWhenReady) {
+                        MomentStatus.preview.compareAndSet(request, null)
+                        return@collectLatest
+                    }
                     val item = MediaItem.Builder().setUri(source.source.runtimeUri)
                         .setTag(PlaybackMeasurements(null, window)).build()
                     val preview = ExoPlayer.Builder(context).setMediaSourceFactory(PlaybackMediaSourceFactory.create(context))
@@ -99,7 +111,12 @@ internal class MomentPlayer(
                         it.setMediaItem(item)
                         it.prepare()
                         it.play()
-                        awaitCancellation()
+                        // Sample the player on its own looper. Neither time spent resolving
+                        // the source nor a buffering stall advances the displayed position.
+                        while (MomentStatus.preview.value === request) {
+                            if (it.isPlaying) request.sample(it.currentPosition)
+                            delay(100)
+                        }
                     }
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) {

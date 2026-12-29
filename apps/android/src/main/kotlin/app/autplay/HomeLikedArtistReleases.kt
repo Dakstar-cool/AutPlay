@@ -15,6 +15,7 @@ import app.autplay.application.sync.ClientEventBinding
 import app.autplay.data.local.CollectionPreferenceEvent
 import app.autplay.data.local.entity.CatalogPage
 import app.autplay.playback.PlaybackNetworkPriority
+import app.autplay.ui.HomeReleaseStatus
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -62,12 +63,14 @@ private data class ArtistMatch(val mbid: String?)
 /** Confined to one resumed Home visit. Midnight changes only eligibility, not cache age or artist identity. */
 internal class LikedReleaseWindow(
     private val now: () -> Instant = Instant::now,
+    private val publishLast: (CoreReleaseSummary?) -> Unit = {},
+    private val publishExternal: (ExternalReleaseFeed) -> Unit = {},
     private val publish: (List<CoreReleaseSummary>) -> Unit,
 ) {
-    private var candidates = emptyList<HomeReleaseCandidate>()
+    private var candidates = emptyList<HomeReleaseCandidates>()
     private var shownOn: LocalDate? = null
 
-    fun update(rows: List<HomeReleaseCandidate>) {
+    fun update(rows: List<HomeReleaseCandidates>) {
         candidates = rows
         // The cache read or any of the successive network requests may have crossed midnight.
         show(now().atOffset(ZoneOffset.UTC).toLocalDate())
@@ -75,7 +78,10 @@ internal class LikedReleaseWindow(
 
     private fun show(day: LocalDate) {
         shownOn = day
-        publish(candidates.cardsOn(day).distinctBy { it.mbid })
+        val feeds = candidates.map { it.cardsOn(day, 14) }
+        publish(feeds.flatMap { it.cards }.distinctBy { it.mbid ?: it.stableId })
+        publishExternal(feeds.externalSnapshot())
+        publishLast(feeds.mapNotNull { it.lastRelease }.maxByOrNull { it.releaseDateText.orEmpty() })
     }
 
     suspend fun watchUtcDay(wait: suspend (Long) -> Unit = { delay(it) }) {
@@ -95,22 +101,35 @@ internal suspend fun loadLikedArtistReleases(
     read: suspend (String) -> CatalogPage?, save: suspend (CatalogPage) -> Unit,
     discard: suspend (CatalogPage) -> Unit,
     server: suspend () -> ServerFeatureRepository?, window: LikedReleaseWindow,
+    report: (HomeReleaseStatus) -> Unit = {},
 ): Boolean {
-    val cards = linkedMapOf<String, List<HomeReleaseCandidate>>()
+    val cards = linkedMapOf<String, HomeReleaseCandidates>()
     val due = mutableListOf<LikedReleaseArtist>()
     val stale = mutableMapOf<String, Pair<String, CatalogPage>>()
     var pending = false
-    fun snapshot() = window.update(cards.values.flatten())
-    fun accept(target: String, id: String, doc: JsonObject): Boolean {
-        cards[target] = homeReleaseCandidates(id, doc, followed = false)
-        return doc["refreshing"]?.jsonPrimitive?.contentOrNull == "true"
+    val statuses = mutableMapOf<String, HomeReleaseStatus>()
+    fun finish(): Boolean {
+        report(statuses.values.combinedReleaseStatus())
+        return pending
+    }
+    fun snapshot() = window.update(cards.values.toList())
+    val externalOnly = mutableSetOf<String>()
+    fun accept(target: String, id: String, doc: JsonObject, allowLinks: Boolean = true): Boolean {
+        val overview = decodeArtistOverview(id, doc)
+        val links = if (allowLinks) doc.externalReleases(id, target.takeIf { it.startsWith("tag:") }?.removePrefix("tag:"))
+            else emptyList()
+        cards[target] = overview.releaseCandidates(followed = false, links = links)
+        statuses[target] = overview.releaseStatus(LocalDate.now(ZoneOffset.UTC), 14)
+        return statuses[target] == HomeReleaseStatus.Updating || doc.externalRefreshing()
     }
     for (artist in artists) {
-        val page = read(artist.cacheKey(owner))
+        val page = read(artist.cacheKey(owner))?.takeIf { it.profile == profile }
         val fresh = page != null && runCatching {
             val doc = Json.parseToJsonElement(page.document).jsonObject
             val id = artist.mbid ?: catalogueUuid(doc.getValue("artist_mbid").jsonPrimitive.content)
-            val refreshing = accept(artist.target, id, doc)
+            val recent = System.currentTimeMillis() - page.observedAtMs in 0 until HOME_RELEASE_REFRESH_MS
+            val refreshing = accept(artist.target, id, doc, allowLinks = artist.mbid != null || recent)
+            if (recent && refreshing && statuses[artist.target] != HomeReleaseStatus.Updating) externalOnly += artist.target
             val ttl = if (refreshing) HOME_PENDING_RELEASE_REFRESH_MS else HOME_RELEASE_REFRESH_MS
             val valid = System.currentTimeMillis() - page.observedAtMs in 0 until ttl
             if (valid && refreshing) pending = true
@@ -120,10 +139,16 @@ internal suspend fun loadLikedArtistReleases(
         if (!fresh) due += artist
     }
     snapshot()
-    if (due.isEmpty()) return pending
-    val api = server() ?: return false
+    if (due.isEmpty()) return finish()
+    val optional = due.all { it.target in externalOnly }
+    report(if (optional) statuses.values.combinedReleaseStatus() else HomeReleaseStatus.Updating)
+    val api = server() ?: run {
+        if (!optional) report(HomeReleaseStatus.Unavailable)
+        return false
+    }
     // Keep at most one optional request in flight, behind playback. Publish incrementally.
     for (artist in due) {
+        if (artist.target !in externalOnly) statuses[artist.target] = HomeReleaseStatus.Unavailable
         try {
             val match = PlaybackNetworkPriority.current.afterAudio {
                 withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { ArtistMatch(artist.resolve(api)) }
@@ -131,11 +156,15 @@ internal suspend fun loadLikedArtistReleases(
             val previous = stale[artist.target]
             if (previous != null && previous.first != match.mbid) {
                 // Revoke only this alias, even if an explicit like names the same artist.
-                cards[artist.target] = emptyList()
+                cards.remove(artist.target)
                 snapshot()
                 discard(previous.second)
             }
-            val id = match.mbid ?: continue
+            if (match.mbid == null) {
+                statuses.remove(artist.target)
+                continue
+            }
+            val id = match.mbid
             val doc = PlaybackNetworkPriority.current.afterAudio {
                 withTimeoutOrNull(ARTIST_CATALOGUE_REQUEST_TIMEOUT_MS) { api.artistOverview(id, null) }
             } ?: continue
@@ -145,29 +174,37 @@ internal suspend fun loadLikedArtistReleases(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            if (stopsHomeReleaseRefresh(error)) return false
+            if (stopsHomeReleaseRefresh(error)) {
+                report(if (optional) statuses.values.combinedReleaseStatus() else HomeReleaseStatus.Unavailable)
+                return false
+            }
             // One invalid overview cannot suppress the remaining artists.
         }
     }
-    return pending
+    return finish()
 }
 
 @Composable
 internal fun rememberLikedArtistReleases(
     context: Context, binding: ClientEventBinding?, favorites: List<CollectionPreferenceEvent>,
     visible: Boolean, retry: Boolean,
-): List<CoreReleaseSummary> {
-    if (!visible || binding == null) return emptyList()
+): HomeReleaseFeed {
+    if (!visible || binding == null) return HomeReleaseFeed()
     val owner = binding.userId.value
     val artists = remember(owner, favorites) { likedReleaseArtists(owner, favorites) }
-    if (artists.isEmpty()) return emptyList()
+    if (artists.isEmpty()) return HomeReleaseFeed()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     return key(binding, artists, retry) {
-        produceState(emptyList<CoreReleaseSummary>(), lifecycle) {
+        produceState(HomeReleaseFeed(status = HomeReleaseStatus.Updating), lifecycle) {
             val profile = binding.serverProfileId.value
             val dao = AutPlayRuntime.database(context).catalogProjectionDao()
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                val window = LikedReleaseWindow { value = it }
+                val window = LikedReleaseWindow(
+                    publishLast = { value = value.copy(lastRelease = it) },
+                    publishExternal = { value = value.copy(external = it) },
+                ) {
+                    value = value.copy(cards = it)
+                }
                 launch { window.watchUtcDay() }
                 repeat(3) {
                     var written = false
@@ -186,9 +223,14 @@ internal fun rememberLikedArtistReleases(
                             } catch (_: Exception) { null }
                         },
                         window = window,
+                        report = { state -> value = value.copy(status = state) },
                     )
                     if (written) tryCatalogCache { dao.trimCatalogPages(profile) }
-                    if (!pending || it == 2) return@repeatOnLifecycle
+                    if (!pending) return@repeatOnLifecycle
+                    if (it == 2) {
+                        if (value.status == HomeReleaseStatus.Updating) value = value.copy(status = HomeReleaseStatus.Delayed)
+                        return@repeatOnLifecycle
+                    }
                     delay(HOME_PENDING_RELEASE_REFRESH_MS)
                 }
             }

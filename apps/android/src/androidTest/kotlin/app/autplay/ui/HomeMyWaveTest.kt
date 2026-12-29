@@ -1,7 +1,12 @@
 package app.autplay.ui
 
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.performSemanticsAction
@@ -21,11 +26,16 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import app.autplay.R
 import app.autplay.application.playback.ActiveQueueContext
+import app.autplay.application.playback.ArtistPlayback
+import app.autplay.application.recommendation.AlbumWave
 import app.autplay.application.recommendation.PersonalWaveSession
 import app.autplay.playback.presentation.PlaybackControlGate
+import app.autplay.playback.presentation.PlaybackControlLockReason
 import app.autplay.playback.presentation.PlaybackPresentationState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -195,6 +205,63 @@ class HomeMyWaveTest {
         compose.runOnIdle { assertEquals(2, starts) }
     }
 
+    @Test fun unfamiliarChipWaitsForPlaybackAndCanReturnToMyWave() {
+        val session = PersonalWaveSession.start("GENERAL").copy(unfamiliarOnly = true)
+        val queue = ActiveQueueContext.Loaded(session.id.value, "entry", "USER", session.queueContext(null))
+        val player = mutableStateOf(PlaybackPresentationState())
+        val pending = mutableStateOf(false)
+        val local = mutableStateOf(true)
+        val allowed = mutableStateOf(true)
+        var starts = 0
+        var returns = 0
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                AutPlayTheme(interfaceAnimationsEnabled = false) {
+                    HomeProductScreen(
+                        HomeScreenUiState(local.value, false, false, emptyList(), emptyList(), wheelOrder = emptyList()),
+                        PaddingValues(), playerState = player.value, myWaveAllowed = allowed.value,
+                        myWaveStarting = pending.value, unfamiliarWaveStarting = pending.value,
+                        onStartUnfamiliarWave = { starts++; pending.value = true }, onStartMyWave = { returns++ },
+                    )
+                }
+            }
+        }
+        val chip = compose.onNodeWithTag("home-unfamiliar-wave")
+        chip.assertDoesNotExist()
+        compose.runOnIdle { local.value = false; allowed.value = false }
+        chip.performScrollTo().assertIsNotEnabled()
+        compose.runOnIdle { allowed.value = true }
+        chip.assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp).assertIsNotSelected().performClick()
+        chip.assertIsNotEnabled().assertIsNotSelected().performClick()
+        compose.onNodeWithText(context.getString(R.string.home_unfamiliar_wave_loading)).assertExists()
+        compose.runOnIdle {
+            assertEquals(1, starts)
+            pending.value = false
+        }
+        chip.assertIsEnabled().assertIsNotSelected().performClick()
+        compose.runOnIdle {
+            assertEquals(2, starts)
+            pending.value = false
+            player.value = PlaybackPresentationState(mediaId = "previous", title = "Paused",
+                controls = PlaybackControlGate.Allowed, context = queue)
+        }
+        chip.assertIsNotEnabled().assertIsNotSelected()
+        compose.runOnIdle { player.value = player.value.copy(mediaId = "entry") }
+        chip.performScrollTo().assertIsSelected().assertIsEnabled()
+        assertEquals(context.getString(R.string.home_return_my_wave),
+            chip.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        chip.performClick()
+        compose.runOnIdle { assertEquals(1, returns) }
+    }
+
+    @Test fun unfamiliarWaveDistinguishesEmptyResultsFromFailedRequests() {
+        val error = mutableStateOf("UNFAMILIAR_WAVE_EMPTY")
+        compose.setContent { AutPlayTheme { CommandErrorBanner(error.value) {} } }
+        compose.onNodeWithText(context.getString(R.string.home_unfamiliar_wave_empty)).assertIsDisplayed()
+        compose.runOnIdle { error.value = "UNFAMILIAR_WAVE_UNAVAILABLE" }
+        compose.onNodeWithText(context.getString(R.string.home_unfamiliar_wave_unavailable)).assertIsDisplayed()
+    }
+
     @Test fun groupAuthorityDisablesPersonalRandomPlayback() {
         var starts = 0
         render(false) { starts++ }
@@ -249,7 +316,25 @@ class HomeMyWaveTest {
         }
     }
 
-    @Test fun closeNamedWaveStartsGeneralWaveAndShowsTheCurrentPerformer() {
+    @Test fun unavailablePlaylistTrackStillAllowsStartingMyWave() {
+        var starts = 0
+        val player = PlaybackPresentationState(
+            mediaId = "entry", title = "Offline",
+            controls = PlaybackControlGate.Locked(PlaybackControlLockReason.SOURCE_UNAVAILABLE),
+            context = ActiveQueueContext.Loaded("playlist", "entry", "PLAYLIST"),
+        )
+        compose.setContent {
+            AutPlayTheme {
+                HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList()),
+                    PaddingValues(), playerState = player, onStartMyWave = { starts++ })
+            }
+        }
+        compose.onNodeWithTag("home-return-my-wave").assertDoesNotExist()
+        compose.onNodeWithTag("home-my-wave").performScrollTo().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, starts) }
+    }
+
+    @Test fun returnBelowTransportStartsGeneralWaveAndShowsTheCurrentPerformer() {
         val mix = PersonalWaveSession.start("GENERAL", genre = "rock")
         val general = PersonalWaveSession.start("GENERAL")
         val player = mutableStateOf(PlaybackPresentationState(
@@ -272,15 +357,73 @@ class HomeMyWaveTest {
         val hero = hasAnyAncestor(hasTestTag("home-playback-hero"))
         compose.onNode(hasText(context.getString(R.string.home_wheel_rock)) and hero).assertIsDisplayed()
         compose.onNodeWithText("Performer").assertIsDisplayed()
-        compose.onNodeWithTag("home-close-wave").performClick()
-        compose.onNodeWithText(context.getString(R.string.home_my_wave)).assertIsDisplayed()
         compose.onNodeWithTag("home-close-wave").assertDoesNotExist()
+        val back = compose.onNodeWithTag("home-return-my-wave").performScrollTo().assertIsDisplayed()
+        val title = compose.onNodeWithTag("home-track-title").fetchSemanticsNode()
+        assertTrue(back.fetchSemanticsNode().boundsInRoot.top >= title.boundsInRoot.bottom)
+        compose.onNodeWithContentDescription(context.getString(R.string.home_return_my_wave)).performClick()
+        compose.onNodeWithText(context.getString(R.string.home_my_wave)).assertIsDisplayed()
+        compose.onNodeWithTag("home-return-my-wave").assertDoesNotExist()
         compose.runOnIdle { assertEquals(1, starts) }
     }
 
-    @Test fun selectedWheelDiscPlaysAndUnavailableDiscExplainsWhyItCannotPlay() {
+    @Test fun pausedSourcesKeepOneReturnWithoutAWheelAndRetryAfterFailure() {
+        fun wave(genre: String, album: AlbumWave? = null): ActiveQueueContext.Loaded {
+            val session = PersonalWaveSession.start("GENERAL", genre = genre, album = album)
+            return ActiveQueueContext.Loaded(session.id.value, "track", "USER", session.queueContext(null))
+        }
+        val sources = listOf(
+            wave("mix_reading_one") to context.getString(R.string.home_wheel_reading),
+            wave("rock", AlbumWave("Record", "Group")) to context.getString(R.string.home_album_wave, "Record"),
+            ActiveQueueContext.Loaded("library", "track", "LIBRARY", ArtistPlayback("id", "Group", false).source()) to
+                context.getString(R.string.artist_popular_playing, "Group"),
+            ActiveQueueContext.Loaded("catalog", "track", "LIBRARY", ArtistPlayback("id", "Group", true).source()) to
+                context.getString(R.string.artist_popular_playing, "Group"),
+        )
+        val player = mutableStateOf(PlaybackPresentationState(mediaId = "track", title = "Paused",
+            context = sources.first().first, controls = PlaybackControlGate.Allowed))
+        val pending = mutableStateOf(false)
+        val allowed = mutableStateOf(true)
+        var starts = 0
+        compose.setContent {
+            AutPlayTheme(interfaceAnimationsEnabled = false) {
+                HomeProductScreen(HomeScreenUiState(false, false, false, emptyList(), emptyList(), wheelOrder = emptyList()),
+                    PaddingValues(), playerState = player.value, myWaveAllowed = allowed.value,
+                    myWaveStarting = pending.value, onStartMyWave = { starts++; pending.value = true })
+            }
+        }
+        val back = compose.onNodeWithContentDescription(context.getString(R.string.home_return_my_wave))
+        for ((i, source) in sources.withIndex()) {
+            compose.runOnIdle { player.value = player.value.copy(context = source.first) }
+            compose.onNodeWithText(source.second).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("home-wave-wheel").assertDoesNotExist()
+            compose.onNodeWithTag("home-my-wave").assertDoesNotExist()
+            back.performScrollTo().assertIsEnabled().performClick()
+            back.assertIsNotEnabled().performClick()
+            compose.runOnIdle {
+                assertEquals(i * 2 + 1, starts)
+                pending.value = false
+            }
+            compose.onNodeWithText(source.second).assertExists()
+            back.assertIsEnabled().performClick()
+            compose.runOnIdle {
+                assertEquals(i * 2 + 2, starts)
+                pending.value = false
+            }
+        }
+        compose.runOnIdle { allowed.value = false }
+        back.assertIsNotEnabled()
+        compose.runOnIdle {
+            allowed.value = true
+            player.value = player.value.copy(context = ActiveQueueContext.Loaded("new", "other", "USER"))
+        }
+        back.assertDoesNotExist()
+        compose.onNodeWithTag("home-my-wave").assertDoesNotExist()
+    }
+
+    @Test fun selectedWheelDiscPlaysAndUnavailableDiscsStayHiddenAfterReordering() {
         val order = mutableStateOf(listOf("rock", "focus", "sleep", "pop", "energy"))
-        val rock = app.autplay.application.recommendation.HomeWheelMix("rock", "pack", setOf("a", "b"))
+        val rock = app.autplay.application.recommendation.HomeWheelMix("rock", "pack", setOf("a", "b"), durationMs = 3_600_000L)
         val played = mutableListOf<app.autplay.application.recommendation.HomeWheelMix>()
         compose.setContent {
             AutPlayTheme { HomeWaveWheel(order.value, mapOf("rock" to rock), true, false) { played.add(it) } }
@@ -293,16 +436,15 @@ class HomeMyWaveTest {
             order.value = order.value.reversed()
         }
         val focus = context.getString(R.string.home_context_focus)
-        compose.onNodeWithText(focus).performClick()
-        compose.onNodeWithText(focus).assertIsSelected()
-        compose.onNodeWithText(context.getString(R.string.home_wheel_unavailable)).assertIsDisplayed()
-        compose.onNodeWithText(focus).performClick()
+        compose.onNodeWithText(focus).assertDoesNotExist()
+        compose.onNodeWithText(label).assertIsSelected()
+        compose.onNodeWithText(context.getString(R.string.home_wheel_unavailable)).assertDoesNotExist()
         compose.onNodeWithTag("home-wave-wheel").performTouchInput { swipeLeft() }
         compose.runOnIdle { assertEquals(1, played.size) }
     }
 
-    @Test fun wheelExplainsOnlyTheCurrentMissingMixAndClearsTheMessageWhenItReturns() {
-        val rock = app.autplay.application.recommendation.HomeWheelMix("rock", "pack", setOf("a", "b"))
+    @Test fun wheelHidesTheLastMixBelowThirtyMinutesAndRestoresItSilently() {
+        val rock = app.autplay.application.recommendation.HomeWheelMix("rock", "pack", setOf("a", "b"), durationMs = 1_800_000L)
         val mixes = mutableStateOf(mapOf("rock" to rock))
         val played = mutableListOf<app.autplay.application.recommendation.HomeWheelMix>()
         compose.setContent {
@@ -312,14 +454,17 @@ class HomeMyWaveTest {
         }
         val label = context.getString(R.string.home_wheel_rock)
         val unavailable = context.getString(R.string.home_wheel_unavailable)
-        compose.onNodeWithText(label).assertIsSelected()
-        compose.onNodeWithText(unavailable).assertDoesNotExist()
-        compose.runOnIdle { mixes.value = emptyMap() }
-        compose.onNodeWithText(unavailable).assertIsDisplayed()
-        compose.onNodeWithText(label).performClick()
-        compose.runOnIdle {
-            assertTrue(played.isEmpty())
-            mixes.value = mapOf("rock" to rock)
+        for (hidden in listOf(rock.copy(recordingCount = 1), rock.copy(durationMs = 1_799_999L))) {
+            compose.onNodeWithText(label).assertIsSelected()
+            compose.onNodeWithText(unavailable).assertDoesNotExist()
+            compose.runOnIdle { mixes.value = mapOf("rock" to hidden) }
+            compose.onNodeWithText(unavailable).assertDoesNotExist()
+            compose.onNodeWithText(label).assertDoesNotExist()
+            compose.onNodeWithTag("home-wave-wheel").assertDoesNotExist()
+            compose.runOnIdle {
+                assertTrue(played.isEmpty())
+                mixes.value = mapOf("rock" to rock)
+            }
         }
         compose.onNodeWithText(unavailable).assertDoesNotExist()
         compose.onNodeWithText(label).performClick()

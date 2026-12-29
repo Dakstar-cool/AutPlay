@@ -4,8 +4,10 @@ import android.Manifest
 import androidx.compose.foundation.layout.Row
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.Density
@@ -49,6 +51,8 @@ class VoiceControlsTest {
             val localized = remember(base) { localizedAppContext(base, language) }
             CompositionLocalProvider(
                 LocalContext provides localized,
+                LocalConfiguration provides localized.resources.configuration,
+                LocalResources provides localized.resources,
                 LocalDensity provides Density(LocalDensity.current.density, fontScale),
             ) {
                 AutPlayTheme(interfaceAnimationsEnabled = motion) {

@@ -1,0 +1,124 @@
+{
+  "contract_version": "artist-overview-v1",
+  "baseline_id": "00000000-0000-0000-0000-000000000003",
+  "tracks": {
+    "contract_version": "music-discovery-v1",
+    "source": "MusicBrainz",
+    "source_scope": "INTERNET",
+    "availability": "METADATA_ONLY",
+    "acquisition_allowed": false,
+    "capabilities": {
+      "direct_acquisition": false,
+      "track_source_search": true
+    },
+    "items": [],
+    "limit": 25,
+    "offset": 0,
+    "total_count": 0,
+    "next_offset": null,
+    "truncated": false
+  },
+  "releases": {
+    "contract_version": "music-discovery-v1",
+    "source": "MusicBrainz",
+    "source_scope": "INTERNET",
+    "availability": "METADATA_ONLY",
+    "acquisition_allowed": false,
+    "capabilities": {
+      "direct_acquisition": false,
+      "track_source_search": true
+    },
+    "items": [
+      {
+        "id": "musicbrainz:release:00000000-0000-0000-0000-000000000004",
+        "entity_type": "release",
+        "entity_id": "00000000-0000-0000-0000-000000000004",
+        "title": "First Snow",
+        "artist": "Amber Ridge",
+        "release_id": "00000000-0000-0000-0000-000000000004",
+        "recording_id": null,
+        "release_date": "2026-10-12",
+        "country": null,
+        "disambiguation": null,
+        "duration_ms": null,
+        "disc_number": null,
+        "track_number": null,
+        "recording_title": null,
+        "source": "MusicBrainz",
+        "availability": "METADATA_ONLY",
+        "acquisition_allowed": false,
+        "can_browse_tracks": true,
+        "download_search_query": null
+      }
+    ],
+    "limit": 25,
+    "offset": 0,
+    "total_count": 2,
+    "next_offset": 1,
+    "truncated": false
+  },
+  "latest": {
+    "contract_version": "music-discovery-v1",
+    "source": "MusicBrainz",
+    "source_scope": "INTERNET",
+    "availability": "METADATA_ONLY",
+    "acquisition_allowed": false,
+    "capabilities": {
+      "direct_acquisition": false,
+      "track_source_search": true
+    },
+    "items": [
+      {
+        "id": "musicbrainz:release:00000000-0000-0000-0000-000000000002",
+        "entity_type": "release",
+        "entity_id": "00000000-0000-0000-0000-000000000002",
+        "title": "First Snow",
+        "artist": "Amber Ridge",
+        "release_id": "00000000-0000-0000-0000-000000000002",
+        "recording_id": null,
+        "release_date": "2026-11-30",
+        "country": null,
+        "disambiguation": null,
+        "duration_ms": null,
+        "disc_number": null,
+        "track_number": null,
+        "recording_title": null,
+        "source": "MusicBrainz",
+        "availability": "METADATA_ONLY",
+        "acquisition_allowed": false,
+        "can_browse_tracks": true,
+        "download_search_query": null
+      },
+      {
+        "id": "musicbrainz:release:00000000-0000-0000-0000-000000000004",
+        "entity_type": "release",
+        "entity_id": "00000000-0000-0000-0000-000000000004",
+        "title": "First Snow",
+        "artist": "Amber Ridge",
+        "release_id": "00000000-0000-0000-0000-000000000004",
+        "recording_id": null,
+        "release_date": "2026-10-12",
+        "country": null,
+        "disambiguation": null,
+        "duration_ms": null,
+        "disc_number": null,
+        "track_number": null,
+        "recording_title": null,
+        "source": "MusicBrainz",
+        "availability": "METADATA_ONLY",
+        "acquisition_allowed": false,
+        "can_browse_tracks": true,
+        "download_search_query": null
+      }
+    ],
+    "limit": 25,
+    "offset": 0,
+    "total_count": 2,
+    "next_offset": null,
+    "truncated": false
+  },
+  "latest_complete": true,
+  "artist_mbid": "00000000-0000-0000-0000-000000000001",
+  "library_artist_id": null,
+  "refreshing": false
+}

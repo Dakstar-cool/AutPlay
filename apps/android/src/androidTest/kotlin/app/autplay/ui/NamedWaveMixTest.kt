@@ -9,7 +9,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
-import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
@@ -43,7 +42,7 @@ class NamedWaveMixTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val mode = mutableStateOf(0)
         val played = mutableListOf<String>()
-        val mixes = NamedWaveMix.available.keys.associateWith { HomeWheelMix(it, null, setOf("a", "b")) }
+        val mixes = NamedWaveMix.available.keys.associateWith { HomeWheelMix(it, null, setOf("a", "b"), durationMs = 3_600_000L) }
         val roots = MueWheel.roots(12, HomeWheelSuggestions(mixes = mixes))
         compose.setContent {
             val language = if (mode.value == 1) AppLanguage.English else AppLanguage.Russian
@@ -79,7 +78,9 @@ class NamedWaveMixTest {
         val played = mutableListOf<String>()
         compose.setContent {
             val weights = index.weights(title.value)
-            val mixes = weights.keys.associateWith { HomeWheelMix(it, null, setOf("a", "b")) }
+            val mixes = index.direct(title.value).associateWith {
+                HomeWheelMix(it, null, setOf("a", "b"), durationMs = 3_600_000L)
+            }
             val roots = MueWheel.roots(18, HomeWheelSuggestions(weights, mixes))
             CompositionLocalProvider(LocalContext provides local, LocalResources provides local.resources,
                 androidx.compose.ui.platform.LocalConfiguration provides local.resources.configuration) {
@@ -100,14 +101,15 @@ class NamedWaveMixTest {
             context.openFileOutput(file, 0).use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         }
         compose.onNode(wheel and hasText("Тренировка")).assertIsSelected().performClick()
-        compose.onNodeWithTag("wave-search-running").assertIsDisplayed()
+        compose.onNodeWithTag("wave-search-workout").assertIsDisplayed()
+        compose.onNodeWithTag("wave-search-running").assertDoesNotExist()
         capture("gym.png")
         compose.runOnIdle {
             assertEquals(listOf("workout"), played)
             title.value = "Перед сном"
         }
         compose.onNode(wheel and hasText("Перед сном")).assertIsSelected()
-        compose.onNodeWithTag("wave-search-running").assertDoesNotExist()
+        compose.onNodeWithTag("wave-search-workout").assertDoesNotExist()
         capture("sleep.png")
         compose.onNodeWithTag("wave-search-sleep").performClick()
         compose.runOnIdle { assertEquals(listOf("workout", "sleep"), played) }
@@ -116,7 +118,7 @@ class NamedWaveMixTest {
     @Test fun playlistThemeSearchCanStartAnExtraCategoryInEitherLanguage() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val language = mutableStateOf(AppLanguage.Russian)
-        val mix = HomeWheelMix("sport", null, setOf("a", "b"))
+        val mix = HomeWheelMix("sport", null, setOf("a", "b"), durationMs = 3_600_000L)
         val played = mutableListOf<String>()
         compose.setContent {
             val local = androidx.compose.runtime.remember(language.value) { localizedAppContext(context, language.value) }
@@ -133,7 +135,7 @@ class NamedWaveMixTest {
         compose.runOnIdle { assertEquals(listOf("sport", "sport"), played) }
     }
 
-    @Test fun eitherLanguageFindsTheSameVersionedCardAndUnavailableMixCannotStart() {
+    @Test fun eitherLanguageFindsTheSameVersionedCardWithAtLeastThirtyMinutesOfMusic() {
         assertEquals(NamedWaveMix.entries.toSet(), NamedWaveMix.available.values.toSet())
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val index = namedWaveSearchIndex(context)
@@ -151,7 +153,9 @@ class NamedWaveMixTest {
             assertEquals(listOf(key), WaveActivities.search("renamed", renamed))
         }
         val choices = listOf(groove, reading, "rock", "pop", "jazz")
-        val mixes = mutableStateOf(listOf(groove, reading).associateWith { HomeWheelMix(it, null, setOf("a", "b")) })
+        val mixes = mutableStateOf(listOf(groove, reading).associateWith {
+            HomeWheelMix(it, null, setOf("a", "b"), durationMs = 1_800_000L)
+        })
         val language = mutableStateOf(AppLanguage.Russian)
         val query = mutableStateOf("")
         val played = mutableListOf<String>()
@@ -184,10 +188,46 @@ class NamedWaveMixTest {
         compose.onNode(hasTestTag("wave-search-$reading") and hasText("Quiet Reading")).performClick()
         compose.runOnIdle {
             assertEquals(listOf(groove, reading), played)
-            mixes.value = mixes.value - reading
+            mixes.value = mixes.value + (reading to mixes.value.getValue(reading).copy(durationMs = 1_799_999L))
         }
-        compose.onNodeWithTag("wave-search-$reading").assert(!hasClickAction())
+        compose.onNodeWithTag("wave-search-$reading").assertDoesNotExist()
         val english = localizedAppContext(context, AppLanguage.English)
-        compose.onNodeWithText(english.getString(R.string.home_wheel_unavailable)).assertIsDisplayed()
+        compose.onNodeWithText(english.getString(R.string.search_empty)).assertIsDisplayed()
+        compose.onNodeWithText(english.getString(R.string.home_wheel_unavailable)).assertDoesNotExist()
+        compose.runOnIdle { mixes.value = mixes.value - reading }
+        compose.onNodeWithTag("wave-search-$reading").assertDoesNotExist()
+        compose.onNodeWithText(english.getString(R.string.search_empty)).assertIsDisplayed()
+        compose.runOnIdle {
+            mixes.value = mixes.value + (reading to HomeWheelMix(reading, null, setOf("a", "c"), durationMs = 1_800_000L))
+        }
+        compose.onNodeWithText(english.getString(R.string.search_empty)).assertDoesNotExist()
+        compose.onNodeWithTag("wave-search-$reading").performClick()
+        compose.runOnIdle { assertEquals(listOf(groove, reading, reading), played) }
+    }
+
+    @Test fun aPairAndATripleCanLaunchWithoutAnyFirstRingCards() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val ru = localizedAppContext(context, AppLanguage.Russian)
+        val en = localizedAppContext(context, AppLanguage.English)
+        val pair = "mue:aggressive+genre:rock"
+        val triple = "mue:aggressive+running+genre:rock"
+        val mixes = listOf(pair, triple).associateWith { HomeWheelMix(it, null, setOf("a", "b"), durationMs = 1_800_000L) }
+        assertTrue(MueWheel.roots(12, HomeWheelSuggestions(mixes = mixes)).isEmpty())
+        val russian = mutableStateOf(true)
+        val played = mutableListOf<HomeWheelMix>()
+        compose.setContent {
+            val local = if (russian.value) ru else en
+            CompositionLocalProvider(LocalContext provides local, LocalResources provides local.resources,
+                androidx.compose.ui.platform.LocalConfiguration provides local.resources.configuration) {
+                AutPlayTheme {
+                    WaveSearchResults(if (russian.value) "Heavy Rock" else "Рок на бегу",
+                        mixes, true, PaddingValues()) { played.add(it) }
+                }
+            }
+        }
+        compose.onNode(hasTestTag("wave-search-$pair") and hasText("Тяжёлый рок")).performClick()
+        compose.runOnIdle { russian.value = false }
+        compose.onNode(hasTestTag("wave-search-$triple") and hasText("Rock on the Run")).performClick()
+        compose.runOnIdle { assertEquals(listOf(mixes.getValue(pair), mixes.getValue(triple)), played) }
     }
 }

@@ -126,7 +126,7 @@ def test_tag_or_digest_mismatch_preserves_draft(draft: Draft, files: list[Path])
     assert draft.release["isDraft"]
 
 
-@pytest.mark.parametrize("version", ["1.1.5", "1.1.6", "1.1.7", "1.1.8", "1.1.9"])
+@pytest.mark.parametrize("version", ["1.1.5", "1.1.6", "1.1.7", "1.1.8", "1.1.9", "1.1.10"])
 def test_android_and_sona_release_has_an_exact_two_file_set(version: str) -> None:
     allowed = publisher.packages(f"v{version}", prerelease=False)
     apk = f"autplay-{version}-production.apk"
@@ -140,11 +140,12 @@ def test_android_and_sona_release_has_an_exact_two_file_set(version: str) -> Non
         publisher.validate_names(files - {apk}, allowed, False)
 
 
-def test_publish_119_uses_only_its_android_and_sona_packages(draft: Draft, tmp_path: Path) -> None:
-    tag = "v1.1.9"
+@pytest.mark.parametrize("version", ["1.1.9", "1.1.10"])
+def test_publish_android_and_sona_packages(draft: Draft, tmp_path: Path, version: str) -> None:
+    tag = f"v{version}"
     draft.release["tagName"] = tag
-    apk = tmp_path / "autplay-1.1.9-production.apk"
-    server = tmp_path / "autplay-server-v1.1.9.docker.tar.gz"
+    apk = tmp_path / f"autplay-{version}-production.apk"
+    server = tmp_path / f"autplay-server-v{version}.docker.tar.gz"
     for path in (apk, server):
         path.write_bytes(path.name.encode())
 

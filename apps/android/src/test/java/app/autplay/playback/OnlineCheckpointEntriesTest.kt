@@ -21,6 +21,20 @@ class OnlineCheckpointEntriesTest {
         )
     }
 
+    @Test fun unfamiliarCheckpointCannotBeRefilledAsOrdinaryWaveByOlderReaders() {
+        val id = queue(1).single().queueEntryId
+        val entry = PortablePlaybackEntry(id, null, null, null, null)
+        val ordinary = OnlinePlaybackCheckpoint(listOf(entry), id, 100L)
+        assertFalse("unfamiliar_only" in ordinary.toJson())
+        val filtered = ordinary.copy(unfamiliarOnly = true)
+        val wire = filtered.toJson()
+        assertEquals(kotlinx.serialization.json.JsonNull, wire["wave_mode"])
+        assertEquals(kotlinx.serialization.json.JsonPrimitive(true), wire["unfamiliar_only"])
+        assertEquals(filtered, OnlinePlaybackCheckpoint.fromJson(wire))
+        assertTrue(runCatching { filtered.copy(waveMode = "GENERAL") }.isFailure)
+        assertTrue(runCatching { filtered.copy(genre = "calm") }.isFailure)
+    }
+
     @Test fun smallQueuesAreUnchangedAndStaleSelectionsAreSkipped() {
         assertNull(onlineCheckpointEntries(emptyList(), "missing"))
         for (size in listOf(1, 999, 1000)) {

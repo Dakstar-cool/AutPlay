@@ -387,9 +387,10 @@ class CatalogPageCache:
         pending: Callable[[dict[str, object]], bool] | None = None,
         retain: Callable[[dict[str, object]], bool] | None = None,
         prepare: Callable[[Session, dict[str, object]], dict[str, object]] | None = None,
+        ttl: timedelta = timedelta(hours=12),
     ) -> dict[str, object]:
         with self.sessions.begin() as session:
-            cutoff = datetime.now(UTC) - timedelta(hours=12)
+            cutoff = datetime.now(UTC) - ttl
             page = session.get(CatalogBrowsePageRow, key)
             if (
                 page is not None
@@ -410,7 +411,14 @@ class CatalogPageCache:
                         select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0)))
                     )
                 except OperationalError as exc:
-                    if getattr(exc.orig, "sqlstate", None) == "55P03":
+                    state = getattr(exc.orig, "sqlstate", None)
+                    # The API statement deadline can cancel this specific cold-page
+                    # lock wait before lock_timeout. Do not retry the SQL or change
+                    # cancellation handling for other pages or provider calls.
+                    artist_page = key.startswith(
+                        ("musicbrainz:artist-overview-v1:", "musicbrainz:query-v1:artist-name:")
+                    )
+                    if state == "55P03" or (artist_page and state == "57014"):
                         raise MetadataProviderError(
                             "metadata_provider_busy", retryable=True
                         ) from exc

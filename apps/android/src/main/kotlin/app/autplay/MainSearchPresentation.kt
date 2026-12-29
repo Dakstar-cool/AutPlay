@@ -18,6 +18,7 @@ import app.autplay.ui.CoreArtistUiItem
 import app.autplay.ui.CoreTrackUiItem
 import app.autplay.ui.SearchScreenUiState
 import app.autplay.ui.VaultSearchUiItem
+import app.autplay.ui.rememberVaultMatches
 import app.autplay.ui.core.CoreProductUiState
 import app.autplay.ui.core.SearchResultStore
 import app.autplay.ui.core.SearchScope
@@ -45,6 +46,7 @@ internal fun rememberSearchPresentation(
     vaultSearchCompleted: Boolean,
     vaultSearchLoading: Boolean,
     vaultSearchError: Boolean,
+    vaultAuto: Boolean,
 ): SearchPresentation {
     val activeProfileId = binding?.serverProfileId?.value
     val ownerKey = binding.searchOwnerContextKey()
@@ -61,14 +63,22 @@ internal fun rememberSearchPresentation(
     val offlineSearchIds by key(searchRepository, activeProfileId, searchTrackIds) {
         remember { searchRepository.offlineTrackIds(activeProfileId, searchTrackIds) }.collectAsState(initial = emptyList())
     }
-    val artistMatches = if (kind == LibrarySearchKind.Artist && query.isNotBlank()) {
-        key(artistCatalogPort, activeProfileId, query) {
+    val artistMatches = when {
+        query.isBlank() -> emptyList()
+        vaultAuto && binding != null && kind == LibrarySearchKind.All -> key(artistCatalogPort, ownerKey) {
+            rememberVaultMatches(query.takeIf { searchContextIsCurrent },
+                { artistCatalogPort.searchArtists(artistScope(activeProfileId)) }, artistCatalogPort::matchingArtists)
+        }
+        kind == LibrarySearchKind.Artist -> key(artistCatalogPort, ownerKey, query) {
             remember { artistCatalogPort.search(artistScope(activeProfileId), query) }
                 .collectAsState(initial = emptyList()).value
         }
-    } else emptyList()
+        else -> emptyList()
+    }
     val searchScreenState = SearchScreenUiState(
-        artistMatches = artistMatches.map { CoreArtistUiItem(it.key.artistId.value, it.name, it.disambiguation, it.portraitTrackIds, it.portraitArtistIds) },
+        artistMatches = artistMatches.map {
+            CoreArtistUiItem(it.key.artistId.value, it.name, it.disambiguation, it.portraitTrackIds, it.portraitArtistIds, it.countryCode)
+        },
         kind = coreProductState.searchKind,
         query = coreProductState.query,
         offlineTrackIds = offlineSearchIds.toSet(),
@@ -78,6 +88,12 @@ internal fun rememberSearchPresentation(
                 result.localUserTrackRefId,
                 result.rawTitle ?: untitledTrack,
                 result.rawArtist,
+                durationMs = result.durationMs,
+                recordingId = result.recordingId,
+                recordingMbid = result.recordingMbid,
+                localRecordingId = result.localRecordingId,
+                serverTrackRefId = result.serverUserTrackRefId,
+                album = result.album,
             )
         },
         searched = searchCompleted && searchContextIsCurrent,
@@ -92,14 +108,17 @@ internal fun rememberSearchPresentation(
                 localTrackId = result.localUserTrackRefId,
                 title = result.title,
                 artist = result.artist,
+                album = result.album,
                 source = result.source,
                 availability = result.availability,
                 durationMs = result.durationMs,
                 playable = result.playable,
+                recordingId = result.recordingId,
+                serverTrackRefId = result.remoteUserTrackRefId,
             )
         },
-        vaultNextCursor = vaultPager.cursor,
-        vaultPageError = vaultPager.pageError,
+        vaultNextCursor = vaultPager.cursor.takeIf { searchContextIsCurrent },
+        vaultPageError = vaultPager.pageError && searchContextIsCurrent,
         vaultSearched = vaultSearchCompleted && searchContextIsCurrent,
         vaultError = vaultSearchError && searchContextIsCurrent,
     )

@@ -27,13 +27,13 @@ public sealed class UiDestination(
     public data object SyncStatus : UiDestination("sync-status", R.string.nav_sync_status, AutPlayIcon.Sync)
     public data object ServerFeatures : UiDestination("server-features", R.string.nav_server_features, AutPlayIcon.Server)
     public data object Profile : UiDestination("profile", R.string.nav_profile, AutPlayIcon.Profile)
-    public data object Statistics : UiDestination("statistics", R.string.statistics_title, AutPlayIcon.Wave)
+    public data object Statistics : UiDestination("statistics", R.string.statistics_title, AutPlayIcon.CollectionWave)
     public data object Settings : UiDestination("settings", R.string.nav_profile_settings, AutPlayIcon.Menu)
     public data object PrivacyAndData : UiDestination("privacy-data", R.string.nav_privacy_data, AutPlayIcon.Privacy)
     public data object SettingsAccount : UiDestination("settings-account", R.string.settings_account_devices, AutPlayIcon.Devices)
     public data object SettingsPlayback : UiDestination("settings-playback", R.string.settings_sound_playback, AutPlayIcon.Settings)
-    public data object SettingsMusic : UiDestination("settings-music", R.string.settings_music_downloads, AutPlayIcon.Library)
-    public data object SettingsDownloads : UiDestination("settings-downloads", R.string.settings_music_downloads, AutPlayIcon.Library)
+    public data object SettingsMusic : UiDestination("settings-music", R.string.settings_phone_music, AutPlayIcon.Library)
+    public data object SettingsDownloads : UiDestination("settings-downloads", R.string.settings_downloads_network, AutPlayIcon.Download)
     public data object SettingsAppearance : UiDestination("settings-appearance", R.string.settings_appearance_language, AutPlayIcon.Sun)
     public data object SettingsAbout : UiDestination("settings-about", R.string.settings_about, AutPlayIcon.Info)
     public data object SettingsDiagnostics : UiDestination("settings-diagnostics", R.string.settings_diagnostics, AutPlayIcon.Server)
@@ -104,6 +104,7 @@ public enum class AutPlayIcon {
     ListeningRoom,
     Sync,
     Server,
+    Invitation,
     Profile,
     Menu,
     Devices,

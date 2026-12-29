@@ -11,7 +11,7 @@ import json
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -32,6 +32,7 @@ from autplay.application.recommendations import (
     recommendation_policy_snapshot_document,
     recommendation_snapshot_limit,
     request_document,
+    required_snapshot_policies,
 )
 from autplay.application.sona import build_sona_inference_request
 from autplay.application.sona_shadow import recommendation_ranking_document
@@ -66,6 +67,7 @@ from autplay.domain.recommendations import (
     RecommendationSnapshotRef,
     RecommendationSurface,
     decode_recommendation_exclusions,
+    decode_unfamiliar_only,
     valid_recommendation_seed,
 )
 from autplay.domain.sona import (
@@ -85,6 +87,19 @@ ADAPTER_VERSION = "AUTPLAY_NATIVE_DATASET_ADAPTER_V2"
 NAMESPACE = uuid5(NAMESPACE_URL, "https://autplay.local/sona/native-dataset/v1")
 MAX_CAPTURES = 4096
 MAX_BATCH_BYTES = 64 * 1024 * 1024
+_MAX_INPUT_SCHEMA = 11
+
+# The CPU pipeline and its snapshot schema jointly identify a comparison cohort.
+R15_BASELINES = (
+    ("5", "6"),
+    ("5", "7"),
+    ("6", "7"),
+    ("7", "8"),
+    ("8", "9"),
+    ("8", "10"),
+    ("9", "11"),
+    ("10", "11"),
+)
 
 
 class NativeDatasetRejected(ValueError):
@@ -188,10 +203,16 @@ def decode_native_capture(
     *,
     current_revision: int,
     now: datetime,
+    history_start: datetime | None = None,
 ) -> NativeCapture:
     position = _ReadPosition()
     try:
-        return _decode_capture(row, position, current_revision=current_revision, now=now)
+        if history_start is not None:
+            validate_history_start(history_start, now)
+            _require(row.created_at >= history_start, "BEFORE_HISTORY_START")
+        return _decode_capture(
+            row, position, current_revision=current_revision, now=now, history_start=history_start
+        )
     except SourceFieldError as error:
         if error.field != "track":
             position.field = "tracks." + error.field
@@ -210,6 +231,16 @@ def decode_native_capture(
     ):
         # Never pass parser messages, unknown keys, IDs or payload values to the report.
         raise CaptureRejected("INVALID_CAPTURE_DOCUMENT", position) from None
+
+
+def validate_history_start(start: datetime, now: datetime) -> None:
+    _require(
+        start.utcoffset() == timedelta(0)
+        and start.microsecond == 0
+        and start.year >= 1970
+        and start <= now,
+        "INVALID_HISTORY_START",
+    )
 
 
 def _validate_history_scope(
@@ -273,6 +304,7 @@ def _decode_capture(
     *,
     current_revision: int,
     now: datetime,
+    history_start: datetime | None,
 ) -> NativeCapture:
     """Validate a DB/consent-bound capture without accepting its source facts yet."""
     _require(0 < len(row.payload) <= 16 * 1024 * 1024, "CAPTURE_SIZE_LIMIT")
@@ -287,12 +319,23 @@ def _decode_capture(
     doc = json.loads(row.payload)
     if isinstance(doc, dict) and isinstance(doc.get("input_snapshot"), dict):
         version = doc["input_snapshot"].get("schema_version")
-        if type(version) is int and 1 <= version <= 6:
+        if type(version) is int and 1 <= version <= _MAX_INPUT_SCHEMA:
             position.version = f"v{version}"
     position.stage = "contract"
     _require(isinstance(doc, dict) and rfc8785.dumps(doc) == row.payload, "NONCANONICAL_CAPTURE")
     schema_name = position.read(doc, "schema")
     is_v2 = schema_name == "AUTPLAY_P11_NATIVE_COLLECTION_V2"
+    if history_start is not None:
+        # Reject unscoped and differently scoped rows before reconstructing any ranking.
+        position.field = "history_scope"
+        scope = doc.get("history_scope")
+        _require(
+            is_v2
+            and isinstance(scope, dict)
+            and scope.get("start_utc")
+            == history_start.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+            "HISTORY_SCOPE_MISMATCH",
+        )
     _require(
         (is_v2 or schema_name == "AUTPLAY_P11_NATIVE_COLLECTION_V1")
         and position.read(doc, "producer") == "ORIGINAL_REQUEST_TRANSACTION"
@@ -331,6 +374,8 @@ def _decode_capture(
     _require(shadow is False, "INVALID_REQUEST_OWNER")
     position.field = "exclude_recording_ids"
     exclusions = decode_recommendation_exclusions(raw.get("exclude_recording_ids", []))
+    position.field = "unfamiliar_only"
+    unfamiliar_only = decode_unfamiliar_only(raw.get("unfamiliar_only", False))
     query = RecommendationQuery(
         user_id=UUID(position.read(raw, "user_id")),
         surface=RecommendationSurface(position.read(raw, "surface")),
@@ -342,6 +387,7 @@ def _decode_capture(
         canonicalization_version=canonicalization,
         shadow=shadow,
         excluded_recording_ids=exclusions,
+        unfamiliar_only=unfamiliar_only,
     )
     position.field = "user_id"
     _require(query.user_id == row.owner_user_id, "INVALID_REQUEST_OWNER")
@@ -358,17 +404,36 @@ def _decode_capture(
     )
     position.stage = "snapshot"
     frozen = position.read(doc, "input_snapshot")
-    policy = str(_integer(position.read(frozen, "schema_version")))
-    _require(policy in {"1", "2", "3", "4", "5", "6"}, "INVALID_CAPTURE_DOCUMENT")
+    snapshot_schema = _integer(position.read(frozen, "schema_version"))
+    _require(1 <= snapshot_schema <= _MAX_INPUT_SCHEMA, "INVALID_CAPTURE_DOCUMENT")
+    policy = str(snapshot_schema)
+    owner_plays = None
+    if "owner_organic_play_count" in frozen:
+        owner_plays = _integer(position.read(frozen, "owner_organic_play_count"))
+        _require(snapshot_schema >= 7, "CANDIDATE_POLICY_MISMATCH")
+    elif snapshot_schema >= 8:
+        position.field = "owner_organic_play_count"
+        raise NativeDatasetRejected("MISSING_OWNER_ORGANIC_PLAY_COUNT")
     baseline = RecommendationInputSnapshot(
         reference=reference,
-        tracks=tuple(snapshot_track_from_document(t) for t in position.read(frozen, "tracks")),
+        tracks=tuple(
+            snapshot_track_from_document(t, policy_version=policy)
+            for t in position.read(frozen, "tracks")
+        ),
         retained_until=row.retained_until,
         policy_version=policy,
+        owner_organic_play_count=owner_plays,
     )
     position.stage = "pipeline"
     manifest = position.read(raw, "pipeline")
     pipeline = baseline_pipeline_definition(position.read(manifest, "version"))
+    required_policies = required_snapshot_policies(pipeline.version)
+    if required_policies and policy not in required_policies:
+        position.stage, position.field = "snapshot", "schema_version"
+        raise NativeDatasetRejected("CANDIDATE_POLICY_MISMATCH")
+    if pipeline.version == "6" and owner_plays is None:
+        position.stage, position.field = "snapshot", "owner_organic_play_count"
+        raise NativeDatasetRejected("MISSING_OWNER_ORGANIC_PLAY_COUNT")
     _require(
         request_document(query, pipeline, baseline.reference) == raw
         and canonical_sha256(raw) == position.read(doc, "request_sha256"),
@@ -380,6 +445,7 @@ def _decode_capture(
         interaction_watermark=baseline.reference.interaction_watermark,
         tracks=baseline.tracks,
         policy_version=baseline.policy_version,
+        owner_organic_play_count=baseline.owner_organic_play_count,
     )
     # Python equates True with 1 and False with 0, even inside nested documents.
     # Bind the actual snapshot as well as the replay to the canonical JSON digest.

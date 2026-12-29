@@ -14,6 +14,7 @@ import app.autplay.data.local.entity.CatalogArtistCreditLinkEntity
 import app.autplay.data.local.entity.CatalogArtistCreditLinkOwnerEntity
 import app.autplay.data.local.entity.DeferredServerEventEntity
 import app.autplay.data.local.entity.OfflineJournalEventEntity
+import app.autplay.data.local.entity.RecommendationInteractionFactEntity
 import app.autplay.data.local.entity.SyncConflictEntity
 import app.autplay.data.local.entity.SyncCursorEntity
 import app.autplay.data.local.entity.SyncRuntimeStatusEntity
@@ -391,7 +392,9 @@ class SyncCoordinator(
                 require(event.sequence > previous) { "SERVER_SEQUENCE_NOT_ASCENDING" }
                 previous = event.sequence
                 // Deferred events must be replayed once a client supports them.
-                if (sync.isServerEventApplied(profile, event.eventId)) return@forEach
+                // A restored applied marker is not proof that its immutable interaction survived.
+                // Replaying the insert repairs a missing fact and checks an existing one.
+                if (event.eventType !in INTERACTION_TYPES && sync.isServerEventApplied(profile, event.eventId)) return@forEach
             }
             check(applyProjection(binding, event)) { "PROJECTION_INCOMPLETE" }
             // Snapshot IDs identify aggregates. A track and its preference can have the same ID.
@@ -411,8 +414,16 @@ class SyncCoordinator(
     /** Only CLEAN rows accept a remote projection. DIRTY rows retain local intent and get a conflict. */
     private suspend fun applyProjection(binding: ClientEventBinding, event: RemoteEvent): Boolean {
         if (event.eventType in CATALOG_ARTIST_EVENT_TYPES) return applyArtistCatalogProjection(binding, event)
-        if (event.eventType in setOf("RECOMMENDATION_IMPRESSION_RECORDED", "RECOMMENDATION_FEEDBACK_RECORDED")) {
-            database.syncDao().insertInteractionFact(app.autplay.data.local.entity.RecommendationInteractionFactEntity(binding.serverProfileId.value, event.eventId, event.eventType, event.payloadJson, nowMs()))
+        if (event.eventType in INTERACTION_TYPES) {
+            val profile = binding.serverProfileId.value
+            val sync = database.syncDao()
+            val fact = RecommendationInteractionFactEntity(
+                profile, event.eventId, event.eventType, event.payloadJson, nowMs(),
+            )
+            if (sync.insertInteractionFact(fact) == -1L) {
+                val original = sync.interactionFact(profile, event.eventId)
+                check(original != null && original.matchesInteraction(fact)) { "INTERACTION_REPLAY_CONFLICT" }
+            }
             return true
         }
         if (event.eventType == "USER_TRACK_PREFERENCE_SET" || event.eventType == "PORTABLE_TRACK_PREFERENCE_PROJECTED" ||
@@ -776,6 +787,9 @@ class SyncCoordinator(
                 val playlistId = localIdFor(profile, "PLAYLIST", playlistServerId) ?: adoptServerAggregate(binding, RemoteEvent("$serverId-playlist", event.sequence, "PLAYLIST_CREATED", 1, "{}", "PLAYLIST", playlistServerId, 1)) ?: return null
                 val trackId = localIdFor(profile, "USER_TRACK_REF", trackServerId) ?: adoptServerAggregate(binding, RemoteEvent("$serverId-track", event.sequence, "USER_TRACK_REF_CREATED", 1, "{}", "USER_TRACK_REF", trackServerId, 1)) ?: return null
                 database.playlistDao().upsertEntry(app.autplay.data.local.entity.PlaylistEntryEntity(localId, serverId, playlistId, trackId, "U$serverId", "U$serverId", null, nowMs(), "CLEAN", event.serverRowVersion, 0, null, profile))
+                if (app.autplay.application.recommendation.PlaylistAnalysis.enabled) {
+                    database.playlistDao().invalidateAnalysis(profile, playlistId, trackId, localId)
+                }
             }
             else -> return null
         }
@@ -845,6 +859,10 @@ class SyncCoordinator(
                     rawTitle = root.projectNullableText("title", row.rawTitle),
                     rawArtist = root.projectNullableText("artist", row.rawArtist),
                     rawAlbum = root.projectNullableText("album", row.rawAlbum),
+                    // A snapshot can fill a missing duration, but must not replace a local measurement.
+                    rawDurationMs = row.rawDurationMs?.takeIf { it > 0 }
+                        ?: (root["duration_ms"] as? JsonPrimitive)?.takeUnless { it.isString }
+                            ?.longOrNull?.takeIf { it in 1L..604_800_000L },
                 ))
                 database.refreshTrackSearch(local)
             }
@@ -872,16 +890,28 @@ class SyncCoordinator(
     private suspend fun applyDeleteProjection(type: String, local: String) {
         val now = nowMs()
         when (type) {
-            "USER_TRACK_REF" -> database.libraryDao().trackRef(local)?.let { database.libraryDao().upsertTrackRef(it.copy(deletedAtMs = now, syncState = "CLEAN", updatedAtMs = now)) }
+            "USER_TRACK_REF" -> database.libraryDao().trackRef(local)?.let { row ->
+                database.libraryDao().upsertTrackRef(row.copy(deletedAtMs = now, syncState = "CLEAN", updatedAtMs = now))
+                if (app.autplay.application.recommendation.PlaylistAnalysis.enabled) {
+                    database.playlistDao().invalidateTrackAnalysis(row.serverProfileId, local)
+                }
+            }
             "LIBRARY_ENTRY" -> database.libraryDao().entry(local)?.let { database.libraryDao().upsertEntry(it.copy(removedAtMs = now, availabilityStatus = "REMOVED", syncState = "CLEAN", updatedAtMs = now)) }
             "PLAYLIST" -> database.playlistDao().playlist(local)?.let { row ->
                 val dao = database.playlistDao()
                 val removed = row.deletedAtMs ?: now
-                dao.upsertPlaylist(row.copy(deletedAtMs = removed, syncState = "CLEAN", updatedAtMs = now))
+                dao.upsertPlaylist(row.copy(deletedAtMs = removed, waveAnalysisJson = null,
+                    syncState = "CLEAN", updatedAtMs = now))
                 dao.applyPlaylistDeletion(row.serverProfileId, local, removed,
                     row.lastLocalSequence.takeIf { row.deletedAtMs != null })
             }
-            "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { database.playlistDao().upsertEntry(it.copy(removedAtMs = now, activePositionKey = null, syncState = "CLEAN")) }
+            "PLAYLIST_ENTRY" -> database.playlistDao().entry(local)?.let { row ->
+                val dao = database.playlistDao()
+                dao.upsertEntry(row.copy(removedAtMs = now, activePositionKey = null, syncState = "CLEAN"))
+                if (row.removedAtMs == null && app.autplay.application.recommendation.PlaylistAnalysis.enabled) {
+                    dao.invalidateAnalysis(row.serverProfileId, row.localPlaylistId, row.localUserTrackRefId, local)
+                }
+            }
         }
     }
     private suspend fun applyPreferenceProjection(binding: ClientEventBinding, event: RemoteEvent): Boolean {
@@ -912,8 +942,9 @@ class SyncCoordinator(
                 )) return true
         }
         val preference = payloadString(event.payloadJson, "preference") ?: return false
+        val rating = Json.parseToJsonElement(event.payloadJson).jsonObject.projectTrackRating(existing?.rating)
         library.upsertPreference(app.autplay.data.local.entity.UserTrackPreferenceEntity(
-            track, preference, payloadLong(event.payloadJson, "rating")?.toInt(),
+            track, preference, rating,
             payloadBoolean(event.payloadJson, "excluded_from_taste") ?: false, "CLEAN", existing?.lastLocalSequence ?: 0,
             payloadLong(event.payloadJson, "updated_at_ms") ?: event.publishedAtMs ?: nowMs(), profile,
             likedAtMs = if (preference == "LIKED") {
@@ -1009,7 +1040,8 @@ class SyncCoordinator(
         const val COLLECTION_PROJECTED = "EXTERNAL_COLLECTION_PROJECTED"
         val COLLECTION_AGGREGATES = setOf("USER_TRACK_REF", "LIBRARY_ENTRY", "USER_TRACK_PREFERENCE", "PLAYLIST", "PLAYLIST_ENTRY")
         val CATALOG_ARTIST_EVENT_TYPES = setOf("CATALOG_EDITION_TRACK_UPSERTED", "CATALOG_ARTIST_UPSERTED", "CATALOG_ARTIST_CREDIT_UPSERTED", "CATALOG_RECORDING_CREDIT_LINK_UPSERTED", "CATALOG_RELEASE_CREDIT_LINK_UPSERTED")
-        val KNOWN_EVENT_TYPES = setOf("USER_TRACK_REF_CREATED", "USER_TRACK_REF_PATCHED", "LIBRARY_ENTRY_UPSERTED", "USER_TRACK_PREFERENCE_SET", "PORTABLE_TRACK_PREFERENCE_PROJECTED", "PLAYLIST_CREATED", "PLAYLIST_METADATA_PATCHED", "PLAYLIST_ENTRY_UPSERTED", "PLAYLIST_ENTRY_MOVED", "AGGREGATE_DELETED", "AGGREGATE_REDIRECT", "LISTENING_EVENT_RECORDED", "RECOMMENDATION_IMPRESSION_RECORDED", "RECOMMENDATION_FEEDBACK_RECORDED") + CATALOG_ARTIST_EVENT_TYPES
+        val INTERACTION_TYPES = setOf("RECOMMENDATION_IMPRESSION_RECORDED", "RECOMMENDATION_FEEDBACK_RECORDED")
+        val KNOWN_EVENT_TYPES = setOf("USER_TRACK_REF_CREATED", "USER_TRACK_REF_PATCHED", "LIBRARY_ENTRY_UPSERTED", "USER_TRACK_PREFERENCE_SET", "PORTABLE_TRACK_PREFERENCE_PROJECTED", "PLAYLIST_CREATED", "PLAYLIST_METADATA_PATCHED", "PLAYLIST_ENTRY_UPSERTED", "PLAYLIST_ENTRY_MOVED", "AGGREGATE_DELETED", "AGGREGATE_REDIRECT", "LISTENING_EVENT_RECORDED") + INTERACTION_TYPES + CATALOG_ARTIST_EVENT_TYPES
     }
 }
 

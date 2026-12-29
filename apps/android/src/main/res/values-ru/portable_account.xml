@@ -1,7 +1,7 @@
 <resources>
     <string name="account_statistics_description">История прослушиваний аккаунта со всех подключённых устройств. Обновляется при открытии профиля или по кнопке «Обновить».</string>
     <string name="portable_account_title">Аккаунт</string>
-    <string name="portable_account_summary">ID, история и предпочтения принадлежат аккаунту. Его можно создать без сервера и подключать к разным серверам.</string>
+    <string name="portable_account_summary">Создание и восстановление</string>
     <string name="portable_account_login">Логин / ID</string>
     <string name="portable_account_password">Пароль</string>
     <string name="portable_account_password_repeat">Повторите пароль</string>
@@ -14,7 +14,7 @@
     <string name="portable_account_show_code">Показать код восстановления</string>
     <string name="portable_account_code_notice">Сохраните все 43 символа в надёжном месте. Код даёт доступ к аккаунту: не передавайте его другим. Для него нужен документ аккаунта на этом телефоне или доверенном сервере. После сброса сохраните и файл: он содержит прежние ключи для других серверов.</string>
     <string name="portable_account_code_saved">Я сохранил код</string>
-    <string name="portable_account_recover">Забыл пароль / восстановить аккаунт</string>
+    <string name="portable_account_recover">Восстановить аккаунт</string>
     <string name="portable_account_cancel_recovery">Отменить восстановление</string>
     <string name="portable_account_import_file">Выбрать файл восстановления</string>
     <string name="portable_account_file_ready">Файл проверен — выбрать другой</string>
@@ -28,7 +28,6 @@
     <string name="portable_account_transition_unavailable">Сервер использует ключ, которого нет в этой истории восстановления. Нужен файл с этим ключом; уже отозванный ключ не может вернуть доступ к серверу.</string>
     <string name="portable_account_recovery_trust">Откройте подключение к серверу и подтвердите доверенный сервер перед восстановлением.</string>
     <string name="portable_account_expired">Предыдущее подключение истекло и закрыто. Выберите доверенный сервер и войдите заново.</string>
-    <string name="portable_account_pending">Нужно проверить результат подключения. Повторная попытка восстановит тот же сеанс.</string>
-    <string name="portable_account_auth_failed">Проверьте ID и пароль. Если пароль ещё не задан, сначала настройте его в разделе «Аккаунт».</string>
+    <string name="portable_account_pending">Подключение ещё не подтверждено. Повторите проверку, когда сервер будет доступен. Вводить адрес заново не нужно.</string>
     <string name="portable_account_operation_failed">Не удалось завершить операцию. Проверьте ID, пароль и подключение к серверу. Нельзя привязать аккаунт с другой идентичностью.</string>
 </resources>

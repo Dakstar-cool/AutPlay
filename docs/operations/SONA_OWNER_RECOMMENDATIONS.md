@@ -1,5 +1,151 @@
 # Owner-verified recommendation policy v2
 
+## Unfamiliar tracks in My Wave
+
+The Android **Unfamiliar** chip starts a fresh online My Wave session. It sends
+`unfamiliar_only: true` to `POST /recommendations` with `GENERAL` context and
+requires the same flag in the response. The flag is optional and is omitted
+from ordinary requests, responses and replay documents. Home and offline packs
+do not accept it. The session keeps the flag on restart and on each refill,
+alongside the IDs already in the queue. Tap the selected chip to return to
+ordinary My Wave.
+
+Sona restricts the draw to neutral recordings with no listening history across
+the owner's sessions, including themed plays and skips. The normal owner signals
+still define the QA167 profile. Only positive similarity scores from that profile
+qualify. Missing vectors, missing taste evidence or an unavailable index cannot
+produce a match. Replay uses the frozen score and the original filter.
+
+The phone also checks local ratings and listening history by recording before
+replacing or extending the queue, including the current unfinished listen.
+When transferring playback to another device the checkpoint carries
+`unfamiliar_only: true` and a null `wave_mode`. A compatible phone restores
+the filter. Older readers receive a finite queue to avoid ordinary refills.
+A failed or empty request leaves the current
+queue intact. The chip never takes a preloaded ordinary ranking, samples random
+library tracks or recycles earlier songs to fill an empty page.
+
+## Personal Wave in 1.1.10
+
+New requests use input schema 11 (`audio_similarity_v11`) with `cpu-baseline:10`.
+The change takes effect when Sona builds the next input. No data migration,
+retraining, library reset or change to the public pack format is required.
+Existing queues and packs retain their original order until replaced.
+Use the 1.1.10 Android reader for new offline packs. Older clients may reject
+candidate contribution ranks 1,001–1,024. The page size limit is unchanged.
+
+- Portable playback outcomes (`COMPLETE` and `SKIP`) no longer set or clear
+  ratings. The reader selects the latest explicit like, dislike or exclusion
+  before comparing it with the native preference. This also applies to old
+  synchronized events. Keep those events for history and historical replay.
+- Recommendations and Wave playback do not create organic artist affinity.
+  Other plays need 30 seconds or 90% completion. The same threshold applies
+  to the temporary boost for a manual selection in Favorites.
+- Input schemas 7–11 freeze `owner_organic_play_count` in the hashed snapshot.
+  The counter covers the owner's general listening history through the request
+  transaction, including recordings outside the current shortlist and tracks
+  that are no longer available. Excluded events, special Wave sessions and
+  future timestamps do not count. A missing count cannot serve as zero.
+- CPU 6–10 keep the original startup bonus at zero plays. After `n` qualifying
+  plays it multiplies the initial weight by `20/(20+n) * max(0, 1-n/100)`.
+  The 20-play prior is inherited from CPU 5. The linear taper retires startup
+  evidence after 100 plays. Imported and onboarding artist weights remain in
+  the snapshot for replay. Explicit track preferences, organic affinity and
+  repeat limits remain active. Download source is absent from scoring.
+- The database rotates tracks, releases and artists by UTC day and request
+  seed before applying the first limit. For neutral songs within an artist
+  a seeded track draw determines whether an untagged song goes first.
+  When a tagged song goes first, each known release gets an equal chance,
+  irrespective of track count. Further rounds interleave releases.
+  Pending, unavailable and vetoed items cannot occupy ordinary selection slots. Normally at most
+  2,048 library candidates need audio checks. If the shortlist is full and
+  fewer than 1,024 pass, the recovery query checks eligibility before limiting
+  results. Active publications outside the library can supplement the pool.
+- For explicit likes, schemas 10 and 11 draw a ticket per distinct eligible recording.
+  The best ticket per artist selects the first song and competes for admission
+  to the liked shortlist (normally 256 of 2,048). A release with multiple
+  liked songs therefore has several chances to represent its artist. Further
+  turns interleave releases and wait until every artist has had a turn.
+  The second draw includes the representative's recording ID so a different
+  song can compete at a repeated seed. The draw stays independent of the
+  first stage. Track counts from unrated imports have no effect on these odds.
+  Recent manual plays, queue priority and the recovery query remain in force.
+- Use the latest nondeleted catalog release for a recording. The fallback
+  uses a valid MusicBrainz release ID from the owner's metadata or a single
+  unambiguous edition from a completed, directly linked catalog download.
+  A discography's artist ID never identifies a release. Unknown release keys
+  stay null. Only the resulting key enters the snapshot, never order details.
+- In a large library the second draw targets 64 liked candidates per 1,024
+  tracks. It reserves a playable page first. Small pools and a shortage of
+  playable alternatives can increase the share of likes. CPU 9 and 10 apply
+  `ceil(min(limit,20)/4)` to the opening and `ceil(max(limit-20,0)/4)`
+  independently to the rest of the page. A 50-track queue can contain five
+  likes in its first 20 and eight more in positions 21–50. These are ceilings.
+  A shortage of alternatives can allow extra likes. The two-per-artist and
+  one-per-known-release caps apply across both segments. A recent favorite can
+  win its artist's turn without being pinned across all requests.
+- The final snapshot holds at most 1,024 tracks. Continuations put unqueued
+  choices first and can keep queued history in spare slots. CPU 7–10 exclude
+  queued songs before generation. The repeat limit groups unresolved credits
+  by display name and preserves distinct confirmed namesakes.
+- Schemas 9–11 record two counts for every candidate. They cover other distinct
+  recordings with an explicit like from this owner, grouped by performer
+  and known release. The evidence comes from the eligible online library
+  before either sampling limit, including liked songs already in the queue.
+  Dislikes, exclusions, unresolved ownership and unavailable recordings
+  contribute nothing. A missing release never links unrelated recordings.
+- CPU 8–10 add `related_likes` to neutral candidates. For `a` other artist likes
+  and `r` other release likes the bonus is
+  `min(0.36, 0.20*a/(a+3) + 0.24*r/(r+1))`. The artist part is zero if the
+  sampled structured credit already contributes a like for this artist.
+  CPU 9 and 10 give liked candidates one eighth of the same formula, capped at
+  0.045. Only other liked recordings contribute to either count.
+  No recommendation writes a new rating or updates a stored artist weight.
+- After selection, schema 11 optionally scores audio similarity using the
+  [QA167 index](QA167_VAULT.md). Use one model and the profile with the most
+  live owner recordings, breaking ties by profile digest. Sum unit vectors
+  separately for explicit likes and deliberate plays, once per song in each
+  group. Remove each candidate's own contribution from both sums. Weight
+  cosine similarity to the two directions by 0.65 and 0.35 respectively.
+  Use the available direction at full weight if the other is undefined.
+  Freeze the signed result in millionths and the profile digest. Missing
+  index, access, vector or usable evidence yields two nulls. CPU 9 and 10 add
+  `0.20 * max(0, similarity)` for positive matches. Replay reads the
+  snapshot without consulting the index. Raw embeddings stay in PostgreSQL.
+- CPU 10 changes only the ranker. Its seeded uniform draw `u` adds
+  `0.40 * exploration * u` to explicit likes. CPU 9 uses 0.125 and CPU 8
+  uses 0.35. Neutral songs receive
+  `0.60 * exploration * min(8, -log(max(1-u, 1e-12)))` in CPU 10.
+  CPU 8 and 9 use 0.50 for the same curve.
+- For liked songs the raw freshness value above 0.40 can confer up to 0.30
+  extra points simply because of release age. CPU 10 scales this excess by
+  `max(0, 1 - exploration / 0.20)` before applying the 0.50 weight.
+  Lower values and neutral songs retain the original freshness scores.
+  At zero exploration CPU 9 and 10 give identical scores and order.
+  The snapshot and the raw source evidence are unchanged.
+- After enforcing the page caps,
+  the reranker spaces likes across the first 20, favors higher scores within
+  each group and aims for seven different opening artists where possible.
+  CPU 9 and 10 continue spacing likes through the rest of the queue, preserving
+  the chosen set in each segment and the relative rank within each group
+  in the continuation. CPU 8 keeps the old order beyond position 20.
+  Zero exploration disables the draw and both reordering steps.
+
+Retained CPU 1–5 requests keep their original page-based decay, including
+CPU 5 requests captured with schema 7. CPU 6 replays its saved schema 7
+and previous diversity policy. CPU 7 replays schema 8 with its original
+exploration score and order. Verify exact and
+algorithmic replay against the stored request, seed and snapshot. A 1.1.9
+reader cannot recompute schemas 7–11 on rollback. Keep the 1.1.10 reader available
+and leave the stored inputs intact. Group R15 evidence separately by CPU and
+snapshot version. CPU 8 replays both 9 and 10 with identical ranking logic.
+Keep those two selection policies in separate R15 cohorts. CPU 9 and 10
+both use schema 11 with shadow 6 and 7 respectively. Use shadow 5 for
+CPU 8, shadow 4 for CPU 7, shadow 3 for CPU 6
+and shadow 2 for CPU 5. Training eligibility still requires the full evaluation.
+
+## Historical policy v2
+
 The catalogue's `PROVISIONAL` identity is intentional: explicit owner upload creates a resolved
 user-track reference, not a globally reconciled Recording. Do not bulk-promote these identities.
 P11 v1 required ACTIVE and offline LOCAL, which excluded this catalogue entirely.

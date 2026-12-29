@@ -1,18 +1,24 @@
 package app.autplay.application.voice
 
-/** A single foreground session. A wake result can authorize exactly one command. */
-internal class VoiceSeries {
-    private enum class Phase { New, Waiting, Command, Closed }
-    @Volatile private var phase = Phase.New
-    @Volatile private var startedAt = 0L
+internal const val VOICE_SERIES_MS = 30_000L
 
-    // Read-only for the UI, dispatcher and the settings transaction. Only the capture loop advances phases.
+internal fun matchesVoiceWake(text: String, scores: List<Double>): Boolean =
+    text == "слушай плеер" && scores.size == 2 && scores.all { it in .90..1.0 }
+
+/** Cancellation on the UI thread must win over late decoder results on the IO thread. */
+internal class VoiceSeries {
+    private enum class Phase { New, Waiting, Authorized, Command, Closed }
+    private var phase = Phase.New
+    private var startedAt = 0L
+
+    @Synchronized
     fun remaining(now: Long): Long = when (phase) {
-        Phase.New -> 30000L
+        Phase.New -> VOICE_SERIES_MS
         Phase.Closed -> 0L
-        else -> (now - startedAt).let { if (it in 0L..<30000L) 30000L - it else 0L }
+        else -> (now - startedAt).let { if (it in 0L..<VOICE_SERIES_MS) VOICE_SERIES_MS - it else 0L }
     }
 
+    @Synchronized
     fun startWaiting(now: Long): Boolean {
         if (phase == Phase.New) startedAt = now
         if (phase != Phase.New && phase != Phase.Command) return false
@@ -20,19 +26,28 @@ internal class VoiceSeries {
         return open(now)
     }
 
+    @Synchronized
     fun open(now: Long): Boolean {
         if (phase == Phase.New || phase == Phase.Closed) return false
         if (remaining(now) == 0L) close()
         return phase != Phase.Closed
     }
 
+    @Synchronized
     fun acceptFinal(text: String, scores: List<Double>, now: Long): Boolean {
-        if (!open(now) || phase != Phase.Waiting || text != "слушай плеер" ||
-            scores.size != 2 || !scores.all { it in .90..1.0 }) return false
+        if (!open(now) || phase != Phase.Waiting || !matchesVoiceWake(text, scores)) return false
+        phase = Phase.Authorized
+        return true
+    }
+
+    @Synchronized
+    fun startCommand(now: Long): Boolean {
+        if (!open(now) || phase != Phase.Authorized) return false
         phase = Phase.Command
         return true
     }
 
+    @Synchronized
     fun close() { phase = Phase.Closed }
 }
 

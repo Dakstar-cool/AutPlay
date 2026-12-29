@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import patch
 
 from scripts import mood_evaluation_118 as evaluation
+from scripts import mood_evaluation_1110 as moods
 
 type Json = dict[str, Any]
 
@@ -83,6 +84,124 @@ def complete_inputs(count: int) -> tuple[Json, Json, Json, Json]:
                 prediction = model["predictions"][key]
                 prediction[kind] = names if prediction["tags"] else []
     return split, current, votes, prior
+
+
+def mood_inputs(count: int = 8) -> tuple[Json, Json, Json]:
+    split, current, votes, _ = inputs(count)
+    split["min_support"] = 2
+    pattern: tuple[tuple[list[str] | None, int | None, int], ...] = (
+        (["sad", "happy"], 3, 0),
+        (["sad"], 1, 3),
+        (["happy"], 2, 3),
+        ([], 0, 2),
+        (None, 3, 0),
+        (["sad", "happy"], None, 2),
+        (["sad"], 3, 0),
+        (["calm"], 0, 0),
+    )
+    for i, row in enumerate(split["control"]):
+        labels, sad, happy = pattern[i % len(pattern)]
+        key = row["track_id"]
+        row["listener_ids"] = [f"private-{i}-{n}" for n in range(3)]
+        current["predictions"][key] = dict(tags=labels, waves=["sad", "happy"])
+        votes["ratings"][key] = {
+            mood: {
+                listener: None if yes is None else n < yes
+                for n, listener in enumerate(row["listener_ids"])
+            }
+            for mood, yes in (("sad", sad), ("happy", happy))
+        }
+    votes["split_sha256"] = current["split_sha256"] = sha(encode(split))
+    return split, current, votes
+
+
+class Mood1110(unittest.TestCase):
+    def test_blind_majority_and_unanimity_are_distinct_from_waves_and_coverage(self) -> None:
+        docs = tuple(map(encode, mood_inputs(400)))
+        report: Json = moods.evaluate(*docs)
+        self.assertEqual(report, moods.evaluate(*docs))
+        self.assertFalse(report["release_approval"])
+        self.assertEqual(report["control_artists"], 800)
+        self.assertEqual(report["artist_groups"], 400)
+        self.assertEqual(report["missing_analysis"], 50)
+        self.assertEqual(report["empty_predictions"], 50)
+        for prefix in ("opaque-", "private-", "guest-", "source:"):
+            self.assertNotIn(prefix, json.dumps(report))
+        sad = report["categories"]["sad"]
+        happy = report["categories"]["happy"]
+        self.assertEqual((sad["coverage"], happy["coverage"]), (0.5, 3 / 8))
+        self.assertEqual((sad["incomplete_reviews"], happy["incomplete_reviews"]), (50, 0))
+        self.assertEqual((sad["disputed"], happy["disputed"]), (100, 100))
+        self.assertEqual(sad["majority"]["assigned_without_review"], 50)
+        self.assertEqual(sad["majority"]["positive_without_analysis"], 50)
+        for stats, positive, wrong, missed in (
+            (sad["majority"], 100, 50, 50),
+            (happy["majority"], 100, 50, 100),
+            (sad["unanimous"], 100, 0, 0),
+            (happy["unanimous"], 50, 50, 50),
+        ):
+            self.assertEqual((stats["tp"], stats["fp"], stats["fn"]), (positive, wrong, missed))
+            self.assertEqual(stats["precision"], positive / (positive + wrong))
+            self.assertEqual(stats["recall"], positive / (positive + missed))
+            self.assertEqual(stats["insufficient"], [])
+
+    def test_sparse_answers_and_lost_analysis_are_not_negative_votes(self) -> None:
+        split, current, votes = mood_inputs()
+        for row in votes["ratings"].values():
+            row["sad"].popitem()
+        del votes["ratings"]["opaque-1"]
+        del current["predictions"]["opaque-2"]
+        report: Json = moods.evaluate(encode(split), encode(current), encode(votes))
+        sad, happy = (report["categories"][label] for label in moods.MOODS)
+        self.assertEqual(sad["incomplete_reviews"], 8)
+        self.assertIsNone(sad["majority"]["precision"])
+        self.assertIsNone(sad["unanimous"]["recall"])
+        self.assertEqual(sad["majority"]["assigned_without_review"], 4)
+        self.assertEqual(happy["incomplete_reviews"], 1)
+        self.assertEqual(happy["coverage"], 2 / 8)
+        self.assertEqual(happy["majority"]["positive_without_analysis"], 1)
+
+    def test_guest_connections_bound_support_even_through_missing_analysis(self) -> None:
+        split, current, votes = mood_inputs()
+        rows = split["control"]
+        for src, dst in ((0, 4), (4, 1), (1, 6)):
+            rows[dst]["artist_ids"].append(rows[src]["artist_ids"][1])
+        votes["split_sha256"] = current["split_sha256"] = sha(encode(split))
+        report: Json = moods.evaluate(encode(split), encode(current), encode(votes))
+        self.assertEqual((report["artist_groups"], report["largest_group_tracks"]), (5, 4))
+        sad = report["categories"]["sad"]["majority"]
+        self.assertEqual(sad["artist_groups"]["assignments"], 1)
+        self.assertEqual(sad["insufficient"], ["assignments"])
+
+    def test_unblinded_unregistered_or_mixed_inputs_are_rejected_without_ids(self) -> None:
+        for n in range(9):
+            split, current, votes = mood_inputs()
+            row = votes["ratings"]["opaque-0"]["happy"]
+            match n:
+                case 0:
+                    votes["blind"] = False
+                case 1:
+                    row["private-other"] = True
+                case 2:
+                    row["private-0-0"] = 1
+                case 3:
+                    votes["ratings"]["opaque-1001"] = votes["ratings"]["opaque-0"]
+                case 4:
+                    split["control"][0]["artist_ids"].append("guest-1001")
+                case 5:
+                    split["control"][0]["listener_ids"].append("private-1002")
+                case 6:
+                    split["control"][0]["listener_ids"].append("private-extra")
+                case 7:
+                    votes["split_sha256"] = "0" * 64
+                case 8:
+                    current["split_sha256"] = "0" * 64
+            if n in (4, 5, 6):
+                votes["split_sha256"] = current["split_sha256"] = sha(encode(split))
+            with self.subTest(n=n), self.assertRaises(ValueError) as err:
+                moods.evaluate(encode(split), encode(current), encode(votes))
+            for prefix in ("opaque-", "private-", "guest-"):
+                self.assertNotIn(prefix, str(err.exception))
 
 
 class Compare118(unittest.TestCase):

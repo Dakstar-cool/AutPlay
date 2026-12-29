@@ -42,6 +42,15 @@ data class MomentEntry(
 
 data class MomentRow(@Embedded val entry: MomentEntry, val ref: String?)
 
+data class MomentSummary(
+    @Embedded val playlist: MomentPlaylist,
+    val clipCount: Int,
+    val durationMs: Long,
+    val artworkRef: String?,
+)
+
+data class MomentDetail(@Embedded val row: MomentRow, val trackTitle: String?, val artist: String?)
+
 // A local import may have a different recording key on a second device. Its stored digest
 // finds a candidate only. Playback rechecks the bytes before it applies the stored range.
 // Keep this selection identical in the playlist, queue and M03 projections.
@@ -65,6 +74,32 @@ private const val MOMENT_ROWS = """
 
 @Dao
 interface MomentDao {
+    // Keep empty lists and unresolved entries. Rest is a playback policy, not audio.
+    @Query("""
+        SELECT p.*, count(m.id) AS clipCount, coalesce(sum(m.endMs - m.startMs), 0) AS durationMs,
+            (SELECT $MOMENT_TRACK_REF FROM moment_entry e
+             WHERE e.profile=p.profile AND e.playlistId=p.id AND NOT e.deleted
+             ORDER BY e.position,e.id LIMIT 1) AS artworkRef
+        FROM moment_playlist p LEFT JOIN moment_entry m
+            ON m.profile=p.profile AND m.playlistId=p.id AND NOT m.deleted
+        WHERE p.profile=:profile AND NOT p.deleted
+        GROUP BY p.profile,p.id ORDER BY p.updatedAt DESC,p.id
+    """)
+    fun summaries(profile: String): Flow<List<MomentSummary>>
+
+    // Deleted sources may still supply a label, never a playable reference.
+    @Query("""
+        SELECT m.*, coalesce(t.raw_title, CASE WHEN m.ref IS NULL AND m.title IS NULL THEN
+            (SELECT r.raw_title FROM user_track_ref r
+             WHERE r.server_profile_id=m.profile AND r.deleted_at_ms IS NOT NULL AND m.trackKey IN
+                 (r.server_recording_id,r.server_user_track_ref_id,r.local_recording_id,r.local_user_track_ref_id)
+             ORDER BY r.deleted_at_ms DESC,r.local_user_track_ref_id LIMIT 1)
+            END) AS trackTitle, t.raw_artist AS artist FROM ($MOMENT_ROWS) m
+        LEFT JOIN user_track_ref t ON t.local_user_track_ref_id=m.ref AND t.server_profile_id=m.profile
+        ORDER BY m.position,m.id
+    """)
+    fun details(profile: String, playlist: String): Flow<List<MomentDetail>>
+
     @Query("SELECT * FROM moment_playlist WHERE profile=:profile AND NOT deleted ORDER BY updatedAt DESC,id")
     fun lists(profile: String): Flow<List<MomentPlaylist>>
     @Query("SELECT * FROM moment_playlist WHERE profile=:profile AND id=:id")

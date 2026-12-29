@@ -1023,7 +1023,7 @@ def build_sync_service(settings: ApiSettings, engine: Engine) -> SyncService:
 def build_recommendation_service(
     engine: Engine, settings: ApiSettings | None = None
 ) -> RecommendationService:
-    """Assemble the CPU-only P11 graph without embeddings or model dependencies."""
+    """Assemble CPU ranking with optional precomputed owner audio evidence."""
     sessions = sessionmaker(engine, class_=Session, expire_on_commit=False)
     capture = None
     if settings is not None and settings.native_recommendation_capture_enabled:
@@ -1041,12 +1041,12 @@ def build_recommendation_service(
             ),
         )
     runtime = SqlAlchemyRecommendationRuntime(
-        sessions, native_capture=capture, snapshot_policy_version="6"
+        sessions, native_capture=capture, snapshot_policy_version="11"
     )
     return RecommendationService(
         snapshots=runtime,
         traces=runtime,
-        registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition("5")),
+        registry=StaticRecommendationVersionRegistry(baseline_pipeline_definition("10")),
         ids=Uuid7Generator().new,
         clock=SystemClock().now,
         packs=SqlAlchemyOfflinePackRepository(runtime),

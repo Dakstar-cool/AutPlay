@@ -5,28 +5,31 @@ import androidx.room3.withWriteTransaction
 import app.autplay.application.playback.NewPlaybackQueueEntry
 import app.autplay.application.playback.OrdinaryQueueReplacementGuard
 import app.autplay.application.playback.PlaybackPersistenceRepository
-import app.autplay.application.server.ServerFeatureHttpException
 import app.autplay.application.server.ServerRecommendationResult
 import app.autplay.application.sync.ClientEventBinding
 import app.autplay.application.sync.SyncBindingInitializer
 import app.autplay.data.local.AutPlayDatabase
+import app.autplay.data.local.dao.LocalRecommendationCandidateRow
 import app.autplay.data.local.dao.WaveRecordingRow
 import app.autplay.data.security.BindingAuthorityWriteGate
-import app.autplay.data.security.SessionRequiredException
 import app.autplay.domain.LocalId
-import java.io.IOException
+import app.autplay.domain.DeviceId
+import app.autplay.domain.ServerProfileId
+import app.autplay.domain.UserId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** One personal queue, whether the P11 order arrived just now or in an offline pack. */
-internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
+internal class PersonalWaveQueue(
+    private val database: AutPlayDatabase,
+    private val stillConnected: () -> Boolean = { true },
+) {
     private class Preparation(val owner: ClientEventBinding, val wave: PersonalWaveSession) {
         val created = android.os.SystemClock.elapsedRealtime()
-        val result = CompletableDeferred<ServerRecommendationResult?>()
+        val result = CompletableDeferred<PersonalWaveFetch>()
     }
 
     private var pending: Preparation? = null
@@ -45,9 +48,9 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         val slot = Preparation(binding, newSession(binding.serverProfileId.value))
         synchronized(this) { pending = slot }
         try {
-            val result = fetchAvailable { fetch(binding, slot.wave) } ?: return
-            val order = remoteOrder(result)
+            val result = PersonalWaveFetch.load { fetch(binding, slot.wave) }
             slot.result.complete(result)
+            val order = remoteOrder(result.response ?: return)
             if (order.items.isNotEmpty()) {
                 // A fresh installation can receive its server ranking before the first library sync.
                 val tracks = database.syncDao().observeCursor(binding.serverProfileId.value).map { cursor ->
@@ -63,7 +66,7 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
             kotlinx.coroutines.awaitCancellation()
         } finally {
             synchronized(this) { if (pending === slot) pending = null }
-            slot.result.complete(null)
+            slot.result.complete(PersonalWaveFetch.local)
         }
     }
 
@@ -73,25 +76,33 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         online: Boolean,
         stillActive: () -> Boolean,
         mix: HomeWheelMix? = null,
+        unfamiliarOnly: Boolean = false,
         fetch: suspend (ClientEventBinding, PersonalWaveSession) -> ServerRecommendationResult,
     ): LocalId? {
+        require(!unfamiliarOnly || mix == null)
         val profile = binding?.serverProfileId?.value
         if (mix?.packId != null && binding == null) return null
-        val current = if (mix == null) newSession(profile) else PersonalWaveSession.start("GENERAL", genre = mix.genre)
+        val current = when {
+            unfamiliarOnly -> PersonalWaveSession.start("GENERAL", unfamiliarOnly = true)
+            mix != null -> PersonalWaveSession.start("GENERAL", genre = mix.genre)
+            else -> newSession(profile)
+        }
         val slot = if (mix != null) null else synchronized(this) {
             pending.also { pending = null }?.takeIf {
-                online && it.owner == binding && it.wave.mode == current.mode &&
+                online && it.owner == binding && it.wave.mode == current.mode && !unfamiliarOnly &&
                     it.wave.date == current.date && it.wave.hour == current.hour &&
                     android.os.SystemClock.elapsedRealtime() - it.created < 120_000
             }
         }
         val wave = slot?.wave ?: current
-        val remote = when {
-            mix != null -> null
+        val result = when {
+            mix != null -> PersonalWaveFetch.local
             slot != null -> slot.result.await()
-            online && binding != null -> fetchAvailable { fetch(binding, wave) }
-            else -> null
+            online && binding != null -> PersonalWaveFetch.load { fetch(binding, wave) }
+            else -> PersonalWaveFetch.local
         }
+        // An ordinary pack or a library sample cannot prove a QA167 match.
+        check(!unfamiliarOnly || result.response != null) { "UNFAMILIAR_WAVE_UNAVAILABLE" }
         return BindingAuthorityWriteGate.serialized {
             check(stillActive()) { "WAVE_OWNER_CHANGED" }
             database.withWriteTransaction {
@@ -102,75 +113,106 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 }
                 val now = System.currentTimeMillis()
                 val playlistWeights = if (mix != null)
-                    PlaylistWaveWeights.load(database, profile ?: "legacy-unscoped") else null
-                val remoteRanking = remote?.let(::remoteOrder)
+                    PlaylistWaveWeights.load(database, profile ?: "legacy-unscoped", binding = journalBinding) else null
+                val connected = online && binding != null && stillConnected()
+                val vault = result.useVault(connected)
+                val remoteRanking = result.response?.let(::remoteOrder)
                 val remoteEntries = if (binding != null && remoteRanking != null) {
-                    rankedEntries(binding, wave, remoteRanking, online, now)
+                    rankedEntries(binding, wave, remoteRanking, vault, now)
                 } else emptyList()
+                if (unfamiliarOnly && remoteEntries.isEmpty()) return@withWriteTransaction null
                 val cached = if (binding != null && remoteEntries.isEmpty() && (mix == null || mix.packId != null)) {
                     cachedOrder(binding, now)
                 } else null
+                // Without a fresh ranking, admit confirmed library audio only. The client
+                // must still resolve and authorize each stream when playback starts.
+                val recover = wave.isGeneral && vault && remoteEntries.isEmpty()
+                val owner = profile ?: "legacy-unscoped"
+                suspend fun sample() = database.libraryDao().playbackCandidates(
+                    owner, vaultAvailable = vault, limit = 200, randomOrder = vault,
+                    includeSyncedCatalog = vault && remoteRanking != null, balanceArtists = true, requireWaveAudio = true,
+                )
                 val recommended = remoteEntries.ifEmpty {
                     if (binding != null && cached != null && (mix == null || cached.pack?.value == mix.packId)) {
-                        rankedEntries(binding, wave, cached, false, now, mix, weights = playlistWeights)
+                        rankedEntries(binding, wave, cached, false, now, mix, weights = playlistWeights,
+                            supplement = if (recover) sample() else emptyList())
                     } else emptyList()
                 }
                 val selected = if (mix != null && recommended.size < HomeWheelRanking.MIN_MIX_TRACKS) {
                     val available = if (mix.packId == null) mix.trackIds else mix.libraryFallbackIds
-                    libraryMixEntries(profile, binding, online, mix.genre, available, now, playlistWeights)
+                    libraryMixEntries(profile, binding, connected, mix, available, now, playlistWeights)
                         .takeIf { it.size >= HomeWheelRanking.MIN_MIX_TRACKS } ?: return@withWriteTransaction null
                 } else recommended
-                val entries = selected.ifEmpty {
-                    val owner = profile ?: "legacy-unscoped"
-                    val library = database.libraryDao()
-                    // A successful ranking without playable matches can still leave streamable account tracks.
-                    // The playback resolver checks current Vault access for each selected ref.
-                    val allowSyncedCatalog = online && remote != null
-                    val sampled = library.playbackCandidates(
-                        owner, vaultAvailable = allowSyncedCatalog, limit = 200,
-                        randomOrder = remote != null,
-                        includeSyncedCatalog = allowSyncedCatalog, balanceArtists = true, requireWaveAudio = true,
-                    )
+                val chosen = selected.ifEmpty {
+                    val sampled = sample()
                     val ranking = remoteRanking ?: cached
                     database.eligibleRecordings(owner, database.preferCollections(binding?.userId?.value ?: database.portableAccountDao().scope(owner)?.accountId ?: owner, owner, sampled), now, wave = true,
                         confirmedVariationRecordings = ranking?.confirmedVariations.orEmpty(),
                         lessFrequentRecordings = ranking?.lessFrequent.orEmpty(), balanceArtists = true,
-                        generalWave = wave.isGeneral).map {
-                        NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true)
-                    }
+                        generalWave = wave.isGeneral).map(::fallbackEntry)
                 }
+                // Recheck Sona at the first refill instead of saving up to 200 provisional songs.
+                val entries = if (recover) chosen.take(WAVE_PREVIEW_SIZE) else chosen
                 if (entries.isEmpty()) return@withWriteTransaction null
                 check(stillActive()) { "WAVE_OWNER_CHANGED" }
                 PlaybackPersistenceRepository(database).activateQueue(
                     wave.id, entries, "USER", wave.queueContext(journalBinding), profile, wave.mode, now,
-                    ordinaryReplacementGuard = replacement,
+                    ordinaryReplacementGuard = replacement, wavePath = mix?.let { WavePath.start(it).encoded },
                 )
                 if (mix != null && playlistWeights != null) {
                     WaveQuestions.schedule(database, profile ?: "legacy-unscoped", wave.id.value,
                         mix.genre, entries, playlistWeights)
                 }
+                // Queue writes suspend. A newer manual choice must still roll back this whole transaction.
+                check(stillActive()) { "WAVE_OWNER_CHANGED" }
                 wave.id
             }
         }
     }
 
+    private fun fallbackEntry(ref: String) =
+        NewPlaybackQueueEntry(LocalId.random(), LocalId(ref), "WAVE", "LOCAL_THEN_VAULT", automatic = true)
+
     private suspend fun libraryMixEntries(
-        profileId: String?, binding: ClientEventBinding?, online: Boolean, genre: String,
+        profileId: String?, binding: ClientEventBinding?, online: Boolean, mix: HomeWheelMix,
         trackIds: Set<String>, now: Long, weights: PlaylistWaveWeights?,
     ): List<NewPlaybackQueueEntry> {
         if (trackIds.size < HomeWheelRanking.MIN_MIX_TRACKS) return emptyList()
+        val genre = mix.genre
         val profile = profileId ?: "legacy-unscoped"
         val library = database.libraryDao()
-        val candidates = library.playbackCandidates(
-            profile, binding != null && online, trackIds.size, balanceArtists = true, requireWaveAudio = true,
-            onlyTrackIds = trackIds.toList(), includePlaylist = true,
-        )
-        val matching = database.wheelSelection(profile, genre, candidates, weights)
         val account = binding?.userId?.value ?: database.portableAccountDao().scope(profile)?.accountId ?: profile
-        val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
-        val ranked = database.rankActivityTracks(profile, genre, matching.order(preferred), now)
-        return database.eligibleRecordings(profile, ranked, now, wave = true, balanceArtists = true)
-            .map { NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true) }
+        // A wheel entry is a snapshot. Recheck after late exclusions or a lost source
+        // before replacing the current queue. Direct, non-catalogue playback has no time gate.
+        val pool = if (trackIds.size > HomeWheelRanking.INITIAL_MIX_SIZE) trackIds.shuffled() else trackIds.toList()
+        val candidates = mutableListOf<String>()
+        var limit = HomeWheelRanking.INITIAL_MIX_SIZE
+        var offset = 0
+        while (offset < pool.size) {
+            val end = minOf(limit, pool.size)
+            for (refs in pool.subList(offset, end).chunked(200)) {
+                candidates += library.playbackCandidates(
+                    profile, binding != null && online, refs.size, balanceArtists = true, requireWaveAudio = true,
+                    onlyTrackIds = refs, includePlaylist = true,
+                    confirmedPlaylistIds = weights?.confirmedPlaylists(refs).orEmpty(),
+                )
+            }
+            val matching = database.wheelSelection(profile, genre, candidates, weights)
+            val preferred = database.preferCollections(account, profile, candidates.filter(matching::contains))
+            val ranked = database.rankActivityTracks(profile, genre, matching.order(preferred), now)
+            val rows = if (ranked.size > 200) ranked.chunked(200).flatMap { library.waveRecordings(profile, it) } else null
+            val selected = database.eligibleRecordings(profile, ranked, now, wave = true, balanceArtists = true, preloaded = rows)
+                .take(PlaybackPersistenceRepository.MAX_QUEUE_ENTRIES)
+            if (selected.size >= HomeWheelRanking.MIN_MIX_TRACKS &&
+                (!mix.isAvailable || matching.hasMinimumDuration(database, profile, genre, selected, weights))) {
+                return selected.map {
+                    NewPlaybackQueueEntry(LocalId.random(), LocalId(it), "WAVE", "LOCAL_THEN_VAULT", automatic = true)
+                }
+            }
+            offset = end
+            limit *= 2
+        }
+        return emptyList()
     }
 
     suspend fun startShared(
@@ -246,6 +288,29 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
                 order.confirmedVariations, order.lessFrequent)
         }
 
+    internal data class WheelPack(
+        val packId: String,
+        val expiresAtMs: Long,
+        val playableRefs: Set<String>,
+        val confirmedVariations: Set<String>,
+        val lessFrequent: Set<String>,
+        val topRankedRefs: Set<String>,
+    )
+
+    /** A Home card may survive a pack refresh or loss of local audio. Use the same
+     * fresh pack and device-only selection as start(), without creating a queue. */
+    internal suspend fun wheelPack(feed: HomeFeed, now: Long): WheelPack? {
+        val id = feed.packId ?: return null
+        if (feed.isStaleFallback || feed.recommendationSections.isEmpty()) return null
+        val binding = ClientEventBinding(UserId(feed.ownerUserId), DeviceId(feed.ownerDeviceId), ServerProfileId(feed.ownerProfileId))
+        val order = cachedOrder(binding, now)?.takeIf { it.pack?.value == id } ?: return null
+        val candidates = rankedCandidates(binding, order, vaultAvailable = false, now = now)
+        val top = order.topRecordings()
+        return WheelPack(id, requireNotNull(order.expiresAtMs), candidates.mapTo(hashSetOf()) { it.localUserTrackRefId },
+            order.confirmedVariations, order.lessFrequent,
+            candidates.filter { it.recordingId in top }.mapTo(hashSetOf()) { it.localUserTrackRefId })
+    }
+
     private suspend fun cachedOrder(binding: ClientEventBinding, now: Long): WaveOrder? {
         val packs = database.recommendationPackDao().latest(binding.serverProfileId.value, binding.userId.value, 8)
         for (row in packs) {
@@ -258,9 +323,22 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
             return WaveOrder(LocalId(pack.recommendationRequestId), LocalId(pack.offlinePackId),
                 pack.items.sortedBy { it.packPosition }.map {
                     WaveItem(LocalId(it.recordingId), it.sourceRank, it.section, LIKED_ORIGINAL_VERSION in it.reasonCodes, useSkipHints && "FREQUENT_WAVE_SKIPS" in it.reasonCodes)
-                })
+                }, expiresAtMs = pack.expiresAtMs)
         }
         return null
+    }
+
+    private suspend fun rankedCandidates(
+        binding: ClientEventBinding, order: WaveOrder, vaultAvailable: Boolean, now: Long,
+    ): List<LocalRecommendationCandidateRow> {
+        require(order.items.all { it.rank in 1..100 && SECTION.matches(it.section) })
+        require(order.items.distinctBy { it.recording }.size == order.items.size)
+        require(order.items.distinctBy { it.rank }.size == order.items.size)
+        return database.recommendationPackDao().localCandidates(
+            binding.serverProfileId.value, binding.userId.value, order.items.map { it.recording.value }, 200,
+            requireDeviceAudio = true, now = now,
+        ).filter { (it.isLocallyAvailable || (vaultAvailable && it.hasVaultCandidate)) &&
+            !it.excludedFromTaste && it.preference != "DISLIKED" }
     }
 
     private suspend fun rankedEntries(
@@ -269,19 +347,20 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
         queued: List<WaveRecordingRow> = emptyList(),
         queueSize: Int = 0,
         weights: PlaylistWaveWeights? = null,
+        supplement: List<String> = emptyList(),
     ): List<NewPlaybackQueueEntry> {
-        require(order.items.all { it.rank in 1..100 && SECTION.matches(it.section) })
-        require(order.items.distinctBy { it.recording }.size == order.items.size)
-        require(order.items.distinctBy { it.rank }.size == order.items.size)
-        val candidates = database.recommendationPackDao().localCandidates(
-            binding.serverProfileId.value, binding.userId.value, order.items.map { it.recording.value }, 200,
-            requireDeviceAudio = true, now = now,
-        ).filter { (it.isLocallyAvailable || (vaultAvailable && it.hasVaultCandidate)) &&
-            !it.excludedFromTaste && it.preference != "DISLIKED" }
+        val playable = rankedCandidates(binding, order, vaultAvailable, now)
+        val candidates = if (wave.unfamiliarOnly && playable.isNotEmpty()) {
+            val known = database.recommendationPackDao().knownRecordings(
+                binding.serverProfileId.value, playable.map { it.recordingId }.distinct(),
+            ).toHashSet()
+            playable.filterNot { it.recordingId in known }
+        } else playable
         val genreRefs = wave.genre?.let { genre ->
             val refs = candidates.map { row -> row.localUserTrackRefId }
                 .filter { mix == null || it in mix.trackIds }
-            database.wheelSelection(binding.serverProfileId.value, genre, refs, weights)
+            val personal = weights ?: PlaylistWaveWeights.load(database, binding.serverProfileId.value, binding = binding)
+            database.wheelSelection(binding.serverProfileId.value, genre, refs, personal)
         }
         val byRecording = candidates.filter { genreRefs == null || genreRefs.contains(it.localUserTrackRefId) }
             .groupBy { it.recordingId }
@@ -289,19 +368,25 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
             byRecording[item.recording.value].orEmpty().sortedByDescending { it.isLocallyAvailable }
                 .map { it.localUserTrackRefId to item }
         }.toMap()
-        val preferred = database.preferCollections(binding.userId.value, binding.serverProfileId.value, ranked.keys.toList())
-        val topRecordings = order.items.sortedBy { it.rank }.take((order.items.size + 4) / 5)
-            .mapTo(hashSetOf()) { it.recording }
-        val topRankedRefs = ranked.filterValues { it.recording in topRecordings }.keys
+        val preferred = database.preferCollections(binding.userId.value, binding.serverProfileId.value,
+            (ranked.keys + supplement).toList())
+        val topRecordings = order.topRecordings()
+        val topRankedRefs = ranked.filterValues { it.recording.value in topRecordings }.keys
         val activityOrder = database.rankActivityTracks(binding.serverProfileId.value, wave.genre,
             genreRefs?.order(preferred) ?: preferred, now)
         val eligible = database.eligibleRecordings(binding.serverProfileId.value, activityOrder, now, wave = true,
             confirmedVariationRecordings = order.confirmedVariations, lessFrequentRecordings = order.lessFrequent,
             queued = queued, queueSize = queueSize, topRankedRefs = topRankedRefs,
-            generalWave = wave.isGeneral)
+            generalWave = wave.isGeneral, balanceArtists = supplement.isNotEmpty())
+        if (mix?.isAvailable == true && genreRefs != null &&
+            !genreRefs.hasMinimumDuration(database, binding.serverProfileId.value, mix.genre, eligible, weights)) return emptyList()
         return buildList {
             for (ref in eligible) {
-                val item = ranked.getValue(ref)
+                val item = ranked[ref]
+                if (item == null) {
+                    add(fallbackEntry(ref))
+                    continue
+                }
                 val position = size + 1
                 val attribution = buildJsonObject {
                     put("recommendation_request_id", order.request.value)
@@ -322,33 +407,14 @@ internal class PersonalWaveQueue(private val database: AutPlayDatabase) {
     }
 
     private data class WaveItem(val recording: LocalId, val rank: Int, val section: String, val confirmedVariation: Boolean, val frequentWaveSkips: Boolean)
-    private data class WaveOrder(val request: LocalId, val pack: LocalId?, val items: List<WaveItem>) {
+    private data class WaveOrder(val request: LocalId, val pack: LocalId?, val items: List<WaveItem>, val expiresAtMs: Long? = null) {
+        fun topRecordings() = items.sortedBy { it.rank }.take((items.size + 4) / 5)
+            .mapTo(hashSetOf()) { it.recording.value }
         val lessFrequent = items.filter { it.frequentWaveSkips }.mapTo(mutableSetOf()) { it.recording.value }
         val confirmedVariations = items.filter { it.confirmedVariation }.mapTo(mutableSetOf()) { it.recording.value }
     }
 
     companion object {
         private val SECTION = Regex("[a-z][a-z0-9_]{0,99}")
-
-        suspend fun fetchContinuation(fetch: suspend () -> ServerRecommendationResult): ServerRecommendationResult? =
-            fetchAvailable(continuation = true, fetch = fetch)
-
-        private suspend fun fetchAvailable(
-            continuation: Boolean = false,
-            fetch: suspend () -> ServerRecommendationResult,
-        ): ServerRecommendationResult? = try {
-            withTimeoutOrNull(4_000) { fetch() }
-        } catch (_: IOException) {
-            null
-        } catch (_: SessionRequiredException) {
-            // Offline packs and local audio remain scoped to the current device binding.
-            null
-        } catch (error: ServerFeatureHttpException) {
-            if (continuation || error.status == 429 || error.status in 500..599) null else throw error
-        } catch (error: IllegalArgumentException) {
-            if (continuation) null else throw error
-        } catch (error: IllegalStateException) {
-            if (continuation && error.message == "SERVER_PROFILE_NOT_ACTIVE") null else throw error
-        }
     }
 }

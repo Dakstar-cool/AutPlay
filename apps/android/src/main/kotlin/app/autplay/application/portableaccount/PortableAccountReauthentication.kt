@@ -22,18 +22,14 @@ internal fun verifyLifecycleAuthorization(document: PortableAccountDocument, set
     require(challenge.string("account_id") == document.accountId && challenge.string("operation_id") == operationId &&
         challenge.string("action") == (if (action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE) "REVOKE_DEVICE" else action.name))
     val binding = requireNotNull(settings.m5Binding)
-    if (action == RuntimeLifecycleAction.DISCONNECT_LOCAL) {
-        require(challenge.string("binding_commit_id") == binding.bindingCommitId &&
-            challenge.string("server_profile_id") == settings.activeServerProfileId?.value &&
-            challenge.string("session_family_id") == binding.sessionFamilyId)
-    } else {
-        require(challenge.string("server_instance_id") == binding.serverInstanceId &&
-            challenge.string("actor_device_id") == settings.deviceId?.value &&
-            challenge.string("actor_session_id") == binding.sessionId &&
-            challenge.number("identity_epoch") == binding.identityEpoch &&
-            challenge.string("identity_thumbprint_sha256") == binding.identityThumbprintSha256)
+    require(challenge.string("server_instance_id") == binding.serverInstanceId &&
+        challenge.string("actor_device_id") == settings.deviceId?.value &&
+        challenge.string("actor_session_id") == binding.sessionId &&
+        challenge.number("identity_epoch") == binding.identityEpoch &&
+        challenge.string("identity_thumbprint_sha256") == binding.identityThumbprintSha256)
+    if (action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE) {
+        require(challenge.string("target_device_id") == (otherDevice ?: settings.deviceId).value)
     }
-    if (action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE) require(challenge.string("target_device_id") == (otherDevice ?: settings.deviceId)?.value)
     val expiry = Instant.parse(challenge.string("expires_at"))
     require(expiry.isAfter(Instant.now()) && expiry.isBefore(Instant.now().plusSeconds(180)))
     val public = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(document.publicKeySpki))

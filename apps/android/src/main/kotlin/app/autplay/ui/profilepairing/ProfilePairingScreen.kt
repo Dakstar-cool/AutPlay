@@ -1,5 +1,7 @@
 package app.autplay.ui.profilepairing
 
+import androidx.annotation.DrawableRes
+import androidx.annotation.StringRes
 import app.autplay.R
 import app.autplay.application.accountrecovery.AccountDeletionSourceState
 import app.autplay.application.accountrecovery.AccountRecoveryRecipientState
@@ -24,8 +26,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -35,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -85,6 +90,7 @@ internal data class ProfilePairingUiState(
     val accountRecovery: AccountRecoveryUiState? = null,
     val accountDeletion: AccountDeletionUiState? = null,
     val connectionIssue: app.autplay.application.profilepairing.PairingConnectionIssue? = null,
+    val unreachableServerOrigin: String? = null,
 )
 
 internal data class PublicAccountTrustPresentation(
@@ -155,7 +161,27 @@ internal data class InvitationManagementUiState(
 }
 
 internal enum class ExistingLocalDataChoice { KEEP_ON_PHONE, REVIEW_AND_CONNECT, CANCEL }
-internal enum class ProfileRemoteAction { LOGOUT_CURRENT, LOGOUT_ALL, REVOKE_CURRENT_DEVICE, DISCONNECT_LOCAL }
+internal enum class ProfileRemoteAction(
+    @StringRes val title: Int,
+    @StringRes val summary: Int,
+    @DrawableRes val icon: Int,
+    @StringRes val confirmTitle: Int,
+    @StringRes val confirmBody: Int,
+    @StringRes val confirmButton: Int,
+) {
+    LOGOUT_CURRENT(
+        R.string.account_sign_out, R.string.account_sign_out_server, R.drawable.ic_access_exit,
+        R.string.profile_confirm_logout_title, R.string.profile_confirm_logout_body, R.string.device_access_confirm_logout,
+    ),
+    LOGOUT_ALL(
+        R.string.profile_logout_all, R.string.device_access_logout_all, R.drawable.ic_autplay_devices,
+        R.string.profile_confirm_logout_all_title, R.string.profile_confirm_logout_all_body, R.string.device_access_confirm_logout_all,
+    ),
+    REVOKE_CURRENT_DEVICE(
+        R.string.profile_revoke_device, R.string.device_access_revoke, R.drawable.ic_access_revoke,
+        R.string.profile_confirm_revoke_title, R.string.profile_confirm_revoke_body, R.string.device_access_confirm_unlink,
+    ),
+}
 
 /** UI callbacks only; they may start application-owned work but Compose never performs I/O itself. */
 internal data class ProfilePairingActions(
@@ -207,7 +233,9 @@ internal fun ProfilePairingScreen(
     // An enrollment bearer is deliberately not saveable: process recreation must require a fresh entry.
     var invitation by remember { mutableStateOf("") }
     var publicInvitationDocument by remember { mutableStateOf("") }
-    var pendingConfirmation by remember(state.accountLabel, state.deviceLabel, state.pairing) { mutableStateOf<ProfileRemoteAction?>(null) }
+    var pendingConfirmation by remember(state.accountLabel, state.deviceLabel, state.pairing, state.portableAccount?.status?.publicId) {
+        mutableStateOf<ProfileRemoteAction?>(null)
+    }
     val publicFirstBindReserved = publicRegistrationBlocksOrdinaryFirstBind(
         state.publicAccountRegistration,
     ) || selfPairingBlocksFirstBind(state.selfPairing) || accountRecoveryBlocksFirstBind(state.accountRecovery) ||
@@ -217,18 +245,72 @@ internal fun ProfilePairingScreen(
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(if (showHero || state.pairing is PairingState.Connected) 16.dp else 12.dp),
     ) {
-        if (showHero) PersonalServerHero(state)
-        state.portableAccount?.let { account -> PortableAccountCard(account, actions.portableAccount) }
-        state.selfPairing?.let { SelfPairingCard(it, actions.selfPairing) }
+        val pending = state.portableAccount?.status?.pendingEnrollment == true
+        if (showHero && !pending) PersonalServerHero(state)
+        state.portableAccount?.let { account ->
+            // Reopen a previously collapsed section when a pending request is discovered.
+            key(pending, (state.pairing as? PairingState.Connected)?.snapshot?.bindingCommitId) {
+                PortableAccountCard(
+                    account, actions.portableAccount, compact = !showHero,
+                    serverAccountLabel = state.accountLabel,
+                    signOutOrigin = when (val pairing = state.pairing) {
+                        is PairingState.Connected -> pairing.snapshot.apiOrigin
+                        is PairingState.Blocked -> state.unreachableServerOrigin
+                            ?.takeIf { pairing.code == PairingFailure.SERVER_UNAVAILABLE }
+                        else -> null
+                    },
+                    signOutPending = state.pendingRemoteAction != null ||
+                        state.admission?.admission is AdmissionState.Exchanging ||
+                        state.pairing is PairingState.ExchangingInvitation,
+                    endSession = if (account.bound && state.pairing is PairingState.Connected) {
+                        { login, password -> actions.confirmRemoteAction(ProfileRemoteAction.LOGOUT_CURRENT, login, password) }
+                    } else null,
+                )
+            }
+        }
+        // Only the saved request can resolve this attempt. Ordinary discovery and its Retry
+        // would either be rejected by the first-bind gate or leave the request unresolved.
+        if (pending) return@Column
+        state.selfPairing?.let { phones ->
+            if (!showHero && phones.canScan != phones.canAddPhone &&
+                phones.source == SelfPairingSourceState.Idle && phones.recipient == SelfPairingRecipientState.Idle
+            ) {
+                PhoneQrAction(
+                    scan = phones.canScan,
+                    onClick = if (phones.canScan) actions.selfPairing.scan else actions.selfPairing.start,
+                )
+            } else SelfPairingCard(phones, actions.selfPairing)
+        }
+        val deviceInvitation = state.invitationManagement?.takeIf { it.canCreate }
+        val besidePhone = !showHero && state.selfPairing?.canAddPhone == true
+        if (besidePhone && deviceInvitation != null) InvitationManagement(deviceInvitation, actions, compact = true)
         state.accountRecovery?.let { AccountRecoveryCard(it, actions.accountRecovery) }
         state.accountDeletion?.let { AccountDeletionCard(it, actions.accountDeletion) }
+        val connected = state.pairing is PairingState.Connected
         if (!publicFirstBindReserved) app.autplay.ui.PreferenceSection(
-            title = stringResource(if (state.pairing is PairingState.Connected) R.string.profile_personal_server else R.string.profile_connect_optional),
-            icon = AutPlayIcon.Server,
-            summary = stringResource(if (state.pairing is PairingState.Connected) R.string.profile_account_devices_summary else R.string.profile_connect_optional_summary),
-            initiallyExpanded = showHero || state.pairing !in listOf(PairingState.NotConnected, PairingState.Cancelled),
+            title = stringResource(when {
+                connected -> R.string.profile_connected_devices
+                showHero -> R.string.profile_connect_optional
+                else -> R.string.server_connection_section
+            }),
+            icon = if (connected) AutPlayIcon.Devices else AutPlayIcon.Server,
+            summary = when (state.pairing) {
+                is PairingState.Connected -> if (state.pendingSyncCount > 0)
+                    stringResource(R.string.profile_connection_sync_pending) else null
+                PairingState.NotConnected, PairingState.Cancelled -> stringResource(R.string.profile_connect_optional_summary)
+                else -> null
+            },
+            initiallyExpanded = showHero || connected,
+            forceExpanded = when (state.pairing) {
+                PairingState.NotConnected, PairingState.Cancelled -> false
+                is PairingState.Connected -> state.pendingRemoteAction != null || state.syncAttentionCount > 0
+                else -> true
+            } || when (state.admission?.admission) {
+                null, AdmissionState.RequestReady, AdmissionState.Connected, AdmissionState.Cancelled -> false
+                else -> true
+            },
         ) {
             if (!selfPairingBlocksFirstBind(state.selfPairing) && !accountRecoveryBlocksFirstBind(state.accountRecovery) &&
                 !accountDeletionBlocksFirstBind(state.accountDeletion)) when (val pairing = state.pairing) {
@@ -237,24 +319,16 @@ internal fun ProfilePairingScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            stringResource(R.string.profile_server_origin),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            stringResource(R.string.profile_server_origin_hint),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = AutPlayTokens.colors.mutedText,
-                        )
                         OutlinedButton(
                             onClick = actions.scanServerQr,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-                        ) { Text(stringResource(R.string.profile_scan_server_qr)) }
+                        ) { QrActionLabel(R.string.profile_scan_server_qr) }
                         OutlinedTextField(
                             value = origin,
                             onValueChange = { origin = it.take(2048) },
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text(stringResource(R.string.profile_server_origin)) },
+                            supportingText = { Text(stringResource(R.string.profile_server_origin_hint)) },
                             singleLine = true,
                         )
                         Button(
@@ -265,7 +339,7 @@ internal fun ProfilePairingScreen(
                                 .heightIn(min = 52.dp)
                                 .semantics { role = Role.Button },
                         ) { Text(stringResource(R.string.profile_check_server)) }
-                        Text(
+                        if (showHero) Text(
                             stringResource(R.string.profile_local_body),
                             style = MaterialTheme.typography.bodySmall,
                             color = AutPlayTokens.colors.mutedText,
@@ -301,6 +375,7 @@ internal fun ProfilePairingScreen(
                     state = state,
                     actions = actions,
                     remoteActionPending = state.pendingRemoteAction,
+                    compact = !showHero,
                     requestConfirmation = { pendingConfirmation = it },
                 )
                 is PairingState.Blocked -> {
@@ -310,7 +385,19 @@ internal fun ProfilePairingScreen(
                     else PairingConnectionDiagnostic(diagnostic)
                     Text(stringResource(R.string.profile_local_data_preserved))
                     Button(onClick = actions.retry) { Text(stringResource(R.string.profile_retry)) }
-                    OutlinedButton(onClick = actions.cancelPairing) { Text(stringResource(R.string.profile_cancel)) }
+                    val origin = state.unreachableServerOrigin
+                    val account = state.portableAccount?.takeIf { it.bound }
+                    val login = account?.status?.publicId
+                    if (pairing.code == PairingFailure.SERVER_UNAVAILABLE && origin != null && account != null && login != null) {
+                        key(origin, login) {
+                            ServerChangeControl(
+                                currentOrigin = origin, login = login,
+                                busy = state.pendingRemoteAction != null || account.status.busy ||
+                                    state.admission?.admission is AdmissionState.Exchanging,
+                                error = account.status.error, actions = actions.portableAccount, unreachable = true,
+                            )
+                        }
+                    } else OutlinedButton(onClick = actions.cancelPairing) { Text(stringResource(R.string.profile_cancel)) }
                 }
             }
             if (!publicFirstBindReserved) {
@@ -318,8 +405,8 @@ internal fun ProfilePairingScreen(
             }
 
             if (!publicFirstBindReserved && state.pairing is PairingState.AwaitingTrust && state.trustConfirmed) {
-                Button(onClick = actions.scanEnrollmentInvitation) {
-                    Text(stringResource(R.string.profile_scan_invitation_qr))
+                Button(onClick = actions.scanEnrollmentInvitation, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    QrActionLabel(R.string.profile_scan_invitation_qr)
                 }
                 OutlinedTextField(
                     value = invitation,
@@ -340,12 +427,28 @@ internal fun ProfilePairingScreen(
                 }
             }
         }
+        if (!publicFirstBindReserved && state.pairing is PairingState.Connected) {
+            val snapshot = state.pairing.snapshot
+            val account = state.portableAccount
+            key(snapshot.serverProfileId, snapshot.bindingCommitId, account?.status?.publicId) {
+                ServerConnectionSection(
+                    currentOrigin = snapshot.apiOrigin,
+                    serverLabel = state.serverLabel,
+                    login = account?.takeIf { it.bound }?.status?.publicId,
+                    busy = state.pendingRemoteAction != null || account?.status?.busy == true ||
+                        state.admission?.admission is AdmissionState.Exchanging,
+                    error = account?.status?.error,
+                    actions = actions.portableAccount,
+                )
+            }
+        }
         state.publicAccountRegistration?.takeIf { state.pairing is PairingState.NotConnected &&
             state.portableAccount?.status?.publicId == null &&
             !selfPairingBlocksFirstBind(state.selfPairing) && !accountRecoveryBlocksFirstBind(state.accountRecovery) &&
             !accountDeletionBlocksFirstBind(state.accountDeletion) }?.let { registration ->
             PublicAccountRegistrationPanel(
                 state = registration,
+                compact = !showHero,
                 invitationDocument = publicInvitationDocument,
                 onInvitationDocumentChanged = { publicInvitationDocument = it.take(16_384) },
                 onImport = {
@@ -363,16 +466,9 @@ internal fun ProfilePairingScreen(
             )
         }
         state.ownerProvisioning?.takeIf { it.available }?.let { owner ->
-            OwnerProvisioningPanel(owner, actions)
+            OwnerProvisioningPanel(owner, actions, compact = !showHero)
         }
-        state.invitationManagement?.takeIf { it.canCreate }?.let { invitationManagement ->
-            InvitationManagement(
-                state = invitationManagement,
-                onCreate = actions.createInvitation,
-                onCancelCreated = actions.cancelCreatedInvitation,
-                onDismissCreated = actions.dismissCreatedInvitation,
-            )
-        }
+        if (!besidePhone && deviceInvitation != null) InvitationManagement(deviceInvitation, actions, compact = !showHero)
     }
 
     if (state.pairing is PairingState.AwaitingConfirmation && state.localDataChoiceRequired && state.localDataReview == null) {
@@ -393,10 +489,8 @@ internal fun ProfilePairingScreen(
     pendingConfirmation?.let { action ->
         ProfileActionConfirmation(
             action = action,
-            passwordRequired = action != ProfileRemoteAction.LOGOUT_CURRENT ||
-                state.portableAccount?.status?.let { it.publicId != null } != false,
             accountLabel = state.accountLabel,
-            deviceLabel = state.deviceLabel,
+            deviceLabel = if (action == ProfileRemoteAction.LOGOUT_ALL) null else state.deviceLabel,
             onDismiss = { pendingConfirmation = null },
             onConfirm = { login, password ->
                 actions.confirmRemoteAction(action, login, password).also { done ->
@@ -428,6 +522,7 @@ internal fun requiresSecureProfileWindow(
 
 @Composable
 private fun PublicAccountRegistrationPanel(
+    compact: Boolean,
     state: PublicAccountRegistrationState,
     invitationDocument: String,
     onInvitationDocumentChanged: (String) -> Unit,
@@ -438,69 +533,69 @@ private fun PublicAccountRegistrationPanel(
     onConfirmRegistration: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    app.autplay.ui.PreferenceSurface {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(stringResource(R.string.profile_join_server), style = MaterialTheme.typography.titleMedium)
-            when (state) {
-                PublicAccountRegistrationState.Idle,
-                is PublicAccountRegistrationState.Blocked,
-                -> {
-                    if (state is PublicAccountRegistrationState.Blocked) {
-                        Text(stringResource(R.string.profile_registration_failed), color = MaterialTheme.colorScheme.error)
-                        if (app.autplay.ui.LocalDeveloperMode.current) Text(state.code)
-                    }
-                    Text(stringResource(R.string.profile_account_invite_hint))
-                    OutlinedTextField(
-                        value = invitationDocument,
-                        onValueChange = onInvitationDocumentChanged,
-                        modifier = Modifier.fillMaxWidth().secureAccountInput(invitationDocument.isNotEmpty()),
-                        label = { Text(stringResource(R.string.profile_account_invite_document)) },
-                        supportingText = { Text(stringResource(R.string.profile_account_invite_manual_hint)) },
-                        visualTransformation = PasswordVisualTransformation(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OutlinedButton(onClick = onScanQr) { Text(stringResource(R.string.profile_account_scan_qr)) }
-                        OutlinedButton(onClick = onPickDocument) { Text(stringResource(R.string.profile_account_open_file)) }
-                    }
-                    Button(
-                        enabled = invitationDocument.isNotBlank(),
-                        onClick = onImport,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(stringResource(R.string.profile_account_check_invite))
-                    }
+    app.autplay.ui.PreferenceSection(
+        title = stringResource(R.string.profile_join_server),
+        icon = AutPlayIcon.Invitation,
+        summary = if (state == PublicAccountRegistrationState.Idle) stringResource(R.string.profile_invite_methods) else null,
+        initiallyExpanded = !compact,
+        forceExpanded = state != PublicAccountRegistrationState.Idle,
+        onCollapse = { onInvitationDocumentChanged("") },
+    ) {
+        when (state) {
+            PublicAccountRegistrationState.Idle,
+            is PublicAccountRegistrationState.Blocked,
+            -> {
+                if (state is PublicAccountRegistrationState.Blocked) {
+                    Text(stringResource(R.string.profile_registration_failed), color = MaterialTheme.colorScheme.error)
+                    if (app.autplay.ui.LocalDeveloperMode.current) Text(state.code)
                 }
-                PublicAccountRegistrationState.Importing,
-                is PublicAccountRegistrationState.CheckingDiscovery,
-                -> PairingProgress(R.string.profile_connection_checking, onCancel)
-                is PublicAccountRegistrationState.AwaitingTrust -> {
-                    val trust = publicAccountTrustPresentation(state)
-                    Text(stringResource(R.string.profile_account_verify_server))
-                    Text(stringResource(R.string.profile_server_named, trust.serverLabel))
-                    Text(stringResource(R.string.profile_trust_fingerprint, trust.fingerprint))
-                    Text(stringResource(R.string.profile_trust_api_origin, trust.apiOrigin))
-                    Text(stringResource(R.string.profile_trust_stream_origin, trust.streamOrigin))
-                    Text(stringResource(R.string.profile_account_named, trust.accountDisplayName))
-                    Text(stringResource(R.string.profile_account_role_user))
-                    Text(stringResource(R.string.profile_account_invite_expires, trust.expiresAt))
-                    Button(onClick = onConfirmTrust) { Text(stringResource(R.string.profile_trust_server)) }
-                    OutlinedButton(onClick = onCancel) { Text(stringResource(R.string.profile_cancel)) }
+                val buttonSize = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                OutlinedButton(onClick = onScanQr, modifier = buttonSize) { QrActionLabel(R.string.profile_account_scan_qr) }
+                OutlinedButton(onClick = onPickDocument, modifier = buttonSize) { Text(stringResource(R.string.profile_account_open_file)) }
+                app.autplay.ui.settings.SettingsHint(stringResource(R.string.profile_account_invite_hint))
+                OutlinedTextField(
+                    value = invitationDocument,
+                    onValueChange = onInvitationDocumentChanged,
+                    modifier = Modifier.fillMaxWidth().secureAccountInput(invitationDocument.isNotEmpty()),
+                    label = { Text(stringResource(R.string.profile_account_invite_document)) },
+                    supportingText = { Text(stringResource(R.string.profile_account_invite_manual_hint)) },
+                    visualTransformation = PasswordVisualTransformation(),
+                )
+                Button(
+                    enabled = invitationDocument.isNotBlank(),
+                    onClick = onImport,
+                    modifier = buttonSize,
+                ) {
+                    Text(stringResource(R.string.profile_account_check_invite))
                 }
-                is PublicAccountRegistrationState.AwaitingConfirmation -> {
-                    Text(stringResource(R.string.profile_account_create_confirm, state.invitation.accountDisplayName))
-                    Text(stringResource(R.string.profile_first_device_note))
-                    Button(onClick = onConfirmRegistration) { Text(stringResource(R.string.profile_account_create_connect)) }
-                    OutlinedButton(onClick = onCancel) { Text(stringResource(R.string.profile_cancel)) }
-                }
-                PublicAccountRegistrationState.Redeeming -> {
-                    Text(stringResource(R.string.profile_connection_exchanging), style = MaterialTheme.typography.titleMedium)
-                    Text(stringResource(R.string.profile_connecting_note))
-                }
-                PublicAccountRegistrationState.Connected -> Text(stringResource(R.string.recovery_account_created))
             }
+            PublicAccountRegistrationState.Importing,
+            is PublicAccountRegistrationState.CheckingDiscovery,
+            -> PairingProgress(R.string.profile_connection_checking, onCancel)
+            is PublicAccountRegistrationState.AwaitingTrust -> {
+                val trust = publicAccountTrustPresentation(state)
+                Text(stringResource(R.string.profile_account_verify_server))
+                Text(stringResource(R.string.profile_server_named, trust.serverLabel))
+                Text(stringResource(R.string.profile_trust_fingerprint, trust.fingerprint))
+                Text(stringResource(R.string.profile_trust_api_origin, trust.apiOrigin))
+                Text(stringResource(R.string.profile_trust_stream_origin, trust.streamOrigin))
+                Text(stringResource(R.string.profile_account_named, trust.accountDisplayName))
+                Text(stringResource(R.string.profile_account_role_user))
+                Text(stringResource(R.string.profile_account_invite_expires, trust.expiresAt))
+                Button(onClick = onConfirmTrust) { Text(stringResource(R.string.profile_trust_server)) }
+                OutlinedButton(onClick = onCancel) { Text(stringResource(R.string.profile_cancel)) }
+            }
+            is PublicAccountRegistrationState.AwaitingConfirmation -> {
+                Text(stringResource(R.string.profile_account_create_confirm, state.invitation.accountDisplayName))
+                Text(stringResource(R.string.profile_first_device_note))
+                Button(onClick = onConfirmRegistration) { Text(stringResource(R.string.profile_account_create_connect)) }
+                OutlinedButton(onClick = onCancel) { Text(stringResource(R.string.profile_cancel)) }
+            }
+            PublicAccountRegistrationState.Redeeming -> {
+                Text(stringResource(R.string.profile_connection_exchanging), style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.profile_connecting_note))
+            }
+            PublicAccountRegistrationState.Connected -> Text(stringResource(R.string.recovery_account_created))
         }
     }
 }
@@ -509,15 +604,17 @@ private fun PublicAccountRegistrationPanel(
 private fun OwnerProvisioningPanel(
     state: OwnerProvisioningUiState,
     actions: ProfilePairingActions,
+    compact: Boolean,
 ) {
     var displayName by rememberSaveable { mutableStateOf("") }
-    app.autplay.ui.PreferenceSurface {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(stringResource(R.string.profile_owner_invite_friends), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.profile_invite_friend_note))
+    app.autplay.ui.PreferenceSection(
+        title = stringResource(R.string.profile_owner_invite_friends),
+        icon = AutPlayIcon.Invitation,
+        initiallyExpanded = !compact,
+        forceExpanded = state.busy || state.shownInvitation != null || state.errorCode != null,
+    ) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            app.autplay.ui.settings.SettingsHint(stringResource(R.string.profile_invite_friend_note))
             state.errorCode?.let {
                 Text(stringResource(R.string.action_failed_friendly), color = MaterialTheme.colorScheme.error)
                 if (app.autplay.ui.LocalDeveloperMode.current) Text(it)
@@ -529,7 +626,7 @@ private fun OwnerProvisioningPanel(
                 label = { Text(stringResource(R.string.profile_owner_friend_name)) },
                 singleLine = true,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(
                     enabled = !state.busy && displayName.isNotBlank(),
                     onClick = {
@@ -575,7 +672,7 @@ private fun OwnerProvisioningPanel(
                 val document = remember(invitation.invitationId) { invitation.toDocumentJson() }
                 Text(stringResource(R.string.profile_owner_invite_once))
                 InvitationQrCode(document)
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(onClick = { actions.shareOwnerAccountInvitation(invitation) }) { Text(stringResource(R.string.profile_owner_share_invite)) }
                     OutlinedButton(onClick = actions.dismissOwnerAccountInvitation) { Text(stringResource(R.string.profile_done)) }
                 }
@@ -766,9 +863,8 @@ private fun LocalDataReviewDialog(
 @Composable
 private fun InvitationManagement(
     state: InvitationManagementUiState,
-    onCreate: (Int) -> Unit,
-    onCancelCreated: () -> Unit,
-    onDismissCreated: () -> Unit,
+    actions: ProfilePairingActions,
+    compact: Boolean,
 ) {
     var expiryInput by remember(state.minExpiryMinutes, state.maxExpiryMinutes) {
         mutableStateOf(state.minExpiryMinutes.toString())
@@ -777,23 +873,29 @@ private fun InvitationManagement(
     val validExpiry = expiry?.takeIf { it in state.minExpiryMinutes..state.maxExpiryMinutes }
     val busy = state.creating || state.cancelling
 
-    app.autplay.ui.PreferenceSurface(Modifier.testTag("profile-invitation-management")) {
-        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.profile_invitation_management_title), style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.profile_invitation_management_body))
-            OutlinedTextField(
-                value = expiryInput,
-                onValueChange = { expiryInput = it.filter(Char::isDigit).take(6) },
-                label = { Text(stringResource(R.string.profile_invitation_expiry_minutes)) },
-                supportingText = {
-                    Text(stringResource(R.string.profile_invitation_expiry_bounds, state.minExpiryMinutes, state.maxExpiryMinutes))
-                },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            )
-            Button(enabled = validExpiry != null && !busy, onClick = { onCreate(requireNotNull(validExpiry)) }) {
-                Text(stringResource(R.string.profile_create_invitation))
-            }
+    app.autplay.ui.PreferenceSection(
+        title = stringResource(R.string.profile_invitation_management_title),
+        icon = AutPlayIcon.Invitation,
+        summary = stringResource(R.string.profile_device_invite_summary),
+        modifier = Modifier.testTag("profile-invitation-management"),
+        initiallyExpanded = !compact,
+        forceExpanded = busy || state.createdSecret != null,
+    ) {
+        app.autplay.ui.settings.SettingsHint(stringResource(R.string.profile_invitation_management_body))
+        OutlinedTextField(
+            value = expiryInput,
+            onValueChange = { expiryInput = it.filter(Char::isDigit).take(6) },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text(stringResource(R.string.profile_invitation_expiry_minutes)) },
+            supportingText = {
+                Text(stringResource(R.string.profile_invitation_expiry_bounds, state.minExpiryMinutes, state.maxExpiryMinutes))
+            },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        )
+        Button(enabled = validExpiry != null && !busy, onClick = { actions.createInvitation(requireNotNull(validExpiry)) },
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Text(stringResource(R.string.profile_create_invitation))
         }
     }
 
@@ -801,7 +903,7 @@ private fun InvitationManagement(
         var showManualSecret by remember(secret) { mutableStateOf(false) }
         AutPlayDialog(
             secure = true,
-            onDismissRequest = { if (!busy) onDismissCreated() },
+            onDismissRequest = { if (!busy) actions.dismissCreatedInvitation() },
             title = { Text(stringResource(R.string.profile_invitation_created_title)) },
             text = {
                 Column(verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
@@ -824,12 +926,12 @@ private fun InvitationManagement(
                 }
             },
             confirmButton = {
-                Button(enabled = !busy, onClick = onDismissCreated) {
+                Button(enabled = !busy, onClick = actions.dismissCreatedInvitation) {
                     Text(stringResource(R.string.profile_done))
                 }
             },
             dismissButton = {
-                OutlinedButton(enabled = !busy, onClick = onCancelCreated) {
+                OutlinedButton(enabled = !busy, onClick = actions.cancelCreatedInvitation) {
                     Text(stringResource(R.string.profile_cancel_invitation))
                 }
             },
@@ -845,99 +947,83 @@ private fun PairingProgress(message: Int, onCancel: () -> Unit) {
     OutlinedButton(onClick = onCancel) { Text(stringResource(R.string.profile_cancel)) }
 }
 
-private fun installationLabel(device: app.autplay.application.profilepairing.DeviceSummary): String =
-    listOfNotNull(device.label, device.registered, device.deviceId.value.takeLast(6)).joinToString(" · ")
-
 @Composable
 private fun ConnectedProfile(
     state: ProfilePairingUiState,
     actions: ProfilePairingActions,
     remoteActionPending: ProfileRemoteAction?,
     requestConfirmation: (ProfileRemoteAction) -> Unit,
+    compact: Boolean,
 ) {
-    Text(stringResource(if (state.pendingSyncCount > 0) R.string.profile_connection_sync_pending else R.string.profile_connection_connected), style = MaterialTheme.typography.titleMedium)
-    state.accountLabel?.let { Text(stringResource(R.string.profile_account_named, it)) }
-    state.deviceLabel?.let { Text(stringResource(R.string.profile_device_named, it)) }
-    if (state.pendingSyncCount > 0) {
-        Text(
-            pluralStringResource(
-                R.plurals.profile_sync_pending_count,
-                state.pendingSyncCount,
-                state.pendingSyncCount,
-            ),
-        )
-    }
-    if (state.pendingSyncCount > 0 || state.syncAttentionCount > 0) {
-        Button(onClick = actions.openSync) { Text(stringResource(R.string.profile_open_sync)) }
+    val account = state.accountLabel?.takeUnless { compact && it.removePrefix("@") == state.portableAccount?.status?.publicId }
+    val fallbackDevice = state.deviceLabel?.takeIf { state.devices.none { device -> device.current } }
+    val showSync = state.pendingSyncCount > 0 || state.syncAttentionCount > 0
+    if (account != null || fallbackDevice != null || showSync) Column(
+        Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        account?.let { Text(stringResource(R.string.profile_account_named, it)) }
+        fallbackDevice?.let { Text(stringResource(R.string.profile_device_named, it)) }
+        if (state.pendingSyncCount > 0) {
+            app.autplay.ui.settings.SettingsHint(pluralStringResource(
+                R.plurals.profile_sync_pending_count, state.pendingSyncCount, state.pendingSyncCount,
+            ))
+        }
+        if (showSync) {
+            androidx.compose.material3.TextButton(onClick = actions.openSync, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.profile_open_sync))
+            }
+        }
     }
     if (state.devices.isNotEmpty()) {
-        Text(stringResource(R.string.profile_connected_devices), style = MaterialTheme.typography.titleMedium)
-        var selectedDevice by remember(state.devices) { mutableStateOf<app.autplay.application.profilepairing.DeviceSummary?>(null) }
-        var otherDevicesExpanded by remember { mutableStateOf(false) }
-        state.devices.firstOrNull { it.current }?.let { Text(stringResource(R.string.device_this_phone, it.label)) }
-        val others = state.devices.filterNot { it.current }
-        if (others.isNotEmpty()) androidx.compose.material3.TextButton(onClick = { otherDevicesExpanded = !otherDevicesExpanded }) {
-            Text(stringResource(R.string.device_other_installations, others.size))
+        val publicId = state.portableAccount?.status?.publicId
+        var selected by remember(state.pairing, publicId, state.devices) {
+            mutableStateOf<app.autplay.application.profilepairing.DeviceSummary?>(null)
         }
-        if (otherDevicesExpanded) others.forEach { device ->
-            val label = installationLabel(device)
-            if (state.portableAccount?.status?.publicId == null) Text(label)
-            else Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                Text(label, Modifier.weight(1f))
-                androidx.compose.material3.TextButton(onClick = { selectedDevice = device },
-                    enabled = remoteActionPending == null) { Text(stringResource(R.string.device_disconnect)) }
-            }
-        }
-        selectedDevice?.let { device ->
-            ProfileActionConfirmation(ProfileRemoteAction.REVOKE_CURRENT_DEVICE, true, state.accountLabel,
-                installationLabel(device), { selectedDevice = null },
-                onConfirm = { login, password -> actions.portableAccount.revokeOtherDevice(device.deviceId, login, password).also { if (it) selectedDevice = null } },
-                otherDevice = true)
-        }
-    }
-    val authorizations = state.devices.sumOf { it.authorizationCount }
-    if (authorizations > 0) {
-        var showSessions by remember(state.devices) { mutableStateOf(false) }
-        androidx.compose.material3.TextButton(onClick = { showSessions = !showSessions }) {
-            Text(stringResource(R.string.device_session_count, stringResource(R.string.profile_connected_sessions), authorizations))
-        }
-        if (showSessions) {
-            Text(stringResource(R.string.profile_authorizations_explained), style = MaterialTheme.typography.bodyMedium)
-            state.devices.filter { it.authorizationCount > 0 }.sortedByDescending { it.current }.forEach { device ->
-                val label = if (device.current) stringResource(R.string.device_this_phone, device.label)
-                    else installationLabel(device)
-                Text(stringResource(R.string.device_session_count, label, device.authorizationCount))
-                device.lastSeenAtMs?.let { time ->
-                    val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(time))
-                    Text(stringResource(R.string.device_last_seen, date), style = MaterialTheme.typography.bodySmall)
-                }
-            }
+        AccountDevices(
+            devices = state.devices,
+            canRevoke = publicId != null,
+            busy = remoteActionPending != null,
+            onRevoke = { selected = it },
+        )
+        selected?.let { device ->
+            ProfileActionConfirmation(
+                action = ProfileRemoteAction.REVOKE_CURRENT_DEVICE,
+                accountLabel = state.accountLabel,
+                deviceLabel = deviceRegistrationLabel(device),
+                onDismiss = { selected = null },
+                onConfirm = { login, password ->
+                    actions.portableAccount.revokeOtherDevice(device.deviceId, login, password).also { if (it) selected = null }
+                },
+                otherDevice = true,
+            )
         }
     }
-    Text(stringResource(R.string.profile_local_data_preserved))
     if (state.canReenrollTrustedDevice) {
         OutlinedButton(
             enabled = remoteActionPending == null,
             onClick = actions.reenrollTrustedDevice,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         ) { Text(stringResource(R.string.profile_reenroll_device)) }
     }
-    ProfileActionButton(ProfileRemoteAction.LOGOUT_CURRENT, remoteActionPending, requestConfirmation)
-    ProfileActionButton(ProfileRemoteAction.LOGOUT_ALL, remoteActionPending, requestConfirmation)
-    ProfileActionButton(ProfileRemoteAction.REVOKE_CURRENT_DEVICE, remoteActionPending, requestConfirmation)
-    ProfileActionButton(ProfileRemoteAction.DISCONNECT_LOCAL, remoteActionPending, requestConfirmation)
+    // A server-only presentation has no account card to host the sign-out button.
+    if (state.portableAccount == null) {
+        AccountSignOutButton(enabled = remoteActionPending == null) { requestConfirmation(ProfileRemoteAction.LOGOUT_CURRENT) }
+    }
+    if (!state.legacySession) DeviceAccessMenu(
+        compact = compact,
+        phone = state.devices.firstOrNull { it.current }?.label ?: state.deviceLabel,
+        busy = remoteActionPending != null || state.portableAccount?.status?.busy == true,
+        requestConfirmation = requestConfirmation,
+    )
 }
 
-@Composable
-private fun ProfileActionButton(action: ProfileRemoteAction, pending: ProfileRemoteAction?, onClick: (ProfileRemoteAction) -> Unit) {
-    OutlinedButton(enabled = pending == null, onClick = { onClick(action) }) {
-        Text(stringResource(action.labelRes()))
-    }
-}
+// Only a known account without a portable identity supports session-only logout.
+private val ProfilePairingUiState.legacySession: Boolean
+    get() = portableAccount != null && portableAccount.status.publicId == null
 
 @Composable
 private fun ProfileActionConfirmation(
     action: ProfileRemoteAction,
-    passwordRequired: Boolean,
     accountLabel: String?,
     deviceLabel: String?,
     onDismiss: () -> Unit,
@@ -950,34 +1036,38 @@ private fun ProfileActionConfirmation(
     var failed by remember { mutableStateOf(false) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     AutPlayDialog(
-        secure = passwordRequired,
+        secure = true,
+        adjustForIme = true,
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(stringResource(if (otherDevice) R.string.device_disconnect else action.confirmTitleRes())) },
+        title = { Text(stringResource(if (otherDevice) R.string.device_disconnect else action.confirmTitle)) },
         text = {
-            Column {
-                Text(stringResource(if (otherDevice) R.string.device_disconnect_explanation else action.confirmBodyRes()))
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(stringResource(if (otherDevice) R.string.device_disconnect_explanation else action.confirmBody))
                 accountLabel?.let { Text(stringResource(R.string.profile_account_named, it)) }
-                deviceLabel?.let { Text(stringResource(R.string.profile_device_named, it)) }
-                Text(stringResource(R.string.profile_local_data_preserved))
-                if (passwordRequired) {
-                    OutlinedTextField(value = login, onValueChange = { login = it.take(24) }, singleLine = true,
-                        label = { Text(stringResource(R.string.portable_account_login)) }, enabled = !busy)
-                    OutlinedTextField(value = password, onValueChange = { password = it.take(256) }, singleLine = true,
-                        label = { Text(stringResource(R.string.portable_account_password)) }, enabled = !busy,
-                        visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                }
-                if (failed) Text(stringResource(if (passwordRequired) R.string.portable_account_auth_failed
-                    else R.string.profile_server_unavailable), color = MaterialTheme.colorScheme.error)
+                deviceLabel?.let { Text(if (otherDevice) it else stringResource(R.string.profile_device_named, it)) }
+                if (!otherDevice) Text(stringResource(R.string.profile_local_data_preserved))
+                OutlinedTextField(value = login, onValueChange = { login = it.take(24) }, singleLine = true,
+                    label = { Text(stringResource(R.string.portable_account_login)) }, enabled = !busy)
+                OutlinedTextField(value = password, onValueChange = { password = it.take(256) }, singleLine = true,
+                    label = { Text(stringResource(R.string.portable_account_password)) }, enabled = !busy,
+                    visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                if (failed) Text(stringResource(R.string.device_access_unconfirmed), color = MaterialTheme.colorScheme.error)
             }
         },
-        confirmButton = { Button(enabled = !busy && (!passwordRequired || (login.isNotBlank() && password.isNotEmpty())), onClick = {
+        confirmButton = { Button(enabled = !busy && login.isNotBlank() && password.isNotEmpty(), onClick = {
             busy = true
             val material = password.toCharArray()
             password = ""
             scope.launch {
                 try { failed = !onConfirm(login, material) } finally { material.fill('\u0000'); busy = false }
             }
-        }) { Text(stringResource(R.string.profile_confirm)) } },
+        }) {
+            Text(stringResource(when {
+                busy -> R.string.device_access_working
+                otherDevice -> R.string.device_access_confirm_revoke
+                else -> action.confirmButton
+            }))
+        } },
         dismissButton = { OutlinedButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(R.string.profile_cancel)) } },
     )
 }
@@ -988,27 +1078,6 @@ private fun PairingFailure.failureStringRes(): Int = when (this) {
     PairingFailure.INCOMPATIBLE_API_MAJOR, PairingFailure.CAPABILITY_ROLLBACK_DETECTED -> R.string.profile_incompatible
     PairingFailure.SERVER_IDENTITY_CHANGED -> R.string.profile_identity_changed
     PairingFailure.STALE_FLOW_GENERATION -> R.string.profile_flow_replaced
-}
-
-private fun ProfileRemoteAction.labelRes(): Int = when (this) {
-    ProfileRemoteAction.LOGOUT_CURRENT -> R.string.profile_logout
-    ProfileRemoteAction.LOGOUT_ALL -> R.string.profile_logout_all
-    ProfileRemoteAction.REVOKE_CURRENT_DEVICE -> R.string.profile_revoke_device
-    ProfileRemoteAction.DISCONNECT_LOCAL -> R.string.profile_disconnect
-}
-
-private fun ProfileRemoteAction.confirmTitleRes(): Int = when (this) {
-    ProfileRemoteAction.LOGOUT_CURRENT -> R.string.profile_confirm_logout_title
-    ProfileRemoteAction.LOGOUT_ALL -> R.string.profile_confirm_logout_all_title
-    ProfileRemoteAction.REVOKE_CURRENT_DEVICE -> R.string.profile_confirm_revoke_title
-    ProfileRemoteAction.DISCONNECT_LOCAL -> R.string.profile_confirm_disconnect_title
-}
-
-private fun ProfileRemoteAction.confirmBodyRes(): Int = when (this) {
-    ProfileRemoteAction.LOGOUT_CURRENT -> R.string.profile_confirm_logout_body
-    ProfileRemoteAction.LOGOUT_ALL -> R.string.profile_confirm_logout_all_body
-    ProfileRemoteAction.REVOKE_CURRENT_DEVICE -> R.string.profile_confirm_revoke_body
-    ProfileRemoteAction.DISCONNECT_LOCAL -> R.string.profile_confirm_disconnect_body
 }
 
 @Composable

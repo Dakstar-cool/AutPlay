@@ -5,6 +5,7 @@ import app.autplay.application.accountrecovery.hasAccountRecoveryPendingRecipien
 import app.autplay.application.selfpairing.hasSelfDevicePairingPendingRecipient
 import app.autplay.application.social.normalizeSocialPublicId
 import app.autplay.data.security.*
+import app.autplay.data.settings.NonSecretSettings
 import app.autplay.data.settings.NonSecretSettingsStore
 import app.autplay.data.settings.signedInDeviceKeyScope
 import app.autplay.domain.DeviceId
@@ -27,7 +28,7 @@ import kotlinx.serialization.json.*
 
 data class PortableAccountStatus(val publicId: String? = null, val recoveryUnsaved: Boolean = false, val serverPublicId: String? = null,
     val serverCopyReady: Boolean = false, val pendingEnrollment: Boolean = false, val busy: Boolean = false, val error: String? = null,
-    val offlineRecoveryAllowed: Boolean = false)
+    val offlineRecoveryAllowed: Boolean = false, val refreshing: Boolean = false)
 
 /** Passwords exist only for the duration of a command. Exact network replay is Keystore-encrypted. */
 class PortableAccountRuntime(
@@ -41,13 +42,18 @@ class PortableAccountRuntime(
     private val port: (String) -> PortableAccountPort,
     private val deviceName: String,
     private val appVersion: String,
+    private val deferredLogouts: DeferredLogoutQueue,
     private val beforeDisconnect: suspend (ServerProfileId, PortableAccountOwnership) -> Unit = { _, _ -> },
 ) {
     private val mutableState = MutableStateFlow(PortableAccountStatus())
     private val commands = Mutex()
     val state = mutableState.asStateFlow()
 
-    suspend fun refresh() = commands.withLock { refreshState() }
+    suspend fun refresh() = commands.withLock {
+        mutableState.value = mutableState.value.copy(refreshing = true)
+        try { refreshState() }
+        finally { mutableState.value = mutableState.value.copy(refreshing = false) }
+    }
 
     private suspend fun refreshState() {
         var document = store.recoverIdentity()
@@ -198,8 +204,9 @@ class PortableAccountRuntime(
         }
     }
 
-    suspend fun resume(): Boolean = command {
+    suspend fun resume(): Boolean = command(waitForLock = true) {
         val pending = readPending() ?: return@command
+        mutableState.value = mutableState.value.copy(pendingEnrollment = true)
         store.recoverIdentity()
         if ((pending["kind"] as? JsonPrimitive)?.content == "rotation") {
             finishRotation(pending)
@@ -210,9 +217,32 @@ class PortableAccountRuntime(
         val challenge = request["challenge"]!!.jsonObject
         val document = PortableAccountDocument.parse(canonicalAccountRequest(request["account"]!!.jsonObject))
         val current = settings.settings.first()
-        if (current.m5Binding?.bindingCommitId == request.string("binding_commit_id") && current.activeUserId?.value == document.accountId) {
-            credentials.clear(CredentialJournalSlots.portableEnrollment)
-            gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+        val binding = current.m5Binding
+        if (binding != null && binding.bindingCommitId == request.string("binding_commit_id")) {
+            // Older clients could leave the journal behind after publishing the binding.
+            // Restore its verified session and device list without submitting another enrollment.
+            val profile = ServerProfileId(pending.string("profile_id"))
+            require(current.activeServerProfileId == profile &&
+                current.activeUserId?.value == document.accountId && current.portableAccountId == document.accountId &&
+                current.serverBaseUrl == challenge.string("api_origin") && current.streamBaseUrl == challenge.string("stream_origin") &&
+                binding.serverInstanceId == challenge.string("server_instance_id") &&
+                binding.identityEpoch == challenge.number("identity_epoch") &&
+                binding.identityThumbprintSha256 == challenge.string("identity_thumbprint_sha256") &&
+                binding.deviceKeyAlias == pending.string("alias")) { "ACCOUNT_CONTEXT_CHANGED" }
+            require(gate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) { "FIRST_BIND_CEREMONY_BUSY" }
+            try {
+                pairing.recoverAndRefresh()
+                BindingAuthorityWriteGate.serialized {
+                    val restored = settings.settings.first()
+                    require(restored.activeServerProfileId == profile && restored.m5Binding?.bindingCommitId == binding.bindingCommitId &&
+                        readPending() == pending) { "ACCOUNT_CONTEXT_CHANGED" }
+                    val material = requireNotNull(credentials.read(profile)) { "ACCOUNT_BINDING_SAVE_FAILED" }
+                    val session = try { SessionCredentialEnvelopeCodec.decode(material) } finally { material.fill(0) }
+                    require(session.bindingCommitId == binding.bindingCommitId &&
+                        session.sessionFamilyId == binding.sessionFamilyId) { "ACCOUNT_BINDING_SAVE_FAILED" }
+                    finishEnrollmentLocked(restored)
+                }
+            } finally { gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT) }
             refreshState()
             return@command
         }
@@ -249,40 +279,105 @@ class PortableAccountRuntime(
         confirmLifecycleInternal(RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE, login, password, device)
     }
 
+    suspend fun switchServer(candidate: ServerChangeCandidate, login: String, password: CharArray): Boolean = command {
+        confirmLifecycleInternal(RuntimeLifecycleAction.LOGOUT_CURRENT, login, password, serverChange = candidate)
+    }
+
+    suspend fun switchServerWithoutLogout(candidate: ServerChangeCandidate, login: String, password: CharArray): Boolean = command {
+        deferLogout(login, password, candidate)
+    }
+
+    suspend fun signOutDeferred(login: String, password: CharArray): Boolean = command {
+        deferLogout(login, password, null)
+    }
+
+    private suspend fun deferLogout(login: String, password: CharArray, candidate: ServerChangeCandidate?) {
+        val current = settings.settings.first()
+        val stale = if (candidate == null) "ACCOUNT_CONTEXT_CHANGED" else "ACCOUNT_SERVER_PREVIEW_EXPIRED"
+        require(if (candidate == null) pairing.canDeferSignOut(current) else pairing.canSwitchWithoutLogout(candidate, current)) { stale }
+        val document = requireNotNull(store.read())
+        require(current.portableAccountId == document.accountId && current.activeUserId?.value == document.accountId &&
+            normalizeSocialPublicId(login) == document.publicId) { "ACCOUNT_AUTHENTICATION_FAILED" }
+        val logout = PortableAccountCrypto.unlock(document, password).use { DeferredLogout.sign(it, keys, current) }
+        beforeDisconnect(requireNotNull(current.activeServerProfileId), requireNotNull(store.ownership()))
+        require(pairing.finishDeferredLogout(candidate, current, document.keyThumbprint) {
+            logout.stage(credentials, deferredLogouts::enqueue)
+        }) { stale }
+        mutableState.value = mutableState.value.copy(serverCopyReady = false)
+        refreshState()
+    }
+
     private suspend fun confirmLifecycleInternal(action: RuntimeLifecycleAction, login: String, password: CharArray,
-        otherDevice: app.autplay.domain.DeviceId? = null) {
+        otherDevice: app.autplay.domain.DeviceId? = null, serverChange: ServerChangeCandidate? = null) {
+        pairing.beginAccountExit()
         require(!credentials.hasPortableAccountPendingEnrollment()) { "ACCOUNT_CONNECTION_OUTCOME_PENDING" }
         require(store.verify(login, password)) { "ACCOUNT_AUTHENTICATION_FAILED" }
         val document = requireNotNull(store.read())
         val current = settings.settings.first()
         val binding = requireNotNull(current.m5Binding)
+        val source = pairing.state.value.pairing
+        if (serverChange != null) {
+            require(pairing.beginServerLogout(serverChange, current)) { "ACCOUNT_SERVER_PREVIEW_EXPIRED" }
+        }
         if (otherDevice == null) beforeDisconnect(requireNotNull(current.activeServerProfileId), requireNotNull(store.ownership()))
-        val operation = pairing.state.value.lastUnknownLifecycle?.takeIf {
-            it.targetDeviceId == (if (action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE) otherDevice ?: current.deviceId else null) &&
-                it.action.name == (if (action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE) "REVOKE_DEVICE" else action.name)
-        }?.operationId ?: UUID.randomUUID().toString()
-        PortableAccountCrypto.unlock(document, password).use { unlocked ->
-            val request = if (action == RuntimeLifecycleAction.DISCONNECT_LOCAL) buildJsonObject {
-                put("account", document.fields)
-                put("challenge", buildJsonObject {
-                    put("account_id", document.accountId); put("action", action.name); put("operation_id", operation)
-                    put("binding_commit_id", binding.bindingCommitId); put("server_profile_id", requireNotNull(current.activeServerProfileId).value)
-                    put("session_family_id", binding.sessionFamilyId)
-                    put("expires_at", Instant.now().plusSeconds(120).toString()); put("nonce", UUID.randomUUID().toString())
-                })
-            } else {
-                val transport = port(requireNotNull(current.serverBaseUrl))
-                val body = buildJsonObject {
-                    put("action", if (action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE) "REVOKE_DEVICE" else action.name)
-                    put("operation_id", operation)
-                    put("target_device_id", if (action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE) JsonPrimitive((otherDevice ?: requireNotNull(current.deviceId)).value) else JsonNull)
-                }
-                val challenge = transport.request("/portable-accounts/reauth-challenge", body, current.activeServerProfileId)
-                verifyChallenge(challenge, document, binding.serverInstanceId, binding.identityEpoch, binding.identityThumbprintSha256,
-                    requireNotNull(current.serverBaseUrl), requireNotNull(current.streamBaseUrl), "REAUTH")
-                challenge
+        val revoke = action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE
+        val target = if (revoke) otherDevice ?: requireNotNull(current.deviceId) else null
+        val wireAction = if (revoke) "REVOKE_DEVICE" else action.name
+        val previous = pairing.state.value.lastUnknownLifecycle?.takeIf {
+            it.targetDeviceId == target && it.action.name == wireAction
+        }
+        val operation = previous?.operationId ?: UUID.randomUUID().toString()
+        // A successful logout can revoke the session before the receipt reaches this phone.
+        // On explicit retry, the old server can still return that exact operation's receipt.
+        val retry = previous?.portableAuthorization?.takeIf { proof ->
+            action == RuntimeLifecycleAction.LOGOUT_CURRENT && runCatching {
+                verifyLifecycleAuthorization(document, current, action, operation, proof)
+            }.isSuccess
+        }
+        val authorization = retry ?: PortableAccountCrypto.unlock(document, password).use { unlocked ->
+            val origin = requireNotNull(current.serverBaseUrl)
+            val body = buildJsonObject {
+                put("action", wireAction)
+                put("operation_id", operation)
+                put("target_device_id", target?.let { JsonPrimitive(it.value) } ?: JsonNull)
             }
-            require(pairing.performConfirmedLifecycle(action, operation, signed(unlocked, "reauth", request).toString(), otherDevice)) { "ACCOUNT_EXIT_UNAVAILABLE" }
+            val challenge = try {
+                port(origin).request("/portable-accounts/reauth-challenge", body, requireNotNull(current.activeServerProfileId))
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (action != RuntimeLifecycleAction.LOGOUT_CURRENT) throw failure
+                if (failure is PortableAccountServerException && failure.status.isUnavailableStatus() ||
+                    failure is java.io.IOException && failure.isServerUnreachable()) {
+                    // A refresh inside the challenge request may already have rotated this session.
+                    val latest = settings.settings.first()
+                    if (serverChange == null) {
+                        require(latest.m5Binding == binding) { "ACCOUNT_CONTEXT_CHANGED" }
+                        pairing.noteSignOutUnavailable(source, current)
+                        require(pairing.canDeferSignOut(latest)) { "ACCOUNT_CONTEXT_CHANGED" }
+                        throw IllegalStateException("ACCOUNT_SIGN_OUT_SERVER_UNAVAILABLE", failure)
+                    }
+                    pairing.noteServerUnavailable(serverChange, latest)
+                    require(pairing.canSwitchWithoutLogout(serverChange, latest)) { "ACCOUNT_SERVER_PREVIEW_EXPIRED" }
+                    throw IllegalStateException("ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE", failure)
+                }
+                if (serverChange == null) throw IllegalStateException("ACCOUNT_EXIT_UNAVAILABLE", failure)
+                throw IllegalStateException("ACCOUNT_SERVER_LOGOUT_UNCONFIRMED", failure)
+            }
+            verifyChallenge(challenge, document, binding.serverInstanceId, binding.identityEpoch, binding.identityThumbprintSha256,
+                origin, requireNotNull(current.streamBaseUrl), "REAUTH")
+            signed(unlocked, "reauth", challenge).toString()
+        }
+        require(pairing.performConfirmedLifecycle(action, operation, authorization, otherDevice, serverChange)) {
+            val latest = settings.settings.first()
+            when {
+                serverChange == null && action == RuntimeLifecycleAction.LOGOUT_CURRENT &&
+                    pairing.canDeferSignOut(latest) -> "ACCOUNT_SIGN_OUT_SERVER_UNAVAILABLE"
+                serverChange == null -> "ACCOUNT_EXIT_UNAVAILABLE"
+                pairing.canSwitchWithoutLogout(serverChange, latest) -> "ACCOUNT_PREVIOUS_SERVER_UNAVAILABLE"
+                pairing.state.value.lastUnknownLifecycle?.operationId == operation -> "ACCOUNT_SERVER_LOGOUT_UNCONFIRMED"
+                else -> "ACCOUNT_EXIT_UNAVAILABLE"
+            }
         }
         mutableState.value = mutableState.value.copy(serverCopyReady = false)
         refreshState()
@@ -403,7 +498,7 @@ class PortableAccountRuntime(
     }
 
     private suspend fun persistAndRotate(previous: UnlockedPortableAccount, replacement: UnlockedPortableAccount,
-        challenge: JsonObject, recovery: ByteArray?, current: app.autplay.data.settings.NonSecretSettings) {
+        challenge: JsonObject, recovery: ByteArray?, current: NonSecretSettings) {
         val request = JsonObject(challenge + ("replacement_account" to replacement.document.fields))
         val authorization = JsonObject(signed(previous, "rotate", request) +
             ("replacement_proof" to signed(replacement, "rotate", request).getValue("proof")))
@@ -498,10 +593,15 @@ class PortableAccountRuntime(
         val spki = Base64.getDecoder().decode(pending.string("identity_spki"))
         val session = EnrollmentSession(device, result.string("session_id"), result.string("session_family_id"), 0,
             result.string("access_token").toByteArray(Charsets.UTF_8), pending.string("refresh").toByteArray(Charsets.US_ASCII))
-        require(pairing.completePortableEnrollment(snapshot.copy(expectedDeviceId = device), pending.string("alias"), session, spki)) { "ACCOUNT_BINDING_SAVE_FAILED" }
-        credentials.clear(CredentialJournalSlots.portableEnrollment)
-        gate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+        require(pairing.completePortableEnrollment(
+            snapshot.copy(expectedDeviceId = device), pending.string("alias"), session, spki, ::finishEnrollmentLocked,
+        )) { "ACCOUNT_BINDING_SAVE_FAILED" }
         mutableState.value = mutableState.value.copy(serverCopyReady = true)
+    }
+
+    private suspend fun finishEnrollmentLocked(current: NonSecretSettings) {
+        DeferredLogout.discardSuperseded(deferredLogouts, credentials, current)
+        credentials.clear(CredentialJournalSlots.portableEnrollment)
     }
 
     private fun snapshot(pending: JsonObject, request: JsonObject, document: PortableAccountDocument): PairingFlowSnapshot {
@@ -514,8 +614,13 @@ class PortableAccountRuntime(
             operationId = null, bindingCommitId = request.string("binding_commit_id"))
     }
 
-    private suspend fun command(block: suspend () -> Unit): Boolean = withContext(Dispatchers.IO) {
-        if (!commands.tryLock()) return@withContext false
+    private suspend fun command(waitForLock: Boolean = false, block: suspend () -> Unit): Boolean = withContext(Dispatchers.IO) {
+        // Startup also refreshes the account card. A pending journal must be read after that
+        // refresh, while ordinary button presses must still reject overlapping commands.
+        if (!commands.tryLock()) {
+            if (!waitForLock || mutableState.value.busy) return@withContext false
+            commands.lock()
+        }
         mutableState.value = mutableState.value.copy(busy = true, error = null)
         try { block(); true }
         catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }

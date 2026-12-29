@@ -50,6 +50,8 @@ class OkHttpWaveAnswerTransportTest {
             SessionAccess("test-only".encodeToByteArray(), 0)
         }
         var code = 200
+        var contentType = "application/json"
+        var cacheControl = "private, no-store"
         var results = emptyList<String>()
         var raw = capability.encodeToByteArray()
         var length: Long? = null
@@ -65,7 +67,7 @@ class OkHttpWaveAnswerTransportTest {
             intercept()
             val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
                 .code(code).message("QA")
-                .header("Content-Type", "application/json").header("Cache-Control", "private, no-store")
+                .header("Content-Type", contentType).header("Cache-Control", cacheControl)
                 .body(object : ResponseBody() {
                     private val source = Buffer().write(raw)
                     override fun contentType() = "application/json".toMediaType()
@@ -244,6 +246,29 @@ class OkHttpWaveAnswerTransportTest {
         }
         assertEquals(invalid.size + unexpected.size, fake.sent.size)
         assertEquals(fake.sent.size, fake.issued.size)
+    }
+
+    @Test
+    fun rejectCacheableOrNonJsonRepliesAndEmptyAcknowledgements(): Unit = runBlocking {
+        val fake = Fixture()
+        val transport = fake.transport()
+        fake.cacheControl = "private, no-cache"
+        assertFalse(transport.supported(binding))
+        fake.cacheControl = "no-store"
+        for (invalid in listOf(
+            "text/html", "application/json; charset=utf-16", "application/json; charset=unknown",
+            "application/json; charset=utf-8; charset=utf-16",
+        )) {
+            fake.contentType = invalid
+            assertFalse(transport.supported(binding))
+        }
+        fake.contentType = "application/json; charset=utf-8"
+        assertTrue(transport.supported(binding))
+        fake.raw = "null".encodeToByteArray()
+        for (status in listOf("APPLIED", "REPLAY")) {
+            fake.results = listOf(status)
+            assertNull(transport.write(session, answer, epoch))
+        }
     }
 
     @Test

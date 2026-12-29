@@ -118,12 +118,18 @@ def test_internal_window_auth_and_histogram_merge() -> None:
     with TestClient(app) as client:
         assert client.get(METRICS_PATH).status_code == 404
         assert client.get("/api/v1/account/devices").status_code == 401
+        # Portable accounts are disabled in this fixture. Check the real dynamic route.
+        assert client.post("/api/v1/portable-accounts/complete", json={}).status_code == 503
         assert client.get("/api/v1/unmatched-test-route").status_code == 404
         proof = metrics_window_proof(AUTH_SECRET.encode(), int(time()) // 60)
         response = client.get(METRICS_PATH, headers={METRICS_HEADER: proof})
         assert response.status_code == 200
         assert response.headers["cache-control"] == "no-store"
-        assert sum(sum(row["counts"]) for row in response.json()) == 2
+        assert sum(sum(row["counts"]) for row in response.json()) == 3
+        assert {tuple(item[:3]) for row in response.json() for item in row["diagnostics"]} == {
+            ("devices", "auth", 401),
+            ("complete", "unavailable", 503),
+        }
 
 
 def test_public_access_composition_uses_the_dedicated_source_hmac_secret() -> None:

@@ -1,0 +1,8 @@
+<resources>
+    <string name="profile_friends_unavailable">Friends are unavailable. Check your server connection.</string>
+    <string name="profile_edit_public_id">Set public ID</string>
+    <string name="profile_choose_name">Choose a name</string>
+    <string name="profile_change_name">Edit name</string>
+    <string name="profile_invite_methods">QR code, file or text</string>
+    <string name="profile_recovery_required">Save your recovery code or file</string>
+</resources>

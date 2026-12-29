@@ -28,6 +28,7 @@ internal data class ActiveArtistDownload(
     val running: Boolean,
     val progress: CatalogDownloadProgress?,
     val waitReason: String? = null,
+    val failed: Boolean = false,
 )
 
 internal enum class ArtistDownloadCommand(val wire: String) {
@@ -99,11 +100,13 @@ internal fun rememberActiveArtistDownloads(
                         val active = workers.firstOrNull { it.state == WorkInfo.State.RUNNING }
                             ?: workers.firstOrNull { !it.state.isFinished }
                         val progress = active?.progress?.let(CatalogDownloadProgress::from)
-                        if (active == null && !target.paused && !target.cancelling) null else ActiveArtistDownload(
+                        val failed = active == null && workers.any { it.state == WorkInfo.State.FAILED }
+                        if (active == null && !failed && !target.paused && !target.cancelling) null else ActiveArtistDownload(
                             target, active?.state == WorkInfo.State.RUNNING,
                             progress ?: CatalogDownloadProgress.restore(store.progress(target.operationId))
                                 ?: workers.firstNotNullOfOrNull { CatalogDownloadProgress.from(it.outputData) },
                             CatalogDownloadProgress.currentWait(active, progress),
+                            failed = failed && !target.paused && !target.cancelling,
                         )
                     }
                 }) { downloads -> downloads.filterNotNull() }

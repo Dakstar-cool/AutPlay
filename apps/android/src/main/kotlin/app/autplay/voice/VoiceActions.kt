@@ -17,7 +17,7 @@ import app.autplay.application.voice.VoiceIntent.Transport
 import app.autplay.applyPlaybackDislike
 import app.autplay.data.settings.applicationNonSecretSettingsStore
 import app.autplay.domain.LocalId
-import app.autplay.myWaveNetworkAvailable
+import app.autplay.waveVaultAvailable
 import app.autplay.playback.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -33,12 +33,7 @@ internal class VoiceActions(
     private val db = AutPlayRuntime.database(context)
     private val store = applicationNonSecretSettingsStore(context)
 
-    private suspend fun authorized(target: VoiceTarget): Boolean {
-        val settings = store.settings.first()
-        return !settings.accountSignedOut && target.owner?.userId == settings.activeUserId &&
-            target.owner?.serverProfileId == settings.activeServerProfileId &&
-            (target.owner == null || target.owner.deviceId == settings.deviceId)
-    }
+    private suspend fun authorized(target: VoiceTarget) = store.settings.first().allowsVoice(target.owner)
 
     suspend fun execute(
         target: VoiceTarget,
@@ -78,7 +73,7 @@ internal class VoiceActions(
                     return context.getString(R.string.voice_action_queue_changed)
                 val edit = QueueEditGuard(loaded?.currentEntryId, target.initialOrder, ::unchanged)
                 val id = try {
-                    wave.start(target.owner, guard.copy(editGuard = edit), myWaveNetworkAvailable(context), ::unchanged) { user, session ->
+                    wave.start(target.owner, guard.copy(editGuard = edit), waveVaultAvailable(context), ::unchanged) { user, session ->
                         AutPlayRuntime.serverFeatures(context, user).startWave(session)
                     }
                 } catch (_: QueueEditFailure) {

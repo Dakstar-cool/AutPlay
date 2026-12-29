@@ -16,6 +16,10 @@ object CredentialJournalSlots {
     val all: Set<ServerProfileId> = setOf(selfPairingSource, selfPairingRecipient, recoverySource,
         recoveryRecipient, deletionSource, deletionRecipient, portableAccount, portableEnrollment, portableAccountRemoval)
 
+    /** A separate encrypted slot per work item. Neither key nor work ID identifies an account. */
+    fun deferredLogout(operation: java.util.UUID): ServerProfileId =
+        ServerProfileId(operation.toString().replaceRange(0, 8, "ad5c105e").replaceRange(14, 15, "8"))
+
     /** UUIDv8 ad5c0e5e namespace is reserved for account-scoped encrypted consent journals. */
     fun trainingConsentProfile(server: ServerProfileId, account: String, origin: String): ServerProfileId {
         val raw = "autplay:training-consent-journal:v1\n${server.value}\n$account\n$origin".toByteArray(Charsets.UTF_8)
@@ -32,4 +36,4 @@ object CredentialJournalSlots {
 }
 
 fun ServerProfileId.isReservedCredentialProfile(): Boolean = this in CredentialJournalSlots.all ||
-    value.startsWith("ad5c0e5e-") && java.util.UUID.fromString(value).version() == 8
+    (value.startsWith("ad5c0e5e-") || value.startsWith("ad5c105e-")) && java.util.UUID.fromString(value).version() == 8

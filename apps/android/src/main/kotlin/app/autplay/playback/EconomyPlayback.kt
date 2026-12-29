@@ -30,8 +30,13 @@ internal fun MediaItem.isNetworkTrack(): Boolean =
     localConfiguration?.uri?.scheme == AndroidPlaybackSourceResolver.VAULT_SCHEME &&
         mediaMetadata.extras?.getString("selected_source") == SelectedAudioSource.VAULT_STREAM.name
 
+internal fun useEconomyStream(source: String?, audio: String?): Boolean =
+    source == SelectedAudioSource.VAULT_STREAM.name && audio == OPUS
+
+@androidx.annotation.OptIn(UnstableApi::class)
 internal fun MediaItem.isEconomyStream(): Boolean =
-    isNetworkTrack() && localConfiguration?.uri?.getQueryParameter("audio") == OPUS
+    localConfiguration?.uri?.scheme == AndroidPlaybackSourceResolver.VAULT_SCHEME &&
+        useEconomyStream(mediaMetadata.extras?.getString("selected_source"), localConfiguration?.uri?.getQueryParameter("audio"))
 
 internal fun MediaItem.withEconomyStream(enabled: Boolean): MediaItem {
     if (!isNetworkTrack() || enabled == isEconomyStream()) return this
@@ -42,6 +47,8 @@ internal fun MediaItem.withEconomyStream(enabled: Boolean): MediaItem {
 }
 
 internal class EconomyUnavailable(cause: Throwable? = null) : IOException("OPUS_UNAVAILABLE", cause)
+
+internal fun economyUnavailableStatus(code: Int): Boolean = code == 406 || code == 501
 
 private fun Map<String, List<String>>.header(name: String): String? =
     entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.singleOrNull()
@@ -66,7 +73,7 @@ internal class EconomyDataSource(private val source: DataSource) : DataSource by
         try {
             source.open(request)
         } catch (error: HttpDataSource.InvalidResponseCodeException) {
-            if (error.responseCode == 406 || error.responseCode == 501) throw EconomyUnavailable(error)
+            if (economyUnavailableStatus(error.responseCode)) throw EconomyUnavailable(error)
             throw error
         }
         val headers = source.responseHeaders

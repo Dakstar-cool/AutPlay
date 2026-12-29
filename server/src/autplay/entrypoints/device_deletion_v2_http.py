@@ -18,7 +18,12 @@ from starlette.responses import JSONResponse
 from autplay.application.device_deletion_service_v2 import DeviceDeletionServiceV2
 from autplay.domain.account_deletion import AccountDeletionError
 from autplay.domain.account_recovery import AccountRecoveryError
-from autplay.domain.auth import AccessTokenClaims, InvalidAccessTokenError, Principal
+from autplay.domain.auth import (
+    AccessAuthenticationUnavailableError,
+    AccessTokenClaims,
+    InvalidAccessTokenError,
+    Principal,
+)
 from autplay.domain.device_compatibility import DeviceCompatibilityError
 from autplay.domain.device_deletion_v2 import (
     MAX_BODY_BYTES,
@@ -94,6 +99,8 @@ def create_device_deletion_v2_router(
             raise _error(error.code, error.http_status) from None
         except DeviceCompatibilityError as error:
             raise _error(error.code, error.status) from None
+        except AccessAuthenticationUnavailableError:
+            raise _error("device_contract_unavailable", 503) from None
         except InvalidAccessTokenError:
             raise _error("authentication_required", 401) from None
         except (AccountDeletionError, AccountRecoveryError, ResourceAdmissionError) as error:

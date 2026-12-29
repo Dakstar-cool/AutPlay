@@ -313,6 +313,54 @@ class LibraryVerticalSliceRepositoryTest {
         assertEquals(listOf(old.track.value), remaining.filter { it.loved }.map { it.localUserTrackRefId })
     }
 
+    @Test fun confirmedRecordingGroupsPersonalSourcesWithoutChangingThePlaylistOrLosingLikes() = runBlocking {
+        val owner = binding(970)
+        val profile = owner.serverProfileId.value
+        val saved = ids(980)
+        val alias = id(990)
+        val dao = database.libraryDao()
+        LocalLibraryCommandRepository(database).add(
+            AddLocalTrackCommand(owner, saved.track, saved.entry, saved.change, "Saved", "Artist", 1))
+        val entry = checkNotNull(dao.entry(saved.entry.value))
+        dao.upsertEntry(entry.copy(source = "SEARCH", availabilityStatus = "VAULT"))
+        val ref = checkNotNull(dao.trackRef(saved.track.value)).copy(
+            serverUserTrackRefId = id(991).value, serverRecordingId = id(992).value, resolutionStatus = "RESOLVED")
+        val other = ref.copy(localUserTrackRefId = alias.value, serverUserTrackRefId = id(993).value)
+        dao.upsertTrackRef(ref)
+        dao.upsertTrackRef(other)
+        val slice = LibraryVerticalSliceRepository(database)
+        slice.setPlaybackPreference(owner, alias, LocalId.random(), "LIKED", null, 2)
+        val playlist = id(994)
+        slice.createPlaylist(owner, playlist, LocalId.random(), "Manual", null, 3)
+        repeat(2) { slice.addPlaylistEntry(owner, playlist, LocalId.random(), alias, LocalId.random(), null, null, 4) }
+        val library = CoreProductRepository(database)
+        suspend fun row() = library.libraryEntries(profile).first().single()
+        val displayed = row()
+        assertTrue(displayed.loved && displayed.includes(alias.value))
+        assertEquals(saved.track.value, displayed.localUserTrackRefId)
+        assertEquals(1, dao.collectionWaveCandidates(profile, true, 10).size)
+        assertTrue(dao.nextPlayableLibraryTracks(profile, saved.track.value, true).isEmpty())
+
+        dao.upsertTrackRef(other.copy(resolutionStatus = "UNRESOLVED"))
+        assertEquals(2, library.libraryEntries(profile).first().size)
+        assertTrue(runCatching { slice.removeRecordingSelection(owner, displayed, true, 5) }.isFailure)
+        assertEquals("LIKED", dao.preference(alias.value)?.preference)
+        dao.upsertTrackRef(other)
+        slice.setPreference(owner, saved.track, LocalId.random(), "LIKED", true, null, 6)
+        slice.removeRecordingSelection(owner, row(), true, 6)
+        assertEquals("NEUTRAL", dao.preference(alias.value)?.preference)
+        assertEquals("NEUTRAL", dao.preference(saved.track.value)?.preference)
+        assertTrue(checkNotNull(dao.preference(saved.track.value)).excludedFromTaste)
+        assertNull(dao.entry(saved.entry.value)?.removedAtMs)
+        slice.setPlaybackPreference(owner, alias, LocalId.random(), "LIKED", null, 7)
+        slice.removeRecordingSelection(owner, row(), false, 8)
+        assertEquals(8L, dao.entry(saved.entry.value)?.removedAtMs)
+        assertTrue(row().loved)
+        assertEquals(alias.value, row().localUserTrackRefId)
+        assertEquals(2, library.playlistOrder(playlist.value, profile).size)
+        assertEquals(saved.track.value, library.removedLibraryEntries(profile).first().single().localUserTrackRefId)
+    }
+
     @Test fun myMusicKeepsEachIndependentSaveUntilItsLastReasonIsRemoved() = runBlocking {
         val owner = binding(970)
         val profile = owner.serverProfileId.value

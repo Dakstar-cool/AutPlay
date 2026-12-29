@@ -31,6 +31,7 @@ from autplay.adapters.postgresql.models import (
     UserAccountRow,
     UserSessionRow,
 )
+from autplay.adapters.postgresql.models.portable_account import PortableAccountRow
 from autplay.adapters.postgresql.models.profile_pairing import (
     DeviceAdmissionExchangeReceiptRow,
     DeviceAdmissionNonceRow,
@@ -56,6 +57,7 @@ from autplay.adapters.postgresql.resource_limits import (
 from autplay.adapters.postgresql.retained_deletion_reservations import (
     retained_deletion_identifier_reserved,
 )
+from autplay.application.deferred_logout import deferred_logout_request, verify_deferred_logout
 from autplay.application.media_source_policy import MediaSourcePolicyCapture
 from autplay.application.portable_account import require_portable_reauthentication
 from autplay.domain.auth import AccountRole, Principal
@@ -604,6 +606,120 @@ class ProfilePairingService:
                 invitation_id,
                 request_id=operation_id,
                 reason_code=reason_code,
+            )
+            return result
+
+    def deferred_logout(
+        self, envelope: dict[str, object], *, source: str | None = None
+    ) -> dict[str, object]:
+        """Retire only the session lineage signed by the account and its original device."""
+        try:
+            request = deferred_logout_request(envelope)
+        except ValueError:
+            raise ProfilePairingError("session_revoked") from None
+        account_id = UUID(str(request["account_id"]))
+        device_id = UUID(str(request["device_id"]))
+        session_id = UUID(str(request["session_id"]))
+        family_id = UUID(str(request["family_id"]))
+        operation_id = UUID(str(request["operation_id"]))
+
+        # Charge before looking up keys. A rejected proof must not roll back this limit.
+        now = _now()
+        key = self._source_rate_key(source, b"autplay:deferred-logout-rate:v1\n")
+        with self._sessions.begin() as s:
+            self._advance_admission_rate_window(
+                s,
+                key,
+                "SOURCE_15M",
+                now,
+                now + timedelta(minutes=15),
+                60,
+                error_code="rate_limited",
+            )
+        with self._sessions.begin() as s:
+            # Only a valid proof may take the global identity and admission locks.
+            keys = s.execute(
+                select(PortableAccountRow.public_key, DeviceRow.public_key)
+                .join(DeviceRow, DeviceRow.user_id == PortableAccountRow.user_id)
+                .where(PortableAccountRow.user_id == account_id, DeviceRow.device_id == device_id)
+            ).one_or_none()
+            if keys is None or keys[1] is None:
+                raise ProfilePairingError("session_revoked")
+            verify_deferred_logout(envelope, keys[0], keys[1])
+            instance = self._instance(s, now)
+            if (
+                request["server_instance_id"] != str(instance.server_instance_id)
+                or request["identity_epoch"] != instance.identity_epoch
+                or request["identity_thumbprint_sha256"]
+                != instance.identity_thumbprint_sha256.hex()
+            ):
+                raise ProfilePairingError("session_revoked")
+            lock_resource_admission(s)
+            if device_v2_identifier_reserved(s, operation_id):
+                raise ProfilePairingError("session_revoked")
+            account = s.get(UserAccountRow, account_id, with_for_update=True)
+            root = s.get(PortableAccountRow, account_id, with_for_update=True)
+            device = s.get(DeviceRow, device_id, with_for_update=True)
+            parent = s.get(UserSessionRow, session_id, with_for_update=True)
+            if (
+                account is None
+                or account.status != "ACTIVE"
+                or account.deleted_at is not None
+                or root is None
+                or root.public_key != keys[0]
+                or device is None
+                or device.user_id != account_id
+                or device.public_key != keys[1]
+                or device.revoked_at is not None
+                or device.platform != "ANDROID"
+                or device_has_macos_evidence(s, device)
+                or parent is None
+                or parent.session_mode != "V2"
+                or parent.user_id != account_id
+                or parent.device_id != device_id
+                or (parent.family_id or parent.session_id) != family_id
+            ):
+                raise ProfilePairingError("session_revoked")
+
+            # A lost rotation response can leave the signed parent revoked but its
+            # successor live. Another login on the same handset has a distinct family.
+            principal = Principal(account_id, device_id, session_id, AccountRole(account.role))
+            action = "profile.session_logged_out_deferred"
+            existing = self._claim_lifecycle(
+                s, principal, operation_id, action, "USER_SESSION", session_id, "server_change"
+            )
+            if existing is not None:
+                return existing
+            family = s.scalars(
+                select(UserSessionRow)
+                .where(
+                    UserSessionRow.user_id == account_id,
+                    UserSessionRow.device_id == device_id,
+                    UserSessionRow.session_mode == "V2",
+                    func.coalesce(UserSessionRow.family_id, UserSessionRow.session_id) == family_id,
+                    UserSessionRow.revoked_at.is_(None),
+                )
+                .with_for_update()
+            ).all()
+            now = _database_now(s)
+            already_terminal = not any(row.expires_at > now for row in family)
+            terminal_at = (parent.revoked_at or parent.expires_at) if already_terminal else now
+            for row in family:
+                row.revoked_at = now
+            terminate_retired_session(s, parent, now)
+            result = _lifecycle(operation_id, terminal_at, already_terminal)
+            self._store_lifecycle(
+                s, principal, action, "USER_SESSION", session_id, "server_change", result, now
+            )
+            self._audit(
+                s,
+                now,
+                principal,
+                action,
+                "USER_SESSION",
+                session_id,
+                request_id=operation_id,
+                reason_code="server_change",
             )
             return result
 
@@ -2680,18 +2796,21 @@ class ProfilePairingService:
             )
         )
 
+    def _source_rate_key(self, source: str | None, domain: bytes) -> bytes:
+        private = self._key.private_numbers().private_value.to_bytes(32, "big")
+        secret = hashlib.sha256(domain + private).digest()
+        source_value = "unknown" if source is None else source.strip()
+        if not source_value or len(source_value) > 255:
+            source_value = "unknown"
+        return hmac.new(
+            secret, b"source\x00" + source_value.encode("utf-8"), hashlib.sha256
+        ).digest()
+
     def _admission_submit_rate_gate(
         self, s: Session, thumbprint: bytes, source: str | None, now: datetime
     ) -> None:
         """Apply bounded per-key/day and HMAC(source)/15-minute submit limits."""
-        private = self._key.private_numbers().private_value.to_bytes(32, "big")
-        secret = hashlib.sha256(b"autplay:s1b:admission-rate:v1\n" + private).digest()
-        source_value = "unknown" if source is None else source.strip()
-        if not source_value or len(source_value) > 255:
-            source_value = "unknown"
-        source_key = hmac.new(
-            secret, b"source\x00" + source_value.encode("utf-8"), hashlib.sha256
-        ).digest()
+        source_key = self._source_rate_key(source, b"autplay:s1b:admission-rate:v1\n")
         day = now.astimezone(UTC).strftime("%Y-%m-%d").encode("ascii")
         key_day = hashlib.sha256(b"key\x00" + thumbprint + day).digest()
         midnight = datetime(now.year, now.month, now.day, tzinfo=UTC) + timedelta(days=1)
@@ -2909,6 +3028,22 @@ class ProfilePairingService:
             raise ProfilePairingError("operation_conflict")
         if s.get(ProfileLifecycleCommandRow, operation_id) is None:
             self._require_application_actor(s, principal)
+        return self._claim_lifecycle(
+            s, principal, operation_id, action, target_type, target_id, reason_code, access_token_id
+        )
+
+    @staticmethod
+    def _claim_lifecycle(
+        s: Session,
+        principal: Principal,
+        operation_id: UUID,
+        action: str,
+        target_type: str,
+        target_id: UUID,
+        reason_code: str | None,
+        access_token_id: UUID | None = None,
+    ) -> dict[str, object] | None:
+        """Claim a receipt only after validating the actor or both deferred logout proofs."""
         claimed = s.scalar(
             insert(ProfileLifecycleCommandRow)
             .values(

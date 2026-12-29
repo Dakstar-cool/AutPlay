@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 import pytest
 from autplay.adapters.security.tokens import Hs256AccessTokenCodec
 from autplay.application.auth import AuthService
-from autplay.domain.auth import Principal
+from autplay.domain.auth import AccessTokenClaims, Principal
 from autplay.domain.resource_admission import ActivationFence, AdmissionStatus, ResourceRequest
 from autplay.entrypoints.auth_http import bearer_authentication
 from autplay.entrypoints.composition import build_auth_service
@@ -281,15 +281,21 @@ def test_http_stale_authenticated_actor_cannot_acquire(
     http: HttpHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     http.admission.budget()
-    authenticate = AuthService.authenticate_access
+    authenticate = AuthService.authenticate_access_with_claims
+    revoked = False
 
-    def authenticate_then_revoke(service: AuthService, token: str) -> Principal:
-        actor = authenticate(service, token)
+    def authenticate_then_revoke(
+        service: AuthService, token: str
+    ) -> tuple[Principal, AccessTokenClaims]:
+        nonlocal revoked
+        actor, claims = authenticate(service, token)
         service.logout(actor)
-        return actor
+        revoked = True
+        return actor, claims
 
-    monkeypatch.setattr(AuthService, "authenticate_access", authenticate_then_revoke)
+    monkeypatch.setattr(AuthService, "authenticate_access_with_claims", authenticate_then_revoke)
     response = http.client.post(_BASE, json=_play(), headers=http.headers())
+    assert revoked
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "resource_admission_unavailable"
 

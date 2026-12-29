@@ -53,7 +53,10 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
     artistVisits: LruCache<CatalogArtistVisitKey, CatalogArtistVisit>? = null,
     artistOverview: app.autplay.ArtistOverview? = null, overviewLoading: Boolean = false,
     onPlayHeardTrack: ((String) -> Unit)? = null, initialTitle: String? = null,
-    artistHeaderIncludesDownload: Boolean = false, artistPublicCounts: Map<String, Long> = emptyMap()) {
+    artistHeaderIncludesDownload: Boolean = false, artistPublicCounts: Map<String, Long> = emptyMap(),
+    searchArtists: List<CoreArtistUiItem> = emptyList(), onOpenSearchArtist: (String) -> Unit = {},
+    searchAlbums: List<CoreCollectionUiItem> = emptyList(), onOpenSearchAlbum: (String) -> Unit = {},
+    initialArtistReleases: Boolean = false) {
     val context = LocalContext.current
     val settings by remember { applicationNonSecretSettingsStore(context).settings }.collectAsState(initial = null)
     val profile = if (session != null) session.binding?.serverProfileId else settings?.activeServerProfileId
@@ -66,7 +69,7 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
     val freshVisit = remember(visit) { visit?.takeIf { System.currentTimeMillis() - it.observedAt in 0 until 3_600_000L } }
     val currentScope by rememberUpdatedState(scope)
     var target by remember(scope, initialTarget) { mutableStateOf(initialTarget) }
-    var releases by remember(scope, initialTarget) { mutableStateOf(visit?.releases ?: false) }
+    var releases by remember(scope, initialTarget) { mutableStateOf(visit?.releases ?: initialArtistReleases) }
     var parentArtist by remember(scope) { mutableStateOf<InternetMetadataBrowseTarget?>(null) }
     var offset by remember(scope, initialTarget) { mutableIntStateOf(freshVisit?.page?.offset ?: 0) }
     var fullArtistList by remember(scope, initialTarget, releases) { mutableStateOf(offset > 0) }
@@ -133,7 +136,15 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             val matches = if (target == null && kind == LibrarySearchKind.Artist) response.items.filter {
                 it.entityType == "artist" && app.autplay.application.artist.artistNameMatches(it.title, scope.query)
             } else response.items
-            cards = (if (expectedOffset == 0) matches else cards + matches).distinctBy { it.id }
+            val combined = if (expectedOffset == 0) matches else cards + matches
+            cards = if (expectedTarget == null) {
+                combined.groupBy { it.id }.values.map { copies ->
+                    copies.maxBy { card ->
+                        (if (card.browseTarget != null) 4 else 0) + listOfNotNull(card.country, card.disambiguation,
+                            card.rawPayload["release_group_id"]).size
+                    }
+                }
+            } else combined.distinctBy { it.id }
             page = response
             if (visitKey != null && expectedTarget == initialTarget) {
                 artistVisits?.put(visitKey, CatalogArtistVisit(releases, response, cards, observedAt))
@@ -267,9 +278,40 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
         if (!artistPage || artistOverview == null) emptyList() else artistAlbums(emptyList(),
             artistOverview.latest.items + artistOverview.releases.items)
     }
+    val searchRoot = initialTarget == null && initialCard == null && target == null
+    val artistSearch = searchRoot && kind == LibrarySearchKind.Artist
+    val albumSearch = searchRoot && kind == LibrarySearchKind.Album
+    fun openResult(card: InternetMetadataDiscoveryCard, albums: Boolean) {
+        val browse = card.browseTarget ?: return
+        if (!albums && onOpenCatalog != null) {
+            onOpenCatalog(if (browse.entity == InternetMetadataDiscoveryEntity.ARTIST) {
+                DetailTarget(DetailKind.CatalogArtistTracks, browse.entityId, card.title)
+            } else DetailTarget(DetailKind.CatalogRelease, browse.entityId, card.title, card.artist, card.releaseDate))
+            return
+        }
+        parentArtist = null
+        target = browse
+        releases = albums
+        offset = 0
+        cards = emptyList()
+        page = null
+        selected = null
+        admitted = null
+    }
     Column(Modifier.fillMaxWidth().testTag("internet-metadata-discovery"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(stringResource(R.string.music_catalogue_title), style = MaterialTheme.typography.titleLarge)
-        if (target?.entity != InternetMetadataDiscoveryEntity.ARTIST) {
+        if (artistSearch) {
+            val links = if (session == null && profile != null && user != null) {
+                key(scope) { rememberSearchArtistEvidence(profile.value, user.value, searchArtists, cards) }
+            } else emptyMap()
+            SearchArtistList(searchArtists, cards, links, onOpenSearchArtist, session != null, ::openResult)
+        } else if (albumSearch) {
+            val albums = remember(searchAlbums, cards) { mergeSearchAlbums(searchAlbums, cards) }
+            albums.forEach { album ->
+                key(album.key) { SearchAlbumCard(album, onOpenSearchAlbum, session != null, onOpenCatalog) { openResult(it, false) } }
+            }
+        }
+        if (!artistSearch && !albumSearch) Text(stringResource(R.string.music_catalogue_title), style = MaterialTheme.typography.titleLarge)
+        if (!artistSearch && target?.entity != InternetMetadataDiscoveryEntity.ARTIST && (!albumSearch || cards.isNotEmpty())) {
             Text(stringResource(R.string.music_catalogue_metadata_only), style = MaterialTheme.typography.bodySmall)
         }
         if (target != null && target != initialTarget) TextButton(modifier = Modifier.testTag("catalogue-back"), onClick = {
@@ -327,8 +369,10 @@ internal fun InternetMetadataDiscoverySection(query: String, kind: LibrarySearch
             val cover = rememberCatalogCover(target?.entityId)
             if (cover != null) AutPlayArtwork(scope.query, size = 124.dp, painter = cover)
         }
-        val visibleCards = remember(cards, releases, target, artistPage, artistPublicCounts) {
+        val visibleCards = remember(cards, releases, target, artistPage, artistPublicCounts, artistSearch, albumSearch) {
             when {
+                artistSearch -> cards.filterNot { it.browseTarget?.entity == InternetMetadataDiscoveryEntity.ARTIST }
+                albumSearch -> cards.filterNot { it.browseTarget?.entity == InternetMetadataDiscoveryEntity.RELEASE }
                 releases && target?.entity == InternetMetadataDiscoveryEntity.ARTIST ->
                     cards.sortedWith(compareByDescending<InternetMetadataDiscoveryCard> { it.releaseDate }.thenBy { it.title })
                 artistPage -> rankedArtistCards(cards, artistPublicCounts)

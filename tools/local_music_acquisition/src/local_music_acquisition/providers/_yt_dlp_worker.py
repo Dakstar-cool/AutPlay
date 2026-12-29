@@ -9,15 +9,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
 from yt_dlp import YoutubeDL
+from yt_dlp.downloader.external import ExternalFD
 from yt_dlp.globals import plugin_dirs
 from yt_dlp.utils import DownloadError
 
+from .. import network_budget
 from ..acquisition_policy import album_edit_conflict, track_review_reasons
 from ..audio_validation import audio_duration
 from ..matching import SEARCH_LIMIT, normalize
@@ -43,13 +46,47 @@ class _SilentLogger:
 
 
 def _size_hook(max_bytes: int) -> Callable[[dict[str, object]], None]:
+    charged = 0
+    paced = network_budget.enabled()
+
     def check(progress: dict[str, object]) -> None:
+        nonlocal charged
         for name in ("downloaded_bytes", "total_bytes", "total_bytes_estimate"):
             value = progress.get(name)
             if isinstance(value, int) and value > max_bytes:
                 raise DownloadError("download_too_large")
+        # Native yt-dlp reports cumulative bytes, including across fragments.
+        # A final callback may repeat the total or give the smaller remuxed size.
+        received = progress.get("downloaded_bytes")
+        if not paced or type(received) is not int or received < 0:
+            return
+        if received < charged and progress.get("status") == "downloading":
+            charged = 0  # transfer restarted
+        if received > charged:
+            network_budget.charge(received - charged)
+            charged = received
 
     return check
+
+
+@contextmanager
+def _download_transport(proxy_url: object) -> Iterator[None]:
+    # Each private worker runs a single request. Block tools that bypass the
+    # progress hook, including native HLS fallback. Local postprocessing stays on.
+    if proxy_url is not None or not network_budget.enabled():
+        with socks_transport(proxy_url):
+            yield
+        return
+    original = ExternalFD.real_download
+
+    def blocked(_downloader: Any, _filename: Any, _info: Any) -> bool:
+        raise DownloadError("budget_external_downloader_unsupported")
+
+    ExternalFD.real_download = blocked
+    try:
+        yield
+    finally:
+        ExternalFD.real_download = original
 
 
 def _probe_audio(path: Path) -> bool:
@@ -95,6 +132,15 @@ def _options(proxy_url: object = None) -> dict[str, object]:
     if proxy_url is not None:
         proxy_address(proxy_url)
     return {
+        **(
+            {
+                "buffersize": network_budget.QUANTUM,
+                "noresizebuffer": True,
+                "concurrent_fragment_downloads": 1,
+            }
+            if network_budget.enabled()
+            else {}
+        ),
         "proxy": proxy_url or "",
         "quiet": True,
         "no_warnings": True,
@@ -283,8 +329,11 @@ def _find_url(ydl: Any, url: str, *, artist: str, title: str) -> dict[str, objec
 
 
 def _download(request: dict[str, object]) -> dict[str, object]:
-    with socks_transport(request.get("proxy_url")):
-        return _download_track(request)
+    try:
+        with _download_transport(request.get("proxy_url")):
+            return _download_track(request)
+    except network_budget.BudgetUnavailable:
+        return {"status": "failed", "code": "network_budget_unavailable"}
 
 
 def _download_track(request: dict[str, object]) -> dict[str, object]:

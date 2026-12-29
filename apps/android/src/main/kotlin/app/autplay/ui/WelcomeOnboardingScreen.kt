@@ -1,7 +1,6 @@
 package app.autplay.ui
 
 import android.app.Activity
-import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,6 +39,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.autplay.EnrollmentQrScannerActivity
+import app.autplay.QrScanPurpose
 import app.autplay.R
 import app.autplay.application.portableaccount.PortableAccountCrypto
 import app.autplay.application.profilepairing.OriginNormalizer
@@ -175,10 +175,10 @@ public fun WelcomeOnboardingScreen(
             OutlinedButton(
                 onClick = {
                     keyboard?.hide()
-                    qrScanner.launch(Intent(context, EnrollmentQrScannerActivity::class.java))
+                    qrScanner.launch(EnrollmentQrScannerActivity.intent(context, QrScanPurpose.Server))
                 },
                 enabled = !saving, modifier = Modifier.fillMaxWidth(),
-            ) { Text(stringResource(R.string.profile_scan_server_qr)) }
+            ) { app.autplay.ui.profilepairing.QrActionLabel(R.string.profile_scan_server_qr) }
             OutlinedTextField(
                 value = server,
                 onValueChange = { server = it.take(2048); invalidServerQr = false; saveFailed = false },

@@ -104,6 +104,67 @@ class MomentRoomTest {
         }
     }
 
+    @Test fun customTitlesBelongToOneOccurrenceAndCanBeClearedAfterReopening(): Unit = runBlocking {
+        val repo = MomentRepository(db, profile)
+        val first = repo.createWithEntry("Loops", MomentMode.CONTINUOUS, 60, ref, intro, title = "  Вступление  ")
+        val list = first.playlistId
+        val second = repo.save(list, ref, intro, title = "Повтор")
+        val updated = repo.save(list, ref, chorus, second, title = "Припев")
+        val restored = repo.save(list, ref, intro, updated)
+        repo.move(restored, first, after = false)
+        reopen()
+        val current = MomentRepository(db, profile)
+        val rows = current.dao.snapshot(profile, list).map { it.entry }
+        assertEquals(listOf(second.id, first.id), rows.map { it.id })
+        assertEquals(listOf("Припев", "Вступление"), rows.map { it.title })
+        assertTrue(runCatching { current.save(list, ref, intro, rows.first(), title = "x".repeat(121)) }.isFailure)
+        val cleared = current.save(list, ref, intro, rows.first(), title = "  ")
+        assertNull(cleared.title)
+        current.remove(rows.last())
+        val details = current.dao.details(profile, list).first().single()
+        assertEquals("Original", details.trackTitle)
+        assertEquals(cleared.id, details.row.entry.id)
+        db.libraryDao().upsertTrackRef(checkNotNull(db.libraryDao().trackRef(ref)).copy(deletedAtMs = 2))
+        val missing = current.dao.details(profile, list).first().single()
+        assertNull(missing.row.ref)
+        assertEquals("Original", missing.trackTitle)
+        assertTrue(current.dao.snapshot("legacy-unscoped", list).isEmpty())
+    }
+
+    @Test fun movingOrDeletingAnIdenticalClipDoesNotTransferThePlayingMarker(): Unit = runBlocking {
+        val repo = MomentRepository(db, profile)
+        val list = repo.configure(null, "Loops", MomentMode.CONTINUOUS, 60)
+        val first = repo.save(list, ref, intro)
+        val second = repo.save(list, ref, intro)
+        val snapshot = LocalId.random()
+        val playing = repo.activate(snapshot, repo.dao.snapshot(profile, list).first())
+        suspend fun marker() = repo.playingEntry(list, snapshot.value, playing.value, repo.dao.snapshot(profile, list))
+        assertEquals(first.id, marker())
+        repo.move(first, second, after = true)
+        assertEquals(first.id, marker())
+        repo.remove(checkNotNull(repo.dao.entry(profile, first.id)))
+        assertNull(marker())
+    }
+
+    @Test fun dragMovesAcrossSeveralEntriesAndRejectsChangedDropTargets(): Unit = runBlocking {
+        val repo = MomentRepository(db, profile)
+        val list = repo.configure(null, "Loops", MomentMode.CONTINUOUS, 60)
+        val clips = List(5) { repo.save(list, ref, intro) }
+        suspend fun entries() = repo.dao.snapshot(profile, list).map { it.entry }
+        repo.move(clips[0], clips[1], after = false)
+        assertEquals(clips, entries())
+        repo.move(clips[0], clips[4], after = true)
+        val moved = entries()
+        assertEquals(listOf(1, 2, 3, 4, 0).map { clips[it].id }, moved.map { it.id })
+        assertEquals((1L..5L).toList(), moved.map { it.position })
+        assertTrue(runCatching { repo.move(moved.last(), clips[1], after = false) }.isFailure)
+        assertEquals(moved, entries())
+        repo.move(moved.last(), moved[1], after = false)
+        reopen()
+        assertEquals(listOf(1, 0, 2, 3, 4).map { clips[it].id },
+            db.momentDao().snapshot(profile, list).map { it.entry.id })
+    }
+
     @Test fun twoRangesSurviveRestartAndProduceDistinctQueueOccurrences(): Unit = runBlocking {
         val repo = MomentRepository(db, profile)
         val a = repo.configure(null, "Для подхода", MomentMode.SETS, 45)
@@ -117,16 +178,23 @@ class MomentRoomTest {
         assertNotEquals(first.id, second.id)
         assertEquals(recording, first.trackKey)
         val edit = intro.copy(startMs = 7_000)
-        repo.save(a, ref, edit, first)
-        repo.move(second, -1)
+        val updated = repo.save(a, ref, edit, first)
+        repo.move(second, updated, after = false)
 
         reopen()
         val restored = MomentRepository(db, profile)
         val lists = restored.playlists.first().associateBy { it.id }
+        val summaries = restored.summaries.first().associateBy { it.playlist.id }
+        assertEquals(2, summaries.getValue(a).clipCount)
+        assertEquals(43_000L, summaries.getValue(a).durationMs)
+        assertEquals(10_000L, summaries.getValue(b).durationMs)
+        assertEquals(ref, summaries.getValue(a).artworkRef)
+        assertTrue(MomentRepository(db, LocalId.random().value).summaries.first().isEmpty())
         assertEquals("SETS" to 45, lists.getValue(a).let { it.mode to it.restSeconds })
         assertEquals("INTERVAL" to 90, lists.getValue(b).let { it.mode to it.restSeconds })
         assertTrue(MomentRepository(db, LocalId.random().value).playlists.first().isEmpty())
         val rows = restored.dao.snapshot(profile, a)
+        assertEquals(rows, restored.dao.details(profile, a).first().map { it.row })
         assertEquals(listOf(second.id, first.id), rows.map { it.entry.id })
         assertEquals(listOf(chorus, edit), rows.map { it.clip() })
         assertEquals(intro, restored.dao.snapshot(profile, b).single().clip())
@@ -148,6 +216,14 @@ class MomentRoomTest {
         assertEquals(2, queue.entries.map { it.queueEntryId }.distinct().size)
         assertEquals(listOf(ref, ref), queue.entries.map { it.localUserTrackRefId })
         assertEquals(listOf(chorus, edit), queue.entries.map { MomentClip.decode(it.moment) })
+        val snapshot = queue.snapshot.queueSnapshotId
+        val playing = queue.entries.last().queueEntryId
+        val current = MomentRepository(db, profile)
+        val remaining = current.dao.snapshot(profile, a)
+        assertEquals(first.id, current.playingEntry(a, snapshot, playing, remaining))
+        assertNull(current.playingEntry(b, snapshot, playing, remaining))
+        assertNull(current.playingEntry(a, snapshot, queue.entries.first().queueEntryId, remaining))
+        assertEquals(8_000L, current.summaries.first().single { it.playlist.id == a }.durationMs)
 
         persistence.activateQueue(LocalId.random(), listOf(
             NewPlaybackQueueEntry(LocalId.random(), LocalId(ref), "LIBRARY", "LOCAL_THEN_VAULT"),
@@ -174,8 +250,8 @@ class MomentRoomTest {
         suspend fun checkDays(count: Int) {
             val activity = db.recommendationPackDao().releaseArtistActivity(scope, until - 30 * day, until)
             assertEquals(count, activity.map { it.day }.distinct().size)
-            assertEquals(if (count == 3) setOf("fixture") else emptySet<String>(),
-                recommendedReleaseArtists(emptyList(), activity))
+            // Neither three different days nor a long rest earns an hour of actual play.
+            assertTrue(recommendedReleaseArtists(db.historyDao().releaseArtistTotals(scope, until)).isEmpty())
         }
         checkDays(2)
         val moments = MomentRepository(db, scope)

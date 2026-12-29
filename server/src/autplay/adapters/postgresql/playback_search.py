@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from autplay.adapters.postgresql.shared_catalog import (
+    OWNER_AUDIO,
     PUBLIC_ARTIST,
     PUBLIC_LABEL_JOIN,
     PUBLIC_TITLE,
@@ -35,28 +36,67 @@ _PUBLISHED_DETAILS = f"""
 """
 
 
-def _search_pattern(value: str) -> str:
-    escaped = search_label(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+def _literal(label: str) -> str:
+    return label.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _searchable(expression: str, parameter: str = "needle") -> str:
+def _searchable(expression: str, parameter: str = "needle", *, pair: bool = False) -> str:
     punctuation = "\u2019\u2018\u2010\u2011\u2013\u2014"
     folded = f"translate(normalize({expression}, NFKC), '{punctuation}', chr(39)||chr(39)||'----')"
     spaced = rf"regexp_replace({folded}, '\s+', ' ', 'g')"
+    if pair:
+        spaced = f"replace(replace({spaced}, ' - ', ' '), ' + ', ' ')"
     return (
         f"regexp_replace({spaced}, "
         r"'\m25\s*([/-]|\s)\s*17\M', '25/17', 'g') ILIKE :" + parameter
     )
 
 
-_ALBUM_MATCH = f"""
-    EXISTS (SELECT FROM catalog.release_track rt
+_RELEASES = """
+        FROM catalog.release_track rt
         JOIN catalog.medium m USING (medium_id)
         JOIN catalog.release rel USING (release_id)
         WHERE rt.recording_id=p.recording_id AND rt.deleted_at IS NULL
-          AND m.deleted_at IS NULL AND rel.deleted_at IS NULL AND {_searchable("rel.title")})
+          AND m.deleted_at IS NULL AND rel.deleted_at IS NULL
 """
+
+
+def _pair(artist: str, name: str, parameter: str = "pair_needle") -> str:
+    # Keep punctuation within words. Only a space-delimited dash or plus separates fields.
+    def joined(left: str, right: str) -> str:
+        return _searchable(f"({left} || ' ' || {right})", parameter, pair=True)
+
+    return f"({joined(artist, name)} OR {joined(name, artist)})"
+
+
+def _release_join(pairs: bool) -> str:
+    # Look up only releases of this published recording. A recording on several
+    # releases must still occupy a single place in the keyset.
+    match = _searchable("rel.title")
+    exact = _searchable("rel.title", "exact")
+    if pairs:
+        match += " OR " + _pair(PUBLIC_ARTIST, "rel.title")
+        exact += " OR " + _pair(PUBLIC_ARTIST, "rel.title", "pair_exact")
+    return f"""
+        LEFT JOIN LATERAL (
+            SELECT rel.title {_RELEASES} AND ({match})
+            ORDER BY ({exact}) DESC NULLS LAST, rel.release_id LIMIT 1
+        ) matched_release ON true
+    """
+
+
+def _all_rank(pairs: bool) -> str:
+    # Keep the existing 0..4 cursor domain. Reserve space on the first page
+    # for exact titles even when a popular artist matches hundreds of tracks.
+    title = "concat_ws(' ',title,nullif(version_text,''))"
+    song = _searchable(title, "exact")
+    album = _searchable("album", "exact")
+    if pairs:
+        song += " OR " + _pair("artist", title, "pair_exact")
+        album += " OR " + _pair("artist", "album", "pair_exact")
+    return f"""CASE WHEN {song} THEN 0 WHEN {album} THEN 1
+                    WHEN {_searchable("artist", "exact")} THEN 2
+                    WHEN source_rank=0 THEN 3 ELSE 4 END"""
 
 
 def _read_cursor(cursor: str | None) -> tuple[int, int, str, UUID]:
@@ -105,7 +145,8 @@ def search_playback_page(
         own_match += (
             f" OR (title IS NOT NULL AND original_label IS NOT NULL AND ({original} OR {spaced}))"
         )
-    display_title = _searchable(f"concat_ws(' ',{PUBLIC_TITLE},nullif(r.version_text,''))")
+    full_title = f"concat_ws(' ',{PUBLIC_TITLE},nullif(r.version_text,''))"
+    display_title = _searchable(full_title)
     title = f"({display_title} OR {_searchable('r.title')})"
     artist = _searchable(PUBLIC_ARTIST)
     alias = single_stage_credit(query) if "artist" in fields else None
@@ -123,24 +164,35 @@ def search_playback_page(
         artist = f"({artist} OR {members})"
         own_match += (
             f" OR EXISTS (SELECT FROM catalog.recording r "
-            f"WHERE r.recording_id=owner_tracks.recording_id AND {members})"
+            f"WHERE r.recording_id=owner_tracks.direct_id AND {members})"
         )
-    catalog_match = {
-        MusicSearchKind.TRACK: title,
-        MusicSearchKind.ARTIST: artist,
-        MusicSearchKind.ALBUM: _ALBUM_MATCH,
-        MusicSearchKind.ALL: (
-            f"{title} OR {artist} OR {_ALBUM_MATCH} OR "
-            + _searchable(f"concat_ws(' ',{PUBLIC_ARTIST},{PUBLIC_TITLE},r.version_text)")
-            + " OR "
-            + _searchable(f"concat_ws(' ',{PUBLIC_TITLE},r.version_text,{PUBLIC_ARTIST})")
-        ),
-    }[kind]
+    normalized = search_label(query)
+    exact = _literal(normalized)
+    pair_exact = _literal(normalized.replace(" - ", " ").replace(" + ", " "))
+    release_join = ""
+    catalog_album = "NULL::text"
+    sort_rank = "source_rank"
+    if kind == MusicSearchKind.ALL:
+        pairs = " " in pair_exact
+        release_join = _release_join(pairs)
+        catalog_album = "matched_release.title"
+        catalog_match = f"{title} OR {artist} OR {catalog_album} IS NOT NULL"
+        if pairs:
+            own_match += " OR " + _pair("artist", "title") + " OR " + _pair("artist", "album")
+            catalog_match += " OR " + _pair(PUBLIC_ARTIST, full_title)
+        sort_rank = _all_rank(pairs)
+    else:
+        catalog_match = {
+            MusicSearchKind.TRACK: title,
+            MusicSearchKind.ARTIST: artist,
+            MusicSearchKind.ALBUM: f"EXISTS (SELECT {_RELEASES} AND {_searchable('rel.title')})",
+        }[kind]
     rows = (
         session.execute(
             text(f"""
         WITH owner_tracks AS (
-            SELECT l.library_entry_id AS id, u.user_track_ref_id AS ref, u.recording_id,
+            SELECT l.library_entry_id AS id, u.user_track_ref_id AS ref,
+                   u.recording_id AS direct_id,
                    l.source, l.availability_status, l.row_version, l.added_at,
                    coalesce((m.document->'fields') ? 'title',false) AS has_title,
                    coalesce((m.document->'fields') ? 'artist',false) AS has_artist,
@@ -168,12 +220,31 @@ def search_playback_page(
             LEFT JOIN library.track_metadata m USING(user_track_ref_id)
             WHERE l.user_id=:owner AND u.user_id=:owner AND l.removed_at IS NULL
               AND u.deleted_at IS NULL
-        ), owned AS MATERIALIZED (SELECT * FROM owner_tracks WHERE {own_match}),
-        hits AS (
+        ), matching AS MATERIALIZED (SELECT * FROM owner_tracks WHERE {own_match}),
+        resolved AS (
+            SELECT m.*,coalesce(m.direct_id,a.recording_id) AS recording_id
+            FROM matching m
+            LEFT JOIN playlist.imported_track_reference i
+                ON i.user_track_ref_id=m.ref AND m.direct_id IS NULL
+            LEFT JOIN LATERAL (
+                SELECT recording_id FROM ({OWNER_AUDIO}) playable
+                WHERE playable.user_id=:owner AND playable.recording_id=i.source_recording_id
+                LIMIT 1
+            ) a ON i.source_recording_id IS NOT NULL
+        ), owned AS MATERIALIZED (
+            -- Match all labels first. Collapse confirmed aliases before pagination and keep
+            -- distinct unresolved refs, including different editions with identical labels.
+            SELECT DISTINCT ON (recording_id, CASE WHEN recording_id IS NULL THEN id END) *
+            FROM resolved
+            ORDER BY recording_id, CASE WHEN recording_id IS NULL THEN id END,
+                     (availability_status='VAULT') DESC,direct_id NULLS LAST,added_at DESC,id
+        ),
+        candidates AS (
             SELECT o.id,o.ref,o.recording_id,o.source,o.availability_status,o.row_version,
-                   o.title,o.artist,coalesce(v.duration_ms,o.raw_duration_ms) AS duration_ms,
+                   o.title,o.artist,o.album,
+                   coalesce(v.duration_ms,o.raw_duration_ms) AS duration_ms,
                    CASE o.availability_status WHEN 'VAULT' THEN 0 WHEN 'LOCAL' THEN 1 ELSE 2 END
-                       AS sort_rank,
+                       AS source_rank,
                    -(extract(epoch FROM o.added_at)*1000000)::bigint AS sort_age,
                    ''::text AS sort_title, o.has_title, o.has_artist, o.original_label,
                    NULL::text AS version_text, o.clean_display_title
@@ -181,7 +252,7 @@ def search_playback_page(
             LEFT JOIN vault.audio_variant v USING(audio_variant_id)
             UNION ALL
             SELECT p.external_reference_id,NULL::uuid,p.recording_id,'SERVER_CATALOG','VAULT',1,
-                   {PUBLIC_TITLE},{PUBLIC_ARTIST},v.duration_ms,
+                   {PUBLIC_TITLE},{PUBLIC_ARTIST},{catalog_album},v.duration_ms,
                    CASE WHEN lower(r.title)=lower(:query) THEN 3 ELSE 4 END, 0, left(r.title,96),
                    label.page_key IS NOT NULL OR r.identity_status<>'PROVISIONAL',
                    label.page_key IS NOT NULL OR r.identity_status<>'PROVISIONAL',
@@ -189,6 +260,7 @@ def search_playback_page(
             FROM ({PUBLISHED_AUDIO}) p JOIN catalog.recording r USING(recording_id)
             JOIN catalog.artist_credit a USING(artist_credit_id)
             {PUBLIC_LABEL_JOIN}
+            {release_join}
             JOIN vault.audio_variant v USING(audio_variant_id)
             WHERE ({catalog_match})
               AND NOT EXISTS (SELECT FROM owned o WHERE o.availability_status='VAULT'
@@ -198,7 +270,7 @@ def search_playback_page(
                     ON link.user_track_ref_id=o.ref
                   WHERE link.external_reference_id=p.external_reference_id
                     AND link.relation_role='PRIMARY_SOURCE')
-        )
+        ), hits AS (SELECT *, {sort_rank} AS sort_rank FROM candidates)
         SELECT page.*, CASE WHEN page.ref IS NULL THEN {CATALOG_MEMBERS} END AS members
         FROM (SELECT * FROM hits
             WHERE (sort_rank,sort_age,sort_title COLLATE "C",id) > (:rank,:age,:label,:after_id)
@@ -208,8 +280,11 @@ def search_playback_page(
     """),
             {
                 "owner": principal.user_id,
-                "needle": _search_pattern(query),
-                "stage_needle": _search_pattern(alias.stage) if alias else None,
+                "needle": f"%{exact}%",
+                "exact": exact,
+                "pair_needle": f"%{pair_exact}%",
+                "pair_exact": pair_exact,
+                "stage_needle": f"%{_literal(search_label(alias.stage))}%" if alias else None,
                 "query": query,
                 "limit": limit + 1,
                 "rank": rank,
@@ -237,6 +312,8 @@ def search_playback_page(
             )
         }
         public = row["ref"] is None
+        if kind == MusicSearchKind.ALL and row["album"]:
+            result["album"] = row["album"]
         fallback_title, fallback_artist = track_names(
             row["title"] if public and row["has_title"] else row["original_label"] or row["title"],
             row["artist"],

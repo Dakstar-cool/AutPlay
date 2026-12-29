@@ -17,7 +17,6 @@
     <string name="voice_failed">Не удалось подтвердить действие. Проверьте микрофон и состояние плеера.</string>
     <string name="voice_denied">Без доступа к микрофону доступно ручное управление.</string>
     <string name="voice_room">Voice недоступен в комнате или при восстановлении очереди</string>
-    <string name="voice_settings">Звук и AutPlay Voice</string>
     <string name="voice_settings_error">Настройки звука недоступны</string>
     <string name="voice_save_error">Не удалось сохранить настройки</string>
     <string name="voice_level">Громкость плеера</string>

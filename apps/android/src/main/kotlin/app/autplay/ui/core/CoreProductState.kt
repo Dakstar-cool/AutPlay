@@ -291,6 +291,7 @@ public data class CoreTrackSummary(
     public val removed: Boolean = false,
     public val likedAtMs: Long? = null,
     public val genre: String? = null,
+    public val aliasIds: List<String> = emptyList(),
 )
 
 public fun filterAndSortTracks(
@@ -302,7 +303,7 @@ public fun filterAndSortTracks(
         when (filter) {
             LibraryFilter.All -> true
             LibraryFilter.Loved -> track.loved
-            LibraryFilter.OnDevice -> track.onDevice
+            LibraryFilter.OnDevice -> track.onDevice || track.downloaded
             LibraryFilter.Downloaded -> track.downloaded
             LibraryFilter.Available -> track.availability == TrackAvailability.Available
             LibraryFilter.Unavailable -> track.availability != TrackAvailability.Available

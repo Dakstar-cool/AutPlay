@@ -1,7 +1,7 @@
 """Synthetic MusicBrainz pages. No HTTP, database or production credentials."""
 
 from contextlib import nullcontext
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -9,16 +9,62 @@ from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID
 
 import pytest
+from autplay.adapters.postgresql.models import ArtistSubscriptionRow, CatalogBrowsePageRow
 from autplay.adapters.public_music_search import MusicBrainzDiscoveryProvider
 from autplay.application import follow_refresh
 from autplay.application.follow_policy import FollowPolicy
 from autplay.application.music_discovery import MusicDiscoveryService
 from autplay.application.music_library import MusicError
 from autplay.application.release_approvals import ReleaseGrant
+from autplay.application.subscription_release import recent_release
 from autplay.domain.auth import AccountRole, Principal
 
 ARTIST, OTHER, GUEST, RELEASE, TRACK, RECORDING = (UUID(int=i) for i in range(1, 7))
 DAY = date(2026, 12, 24)
+
+
+def test_exact_edition_must_be_current_and_no_earlier_than_the_subscription() -> None:
+    now = datetime.combine(DAY, datetime.min.time(), tzinfo=UTC)
+    follows = ArtistSubscriptionRow(subscribed_at=now - timedelta(days=10))
+    preview = [{"release_id": str(RELEASE), "release_date": str(DAY)}]
+    page = CatalogBrowsePageRow(observed_at=now, document={"latest": preview})
+    assert recent_release(page, follows, RELEASE, now) == str(DAY)  # Existing cached preview.
+    rejected_editions: tuple[object, ...] = (
+        None,
+        [],
+        {},
+        {str(OTHER): str(DAY)},
+        {str(RELEASE): [str(DAY)]},
+        {str(RELEASE): str(DAY)[:7]},
+        {str(RELEASE): str(DAY - timedelta(days=7))},
+        {str(RELEASE): str(DAY + timedelta(days=1))},
+    )
+    for rejected in rejected_editions:
+        page.document = {"latest": preview, "recent_editions": rejected}
+        assert recent_release(page, follows, RELEASE, now) is None
+    valid = str(DAY - timedelta(days=6))
+    page.document = {"latest": [], "recent_editions": {str(RELEASE): valid}}
+    assert recent_release(page, follows, RELEASE, now) == valid
+    follows.subscribed_at = now - timedelta(days=5)
+    assert recent_release(page, follows, RELEASE, now) is None
+    follows.subscribed_at = now - timedelta(days=6)
+    page.observed_at = now - timedelta(hours=13)
+    assert recent_release(page, follows, RELEASE, now) is None
+    page.observed_at = now
+    page.document["retry_at"] = (now + timedelta(seconds=30)).isoformat()
+    assert recent_release(page, follows, RELEASE, now) is None
+
+
+def test_subscription_and_database_clock_share_the_utc_catalogue_day() -> None:
+    now = datetime(2026, 12, 24, 21, 30, tzinfo=UTC)
+    local = now.astimezone(timezone(timedelta(hours=3)))
+    follows = ArtistSubscriptionRow(subscribed_at=local)
+    page = CatalogBrowsePageRow(
+        observed_at=now, document={"recent_editions": {str(RELEASE): str(DAY)}}
+    )
+    assert recent_release(page, follows, RELEASE, now) == str(DAY)
+    page.document = {"recent_editions": {str(RELEASE): str(local.date())}}
+    assert recent_release(page, follows, RELEASE, local) is None
 
 
 def _member(identity: UUID, join: str = "") -> dict[str, Any]:
@@ -166,7 +212,7 @@ def test_busy_cache_cannot_certify_unverified_release_credits() -> None:
 
 
 def _discovery(
-    fallback: bool, join: str, *, flat: bool = False
+    fallback: bool, join: str, *, flat: bool = False, no_ids: bool = False
 ) -> tuple[MusicDiscoveryService, Mock]:
     http = Mock()
     row: dict[str, Any] = {
@@ -177,6 +223,8 @@ def _discovery(
     (row["recording"] if fallback else row)["artist-credit"] = credit
     if flat:
         row["artist-credit"] = [{"name": f"Same name{join}Guest"}]
+    if no_ids:
+        row["artist-credit"] = [{"name": "Same name"}]
     http.json.return_value = {
         "id": str(RELEASE),
         "title": "Edition",
@@ -220,19 +268,20 @@ def test_flat_track_label_does_not_hide_structured_guest_on_recording() -> None:
 
 
 @pytest.mark.parametrize(
-    ("artist", "recording", "allow", "expected"),
+    ("artist", "recording", "allow", "no_ids", "expected"),
     [
-        (GUEST, RECORDING, False, "edition_excluded"),
-        (GUEST, RECORDING, True, "source_unavailable"),
-        (ARTIST, RECORDING, False, "source_unavailable"),
-        (OTHER, RECORDING, True, "artist_not_credited"),
-        (GUEST, TRACK, True, "recording_unavailable"),
+        (GUEST, RECORDING, False, False, "edition_excluded"),
+        (GUEST, RECORDING, True, False, "source_unavailable"),
+        (ARTIST, RECORDING, False, False, "source_unavailable"),
+        (OTHER, RECORDING, True, False, "artist_not_credited"),
+        (GUEST, TRACK, True, False, "recording_unavailable"),
+        (ARTIST, RECORDING, False, True, "artist_not_credited"),
     ],
 )
 def test_catalogue_guest_is_checked_even_if_grant_says_primary(
-    artist: UUID, recording: UUID, allow: bool, expected: str
+    artist: UUID, recording: UUID, allow: bool, no_ids: bool, expected: str
 ) -> None:
-    service, _ = _discovery(False, " feat. ")
+    service, _ = _discovery(False, " feat. ", no_ids=no_ids)
     now = datetime.combine(DAY, datetime.min.time(), tzinfo=UTC)
     actor = Principal(UUID(int=20), UUID(int=21), UUID(int=22), AccountRole.USER)
     subscription = UUID(int=30)
@@ -265,6 +314,7 @@ def test_catalogue_guest_is_checked_even_if_grant_says_primary(
         patch.object(follow_refresh, "load_policy", return_value=policy),
         patch.object(follow_refresh, "background_allowed", return_value=True),
         patch.object(follow_refresh, "ResourceAuthorityGate"),
+        patch.object(follow_refresh, "release_grants", return_value=[grant]),
         patch.object(follow_refresh, "_catalog_turn", return_value=nullcontext(True)),
         patch.object(refresh, "_search", return_value={"candidates": []}) as search,
     ):

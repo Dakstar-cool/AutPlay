@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from time import monotonic, sleep
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -612,6 +613,61 @@ def test_cleanup_bounds_anonymous_challenges_invitations_and_expired_sessions(
         assert database_connection.execute(f"SELECT count(*) FROM account.{table}").fetchone() == (
             0,
         )
+
+
+def test_concurrent_first_login_challenges_charge_both_windows(
+    web_service: WebAdminService, database_connection: Connection[object]
+) -> None:
+    # Allow both readers through, but queue both first writes before releasing the table.
+    database_connection.execute("LOCK TABLE account.web_login_rate_window IN SHARE MODE")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            requests = [
+                executor.submit(web_service.login_challenge_rate_gate, b"same-source", now=NOW)
+                for _ in range(2)
+            ]
+            deadline = monotonic() + 10
+            while database_connection.execute(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND mode='RowExclusiveLock' "
+                "AND relation='account.web_login_rate_window'::regclass "
+                "AND database=(SELECT oid FROM pg_database WHERE datname=current_database())"
+            ).fetchone() != (2,):
+                assert monotonic() < deadline, "both first writes must contend"
+                sleep(0.01)
+        finally:
+            database_connection.rollback()
+        for request in requests:
+            request.result(timeout=10)
+    assert database_connection.execute(
+        "SELECT attempt_count FROM account.web_login_rate_window"
+    ).fetchall() == [(2,), (2,)]
+
+
+def test_concurrent_login_attempts_share_the_final_slot_and_reset_on_expiry(
+    web_service: WebAdminService, database_connection: Connection[object]
+) -> None:
+    def attempt(now: datetime) -> bool:
+        try:
+            web_service.login_rate_gate(b"source", b"invitation", b"x" * 32, now=now)
+        except WebAdminError as exc:
+            assert str(exc) == "rate_limited"
+            return False
+        return True
+
+    for _ in range(9):
+        assert attempt(NOW)
+    expiry = NOW + timedelta(minutes=15)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert sum(executor.map(attempt, [expiry - timedelta(seconds=1)] * 2)) == 1
+    windows = (
+        "SELECT window_started_at, expires_at, attempt_count FROM account.web_login_rate_window"
+    )
+    assert database_connection.execute(windows).fetchall() == [(NOW, expiry, 10)] * 3
+    assert attempt(expiry)
+    assert (
+        database_connection.execute(windows).fetchall()
+        == [(expiry, expiry + timedelta(minutes=15), 1)] * 3
+    )
 
 
 def test_anonymous_challenge_rate_state_is_bounded_and_cleaned(

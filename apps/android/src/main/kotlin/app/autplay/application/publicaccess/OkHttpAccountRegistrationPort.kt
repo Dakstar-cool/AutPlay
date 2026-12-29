@@ -2,6 +2,7 @@ package app.autplay.application.publicaccess
 
 import app.autplay.application.profilepairing.OriginNormalizer
 import app.autplay.application.profilepairing.requireCanonicalUuid
+import app.autplay.data.network.withAutPlayRedirectPolicy
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,7 +24,7 @@ class OkHttpAccountRegistrationPort(
     client: OkHttpClient = OkHttpClient.Builder().callTimeout(Duration.ofSeconds(20)).followRedirects(false).followSslRedirects(false).build(),
     private val allowUnsafeDevelopmentHttp: Boolean = false,
 ) : AccountRegistrationPort {
-    private val client = client
+    private val client = client.withAutPlayRedirectPolicy()
 
     override suspend fun redeem(request: SignedAccountRegistrationRequest): Result<AccountRegistrationResponse> = withContext(Dispatchers.IO) {
         runCatching {

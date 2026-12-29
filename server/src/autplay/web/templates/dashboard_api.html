@@ -1,3 +1,4 @@
+{% from "diagnostic_alerts.html" import alerts with context %}
 {% macro chart(points, peak, color) -%}
 <div class="api-chart {{ color }}" aria-hidden="true">
   <span class="api-chart-peak">{{ peak }}</span>
@@ -9,8 +10,17 @@
 </div>
 {%- endmacro %}
 
-{% if api_traffic|default(none) %}
-<section data-api-traffic aria-labelledby="api-traffic-title">
+{% macro diagnostic_highlight(title, row) -%}
+<article class="section-card">
+  <div class="status-line"><h3>{{ t(title) }}</h3>{% if row.status %}<span class="pill pill-warn">HTTP {{ row.status }}</span>{% endif %}</div>
+  <p><strong>{{ t('api_stage_' ~ row.stage) }}</strong> · {{ t('api_reason_' ~ row.reason) }}</p>
+  <p>{{ format_datetime(row.last_at, seconds=true) }} · {{ t('api_traffic_requests') }} — {{ format_count(row.count) }}</p>
+</article>
+{%- endmacro %}
+
+{% if api_traffic|default(none) or diagnostic_alerts is defined %}
+<section data-api-traffic aria-labelledby="{{ 'api-traffic-title' if api_traffic|default(none) else 'api-diagnostics-title' }}">
+  {% if api_traffic|default(none) %}
   <div class="section-heading"><h2 id="api-traffic-title">{{ t('api_traffic_title') }}</h2></div>
   <p class="page-summary">{{ t('api_traffic_combined_window' if api_traffic_combined|default(false) else 'api_traffic_window') }}</p>
   {% if api_traffic_missing_peers|default(0) %}<p class="notice" role="status">{{ t('api_traffic_missing_peers') }}</p>{% endif %}
@@ -41,5 +51,60 @@
     </div>
   </details>
   {% elif not api_traffic_missing_peers|default(0) %}<p class="empty">{{ t('api_traffic_empty') }}</p>{% endif %}
+  {% set diagnostics = api_traffic.diagnostics %}
+  {% endif %}
+  <section data-api-diagnostics aria-labelledby="api-diagnostics-title">
+    <div class="section-heading">
+      <h3 id="api-diagnostics-title">{{ t('api_diag_title') }}</h3>
+      {% if diagnostic_alerts is defined %}<a href="/admin/connection-history?lang={{ locale }}">{{ t('diag_history_title') }}</a>{% endif %}
+    </div>
+    {% if diagnostic_alerts is defined %}{{ alerts(diagnostic_alerts) }}{% endif %}
+    {% if diagnostics is defined %}
+    {% if diagnostics.partial or diagnostics.omitted %}
+    <p class="notice" role="status">{{ t('api_diag_partial') }}{% if diagnostics.omitted %} {{ t('api_diag_omitted') }} — {{ format_count(diagnostics.omitted) }}.{% endif %}</p>
+    {% endif %}
+    {% if diagnostics.recent %}
+    <div class="section-grid">
+      {{ diagnostic_highlight('api_diag_recent', diagnostics.recent) }}
+      {% if diagnostics.frequent %}{{ diagnostic_highlight('api_diag_frequent', diagnostics.frequent) }}{% endif %}
+    </div>
+    {% endif %}
+    {% if diagnostics.successes %}
+    <p class="page-summary" data-api-successes><strong>{{ t('api_diag_successes') }}</strong>
+      {% for stage, count in diagnostics.successes %} · {{ t('api_stage_' ~ stage) }} {{ format_count(count) }}{% endfor %}
+    </p>
+    {% endif %}
+    {% if diagnostics.probes %}
+    <p class="page-summary">{{ t('api_reason_login_probe') }} · HTTP 403 × {{ format_count(diagnostics.probes) }}. {{ t('api_diag_probe_hint') }}</p>
+    {% endif %}
+    {% if not diagnostics.rows %}<p class="page-summary">{{ t('api_diag_empty') }}</p>{% endif %}
+    <p class="page-summary">{{ t('api_diag_scope') }}</p>
+    {% if diagnostics.rows %}
+    <details class="queue-details">
+      <summary>{{ t('api_diag_details') }}</summary>
+      {% if diagnostics.hidden %}<p class="page-summary">{{ t('api_diag_hidden') }} — {{ format_count(diagnostics.hidden) }}.</p>{% endif %}
+      <div class="table-scroll" tabindex="0" role="region" aria-label="{{ t('api_diag_details') }}">
+        <table>
+          <thead><tr>
+            {% for label in ('api_diag_stage', 'api_diag_reason', 'api_diag_http', 'api_traffic_requests', 'api_diag_latest', 'api_diag_max_ms') %}
+            <th scope="col">{{ t(label) }}</th>
+            {% endfor %}
+          </tr></thead>
+          <tbody>{% for row in diagnostics.rows %}
+            <tr data-api-stage="{{ row.stage }}" data-api-reason="{{ row.reason }}" data-api-status="{{ row.status }}">
+              <td data-label="{{ t('api_diag_stage') }}">{{ t('api_stage_' ~ row.stage) }}</td>
+              <td data-label="{{ t('api_diag_reason') }}">{{ t('api_reason_' ~ row.reason) }}</td>
+              <td data-label="{{ t('api_diag_http') }}">{{ row.status or '—' }}</td>
+              <td data-label="{{ t('api_traffic_requests') }}">{{ format_count(row.count) }}</td>
+              <td data-label="{{ t('api_diag_latest') }}">{{ format_datetime(row.last_at, seconds=true) }}</td>
+              <td data-label="{{ t('api_diag_max_ms') }}">{{ format_count(row.max_ms) }}</td>
+            </tr>
+          {% endfor %}</tbody>
+        </table>
+      </div>
+    </details>
+    {% endif %}
+    {% endif %}
+  </section>
 </section>
 {% endif %}

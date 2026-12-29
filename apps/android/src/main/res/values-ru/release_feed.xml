@@ -1,0 +1,7 @@
+<resources>
+    <string name="release_feed_partial_date">У некоторых релизов не указан месяц выхода. Пока не можем определить, какие из них новые.</string>
+    <string name="release_feed_last">Последний релиз</string>
+    <string name="release_feed_updating">Проверяем новинки…</string>
+    <string name="release_feed_delayed">Каталог ещё обновляется. Загляните позже.</string>
+    <string name="release_feed_unavailable">Не удалось проверить новинки. Откройте главную ещё раз, чтобы повторить проверку.</string>
+</resources>

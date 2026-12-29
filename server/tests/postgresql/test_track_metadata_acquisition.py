@@ -953,7 +953,7 @@ def test_mood_projection_is_versioned_and_preserves_a_manual_clear(database_url:
         previous = service.get(principal, ref_id)
         assert "audio_moods_v1" not in previous and "moods" not in previous["fields"]
         assert "audio_mood_version" not in previous
-        for explicit in (["Focus"], None):
+        for explicit in (["Focus"], ["sad"], ["happy"], [], None):
             service.command(
                 principal,
                 ref_id,
@@ -962,15 +962,36 @@ def test_mood_projection_is_versioned_and_preserves_a_manual_clear(database_url:
                 action="EDIT",
                 fields={"moods": explicit},
             )
+            # The worker started before EDIT. Its same-generation results arrive
+            # after the correction, alongside an unrelated valid metadata field.
+            opposite = "sad" if explicit == ["happy"] else "happy"
             service.apply_worker(
-                ref_id, generation, context, audio_variant_id=variant, inferred_moods=("energy",)
+                ref_id,
+                generation,
+                context,
+                audio_variant_id=variant,
+                inferred_moods=(opposite,),
+                catalogue_moods=("mtg_jamendo_audio", f"{variant}:track", (opposite,)),
+                fields={"moods": [opposite], "label": "Updated"},
+                evidence=FieldEvidence("EMBEDDED", "sha256:test", datetime.now(UTC).isoformat()),
             )
             previous = service.get(principal, ref_id)
             assert previous["fields"]["moods"] == explicit
+            assert previous["fields"]["label"] == "Updated"
+            assert previous["provenance"]["moods"]["source"] == "USER"
             assert previous["provenance"]["moods"]["locked"] is True
             assert "audio_moods_v1" not in previous
             assert "audio_mood_version" not in previous
             with sessions() as session:
+                document = session.get_one(TrackMetadataRow, ref_id).document
+                assert document["audio_moods_v1"] == ["calm"]
+                assert document["audio_mood_version"] == 5
+                assert "catalogue_moods_v1" not in document
+                boot = _bootstrap_projections(session, principal.user_id)
+                assert (
+                    next(item[3] for item in boot if item[0] == "USER_TRACK_REF")["metadata_v1"]
+                    == previous
+                )
                 key = (ref_id, previous["revision"])
                 assert session.get_one(TrackMetadataRevisionRow, key).snapshot == previous
                 assert session.get_one(TrackMetadataRevisionRow, original_key).snapshot == view

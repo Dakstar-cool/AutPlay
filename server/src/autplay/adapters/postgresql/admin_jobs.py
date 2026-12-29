@@ -27,7 +27,11 @@ from autplay.domain.web_admin import WebAdminError
 
 _PENDING = ("QUEUED", "RETRY_WAIT", "PAUSED", "RUNNING")
 _STAGES = {"DOWNLOADING", "UPLOADING", "PROCESSING", "RESOURCE_WAIT"}
-_AUTOMATIC = {"music.popular-release.track", "music.preservation.original"}
+_AUTOMATIC = {
+    "music.popular-release.track",
+    "music.personal-release.track",
+    "music.preservation.original",
+}
 _ERRORS = {
     "provider_timeout": "timeout",
     "provider_unavailable": "provider",

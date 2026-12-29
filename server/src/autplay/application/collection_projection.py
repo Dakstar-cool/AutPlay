@@ -61,6 +61,15 @@ def track_key(owner: UUID, provider: str, track: dict[str, Any]) -> UUID | None:
     return uuid5(owner, f"external-track:{provider}:{key}") if key else None
 
 
+def _favorite_excluded(provider: str, snapshot: dict[str, Any]) -> bool:
+    # Keep in step with artist_onboarding._ELIGIBLE_IMPORT. SoundCloud previews
+    # only qualify after the owner confirms independent AutPlay catalog matches.
+    return not (
+        provider == "yandex"
+        or (provider == "soundcloud" and snapshot.get("catalog_selection") is True)
+    )
+
+
 def recording_matches(
     session: Session, row: CollectionImportRow, items: list[dict[str, Any]] | None = None
 ) -> tuple[dict[str, UUID], set[UUID]]:
@@ -589,11 +598,13 @@ def project_collection(session: Session, row: CollectionImportRow) -> None:
                 library.add(ref_id)
             if row.action == "FAVORITES" and ref_id not in preferences and t["track_id"]:
                 liked_at_ms = _source_like_time(t.get("liked_at"))
+                excluded = _favorite_excluded(row.provider, row.snapshot)
                 session.add(
                     UserTrackPreferenceRow(
                         user_track_ref_id=ref_id,
                         preference="LIKED",
-                        excluded_from_taste=True,
+                        excluded_from_taste=excluded,
+                        updated_at=now,
                         liked_at_ms=liked_at_ms,
                     )
                 )
@@ -607,7 +618,7 @@ def project_collection(session: Session, row: CollectionImportRow) -> None:
                         "preference": "LIKED",
                         "liked_at_ms": liked_at_ms,
                         "rating": None,
-                        "excluded_from_taste": True,
+                        "excluded_from_taste": excluded,
                         "updated_at_ms": int(now.timestamp() * 1000),
                     },
                 )

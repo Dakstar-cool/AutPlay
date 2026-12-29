@@ -87,6 +87,9 @@ class PlaybackCheckpoint(BaseModel):
     position_ms: int = Field(ge=0, le=2**53 - 1)
     repeat_mode: Literal["OFF", "ONE", "ONCE", "ALL"] = "OFF"
     wave_mode: Literal["GENERAL", "WORK", "SLEEP"] | None = None
+    # Older readers can play the transferred queue with a null wave_mode, but
+    # must not extend an unfamiliar-only selection as a regular personal Wave.
+    unfamiliar_only: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     genre: str | None = Field(
         default=None,
         pattern=r"^(?:[a-z_]{1,24}|tag:[\p{L}\p{N}][\p{L}\p{M}\p{N} &+.'\u2019()/]{0,99})$",
@@ -96,6 +99,14 @@ class PlaybackCheckpoint(BaseModel):
 
     @model_validator(mode="after")
     def validate_queue(self) -> PlaybackCheckpoint:
+        if self.unfamiliar_only and (
+            self.wave_mode is not None
+            or self.genre is not None
+            or self.album_title is not None
+            or self.album_artist is not None
+            or any(item.album_track for item in self.items)
+        ):
+            raise ValueError("Incompatible unfamiliar playback queue")
         if self.genre and self.genre.startswith("tag:"):
             label = self.genre[4:]
             if (

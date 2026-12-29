@@ -33,12 +33,19 @@ internal object MueWheel {
         }
     }
 
+    /** A confirmed refinement also supplies every registered subset, even if a
+     * particular axis has no intermediate pair. Never infer sibling branches. */
+    fun parents(id: String): Set<String> {
+        val terms = branches[id] ?: return setOfNotNull(HomeWheelTags.family(id))
+        return terms + (matching(terms) - id)
+    }
+
     fun children(parent: String, mixes: Map<String, HomeWheelMix>): List<String> {
         val terms = branches[parent] ?: setOf(parent)
         if (terms.size >= 3) return emptyList()
         return branches.filter { (id, child) ->
             child.size == terms.size + 1 && child.containsAll(terms) &&
-                (mixes[id]?.recordingCount ?: 0) >= HomeWheelRanking.MIN_MIX_TRACKS
+                mixes[id]?.isAvailable == true
         }.keys.sortedWith(compareByDescending<String> { mixes.getValue(it).recordingCount }.thenBy { it })
     }
 
@@ -67,7 +74,7 @@ internal object MueWheel {
 
     /** Keep a frequent choice next to the time suggestion, even on a large library. */
     fun roots(hour: Int, suggestions: HomeWheelSuggestions): List<String> {
-        val playable = suggestions.mixes.filterValues { it.recordingCount >= HomeWheelRanking.MIN_MIX_TRACKS }
+        val playable = suggestions.mixes.filterValues { it.isAvailable }
         // Named mixes can be played directly, but are not axes for combining tags.
         val roots = playable.keys.filter { it in axes || it in NamedWaveMix.available }
         if (roots.isEmpty()) return emptyList()

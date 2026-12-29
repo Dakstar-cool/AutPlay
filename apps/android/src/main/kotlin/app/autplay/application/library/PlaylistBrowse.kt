@@ -1,6 +1,33 @@
 package app.autplay.application.library
 
+import app.autplay.data.local.entity.TrackMetadataEntity
 import kotlin.random.Random
+
+internal data class PlaylistArtwork(val trackId: String, val releaseMbid: String?)
+
+internal fun TrackMetadata.playlistArtworkRelease(): String? =
+    text("mb_release_id")?.takeIf { it.isNotBlank() }
+        ?: albumGroup()?.takeIf { it.provider == "MUSICBRAINZ" }?.releaseId
+
+/** A confirmed release can still have no cover. Prefer track art without probing the network. */
+internal fun List<CorePlaylistDetailEntry>.preferredPlaylistArtwork(): PlaylistArtwork? {
+    val row = firstOrNull { it.hasTrackArtwork } ?: firstOrNull { it.artworkReleaseMbid != null } ?: return null
+    return PlaylistArtwork(row.localUserTrackRefId, row.artworkReleaseMbid)
+}
+
+/** Search the whole order for one SHA first. Only decode a bounded sample of potential releases on a miss. */
+internal suspend fun firstPlaylistArtwork(
+    candidates: suspend (trackArtwork: Boolean, limit: Int) -> List<TrackMetadataEntity>,
+): PlaylistArtwork? {
+    val own = candidates(true, 1).firstOrNull()
+    if (own != null) {
+        return PlaylistArtwork(own.localUserTrackRefId, runCatching { own.decoded() }.getOrNull()?.playlistArtworkRelease())
+    }
+    return candidates(false, 16).firstNotNullOfOrNull { row ->
+        val release = runCatching { row.decoded() }.getOrNull()?.playlistArtworkRelease()
+        release?.let { PlaylistArtwork(row.localUserTrackRefId, it) }
+    }
+}
 
 /** Only this ordered identity and availability projection is kept for every entry. */
 data class CorePlaylistOrderEntry(

@@ -92,6 +92,7 @@ class WaveMoodEvidenceTest {
                 seed(db, n)
                 change(n, 41, version = if (n == 3) null else 6)
             }
+            assertTrue(HomeWheelRanking.suggestions(db, profile, null).mixes.isEmpty())
             val sessions = mutableSetOf<String>()
             suspend fun play(
                 n: Int, ms: Long, reason: String = "MANUAL_NEXT", activity: String = "calm",
@@ -100,7 +101,8 @@ class WaveMoodEvidenceTest {
                 val ref = id(n)
                 val old = db.queueDao().activeSnapshotOnce()
                 val guard = OrdinaryQueueReplacementGuard(old?.queueSnapshotId, old?.queueType, null)
-                val mix = HomeWheelRanking.suggestions(db, profile, null).mixes.getValue(activity)
+                // Exercise direct queue selection with short clips, independent of catalogue visibility.
+                val mix = HomeWheelMix(activity, null, (1..4).map(::id).toSet())
                 // No other writers. Read the actual committed queue before any test mutations.
                 val wave = requireNotNull(PersonalWaveQueue(db).start(null, guard, false, { true }, mix) { _, _ ->
                     error("Offline library wave must not make a request")

@@ -78,8 +78,12 @@ class VoiceSessionTest {
         }
         assertTrue(series.acceptFinal(wake, confident, 300))
         assertFalse(series.acceptFinal(wake, confident, 301))
+        assertFalse(series.startWaiting(302))
+        assertTrue(series.startCommand(303))
+        assertFalse(series.startCommand(304))
         assertTrue(series.startWaiting(5000))
         assertTrue(series.acceptFinal(wake, confident, 6000))
+        assertTrue(series.startCommand(6001))
         assertTrue(series.startWaiting(18000))
         assertEquals(12050L, series.remaining(18000))
         assertTrue(series.open(30049))
@@ -98,7 +102,25 @@ class VoiceSessionTest {
         val expired = VoiceSeries()
         expired.startWaiting(0)
         assertTrue(expired.acceptFinal(wake, confident, 29999))
+        assertTrue(expired.startCommand(29999))
         assertFalse(expired.open(30000))
         assertFalse(expired.startWaiting(30001))
+    }
+
+    @Test fun delayedCaptureNeedsALiveUnusedWake() {
+        val series = VoiceSeries()
+        assertFalse(series.startCommand(0))
+        assertTrue(series.startWaiting(10))
+        assertFalse(series.startCommand(11))
+        assertTrue(series.acceptFinal(wake, confident, 12))
+        assertFalse(series.startCommand(30010))
+        assertFalse(series.startCommand(13))
+        assertFalse(series.startWaiting(14))
+        val canceled = VoiceSeries()
+        canceled.startWaiting(10)
+        canceled.acceptFinal(wake, confident, 11)
+        canceled.close()
+        assertFalse(canceled.startCommand(12))
+        assertEquals(0L, canceled.remaining(12))
     }
 }

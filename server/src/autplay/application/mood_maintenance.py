@@ -10,6 +10,7 @@ from autplay.adapters.postgresql.models import JobRow, LibraryEntryRow, UserTrac
 from autplay.adapters.postgresql.models.account import UserAccountRow
 from autplay.adapters.postgresql.models.track_metadata import TrackMetadataRow
 from autplay.adapters.postgresql.vault_runtime import PostgresVaultRuntime
+from autplay.application.metadata_projection import moods_locked
 from autplay.application.metadata_publication import publish_mood_revision
 from autplay.application.sync import _acquire_sync_owner_publish_lock
 from autplay.application.track_metadata import TrackMetadataService
@@ -71,12 +72,7 @@ def maintain_moods(
     )
     for ref, row, in_vault in rows:
         doc = row.document
-        proof = doc.get("provenance", {}).get("moods", {})
-        if (
-            doc.get("fields", {}).get("moods")
-            or proof.get("locked")
-            or proof.get("source") == "USER"
-        ):
+        if doc.get("fields", {}).get("moods") or moods_locked(doc):
             counts["protected"] += 1
             continue
         job = session.get(JobRow, row.job_id, populate_existing=True) if row.job_id else None

@@ -1,16 +1,17 @@
 <resources>
-    <string name="settings_complete_tracks">Tracks play from beginning to end. Preloading can reduce pauses between them; it does not crossfade or trim audio.</string>
-    <string name="settings_replay_gain">ReplayGain</string>
+    <string name="settings_replay_gain">Volume normalization</string>
     <string name="settings_gain_off">Off</string>
     <string name="settings_gain_track">Track</string>
     <string name="settings_gain_album">Album</string>
-    <string name="settings_gain_tags_help">Tracks use embedded ReplayGain or the server measurement when available. Album mode prefers album gain and falls back to track gain.</string>
+    <string name="settings_gain_tags_help">Tracks use ReplayGain tags or server measurements. If an album has no gain tag, each track uses its own level.</string>
     <string name="settings_gain_preamp">Preamp</string>
     <string name="settings_gain_protection">Prevent clipping</string>
     <string name="settings_equalizer">Equalizer</string>
-    <string name="settings_equalizer_headroom">Boosts reserve headroom to prevent overload, so overall volume may decrease. Audio settings are saved on this device.</string>
+    <string name="settings_equalizer_headroom">Boosting frequencies can lower overall volume to prevent clipping. This device saves your audio settings.</string>
     <string name="settings_equalizer_band">%1$d Hz</string>
-    <string name="settings_audio_db">%1$s: %2$+d dB</string>
+    <string name="settings_equalizer_band_khz">%1$d kHz</string>
+    <string name="settings_audio_db">%1$s · %2$s</string>
+    <string name="settings_audio_level_db">%1$+d dB</string>
     <string name="settings_equalizer_reset">Reset bands</string>
     <string name="settings_equalizer_flat">Flat</string>
     <string name="settings_equalizer_bass">Bass</string>

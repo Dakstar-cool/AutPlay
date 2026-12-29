@@ -43,7 +43,8 @@ internal class PersonalLibrarySearch(
                 tracks.map { rows ->
                 state.copy(tracks = rows.filter { (filter != LibraryFilter.Loved || it.loved) &&
                     (filter != LibraryFilter.OnDevice || it.onDevice) &&
-                    (trackQuery.matches(it.title) || matchesCredit(it.artistName)) }.map {
+                    (trackQuery.matches(it.title) || matchesCredit(it.artistName) ||
+                        it.sources.any { source -> trackQuery.matches(source.title) || matchesCredit(source.artistName) }) }.map {
                         CoreTrackUiItem(it.localUserTrackRefId, it.title.orEmpty(), it.artistName, loved = it.loved)
                     })
                 }
@@ -53,7 +54,7 @@ internal class PersonalLibrarySearch(
             }
             LibrarySection.Albums -> library.releaseSummaries(profile, Int.MAX_VALUE).map { rows ->
                 state.copy(albums = rows.filter { matches(it.title) || matchesCredit(it.artistName) }.map {
-                    CoreCollectionUiItem(it.stableId, it.title, it.artistName, it.ownedTrackCount, it.artworkTrackId, it.mbid, it.releaseDateText)
+                    CoreCollectionUiItem(it.stableId, it.title, it.artistName, it.ownedTrackCount, it.artworkTrackId, it.mbid, it.releaseDateText, it.releaseGroup)
                 })
             }
             LibrarySection.Playlists -> database.playlistDao().libraryPlaylists(owner, Int.MAX_VALUE).map { rows ->
@@ -93,8 +94,5 @@ internal fun LibraryScreenUiState.withSavedCollections(
         item.route?.let { CoreCollectionUiItem(it, title, null) }
     }
     val visible = (matching + extra).distinctBy { it.id }
-    val art = (overview.sectionArtwork - LibrarySection.Albums).toMutableMap()
-    visible.firstNotNullOfOrNull { it.artworkTrackId }?.let { art[LibrarySection.Albums] = it }
-    return copy(likedArtists = artistsSaved.distinctBy { it.id }, albums = visible,
-        overview = overview.copy(sectionArtwork = art))
+    return copy(likedArtists = artistsSaved.distinctBy { it.id }, albums = visible)
 }

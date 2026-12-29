@@ -13,13 +13,15 @@ class AccountSessionScreenTest {
     @get:Rule val compose = createComposeRule()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
-    @Test fun signOutConfirmationDoesNotAskForPassword() {
+    @Test fun unboundSignOutDoesNotAskForPasswordOrWarnAboutAServer() {
         var confirmed = false
         compose.setContent { AutPlayTheme {
             AccountSignOutDialog(recoveryUnsaved = false, onDismiss = {}, onConfirm = { confirmed = true; true })
         } }
         compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
-        compose.onNode(hasClickAction() and hasText(context.getString(R.string.account_sign_out))).performClick()
+        compose.onNodeWithText(context.getString(R.string.account_sign_out_local_warning)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.account_sign_out_explanation)).assertIsDisplayed()
+        compose.onNodeWithTag("account-sign-out-confirm").performClick()
         compose.waitUntil(5_000) { confirmed }
     }
 

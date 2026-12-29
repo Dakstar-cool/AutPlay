@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import struct
 import subprocess
@@ -13,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import perf_counter, sleep
 from typing import BinaryIO, cast
 
 import pytest
@@ -53,8 +55,15 @@ class Child:
 
 
 @contextmanager
-def child() -> Iterator[Child]:
+def child(*, defer_rules: bool | None = None) -> Iterator[Child]:
     arguments, environment = vault_child_launch()
+    if defer_rules is not None:
+        # Use the same isolated interpreter invocation on both sides of the comparison.
+        probe = (
+            "from autplay.adapters.filesystem.vault_child import main; "
+            f"raise SystemExit(main(defer_rules={defer_rules!r}))"
+        )
+        arguments = [arguments[0], "-I", "-c", probe]
     process = subprocess.Popen(
         arguments,
         stdin=subprocess.PIPE,
@@ -157,9 +166,12 @@ def test_bridge_batch_does_not_store_partial_frames(tmp_path: Path, last: bytes)
     assert not root.exists()
 
 
-def test_no_storage_initialization_before_complete_go_and_payload(tmp_path: Path) -> None:
+@pytest.mark.parametrize("defer_rules", [None, True])
+def test_no_storage_initialization_before_complete_go_and_payload(
+    tmp_path: Path, defer_rules: bool | None
+) -> None:
     root = tmp_path / "not-initialized"
-    with child() as worker:
+    with child(defer_rules=defer_rules) as worker:
         assert not root.exists()
         worker.send(b"G", encode_document(upload_command(root, "staging-test", b"x")))
         pending = worker.pending()
@@ -174,8 +186,9 @@ def test_no_storage_initialization_before_complete_go_and_payload(tmp_path: Path
 
 
 @pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("defer_rules", [None, True])
 def test_first_chunk_creates_or_reconciles_zero_receipt_staging(
-    tmp_path: Path, existing: bool
+    tmp_path: Path, existing: bool, defer_rules: bool | None
 ) -> None:
     root = tmp_path / "vault"
     path = root / "staging" / "first-chunk"
@@ -183,7 +196,7 @@ def test_first_chunk_creates_or_reconciles_zero_receipt_staging(
         storage = FilesystemVaultStorage(root)
         storage.create_staging(OpaqueStorageKey("first-chunk"))
         path.write_bytes(b"uncommitted suffix from a dead child")
-    with child() as worker:
+    with child(defer_rules=defer_rules) as worker:
         worker.send(b"G", encode_document(upload_command(root, "first-chunk", b"new")))
         worker.send(b"D", b"new")
         tag, payload = worker.read()
@@ -364,11 +377,12 @@ def test_stream_never_provisions_a_missing_vault(tmp_path: Path) -> None:
     assert not root.exists()
 
 
-def _stream_command(tmp_path: Path) -> tuple[dict[str, object], bytes]:
+def _stream_command(
+    tmp_path: Path, payload: bytes = b"0123456789abcdef"
+) -> tuple[dict[str, object], bytes]:
     storage = FilesystemVaultStorage(tmp_path)
     key = OpaqueStorageKey("range-test")
     storage.create_staging(key)
-    payload = b"0123456789abcdef"
     storage.write_chunk(
         key,
         offset=0,
@@ -405,7 +419,10 @@ def test_range_is_pulled_one_block_at_a_time_and_preserves_requested_bytes(tmp_p
         assert worker.process.wait(timeout=5) == 0
 
 
-def test_stream_sends_hello_before_loading_reader_and_skips_full_models(tmp_path: Path) -> None:
+@pytest.mark.parametrize("defer_rules", [False, True])
+def test_stream_sends_hello_before_loading_reader_and_skips_full_models(
+    tmp_path: Path, defer_rules: bool
+) -> None:
     # Observe the complete GO/read path in a fresh interpreter, not pytest's module cache.
     document, payload = _stream_command(tmp_path)
     commands = io.BytesIO()
@@ -424,10 +441,13 @@ def watch(stream, tag, payload):
         early = (set(sys.modules) - before) & {"pathlib", "autplay.adapters.filesystem.vault_files"}
         if early:
             raise AssertionError(sorted(early))
+        if ("autplay.domain.vault_rules" in sys.modules) == defer_rules:
+            raise AssertionError("unexpected import order")
     write(stream, tag, payload)
 
 vault_child.write_frame = watch
-status = vault_child.main()
+status = vault_child.main(defer_rules=defer_rules)
+assert "autplay.domain.vault_rules" in sys.modules
 heavy = {"typing", "uuid", "dataclasses", "inspect", "autplay.domain.vault", "autplay.ports.vault",
          "autplay.adapters.filesystem.vault"}
 loaded = (set(sys.modules) - before) & heavy
@@ -436,7 +456,7 @@ if loaded:
 raise SystemExit(status)
 """
     result = subprocess.run(
-        [arguments[0], "-I", "-c", probe],
+        [arguments[0], "-I", "-c", f"defer_rules = {defer_rules!r}\n" + probe],
         env=environment,
         input=commands.getvalue(),
         capture_output=True,
@@ -454,6 +474,52 @@ raise SystemExit(status)
     ]
     assert read_frame(replies) == (b"R", b"")
     assert not replies.read()
+
+
+@pytest.mark.parametrize("registration_ms", [0, 25])
+def test_vault_child_startup_pairs(tmp_path: Path, registration_ms: int) -> None:
+    """Run with pytest -s for raw AB/BA timings. The GO delay is synthetic, not a DB."""
+    document, payload = _stream_command(tmp_path, bytes(range(256)) * 512)
+    block = 48 * 1024
+    start = 17
+    document.update(start=start, end=start + 2 * block - 1, io_block_bytes=block)
+    encoded = encode_document(document)
+    for pair, order in enumerate(((False, True), (True, False)), start=1):
+        for defer in order:
+            launch = perf_counter()
+            with child(defer_rules=defer) as worker:
+                hello = perf_counter()
+                if registration_ms:
+                    sleep(registration_ms / 1000)
+                go = perf_counter()
+                worker.send(b"G", encoded)
+                assert worker.read() == (b"O", b"")
+                opened = perf_counter()
+                worker.send(b"N", b"")
+                assert worker.read() == (b"D", payload[start : start + block])
+                first = perf_counter()
+                worker.send(b"N", b"")
+                assert worker.read() == (b"D", payload[start + block : start + 2 * block])
+                second = perf_counter()
+                worker.send(b"N", b"")
+                assert worker.read() == (b"R", b"")
+                assert worker.process.wait(timeout=5) == 0
+                exited = perf_counter()
+            print(
+                json.dumps(
+                    {
+                        "pair": pair,
+                        "defer_rules": defer,
+                        "synthetic_registration_ms": registration_ms,
+                        "launch_to_hello_ms": round((hello - launch) * 1000, 3),
+                        "hello_to_go_ms": round((go - hello) * 1000, 3),
+                        "go_to_open_ms": round((opened - go) * 1000, 3),
+                        "launch_to_48k_ms": round((first - launch) * 1000, 3),
+                        "launch_to_96k_ms": round((second - launch) * 1000, 3),
+                        "launch_to_exit_ms": round((exited - launch) * 1000, 3),
+                    }
+                )
+            )
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,7 @@ internal data class MomentSource(
     val position: Long,
     val source: ResolvedPlaybackSource,
     val title: String?,
+    val artist: String? = null,
 )
 
 @UnstableApi
@@ -74,5 +75,5 @@ internal suspend fun loadMomentSource(
     check(ms in 1..3_600_000L)
     val window = trim ?: PlaybackWindow(0, ms, ms)
     MomentSource(ref, version, window, ((old?.startMs ?: window.startMs) + position).coerceIn(window.startMs, window.endMs),
-        source, track.rawTitle)
+        source, track.rawTitle, track.rawArtist)
 }

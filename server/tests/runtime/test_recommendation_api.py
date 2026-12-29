@@ -227,6 +227,29 @@ def test_recommendation_continuation_parses_and_validates_recording_exclusions()
     assert invalid.status_code == 422
 
 
+def test_unfamiliar_filter_is_opt_in_for_general_ranked_requests_only() -> None:
+    service = FakeRecommendations()
+    headers = {"Authorization": "Bearer good"}
+    path = "/api/v1/recommendations"
+    with _client(service) as client:
+        ordinary = client.post(path, headers=headers, json={})
+        assert "unfamiliar_only" not in ordinary.json()
+        body = {"unfamiliar_only": True, "exclude_recording_ids": [str(uuid4())]}
+        result = client.post(path, headers=headers, json=body)
+        assert result.status_code == 200 and result.json()["unfamiliar_only"] is True
+        assert service.last_query is not None and service.last_query.unfamiliar_only
+        for invalid in ("true", 1, None):
+            rejected = client.post(path, headers=headers, json={"unfamiliar_only": invalid})
+            assert rejected.status_code == 422
+        special = client.post(path, headers=headers, json={**body, "context": "SLEEP"})
+        assert special.status_code == 422
+        for endpoint in ("home", "recommendation-packs"):
+            rejected = client.post(
+                f"/api/v1/{endpoint}", headers=headers, json={"unfamiliar_only": True}
+            )
+            assert rejected.status_code == 422
+
+
 def test_swapping_candidate_generator_preserves_public_dto_shape() -> None:
     bodies: list[dict[str, object]] = []
     for source in ("preferences", "exploration"):

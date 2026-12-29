@@ -27,6 +27,7 @@ from ..acquisition_policy import album_edit_conflict
 from ..matching import recording_identity
 from ..models import AcquiredArtifact, PlaylistItem, ProviderFailure, ProviderMiss
 from ..source_metadata import native_metadata
+from ._transfer_deadline import TransferDeadline
 from .jamendo import sanitize_filename
 
 _QUALITY = {
@@ -330,7 +331,9 @@ def _download_track_bounded(
     max_bytes: int,
     deadline: float,
     activity_timeout_seconds: int,
-) -> None:
+) -> float:
+    """Return the validation deadline, adjusted only for local budget waits."""
+    transfer = TransferDeadline(deadline)
     urls = getattr(download_info, "urls", None)
     if not isinstance(urls, list) or not urls or not isinstance(urls[0], str):
         raise ProviderFailure("yandex", "download_response_invalid")
@@ -364,7 +367,8 @@ def _download_track_bounded(
             total = 0
             with destination.open("wb") as handle:
                 for chunk in response.iter_content(chunk_size=64 * 1024):
-                    if time.monotonic() > deadline:
+                    transfer.charge(len(chunk))
+                    if time.monotonic() > transfer.deadline:
                         raise ProviderFailure("yandex", "download_timeout")
                     if not chunk:
                         continue
@@ -374,6 +378,7 @@ def _download_track_bounded(
                     handle.write(cipher.decrypt(chunk) if cipher is not None else chunk)
                 handle.flush()
                 os.fsync(handle.fileno())
+            return transfer.deadline
     except ProviderFailure:
         raise
     except (OSError, requests.RequestException) as error:
@@ -477,7 +482,7 @@ class YandexProvider:
             raise ProviderFailure(self.name, "output_directory_unavailable") from error
         temporary = Path(name)
         try:
-            _download_track_bounded(
+            deadline = _download_track_bounded(
                 client,
                 downloadable.download_info,
                 temporary,

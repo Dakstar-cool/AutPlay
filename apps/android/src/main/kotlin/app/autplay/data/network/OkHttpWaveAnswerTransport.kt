@@ -134,7 +134,10 @@ internal class OkHttpWaveAnswerTransport(
                 409 to "CONFLICT" -> WaveAnswerStatus.CONFLICT
                 else -> throw IOException("WAVE_ANSWER_UNAVAILABLE")
             }
-            WaveAnswerReply(status, state(bytes, mutation.recordingId, mutation.theme))
+            val raw = state(bytes, mutation.recordingId, mutation.theme)
+            // Only a conflict with a lost history can have no current state.
+            require(status == WaveAnswerStatus.CONFLICT || raw.trim() != "null")
+            WaveAnswerReply(status, raw)
         }
     }
 
@@ -167,6 +170,8 @@ internal class OkHttpWaveAnswerTransport(
             // readCancellable consumes the body on OkHttp's asynchronous callback thread.
             val result = http.newCall(request).readCancellable { response ->
                 require(response.priorResponse == null && response.request.url == request.url)
+                require(response.cacheControl.noStore)
+                require(JSON_UTF8.matches(response.headers("Content-Type").single()))
                 val size = response.body.contentLength()
                 require(size == -1L || size in 1L..LIMIT.toLong())
                 val source = response.body.source()
@@ -203,5 +208,8 @@ internal class OkHttpWaveAnswerTransport(
         const val LIMIT = 8192
         const val RESULT = "AutPlay-Wave-Result"
         val JSON = "application/json".toMediaType()
+        val JSON_UTF8 = Regex(
+            """application/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?""", RegexOption.IGNORE_CASE,
+        )
     }
 }

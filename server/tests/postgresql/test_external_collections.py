@@ -14,7 +14,10 @@ from autplay.adapters.postgresql.models import (
     UserTrackPreferenceRow,
     UserTrackRefRow,
 )
+from autplay.adapters.postgresql.models.portable_account import PortableAccountRecordRow
 from autplay.application.external_collections import ExternalCollections
+from autplay.application.imported_favorite_repair import repair_imported_favorites
+from autplay.application.portable_account_data import validate_portable_record
 from autplay.domain.external_collections import CollectionError, CollectionLink
 from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import sessionmaker
@@ -92,7 +95,15 @@ def test_preview_confirm_replay_and_owner_edits(
     with sessions.begin() as session:
         pref = session.scalars(select(UserTrackPreferenceRow)).one()
         assert pref.preference == "LIKED"
+        assert not pref.excluded_from_taste
+        event = session.scalars(
+            select(SyncEventRow).where(SyncEventRow.aggregate_type == "USER_TRACK_PREFERENCE")
+        ).one()
+        assert isinstance(event.payload, dict)
+        assert event.payload["excluded_from_taste"] is False
+        assert event.payload["updated_at_ms"] == int(pref.updated_at.timestamp() * 1000)
         pref.preference = "NEUTRAL"
+        pref.excluded_from_taste = True
     another = uuid4()
     preview(another, True)
     service.confirm(owner, another, 1)
@@ -104,7 +115,8 @@ def test_preview_confirm_replay_and_owner_edits(
     service.confirm(owner, album, doc["revision"])
     with sessions() as session:
         assert len(session.scalars(select(PlaylistEntryRow)).all()) == 2
-        assert session.scalars(select(UserTrackPreferenceRow)).one().preference == "NEUTRAL"
+        saved = session.scalars(select(UserTrackPreferenceRow)).one()
+        assert saved.preference == "NEUTRAL" and saved.excluded_from_taste
         assert session.scalar(text("SELECT count(*) FROM library.listening_event")) == 0
         assert (
             session.scalar(
@@ -135,6 +147,118 @@ def test_preview_confirm_replay_and_owner_edits(
             select(PlaylistEntryRow).where(PlaylistEntryRow.removed_at.is_(None))
         ).all()
         assert len(active_entries) == 2
+    engine.dispose()
+
+
+def test_historical_favorites_publish_once_and_revert_without_overwriting_edits(
+    database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_engine(database_url)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+
+    def fetch(provider: str, path: str, token: str | None) -> dict[str, Any]:
+        tracks = [
+            {"track": {"id": str(i), "title": f"Track {i}", "artists": [{"name": "Artist"}]}}
+            for i in range(1, 4)
+        ]
+        return {"result": {"title": "Mix", "tracks": tracks, "trackCount": len(tracks)}}
+
+    service = ExternalCollections(sessions, CollectionReader(fetch))
+    with sessions.begin() as session:
+        owner = _principal(session, "Owner").user_id
+        other = _principal(session, "Other").user_id
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            "autplay.application.collection_projection._favorite_excluded", lambda *_: True
+        )
+        op = uuid4()
+        preview = service.start(
+            owner,
+            op,
+            "https://music.yandex.ru/users/test/playlists/8",
+            favorites=True,
+            new_copy=False,
+        )
+        service.confirm(owner, op, preview["revision"])
+    with sessions.begin() as session:
+        first, second, third = session.scalars(select(UserTrackPreferenceRow)).all()
+        third.preference = "DISLIKED"
+        record_id, kind, document, digest = validate_portable_record(
+            {
+                "record_id": str(uuid4()),
+                "kind": "PREFERENCE",
+                "document": {
+                    "version": 1,
+                    "updated_at_ms": int(second.updated_at.timestamp() * 1000),
+                    "track_key": str(second.user_track_ref_id),
+                    "title": "Original",
+                    "artist": "Artist",
+                    "preference": "LIKED",
+                    "rating": None,
+                    "excluded_from_taste": True,
+                },
+            }
+        )
+        session.add(
+            PortableAccountRecordRow(
+                user_id=owner,
+                record_id=record_id,
+                kind=kind,
+                document=document,
+                content_hash=digest,
+                created_at=second.created_at,
+                updated_at=second.updated_at,
+            )
+        )
+    batch = uuid4()
+    assert repair_imported_favorites(sessions, other, batch)["eligible"] == 0
+    assert repair_imported_favorites(sessions, owner, batch) == {
+        "eligible": 2,
+        "changed": 0,
+        "direct": 2,
+        "linked": 0,
+    }
+    assert repair_imported_favorites(sessions, owner, batch, apply=True)["changed"] == 2
+    assert repair_imported_favorites(sessions, owner, batch, apply=True)["changed"] == 0
+    with sessions.begin() as session:
+        changes = session.scalars(
+            select(SyncEventRow).where(
+                SyncEventRow.aggregate_type == "USER_TRACK_PREFERENCE",
+                SyncEventRow.server_row_version == 2,
+            )
+        ).all()
+        assert len(changes) == 2
+        for change in changes:
+            assert change.event_type == "EXTERNAL_COLLECTION_PROJECTED"
+            assert isinstance(change.payload, dict)
+            assert change.payload["excluded_from_taste"] is False
+            assert change.payload["server_user_track_ref_id"] == str(change.aggregate_id)
+        copy = session.get(PortableAccountRecordRow, (owner, record_id))
+        assert copy is not None and copy.document["excluded_from_taste"] is False
+        assert (
+            copy.content_hash
+            == validate_portable_record(
+                {"record_id": str(record_id), "kind": kind, "document": copy.document}
+            )[3]
+        )
+        current = session.get(UserTrackPreferenceRow, first.user_track_ref_id)
+        assert current is not None
+        current.preference = "DISLIKED"
+    assert repair_imported_favorites(sessions, owner, batch, rollback=True)["eligible"] == 1
+    assert (
+        repair_imported_favorites(sessions, owner, batch, apply=True, rollback=True)["changed"] == 1
+    )
+    assert repair_imported_favorites(sessions, owner, batch, rollback=True)["eligible"] == 0
+    with sessions() as session:
+        prefs = {
+            row.user_track_ref_id: row for row in session.scalars(select(UserTrackPreferenceRow))
+        }
+        assert prefs[first.user_track_ref_id].preference == "DISLIKED"
+        assert prefs[second.user_track_ref_id].excluded_from_taste
+        assert prefs[third.user_track_ref_id].preference == "DISLIKED"
+        copy = session.get(PortableAccountRecordRow, (owner, record_id))
+        assert copy is not None and copy.document["excluded_from_taste"] is True
+        assert session.scalar(text("SELECT count(*) FROM library.listening_event")) == 0
     engine.dispose()
 
 
@@ -648,6 +772,7 @@ def test_soundcloud_can_confirm_only_independent_playable_catalog_entries(
         )
         preference = session.get(UserTrackPreferenceRow, ref)
         assert preference is not None and preference.preference == "LIKED"
+        assert not preference.excluded_from_taste
     engine.dispose()
 
 

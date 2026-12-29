@@ -1,5 +1,6 @@
 package app.autplay.application.publicaccess
 
+import app.autplay.data.network.withAutPlayRedirectPolicy
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.readAccessToken
 import app.autplay.domain.ServerProfileId
@@ -25,13 +26,14 @@ class OkHttpOwnerProvisioningPort(
     private val origin: String,
     private val profileId: ServerProfileId,
     private val credentials: CredentialStore,
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    client: OkHttpClient = OkHttpClient.Builder()
         .callTimeout(Duration.ofSeconds(20))
         .followRedirects(false)
         .followSslRedirects(false)
         .build(),
     private val allowUnsafeDevelopmentHttp: Boolean = false,
 ) : OwnerProvisioningPort {
+    private val client = client.withAutPlayRedirectPolicy()
     override suspend fun create(displayName: String, expiresInSeconds: Int, operationId: String) = callRaw("/public-access/account-invitations", "{\"contract_version\":\"v1\",\"schema_version\":1,\"operation_id\":\"$operationId\",\"account_display_name\":${Json.encodeToString(String.serializer(), displayName)},\"expires_in_seconds\":$expiresInSeconds}") { status, raw -> if (status == 201) AccountInvitationCreateResult.Created(AccountInvitationParser.parseDocument(AccountInvitationParser.MIME_TYPE, raw)) else AccountInvitationCreateResult.Replayed(view(Json.parseToJsonElement(raw.toString(StandardCharsets.UTF_8)).jsonObject)) }
     override suspend fun listInvitations(limit: Int, cursor: String?) = call("/public-access/account-invitations?limit=$limit" + (cursor?.let { "&cursor=${encodeQuery(it)}" } ?: ""), null) { root -> page(root) { view(it) } }
     override suspend fun cancelInvitation(invitationId: String, operationId: String, reasonCode: String) = lifecycle("/public-access/account-invitations/$invitationId/cancel", operationId, reasonCode)

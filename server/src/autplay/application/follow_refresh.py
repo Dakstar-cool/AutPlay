@@ -160,7 +160,10 @@ class FollowReleaseRefresh:
             if item.get("vault_available"):
                 return "already_available"
             credits = item.get("artist_members")
-            if credits and all(m.get("mbid") != str(grant.artist) for m in credits):
+            if not isinstance(credits, list) or not any(
+                isinstance(member, dict) and member.get("mbid") == str(grant.artist)
+                for member in credits
+            ):
                 return "artist_not_credited"
             if str(grant.artist) in item.get("guest_artist_ids", []) and not policy.include_guests:
                 return "edition_excluded"
@@ -197,6 +200,10 @@ class FollowReleaseRefresh:
             )
             if grant.expires_at <= datetime.now(UTC):
                 return "approval_expired"
+            # The edition lookup can span multiple pages. Do not start a source
+            # search if the operator withdrew this grant during that lookup.
+            if grant not in release_grants(self.approvals, actor.user_id, grant.artist):
+                return "approval_removed"
             result = self._search(actor, key, card, query, grant, subscription_id, revision)
             if not any(
                 candidate.get("provider") == grant.provider

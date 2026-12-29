@@ -1,6 +1,9 @@
 """Resolve ordered artist IDs and exclusive co-billed duos for one captured universe."""
 
-from collections.abc import Collection
+import unicodedata
+from collections import defaultdict
+from collections.abc import Collection, Mapping
+from hashlib import sha256
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -34,6 +37,57 @@ def credit_acts(session: Session, credit_ids: Collection[str]) -> dict[str, tupl
         return {}
     rows = session.execute(text(_CREDITS), {"credits": list(credit_ids)})
     return {str(credit): tuple(dict.fromkeys(acts)) for credit, acts in rows}
+
+
+def diversity_credit_keys(
+    session: Session, credit_ids: Collection[str], acts: Mapping[str, tuple[str, ...]]
+) -> dict[str, str]:
+    """Freeze v7 repeat keys without changing identities or transferring likes.
+
+    A file import can create a provisional artist per track, while another import
+    of the same performer has no member rows. Both can share a display name.
+    A confirmed lead still distinguishes namesakes even with a provisional guest.
+    """
+    keys = {credit: acts[credit][0] for credit in credit_ids if acts.get(credit)}
+    if len(keys) == len(credit_ids):
+        return keys
+    rows = session.execute(
+        text("""
+            SELECT c.artist_credit_id, c.display_name, a.artist_id
+            FROM catalog.artist_credit c
+            LEFT JOIN LATERAL (
+                SELECT n.artist_id, n.role FROM catalog.artist_credit_name n
+                WHERE n.artist_credit_id=c.artist_credit_id
+                ORDER BY n.position LIMIT 1
+            ) lead ON true
+            LEFT JOIN catalog.artist a ON a.artist_id=lead.artist_id AND lead.role='PRIMARY'
+                AND a.identity_status='ACTIVE' AND a.deleted_at IS NULL
+            WHERE c.artist_credit_id=ANY(CAST(:credits AS uuid[])) AND c.deleted_at IS NULL
+        """),
+        {"credits": list(credit_ids)},
+    )
+    confirmed: defaultdict[str, set[str]] = defaultdict(set)
+    unresolved: dict[str, str] = {}
+    for credit_id, display, lead in rows:
+        credit = str(credit_id)
+        if lead is not None:
+            keys.setdefault(credit, str(lead))
+        name = " ".join(unicodedata.normalize("NFKC", display).casefold().split())
+        if name in {"", "unknown", "unknown artist", "<unknown>", "неизвестный исполнитель"}:
+            continue
+        if credit in keys:
+            confirmed[name].add(keys[credit])
+        else:
+            unresolved[credit] = name
+    for credit, name in unresolved.items():
+        # A text credit may join one known act, never bridge two distinct acts.
+        matches = confirmed[name]
+        keys[credit] = (
+            next(iter(matches))
+            if len(matches) == 1
+            else "name:" + sha256(name.encode()).hexdigest()
+        )
+    return keys
 
 
 # Both selection and ranking must distinguish an incomplete credit (NULL members)

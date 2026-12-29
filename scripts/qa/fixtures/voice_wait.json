@@ -1,0 +1,24 @@
+{
+  "source": "fixture",
+  "waits": [
+    {
+      "limit_ms": 30000,
+      "scene": "vocals",
+      "reason": "timeout",
+      "stop_ms": 30000,
+      "released_ms": null,
+      "wakes_after_stop": 0,
+      "unexpected_restarts": 0
+    },
+    {
+      "limit_ms": 120000,
+      "scene": "vocals",
+      "reason": "wake",
+      "stop_ms": 30000,
+      "released_ms": null,
+      "wakes_after_stop": 0,
+      "unexpected_restarts": 0
+    }
+  ],
+  "battery_pairs": []
+}

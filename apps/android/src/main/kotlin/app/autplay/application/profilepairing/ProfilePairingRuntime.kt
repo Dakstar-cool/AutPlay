@@ -12,6 +12,7 @@ import app.autplay.application.profilebinding.LocalDataBindingDecision
 import app.autplay.application.profilebinding.M5BindingMaterializationCoordinator
 import app.autplay.application.profilebinding.M5MaterializationConsent
 import app.autplay.data.security.BindingAuthorityWriteGate
+import app.autplay.data.security.CredentialJournalSlots
 import app.autplay.data.security.CredentialStore
 import app.autplay.data.security.isReservedCredentialProfile
 import app.autplay.data.security.M5DeviceKeyStore
@@ -36,14 +37,20 @@ import java.security.SecureRandom
 import java.time.Instant
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -73,18 +80,131 @@ class ProfilePairingRuntime(
 ) {
     private val mutableState = MutableStateFlow(ProfilePairingRuntimeState())
     private var pendingEnrollment: PendingEnrollment? = null
+    private val serverCheck = AtomicReference<ServerCheck?>(null)
     val state: StateFlow<ProfilePairingRuntimeState> = mutableState.asStateFlow()
 
+    private class ServerCheck(
+        val source: PairingState,
+        val binding: PairingFlowSnapshot,
+        val sessionId: String,
+        val document: DiscoveryDocument? = null,
+    ) {
+        val candidate = document?.let { ServerChangeCandidate(it.apiOrigin, it.streamOrigin, it.labelHint) }
+        @Volatile var oldServerUnavailable = source is PairingState.Blocked
+    }
+
     fun startDiscovery(rawOrigin: String) = scope.launch { discover(rawOrigin, connectToEnteredHost = false) }
+
+    private fun enteredOrigin(raw: String) = raw.trim().let { if ("://" in it) it else "https://$it" }
 
     /** The user chose this HTTPS origin in the Connect or Sign in form. */
     suspend fun connectToServer(
         rawOrigin: String,
         confirmAlternate: suspend (PairingFlowSnapshot) -> Boolean = { false },
     ): Boolean {
-        val address = rawOrigin.trim().let { if ("://" in it) it else "https://$it" }
-        return discover(address, connectToEnteredHost = true, confirmAlternate = confirmAlternate)
+        return discover(enteredOrigin(rawOrigin), connectToEnteredHost = true, confirmAlternate = confirmAlternate)
     }
+
+    /** Public discovery only. Do not disturb the current binding or register an origin for its credentials. */
+    suspend fun prepareServerChange(rawOrigin: String): ServerChangeCandidate? {
+        if (firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return null
+        val state = mutableState.value
+        val source = state.pairing
+        val binding = when (source) {
+            is PairingState.Connected -> source.snapshot
+            is PairingState.Blocked -> state.unreachableBinding ?: return null
+            else -> return null
+        }
+        val sessionId = settings.settings.first().m5Binding?.sessionId ?: return null
+        val pending = ServerCheck(source, binding, sessionId)
+        serverCheck.set(pending)
+        val origin = runCatching { OriginNormalizer.normalize(enteredOrigin(rawOrigin), allowUnsafeDevelopmentHttp) }
+            .getOrNull() ?: return null
+        if (origin == binding.apiOrigin) return null
+        val document = (port.discovery(origin) as? PairingNetworkResult.Success)?.value ?: return null
+        if (!document.isUsable() || document.apiOrigin == binding.apiOrigin ||
+            mutableState.value.pairing !== source) return null
+        val checked = ServerCheck(source, binding, sessionId, document)
+        return if (serverCheck.compareAndSet(pending, checked)) checked.candidate else null
+    }
+
+    private fun DiscoveryDocument.isUsable() = expiresAt.isAfter(Instant.now()) && 1 in supportedApiMajors
+
+    /** Check the preview before requesting a challenge, then again before ending the session. */
+    internal fun beginServerLogout(candidate: ServerChangeCandidate, current: NonSecretSettings): Boolean {
+        val checked = checkedDestination(candidate, current) ?: return false
+        if (checked.source !is PairingState.Connected) return false
+        // A retry replaces the prior failure. A later auth rejection must not leave the fallback enabled.
+        checked.oldServerUnavailable = false
+        return true
+    }
+
+    internal fun noteServerUnavailable(candidate: ServerChangeCandidate, current: NonSecretSettings) {
+        checkedDestination(candidate, current)?.oldServerUnavailable = true
+    }
+
+    internal fun canSwitchWithoutLogout(candidate: ServerChangeCandidate, current: NonSecretSettings): Boolean =
+        checkedDestination(candidate, current)?.oldServerUnavailable == true
+
+    /** A new online attempt invalidates the previous offer, even when authentication now fails. */
+    internal fun beginAccountExit() {
+        mutableState.update { state ->
+            if (state.pairing is PairingState.Connected && state.unreachableBinding != null) {
+                state.copy(unreachableBinding = null, unreachableSessionId = null)
+            } else state
+        }
+    }
+
+    internal fun noteSignOutUnavailable(source: PairingState, current: NonSecretSettings) {
+        if (source !is PairingState.Connected) return
+        val session = current.m5Binding?.sessionId ?: return
+        if (!current.matchesSession(source.snapshot, session)) return
+        mutableState.update { state ->
+            if (state.pairing !== source) state
+            else state.copy(unreachableBinding = source.snapshot, unreachableSessionId = session)
+        }
+    }
+
+    internal fun canDeferSignOut(current: NonSecretSettings): Boolean {
+        val state = mutableState.value
+        val source = state.unreachableBinding ?: return false
+        val session = state.unreachableSessionId ?: return false
+        val eligible = when (val pairing = state.pairing) {
+            is PairingState.Blocked -> pairing.code == PairingFailure.SERVER_UNAVAILABLE
+            is PairingState.Connected -> pairing.snapshot == source
+            else -> false
+        }
+        return eligible && state.pendingLifecycle == null && current.matchesSession(source, session)
+    }
+
+    private fun NonSecretSettings.matchesSession(source: PairingFlowSnapshot, session: String): Boolean {
+        val checkpoint = m5Binding ?: return false
+        return !accountSignedOut && activeServerProfileId == source.serverProfileId &&
+            checkpoint.bindingCommitId == source.bindingCommitId && checkpoint.sessionId == session &&
+            checkpoint.serverInstanceId == source.expectedServerInstanceId &&
+            checkpoint.identityEpoch == source.expectedIdentityEpoch &&
+            checkpoint.identityThumbprintSha256 == source.expectedIdentityThumbprintSha256 &&
+            serverBaseUrl == source.apiOrigin && activeUserId == source.expectedUserId && deviceId == source.expectedDeviceId
+    }
+
+    private fun checkedDestination(candidate: ServerChangeCandidate, current: NonSecretSettings): ServerCheck? {
+        val checked = serverCheck.get() ?: return null
+        if (checked.candidate !== candidate || mutableState.value.pairing !== checked.source ||
+            !current.matchesSession(checked.binding, checked.sessionId)) return null
+        return checked.takeIf { it.document?.isUsable() == true }
+    }
+
+    private fun awaitingTrust(pending: PairingFlowSnapshot, document: DiscoveryDocument) = ProfilePairingRuntimeState(
+        pairing = PairingState.AwaitingTrust(pending.copy(
+            apiOrigin = document.apiOrigin,
+            streamOrigin = document.streamOrigin,
+            expectedServerInstanceId = document.identity.serverInstanceId,
+            expectedIdentityEpoch = document.identity.identityEpoch,
+            expectedIdentityThumbprintSha256 = document.identity.identityThumbprintSha256,
+        )),
+        serverLabel = document.labelHint,
+        identityPublicKeySpki = document.identityPublicKeySpki,
+    )
 
     private suspend fun discover(
         rawOrigin: String, connectToEnteredHost: Boolean,
@@ -107,30 +227,14 @@ class ProfilePairingRuntime(
                     return false
                 }
                 val document = result.value
-                if (!document.expiresAt.isAfter(Instant.now()) || 1 !in document.supportedApiMajors) {
+                if (!document.isUsable()) {
                     document.identityPublicKeySpki.fill(0)
                     blocked(PairingFailure.SERVER_UNAVAILABLE)
                     return false
                 }
-                val snapshot = PairingFlowSnapshot(
-                    generationId = pending.generationId,
-                    apiOrigin = document.apiOrigin,
-                    streamOrigin = document.streamOrigin,
-                    serverProfileId = pending.serverProfileId,
-                    expectedServerInstanceId = document.identity.serverInstanceId,
-                    expectedIdentityEpoch = document.identity.identityEpoch,
-                    expectedIdentityThumbprintSha256 = document.identity.identityThumbprintSha256,
-                    expectedUserId = null,
-                    expectedDeviceId = null,
-                    deviceKeyThumbprintSha256 = null,
-                    operationId = null,
-                    bindingCommitId = null,
-                )
-                mutableState.value = ProfilePairingRuntimeState(
-                    pairing = PairingState.AwaitingTrust(snapshot),
-                    serverLabel = document.labelHint,
-                    identityPublicKeySpki = document.identityPublicKeySpki,
-                )
+                val next = awaitingTrust(pending, document)
+                val snapshot = (next.pairing as PairingState.AwaitingTrust).snapshot
+                mutableState.value = next
                 if (connectToEnteredHost) {
                     val sameHttpsHost = origin.startsWith("https://") && document.apiOrigin == origin &&
                         document.streamOrigin.startsWith("https://")
@@ -474,7 +578,7 @@ class ProfilePairingRuntime(
                 mutableState.value = ProfilePairingRuntimeState(
                     pairing = PairingState.ExchangingInvitation(snapshot), serverLabel = evidence.serverLabelHint,
                 )
-                if (!prepareSession(snapshot)) return
+                if (!prepareSession(snapshot, checkpoint.sessionId)) return
                 val renewedCheckpoint = settings.settings.first().m5Binding
                     ?: return blocked(PairingFailure.AUTH_ATTENTION_REQUIRED)
                 if (renewedCheckpoint.bindingCommitId != checkpoint.bindingCommitId ||
@@ -584,11 +688,46 @@ class ProfilePairingRuntime(
 
     fun performLifecycle(action: RuntimeLifecycleAction) = scope.launch { performConfirmedLifecycle(action, null, null) }
 
-    suspend fun performConfirmedLifecycle(action: RuntimeLifecycleAction, operationId: String?, authorization: String?, otherDevice: DeviceId? = null): Boolean {
+    suspend fun performConfirmedLifecycle(
+        action: RuntimeLifecycleAction, operationId: String?, authorization: String?, otherDevice: DeviceId? = null,
+        serverChange: ServerChangeCandidate? = null,
+    ): Boolean {
+        if (serverChange != null && action != RuntimeLifecycleAction.LOGOUT_CURRENT) return false
         if (firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) {
             reportSafeError("ACCOUNT_CONNECTION_OUTCOME_PENDING")
             return false
         }
+        if (action != RuntimeLifecycleAction.LOGOUT_CURRENT) {
+            return applyLifecycle(action, operationId, authorization, otherDevice)
+        }
+        val owner = mutableState.value.pairing as? PairingState.Connected ?: return false
+        if (owner.snapshot.bindingCommitId == null) return false
+        // Check the same first-bind exclusions as offline sign-out before ending the server session.
+        if (!firstBindGate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return false
+        try {
+            if (signOutBlocked(settings.settings.first())) {
+                reportSafeError("ACCOUNT_CONNECTION_OUTCOME_PENDING")
+                return false
+            }
+            if (mutableState.value.pairing !== owner) return false
+            return applyLifecycle(action, operationId, authorization, otherDevice, serverChange)
+        } finally {
+            mutableState.update { state ->
+                if (state.pairing === owner && state.pendingLifecycle == action) state.copy(pendingLifecycle = null) else state
+            }
+            firstBindGate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+        }
+    }
+
+    private suspend fun signOutBlocked(current: NonSecretSettings): Boolean =
+        current.m5AdmissionCheckpoint != null || current.m5PendingExchangeCheckpoint != null ||
+            credentials.hasPortableAccountPendingEnrollment() || credentials.hasPublicAccessPendingRegistration() ||
+            credentials.hasSelfDevicePairingPendingRecipient() || credentials.hasAccountRecoveryPendingRecipient()
+
+    private suspend fun applyLifecycle(
+        action: RuntimeLifecycleAction, operationId: String?, authorization: String?, otherDevice: DeviceId?,
+        serverChange: ServerChangeCandidate? = null,
+    ): Boolean {
         val connected = mutableState.value.pairing as? PairingState.Connected ?: return false
         if (otherDevice != null && (action != RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE ||
             otherDevice == connected.snapshot.expectedDeviceId || mutableState.value.devices.none { it.deviceId == otherDevice })) return false
@@ -611,17 +750,17 @@ class ProfilePairingRuntime(
                 return false
             }
         }
-        if (action == RuntimeLifecycleAction.DISCONNECT_LOCAL) {
-            if (!clearLocal(connected.snapshot.serverProfileId, capturedCommit, root?.keyThumbprint)) return false
-            mutableState.value = ProfilePairingRuntimeState()
-            return true
+        val destination = serverChange?.let {
+            if (root == null) return false
+            checkedDestination(it, current) ?: return false
         }
+        currentCoroutineContext().ensureActive()
+        if (mutableState.value.pairing !== connected) return false
         mutableState.value = mutableState.value.copy(pendingLifecycle = action)
         val requestedAction = when (action) {
                 RuntimeLifecycleAction.LOGOUT_CURRENT -> LifecycleAction.LOGOUT_CURRENT
                 RuntimeLifecycleAction.LOGOUT_ALL -> LifecycleAction.LOGOUT_ALL
                 RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE -> LifecycleAction.REVOKE_DEVICE
-                RuntimeLifecycleAction.DISCONNECT_LOCAL -> error("unreachable")
             }
         val target = if (action == RuntimeLifecycleAction.REVOKE_CURRENT_DEVICE) otherDevice ?: connected.snapshot.expectedDeviceId else null
         val command = (mutableState.value.lastUnknownLifecycle
@@ -631,7 +770,14 @@ class ProfilePairingRuntime(
                 operationId = operationId ?: uuid(),
                 targetDeviceId = target,
             )).let { if (authorization != null) it.copy(portableAuthorization = authorization) else it }
-        when (val result = port.lifecycle(connected.snapshot.serverProfileId, command)) {
+        val result = try {
+            port.lifecycle(connected.snapshot.serverProfileId, command)
+        } catch (cancelled: CancellationException) {
+            // A cancelled request may already have reached the server. Keep its operation ID for an explicit retry.
+            if (destination != null) rememberUnconfirmed(connected, command)
+            throw cancelled
+        }
+        when (result) {
             is PairingNetworkResult.Success -> {
                 if (otherDevice != null) {
                     val active = mutableState.value.pairing as? PairingState.Connected ?: return false
@@ -645,17 +791,106 @@ class ProfilePairingRuntime(
                     refreshDeviceList(active)
                     return true
                 }
+                if (action == RuntimeLifecycleAction.LOGOUT_CURRENT) {
+                    // Clearing the binding disposes the form. Finish the confirmed local transition
+                    // without extending NonCancellable to either of the network requests.
+                    return withContext(NonCancellable) {
+                        if (destination != null) {
+                            return@withContext commitServerChange(destination, requireNotNull(root).keyThumbprint)
+                        }
+                        val cleared = clearLocal(
+                            connected.snapshot.serverProfileId, capturedCommit, root?.keyThumbprint, signOut = true,
+                        )
+                        if (!cleared) return@withContext false
+                        mutableState.value = ProfilePairingRuntimeState()
+                        true
+                    }
+                }
                 if (!clearLocal(connected.snapshot.serverProfileId, capturedCommit, root?.keyThumbprint)) return false
                 mutableState.value = ProfilePairingRuntimeState()
                 return true
             }
             is PairingNetworkResult.Failure -> {
-                mutableState.value = mutableState.value.copy(pendingLifecycle = null, lastUnknownLifecycle = command)
+                if (destination != null) destination.oldServerUnavailable = result.isServerUnavailable()
+                else if (action == RuntimeLifecycleAction.LOGOUT_CURRENT && root != null && result.isServerUnavailable()) {
+                    noteSignOutUnavailable(connected, current)
+                }
+                rememberUnconfirmed(connected, command)
                 // Timeout/network ambiguity must remain visible as ambiguity, not a local logout.
                 reportSafeError(if (result.code == "server_unavailable") "REMOTE_OUTCOME_UNKNOWN" else result.code.uppercase())
                 return false
             }
         }
+    }
+
+    private fun rememberUnconfirmed(connected: PairingState.Connected, command: LifecycleCommand) {
+        mutableState.update { state ->
+            if (state.pairing !== connected) state
+            else state.copy(pendingLifecycle = null, lastUnknownLifecycle = command)
+        }
+    }
+
+    /** Queue only a separately authorized exit. Do not retry the original interactive request. */
+    internal suspend fun finishDeferredLogout(
+        candidate: ServerChangeCandidate?, expected: NonSecretSettings, rootThumbprint: String,
+        stageLogout: suspend () -> Unit,
+    ): Boolean {
+        if (firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT) ||
+            !firstBindGate.reserve(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return false
+        try {
+            val checked = candidate?.let {
+                checkedDestination(it, expected)?.takeIf { check -> check.oldServerUnavailable } ?: return false
+            }
+            currentCoroutineContext().ensureActive()
+            return withContext(NonCancellable) {
+                if (checked != null) return@withContext commitServerChange(checked, rootThumbprint, stageLogout)
+                BindingAuthorityWriteGate.serialized {
+                    val current = settings.settings.first()
+                    val profile = current.activeServerProfileId ?: return@serialized false
+                    val binding = current.m5Binding ?: return@serialized false
+                    if (binding != expected.m5Binding || !canDeferSignOut(current) || signOutBlocked(current) ||
+                        current.portableAccountId != current.activeUserId?.value ||
+                        credentials.encryptedPortableAccountDocument()?.keyThumbprint != rootThumbprint
+                    ) return@serialized false
+                    stageLogout()
+                    if (!clearLocalLocked(profile, binding.bindingCommitId, signOut = true)) return@serialized false
+                    serverCheck.set(null)
+                    mutableState.value = ProfilePairingRuntimeState()
+                    true
+                }
+            }
+        } finally {
+            firstBindGate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+        }
+    }
+
+    private suspend fun commitServerChange(
+        checked: ServerCheck, rootThumbprint: String, stageLogout: (suspend () -> Unit)? = null,
+    ): Boolean = BindingAuthorityWriteGate.serialized {
+        val document = checked.document ?: return@serialized false
+        val source = checked.binding
+        val commit = source.bindingCommitId ?: return@serialized false
+        val current = settings.settings.first()
+        if (!current.matchesSession(source, checked.sessionId) ||
+            credentials.encryptedPortableAccountDocument()?.keyThumbprint != rootThumbprint || signOutBlocked(current)
+        ) return@serialized false
+        if (stageLogout != null && (serverCheck.get() !== checked || !checked.oldServerUnavailable || !document.isUsable())) {
+            return@serialized false
+        }
+        if (mutableState.value.pairing !== checked.source) return@serialized false
+        stageLogout?.invoke()
+        if (!clearLocalLocked(source.serverProfileId, commit)) return@serialized false
+        serverCheck.set(null)
+        check(firstBindGate.transfer(FirstBindCeremonyOwner.PORTABLE_ACCOUNT, FirstBindCeremonyOwner.M5))
+        val pending = pendingSnapshot(document.apiOrigin)
+        if (document.isUsable()) {
+            mutableState.value = awaitingTrust(pending, document)
+        } else {
+            // Recheck an expired preview before displaying its trust prompt.
+            mutableState.value = ProfilePairingRuntimeState(pairing = PairingState.CheckingDiscovery(pending))
+            startDiscovery(document.apiOrigin)
+        }
+        true
     }
 
     fun createInvitation(expiryMinutes: Int) = scope.launch {
@@ -930,12 +1165,36 @@ class ProfilePairingRuntime(
         true
     }
 
-    suspend fun completePortableEnrollment(snapshot: PairingFlowSnapshot, alias: String, session: EnrollmentSession, identitySpki: ByteArray): Boolean {
+    suspend fun completePortableEnrollment(
+        snapshot: PairingFlowSnapshot, alias: String, session: EnrollmentSession, identitySpki: ByteArray,
+        finishEnrollmentLocked: suspend (NonSecretSettings) -> Unit,
+    ): Boolean {
         if (!firstBindGate.isReservedBy(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)) return false
         mutableState.value = mutableState.value.copy(pairing = PairingState.ExchangingInvitation(snapshot))
-        val stored = persistBinding(snapshot, alias, session, identitySpki, "KEEP_LOCAL", externalCeremony = FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
-        if (stored) refreshCapabilities(snapshot, session.sessionId, false)
-        return stored
+        // Publishing the binding replaces the Compose subtree that submitted the password.
+        // Finish only the local commit under NonCancellable, never the network requests.
+        val stored = withContext(NonCancellable) {
+            BindingAuthorityWriteGate.serialized {
+                val committed = persistBindingLocked(snapshot, alias, session, identitySpki, "KEEP_LOCAL",
+                    preservePublicRegistration = false, externalCeremony = FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+                if (committed) finishEnrollmentLocked(settings.settings.first())
+                committed
+            }
+        }
+        if (!stored) return false
+        // The pairing owner outlives the old account form. Its cancellation still stops I/O.
+        scope.launch(Dispatchers.IO) {
+            try {
+                refreshCapabilities(snapshot, session.sessionId, false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (isCurrentExchange(snapshot)) blocked(PairingFailure.SERVER_UNAVAILABLE)
+            } finally {
+                firstBindGate.release(FirstBindCeremonyOwner.PORTABLE_ACCOUNT)
+            }
+        }.join()
+        return true
     }
 
     suspend fun completeAccountRecovery(
@@ -1177,7 +1436,7 @@ class ProfilePairingRuntime(
         retryEstablishedTransport: Boolean = false,
     ) {
         registerOrigin(snapshot.serverProfileId, snapshot.apiOrigin)
-        if (!prepareSession(snapshot)) return
+        if (!prepareSession(snapshot, sessionId)) return
         var response = port.capabilities(snapshot.serverProfileId, snapshot)
         if (retryEstablishedTransport && response is PairingNetworkResult.Failure &&
             response.code == "server_unavailable" && (response.retryAfterMs ?: 0) <= 2_000) {
@@ -1197,7 +1456,9 @@ class ProfilePairingRuntime(
                         )
                     }
                 } else if (isCurrentExchange(snapshot)) {
-                    blocked(response.code.failure(), response.connectionIssue)
+                    blocked(response.code.failure(), response.connectionIssue,
+                        unreachableBinding = if (response.isServerUnavailable()) snapshot else null,
+                        unreachableSessionId = sessionId)
                 }
             }
             is PairingNetworkResult.Success -> {
@@ -1246,12 +1507,13 @@ class ProfilePairingRuntime(
         val devices = (port.devices(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value?.take(100) ?: return
         if (mutableState.value.pairing !== connected) return
         // A device registration can outlive a session. Two registrations can share a name.
-        val counts = (port.sessions(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value.orEmpty()
-            .distinctBy { it.sessionId }.groupingBy { it.deviceId }.eachCount()
+        val counts = (port.sessions(snapshot.serverProfileId) as? PairingNetworkResult.Success)?.value?.let { sessions ->
+            sessions.distinctBy { it.sessionId }.groupingBy { it.deviceId }.eachCount()
+        }
         val installations = devices.distinctBy { it.deviceId }.map {
             it.copy(
                 current = it.deviceId == snapshot.expectedDeviceId,
-                authorizationCount = counts[it.deviceId] ?: 0,
+                authorizationCount = counts?.getOrDefault(it.deviceId, 0),
             )
         }
         mutableState.update { state ->
@@ -1356,11 +1618,15 @@ class ProfilePairingRuntime(
             current.m5Binding?.bindingCommitId == snapshot.bindingCommitId
     }
 
-    private suspend fun prepareSession(snapshot: PairingFlowSnapshot): Boolean = try {
+    private suspend fun prepareSession(snapshot: PairingFlowSnapshot, sessionId: String): Boolean = try {
         sessionCredentials(snapshot).access(snapshot.serverProfileId).close()
         true
     } catch (failure: kotlinx.coroutines.CancellationException) { throw failure }
-    catch (_: java.io.IOException) { blocked(PairingFailure.SERVER_UNAVAILABLE); false }
+    catch (failure: java.io.IOException) {
+        blocked(PairingFailure.SERVER_UNAVAILABLE, unreachableBinding = snapshot.takeIf { failure.isServerUnreachable() },
+            unreachableSessionId = sessionId)
+        false
+    }
     catch (_: Exception) { blocked(PairingFailure.AUTH_ATTENTION_REQUIRED); false }
 
     private fun sessionCredentials(snapshot: PairingFlowSnapshot) = RefreshingSessionCredentials(
@@ -1398,7 +1664,11 @@ class ProfilePairingRuntime(
         ) throw SessionRequiredException()
         RotatedSession(snapshot, checkpoint.sessionId)
     } catch (failure: kotlinx.coroutines.CancellationException) { throw failure }
-    catch (_: java.io.IOException) { blocked(PairingFailure.SERVER_UNAVAILABLE); null }
+    catch (failure: java.io.IOException) {
+        blocked(PairingFailure.SERVER_UNAVAILABLE, unreachableBinding = snapshot.takeIf { failure.isServerUnreachable() },
+            unreachableSessionId = rejectedSessionId)
+        null
+    }
     catch (_: Exception) { blocked(PairingFailure.AUTH_ATTENTION_REQUIRED); null }
 
     private data class RotatedSession(
@@ -1410,11 +1680,13 @@ class ProfilePairingRuntime(
         profile: ServerProfileId,
         expectedCommit: String? = null,
         verifiedRootThumbprint: String? = null,
+        signOut: Boolean = false,
     ): Boolean =
         BindingAuthorityWriteGate.serialized {
             // A root created/rotated while a lifecycle response was in flight needs a fresh proof.
             if (credentials.encryptedPortableAccountDocument()?.keyThumbprint != verifiedRootThumbprint) return@serialized false
-            clearLocalLocked(profile, expectedCommit)
+            if (signOut && signOutBlocked(settings.settings.first())) return@serialized false
+            clearLocalLocked(profile, expectedCommit, signOut)
         }
 
     /** Local logout is available offline and never signs out any other device. */
@@ -1423,6 +1695,11 @@ class ProfilePairingRuntime(
             val current = settings.settings.first()
             if (current.activeServerProfileId != profile || current.m5Binding?.bindingCommitId != expectedCommit ||
                 current.m5AdmissionCheckpoint != null || current.m5PendingExchangeCheckpoint != null) return@serialized false
+            // A stale local-only dialog must not bypass a newly restored portable session.
+            val state = mutableState.value
+            if (current.m5Binding != null && (state.pairing is PairingState.Connected || state.unreachableServerOrigin != null) &&
+                (current.portableAccountId != null || credentials.encryptedPortableAccountDocument() != null)
+            ) return@serialized false
             if (profile == null) {
                 settings.mutate { it.copy(accountSignedOut = true) }
             } else if (!clearLocalLocked(profile, expectedCommit, signOut = true)) {
@@ -1772,9 +2049,18 @@ class ProfilePairingRuntime(
     private fun isCurrentExchange(snapshot: PairingFlowSnapshot): Boolean =
         (mutableState.value.pairing as? PairingState.ExchangingInvitation)?.snapshot == snapshot
 
-    private fun blocked(failure: PairingFailure, issue: PairingConnectionIssue? = null) {
+    private fun blocked(
+        failure: PairingFailure, issue: PairingConnectionIssue? = null,
+        unreachableBinding: PairingFlowSnapshot? = null,
+        unreachableSessionId: String? = null,
+    ) {
+        val binding = unreachableBinding?.takeIf {
+            failure == PairingFailure.SERVER_UNAVAILABLE && it.bindingCommitId != null &&
+                it.expectedDeviceId != null && isCurrentExchange(it)
+        }
         mutableState.value = mutableState.value.copy(
             pairing = PairingState.Blocked(failure), pendingLifecycle = null, connectionIssue = issue,
+            unreachableBinding = binding, unreachableSessionId = if (binding != null) unreachableSessionId else null,
         )
     }
     private fun pendingSnapshot(origin: String) = PairingFlowSnapshot(uuid(), origin, origin, ServerProfileId(uuid()), uuid(), 1, "0".repeat(64), null, null, null, null, null)
@@ -1854,11 +2140,16 @@ data class ProfilePairingRuntimeState(
     val connectionIssue: PairingConnectionIssue? = null,
     /** In-memory discovery evidence, never sent to presentation. */
     val identityPublicKeySpki: ByteArray? = null,
-)
+    internal val unreachableBinding: PairingFlowSnapshot? = null,
+    internal val unreachableSessionId: String? = null,
+) {
+    val unreachableServerOrigin: String?
+        get() = if (pairing is PairingState.Blocked) unreachableBinding?.apiOrigin else null
+}
 
 data class RuntimeLocalDataSummary(val localChangeId: String, val eventType: String, val occurredAtMs: Long)
 
-enum class RuntimeLifecycleAction { LOGOUT_CURRENT, LOGOUT_ALL, REVOKE_CURRENT_DEVICE, DISCONNECT_LOCAL }
+enum class RuntimeLifecycleAction { LOGOUT_CURRENT, LOGOUT_ALL, REVOKE_CURRENT_DEVICE }
 
 /** Generates the exact 43-byte ASCII bearer whose SHA-256 is sent to the server. */
 internal fun newM5RefreshToken(random: SecureRandom = SecureRandom()): ByteArray {

@@ -91,20 +91,25 @@ class LibrarySearchRefreshTest {
         compose.setContent {
             AutPlayTheme {
                 Box(Modifier.width(320.dp)) {
-                    LibraryProductScreen(LibraryScreenUiState(true, emptyList(), section = LibrarySection.Overview, importingLocalTrack = importing.value),
-                        PaddingValues(), onAddLocal = { imports++ }, onSelect = {}, onRemoveOrRestore = {}, onLike = {})
+                    AutPlayAdaptiveShell(UiDestination.Library, onDestinationSelected = {}) { _, padding, _ ->
+                        LibraryProductScreen(LibraryScreenUiState(true, emptyList(), section = LibrarySection.Overview,
+                            importingLocalTrack = importing.value), padding, onAddLocal = { imports++ },
+                            onSelect = {}, onRemoveOrRestore = {}, onLike = {})
+                    }
                 }
             }
         }
-        val toolbar = listOf("library-favorites", "library-device")
-            .map { compose.onNodeWithTag(it).assertIsDisplayed().getUnclippedBoundsInRoot() }
-        assertTrue(toolbar.zipWithNext().all { (left, right) -> left.right <= right.left && left.top == right.top })
+        compose.onNodeWithTag("library-sections").assertDoesNotExist()
+        compose.onNodeWithTag("library-most-listened-artists").assertDoesNotExist()
         val search = compose.onNodeWithTag("personal-library-search").getUnclippedBoundsInRoot()
-        val tabs = compose.onNodeWithTag("library-sections").getUnclippedBoundsInRoot()
-        assertTrue(search.bottom <= tabs.top && tabs.top <= toolbar.first().top)
+        val shortcuts = listOf("library-overview-Albums", "library-overview-Playlists", "library-device", "library-overview-Moments")
+            .map { compose.onNodeWithTag(it).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot() }
+        assertTrue(shortcuts.zipWithNext().all { (top, bottom) -> top.bottom <= bottom.top })
+        assertTrue(search.bottom <= shortcuts.first().top)
         val add = compose.onNodeWithTag("library-import")
         assertTrue(search.right <= add.getUnclippedBoundsInRoot().left)
-        compose.onNodeWithTag("library-downloads").assertDoesNotExist()
+        val downloads = compose.onNodeWithTag("library-downloads").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(downloads.bottom <= search.top)
         compose.onNodeWithText(context.getString(R.string.library_favorites_shortcut)).assertDoesNotExist()
         add.performClick()
         compose.onNodeWithTag("library-import-audio").performClick()

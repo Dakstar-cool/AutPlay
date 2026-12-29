@@ -1,0 +1,16 @@
+<resources>
+    <string name="self_pairing_add_summary">Show a QR code and compare the digits on both phones</string>
+    <string name="self_pairing_scan_summary">From the phone already signed in to your account</string>
+    <string name="profile_device_invite_summary">Sign in to your account without comparing codes</string>
+    <string name="qr_phone_title">Connect this phone</string>
+    <string name="qr_phone_help">On your signed-in phone, open “Account and devices” and select “Connect my phone”.</string>
+    <string name="qr_server_title">Server address</string>
+    <string name="qr_server_help">Scan the server QR code from your administrator.</string>
+    <string name="qr_invite_title">Account invitation</string>
+    <string name="qr_invite_help">Scan the invitation to create your own account on the server.</string>
+    <string name="qr_device_title">One-time invitation</string>
+    <string name="qr_device_help">Scan the one-time device invitation from your account.</string>
+    <string name="qr_generic_title">Scan QR code</string>
+    <string name="qr_align">Fit the QR code inside the frame</string>
+    <string name="qr_settings">Open settings</string>
+</resources>

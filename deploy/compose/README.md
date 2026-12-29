@@ -319,13 +319,18 @@ without a hard maximum.
 
 P12 adds `ml-gpu` under the opt-in `gpu` profile. It is built from `gpu/Dockerfile`, publishes no
 port, has no API/CPU dependency edge, reads Vault and pre-provisioned private model-cache bytes
-read-only and writes only PostgreSQL derived state. The normal `runtime` command does not build or start it. On an
-NVIDIA host enable both profiles:
+read-only and writes only PostgreSQL derived state. The normal `runtime` command skips this
+service. QA167 tagging works independently. Leave the profile disabled until an approved
+embedding run needs it. See [single-tick operation and schema checks](../../gpu/README.md#optional-audio-embeddings).
+For a continuous run on an NVIDIA host, build from the deployed server revision and check
+readiness against the running database before starting the worker.
 
 ```text
 AUTPLAY_GPU_DEVICE_SELECTOR=auto
 AUTPLAY_GPU_MODEL_ID=<reviewed registry UUID>
-docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml --profile runtime --profile gpu up --build
+docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml --profile runtime --profile gpu build ml-gpu
+docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml --profile runtime --profile gpu run --rm --no-deps ml-gpu autplay-ml-gpu --check-readiness
+docker compose -f deploy/compose/compose.yaml -f deploy/compose/compose.runtime.yaml --profile runtime --profile gpu up --no-deps -d ml-gpu
 ```
 
 `AUTPLAY_GPU_DEVICE_SELECTOR` accepts `auto`, `uuid:<GPU UUID>`, `pci:<PCI bus ID>` or `index:<n>`.
@@ -333,8 +338,9 @@ Use `scripts/test-p12-gpu.ps1` or the isolated Linux Docker gate
 `scripts/test-p12-gpu.sh` to list and exercise the selection before starting the service. P12
 contains the pinned ONNX Runtime CUDA process but no approved weights. It therefore exits
 fail-closed with a stable configuration/artifact error before claiming work until an eligible
-registry model and hash-addressed artifact are supplied. Process restart is bounded to three
-failures. This does not change API, stream, playback, ingest or CPU-worker health. The current RTX
-3060 12 GB is benchmark hardware, not a Compose or application requirement; `auto` evaluates the
+registry model and hash-addressed artifact are supplied. Automatic restart is disabled for this
+service. Correct the cause of an exit before starting it again. The API, stream, playback,
+ingest and CPU worker continue independently. The current RTX 3060 12 GB is benchmark
+hardware. The `auto` selector evaluates the
 detected GPU capabilities and explicit UUID/PCI/index selectors support multi-GPU and upgraded
 servers.

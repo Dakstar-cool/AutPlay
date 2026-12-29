@@ -46,7 +46,11 @@ from autplay.adapters.postgresql.vault_runtime import PostgresVaultRuntime
 from autplay.application.catalog_artwork import attach_images
 from autplay.application.internet_acquisition import InternetAcquisitionTarget
 from autplay.application.job_worker import JobExecutionContext, JobLeaseLost
-from autplay.application.metadata_projection import coherent_album_group, metadata_view
+from autplay.application.metadata_projection import (
+    coherent_album_group,
+    metadata_view,
+    moods_locked,
+)
 from autplay.application.metadata_publication import publish_metadata_revision
 from autplay.application.music_library import MusicError, MusicLibraryService
 from autplay.application.sync import _acquire_sync_owner_publish_lock
@@ -965,6 +969,11 @@ class TrackMetadataService:
     ) -> None:
         with self.sessions.begin() as session:
             ref, row = self.locked_job(session, ref_id, generation, context)
+            # EDIT can commit during audio analysis or a catalogue lookup without
+            # changing the job generation. Drop only the late mood observations.
+            if moods_locked(row.document):
+                inferred_moods = None
+                catalogue_moods = None
             if (
                 expected_acquisition_sha256 is not None
                 and acquisition_sha256(row.document) != expected_acquisition_sha256
@@ -993,6 +1002,9 @@ class TrackMetadataService:
                     document["audio_moods_v1"] = list(inferred_moods)
                     document["audio_mood_version"] = AUDIO_MOOD_VERSION
                     document["audio_mood_generation"] = generation
+                qa = document.get("qa167_v1")
+                if not isinstance(qa, dict) or qa.get("audio_variant_id") != str(audio_variant_id):
+                    document.pop("qa167_v1", None)
                 document["audio_variant_id"] = str(audio_variant_id)
                 if evidence is not None and evidence.source == "EMBEDDED":
                     document.pop("playback_window_v1", None)

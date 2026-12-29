@@ -40,6 +40,7 @@ from .catalogue_context import (
     InternetSearchContextRow,
 )
 from .device_compatibility import DeviceCapabilityRevisionRow
+from .diagnostic_history import DiagnosticBatchRow, DiagnosticMinuteRow
 from .discovery import (
     AcquisitionAttemptRow,
     ArtistPolicyRevisionRow,
@@ -246,6 +247,8 @@ MAPPED_ROWS: tuple[type[Base], ...] = (
     WaveAnswerRow,
     SonaNativeCaptureRow,
     DeviceCapabilityRevisionRow,
+    DiagnosticBatchRow,
+    DiagnosticMinuteRow,
     PortableAccountRow,
     PortableAccountChallengeRow,
     PortableAccountRecordRow,
@@ -493,6 +496,8 @@ __all__ = (
     "DeviceKeyBlockRow",
     "DeviceRow",
     "DeviceSyncCursorRow",
+    "DiagnosticBatchRow",
+    "DiagnosticMinuteRow",
     "DiscoveryCandidateRow",
     "DiscoveryRunCandidateRow",
     "DiscoveryRunPageRow",
